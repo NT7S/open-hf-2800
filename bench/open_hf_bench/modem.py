@@ -1,0 +1,604 @@
+"""End-to-end blind TX/RX UW-SC-FDE bench loopback modem (48 kHz USB-DATA WAV & .cf32 I/Q)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import sys
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SIM_DIR = _REPO_ROOT / "sim"
+if str(_SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(_SIM_DIR))
+
+from open_hf_sim.blanker import apply_qrn_blanker
+from open_hf_sim.config import BlankerConfig, GearSpec, SimConfig
+from open_hf_sim.constellations import demap_hard, demap_llr, get_constellation, map_bits, soft_symbols_from_llrs
+from open_hf_sim.fec import get_ldpc_code
+from open_hf_sim.filters import SpectralMetrics, measure_spectrum_and_acpr, rrc_upsample_filter
+from open_hf_sim.pa import measure_papr
+from open_hf_sim.waveforms.uw_sc_fde import UWSCFDEWaveform, _uw_toeplitz_matrix, zadoff_chu_sequence
+
+from .audio_io import (
+    AUDIO_FS_HZ,
+    BASEBAND_FS_HZ,
+    USB_CARRIER_HZ,
+    baseband_to_usb_audio,
+    resample_fractional_sro,
+    usb_audio_to_baseband,
+)
+from .framing import (
+    BurstHeader,
+    bits_to_bytes,
+    bytes_to_bits,
+    pack_header,
+    pack_payload_with_crc32,
+    unpack_header,
+    unpack_payload_with_crc32,
+)
+from .sync import (
+    SyncAcquisition,
+    TrackingEstimate,
+    _fast_matched_filter_bb,
+    acquire_preamble,
+    get_preamble_symbols,
+    track_fine_cfo_and_sro_from_uws,
+)
+
+
+@dataclass
+class TxResult:
+    """Transmitted burst baseband & 48 kHz USB audio artifacts + spectral compliance metrics."""
+
+    header: BurstHeader
+    baseband_iq: np.ndarray  # Complex128 at 19.2 kHz (unit steady-state RMS)
+    usb_audio: np.ndarray  # Float64 mono at 48 kHz centered at 1500 Hz
+    fs_bb: float
+    fs_audio: float
+    duration_sec: float
+    papr_999_db: float
+    spectrum: SpectralMetrics
+
+
+@dataclass
+class RxResult:
+    """Blind receiver output with full link & bench RF diagnostics."""
+
+    detected: bool
+    header_ok: bool
+    payload_ok: bool
+    header: BurstHeader | None
+    payload: bytes
+    sync: SyncAcquisition
+    tracking: TrackingEstimate | None
+    total_cfo_hz: float
+    sro_ppm: float
+    est_snr_db: float
+    evm_db: float
+    blanked_fraction: float
+    eq_symbols: np.ndarray  # Equalized payload constellation points for plotting
+    ch_freqs_hz: np.ndarray  # Baseband frequency grid of estimated H(f)
+    ch_H_mean: np.ndarray  # Mean estimated H(f) across payload blocks (captures SSB filter + multipath!)
+    rx_spectrum: SpectralMetrics
+
+
+def _deterministic_interleaver(n_bits: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_bits)
+    inv = np.empty_like(perm)
+    inv[perm] = np.arange(n_bits)
+    return perm, inv
+
+
+def _sample_symbols_fractional(
+    mf_bb: np.ndarray,
+    start_sample: float,
+    n_symbols: int,
+    sps: int,
+) -> np.ndarray:
+    """Sample matched-filtered 19.2 kHz baseband at exact fractional symbol instants via linear/cubic interp."""
+    t = start_sample + np.arange(n_symbols, dtype=np.float64) * float(sps)
+    k0 = np.floor(t).astype(np.int64)
+    frac = t - k0
+    n = len(mf_bb)
+    # 4-point cubic Catmull-Rom interpolation for accurate sub-sample phase extraction
+    km1 = np.clip(k0 - 1, 0, n - 1)
+    k0c = np.clip(k0, 0, n - 1)
+    kp1 = np.clip(k0 + 1, 0, n - 1)
+    kp2 = np.clip(k0 + 2, 0, n - 1)
+
+    p0 = mf_bb[km1]
+    p1 = mf_bb[k0c]
+    p2 = mf_bb[kp1]
+    p3 = mf_bb[kp2]
+    f = frac
+    f2 = f * f
+    f3 = f2 * f
+    return 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * f
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3
+    )
+
+
+class BenchModem:
+    """Self-synchronizing UW-SC-FDE TX/RX bench loopback modem."""
+
+    RRC_SPAN_SYM = 24
+    ZC_ROOT = 5
+
+    def __init__(self, sim_cfg: SimConfig | None = None) -> None:
+        self.sim_cfg = sim_cfg or SimConfig()
+        self.wf = UWSCFDEWaveform(self.sim_cfg)
+        self.gears = {g.gear_id: g for g in self.wf.default_gears()}
+
+    def _mode_geom(self, narrow_mode: bool) -> tuple[float, float, int, int, int, int, int, int]:
+        """Return (baud, alpha, sps, n_data, n_uw, hdr_blocks, l_pre, l_post)."""
+        if narrow_mode:
+            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 400.0, 0.18, 48, 16, 12, 1, 3
+        else:
+            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 2400.0, 0.15, 96, 32, 6, 1, 12
+        sps = int(round(self.sim_cfg.fs_hz / baud))
+        return baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post
+
+    def encode_burst(
+        self,
+        payload: bytes,
+        gear_id: str = "G4",
+        callsign: str = "NT7S",
+        seq_num: int = 0,
+        carrier_hz: float = USB_CARRIER_HZ,
+        peak_dbfs: float = -1.5,
+    ) -> TxResult:
+        """Encode arbitrary payload bytes into a complete self-syncing UW-SC-FDE burst."""
+        gear = self.gears[gear_id.upper()]
+        narrow = gear.narrow_mode
+        baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self._mode_geom(narrow)
+        const_hdr = get_constellation("pi2_bpsk")
+        ldpc_hdr = get_ldpc_code("1/3")
+        const_pay = get_constellation(gear.modulation)
+        ldpc_pay = get_ldpc_code(gear.code_rate)
+
+        # 1. Pack payload + CRC-32 into integer number of QC-LDPC codewords & payload blocks
+        pay_crc = pack_payload_with_crc32(payload)
+        pay_info_bits = bytes_to_bits(pay_crc)
+        n_cw_pay = max(1, int(math.ceil(len(pay_info_bits) / float(ldpc_pay.k_bits))))
+        pad_info = n_cw_pay * ldpc_pay.k_bits - len(pay_info_bits)
+        if pad_info > 0:
+            pay_info_bits = np.concatenate([pay_info_bits, np.zeros(pad_info, dtype=np.uint8)])
+
+        pay_coded = ldpc_pay.encode(pay_info_bits.reshape(n_cw_pay, ldpc_pay.k_bits)).reshape(-1)
+        total_coded_bits = len(pay_coded)
+        m_pay = const_pay.bits_per_symbol
+        syms_needed = int(math.ceil(total_coded_bits / float(m_pay)))
+        n_pay_blocks = max(1, int(math.ceil(syms_needed / float(n_data))))
+        slot_bits = n_pay_blocks * n_data * m_pay
+
+        perm_pay, _ = _deterministic_interleaver(total_coded_bits, seed=0x2801 + total_coded_bits)
+        pay_interleaved = pay_coded[perm_pay]
+        if slot_bits > total_coded_bits:
+            pad_rng = np.random.default_rng(0x97307)
+            filler = pad_rng.integers(0, 2, size=slot_bits - total_coded_bits, dtype=np.uint8)
+            pay_tx_bits = np.concatenate([pay_interleaved, filler])
+        else:
+            pay_tx_bits = pay_interleaved
+        pay_syms = map_bits(pay_tx_bits, const_pay)
+
+        # 2. Pack 24-byte (192-bit) self-describing header with § 97.119 callsign + CRC-16
+        hdr = BurstHeader(
+            gear_id=gear.gear_id,
+            narrow_mode=narrow,
+            n_payload_blocks=n_pay_blocks,
+            payload_len=len(payload),
+            callsign=callsign,
+            seq_num=seq_num,
+        )
+        hdr_bits = bytes_to_bits(pack_header(hdr))
+        assert len(hdr_bits) == ldpc_hdr.k_bits == 192
+        hdr_coded = ldpc_hdr.encode(hdr_bits)  # 576 bits
+        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), seed=0x2800)
+        hdr_syms = map_bits(hdr_coded[perm_hdr], const_hdr)
+        assert len(hdr_syms) == hdr_blk * n_data
+
+        # 3. Assemble full symbol stream:
+        #    [Async ZC Preamble (256)] + [UW] + [Header Blocks w/ UWs] + [Payload Blocks w/ UWs]
+        pre = get_preamble_symbols(narrow)
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        all_data = np.concatenate([hdr_syms, pay_syms])
+        n_total_blocks = hdr_blk + n_pay_blocks
+        blocks = all_data.reshape(n_total_blocks, n_data)
+        uw_rep = np.broadcast_to(uw[None, :], (n_total_blocks, n_uw))
+        framed = np.concatenate([uw, np.concatenate([blocks, uw_rep], axis=1).reshape(-1)])
+        stream = np.concatenate([pre, framed])
+
+        # 4. RRC pulse-shaping at 19.2 kHz baseband -> unit steady-state RMS
+        tx_bb = rrc_upsample_filter(stream, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+        trim = self.RRC_SPAN_SYM * sps
+        steady = tx_bb[trim:-trim]
+        rms = math.sqrt(float(np.mean(steady.real ** 2 + steady.imag ** 2)))
+        tx_bb = tx_bb / max(rms, 1e-12)
+
+        papr_999, _ = measure_papr(tx_bb[trim:-trim])
+        mask_bw = 500.0 if narrow else self.sim_cfg.mask_bw_hz
+        spec = measure_spectrum_and_acpr(tx_bb[trim:-trim], fs_hz=self.sim_cfg.fs_hz, mask_bw_hz=mask_bw)
+        usb_audio = baseband_to_usb_audio(
+            tx_bb,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            carrier_hz=carrier_hz,
+            peak_dbfs=peak_dbfs,
+        )
+
+        return TxResult(
+            header=hdr,
+            baseband_iq=tx_bb,
+            usb_audio=usb_audio,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            duration_sec=len(tx_bb) / self.sim_cfg.fs_hz,
+            papr_999_db=papr_999,
+            spectrum=spec,
+        )
+
+    def _equalize_and_decode_blocks(
+        self,
+        rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        const_name: str,
+        code_rate: float | str,
+        n_cw: int,
+        interleaver_seed: int,
+        turbo_passes: int = 3,
+        llr_clip: float = 20.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+        """Blind UW-based LMMSE CIR estimation + Iterative Turbo-FDE + QC-LDPC decode on a contiguous block run.
+
+        rx_syms starts at the leading UW of the block run (length >= n_uw + n_blocks * (n_data + n_uw)).
+        Returns (info_bits_hat, eq_data_syms, H_blocks, converged_flags, est_snr_db, evm_db).
+        """
+        n_block = n_data + n_uw
+        const = get_constellation(const_name)
+        ldpc = get_ldpc_code(code_rate)
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=self.ZC_ROOT)
+        n_obs, n_taps = U.shape
+        Uh = U.conj().T
+
+        # First-pass LS CIR estimate at each UW to estimate signal & noise power blindly from UW residuals!
+        pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
+        h_ls = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
+        resid_pwrs: list[float] = []
+        sig_pwrs: list[float] = []
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
+            hk = pinv_ls @ y_obs
+            h_ls[k] = hk
+            res = y_obs - U @ hk
+            dof = max(n_obs - n_taps, 1)
+            resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
+            sig_pwrs.append(float(np.sum(hk.real ** 2 + hk.imag ** 2)))
+
+        est_noise_var = max(float(np.median(resid_pwrs)), 1e-7)
+        est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-7)
+        est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
+
+        # Second-pass LMMSE-regularized CIR estimation using blind estimated SNR
+        tap_prior = max(est_sig_pwr / float(n_taps), 1e-6)
+        reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
+        pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
+
+        h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
+            h_uws[k] = pinv_lmmse @ y_obs
+
+        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
+        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        for k in range(n_blocks):
+            h_mid = 0.5 * (h_uws[k] + h_uws[k + 1])
+            h_circ = np.zeros(n_block, dtype=np.complex128)
+            for i_t, lag in enumerate(lags):
+                h_circ[lag % n_block] = h_mid[i_t]
+            H_blocks[k] = np.fft.fft(h_circ)
+
+        rx_blocks = rx_syms[n_uw : n_uw + n_blocks * n_block].reshape(n_blocks, n_block)
+        Y_blocks = np.fft.fft(rx_blocks, axis=1)
+
+        total_coded_bits = n_cw * ldpc.n_bits
+        perm, inv_perm = _deterministic_interleaver(total_coded_bits, seed=interleaver_seed)
+        slot_bits = n_blocks * n_data * const.bits_per_symbol
+
+        soft_mean = np.zeros((n_blocks, n_block), dtype=np.complex128)
+        soft_mean[:, n_data:] = uw[None, :]
+        soft_var = np.ones((n_blocks, n_block), dtype=np.float64)
+        soft_var[:, n_data:] = 0.0
+
+        eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
+        info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
+        converged = np.zeros(n_cw, dtype=bool)
+        H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
+
+        for p_idx in range(max(1, turbo_passes)):
+            if p_idx == 0:
+                W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
+                alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
+                x_hat = np.fft.ifft(W * Y_blocks, axis=1) / alpha_eq
+                post_var = np.maximum((1.0 - alpha_eq) / alpha_eq, 1e-6)
+            else:
+                v_bar = np.maximum(np.mean(soft_var, axis=1, keepdims=True), 1e-4)
+                W_ic = np.conj(H_blocks) / (v_bar * H_abs2 + est_noise_var)
+                beta = np.maximum(np.mean(np.real(W_ic * H_blocks), axis=1, keepdims=True), 1e-6)
+                S_bar = np.fft.fft(soft_mean, axis=1)
+                resid_f = Y_blocks - H_blocks * S_bar
+                x_hat = (np.fft.ifft(W_ic * resid_f, axis=1) / beta) + soft_mean
+                post_var = np.maximum((1.0 / beta) - v_bar, 1e-5)
+
+            eq_data = x_hat[:, :n_data].reshape(-1)
+            eq_var = np.broadcast_to(post_var, (n_blocks, n_data)).reshape(-1)
+
+            llrs_all = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
+            llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
+            info_hat, _, ext_cw, converged = ldpc.decode(
+                llrs_cw,
+                max_iter=self.sim_cfg.ldpc_max_iter,
+                llr_clip=llr_clip,
+            )
+
+            if np.all(converged) or p_idx == turbo_passes - 1:
+                break
+
+            ext_interleaved = ext_cw.reshape(-1)[perm]
+            if slot_bits > total_coded_bits:
+                ext_full = np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
+            else:
+                ext_full = ext_interleaved
+            s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
+            soft_mean[:, :n_data] = s_m.reshape(n_blocks, n_data)
+            soft_var[:, :n_data] = s_v.reshape(n_blocks, n_data)
+
+        # Decision-directed EVM of equalized payload symbols
+        hard_b = demap_hard(eq_data, const)
+        ideal_s = map_bits(hard_b, const)
+        err_pwr = float(np.mean(np.abs(eq_data - ideal_s) ** 2))
+        evm_db = 10.0 * math.log10(max(err_pwr, 1e-12))
+        return info_hat.reshape(-1), eq_data, H_blocks, converged, est_snr_db, evm_db
+
+    def decode_baseband(
+        self,
+        rx_bb: np.ndarray,
+        mode: str = "auto",
+        max_cfo_hz: float = 250.0,
+        blanker: BlankerConfig | None = None,
+        turbo_passes: int = 3,
+    ) -> RxResult:
+        """Completely blind async receiver operating on complex baseband at 19.2 kHz."""
+        sig = np.asarray(rx_bb, dtype=np.complex128)
+        blk_cfg = blanker if blanker is not None else BlankerConfig(enabled=True, stage="pre_filter", adaptive_kurtosis=True)
+        rx_spec = measure_spectrum_and_acpr(sig, fs_hz=self.sim_cfg.fs_hz, mask_bw_hz=self.sim_cfg.mask_bw_hz)
+
+        # 1. Kurtosis-gated adaptive pre-FFT QRN blanking
+        sig_clean, blanked_frac = apply_qrn_blanker(sig, blk_cfg)
+
+        # 2. Asynchronous preamble acquisition (Wide first, or Narrow if mode='narrow' or Wide misses in 'auto')
+        if mode == "wide":
+            sync = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+        elif mode == "narrow":
+            sync = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+        else:
+            sync_w = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            sync_n = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+            if sync_w.detected and sync_n.detected:
+                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+            elif sync_w.detected:
+                sync = sync_w
+            elif sync_n.detected:
+                sync = sync_n
+            else:
+                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+
+        if not sync.detected:
+            return RxResult(
+                detected=False,
+                header_ok=False,
+                payload_ok=False,
+                header=None,
+                payload=b"",
+                sync=sync,
+                tracking=None,
+                total_cfo_hz=sync.cfo_hz,
+                sro_ppm=0.0,
+                est_snr_db=-30.0,
+                evm_db=0.0,
+                blanked_fraction=blanked_frac,
+                eq_symbols=np.zeros(0, dtype=np.complex128),
+                ch_freqs_hz=np.zeros(0),
+                ch_H_mean=np.zeros(0, dtype=np.complex128),
+                rx_spectrum=rx_spec,
+            )
+
+        narrow = sync.narrow_mode
+        baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self._mode_geom(narrow)
+        n_block = n_data + n_uw
+
+        # 3. Strip coarse CFO from baseband capture
+        t_all = np.arange(len(sig_clean), dtype=np.float64) / self.sim_cfg.fs_hz
+        bb_c1 = sig_clean * np.exp(-2j * np.pi * sync.cfo_hz * t_all)
+
+        # 4. Header-stage fine CFO tracking across the header UWs
+        trk_hdr = track_fine_cfo_and_sro_from_uws(
+            rx_bb_derot=bb_c1,
+            payload_start_sample=sync.payload_start_sample_bb,
+            n_total_blocks=hdr_blk,
+            n_data=n_data,
+            n_uw=n_uw,
+            baud=baud,
+            alpha=alpha,
+            fs_hz=self.sim_cfg.fs_hz,
+            zc_root=self.ZC_ROOT,
+        )
+        cfo_so_far = sync.cfo_hz + trk_hdr.fine_cfo_hz
+        bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
+
+        # 5. Decode rugged Header Block (pi/2-BPSK R=1/3, 192 bits)
+        mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+        n_hdr_syms = n_uw + hdr_blk * n_block
+        hdr_rx_syms = _sample_symbols_fractional(mf_hdr, sync.payload_start_sample_bb, n_hdr_syms, sps)
+
+        hdr_info_bits, _, H_hdr, _, est_snr_hdr, _ = self._equalize_and_decode_blocks(
+            rx_syms=hdr_rx_syms,
+            n_blocks=hdr_blk,
+            n_data=n_data,
+            n_uw=n_uw,
+            l_pre=l_pre,
+            l_post=l_post,
+            const_name="pi2_bpsk",
+            code_rate="1/3",
+            n_cw=1,
+            interleaver_seed=0x2800,
+            turbo_passes=2,
+            llr_clip=blk_cfg.llr_clip,
+        )
+        hdr_bytes = bits_to_bytes(hdr_info_bits)
+        hdr, hdr_ok = unpack_header(hdr_bytes)
+        if not hdr_ok or hdr is None:
+            ch_f = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
+            return RxResult(
+                detected=True,
+                header_ok=False,
+                payload_ok=False,
+                header=None,
+                payload=b"",
+                sync=sync,
+                tracking=trk_hdr,
+                total_cfo_hz=cfo_so_far,
+                sro_ppm=trk_hdr.sro_ppm,
+                est_snr_db=est_snr_hdr,
+                evm_db=0.0,
+                blanked_fraction=blanked_frac,
+                eq_symbols=np.zeros(0, dtype=np.complex128),
+                ch_freqs_hz=ch_f,
+                ch_H_mean=np.fft.fftshift(np.mean(H_hdr, axis=0)),
+                rx_spectrum=rx_spec,
+            )
+
+        # 6. Full-burst UW Fine CFO + Soundcard SRO tracking across ALL (header + payload) blocks!
+        n_total_blocks = hdr_blk + hdr.n_payload_blocks
+        trk_full = track_fine_cfo_and_sro_from_uws(
+            rx_bb_derot=bb_c2,
+            payload_start_sample=sync.payload_start_sample_bb,
+            n_total_blocks=n_total_blocks,
+            n_data=n_data,
+            n_uw=n_uw,
+            baud=baud,
+            alpha=alpha,
+            fs_hz=self.sim_cfg.fs_hz,
+            zc_root=self.ZC_ROOT,
+        )
+        total_cfo = cfo_so_far + trk_full.fine_cfo_hz
+        sro_ppm = trk_full.sro_ppm
+
+        # Re-derotate full capture with exact total CFO
+        bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
+        # Compensate soundcard SRO if |sro_ppm| > 3 ppm (anchoring origin at payload_start_sample_bb)
+        pay_origin = sync.payload_start_sample_bb
+        if abs(sro_ppm) > 3.0:
+            # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
+            pre_pad = min(int(math.floor(pay_origin)), 256)
+            anchor = int(math.floor(pay_origin)) - pre_pad
+            sub = bb_final[anchor:]
+            rate_ratio = 1.0 + sro_ppm * 1e-6  # Undo fast RX clock by sampling at k*(1+sro)
+            sub_corr = resample_fractional_sro(sub, rate_ratio=rate_ratio)
+            # Local offset of payload_start inside sub_corr:
+            local_start = (pay_origin - anchor) / rate_ratio
+            # Re-measure residual fine CFO after SRO correction (tiny <0.1 Hz)
+            trk_post = track_fine_cfo_and_sro_from_uws(
+                rx_bb_derot=sub_corr,
+                payload_start_sample=local_start,
+                n_total_blocks=n_total_blocks,
+                n_data=n_data,
+                n_uw=n_uw,
+                baud=baud,
+                alpha=alpha,
+                fs_hz=self.sim_cfg.fs_hz,
+                zc_root=self.ZC_ROOT,
+            )
+            total_cfo += trk_post.fine_cfo_hz
+            t_sub = np.arange(len(sub_corr), dtype=np.float64) / self.sim_cfg.fs_hz
+            sub_corr = sub_corr * np.exp(-2j * np.pi * trk_post.fine_cfo_hz * t_sub)
+            mf_final = _fast_matched_filter_bb(sub_corr, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+            start_final = local_start
+        else:
+            mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+            start_final = pay_origin
+
+        # 7. Extract payload block symbols (starting at leading UW of payload = block offset hdr_blk * n_block)
+        gear = self.gears[hdr.gear_id]
+        ldpc_pay = get_ldpc_code(gear.code_rate)
+        n_cw_pay = max(1, int(math.ceil(((hdr.payload_len + 4) * 8) / float(ldpc_pay.k_bits))))
+        total_coded_bits = n_cw_pay * ldpc_pay.n_bits
+
+        pay_start_samp = start_final + float(hdr_blk * n_block * sps)
+        n_pay_syms = n_uw + hdr.n_payload_blocks * n_block
+        pay_rx_syms = _sample_symbols_fractional(mf_final, pay_start_samp, n_pay_syms, sps)
+
+        pay_info_bits, eq_syms, H_pay, _, est_snr_db, evm_db = self._equalize_and_decode_blocks(
+            rx_syms=pay_rx_syms,
+            n_blocks=hdr.n_payload_blocks,
+            n_data=n_data,
+            n_uw=n_uw,
+            l_pre=l_pre,
+            l_post=l_post,
+            const_name=gear.modulation,
+            code_rate=gear.code_rate,
+            n_cw=n_cw_pay,
+            interleaver_seed=0x2801 + total_coded_bits,
+            turbo_passes=turbo_passes,
+            llr_clip=blk_cfg.llr_clip,
+        )
+
+        raw_pay_bytes = bits_to_bytes(pay_info_bits)
+        payload, pay_ok = unpack_payload_with_crc32(raw_pay_bytes, hdr.payload_len)
+
+        ch_freqs = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
+        ch_H_mean = np.fft.fftshift(np.mean(H_pay, axis=0))
+
+        return RxResult(
+            detected=True,
+            header_ok=True,
+            payload_ok=pay_ok,
+            header=hdr,
+            payload=payload,
+            sync=sync,
+            tracking=trk_full,
+            total_cfo_hz=total_cfo,
+            sro_ppm=sro_ppm,
+            est_snr_db=est_snr_db,
+            evm_db=evm_db,
+            blanked_fraction=blanked_frac,
+            eq_symbols=eq_syms,
+            ch_freqs_hz=ch_freqs,
+            ch_H_mean=ch_H_mean,
+            rx_spectrum=rx_spec,
+        )
+
+    def decode_usb_audio(
+        self,
+        audio_48k: np.ndarray,
+        carrier_hz: float = USB_CARRIER_HZ,
+        mode: str = "auto",
+        max_cfo_hz: float = 250.0,
+        blanker: BlankerConfig | None = None,
+        turbo_passes: int = 3,
+    ) -> RxResult:
+        """Downconvert 48 kHz real USB-DATA audio -> 19.2 kHz complex baseband and blindly decode."""
+        bb = usb_audio_to_baseband(audio_48k, fs_audio=AUDIO_FS_HZ, fs_bb=BASEBAND_FS_HZ, carrier_hz=carrier_hz)
+        return self.decode_baseband(bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes)

@@ -13,7 +13,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 0** | Regulatory envelope, architecture, rationale, primers & interactive browser sandbox | **Done** | `docs/01`–`06`, `sandbox/hf_modulation_sandbox.html` |
 | **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration, Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
-| **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Next** | `modem/` or `bench/` (WAV/IQ loopback) |
+| **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Software Done / Ready for Shack RF** | `bench/ohf_bench.py`, `bench/open_hf_bench/`, `bench/tests/` |
 | **Phase 3** | Live on-air prototype: real-time audio/SDR daemon, QC-LDPC + Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API & Profile 1 (Native Streams / Pat-Winlink shim) | **Planned** | Real-time modem + L2 daemon + on-air logs |
 | **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
 
@@ -51,13 +51,14 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 
 ---
 
-### Phase 2 — Bench RF Loopback & Async Sync Prototype (`bench/`)
-- [ ] **Async Acquisition & Tracking:** Self-synchronizing Zadoff-Chu / linear-chirp preamble detector (target $P_d \ge 99\%$, $P_{fa} < 10^{-4}$ down to −10 to −12 dB SNR), fine fractional symbol timing, CFO estimation/tracking, and soundcard sample-rate-offset (SRO) compensation.
-- [ ] **USB-DATA Audio & Direct I/Q Loopback CLI:** Generate 48 kHz WAV audio (centered at 1,500 Hz USB passband) and complex `.cf32` baseband I/Q bursts; decode recorded off-air/loopback captures offline with full EVM, spectrum, OBW, and ACPR diagnostics.
+### Phase 2 — Bench RF Loopback & Async Sync Prototype (`bench/`) *(Software Toolchain Done; Ready for Shack RF)*
+- [x] **Async Acquisition & Tracking (`bench/open_hf_bench/sync.py`):** Dual-chirp CAZAC Zadoff-Chu preamble (thumbtack ambiguity function, ±250 Hz CFO capture) verified at **100% $P_d$ @ −12 dB (Narrow)** and **100% $P_d$ @ −8 dB (Wide)** with **0/50** noise false alarms, plus periodic UW fine CFO (<0.1 Hz error) and soundcard SRO tracking/resampling.
+- [x] **Self-Describing Framing & § 97.119 ID (`bench/open_hf_bench/framing.py`):** 24-byte (192-bit) rugged $\pi/2$-BPSK $R=1/3$ header carrying gear, payload length, mandatory ASCII callsign, and CRC-16, followed by Turbo-FDE QC-LDPC payload blocks with CRC-32.
+- [x] **USB-DATA Audio & Direct I/Q Loopback CLI (`bench/ohf_bench.py`):** 48 kHz mono WAV (1,500 Hz analytic Hilbert USB passband, >100 dB image rejection) and 19.2 kHz `.cf32` I/Q `tx` / `rx` / `loopback` / `analyze` / `verify-sync` commands plus 4-panel diagnostic report PNG (`diagnostics.py`).
+- [x] **Synthetic Hostile Rig Validation (`bench/tests/test_bench.py`):** Verified bit-exact CRC-32 decode across `G0`–`G6` WAV/I/Q roundtrips and hostile loopback (dual 6th-order IIR SSB filters with ~2.5 ms group-delay ripple + Class AB PA + Moderate multipath + +125 Hz CFO + +60 ppm SRO + QRN).
 - [ ] **Bench Hardware Verification (Real 100 W SSB Rig + Dummy Load + Attenuator → SDR):**
-  - Measure real 99% OBW ($<2.8\text{ kHz}$) and actual IMD3 skirts vs. Rapp Tier 1 model at zero-ALC drive.
-  - Measure analog/DSP SSB filter amplitude & group-delay ripple and confirm UW-SC-FDE auto-equalization.
-  - Measure real CAT PTT + mechanical relay + USB audio T/R turnaround latency to calibrate burst duration.
+  - Run `tx_g4_usb_48k.wav` through Jason's HF transceiver + dummy load + attenuator into an SDR/test RX.
+  - Measure real 99% OBW ($<2.8\text{ kHz}$), actual IMD3 skirts vs. Rapp Tier 1 model at zero-ALC drive, analog/DSP SSB filter group-delay ripple, and mechanical relay + USB audio T/R turnaround latency.
 - [ ] **Exit criteria:** Error-free multi-gear bench loopback through a real amateur HF transceiver into an SDR with measured OBW < 2.8 kHz and ACPR $\le -43\text{ dBc}$.
 
 ---

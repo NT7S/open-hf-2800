@@ -28,6 +28,11 @@ open-hf-2800/
     ├── README.md                   # Phase 1 quantitative RF/DSP simulation suite & results
     ├── open_hf_sim/                # Modular Python/NumPy PHY, PA, Watterson/QRN & benchmark engine
     └── tests/                      # Unit & RF physics verification suite
+└── bench/
+    ├── README.md                   # Phase 2 bench RF loopback wiring guide & validation results
+    ├── ohf_bench.py                # CLI: 48 kHz USB-DATA WAV & .cf32 I/Q TX/RX/loopback/analyze
+    ├── open_hf_bench/              # Async ZC sync, CFO/SRO tracker, framing, Hilbert SSB audio & modem
+    └── tests/                      # Phase 2 loopback, SSB filter, CFO/SRO & sync Pd/Pfa tests
 ```
 
 ## Quick Start — Interactive Sandbox
