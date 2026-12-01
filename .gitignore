@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Simulation / Audio / IQ outputs
+*.wav
+*.iq
+*.raw
+*.cf32
+*.fc32
+*.npy
+*.npz
+output/
+results/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/

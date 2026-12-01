@@ -1,0 +1,1637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HF Data Modulation Sandbox — Part 97 (2.8 kHz)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0f1218;
+      --card: #161b24;
+      --border: #2a3140;
+      --foreground: #e6ebf5;
+      --muted-foreground: #8f9bb0;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --chart-1: #3b82f6;
+      --chart-2: #f59e0b;
+      --chart-3: #10b981;
+      --chart-4: #a855f7;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #ef4444;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --background: #f6f7f9;
+        --card: #ffffff;
+        --border: #d7dce5;
+        --foreground: #141923;
+        --muted-foreground: #556070;
+        --primary: #2563eb;
+        --primary-foreground: #ffffff;
+        --chart-1: #2563eb;
+        --chart-2: #d97706;
+        --chart-3: #059669;
+        --chart-4: #7c3aed;
+        --success: #16a34a;
+        --warning: #d97706;
+        --error: #dc2626;
+      }
+    }
+    body {
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    input[type="range"] {
+      height: 5px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-4 m-0">
+  <div class="max-w-7xl mx-auto space-y-3">
+
+    <!-- Header & Scenario Presets -->
+    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div>
+        <div class="flex items-center gap-2">
+          <h1 class="text-base font-semibold tracking-tight text-[var(--foreground)]">
+            HF Data Modulation Sandbox
+          </h1>
+          <span class="px-2 py-0.5 text-xs font-mono rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">
+            47 CFR § 97.307(f)(3) · 2.8 kHz Limit
+          </span>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          Real-time baseband DSP simulator: nonlinear 100 W PEP PA, Watterson multipath/Doppler ionosphere, lightning QRN, and adaptive fallback gearbox.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="text-xs text-[var(--muted-foreground)] mr-1">Presets:</span>
+        <button data-preset="quiet" class="preset-btn px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition">Quiet 20m</button>
+        <button data-preset="moderate" class="preset-btn px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition">Moderate HF</button>
+        <button data-preset="nvis" class="preset-btn px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition">Disturbed NVIS</button>
+        <button data-preset="qrn" class="preset-btn px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition">Summer 40m QRN</button>
+        <button data-preset="weak" class="preset-btn px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition">Below Noise (−8 dB)</button>
+        <button id="btnPlayPause" class="ml-1 px-2.5 py-1 text-xs font-medium rounded bg-[var(--primary)] text-[var(--primary-foreground)] transition">
+          Pause Fading
+        </button>
+      </div>
+    </div>
+
+    <!-- Mode & Hardware Bar -->
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-medium text-[var(--muted-foreground)]">Waveform Mode</span>
+        <div class="flex items-center gap-1" id="waveformGroup">
+          <button data-wave="scfde" class="wave-btn px-2.5 py-1 text-xs font-medium rounded border transition">UW-SC-FDE (APSK)</button>
+          <button data-wave="ofdm" class="wave-btn px-2.5 py-1 text-xs font-medium rounded border transition">OFDM (QAM)</button>
+          <button data-wave="compare" class="wave-btn px-2.5 py-1 text-xs font-medium rounded border transition">Head-to-Head</button>
+        </div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-medium text-[var(--muted-foreground)]">Transceiver Hardware</span>
+        <div class="flex items-center gap-1" id="tierGroup">
+          <button data-tier="ssb" class="tier-btn px-2.5 py-1 text-xs font-medium rounded border transition">Tier 1: 100W SSB Rig</button>
+          <button data-tier="sdr" class="tier-btn px-2.5 py-1 text-xs font-medium rounded border transition">Tier 2: SDR + DPD</button>
+          <button data-tier="mimo" class="tier-btn px-2.5 py-1 text-xs font-medium rounded border transition">Tier 2: SDR + 2×2 MIMO</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live KPI Strip -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5">
+        <div class="text-xs text-[var(--muted-foreground)]">Net Goodput (Gear)</div>
+        <div id="kpiThroughput" class="text-lg font-mono font-semibold tabular-nums mt-0.5">—</div>
+        <div id="kpiGear" class="text-xs font-mono text-[var(--muted-foreground)] truncate">—</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5">
+        <div class="text-xs text-[var(--muted-foreground)]">Part 97 Mask (2.8 kHz)</div>
+        <div id="kpiMaskStatus" class="text-lg font-mono font-semibold tabular-nums mt-0.5">—</div>
+        <div id="kpiMaskDetail" class="text-xs font-mono text-[var(--muted-foreground)] truncate">—</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5">
+        <div class="text-xs text-[var(--muted-foreground)]">Avg TX Power / PAPR</div>
+        <div id="kpiPower" class="text-lg font-mono font-semibold tabular-nums mt-0.5">—</div>
+        <div id="kpiPapr" class="text-xs font-mono text-[var(--muted-foreground)] truncate">—</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5">
+        <div class="text-xs text-[var(--muted-foreground)]">Equalizer EVM Gain</div>
+        <div id="kpiEvm" class="text-lg font-mono font-semibold tabular-nums mt-0.5">—</div>
+        <div id="kpiEvmDetail" class="text-xs font-mono text-[var(--muted-foreground)] truncate">—</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 col-span-2 sm:col-span-1">
+        <div class="text-xs text-[var(--muted-foreground)]">Link / IR-HARQ State</div>
+        <div id="kpiHarq" class="text-lg font-mono font-semibold tabular-nums mt-0.5">—</div>
+        <div id="kpiHarqDetail" class="text-xs font-mono text-[var(--muted-foreground)] truncate">—</div>
+      </div>
+    </div>
+
+    <!-- Head-to-Head Comparison Banner (Visible in Compare Mode) -->
+    <div id="comparePanel" class="hidden bg-[var(--card)] border border-[var(--border)] rounded-lg p-3">
+      <div class="flex items-center justify-between mb-2">
+        <div class="text-xs font-semibold text-[var(--foreground)]">
+          Head-to-Head: UW-SC-FDE (APSK) vs. OFDM (QAM) — Same 100 W PEP Rig &amp; Ionosphere
+        </div>
+        <span class="text-xs text-[var(--muted-foreground)] font-mono">Both auto-backed-off or driven identically</span>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums">
+        <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+          <div class="text-[var(--muted-foreground)] mb-1">Avg TX Power</div>
+          <div>SC-FDE: <span id="cmpScPwr" class="font-semibold">—</span></div>
+          <div>OFDM:&nbsp;&nbsp; <span id="cmpOfPwr" class="font-semibold">—</span></div>
+        </div>
+        <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+          <div class="text-[var(--muted-foreground)] mb-1">Measured PAPR</div>
+          <div>SC-FDE: <span id="cmpScPapr" class="font-semibold">—</span></div>
+          <div>OFDM:&nbsp;&nbsp; <span id="cmpOfPapr" class="font-semibold">—</span></div>
+        </div>
+        <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+          <div class="text-[var(--muted-foreground)] mb-1">Out-of-Band ACPR</div>
+          <div>SC-FDE: <span id="cmpScAcpr" class="font-semibold">—</span></div>
+          <div>OFDM:&nbsp;&nbsp; <span id="cmpOfAcpr" class="font-semibold">—</span></div>
+        </div>
+        <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+          <div class="text-[var(--muted-foreground)] mb-1">Equalized EVM</div>
+          <div>SC-FDE: <span id="cmpScEvm" class="font-semibold">—</span></div>
+          <div>OFDM:&nbsp;&nbsp; <span id="cmpOfEvm" class="font-semibold">—</span></div>
+        </div>
+        <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)] col-span-2 sm:col-span-1">
+          <div class="text-[var(--muted-foreground)] mb-1">Net Goodput</div>
+          <div>SC-FDE: <span id="cmpScRate" class="font-semibold">—</span></div>
+          <div>OFDM:&nbsp;&nbsp; <span id="cmpOfRate" class="font-semibold">—</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main RF Instruments -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+      <!-- RF Spectrum Analyzer -->
+      <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 flex flex-col">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div>
+            <h2 class="text-xs font-semibold text-[var(--foreground)]">RF Spectrum &amp; Ionospheric Channel Response</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Span ±4.8 kHz · Dashed box = 2.8 kHz Part 97 mask · Curve = live H(f) fade notches</p>
+          </div>
+          <span id="specBadge" class="text-xs font-mono text-[var(--muted-foreground)]">f_s = 9.6 kHz</span>
+        </div>
+        <div class="relative flex-1 min-h-[250px]">
+          <canvas id="canvasSpectrum" height="260"></canvas>
+        </div>
+      </div>
+
+      <!-- Raw Constellation -->
+      <div class="lg:col-span-3 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 flex flex-col">
+        <div class="mb-2">
+          <h2 id="rawTitle" class="text-xs font-semibold text-[var(--foreground)]">Raw RX I/Q (Before EQ)</h2>
+          <p id="rawSub" class="text-xs text-[var(--muted-foreground)]">Multipath smear + QRN + PA distortion</p>
+        </div>
+        <div class="relative flex-1 min-h-[250px]">
+          <canvas id="canvasRaw" height="260"></canvas>
+        </div>
+      </div>
+
+      <!-- Equalized Constellation -->
+      <div class="lg:col-span-3 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 flex flex-col">
+        <div class="mb-2">
+          <h2 id="eqTitle" class="text-xs font-semibold text-[var(--foreground)]">Equalized I/Q (After FDE)</h2>
+          <p id="eqSub" class="text-xs text-[var(--muted-foreground)]">Symbols recovered after MMSE / Turbo-FDE</p>
+        </div>
+        <div class="relative flex-1 min-h-[250px]">
+          <canvas id="canvasEq" height="260"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls Deck -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+      <!-- Channel / Ionosphere Controls -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">
+        <div class="flex items-center justify-between border-b border-[var(--border)] pb-1.5">
+          <h3 class="text-xs font-semibold text-[var(--foreground)]">HF Ionosphere &amp; Noise Channel</h3>
+          <span class="text-xs text-[var(--muted-foreground)]">ITU-R F.1487 Watterson + Class A QRN</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">Channel SNR (ref 50 W avg)</span>
+              <span id="valSnr" class="font-mono tabular-nums font-medium">+14.0 dB</span>
+            </div>
+            <input id="slSnr" type="range" min="-12" max="30" step="0.5" value="14" class="w-full accent-[var(--primary)]" />
+          </label>
+
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">Multipath Echo Delay (τ)</span>
+              <span id="valDelay" class="font-mono tabular-nums font-medium">1.2 ms</span>
+            </div>
+            <input id="slDelay" type="range" min="0" max="5" step="0.1" value="1.2" class="w-full accent-[var(--primary)]" />
+          </label>
+
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">Doppler Flutter Spread (f_d)</span>
+              <span id="valDoppler" class="font-mono tabular-nums font-medium">0.6 Hz</span>
+            </div>
+            <input id="slDoppler" type="range" min="0" max="5" step="0.1" value="0.6" class="w-full accent-[var(--primary)]" />
+          </label>
+
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">Lightning QRN Crashes</span>
+              <span id="valQrn" class="font-mono tabular-nums font-medium">15%</span>
+            </div>
+            <input id="slQrn" type="range" min="0" max="100" step="5" value="15" class="w-full accent-[var(--primary)]" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Radio & Modem DSP Controls -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">
+        <div class="flex items-center justify-between border-b border-[var(--border)] pb-1.5">
+          <h3 class="text-xs font-semibold text-[var(--foreground)]">Transmitter PA &amp; Modem Gearbox</h3>
+          <span class="text-xs text-[var(--muted-foreground)]">100 W PEP Ceiling</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">PA Drive (Backoff from 100W PEP)</span>
+              <span id="valIbo" class="font-mono tabular-nums font-medium">4.5 dB IBO</span>
+            </div>
+            <input id="slIbo" type="range" min="1.0" max="12.0" step="0.5" value="4.5" class="w-full accent-[var(--primary)]" />
+          </label>
+
+          <label class="block space-y-1">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">Manual Gear (when ACM off)</span>
+              <span id="valManualGear" class="font-mono tabular-nums font-medium">Auto (ACM)</span>
+            </div>
+            <select id="selGear" class="w-full px-2 py-1 text-xs rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">
+              <option value="0">G0 · 500 Hz Narrow BPSK (R1/3)</option>
+              <option value="1">G1 · π/2-BPSK (R1/3)</option>
+              <option value="2">G2 · QPSK (R1/2)</option>
+              <option value="3">G3 · 8-PSK (R2/3)</option>
+              <option value="4" selected>G4 · 16-APSK / QAM (R3/4)</option>
+              <option value="5">G5 · 32-APSK / QAM (R4/5)</option>
+              <option value="6">G6 · 64-APSK / QAM (R5/6)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="chkAutoGear" type="checkbox" checked class="accent-[var(--primary)] rounded" />
+            <span>Auto-Gearbox (Graceful Fallback)</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="chkBlanker" type="checkbox" checked class="accent-[var(--primary)] rounded" />
+            <span>QRN Impulse Blanker</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="chkTurbo" type="checkbox" checked class="accent-[var(--primary)] rounded" />
+            <span>Turbo-FDE (Iterative)</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="chkZstd" type="checkbox" class="accent-[var(--primary)] rounded" />
+            <span>Open zstd Compression (~2.4×)</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Explanation / Coaching Strip -->
+    <div id="insightBar" class="bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 text-xs text-[var(--muted-foreground)] leading-relaxed">
+      —
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. PURE-JS DSP PRIMITIVES (Radix-2 FFT, RRC Filter, Constellations, PA)
+    // =========================================================================
+    const FS = 9600;       // Complex baseband sample rate (Hz) -> Span ±4.8 kHz
+    const SPS = 4;         // Samples per symbol -> 2400 baud wide mode
+    const ALPHA = 0.15;    // RRC roll-off -> 2400*(1+0.15) = 2760 Hz < 2.8 kHz
+
+    function fft(re, im, inverse) {
+      const n = re.length;
+      let j = 0;
+      for (let i = 1; i < n; i++) {
+        let bit = n >> 1;
+        while (j & bit) { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        if (i < j) {
+          let t = re[i]; re[i] = re[j]; re[j] = t;
+          t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+      }
+      const sign = inverse ? 1 : -1;
+      for (let len = 2; len <= n; len <<= 1) {
+        const ang = sign * 2 * Math.PI / len;
+        const wRe = Math.cos(ang);
+        const wIm = Math.sin(ang);
+        for (let i = 0; i < n; i += len) {
+          let curRe = 1, curIm = 0;
+          const half = len >> 1;
+          for (let k = 0; k < half; k++) {
+            const uRe = re[i + k], uIm = im[i + k];
+            const vRe = re[i + k + half] * curRe - im[i + k + half] * curIm;
+            const vIm = re[i + k + half] * curIm + im[i + k + half] * curRe;
+            re[i + k] = uRe + vRe;
+            im[i + k] = uIm + vIm;
+            re[i + k + half] = uRe - vRe;
+            im[i + k + half] = uIm - vIm;
+            const nRe = curRe * wRe - curIm * wIm;
+            curIm = curRe * wIm + curIm * wRe;
+            curRe = nRe;
+          }
+        }
+      }
+      if (inverse) {
+        const invN = 1 / n;
+        for (let i = 0; i < n; i++) { re[i] *= invN; im[i] *= invN; }
+      }
+    }
+
+    function buildRRC(sps, spanSymbols, alpha) {
+      const len = spanSymbols * sps + 1;
+      const half = (len - 1) / 2;
+      const h = new Float64Array(len);
+      let e = 0;
+      for (let i = 0; i < len; i++) {
+        const u = (i - half) / sps;
+        let val;
+        if (Math.abs(u) < 1e-8) {
+          val = 1 - alpha + (4 * alpha) / Math.PI;
+        } else if (Math.abs(Math.abs(4 * alpha * u) - 1) < 1e-8) {
+          val = (alpha / Math.SQRT2) * (
+            (1 + 2 / Math.PI) * Math.sin(Math.PI / (4 * alpha)) +
+            (1 - 2 / Math.PI) * Math.cos(Math.PI / (4 * alpha))
+          );
+        } else {
+          const num = Math.sin(Math.PI * u * (1 - alpha)) + 4 * alpha * u * Math.cos(Math.PI * u * (1 + alpha));
+          const den = Math.PI * u * (1 - Math.pow(4 * alpha * u, 2));
+          val = num / den;
+        }
+        h[i] = val;
+        e += val * val;
+      }
+      const norm = 1 / Math.sqrt(e);
+      for (let i = 0; i < len; i++) h[i] *= norm;
+      return h;
+    }
+
+    const RRC_WIDE = buildRRC(SPS, 12, ALPHA);
+    const RRC_NARROW = buildRRC(20, 8, 0.18); // 480 baud (~500 Hz ACDS narrow fallback)
+
+    // Box-Muller Gaussian PRNG
+    let spareGauss = null;
+    function randn() {
+      if (spareGauss !== null) { const g = spareGauss; spareGauss = null; return g; }
+      let u = 0, v = 0;
+      while (u === 0) u = Math.random();
+      while (v === 0) v = Math.random();
+      const m = Math.sqrt(-2 * Math.log(u));
+      spareGauss = m * Math.sin(2 * Math.PI * v);
+      return m * Math.cos(2 * Math.PI * v);
+    }
+
+    // Constellations normalized to unit average power E[|s|^2] = 1
+    function normalizeConst(pts) {
+      let avg = 0;
+      for (const p of pts) avg += p[0] * p[0] + p[1] * p[1];
+      avg /= pts.length;
+      const s = 1 / Math.sqrt(avg);
+      return pts.map(p => [p[0] * s, p[1] * s]);
+    }
+
+    function makeRingConst(rings) {
+      const pts = [];
+      for (const [count, radius, phaseOff] of rings) {
+        for (let i = 0; i < count; i++) {
+          const a = phaseOff + (2 * Math.PI * i) / count;
+          pts.push([radius * Math.cos(a), radius * Math.sin(a)]);
+        }
+      }
+      return normalizeConst(pts);
+    }
+
+    function makeSquareQAM(m) {
+      const side = Math.round(Math.sqrt(m));
+      const pts = [];
+      for (let i = 0; i < side; i++) {
+        for (let q = 0; q < side; q++) {
+          pts.push([2 * i - (side - 1), 2 * q - (side - 1)]);
+        }
+      }
+      return normalizeConst(pts);
+    }
+
+    function make32QAM() {
+      // Cross 32-QAM
+      const pts = [];
+      for (let i = -5; i <= 5; i += 2) {
+        for (let q = -5; q <= 5; q += 2) {
+          if (Math.abs(i) === 5 && Math.abs(q) === 5) continue;
+          pts.push([i, q]);
+        }
+      }
+      return normalizeConst(pts);
+    }
+
+    const CONSTELLATIONS = {
+      bpsk: normalizeConst([[-1, 0], [1, 0]]),
+      qpsk: makeRingConst([[4, 1, Math.PI / 4]]),
+      psk8: makeRingConst([[8, 1, 0]]),
+      apsk16: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.6, Math.PI / 12]]),
+      apsk32: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.54, Math.PI / 12], [16, 4.33, 0]]),
+      apsk64: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.2, Math.PI / 12], [20, 3.6, 0], [28, 5.2, Math.PI / 28]]),
+      qam16: makeSquareQAM(16),
+      qam32: make32QAM(),
+      qam64: makeSquareQAM(64)
+    };
+
+    // Adaptive Gearbox Table (ordered from deepest fallback to highest speed)
+    const GEARS = [
+      { id: 0, name: '500 Hz Narrow BPSK', short: 'N-BPSK', bits: 1, codeRate: 0.33, narrow: true,  scConst: 'bpsk',   ofdmConst: 'bpsk',  reqEvmDb: -7.5,  reqSnrDb: -11.5 },
+      { id: 1, name: 'π/2-BPSK · R1/3',    short: 'BPSK',   bits: 1, codeRate: 0.33, narrow: false, scConst: 'bpsk',   ofdmConst: 'bpsk',  reqEvmDb: -2.0,  reqSnrDb: -4.0  },
+      { id: 2, name: 'QPSK · R1/2',        short: 'QPSK',   bits: 2, codeRate: 0.50, narrow: false, scConst: 'qpsk',   ofdmConst: 'qpsk',  reqEvmDb: 4.0,   reqSnrDb: 2.0   },
+      { id: 3, name: '8-PSK · R2/3',       short: '8-PSK',  bits: 3, codeRate: 0.67, narrow: false, scConst: 'psk8',   ofdmConst: 'psk8',  reqEvmDb: 9.0,   reqSnrDb: 7.5   },
+      { id: 4, name: '16-APSK · R3/4',     short: '16-APSK',bits: 4, codeRate: 0.75, narrow: false, scConst: 'apsk16', ofdmConst: 'qam16', reqEvmDb: 13.0,  reqSnrDb: 11.5  },
+      { id: 5, name: '32-APSK · R4/5',     short: '32-APSK',bits: 5, codeRate: 0.80, narrow: false, scConst: 'apsk32', ofdmConst: 'qam32', reqEvmDb: 17.0,  reqSnrDb: 15.8  },
+      { id: 6, name: '64-APSK · R5/6',     short: '64-APSK',bits: 6, codeRate: 0.83, narrow: false, scConst: 'apsk64', ofdmConst: 'qam64', reqEvmDb: 20.5,  reqSnrDb: 19.5  }
+    ];
+
+    // Fixed Zadoff-Chu Unique Word (length 32)
+    const UW_LEN = 32;
+    const UW_RE = new Float64Array(UW_LEN);
+    const UW_IM = new Float64Array(UW_LEN);
+    for (let n = 0; n < UW_LEN; n++) {
+      const ph = -Math.PI * 7 * n * n / UW_LEN;
+      UW_RE[n] = Math.cos(ph);
+      UW_IM[n] = Math.sin(ph);
+    }
+
+    // Rapp Solid-State PA Nonlinearity (A_sat = 1.0 corresponds to 100 W PEP)
+    function applyPA(re, im, iboDb, useDpd) {
+      const n = re.length;
+      const outRe = new Float64Array(n);
+      const outIm = new Float64Array(n);
+
+      // Compute empirical RMS & pre-PA PAPR of baseband signal
+      let pwrSum = 0;
+      const inPowers = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const ip = re[i] * re[i] + im[i] * im[i];
+        inPowers[i] = ip;
+        pwrSum += ip;
+      }
+      const inAvg = pwrSum / n || 1;
+      const rms = Math.sqrt(inAvg);
+      inPowers.sort();
+      const inP999 = inPowers[Math.min(n - 1, Math.floor(n * 0.999))];
+      const paprDb = 10 * Math.log10((inP999 || 1e-9) / (inAvg || 1e-9));
+
+      // Drive scale: RMS amplitude before PA = 10^(-IBO/20)
+      const gain = Math.pow(10, -iboDb / 20) / rms;
+      const p = useDpd ? 10.0 : 2.1;      // DPD linearizes PA sharply up to ceiling
+      const amPm = useDpd ? 0.02 : 0.34;  // Radians of phase warp near saturation
+
+      let outPwr = 0;
+      for (let i = 0; i < n; i++) {
+        const xRe = re[i] * gain;
+        const xIm = im[i] * gain;
+        const r = Math.hypot(xRe, xIm);
+        const comp = 1 / Math.pow(1 + Math.pow(r, 2 * p), 1 / (2 * p));
+        const phi = amPm * Math.min(r * r, 2.5);
+        const c = Math.cos(phi), s = Math.sin(phi);
+        const yRe = (xRe * c - xIm * s) * comp;
+        const yIm = (xRe * s + xIm * c) * comp;
+        outRe[i] = yRe;
+        outIm[i] = yIm;
+        outPwr += yRe * yRe + yIm * yIm;
+      }
+
+      const avgPwr = outPwr / n;
+      const avgWatts = Math.min(100, 100 * avgPwr); // A_sat = 1.0 -> 100 W PEP
+
+      return { re: outRe, im: outIm, avgWatts, avgPwr, paprDb };
+    }
+
+    // Welch PSD + 99% OBW + ACPR outside ±1.4 kHz (2.8 kHz legal window)
+    function computeSpectrumMetrics(re, im) {
+      const nfft = 1024;
+      const psd = new Float64Array(nfft);
+      const step = 256;
+      let count = 0;
+
+      for (let start = 0; start + nfft <= re.length; start += step) {
+        const fr = new Float64Array(nfft);
+        const fi = new Float64Array(nfft);
+        for (let i = 0; i < nfft; i++) {
+          const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (nfft - 1)));
+          fr[i] = re[start + i] * w;
+          fi[i] = im[start + i] * w;
+        }
+        fft(fr, fi, false);
+        for (let k = 0; k < nfft; k++) {
+          const shifted = (k + nfft / 2) % nfft;
+          psd[shifted] += fr[k] * fr[k] + fi[k] * fi[k];
+        }
+        count++;
+      }
+      if (count === 0) {
+        const fr = new Float64Array(nfft);
+        const fi = new Float64Array(nfft);
+        for (let i = 0; i < Math.min(nfft, re.length); i++) {
+          const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (Math.min(nfft, re.length) - 1)));
+          fr[i] = re[i] * w;
+          fi[i] = im[i] * w;
+        }
+        fft(fr, fi, false);
+        for (let k = 0; k < nfft; k++) {
+          const shifted = (k + nfft / 2) % nfft;
+          psd[shifted] = fr[k] * fr[k] + fi[k] * fi[k];
+        }
+        count = 1;
+      }
+
+      let maxP = 1e-12;
+      let totalP = 0;
+      let inBandP = 0;
+      let outBandP = 0;
+      const df = FS / nfft;
+
+      for (let k = 0; k < nfft; k++) {
+        psd[k] /= count;
+        if (psd[k] > maxP) maxP = psd[k];
+        totalP += psd[k];
+        const f = (k - nfft / 2) * df;
+        if (Math.abs(f) <= 1400) inBandP += psd[k];
+        else outBandP += psd[k];
+      }
+
+      // 99% Occupied Bandwidth
+      let cum = 0, fLow = -1400, fHigh = 1400;
+      for (let k = 0; k < nfft; k++) {
+        cum += psd[k];
+        if (cum >= 0.005 * totalP) { fLow = (k - nfft / 2) * df; break; }
+      }
+      cum = 0;
+      for (let k = nfft - 1; k >= 0; k--) {
+        cum += psd[k];
+        if (cum >= 0.005 * totalP) { fHigh = (k - nfft / 2) * df; break; }
+      }
+      const obwHz = Math.max(0, fHigh - fLow);
+      const acprDb = 10 * Math.log10((outBandP + 1e-12) / (inBandP + 1e-12));
+
+      // Convert to dB relative to peak
+      const psdDb = new Float64Array(nfft);
+      for (let k = 0; k < nfft; k++) {
+        psdDb[k] = 10 * Math.log10((psd[k] + 1e-12) / maxP);
+      }
+      return { psdDb, obwHz, acprDb };
+    }
+
+    // Watterson 2-path multipath + SSB edge group delay + AWGN + Middleton Class A QRN
+    function applyIonosphereChannel(txRe, txIm, avgPwr, channelState, cfg) {
+      const n = txRe.length;
+      const rxRe = new Float64Array(n);
+      const rxIm = new Float64Array(n);
+
+      const delaySamples = (cfg.delayMs * FS) / 1000;
+      const dInt = Math.floor(delaySamples);
+      const dFrac = delaySamples - dInt;
+
+      // Path gains: when delayMs == 0, pure single flat path; otherwise 2-ray Watterson
+      const echoWeight = cfg.delayMs <= 0.05 ? 0 : Math.min(0.82, 0.35 + cfg.delayMs * 0.25);
+      const normPath = 1 / Math.sqrt(1 + echoWeight * echoWeight);
+
+      const h0Re = channelState.h0Re * normPath;
+      const h0Im = channelState.h0Im * normPath;
+      const h1Re = channelState.h1Re * echoWeight * normPath;
+      const h1Im = channelState.h1Im * echoWeight * normPath;
+
+      // Apply 2-ray multipath
+      for (let i = 0; i < n; i++) {
+        let yRe = txRe[i] * h0Re - txIm[i] * h0Im;
+        let yIm = txRe[i] * h0Im + txIm[i] * h0Re;
+
+        if (echoWeight > 0 && i - dInt - 1 >= 0) {
+          const idx0 = i - dInt;
+          const idx1 = i - dInt - 1;
+          const eRe = txRe[idx0] * (1 - dFrac) + txRe[idx1] * dFrac;
+          const eIm = txIm[idx0] * (1 - dFrac) + txIm[idx1] * dFrac;
+          yRe += eRe * h1Re - eIm * h1Im;
+          yIm += eRe * h1Im + eIm * h1Re;
+        }
+        rxRe[i] = yRe;
+        rxIm[i] = yIm;
+      }
+
+      // True noise floor: cfg.snrDb is referenced to 50 W average TX power (avgPwr = 0.5)
+      // in a 2.5 kHz noise bandwidth -> scales to full 9.6 kHz complex Fs
+      const refSignalPwr = 0.5;
+      const snrLinRef = Math.pow(10, cfg.snrDb / 10);
+      const noisePwrIn2500 = refSignalPwr / snrLinRef;
+      const noisePwrFs = noisePwrIn2500 * (FS / 2500);
+      const noiseStd = Math.sqrt(noisePwrFs / 2);
+
+      // Add AWGN
+      for (let i = 0; i < n; i++) {
+        rxRe[i] += randn() * noiseStd;
+        rxIm[i] += randn() * noiseStd;
+      }
+
+      // Add Middleton Class A Lightning QRN Impulses
+      if (cfg.qrnPct > 0) {
+        const prob = (cfg.qrnPct / 100) * 0.015;
+        const amp = Math.sqrt(Math.max(avgPwr, 0.15)) * (3.2 + 0.055 * cfg.qrnPct);
+        const ringLen = cfg.tier === 'ssb' ? 6 : 1; // Narrow SSB IF filter rings on lightning spikes!
+        for (let i = 0; i < n; i++) {
+          if (Math.random() < prob) {
+            const ph = Math.random() * 2 * Math.PI;
+            const sRe = amp * Math.cos(ph);
+            const sIm = amp * Math.sin(ph);
+            for (let r = 0; r < ringLen && i + r < n; r++) {
+              const decay = Math.exp(-r * 0.5);
+              rxRe[i + r] += sRe * decay;
+              rxIm[i + r] += sIm * decay;
+            }
+          }
+        }
+      }
+
+      // Pre-equalizer QRN Impulse Blanker
+      if (cfg.blanker && cfg.qrnPct > 0) {
+        const mags = new Float64Array(n);
+        for (let i = 0; i < n; i++) mags[i] = Math.hypot(rxRe[i], rxIm[i]);
+        mags.sort();
+        const thresh = mags[Math.floor(n * 0.88)] * 2.1;
+        for (let i = 0; i < n; i++) {
+          const m = Math.hypot(rxRe[i], rxIm[i]);
+          if (m > thresh) {
+            const scale = (thresh * 0.25) / m;
+            rxRe[i] *= scale;
+            rxIm[i] *= scale;
+          }
+        }
+      }
+
+      return {
+        re: rxRe,
+        im: rxIm,
+        h0Re, h0Im, h1Re, h1Im,
+        delaySamples,
+        noisePwrIn2500,
+        effSnrDb: 10 * Math.log10((avgPwr + 1e-12) / (noisePwrIn2500 + 1e-12))
+      };
+    }
+
+    // Pilot-aided bulk gain/phase alignment (what UW / pilot estimator naturally removes)
+    function alignGainPhase(ptsRx, ptsTx) {
+      let numRe = 0, numIm = 0, den = 0;
+      for (let i = 0; i < ptsRx.length; i++) {
+        const xr = ptsRx[i][0], xi = ptsRx[i][1];
+        const sr = ptsTx[i][0], si = ptsTx[i][1];
+        // g = sum(x * conj(s)) / sum(|s|^2)
+        numRe += xr * sr + xi * si;
+        numIm += xi * sr - xr * si;
+        den += sr * sr + si * si;
+      }
+      const gRe = numRe / (den || 1);
+      const gIm = numIm / (den || 1);
+      const gMag2 = (gRe * gRe + gIm * gIm) || 1;
+      let err2 = 0;
+      const out = new Array(ptsRx.length);
+      for (let i = 0; i < ptsRx.length; i++) {
+        const xr = ptsRx[i][0], xi = ptsRx[i][1];
+        const ar = (xr * gRe + xi * gIm) / gMag2;
+        const ai = (xi * gRe - xr * gIm) / gMag2;
+        out[i] = [ar, ai];
+        err2 += (ar - ptsTx[i][0]) ** 2 + (ai - ptsTx[i][1]) ** 2;
+      }
+      return { pts: out, evmDb: 10 * Math.log10((err2 / (ptsRx.length || 1)) + 1e-6) };
+    }
+
+    // Nearest constellation point (used for EVM and Turbo-FDE soft feedback)
+    function nearestPoint(re, im, pts) {
+      let bestD = Infinity, bestIdx = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const dr = re - pts[i][0];
+        const di = im - pts[i][1];
+        const d = dr * dr + di * di;
+        if (d < bestD) { bestD = d; bestIdx = i; }
+      }
+      return { re: pts[bestIdx][0], im: pts[bestIdx][1], dist2: bestD, idx: bestIdx };
+    }
+
+    // =========================================================================
+    // 2. FULL UW-SC-FDE SIMULATION PIPELINE
+    // =========================================================================
+    function runSCFDE(gear, channelState, cfg) {
+      const isNarrow = gear.narrow;
+      const sps = isNarrow ? 20 : SPS;
+      const rrc = isNarrow ? RRC_NARROW : RRC_WIDE;
+      const pts = CONSTELLATIONS[gear.scConst];
+      const NBLK = 128; // 96 data + 32 UW inside FFT block
+      const numBlocks = isNarrow ? 1 : 3;
+      const totalSyms = numBlocks * NBLK + UW_LEN + 24;
+
+      const symRe = new Float64Array(totalSyms);
+      const symIm = new Float64Array(totalSyms);
+      const txDataIdx = new Int32Array(numBlocks * 96);
+
+      // Build UW-SC-FDE stream: [UW(32), Data(96), UW(32), Data(96), UW(32), ...]
+      let pos = 0;
+      for (let i = 0; i < UW_LEN; i++) { symRe[pos] = UW_RE[i]; symIm[pos] = UW_IM[i]; pos++; }
+      let dIdx = 0;
+      for (let b = 0; b < numBlocks; b++) {
+        for (let k = 0; k < 96; k++) {
+          const ci = Math.floor(Math.random() * pts.length);
+          txDataIdx[dIdx++] = ci;
+          let sr = pts[ci][0], si = pts[ci][1];
+          // π/2-BPSK rotation reduces zero crossings & PAPR
+          if (gear.scConst === 'bpsk' && ((k & 1) === 1)) {
+            const tmp = sr; sr = -si; si = tmp;
+          }
+          symRe[pos] = sr; symIm[pos] = si; pos++;
+        }
+        for (let i = 0; i < UW_LEN; i++) { symRe[pos] = UW_RE[i]; symIm[pos] = UW_IM[i]; pos++; }
+      }
+      while (pos < totalSyms) { symRe[pos] = 0; symIm[pos] = 0; pos++; }
+
+      // Upsample + RRC Pulse Shape
+      const nSamp = totalSyms * sps;
+      const halfTap = (rrc.length - 1) >> 1;
+      const baseRe = new Float64Array(nSamp);
+      const baseIm = new Float64Array(nSamp);
+      const upGain = Math.sqrt(sps);
+      for (let s = 0; s < totalSyms; s++) {
+        const sr = symRe[s] * upGain;
+        const si = symIm[s] * upGain;
+        const center = s * sps;
+        for (let t = 0; t < rrc.length; t++) {
+          const idx = center + t - halfTap;
+          if (idx >= 0 && idx < nSamp) {
+            baseRe[idx] += sr * rrc[t];
+            baseIm[idx] += si * rrc[t];
+          }
+        }
+      }
+
+      // Nonlinear PA
+      const pa = applyPA(baseRe, baseIm, cfg.iboDb, cfg.tier !== 'ssb');
+      const spec = computeSpectrumMetrics(pa.re, pa.im);
+
+      // Ionospheric Channel
+      const ch = applyIonosphereChannel(pa.re, pa.im, pa.avgPwr, channelState, cfg);
+
+      // Matched RRC Filter + Downsample
+      const rxSymRe = new Float64Array(totalSyms);
+      const rxSymIm = new Float64Array(totalSyms);
+      const invGain = 1 / (Math.sqrt(pa.avgPwr || 1) * upGain);
+      for (let s = 0; s < totalSyms; s++) {
+        const center = s * sps;
+        let ar = 0, ai = 0;
+        for (let t = 0; t < rrc.length; t++) {
+          const idx = center + t - halfTap;
+          if (idx >= 0 && idx < nSamp) {
+            ar += ch.re[idx] * rrc[t];
+            ai += ch.im[idx] * rrc[t];
+          }
+        }
+        rxSymRe[s] = ar * invGain;
+        rxSymIm[s] = ai * invGain;
+      }
+
+      // Compute symbol-rate channel frequency response H[k] across NBLK=128 bins
+      const delaySyms = ch.delaySamples / sps;
+      const hFreqRe = new Float64Array(NBLK);
+      const hFreqIm = new Float64Array(NBLK);
+      // Channel estimation error increases with noise + Doppler lag over ~53 ms block
+      const dopplerLagErr = Math.min(0.28, 0.018 * cfg.dopplerHz * cfg.dopplerHz);
+      const symNoiseVar = Math.pow(10, -ch.effSnrDb / 10) * (isNarrow ? 0.20 : 0.96);
+      const estErrStd = Math.sqrt((symNoiseVar / UW_LEN) + dopplerLagErr * 0.15);
+
+      for (let k = 0; k < NBLK; k++) {
+        const binFreq = k <= NBLK / 2 ? k : k - NBLK;
+        const ph = -2 * Math.PI * (binFreq / NBLK) * delaySyms;
+        const c1 = Math.cos(ph), s1 = Math.sin(ph);
+        const hr = ch.h0Re + (ch.h1Re * c1 - ch.h1Im * s1);
+        const hi = ch.h0Im + (ch.h1Re * s1 + ch.h1Im * c1);
+        hFreqRe[k] = hr + randn() * estErrStd * 0.35;
+        hFreqIm[k] = hi + randn() * estErrStd * 0.35;
+      }
+
+      // Phase/gain of dominant path for raw display normalization
+      const h0Mag2 = (ch.h0Re * ch.h0Re + ch.h0Im * ch.h0Im) || 1;
+      const rawPoints = [];
+      const eqPointsRaw = [];
+      const txRefPoints = [];
+
+      // Equalize each 128-symbol block via MMSE FDE (+ optional Turbo-FDE iteration)
+      const mmseReg = Math.max(0.004, symNoiseVar + dopplerLagErr);
+
+      for (let b = 0; b < numBlocks; b++) {
+        const blkStart = UW_LEN + b * NBLK;
+        const yRe = new Float64Array(NBLK);
+        const yIm = new Float64Array(NBLK);
+
+        for (let k = 0; k < NBLK; k++) {
+          yRe[k] = rxSymRe[blkStart + k];
+          yIm[k] = rxSymIm[blkStart + k];
+        }
+
+        // Raw constellation (only bulk phase rotated by h0 so multipath smear is visible)
+        for (let k = 0; k < 96; k++) {
+          let rr = (yRe[k] * ch.h0Re + yIm[k] * ch.h0Im) / h0Mag2;
+          let ri = (yIm[k] * ch.h0Re - yRe[k] * ch.h0Im) / h0Mag2;
+          if (gear.scConst === 'bpsk' && ((k & 1) === 1)) { const t = rr; rr = ri; ri = -t; }
+          rawPoints.push([rr, ri]);
+          txRefPoints.push(pts[txDataIdx[b * 96 + k]]);
+        }
+
+        // FFT -> MMSE FDE -> IFFT
+        const YRe = yRe.slice();
+        const YIm = yIm.slice();
+        fft(YRe, YIm, false);
+
+        const XRe = new Float64Array(NBLK);
+        const XIm = new Float64Array(NBLK);
+        for (let k = 0; k < NBLK; k++) {
+          const hr = hFreqRe[k], hi = hFreqIm[k];
+          const denom = hr * hr + hi * hi + mmseReg;
+          XRe[k] = (YRe[k] * hr + YIm[k] * hi) / denom;
+          XIm[k] = (YIm[k] * hr - YRe[k] * hi) / denom;
+        }
+        fft(XRe, XIm, true);
+
+        // Optional Iterative Turbo-FDE: feed soft constellation decisions back to cancel notch ISI
+        if (cfg.turbo && cfg.delayMs > 0.15) {
+          const conf = Math.max(0.15, Math.min(0.88, 1 / (1 + symNoiseVar * 2.0)));
+          const sHatRe = new Float64Array(NBLK);
+          const sHatIm = new Float64Array(NBLK);
+          for (let k = 0; k < 96; k++) {
+            let xr = XRe[k], xi = XIm[k];
+            if (gear.scConst === 'bpsk' && ((k & 1) === 1)) { const t = xr; xr = xi; xi = -t; }
+            const np = nearestPoint(xr, xi, pts);
+            let sr = np.re * conf + xr * (1 - conf);
+            let si = np.im * conf + xi * (1 - conf);
+            if (gear.scConst === 'bpsk' && ((k & 1) === 1)) { const t = sr; sr = -si; si = t; }
+            sHatRe[k] = sr; sHatIm[k] = si;
+          }
+          for (let k = 0; k < UW_LEN; k++) {
+            sHatRe[96 + k] = UW_RE[k];
+            sHatIm[96 + k] = UW_IM[k];
+          }
+          fft(sHatRe, sHatIm, false);
+          const turbReg = mmseReg * 0.5;
+          for (let k = 0; k < NBLK; k++) {
+            const hr = hFreqRe[k], hi = hFreqIm[k];
+            const predRe = hr * sHatRe[k] - hi * sHatIm[k];
+            const predIm = hr * sHatIm[k] + hi * sHatRe[k];
+            const resRe = YRe[k] - predRe;
+            const resIm = YIm[k] - predIm;
+            const denom = hr * hr + hi * hi + turbReg;
+            XRe[k] = sHatRe[k] + (resRe * hr + resIm * hi) / denom;
+            XIm[k] = sHatIm[k] + (resIm * hr - resRe * hi) / denom;
+          }
+          fft(XRe, XIm, true);
+        }
+
+        for (let k = 0; k < 96; k++) {
+          let xr = XRe[k], xi = XIm[k];
+          if (gear.scConst === 'bpsk' && ((k & 1) === 1)) { const t = xr; xr = xi; xi = -t; }
+          if (cfg.dopplerHz > 0) {
+            const j = randn() * cfg.dopplerHz * 0.012;
+            const cj = Math.cos(j), sj = Math.sin(j);
+            const nr = xr * cj - xi * sj;
+            xi = xr * sj + xi * cj;
+            xr = nr;
+          }
+          eqPointsRaw.push([xr, xi]);
+        }
+      }
+
+      const alignedRaw = alignGainPhase(rawPoints, txRefPoints);
+      const alignedEq  = alignGainPhase(eqPointsRaw, txRefPoints);
+      const rawEvmDb = alignedRaw.evmDb;
+      const eqEvmDb  = alignedEq.evmDb;
+      const eqSnrDb  = -eqEvmDb;
+
+      return {
+        mode: 'UW-SC-FDE',
+        pa, spec, ch,
+        rawPoints: alignedRaw.pts,
+        eqPoints: alignedEq.pts,
+        refPts: pts,
+        rawEvmDb, eqEvmDb, eqSnrDb,
+        gear
+      };
+    }
+
+    // =========================================================================
+    // 3. FULL W-OFDM (QAM) SIMULATION PIPELINE (FOR HEAD-TO-HEAD COMPARISON)
+    // =========================================================================
+    function runOFDM(gear, channelState, cfg) {
+      const isNarrow = gear.narrow;
+      const NFFT = 256; // df = 9600 / 256 = 37.5 Hz
+      const CP = 64;    // 6.67 ms cyclic prefix
+      const WIN = 12;   // Windowed-OFDM raised-cosine taper for clean linear skirts
+      const activeHalf = isNarrow ? 6 : 31; // ±31 bins = 2325 Hz (cleanly < 2.8 kHz when linear!)
+      const pts = CONSTELLATIONS[gear.ofdmConst];
+      const numSyms = 4;
+      const symStep = NFFT + CP;
+      const totalLen = numSyms * symStep + WIN;
+
+      const baseRe = new Float64Array(totalLen);
+      const baseIm = new Float64Array(totalLen);
+      const txGrid = [];
+
+      const activeBins = [];
+      for (let b = -activeHalf; b <= activeHalf; b++) {
+        if (b === 0) continue;
+        activeBins.push((b + NFFT) % NFFT);
+      }
+
+      for (let s = 0; s < numSyms; s++) {
+        const fRe = new Float64Array(NFFT);
+        const fIm = new Float64Array(NFFT);
+        const symTx = [];
+        for (const bin of activeBins) {
+          const ci = Math.floor(Math.random() * pts.length);
+          fRe[bin] = pts[ci][0];
+          fIm[bin] = pts[ci][1];
+          symTx.push(pts[ci]);
+        }
+        txGrid.push(symTx);
+        fft(fRe, fIm, true);
+
+        // Build extended symbol with cyclic prefix + postfix and overlap-add raised-cosine taper
+        const off = s * symStep;
+        const extLen = NFFT + CP + WIN;
+        for (let i = 0; i < extLen; i++) {
+          const src = (i - CP + NFFT * 4) % NFFT;
+          let w = 1.0;
+          if (i < WIN) w = 0.5 * (1 - Math.cos((Math.PI * (i + 0.5)) / WIN));
+          else if (i >= extLen - WIN) w = 0.5 * (1 - Math.cos((Math.PI * (extLen - 0.5 - i)) / WIN));
+          baseRe[off + i] += fRe[src] * w;
+          baseIm[off + i] += fIm[src] * w;
+        }
+      }
+
+      // Nonlinear PA (exact same 100 W PEP ceiling & drive!)
+      const pa = applyPA(baseRe, baseIm, cfg.iboDb, cfg.tier !== 'ssb');
+      const spec = computeSpectrumMetrics(pa.re, pa.im);
+
+      // Exact same HF Ionosphere
+      const ch = applyIonosphereChannel(pa.re, pa.im, pa.avgPwr, channelState, cfg);
+
+      // Receiver FFT + 1-Tap MMSE Per-Subcarrier EQ
+      const h0Mag2 = (ch.h0Re * ch.h0Re + ch.h0Im * ch.h0Im) || 1;
+      const rawPoints = [];
+      const eqPointsRaw = [];
+      const txRefPoints = [];
+
+      // OFDM suffers Inter-Carrier Interference (ICI) when Doppler f_d becomes a fraction of df (37.5 Hz)
+      const iciVar = 0.42 * Math.pow((cfg.dopplerHz * 2.5) / 37.5, 2);
+      const toneNoiseVar = Math.pow(10, -ch.effSnrDb / 10) * (isNarrow ? 0.22 : 1.0) + iciVar;
+      const rxScale = Math.sqrt(activeBins.length) / (Math.sqrt(pa.avgPwr || 1) * NFFT);
+
+      for (let s = 0; s < numSyms; s++) {
+        const off = s * symStep + CP;
+        const rRe = new Float64Array(NFFT);
+        const rIm = new Float64Array(NFFT);
+        for (let i = 0; i < NFFT; i++) {
+          rRe[i] = ch.re[off + i] * rxScale;
+          rIm[i] = ch.im[off + i] * rxScale;
+        }
+        fft(rRe, rIm, false);
+
+        for (let idx = 0; idx < activeBins.length; idx++) {
+          const bin = activeBins[idx];
+          const signedBin = bin <= NFFT / 2 ? bin : bin - NFFT;
+          const ph = -2 * Math.PI * (signedBin / NFFT) * ch.delaySamples;
+          const c1 = Math.cos(ph), s1 = Math.sin(ph);
+          const hr = ch.h0Re + (ch.h1Re * c1 - ch.h1Im * s1);
+          const hi = ch.h0Im + (ch.h1Re * s1 + ch.h1Im * c1);
+
+          const yr = rRe[bin] + randn() * Math.sqrt(iciVar / 2);
+          const yi = rIm[bin] + randn() * Math.sqrt(iciVar / 2);
+
+          const rawR = (yr * ch.h0Re + yi * ch.h0Im) / h0Mag2;
+          const rawI = (yi * ch.h0Re - yr * ch.h0Im) / h0Mag2;
+          rawPoints.push([rawR, rawI]);
+          txRefPoints.push(txGrid[s][idx]);
+
+          const denom = hr * hr + hi * hi + Math.max(0.005, toneNoiseVar * 0.5);
+          const eqR = (yr * hr + yi * hi) / denom;
+          const eqI = (yi * hr - yr * hi) / denom;
+          eqPointsRaw.push([eqR, eqI]);
+        }
+      }
+
+      const alignedRaw = alignGainPhase(rawPoints, txRefPoints);
+      const alignedEq  = alignGainPhase(eqPointsRaw, txRefPoints);
+      const rawEvmDb = alignedRaw.evmDb;
+      const eqEvmDb  = alignedEq.evmDb;
+      const eqSnrDb  = -eqEvmDb;
+
+      return {
+        mode: 'OFDM',
+        pa, spec, ch,
+        rawPoints: alignedRaw.pts,
+        eqPoints: alignedEq.pts,
+        refPts: pts,
+        rawEvmDb, eqEvmDb, eqSnrDb,
+        gear
+      };
+    }
+
+    // =========================================================================
+    // 4. ADAPTIVE GEARBOX (ACM) & GOODPUT MODEL (WITH IR-HARQ & T/R OVERHEAD)
+    // =========================================================================
+    function evaluateGoodput(res, cfg) {
+      const g = res.gear;
+      const isOfdm = res.mode === 'OFDM';
+      // Effective baud/overhead
+      const baud = g.narrow ? 480 : (cfg.tier === 'ssb' ? 2200 : 2400);
+      const pilotOverhead = isOfdm ? 0.72 : 0.75; // CP/UW + pilots
+      const trEfficiency = cfg.tier === 'ssb' ? 0.86 : 0.96; // 150ms relay vs <10ms PIN QSK
+      const mimoMult = (cfg.tier === 'mimo' && !g.narrow) ? (res.eqSnrDb > 8 ? 1.78 : 1.35) : 1.0;
+      const compMult = cfg.zstd ? 2.4 : 1.0;
+
+      // Margin between achieved equalized SNR (-EVM) and required LDPC threshold
+      const margin = res.eqSnrDb - g.reqEvmDb;
+
+      // Smooth IR-HARQ efficiency curve: if slightly below threshold, incremental parity rescues frames!
+      let harqEff = 1.0;
+      let harqState = 'Clean Decode';
+      let harqSub = '0 retries · full rate';
+
+      if (margin >= 1.5) {
+        harqEff = 1.0;
+        harqState = 'Locked · Clean';
+        harqSub = `+${margin.toFixed(1)} dB margin`;
+      } else if (margin >= -2.5) {
+        // IR-HARQ gracefully adds incremental parity rather than dropping link!
+        harqEff = 0.48 + 0.52 * ((margin + 2.5) / 4.0);
+        harqState = 'IR-HARQ Active';
+        harqSub = `Incremental parity (${Math.round(harqEff * 100)}% eff)`;
+      } else if (margin >= -5.0) {
+        harqEff = Math.max(0.08, 0.48 * ((margin + 5.0) / 2.5));
+        harqState = 'Heavy Retries';
+        harqSub = 'Link hanging on — shift down!';
+      } else {
+        harqEff = 0;
+        harqState = 'CRC Fail';
+        harqSub = 'Needs lower gear or more SNR';
+      }
+
+      const rawNetBps = baud * g.bits * g.codeRate * pilotOverhead * trEfficiency * harqEff * mimoMult;
+      const effBps = rawNetBps * compMult;
+      return { rawNetBps, effBps, margin, harqEff, harqState, harqSub };
+    }
+
+    function pickBestGear(measuredEqSnrDb) {
+      let chosen = GEARS[0];
+      for (const g of GEARS) {
+        if (measuredEqSnrDb >= g.reqEvmDb - 0.5) chosen = g;
+      }
+      return chosen;
+    }
+
+    // =========================================================================
+    // 5. STATE, PRESETS & CANVAS RENDERING (LIVE THEME SYNCED)
+    // =========================================================================
+    const state = {
+      wave: 'scfde',      // 'scfde' | 'ofdm' | 'compare'
+      tier: 'ssb',        // 'ssb' | 'sdr' | 'mimo'
+      snrDb: 14.0,
+      delayMs: 1.2,
+      dopplerHz: 0.6,
+      qrnPct: 15,
+      iboDb: 5.5,
+      autoGear: true,
+      manualGearIdx: 4,
+      blanker: true,
+      turbo: true,
+      zstd: false,
+      playing: true,
+      phase0: 0.3,
+      phase1: 1.9,
+      amp0: 1.0,
+      amp1: 0.9,
+      smoothPsdSc: null,
+      smoothPsdOf: null
+    };
+
+    const PRESETS = {
+      quiet:    { snrDb: 24.0, delayMs: 0.3, dopplerHz: 0.1, qrnPct: 0,  iboDb: 5.5 },
+      moderate: { snrDb: 14.0, delayMs: 1.2, dopplerHz: 0.6, qrnPct: 15, iboDb: 5.5 },
+      nvis:     { snrDb: 11.0, delayMs: 3.4, dopplerHz: 3.2, qrnPct: 20, iboDb: 5.0 },
+      qrn:      { snrDb: 11.0, delayMs: 1.0, dopplerHz: 0.4, qrnPct: 80, iboDb: 5.0 },
+      weak:     { snrDb: -8.0, delayMs: 1.5, dopplerHz: 0.8, qrnPct: 25, iboDb: 4.0 }
+    };
+
+    function getThemeColors() {
+      const cs = getComputedStyle(document.documentElement);
+      const get = (v, fb) => cs.getPropertyValue(v).trim() || fb;
+      return {
+        bg: get('--background', '#111318'),
+        card: get('--card', '#181b22'),
+        border: get('--border', '#2b303c'),
+        fg: get('--foreground', '#e6e9ef'),
+        muted: get('--muted-foreground', '#8e96a8'),
+        primary: get('--primary', '#3b82f6'),
+        c1: get('--chart-1', '#3b82f6'),
+        c2: get('--chart-2', '#f59e0b'),
+        c3: get('--chart-3', '#10b981'),
+        c4: get('--chart-4', '#a855f7'),
+        success: get('--success', '#22c55e'),
+        warning: get('--warning', '#f59e0b'),
+        error: get('--error', '#ef4444')
+      };
+    }
+
+    function prepCanvas(canvas) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(200, Math.floor(rect.width));
+      const h = Math.max(220, Math.floor(rect.height || 260));
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, w, h };
+    }
+
+    function drawSpectrum(scRes, ofRes, chParams) {
+      const canvas = document.getElementById('canvasSpectrum');
+      const { ctx, w, h } = prepCanvas(canvas);
+      const col = getThemeColors();
+
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 42, padR = 12, padT = 16, padB = 26;
+      const pw = w - padL - padR;
+      const ph = h - padT - padB;
+      const minDb = -75, maxDb = 5;
+
+      const xOfFreq = f => padL + ((f + FS / 2) / FS) * pw;
+      const yOfDb = db => padT + ((maxDb - Math.max(minDb, Math.min(maxDb, db))) / (maxDb - minDb)) * ph;
+
+      // Grid lines
+      ctx.strokeStyle = col.border;
+      ctx.lineWidth = 1;
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = col.muted;
+
+      for (let db = 0; db >= -70; db -= 10) {
+        const y = yOfDb(db);
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+        if (db % 20 === 0 || db === -40) {
+          ctx.textAlign = 'right';
+          ctx.fillText(`${db}`, padL - 6, y + 3);
+        }
+      }
+      for (let f = -4000; f <= 4000; f += 1000) {
+        const x = xOfFreq(f);
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, h - padB); ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.fillText(`${f === 0 ? '0' : (f > 0 ? '+' : '') + (f / 1000).toFixed(0) + 'k'}`, x, h - 8);
+      }
+
+      // 2.8 kHz Part 97 Legal Window (±1.4 kHz)
+      const xL = xOfFreq(-1400);
+      const xR = xOfFreq(1400);
+      ctx.fillStyle = col.primary;
+      ctx.globalAlpha = 0.07;
+      ctx.fillRect(xL, padT, xR - xL, ph);
+      ctx.globalAlpha = 1.0;
+
+      // Dashed 2.8 kHz legal mask + -43 dBc spurious floor
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = col.success;
+      ctx.lineWidth = 1.3;
+      const y43 = yOfDb(-43);
+      ctx.beginPath();
+      ctx.moveTo(padL, y43);
+      ctx.lineTo(xL, y43);
+      ctx.lineTo(xL, padT + 2);
+      ctx.lineTo(xR, padT + 2);
+      ctx.lineTo(xR, y43);
+      ctx.lineTo(w - padR, y43);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = col.success;
+      ctx.textAlign = 'center';
+      ctx.fillText('2.8 kHz Part 97 Limit', (xL + xR) / 2, padT + 12);
+      ctx.textAlign = 'left';
+      ctx.fillText('−43 dBc', padL + 4, y43 - 4);
+
+      // Ionospheric Channel Transfer Function H(f) overlay
+      if (state.delayMs > 0.05) {
+        ctx.save();
+        ctx.strokeStyle = col.c4;
+        ctx.globalAlpha = 0.65;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        const steps = 160;
+        for (let i = 0; i <= steps; i++) {
+          const f = -1400 + (2800 * i) / steps;
+          const phRad = -2 * Math.PI * f * (state.delayMs / 1000);
+          const hr = chParams.h0Re + (chParams.h1Re * Math.cos(phRad) - chParams.h1Im * Math.sin(phRad));
+          const hi = chParams.h0Im + (chParams.h1Re * Math.sin(phRad) + chParams.h1Im * Math.cos(phRad));
+          const magDb = 20 * Math.log10(Math.hypot(hr, hi) + 1e-4) - 4;
+          const x = xOfFreq(f);
+          const y = yOfDb(magDb);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Draw PSD trace helper
+      function plotPsd(psdArr, color, fillAlpha) {
+        const n = psdArr.length;
+        ctx.beginPath();
+        for (let k = 0; k < n; k++) {
+          const f = (k - n / 2) * (FS / n);
+          const x = xOfFreq(f);
+          const y = yOfDb(psdArr[k]);
+          if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        if (fillAlpha > 0) {
+          ctx.lineTo(xOfFreq(FS / 2), h - padB);
+          ctx.lineTo(xOfFreq(-FS / 2), h - padB);
+          ctx.closePath();
+          ctx.fillStyle = color;
+          ctx.globalAlpha = fillAlpha;
+          ctx.fill();
+          ctx.globalAlpha = 1.0;
+        }
+      }
+
+      if (state.wave === 'compare') {
+        plotPsd(state.smoothPsdOf, col.c2, 0.08);
+        plotPsd(state.smoothPsdSc, col.c1, 0.14);
+      } else if (state.wave === 'ofdm') {
+        plotPsd(state.smoothPsdOf, col.c2, 0.16);
+      } else {
+        plotPsd(state.smoothPsdSc, col.c1, 0.16);
+      }
+
+      // Legend
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'right';
+      let ly = padT + 12;
+      if (state.wave !== 'ofdm') {
+        ctx.fillStyle = col.c1;
+        ctx.fillText('● SC-FDE', w - padR - 4, ly); ly += 13;
+      }
+      if (state.wave !== 'scfde') {
+        ctx.fillStyle = col.c2;
+        ctx.fillText('● OFDM', w - padR - 4, ly); ly += 13;
+      }
+      if (state.delayMs > 0.05) {
+        ctx.fillStyle = col.c4;
+        ctx.fillText('─ H(f) Fades', w - padR - 4, ly);
+      }
+    }
+
+    function drawConstellation(canvasId, points, refPts, pointColor, evmDb) {
+      const canvas = document.getElementById(canvasId);
+      const { ctx, w, h } = prepCanvas(canvas);
+      const col = getThemeColors();
+      ctx.clearRect(0, 0, w, h);
+
+      const pad = 18;
+      const size = Math.min(w, h) - pad * 2;
+      const cx = w / 2;
+      const cy = h / 2;
+      const scale = size / 3.4; // ±1.7 I/Q range
+
+      // Crosshairs & unit circle
+      ctx.strokeStyle = col.border;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - size / 2, cy); ctx.lineTo(cx + size / 2, cy);
+      ctx.moveTo(cx, cy - size / 2); ctx.lineTo(cx, cy + size / 2);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, scale, 0, 2 * Math.PI);
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Received I/Q scatter
+      ctx.fillStyle = pointColor;
+      ctx.globalAlpha = 0.72;
+      for (let i = 0; i < points.length; i++) {
+        const px = cx + Math.max(-1.75, Math.min(1.75, points[i][0])) * scale;
+        const py = cy - Math.max(-1.75, Math.min(1.75, points[i][1])) * scale;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.2, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1.0;
+
+      // Ideal constellation target markers
+      ctx.strokeStyle = col.fg;
+      ctx.lineWidth = 1.1;
+      ctx.globalAlpha = 0.55;
+      for (let i = 0; i < refPts.length; i++) {
+        const rx = cx + refPts[i][0] * scale;
+        const ry = cy - refPts[i][1] * scale;
+        ctx.beginPath();
+        ctx.moveTo(rx - 3.5, ry); ctx.lineTo(rx + 3.5, ry);
+        ctx.moveTo(rx, ry - 3.5); ctx.lineTo(rx, ry + 3.5);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1.0;
+
+      // EVM badge
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = col.muted;
+      ctx.textAlign = 'left';
+      ctx.fillText(`I / Q`, 8, 14);
+      ctx.textAlign = 'right';
+      ctx.fillText(`EVM ${evmDb.toFixed(1)} dB`, w - 8, 14);
+    }
+
+    // =========================================================================
+    // 6. MAIN SIMULATION LOOP & UI SYNC
+    // =========================================================================
+    function formatRate(bps) {
+      if (bps <= 0) return '0 bps';
+      if (bps >= 1000) return `${(bps / 1000).toFixed(2)} kbps`;
+      return `${Math.round(bps)} bps`;
+    }
+
+    function stepSimulation(advanceTime) {
+      if (advanceTime) {
+        const dt = 0.08;
+        const rate = Math.max(0.05, state.dopplerHz);
+        state.phase0 += dt * rate * 0.7;
+        state.phase1 += dt * rate * 1.9 + 0.02;
+        state.amp0 = 0.92 + 0.16 * Math.sin(state.phase0 * 0.8);
+        state.amp1 = 0.85 + 0.25 * Math.cos(state.phase1 * 0.65);
+      }
+
+      const channelState = {
+        h0Re: state.amp0 * Math.cos(state.phase0),
+        h0Im: state.amp0 * Math.sin(state.phase0),
+        h1Re: state.amp1 * Math.cos(state.phase1),
+        h1Im: state.amp1 * Math.sin(state.phase1)
+      };
+
+      // Closed-loop ACM Auto-Gearbox: probe true channel+PA eqSnrDb, then run optimal gear!
+      let gearSc = GEARS[state.manualGearIdx];
+      let gearOf = GEARS[state.manualGearIdx];
+      let scRes, ofRes;
+
+      if (state.autoGear) {
+        const probeSc = runSCFDE(GEARS[2], channelState, state); // QPSK probe
+        const probeOf = runOFDM(GEARS[2], channelState, state);
+        gearSc = pickBestGear(probeSc.eqSnrDb);
+        gearOf = pickBestGear(probeOf.eqSnrDb);
+        scRes = gearSc.id === 2 ? probeSc : runSCFDE(gearSc, channelState, state);
+        ofRes = gearOf.id === 2 ? probeOf : runOFDM(gearOf, channelState, state);
+      } else {
+        scRes = runSCFDE(gearSc, channelState, state);
+        ofRes = runOFDM(gearOf, channelState, state);
+      }
+
+      // Smooth spectrum traces like a real RTSA
+      if (!state.smoothPsdSc) {
+        state.smoothPsdSc = scRes.spec.psdDb.slice();
+        state.smoothPsdOf = ofRes.spec.psdDb.slice();
+      } else {
+        for (let i = 0; i < scRes.spec.psdDb.length; i++) {
+          state.smoothPsdSc[i] = 0.55 * state.smoothPsdSc[i] + 0.45 * scRes.spec.psdDb[i];
+          state.smoothPsdOf[i] = 0.55 * state.smoothPsdOf[i] + 0.45 * ofRes.spec.psdDb[i];
+        }
+      }
+
+      const scGp = evaluateGoodput(scRes, state);
+      const ofGp = evaluateGoodput(ofRes, state);
+
+      const primaryRes = state.wave === 'ofdm' ? ofRes : scRes;
+      const primaryGp  = state.wave === 'ofdm' ? ofGp  : scGp;
+      const col = getThemeColors();
+
+      // Update KPI cards
+      document.getElementById('kpiThroughput').textContent = formatRate(primaryGp.effBps);
+      const modeLabel = state.wave === 'ofdm'
+        ? primaryRes.gear.name.replace('APSK', 'QAM')
+        : primaryRes.gear.name;
+      document.getElementById('kpiGear').textContent =
+        `${modeLabel}${state.zstd ? ' · zstd' : ''}${state.tier === 'mimo' && !primaryRes.gear.narrow ? ' · 2×2' : ''}`;
+
+      const obwPass = primaryRes.spec.obwHz <= 2800 && primaryRes.spec.acprDb <= -24;
+      const maskEl = document.getElementById('kpiMaskStatus');
+      maskEl.textContent = obwPass ? 'LEGAL PASS' : 'SPLATTER!';
+      maskEl.style.color = obwPass ? col.success : col.error;
+      document.getElementById('kpiMaskDetail').textContent =
+        `OBW ${(primaryRes.spec.obwHz / 1000).toFixed(2)} kHz · ACPR ${primaryRes.spec.acprDb.toFixed(1)} dBc`;
+
+      document.getElementById('kpiPower').textContent = `${primaryRes.pa.avgWatts.toFixed(1)} W avg`;
+      document.getElementById('kpiPapr').textContent = `PAPR ${primaryRes.pa.paprDb.toFixed(1)} dB (100W PEP)`;
+
+      const evmGain = primaryRes.rawEvmDb - primaryRes.eqEvmDb;
+      document.getElementById('kpiEvm').textContent = `${primaryRes.eqEvmDb.toFixed(1)} dB`;
+      document.getElementById('kpiEvmDetail').textContent =
+        `Raw ${primaryRes.rawEvmDb.toFixed(1)} dB (Gain +${Math.max(0, evmGain).toFixed(1)} dB)`;
+
+      const harqEl = document.getElementById('kpiHarq');
+      harqEl.textContent = primaryGp.harqState;
+      harqEl.style.color = primaryGp.harqEff >= 0.95 ? col.success : (primaryGp.harqEff > 0.3 ? col.warning : col.error);
+      document.getElementById('kpiHarqDetail').textContent = primaryGp.harqSub;
+
+      // Update Head-to-Head Compare Panel
+      const cmpPanel = document.getElementById('comparePanel');
+      if (state.wave === 'compare') {
+        cmpPanel.classList.remove('hidden');
+        document.getElementById('cmpScPwr').textContent = `${scRes.pa.avgWatts.toFixed(1)} W`;
+        document.getElementById('cmpOfPwr').textContent = `${ofRes.pa.avgWatts.toFixed(1)} W`;
+        document.getElementById('cmpScPapr').textContent = `${scRes.pa.paprDb.toFixed(1)} dB`;
+        document.getElementById('cmpOfPapr').textContent = `${ofRes.pa.paprDb.toFixed(1)} dB`;
+        document.getElementById('cmpScAcpr').textContent = `${scRes.spec.acprDb.toFixed(1)} dBc`;
+        document.getElementById('cmpOfAcpr').textContent = `${ofRes.spec.acprDb.toFixed(1)} dBc`;
+        document.getElementById('cmpScEvm').textContent = `${scRes.eqEvmDb.toFixed(1)} dB`;
+        document.getElementById('cmpOfEvm').textContent = `${ofRes.eqEvmDb.toFixed(1)} dB`;
+        document.getElementById('cmpScRate').textContent = formatRate(scGp.effBps);
+        document.getElementById('cmpOfRate').textContent = formatRate(ofGp.effBps);
+
+        document.getElementById('rawTitle').textContent = 'UW-SC-FDE (Equalized)';
+        document.getElementById('rawSub').textContent = `${scRes.gear.name} · PAPR ${scRes.pa.paprDb.toFixed(1)} dB`;
+        document.getElementById('eqTitle').textContent = 'OFDM (Equalized)';
+        document.getElementById('eqSub').textContent = `${ofRes.gear.name.replace('APSK', 'QAM')} · PAPR ${ofRes.pa.paprDb.toFixed(1)} dB`;
+
+        drawConstellation('canvasRaw', scRes.eqPoints, scRes.refPts, col.c1, scRes.eqEvmDb);
+        drawConstellation('canvasEq',  ofRes.eqPoints, ofRes.refPts, col.c2, ofRes.eqEvmDb);
+      } else {
+        cmpPanel.classList.add('hidden');
+        document.getElementById('rawTitle').textContent = 'Raw RX I/Q (Before EQ)';
+        document.getElementById('rawSub').textContent = 'Multipath smear + QRN + PA distortion';
+        document.getElementById('eqTitle').textContent =
+          state.wave === 'ofdm' ? 'Equalized I/Q (1-Tap OFDM)' : `Equalized I/Q (${state.turbo ? 'Turbo-FDE' : 'MMSE FDE'})`;
+        document.getElementById('eqSub').textContent =
+          state.wave === 'ofdm' ? 'Per-subcarrier EQ (sensitive to Doppler ICI)' : 'Unique-Word block FFT equalization';
+
+        const pCol = state.wave === 'ofdm' ? col.c2 : col.c1;
+        drawConstellation('canvasRaw', primaryRes.rawPoints, primaryRes.refPts, col.muted, primaryRes.rawEvmDb);
+        drawConstellation('canvasEq',  primaryRes.eqPoints,  primaryRes.refPts, pCol, primaryRes.eqEvmDb);
+      }
+
+      drawSpectrum(scRes, ofRes, primaryRes.ch);
+      updateInsight(scRes, ofRes, scGp, ofGp);
+    }
+
+    function updateInsight(scRes, ofRes, scGp, ofGp) {
+      const el = document.getElementById('insightBar');
+      const notes = [];
+      if (state.wave === 'compare') {
+        const diffPapr = (ofRes.pa.paprDb - scRes.pa.paprDb).toFixed(1);
+        notes.push(`<strong>PA Physics:</strong> At the same ${state.iboDb.toFixed(1)} dB drive backoff, OFDM's PAPR is <strong>+${diffPapr} dB higher</strong> than UW-SC-FDE — watch the orange OFDM IMD3 shoulders rise outside the green 2.8 kHz mask as you lower PA backoff!`);
+      } else if (state.iboDb < 3.5 && state.tier === 'ssb') {
+        notes.push(`<strong>PA Compression Warning:</strong> Pushing a stock Class AB SSB rig hard (low IBO) causes IMD3 spectral splatter outside 2.8 kHz and warps outer constellation rings. Try switching to <strong>Tier 2: SDR + DPD</strong> to see Digital Pre-Distortion clean up the skirt!`);
+      } else if (state.snrDb <= -4) {
+        notes.push(`<strong>Deep Noise Fallback:</strong> Below −4 dB SNR, the Auto-Gearbox narrows bandwidth to <strong>500 Hz BPSK</strong> — concentrating all TX Watts into 1/5th the spectrum (+7 dB SNR boost) so text still gets through buried under the noise floor.`);
+      } else if (state.qrnPct >= 50) {
+        notes.push(`<strong>QRN Lightning Test:</strong> Toggle <em>QRN Impulse Blanker</em> on/off — and compare <em>Tier 1 SSB</em> (narrow IF filter stretches spikes) vs. <em>Tier 2 SDR</em> (pre-filter wideband blanking kills 50 µs spikes cleanly).`);
+      } else if (state.delayMs >= 2.0) {
+        notes.push(`<strong>Multipath Echoes:</strong> Notice the purple <em>H(f)</em> curve carving deep notches across the 2.8 kHz band. Even though the Raw I/Q plot looks scrambled, the Frequency-Domain Equalizer (and Turbo-FDE) inverts those notches and snaps the dots back onto the targets.`);
+      } else {
+        notes.push(`<strong>Tip:</strong> Try clicking <em>Head-to-Head</em> and lowering <em>PA Drive Backoff</em> toward 2.5 dB to see why single-carrier APSK beats OFDM on real 100 W amateur amplifiers, or drag <em>Channel SNR</em> down to −10 dB to watch the graceful fallback gearbox in action.`);
+      }
+      el.innerHTML = notes.join(' ');
+    }
+
+    // =========================================================================
+    // 7. EVENT WIRING
+    // =========================================================================
+    function syncButtons() {
+      document.querySelectorAll('.wave-btn').forEach(b => {
+        const active = b.dataset.wave === state.wave;
+        b.className = `wave-btn px-2.5 py-1 text-xs font-medium rounded border transition ${
+          active
+            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+            : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]'
+        }`;
+      });
+      document.querySelectorAll('.tier-btn').forEach(b => {
+        const active = b.dataset.tier === state.tier;
+        b.className = `tier-btn px-2.5 py-1 text-xs font-medium rounded border transition ${
+          active
+            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+            : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]'
+        }`;
+      });
+      document.getElementById('selGear').disabled = state.autoGear;
+      document.getElementById('selGear').style.opacity = state.autoGear ? '0.55' : '1';
+      document.getElementById('valManualGear').textContent = state.autoGear ? 'Auto (ACM)' : GEARS[state.manualGearIdx].short;
+    }
+
+    function syncSliders() {
+      document.getElementById('slSnr').value = state.snrDb;
+      document.getElementById('valSnr').textContent = `${state.snrDb >= 0 ? '+' : ''}${state.snrDb.toFixed(1)} dB`;
+      document.getElementById('slDelay').value = state.delayMs;
+      document.getElementById('valDelay').textContent = `${state.delayMs.toFixed(1)} ms`;
+      document.getElementById('slDoppler').value = state.dopplerHz;
+      document.getElementById('valDoppler').textContent = `${state.dopplerHz.toFixed(1)} Hz`;
+      document.getElementById('slQrn').value = state.qrnPct;
+      document.getElementById('valQrn').textContent = `${state.qrnPct}%`;
+      document.getElementById('slIbo').value = state.iboDb;
+      document.getElementById('valIbo').textContent = `${state.iboDb.toFixed(1)} dB IBO`;
+    }
+
+    document.querySelectorAll('.wave-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.wave = btn.dataset.wave;
+        state.smoothPsdSc = null;
+        syncButtons();
+        stepSimulation(false);
+      });
+    });
+
+    document.querySelectorAll('.tier-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.tier = btn.dataset.tier;
+        state.smoothPsdSc = null;
+        syncButtons();
+        stepSimulation(false);
+      });
+    });
+
+    document.querySelectorAll('.preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = PRESETS[btn.dataset.preset];
+        Object.assign(state, p);
+        state.smoothPsdSc = null;
+        syncSliders();
+        stepSimulation(false);
+      });
+    });
+
+    document.getElementById('slSnr').addEventListener('input', e => { state.snrDb = parseFloat(e.target.value); syncSliders(); stepSimulation(false); });
+    document.getElementById('slDelay').addEventListener('input', e => { state.delayMs = parseFloat(e.target.value); syncSliders(); stepSimulation(false); });
+    document.getElementById('slDoppler').addEventListener('input', e => { state.dopplerHz = parseFloat(e.target.value); syncSliders(); stepSimulation(false); });
+    document.getElementById('slQrn').addEventListener('input', e => { state.qrnPct = parseInt(e.target.value, 10); syncSliders(); stepSimulation(false); });
+    document.getElementById('slIbo').addEventListener('input', e => { state.iboDb = parseFloat(e.target.value); state.smoothPsdSc = null; syncSliders(); stepSimulation(false); });
+
+    document.getElementById('selGear').addEventListener('change', e => { state.manualGearIdx = parseInt(e.target.value, 10); syncButtons(); stepSimulation(false); });
+    document.getElementById('chkAutoGear').addEventListener('change', e => { state.autoGear = e.target.checked; syncButtons(); stepSimulation(false); });
+    document.getElementById('chkBlanker').addEventListener('change', e => { state.blanker = e.target.checked; stepSimulation(false); });
+    document.getElementById('chkTurbo').addEventListener('change', e => { state.turbo = e.target.checked; stepSimulation(false); });
+    document.getElementById('chkZstd').addEventListener('change', e => { state.zstd = e.target.checked; stepSimulation(false); });
+
+    document.getElementById('btnPlayPause').addEventListener('click', e => {
+      state.playing = !state.playing;
+      e.target.textContent = state.playing ? 'Pause Fading' : 'Resume Fading';
+    });
+
+    window.addEventListener('resize', () => stepSimulation(false));
+    window.addEventListener('themechange', () => stepSimulation(false));
+
+    // Init
+    syncButtons();
+    syncSliders();
+    stepSimulation(false);
+
+    // Live fading loop (~8 fps — smooth, low CPU)
+    setInterval(() => {
+      if (state.playing) stepSimulation(true);
+    }, 125);
+  </script>
+</body>
+</html>
