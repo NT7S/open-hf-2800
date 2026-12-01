@@ -100,19 +100,44 @@ def baseband_to_usb_audio(
     return audio
 
 
+def resample_fft_arbitrary(x: np.ndarray, fs_in: float, fs_out: float) -> np.ndarray:
+    """Arbitrary-rate complex baseband FFT resampler (supports 8/12/16/24/44.1/48/96 kHz WAVs cleanly)."""
+    sig = np.asarray(x, dtype=np.complex128)
+    if abs(fs_in - fs_out) < 1e-3:
+        return sig.copy()
+    n = len(sig)
+    # Zero-pad tail to avoid circular edge wrap
+    pad = min(512, max(64, n // 16))
+    n_in = n + pad
+    n_out_pad = int(round(n_in * fs_out / fs_in))
+    n_out = int(round(n * fs_out / fs_in))
+
+    X = np.fft.fft(np.pad(sig, (0, pad)))
+    Y = np.zeros(n_out_pad, dtype=np.complex128)
+    n_keep = min(n_in, n_out_pad)
+    n_pos = (n_keep + 1) // 2
+    n_neg = n_keep - n_pos
+    Y[:n_pos] = X[:n_pos]
+    if n_neg > 0:
+        Y[-n_neg:] = X[-n_neg:]
+    y = np.fft.ifft(Y) * (float(n_out_pad) / float(n_in))
+    return y[:n_out]
+
+
 def usb_audio_to_baseband(
     audio: np.ndarray,
     fs_audio: float = AUDIO_FS_HZ,
     fs_bb: float = BASEBAND_FS_HZ,
     carrier_hz: float = USB_CARRIER_HZ,
 ) -> np.ndarray:
-    """Downconvert real 48 kHz USB-DATA audio -> complex baseband at 19.2 kHz.
+    """Downconvert real USB-DATA audio (any fs_audio >= 8 kHz, e.g. 8 kHz IC-705 SD or 48 kHz USB) -> 19.2 kHz BB.
 
     Uses exact FFT analytic-signal (Hilbert) conversion before shifting by -carrier_hz,
     yielding >100 dB mirror-image rejection right down to 0 Hz with zero passband droop
     even under +-300 Hz VFO CFO.
     """
-    assert abs(fs_bb - 19200.0) < 1e-3 and abs(fs_audio - 48000.0) < 1e-3
+    if fs_audio < 7500.0:
+        raise ValueError(f"Audio sample rate {fs_audio} Hz too low for 2.8 kHz USB passband (need >= 8000 Hz)")
     a = np.asarray(audio, dtype=np.float64)
     n = len(a)
     n_fft = 1 << int(math.ceil(math.log2(n + 512)))
@@ -124,8 +149,10 @@ def usb_audio_to_baseband(
     h_an[n_fft // 2] = 1.0
     z_an = np.fft.ifft(A * h_an)[:n]
     t = np.arange(n, dtype=np.float64) / fs_audio
-    z_bb_48 = z_an * np.exp(-2j * np.pi * carrier_hz * t)
-    return resample_exact_rational(z_bb_48, up=2, down=5)
+    z_bb = z_an * np.exp(-2j * np.pi * carrier_hz * t)
+    if abs(fs_audio - 48000.0) < 1e-3 and abs(fs_bb - 19200.0) < 1e-3:
+        return resample_exact_rational(z_bb, up=2, down=5)
+    return resample_fft_arbitrary(z_bb, fs_in=fs_audio, fs_out=fs_bb)
 
 
 def write_wav_mono(path: Path, audio: np.ndarray, fs_hz: int = 48000) -> None:

@@ -74,9 +74,7 @@ def cmd_rx(args: argparse.Namespace) -> int:
     modem = BenchModem()
     if args.wav:
         audio, fs = read_wav_mono(args.wav)
-        if fs != int(AUDIO_FS_HZ):
-            raise ValueError(f"Expected 48000 Hz WAV, got {fs} Hz")
-        rx = modem.decode_usb_audio(audio, carrier_hz=args.carrier_hz, mode=args.mode, max_cfo_hz=args.max_cfo)
+        rx = modem.decode_usb_audio(audio, fs_audio=float(fs), carrier_hz=args.carrier_hz, mode=args.mode, max_cfo_hz=args.max_cfo)
     elif args.iq:
         iq = read_cf32(args.iq)
         rx = modem.decode_baseband(iq, mode=args.mode, max_cfo_hz=args.max_cfo)

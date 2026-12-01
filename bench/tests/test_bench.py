@@ -95,7 +95,21 @@ def test_wav_and_cf32_roundtrip() -> None:
             assert rx_iq.detected and rx_iq.header_ok and rx_iq.payload_ok, f".cf32 decode failed on {gear_id}"
             assert rx_iq.payload == msg
 
-    print("[PASS] test_wav_and_cf32_roundtrip (G0 Narrow, G2, G4, G6 all bit-exact)")
+        # Also verify 8 kHz mono WAV (e.g. Icom IC-705 / IC-7300 built-in microSD recorder!)
+        tx_g4 = modem.encode_burst(msg, gear_id="G4", callsign="NT7S")
+        # Decimate 48 kHz -> 8 kHz (exact 6:1) as an IC-705 SD WAV
+        pad48 = np.zeros(int(0.2 * AUDIO_FS_HZ), dtype=np.float64)
+        a48 = np.concatenate([pad48, tx_g4.usb_audio, pad48])
+        # Lowpass < 3.6 kHz and decimate by 6 -> 8 kHz WAV
+        a8 = np.real(np.fft.ifft(np.fft.fft(a48) * (np.abs(np.fft.fftfreq(len(a48), 1.0 / AUDIO_FS_HZ)) < 3600.0)))[::6]
+        wav8 = tmp_dir / "ic705_sd_8k.wav"
+        write_wav_mono(wav8, a8, fs_hz=8000)
+        audio8, fs8 = read_wav_mono(wav8)
+        assert fs8 == 8000
+        rx8 = modem.decode_usb_audio(audio8, fs_audio=float(fs8), mode="auto")
+        assert rx8.detected and rx8.header_ok and rx8.payload_ok and rx8.payload == msg, "8 kHz IC-705 WAV decode failed"
+
+    print("[PASS] test_wav_and_cf32_roundtrip (48k WAV, 8k IC-705 SD WAV, and .cf32 all bit-exact)")
 
 
 def test_hostile_bench_rig_loopback() -> None:

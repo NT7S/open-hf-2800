@@ -592,13 +592,14 @@ class BenchModem:
 
     def decode_usb_audio(
         self,
-        audio_48k: np.ndarray,
+        audio: np.ndarray,
+        fs_audio: float = AUDIO_FS_HZ,
         carrier_hz: float = USB_CARRIER_HZ,
         mode: str = "auto",
         max_cfo_hz: float = 250.0,
         blanker: BlankerConfig | None = None,
         turbo_passes: int = 3,
     ) -> RxResult:
-        """Downconvert 48 kHz real USB-DATA audio -> 19.2 kHz complex baseband and blindly decode."""
-        bb = usb_audio_to_baseband(audio_48k, fs_audio=AUDIO_FS_HZ, fs_bb=BASEBAND_FS_HZ, carrier_hz=carrier_hz)
+        """Downconvert real USB-DATA audio (any fs_audio >= 8 kHz) -> 19.2 kHz baseband and blindly decode."""
+        bb = usb_audio_to_baseband(audio, fs_audio=fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=carrier_hz)
         return self.decode_baseband(bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes)
