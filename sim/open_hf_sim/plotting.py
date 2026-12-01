@@ -328,4 +328,64 @@ def generate_plots(payload: dict[str, Any], out_dir: Path) -> list[Path]:
     plt.close(fig)
     created.append(p4)
 
+    # --- Figure 5: Phase 1B OTFS High-Doppler Crossover (Moderate 0.5 Hz -> NVIS 3 Hz -> Auroral 6 Hz) ---
+    otfs_panels = [
+        ("moderate_tier2", "ITU-R Moderate (1 ms, 0.5 Hz) — Tier 2 DPD"),
+        ("nvis_tier2", "Disturbed NVIS (4 ms, 3.0 Hz) — Tier 2 DPD"),
+        ("auroral_tier2", "Severe Auroral (4 ms, 6.0 Hz) — Tier 2 DPD"),
+    ]
+    if any(sc_id in sc_ids for sc_id, _ in otfs_panels):
+        fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.7), sharey=True)
+        for ax, (sc_id, title) in zip(axes, otfs_panels):
+            if sc_id not in sc_ids:
+                continue
+            xs, y_sc, _ = _compute_acm_envelope(rows, sc_id, "uw_sc_fde", snr_grid)
+            _, y_ot, _ = _compute_acm_envelope(rows, sc_id, "otfs", snr_grid)
+            _, y_of, _ = _compute_acm_envelope(rows, sc_id, "w_ofdm", snr_grid)
+            ax.plot(xs, y_sc / 1000.0, "o-", color="#2563eb", linewidth=2.0, markersize=4.5, label="UW-SC-FDE (APSK + Turbo-FDE)")
+            ax.plot(xs, y_ot / 1000.0, "D-", color="#7c3aed", linewidth=2.0, markersize=4.5, label="Zak-OTFS (Delay-Doppler LMMSE)")
+            ax.plot(xs, y_of / 1000.0, "s--", color="#d97706", linewidth=1.6, markersize=4.0, label="W-OFDM (QAM + 1-Tap MMSE)")
+            ax.set_title(title)
+            ax.set_xlabel("PEP-Referenced SNR in 2.5 kHz (dB)")
+            ax.set_xlim(min(snr_grid) - 1, max(snr_grid) + 1)
+            ax.set_ylim(0, 7.5)
+            ax.legend(loc="upper left", framealpha=0.92)
+        axes[0].set_ylabel("Net Coded Goodput (kbps)")
+        fig.suptitle("Phase 1B High-Doppler Crossover: UW-SC-FDE vs. Zak-OTFS vs. W-OFDM (100 W PEP, <= −43 dBc ACPR)", y=1.01)
+        fig.tight_layout()
+        p5 = out_dir / "fig5_otfs_doppler_crossover.png"
+        fig.savefig(p5, bbox_inches="tight")
+        plt.close(fig)
+        created.append(p5)
+
+    # --- Figure 6: Phase 1B Tier 2 SDR 2x2 Dual-Pol HF MIMO vs 1x1 (Same 100 W Total PEP & 2.8 kHz Mask) ---
+    mimo_panels = [
+        ("awgn_tier2", "AWGN Dual-Pol (Clean Ceiling)"),
+        ("quiet_tier2", "ITU-R Quiet (0.5 ms, 0.1 Hz, rho=0.25)"),
+        ("moderate_tier2", "ITU-R Moderate (1.0 ms, 0.5 Hz, rho=0.25)"),
+    ]
+    if any(sc_id in sc_ids for sc_id, _ in mimo_panels):
+        fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.7), sharey=True)
+        for ax, (sc_id, title) in zip(axes, mimo_panels):
+            if sc_id not in sc_ids:
+                continue
+            xs, y_mimo, _ = _compute_acm_envelope(rows, sc_id, "mimo_2x2", snr_grid)
+            _, y_sc, _ = _compute_acm_envelope(rows, sc_id, "uw_sc_fde", snr_grid)
+            _, y_of, _ = _compute_acm_envelope(rows, sc_id, "w_ofdm", snr_grid)
+            ax.plot(xs, y_mimo / 1000.0, "^-", color="#059669", linewidth=2.2, markersize=5.0, label="2x2 Dual-Pol MIMO UW-SC-FDE (50W+50W)")
+            ax.plot(xs, y_sc / 1000.0, "o-", color="#2563eb", linewidth=1.8, markersize=4.2, label="1x1 UW-SC-FDE (100W PEP)")
+            ax.plot(xs, y_of / 1000.0, "s--", color="#d97706", linewidth=1.5, markersize=3.8, label="1x1 W-OFDM (100W PEP)")
+            ax.set_title(title)
+            ax.set_xlabel("Total Station PEP-Referenced SNR in 2.5 kHz (dB)")
+            ax.set_xlim(min(snr_grid) - 1, max(snr_grid) + 1)
+            ax.set_ylim(0, 19.5)
+            ax.legend(loc="upper left", framealpha=0.92)
+        axes[0].set_ylabel("Net Coded Goodput (kbps)")
+        fig.suptitle("Phase 1B Tier 2 SDR Extension: 2x2 Dual-Pol HF MIMO inside 2.8 kHz (100 W Total PEP, <= −43 dBc ACPR)", y=1.01)
+        fig.tight_layout()
+        p6 = out_dir / "fig6_mimo_2x2_dual_pol.png"
+        fig.savefig(p6, bbox_inches="tight")
+        plt.close(fig)
+        created.append(p6)
+
     return created

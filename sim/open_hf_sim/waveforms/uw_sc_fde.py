@@ -258,7 +258,7 @@ class UWSCFDEWaveform(WaveformBase):
         # Effective symbol-rate noise variance after unit-energy matched RRC filter:
         # When QRN blanker is active, residual noise is close to the Gaussian floor;
         # without blanking under QRN, total variance includes unblanked impulses.
-        if qrn.enabled and blanker.enabled and blanker.stage == "pre_filter":
+        if qrn.enabled and blanker.enabled and blanker.stage == "pre_filter" and blanked_frac > 0.0:
             eff_noise_var_sym = sigma2_floor_samp / float(sps)
         else:
             eff_noise_var_sym = sigma2_samp / float(sps)

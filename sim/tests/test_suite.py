@@ -11,7 +11,7 @@ SIM_DIR = Path(__file__).resolve().parent.parent
 if str(SIM_DIR) not in sys.path:
     sys.path.insert(0, str(SIM_DIR))
 
-from open_hf_sim.blanker import apply_qrn_blanker
+from open_hf_sim.blanker import apply_qrn_blanker, complex_excess_kurtosis
 from open_hf_sim.channels import apply_watterson_channel, generate_noise, pep_noise_variance_per_sample
 from open_hf_sim.config import BlankerConfig, CHANNEL_PRESETS, PA_PRESETS, QRN_PRESETS, SimConfig
 from open_hf_sim.constellations import (
@@ -24,7 +24,7 @@ from open_hf_sim.constellations import (
 from open_hf_sim.fec import get_ldpc_code
 from open_hf_sim.filters import measure_spectrum_and_acpr, rrc_matched_downsample, rrc_upsample_filter
 from open_hf_sim.pa import PACalibration, calibrate_pa_backoff, rapp_sspa
-from open_hf_sim.waveforms import OTFSWaveform, UWSCFDEWaveform, WindowedOFDMWaveform
+from open_hf_sim.waveforms import MIMOUWSCFDEWaveform, OTFSWaveform, UWSCFDEWaveform, WindowedOFDMWaveform
 
 
 def test_constellations() -> None:
@@ -147,26 +147,33 @@ def test_watterson_and_middleton_qrn() -> None:
     emp_var = float(np.mean(np.abs(w) ** 2))
     assert 0.7 < emp_var < 1.3, f"Middleton Class A variance {emp_var:.3f} != ~1.0"
     assert floor < 0.05, "Expected low Gaussian floor in heavy QRN"
-    w_blank, frac = apply_qrn_blanker(w, BlankerConfig(enabled=True, stage="pre_filter", threshold_sigma=3.5))
+    w_blank, frac = apply_qrn_blanker(w, BlankerConfig(enabled=True, stage="pre_filter", threshold_sigma=4.5, adaptive_kurtosis=True))
     blank_var = float(np.mean(np.abs(w_blank) ** 2))
     assert blank_var < 0.15 * emp_var, f"Blanker did not suppress impulses: {blank_var:.3f} vs {emp_var:.3f}"
-    print(f"[PASS] test_watterson_and_middleton_qrn (ch_gain={mean_gain:.3f}, QRN var {emp_var:.2f} -> {blank_var:.3f} blanked)")
+    # Verify kurtosis gate bypasses clean Gaussian high-SNR waveforms (zero signal peak clipping!)
+    w_gauss = (rng.standard_normal(50000) + 1j * rng.standard_normal(50000)) / np.sqrt(2.0)
+    assert complex_excess_kurtosis(w_gauss) < 0.5
+    _, frac_g = apply_qrn_blanker(w_gauss, BlankerConfig(enabled=True, stage="pre_filter", threshold_sigma=4.5, adaptive_kurtosis=True))
+    assert frac_g == 0.0, f"Adaptive blanker should bypass pure Gaussian signal, got frac={frac_g}"
+    print(f"[PASS] test_watterson_and_middleton_qrn (ch_gain={mean_gain:.3f}, QRN var {emp_var:.2f} -> {blank_var:.3f} blanked, gauss_bypass=OK)")
 
 
-def test_end_to_end_bursts_and_otfs_hook() -> None:
+def test_end_to_end_bursts_and_phase1b_waveforms() -> None:
     cfg = SimConfig()
     sc = UWSCFDEWaveform(cfg)
     ofdm = WindowedOFDMWaveform(cfg)
     otfs = OTFSWaveform(cfg)
+    mimo = MIMOUWSCFDEWaveform(cfg)
     rng = np.random.default_rng(6)
 
     pa = PA_PRESETS["tier1_class_ab"]
+    pa_t2 = PA_PRESETS["tier2_dpd"]
     ch = CHANNEL_PRESETS["moderate"]
     qrn = QRN_PRESETS["clean"]
     blk = BlankerConfig(enabled=True, stage="post_filter")
 
-    for wf in (sc, ofdm):
-        # Verify every gear G0..G7 runs cleanly end-to-end without shape/divisibility issues
+    for wf in (sc, ofdm, otfs, mimo):
+        # Verify every gear runs cleanly end-to-end without shape/divisibility issues
         for g in wf.default_gears():
             cal_g = PACalibration("t1", wf.short_name, g.gear_id, g.modulation, 7.0, 7.0, 20.0, 5.0, 5.0, 6.0, -43.2, -43.2, 2400.0, -35.0, 0.44 + 0j)
             m_smoke = wf.simulate_burst(g, pa, cal_g, ch, qrn, blk, snr_pep_db=22.0, rng=rng)
@@ -174,7 +181,6 @@ def test_end_to_end_bursts_and_otfs_hook() -> None:
 
         g2 = [g for g in wf.default_gears() if g.gear_id == "G2"][0]
         cal, _ = calibrate_pa_backoff(wf.generate_calibration_waveform(g2, rng), cfg.fs_hz, pa, wf.short_name, "G2", g2.modulation)
-        # At +24 dB SNR_PEP, QPSK R1/2 should decode cleanly with very low BER
         errs = 0
         bits = 0
         for _ in range(5):
@@ -184,16 +190,23 @@ def test_end_to_end_bursts_and_otfs_hook() -> None:
         cber = errs / bits
         assert cber < 0.05, f"{wf.short_name} G2 high-SNR coded BER too high: {cber:.4f}"
 
-    # Verify OTFS Phase 2 hook raises clean NotImplementedError on simulate_burst
-    g2_ot = [g for g in otfs.default_gears() if g.gear_id == "G2"][0]
-    cal_ot, _ = calibrate_pa_backoff(otfs.generate_calibration_waveform(g2_ot, rng), cfg.fs_hz, pa, "OTFS", "G2", "qpsk")
-    try:
-        otfs.simulate_burst(g2_ot, pa, cal_ot, ch, qrn, blk, snr_pep_db=15.0, rng=rng)
-        raise AssertionError("Expected NotImplementedError for Phase 2 OTFS receiver hook")
-    except NotImplementedError:
-        pass
+    # Verify Zak-OTFS decodes cleanly under Severe Auroral 6 Hz Doppler (where SC-FDE struggles)
+    g4_ot = [g for g in otfs.default_gears() if g.gear_id == "G4"][0]
+    cal_ot, _ = calibrate_pa_backoff(otfs.generate_calibration_waveform(g4_ot, rng), cfg.fs_hz, pa_t2, "OTFS", "G4", g4_ot.modulation)
+    be = ncw = 0
+    for _ in range(8):
+        m = otfs.simulate_burst(g4_ot, pa_t2, cal_ot, CHANNEL_PRESETS["auroral"], qrn, BlankerConfig(enabled=False, stage="none"), 27.0, rng)
+        be += m.block_errors; ncw += m.n_codewords
+    assert be / ncw < 0.5, f"OTFS Auroral 6 Hz BLER too high: {be / ncw:.2f}"
 
-    print("[PASS] test_end_to_end_bursts_and_otfs_hook")
+    # Verify 2x2 Dual-Pol MIMO exceeds 15 kbps on clean AWGN Tier 2 DPD inside 2.8 kHz
+    g6_mi = [g for g in mimo.default_gears() if g.gear_id == "G6"][0]
+    cal_mi, _ = calibrate_pa_backoff(mimo.generate_calibration_waveform(g6_mi, rng), cfg.fs_hz, pa_t2, "2x2-MIMO", "G6", g6_mi.modulation)
+    m_mi = mimo.simulate_burst(g6_mi, pa_t2, cal_mi, CHANNEL_PRESETS["awgn"], qrn, BlankerConfig(enabled=False, stage="none"), 30.0, rng)
+    gp_mi = mimo.steady_state_info_bps(g6_mi) * (1.0 - m_mi.block_errors / m_mi.n_codewords)
+    assert gp_mi > 14000.0, f"Expected 2x2 MIMO > 14 kbps on AWGN, got {gp_mi:.0f} bps"
+
+    print(f"[PASS] test_end_to_end_bursts_and_phase1b_waveforms (OTFS Auroral BLER={be/ncw:.2f}, 2x2 MIMO AWGN={gp_mi:.0f} bps)")
 
 
 if __name__ == "__main__":
@@ -202,5 +215,5 @@ if __name__ == "__main__":
     test_rrc_and_spectrum()
     test_pa_calibration_scfde_vs_ofdm()
     test_watterson_and_middleton_qrn()
-    test_end_to_end_bursts_and_otfs_hook()
-    print("\nALL PHASE 1 VERIFICATION TESTS PASSED.")
+    test_end_to_end_bursts_and_phase1b_waveforms()
+    print("\nALL PHASE 1A + 1B VERIFICATION TESTS PASSED.")

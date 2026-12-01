@@ -69,6 +69,8 @@ class BlankerConfig:
     threshold_sigma: float = 4.5
     mode: Literal["soft_clip", "zero_blank"] = "soft_clip"
     llr_clip: float = 20.0
+    adaptive_kurtosis: bool = True
+    kurtosis_gate: float = 2.5  # Engage blanking only when complex excess kurtosis >= gate
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,13 @@ CHANNEL_PRESETS: dict[str, ChannelConfig] = {
         name="Disturbed NVIS / High-Lat",
         delays_ms=(0.0, 4.0),
         doppler_spread_hz=3.0,
+        path_powers=(0.5, 0.5),
+        fading=True,
+    ),
+    "auroral": ChannelConfig(
+        name="Severe Auroral / Flutter",
+        delays_ms=(0.0, 4.0),
+        doppler_spread_hz=6.0,
         path_powers=(0.5, 0.5),
         fading=True,
     ),

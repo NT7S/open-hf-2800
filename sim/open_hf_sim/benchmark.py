@@ -67,7 +67,7 @@ class SweepPointResult:
 def calibrate_all_waveforms(
     sim_cfg: SimConfig,
     pa_keys: tuple[str, ...] = ("tier1_class_ab", "tier2_dpd"),
-    waveform_keys: tuple[str, ...] = ("uw_sc_fde", "w_ofdm", "otfs"),
+    waveform_keys: tuple[str, ...] = ("uw_sc_fde", "w_ofdm", "otfs", "mimo_2x2"),
 ) -> tuple[dict[tuple[str, str, str], PACalibration], dict[str, Any]]:
     """Run exact PA backoff calibration for every (waveform, pa_tier, gear) under 2.8 kHz / -43 dBc mask."""
     cals: dict[tuple[str, str, str], PACalibration] = {}
@@ -215,7 +215,7 @@ def _gear_snr_window(gear_id: str) -> tuple[float, float]:
     windows = {
         "G0": (-12.0, 12.0),
         "G1": (-8.0, 16.0),
-        "G2": (-4.0, 24.0),
+        "G2": (-4.0, 30.0),
         "G3": (2.0, 30.0),
         "G4": (6.0, 30.0),
         "G5": (10.0, 30.0),
@@ -229,7 +229,7 @@ def build_benchmark_scenarios(mode: str = "full") -> list[dict[str, Any]]:
     """Define the Phase 1 benchmark matrix covering channels, PA tiers, QRN blanking, and Turbo-FDE."""
     # Core head-to-head matrix: UW-SC-FDE vs W-OFDM across ITU-R F.1487 channels & PA tiers
     scenarios: list[dict[str, Any]] = [
-        # 0. AWGN Reference (Tier 1 Class AB vs Tier 2 DPD — clean ceiling verification)
+        # 0. AWGN Reference (Tier 1 Class AB vs Tier 2 DPD — clean ceiling verification, incl. 2x2 MIMO)
         {
             "scenario_id": "awgn_tier1",
             "title": "AWGN Reference | Tier 1 Class AB",
@@ -249,10 +249,10 @@ def build_benchmark_scenarios(mode: str = "full") -> list[dict[str, Any]]:
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=False, stage="none"),
             "blanker_mode": "none",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "mimo_2x2"],
             "turbo_passes": 1,
         },
-        # 1. Quiet channel, Tier 1 Class AB vs Tier 2 DPD
+        # 1. Quiet channel, Tier 1 Class AB vs Tier 2 DPD (incl. 2x2 MIMO)
         {
             "scenario_id": "quiet_tier1",
             "title": "ITU-R Quiet | Tier 1 Class AB",
@@ -272,10 +272,10 @@ def build_benchmark_scenarios(mode: str = "full") -> list[dict[str, Any]]:
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=True, stage="pre_filter"),
             "blanker_mode": "pre_filter",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "mimo_2x2"],
             "turbo_passes": 3,
         },
-        # 2. Moderate channel, Tier 1 Class AB vs Tier 2 DPD
+        # 2. Moderate channel, Tier 1 Class AB vs Tier 2 DPD (incl. OTFS & 2x2 MIMO)
         {
             "scenario_id": "moderate_tier1",
             "title": "ITU-R Moderate | Tier 1 Class AB",
@@ -284,7 +284,7 @@ def build_benchmark_scenarios(mode: str = "full") -> list[dict[str, Any]]:
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=True, stage="post_filter"),
             "blanker_mode": "post_filter",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs"],
             "turbo_passes": 3,
         },
         {
@@ -295,41 +295,63 @@ def build_benchmark_scenarios(mode: str = "full") -> list[dict[str, Any]]:
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=True, stage="pre_filter"),
             "blanker_mode": "pre_filter",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs", "mimo_2x2"],
             "turbo_passes": 3,
         },
-        # 3. Disturbed / NVIS channel, Tier 1 Class AB vs Tier 2 DPD
+        # 3. Disturbed / NVIS (4 ms, 3 Hz) & Severe Auroral (4 ms, 6 Hz): OTFS crossover benchmarks
         {
             "scenario_id": "nvis_tier1",
-            "title": "Disturbed NVIS | Tier 1 Class AB",
+            "title": "Disturbed NVIS (3 Hz) | Tier 1 Class AB",
             "channel": "nvis",
             "pa_tier": "tier1_class_ab",
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=True, stage="post_filter"),
             "blanker_mode": "post_filter",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs"],
             "turbo_passes": 3,
         },
         {
             "scenario_id": "nvis_tier2",
-            "title": "Disturbed NVIS | Tier 2 SDR+DPD",
+            "title": "Disturbed NVIS (3 Hz) | Tier 2 SDR+DPD",
             "channel": "nvis",
             "pa_tier": "tier2_dpd",
             "qrn": "clean",
             "blanker": BlankerConfig(enabled=True, stage="pre_filter"),
             "blanker_mode": "pre_filter",
-            "waveforms": ["uw_sc_fde", "w_ofdm"],
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs"],
             "turbo_passes": 3,
         },
-        # 4. Impulsive QRN (Middleton Class A Summer 40m) with Pre-FFT Blanking vs No Blanking
+        {
+            "scenario_id": "auroral_tier1",
+            "title": "Severe Auroral (6 Hz) | Tier 1 Class AB",
+            "channel": "auroral",
+            "pa_tier": "tier1_class_ab",
+            "qrn": "clean",
+            "blanker": BlankerConfig(enabled=True, stage="post_filter"),
+            "blanker_mode": "post_filter",
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs"],
+            "turbo_passes": 3,
+        },
+        {
+            "scenario_id": "auroral_tier2",
+            "title": "Severe Auroral (6 Hz) | Tier 2 SDR+DPD",
+            "channel": "auroral",
+            "pa_tier": "tier2_dpd",
+            "qrn": "clean",
+            "blanker": BlankerConfig(enabled=True, stage="pre_filter"),
+            "blanker_mode": "pre_filter",
+            "waveforms": ["uw_sc_fde", "w_ofdm", "otfs"],
+            "turbo_passes": 3,
+        },
+        # 4. Impulsive QRN (Middleton Class A Summer 40m) with Kurtosis-Gated Adaptive Pre-FFT Blanker vs OFF
         {
             "scenario_id": "moderate_qrn_blanked",
-            "title": "Moderate + Summer 40m QRN | Pre-FFT Blanker ON",
+            "title": "Moderate + Summer 40m QRN | Adaptive Blanker ON",
             "channel": "moderate",
             "pa_tier": "tier1_class_ab",
             "qrn": "summer_40m_qrn",
-            "blanker": BlankerConfig(enabled=True, stage="pre_filter", threshold_sigma=4.5, mode="soft_clip"),
-            "blanker_mode": "pre_filter",
+            "blanker": BlankerConfig(enabled=True, stage="pre_filter", threshold_sigma=4.5, mode="soft_clip", adaptive_kurtosis=True),
+            "blanker_mode": "pre_filter_adaptive",
             "waveforms": ["uw_sc_fde", "w_ofdm"],
             "turbo_passes": 3,
         },

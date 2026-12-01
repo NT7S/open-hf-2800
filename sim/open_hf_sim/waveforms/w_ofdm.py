@@ -287,7 +287,7 @@ class WindowedOFDMWaveform(WaveformBase):
 
         # Effective per-subcarrier noise variance after FFT scaling:
         # Var(fft(w)[k]) = N_FFT * sigma2_samp -> multiplied by rx_fft_scale^2 = (n_act / N_FFT) * sigma2_samp
-        if qrn.enabled and blanker.enabled and blanker.stage == "pre_filter":
+        if qrn.enabled and blanker.enabled and blanker.stage == "pre_filter" and blanked_frac > 0.0:
             tone_noise_var = (float(n_act) / float(self.N_FFT)) * sigma2_floor_samp
         else:
             tone_noise_var = (float(n_act) / float(self.N_FFT)) * sigma2_samp
