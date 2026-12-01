@@ -22,7 +22,7 @@ echo "[env] Ensuring pure-Python numpy venv on ${REMOTE_HOST} via uv ..."
 ssh "${REMOTE_HOST}" "bash -lc '
   set -euo pipefail
   cd ${REMOTE_DIR}
-  UV_BIN=/home/jason/.hermes/bin/uv
+  UV_BIN="\${UV_BIN:-\$(command -v uv || ls \"\$HOME/.local/bin/uv\" \"\$HOME/.hermes/bin/uv\" 2>/dev/null | head -n1)}"
   if [ ! -d .venv ]; then
     \${UV_BIN} venv --python python3 .venv
   fi
