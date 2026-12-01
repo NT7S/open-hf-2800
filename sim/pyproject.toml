@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-hf-sim"
+version = "0.1.0"
+description = "Phase 1 quantitative RF/DSP simulation suite for open-hf-2800 (2.8 kHz Part 97 HF data)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["open_hf_sim*"]

@@ -110,6 +110,44 @@
       </div>
     </div>
 
+    <!-- Real-Time USB/SSB Audio Monitor Bar -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="btnAudioToggle" class="px-3 py-1 text-xs font-medium rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] transition flex items-center gap-1.5">
+          <span id="audioLed" class="inline-block w-2 h-2 rounded-full bg-white/50"></span>
+          <span id="audioBtnLabel">Listen (USB Audio)</span>
+        </button>
+
+        <div class="flex items-center gap-1" id="audioTapGroup">
+          <button data-tap="rx_usb" class="tap-btn px-2 py-1 text-xs font-medium rounded border transition">RX Off-Air (2.8k USB)</button>
+          <button data-tap="rx_wide" class="tap-btn px-2 py-1 text-xs font-medium rounded border transition">RX Wide (Splatter)</button>
+          <button data-tap="tx_mon" class="tap-btn px-2 py-1 text-xs font-medium rounded border transition">TX Monitor (Post-PA)</button>
+        </div>
+
+        <div id="audioCompareWrap" class="hidden flex items-center gap-1 pl-1 border-l border-[var(--border)]">
+          <span class="text-xs text-[var(--muted-foreground)]">Audition:</span>
+          <button data-asrc="scfde" class="asrc-btn px-2 py-1 text-xs font-medium rounded border transition">SC-FDE</button>
+          <button data-asrc="ofdm" class="asrc-btn px-2 py-1 text-xs font-medium rounded border transition">OFDM</button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3 text-xs">
+        <div class="flex items-center gap-1.5">
+          <span class="text-[var(--muted-foreground)] font-mono">USB 1.5 kHz</span>
+          <div class="w-24 h-2.5 rounded bg-[var(--background)] border border-[var(--border)] overflow-hidden p-0.5 flex items-center">
+            <div id="audioMeterBar" class="h-full rounded-sm transition-all duration-75" style="width: 0%; background: var(--success);"></div>
+          </div>
+          <span id="audioSmeter" class="font-mono tabular-nums text-[var(--muted-foreground)] w-12 text-right">MUTE</span>
+        </div>
+
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <span class="text-[var(--muted-foreground)]">AF Gain</span>
+          <input id="slVolume" type="range" min="0" max="100" step="1" value="35" class="w-20 accent-[var(--primary)]" />
+          <span id="valVolume" class="font-mono tabular-nums w-8 text-right">35%</span>
+        </label>
+      </div>
+    </div>
+
     <!-- Live KPI Strip -->
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5">
@@ -1142,7 +1180,13 @@
       amp0: 1.0,
       amp1: 0.9,
       smoothPsdSc: null,
-      smoothPsdOf: null
+      smoothPsdOf: null,
+      activeGearSc: GEARS[4],
+      activeGearOf: GEARS[4],
+      audioOn: false,
+      audioTap: 'rx_usb',        // 'rx_usb' | 'rx_wide' | 'tx_mon'
+      audioCompareSrc: 'scfde',  // 'scfde' | 'ofdm'
+      audioVolume: 0.35
     };
 
     const PRESETS = {
@@ -1430,6 +1474,8 @@
         scRes = runSCFDE(gearSc, channelState, state);
         ofRes = runOFDM(gearOf, channelState, state);
       }
+      state.activeGearSc = scRes.gear;
+      state.activeGearOf = ofRes.gear;
 
       // Smooth spectrum traces like a real RTSA
       if (!state.smoothPsdSc) {
@@ -1538,8 +1584,596 @@
     }
 
     // =========================================================================
-    // 7. EVENT WIRING
+    // 7. REAL-TIME USB / SSB AUDIO SIMULATOR (WEB AUDIO API)
     // =========================================================================
+    function buildLowpassFIR(numTaps, cutoffNorm) {
+      const h = new Float64Array(numTaps);
+      const half = (numTaps - 1) / 2;
+      let sum = 0;
+      for (let i = 0; i < numTaps; i++) {
+        const x = i - half;
+        const sinc = Math.abs(x) < 1e-8
+          ? 2 * cutoffNorm
+          : Math.sin(2 * Math.PI * cutoffNorm * x) / (Math.PI * x);
+        const w = 0.42
+          - 0.5 * Math.cos((2 * Math.PI * i) / (numTaps - 1))
+          + 0.08 * Math.cos((4 * Math.PI * i) / (numTaps - 1));
+        h[i] = sinc * w;
+        sum += h[i];
+      }
+      for (let i = 0; i < numTaps; i++) h[i] /= sum;
+      return h;
+    }
+
+    function buildAsymComplexFIR(numTaps, halfBwHz, shiftHz) {
+      const lp = buildLowpassFIR(numTaps, halfBwHz / FS);
+      const re = new Float64Array(numTaps);
+      const im = new Float64Array(numTaps);
+      const half = (numTaps - 1) / 2;
+      for (let i = 0; i < numTaps; i++) {
+        const ang = 2 * Math.PI * (shiftHz / FS) * (i - half);
+        re[i] = lp[i] * Math.cos(ang);
+        im[i] = lp[i] * Math.sin(ang);
+      }
+      return { re, im };
+    }
+
+    const AUDIO_FS = FS * 2;          // 19.2 kHz audio synthesis rate (Nyquist 9.6 kHz)
+    const BASE_CHUNK = 1200;          // 125 ms @ 9.6 kHz (exact integer symbols for 2400 & 480 baud)
+    const AUDIO_CHUNK = BASE_CHUNK * 2;
+    const AUDIO_FC = 1500;            // Standard ham USB-DATA audio center frequency (Hz)
+
+    const LP_USB_SSB = buildLowpassFIR(35, 1320 / FS);       // ~180–2820 Hz Tier 1 SSB filter
+    const LP_USB_SDR = buildLowpassFIR(45, 1420 / FS);       // ~80–2920 Hz Tier 2 SDR brickwall
+    const BP_WIDE_CX = buildAsymComplexFIR(45, 2400, 1000);  // [-1400, +3400] Hz -> [100, 4900] Hz audio (no DC fold!)
+    const LP_INTERP_2X = (() => {
+      const h = buildLowpassFIR(23, 4400 / AUDIO_FS);
+      for (let i = 0; i < h.length; i++) h[i] *= 2.0;        // Compensate 2x zero-stuffing gain
+      return h;
+    })();
+
+    const audioSim = {
+      ctx: null,
+      gainNode: null,
+      timer: null,
+      nextTime: 0,
+      activeSources: new Set(),
+
+      // Persistent SC-FDE streaming state
+      scSymIdx: 0,
+      scTailRe: new Float64Array(256),
+      scTailIm: new Float64Array(256),
+
+      // Persistent OFDM streaming state
+      ofFifoRe: new Float64Array(4096),
+      ofFifoIm: new Float64Array(4096),
+      ofFifoLen: 0,
+      ofOverlapRe: new Float64Array(12),
+      ofOverlapIm: new Float64Array(12),
+
+      // Persistent Watterson multipath + QRN + Blanker state
+      delayLineRe: new Float64Array(128),
+      delayLineIm: new Float64Array(128),
+      delayPtr: 0,
+      aPhase0: 0.3,
+      aPhase1: 1.9,
+      curDelaySamp: 11.5,
+      curEchoWt: 0.65,
+      qrnRingRem: 0,
+      qrnRe: 0,
+      qrnIm: 0,
+      qrnDecay: 0.6,
+      blankerThresh: 0,
+
+      // Persistent RX passband filter, 2x upsampler, USB LO, AGC
+      rxHistRe: new Float64Array(64),
+      rxHistIm: new Float64Array(64),
+      rxPtr: 0,
+      upHistRe: new Float64Array(32),
+      upHistIm: new Float64Array(32),
+      upPtr: 0,
+      oscPhase: 0,
+      agcEnv: 0.2,
+      lastModeKey: '',
+
+      resetStreams() {
+        this.scTailRe.fill(0);
+        this.scTailIm.fill(0);
+        this.ofFifoLen = 0;
+        this.ofOverlapRe.fill(0);
+        this.ofOverlapIm.fill(0);
+        this.delayLineRe.fill(0);
+        this.delayLineIm.fill(0);
+        this.rxHistRe.fill(0);
+        this.rxHistIm.fill(0);
+        this.upHistRe.fill(0);
+        this.upHistIm.fill(0);
+        this.aPhase0 = state.phase0;
+        this.aPhase1 = state.phase1;
+        this.curDelaySamp = (state.delayMs * FS) / 1000;
+        this.curEchoWt = state.delayMs <= 0.05 ? 0 : Math.min(0.82, 0.35 + state.delayMs * 0.25);
+        this.qrnRingRem = 0;
+        this.blankerThresh = 0;
+        this.agcEnv = 0.22;
+        this.lastModeKey = '';
+      },
+
+      genSCFDEChunk(gear) {
+        const isNarrow = gear.narrow;
+        const sps = isNarrow ? 20 : SPS;
+        const rrc = isNarrow ? RRC_NARROW : RRC_WIDE;
+        const pts = CONSTELLATIONS[gear.scConst];
+        const upGain = Math.sqrt(sps);
+        const nSyms = BASE_CHUNK / sps;
+
+        const workRe = new Float64Array(BASE_CHUNK + 256);
+        const workIm = new Float64Array(BASE_CHUNK + 256);
+        workRe.set(this.scTailRe, 0);
+        workIm.set(this.scTailIm, 0);
+
+        for (let s = 0; s < nSyms; s++) {
+          let sr, si;
+          if (this.scSymIdx < 96) {
+            const p = pts[Math.floor(Math.random() * pts.length)];
+            sr = p[0];
+            si = p[1];
+            if (gear.scConst === 'bpsk' && ((this.scSymIdx & 1) === 1)) {
+              const tmp = sr; sr = -si; si = tmp;
+            }
+          } else {
+            const u = this.scSymIdx - 96;
+            sr = UW_RE[u];
+            si = UW_IM[u];
+          }
+          this.scSymIdx = (this.scSymIdx + 1) & 127;
+
+          sr *= upGain;
+          si *= upGain;
+          const baseIdx = s * sps;
+          for (let t = 0; t < rrc.length; t++) {
+            workRe[baseIdx + t] += sr * rrc[t];
+            workIm[baseIdx + t] += si * rrc[t];
+          }
+        }
+
+        const outRe = workRe.subarray(0, BASE_CHUNK);
+        const outIm = workIm.subarray(0, BASE_CHUNK);
+        this.scTailRe.set(workRe.subarray(BASE_CHUNK, BASE_CHUNK + 256));
+        this.scTailIm.set(workIm.subarray(BASE_CHUNK, BASE_CHUNK + 256));
+        return { re: outRe, im: outIm };
+      },
+
+      genOFDMChunk(gear) {
+        const NFFT = 256;
+        const CP = 64;
+        const WIN = 12;
+        const symStep = NFFT + CP;
+        const activeHalf = gear.narrow ? 6 : 31;
+        const pts = CONSTELLATIONS[gear.ofdmConst];
+        const activeCount = activeHalf * 2;
+        const normScale = NFFT / Math.sqrt(activeCount); // Exact unit RMS = 1.0
+
+        while (this.ofFifoLen < BASE_CHUNK) {
+          const fRe = new Float64Array(NFFT);
+          const fIm = new Float64Array(NFFT);
+          for (let b = -activeHalf; b <= activeHalf; b++) {
+            if (b === 0) continue;
+            const bin = (b + NFFT) % NFFT;
+            const p = pts[Math.floor(Math.random() * pts.length)];
+            fRe[bin] = p[0];
+            fIm[bin] = p[1];
+          }
+          fft(fRe, fIm, true);
+
+          const extLen = symStep + WIN;
+          for (let i = 0; i < extLen; i++) {
+            const src = (i - CP + NFFT * 4) % NFFT;
+            let w = 1.0;
+            if (i < WIN) w = 0.5 * (1 - Math.cos((Math.PI * (i + 0.5)) / WIN));
+            else if (i >= extLen - WIN) w = 0.5 * (1 - Math.cos((Math.PI * (extLen - 0.5 - i)) / WIN));
+            let sRe = fRe[src] * normScale * w;
+            let sIm = fIm[src] * normScale * w;
+            if (i < WIN) {
+              sRe += this.ofOverlapRe[i];
+              sIm += this.ofOverlapIm[i];
+            }
+            if (i < symStep) {
+              this.ofFifoRe[this.ofFifoLen + i] = sRe;
+              this.ofFifoIm[this.ofFifoLen + i] = sIm;
+            } else {
+              this.ofOverlapRe[i - symStep] = sRe;
+              this.ofOverlapIm[i - symStep] = sIm;
+            }
+          }
+          this.ofFifoLen += symStep;
+        }
+
+        const outRe = this.ofFifoRe.slice(0, BASE_CHUNK);
+        const outIm = this.ofFifoIm.slice(0, BASE_CHUNK);
+        const rem = this.ofFifoLen - BASE_CHUNK;
+        this.ofFifoRe.copyWithin(0, BASE_CHUNK, this.ofFifoLen);
+        this.ofFifoIm.copyWithin(0, BASE_CHUNK, this.ofFifoLen);
+        this.ofFifoLen = rem;
+        return { re: outRe, im: outIm };
+      },
+
+      synthesizeChunk() {
+        const useOfdm = state.wave === 'ofdm' || (state.wave === 'compare' && state.audioCompareSrc === 'ofdm');
+        const gear = useOfdm ? state.activeGearOf : state.activeGearSc;
+        const modeKey = `${useOfdm ? 'of' : 'sc'}_${state.audioTap}`;
+        const doFadeIn = this.lastModeKey !== '' && this.lastModeKey !== modeKey;
+        this.lastModeKey = modeKey;
+
+        // 1. Continuous unit-RMS complex baseband waveform
+        const base = useOfdm ? this.genOFDMChunk(gear) : this.genSCFDEChunk(gear);
+
+        // 2. Nonlinear 100 W PEP PA (exact Rapp model)
+        const gain = Math.pow(10, -state.iboDb / 20);
+        const useDpd = state.tier !== 'ssb';
+        const p = useDpd ? 10.0 : 2.1;
+        const amPm = useDpd ? 0.02 : 0.34;
+        const paRe = new Float64Array(BASE_CHUNK);
+        const paIm = new Float64Array(BASE_CHUNK);
+        let outPwrSum = 0;
+
+        for (let i = 0; i < BASE_CHUNK; i++) {
+          const xRe = base.re[i] * gain;
+          const xIm = base.im[i] * gain;
+          const r = Math.hypot(xRe, xIm);
+          const comp = 1 / Math.pow(1 + Math.pow(r, 2 * p), 1 / (2 * p));
+          const phi = amPm * Math.min(r * r, 2.5);
+          const c = Math.cos(phi), s = Math.sin(phi);
+          const yRe = (xRe * c - xIm * s) * comp;
+          const yIm = (xRe * s + xIm * c) * comp;
+          paRe[i] = yRe;
+          paIm[i] = yIm;
+          outPwrSum += yRe * yRe + yIm * yIm;
+        }
+        const avgPwr = outPwrSum / BASE_CHUNK;
+        const avgWatts = Math.min(100, 100 * avgPwr);
+
+        // 3. Ionosphere + AWGN + QRN + Blanker (bypassed in TX Monitor mode)
+        let sigRe = paRe;
+        let sigIm = paIm;
+        let noisePwrIn2500 = 1e-6;
+        let rxPreAgcPwr = avgPwr;
+
+        if (state.audioTap !== 'tx_mon') {
+          sigRe = new Float64Array(BASE_CHUNK);
+          sigIm = new Float64Array(BASE_CHUNK);
+
+          const targetDelaySamp = (state.delayMs * FS) / 1000;
+          const targetEchoWt = state.delayMs <= 0.05 ? 0 : Math.min(0.82, 0.35 + state.delayMs * 0.25);
+          const rate = Math.max(0.05, state.dopplerHz);
+          const dP0 = state.playing ? (0.08 / BASE_CHUNK) * rate * 0.7 : 0;
+          const dP1 = state.playing ? (0.08 / BASE_CHUNK) * (rate * 1.9 + 0.02) : 0;
+
+          // Calibrated AWGN (same reference: 50 W avg = 0.5 in 2.5 kHz)
+          const snrLinRef = Math.pow(10, state.snrDb / 10);
+          noisePwrIn2500 = 0.5 / snrLinRef;
+          const noisePwrFs = noisePwrIn2500 * (FS / 2500);
+          const noiseStd = Math.sqrt(noisePwrFs / 2);
+
+          // Middleton Class A QRN parameters
+          const qrnProb = state.qrnPct > 0 ? (state.qrnPct / 100) * 0.015 : 0;
+          const qrnAmp = Math.sqrt(Math.max(avgPwr, 0.15)) * (3.2 + 0.055 * state.qrnPct);
+          const qrnRingLen = state.tier === 'ssb' ? 10 : 1;
+          const qrnDecay = state.tier === 'ssb' ? 0.62 : 0.0;
+
+          for (let i = 0; i < BASE_CHUNK; i++) {
+            // Smooth parameter tracking to eliminate zipper clicks when dragging sliders
+            this.curDelaySamp += 0.008 * (targetDelaySamp - this.curDelaySamp);
+            this.curEchoWt += 0.008 * (targetEchoWt - this.curEchoWt);
+
+            if (state.playing) {
+              // Phase-lock gently to visual Watterson state so audible fade matches H(f)
+              const err0 = Math.atan2(Math.sin(state.phase0 - this.aPhase0), Math.cos(state.phase0 - this.aPhase0));
+              const err1 = Math.atan2(Math.sin(state.phase1 - this.aPhase1), Math.cos(state.phase1 - this.aPhase1));
+              this.aPhase0 += dP0 + 0.0015 * err0;
+              this.aPhase1 += dP1 + 0.0015 * err1;
+            }
+            const amp0 = 0.92 + 0.16 * Math.sin(this.aPhase0 * 0.8);
+            const amp1 = 0.85 + 0.25 * Math.cos(this.aPhase1 * 0.65);
+            const normPath = 1 / Math.sqrt(1 + this.curEchoWt * this.curEchoWt);
+            const h0Re = amp0 * Math.cos(this.aPhase0) * normPath;
+            const h0Im = amp0 * Math.sin(this.aPhase0) * normPath;
+            const h1Re = amp1 * Math.cos(this.aPhase1) * this.curEchoWt * normPath;
+            const h1Im = amp1 * Math.sin(this.aPhase1) * this.curEchoWt * normPath;
+
+            // Push TX sample into circular multipath delay line
+            this.delayLineRe[this.delayPtr] = paRe[i];
+            this.delayLineIm[this.delayPtr] = paIm[i];
+
+            let yRe = paRe[i] * h0Re - paIm[i] * h0Im;
+            let yIm = paRe[i] * h0Im + paIm[i] * h0Re;
+
+            if (this.curEchoWt > 0.001) {
+              const dInt = Math.floor(this.curDelaySamp);
+              const dFrac = this.curDelaySamp - dInt;
+              const idx0 = (this.delayPtr - dInt) & 127;
+              const idx1 = (this.delayPtr - dInt - 1) & 127;
+              const eRe = this.delayLineRe[idx0] * (1 - dFrac) + this.delayLineRe[idx1] * dFrac;
+              const eIm = this.delayLineIm[idx0] * (1 - dFrac) + this.delayLineIm[idx1] * dFrac;
+              yRe += eRe * h1Re - eIm * h1Im;
+              yIm += eRe * h1Im + eIm * h1Re;
+            }
+            this.delayPtr = (this.delayPtr + 1) & 127;
+
+            // AWGN
+            yRe += randn() * noiseStd;
+            yIm += randn() * noiseStd;
+
+            // QRN Lightning impulse + IF filter ringing
+            if (qrnProb > 0 && Math.random() < qrnProb) {
+              const ph = Math.random() * 2 * Math.PI;
+              this.qrnRe += qrnAmp * Math.cos(ph);
+              this.qrnIm += qrnAmp * Math.sin(ph);
+              this.qrnRingRem = qrnRingLen;
+              this.qrnDecay = qrnDecay;
+            }
+            if (this.qrnRingRem > 0) {
+              yRe += this.qrnRe;
+              yIm += this.qrnIm;
+              this.qrnRe *= this.qrnDecay;
+              this.qrnIm *= this.qrnDecay;
+              this.qrnRingRem--;
+              if (this.qrnRingRem === 0) { this.qrnRe = 0; this.qrnIm = 0; }
+            }
+
+            sigRe[i] = yRe;
+            sigIm[i] = yIm;
+          }
+
+          // Pre-filter QRN Impulse Blanker (smoothed threshold across chunks)
+          if (state.blanker && state.qrnPct > 0) {
+            const mags = new Float64Array(BASE_CHUNK);
+            for (let i = 0; i < BASE_CHUNK; i++) mags[i] = Math.hypot(sigRe[i], sigIm[i]);
+            mags.sort();
+            const chunkThresh = mags[Math.floor(BASE_CHUNK * 0.88)] * 2.1;
+            this.blankerThresh = this.blankerThresh > 0
+              ? 0.75 * this.blankerThresh + 0.25 * chunkThresh
+              : chunkThresh;
+            const thr = this.blankerThresh;
+            for (let i = 0; i < BASE_CHUNK; i++) {
+              const m = Math.hypot(sigRe[i], sigIm[i]);
+              if (m > thr) {
+                const sc = (thr * 0.25) / m;
+                sigRe[i] *= sc;
+                sigIm[i] *= sc;
+              }
+            }
+          } else {
+            this.blankerThresh = 0;
+          }
+        }
+
+        // 4. Complex Passband Filter + 2x Upsample (9.6 -> 19.2 kHz) + USB Mix (fc = 1500 Hz) + AGC
+        const outAudio = new Float32Array(AUDIO_CHUNK);
+        const isUsbRx = state.audioTap === 'rx_usb';
+        const lpTaps = state.tier === 'ssb' ? LP_USB_SSB : LP_USB_SDR;
+        const wideRe = BP_WIDE_CX.re;
+        const wideIm = BP_WIDE_CX.im;
+        const dOsc = (2 * Math.PI * AUDIO_FC) / AUDIO_FS;
+        const interpLen = LP_INTERP_2X.length;
+
+        let filtPwrSum = 0;
+        let afRmsSum = 0;
+
+        for (let i = 0; i < BASE_CHUNK; i++) {
+          // Push baseband sample into RX filter circular history
+          this.rxHistRe[this.rxPtr] = sigRe[i];
+          this.rxHistIm[this.rxPtr] = sigIm[i];
+
+          let fRe = 0, fIm = 0;
+          if (isUsbRx) {
+            const nTaps = lpTaps.length;
+            for (let t = 0; t < nTaps; t++) {
+              const idx = (this.rxPtr - t) & 63;
+              const h = lpTaps[t];
+              fRe += this.rxHistRe[idx] * h;
+              fIm += this.rxHistIm[idx] * h;
+            }
+          } else {
+            const nTaps = wideRe.length;
+            for (let t = 0; t < nTaps; t++) {
+              const idx = (this.rxPtr - t) & 63;
+              const dr = this.rxHistRe[idx];
+              const di = this.rxHistIm[idx];
+              fRe += dr * wideRe[t] - di * wideIm[t];
+              fIm += dr * wideIm[t] + di * wideRe[t];
+            }
+          }
+          this.rxPtr = (this.rxPtr + 1) & 63;
+          filtPwrSum += fRe * fRe + fIm * fIm;
+
+          // 2x zero-stuffed upsampling + USB real mixing
+          for (let sub = 0; sub < 2; sub++) {
+            this.upHistRe[this.upPtr] = sub === 0 ? fRe : 0;
+            this.upHistIm[this.upPtr] = sub === 0 ? fIm : 0;
+
+            let uRe = 0, uIm = 0;
+            for (let t = 0; t < interpLen; t++) {
+              const idx = (this.upPtr - t) & 31;
+              const h = LP_INTERP_2X[t];
+              uRe += this.upHistRe[idx] * h;
+              uIm += this.upHistIm[idx] * h;
+            }
+            this.upPtr = (this.upPtr + 1) & 31;
+
+            this.oscPhase += dOsc;
+            if (this.oscPhase > 2 * Math.PI) this.oscPhase -= 2 * Math.PI;
+            let sample = uRe * Math.cos(this.oscPhase) - uIm * Math.sin(this.oscPhase);
+
+            // Receiver AGC-Slow (RX modes) or Calibrated Monitor Gain (TX Monitor)
+            if (state.audioTap === 'tx_mon') {
+              sample = Math.tanh(sample * 0.65);
+            } else {
+              const absS = Math.abs(sample);
+              if (absS > this.agcEnv) this.agcEnv += 0.015 * (absS - this.agcEnv);
+              else this.agcEnv += 0.00018 * (absS - this.agcEnv);
+              const agcGain = Math.min(22.0, 0.24 / Math.max(this.agcEnv, 0.012));
+              sample = Math.tanh(sample * agcGain * 1.1) / 1.1;
+            }
+
+            const outIdx = i * 2 + sub;
+            if (doFadeIn && outIdx < 128) {
+              sample *= 0.5 * (1 - Math.cos((Math.PI * outIdx) / 128));
+            }
+            outAudio[outIdx] = sample;
+            afRmsSum += sample * sample;
+          }
+        }
+
+        rxPreAgcPwr = filtPwrSum / BASE_CHUNK;
+        const afRms = Math.sqrt(afRmsSum / AUDIO_CHUNK);
+        this.updateMeters(afRms, rxPreAgcPwr, noisePwrIn2500, avgWatts);
+        return outAudio;
+      },
+
+      updateMeters(afRms, rxPwr, noisePwr2500, avgWatts) {
+        const bar = document.getElementById('audioMeterBar');
+        const txt = document.getElementById('audioSmeter');
+        const col = getThemeColors();
+        if (!state.audioOn) {
+          bar.style.width = '0%';
+          txt.textContent = 'MUTE';
+          return;
+        }
+        const pct = Math.max(4, Math.min(100, Math.round(afRms * 360)));
+        bar.style.width = `${pct}%`;
+        bar.style.background = pct > 82 ? col.error : (pct > 62 ? col.warning : col.success);
+
+        if (state.audioTap === 'tx_mon') {
+          txt.textContent = `TX ${avgWatts.toFixed(0)}W`;
+        } else {
+          // Realistic S-meter referenced to an S3 band noise floor (6 dB per S-unit)
+          const ratioDb = Math.max(0, 10 * Math.log10((rxPwr + 1e-12) / (noisePwr2500 + 1e-12)));
+          const sUnits = 3 + ratioDb / 6;
+          if (sUnits <= 9.2) {
+            txt.textContent = `S${Math.max(1, Math.min(9, Math.round(sUnits)))}`;
+          } else {
+            const overDb = Math.min(40, Math.round((sUnits - 9) * 6 / 5) * 5);
+            txt.textContent = overDb > 0 ? `S9+${overDb}` : 'S9';
+          }
+        }
+      },
+
+      pump() {
+        if (!state.audioOn || !this.ctx) return;
+        const chunkDur = AUDIO_CHUNK / AUDIO_FS; // Exact 0.125 s
+        if (this.nextTime < this.ctx.currentTime + 0.02) {
+          this.nextTime = this.ctx.currentTime + 0.04;
+        }
+        while (this.nextTime < this.ctx.currentTime + 0.28) {
+          const samples = this.synthesizeChunk();
+          const buf = this.ctx.createBuffer(1, AUDIO_CHUNK, AUDIO_FS);
+          buf.getChannelData(0).set(samples);
+          const src = this.ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(this.gainNode);
+          src.onended = () => this.activeSources.delete(src);
+          this.activeSources.add(src);
+          src.start(this.nextTime);
+          this.nextTime += chunkDur;
+        }
+      },
+
+      async start() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!this.ctx) {
+          this.ctx = new AudioCtx();
+          this.gainNode = this.ctx.createGain();
+          this.gainNode.gain.value = 0;
+          this.gainNode.connect(this.ctx.destination);
+        }
+        if (this.ctx.state === 'suspended') {
+          await this.ctx.resume();
+        }
+        this.resetStreams();
+        state.audioOn = true;
+        const now = this.ctx.currentTime;
+        this.gainNode.gain.cancelScheduledValues(now);
+        this.gainNode.gain.setValueAtTime(0, now);
+        this.gainNode.gain.linearRampToValueAtTime(state.audioVolume, now + 0.03);
+        this.nextTime = now + 0.03;
+        this.pump();
+        if (this.timer) clearInterval(this.timer);
+        this.timer = setInterval(() => this.pump(), 45);
+        syncAudioUI();
+      },
+
+      stop() {
+        state.audioOn = false;
+        if (this.timer) { clearInterval(this.timer); this.timer = null; }
+        if (this.ctx && this.gainNode) {
+          const now = this.ctx.currentTime;
+          this.gainNode.gain.cancelScheduledValues(now);
+          this.gainNode.gain.setTargetAtTime(0, now, 0.012);
+          const sourcesToStop = Array.from(this.activeSources);
+          this.activeSources.clear();
+          setTimeout(() => {
+            sourcesToStop.forEach(s => { try { s.stop(); s.disconnect(); } catch (_) {} });
+            if (!state.audioOn && this.ctx && this.ctx.state === 'running') {
+              this.ctx.suspend().catch(() => {});
+            }
+          }, 60);
+        }
+        document.getElementById('audioMeterBar').style.width = '0%';
+        document.getElementById('audioSmeter').textContent = 'MUTE';
+        syncAudioUI();
+      },
+
+      setVolume(v) {
+        state.audioVolume = v;
+        if (this.ctx && this.gainNode && state.audioOn) {
+          this.gainNode.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015);
+        }
+      }
+    };
+
+    // =========================================================================
+    // 8. EVENT WIRING
+    // =========================================================================
+    function syncAudioUI() {
+      const btn = document.getElementById('btnAudioToggle');
+      const led = document.getElementById('audioLed');
+      const lbl = document.getElementById('audioBtnLabel');
+      if (state.audioOn) {
+        btn.className = 'px-3 py-1 text-xs font-medium rounded border border-[var(--success)] bg-[var(--success)] text-white transition flex items-center gap-1.5';
+        led.className = 'inline-block w-2 h-2 rounded-full bg-white animate-pulse';
+        lbl.textContent = 'Mute Audio';
+      } else {
+        btn.className = 'px-3 py-1 text-xs font-medium rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] transition flex items-center gap-1.5';
+        led.className = 'inline-block w-2 h-2 rounded-full bg-white/50';
+        lbl.textContent = 'Listen (USB Audio)';
+      }
+
+      document.querySelectorAll('.tap-btn').forEach(b => {
+        const active = b.dataset.tap === state.audioTap;
+        b.className = `tap-btn px-2 py-1 text-xs font-medium rounded border transition ${
+          active
+            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+            : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]'
+        }`;
+      });
+
+      const cmpWrap = document.getElementById('audioCompareWrap');
+      if (state.wave === 'compare') cmpWrap.classList.remove('hidden');
+      else cmpWrap.classList.add('hidden');
+
+      document.querySelectorAll('.asrc-btn').forEach(b => {
+        const active = b.dataset.asrc === state.audioCompareSrc;
+        b.className = `asrc-btn px-2 py-1 text-xs font-medium rounded border transition ${
+          active
+            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+            : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]'
+        }`;
+      });
+
+      document.getElementById('valVolume').textContent = `${Math.round(state.audioVolume * 100)}%`;
+    }
+
     function syncButtons() {
       document.querySelectorAll('.wave-btn').forEach(b => {
         const active = b.dataset.wave === state.wave;
@@ -1560,6 +2194,7 @@
       document.getElementById('selGear').disabled = state.autoGear;
       document.getElementById('selGear').style.opacity = state.autoGear ? '0.55' : '1';
       document.getElementById('valManualGear').textContent = state.autoGear ? 'Auto (ACM)' : GEARS[state.manualGearIdx].short;
+      syncAudioUI();
     }
 
     function syncSliders() {
@@ -1574,6 +2209,30 @@
       document.getElementById('slIbo').value = state.iboDb;
       document.getElementById('valIbo').textContent = `${state.iboDb.toFixed(1)} dB IBO`;
     }
+
+    document.getElementById('btnAudioToggle').addEventListener('click', () => {
+      if (state.audioOn) audioSim.stop();
+      else audioSim.start();
+    });
+
+    document.querySelectorAll('.tap-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.audioTap = btn.dataset.tap;
+        syncAudioUI();
+      });
+    });
+
+    document.querySelectorAll('.asrc-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.audioCompareSrc = btn.dataset.asrc;
+        syncAudioUI();
+      });
+    });
+
+    document.getElementById('slVolume').addEventListener('input', e => {
+      audioSim.setVolume(parseInt(e.target.value, 10) / 100);
+      syncAudioUI();
+    });
 
     document.querySelectorAll('.wave-btn').forEach(btn => {
       btn.addEventListener('click', () => {

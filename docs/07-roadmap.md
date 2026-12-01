@@ -1,0 +1,78 @@
+# `open-hf-2800` Master Project Roadmap & Phase Tracker
+
+This document consolidates the physical-layer, simulation, RF bench validation, networking, and frontier-mode phases across [`docs/02-architecture-plan.md`](02-architecture-plan.md), [`docs/04-design-rationale.md`](04-design-rationale.md), and [`docs/06-upper-layers-and-networking.md`](06-upper-layers-and-networking.md) into a single milestone and exit-criteria tracker.
+
+> **Host policy:** Keep `ghostwheel` (laptop) build-free — author code, docs, unit tests, and plots locally, and run heavy Monte Carlo sweeps or native builds on `random`.
+
+---
+
+## Status Overview
+
+| Phase | Scope | Status | Primary Artifacts |
+| :--- | :--- | :---: | :--- |
+| **Phase 0** | Regulatory envelope, architecture, rationale, primers & interactive browser sandbox | **Done** | `docs/01`–`06`, `sandbox/hf_modulation_sandbox.html` |
+| **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration, Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
+| **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **In Progress** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py` |
+| **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Planned** | `modem/` or `bench/` (WAV/IQ loopback) |
+| **Phase 3** | Live on-air prototype: real-time audio/SDR daemon, QC-LDPC + Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API & Profile 1 (Native Streams / Pat-Winlink shim) | **Planned** | Real-time modem + L2 daemon + on-air logs |
+| **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
+
+---
+
+## Detailed Phase Breakdown & Exit Criteria
+
+### Phase 0 — Architecture, Regulatory Envelope & Interactive Sandbox *(Done)*
+- [x] Document US FCC Part 97 rules post–Jan 8, 2024 (`01-regulatory-envelope.md`: 2.8 kHz cap, 500 Hz ACDS, −43 dBc spurious, § 97.119 ID, § 97.309(a)(4) / § 97.113(a)(4) openness).
+- [x] Define baseline `UW-SC-FDE + APSK + QC-LDPC + IR-HARQ` architecture, Tier 1 SSB vs. Tier 2 SDR ladder, and design rationale (`02`–`05`).
+- [x] Define Layer 2 Link API and Upper-Layer Profiles 1–3 (`06-upper-layers-and-networking.md`).
+- [x] Build interactive browser baseband DSP & real-time USB audio sandbox (`sandbox/hf_modulation_sandbox.html`).
+
+---
+
+### Phase 1 — Quantitative RF/DSP Simulation Suite (`sim/`)
+
+#### Phase 1A — Baseline `UW-SC-FDE` vs. `W-OFDM` *(Done)*
+- [x] Modular pure-Python/NumPy package (`sim/open_hf_sim/`) with unit & physics test suite (`sim/tests/test_suite.py`).
+- [x] Exact Rapp SSPA backoff calibration (`pa.py`) enforcing $\le -43.2\text{ dBc}$ ACPR and $<2.8\text{ kHz}$ OBW ($<500\text{ Hz}$ for narrow `G0`) under 100 W PEP for Tier 1 Class AB vs. Tier 2 DPD.
+- [x] ITU-R F.1487 Watterson channels (`awgn`, `quiet`, `moderate`, `disturbed`, `nvis`) + Middleton Class A QRN + pre-FFT blanking.
+- [x] Real $N=576$ dual-diagonal QC-LDPC ($R=1/3..5/6$) + blind UW LMMSE CIR estimation + 3-pass Iterative Turbo-FDE vs. Wiener-interpolated `W-OFDM`.
+- [x] Full 12-scenario sweep on `random` (`run_on_random.sh`) confirming:
+  - **1.8×–2.4×** more clean average TX Watts for `UW-SC-FDE` vs. `W-OFDM` at −43 dBc ACPR.
+  - **+112% to +173%** net goodput gain across 0 to +24 dB PEP-referenced SNR (10.5 kbps clean AWGN Tier 2 ceiling).
+  - **+24%** Turbo-FDE throughput gain over 1-pass Linear MMSE on ITU-R Disturbed (+24 dB).
+  - Identified two concrete engineering targets for Phase 1B: (1) kurtosis-gated adaptive QRN blanking to prevent high-SNR peak clipping, and (2) severe-Doppler NVIS plateau (~3.6 kbps) motivating OTFS.
+
+#### Phase 1B — `OTFS` Receiver, Adaptive QRN Blanker & `2×2 Dual-Pol MIMO` *(Next)*
+- [ ] **Kurtosis-Gated Adaptive Pre-FFT Blanker (`blanker.py`):** Measure complex excess kurtosis to engage impulse soft-clipping only when heavy-tailed QRN is present (zero signal-peak clipping at +24..+30 dB SNR).
+- [ ] **Full `OTFS` Delay-Doppler Receiver (`waveforms/otfs.py`):** Implement embedded Delay-Doppler pilot + guard framing, 2D Delay-Doppler channel estimation, and 2D LMMSE / interference-cancellation Delay-Doppler equalizer hooked into the exact same QC-LDPC codes and Rapp PA calibration.
+- [ ] **High-Doppler Crossover Benchmark:** Add a **Severe Auroral / High-Lat** preset (4.0 ms, 6.0 Hz Doppler) alongside Disturbed NVIS (4.0 ms, 3.0 Hz) to measure the exact Doppler spread where `OTFS` overtakes `UW-SC-FDE`.
+- [ ] **`2×2 Dual-Pol HF MIMO` (`waveforms/mimo_sc_fde.py`):** Implement Tier 2 SDR dual-polarization (O-mode / X-mode) 2×2 `UW-SC-FDE` (orthogonal Zadoff-Chu UWs per polarization, 2×2 frequency-domain MMSE/Turbo-FDE) under identical total 100 W PEP (50 W + 50 W) and polarization correlation $\rho \in \{0.0, 0.3, 0.6\}$, verifying the 15–20+ kbps 2.8 kHz ceiling.
+- [ ] **Exit criteria:** Full Phase 1B sweep on `random`, updated `sim/results/` plots & tables, all unit/physics tests passing.
+
+---
+
+### Phase 2 — Bench RF Loopback & Async Sync Prototype (`bench/`)
+- [ ] **Async Acquisition & Tracking:** Self-synchronizing Zadoff-Chu / linear-chirp preamble detector (target $P_d \ge 99\%$, $P_{fa} < 10^{-4}$ down to −10 to −12 dB SNR), fine fractional symbol timing, CFO estimation/tracking, and soundcard sample-rate-offset (SRO) compensation.
+- [ ] **USB-DATA Audio & Direct I/Q Loopback CLI:** Generate 48 kHz WAV audio (centered at 1,500 Hz USB passband) and complex `.cf32` baseband I/Q bursts; decode recorded off-air/loopback captures offline with full EVM, spectrum, OBW, and ACPR diagnostics.
+- [ ] **Bench Hardware Verification (Real 100 W SSB Rig + Dummy Load + Attenuator → SDR):**
+  - Measure real 99% OBW ($<2.8\text{ kHz}$) and actual IMD3 skirts vs. Rapp Tier 1 model at zero-ALC drive.
+  - Measure analog/DSP SSB filter amplitude & group-delay ripple and confirm UW-SC-FDE auto-equalization.
+  - Measure real CAT PTT + mechanical relay + USB audio T/R turnaround latency to calibrate burst duration.
+- [ ] **Exit criteria:** Error-free multi-gear bench loopback through a real amateur HF transceiver into an SDR with measured OBW < 2.8 kHz and ACPR $\le -43\text{ dBc}$.
+
+---
+
+### Phase 3 — Live On-Air Prototype & Upper-Layer Profile 1
+- [ ] **Layer 2 ARQ & Framing Engine:** Type-II IR-HARQ (rate-compatible punctured/extended QC-LDPC), CRC-aided short control/ACK bursts, closed-loop ACM gear shifting, compact callsign+SSID addressing, and mandatory **47 CFR § 97.119** station ID enforcement.
+- [ ] **Layer 2 Link API Daemon:** Local TCP/IPC boundary exposing Multiplexed Cleartext Reliable Streams (resumable byte offsets + optional public `zstd`), Best-Effort FEC Datagrams, and live `LINK_STATUS` telemetry.
+- [ ] **Profile 1 Clients (Day-1 On-Air):** Interactive keyboard chat, resumable chunked file transfer, and Pat/Winlink B2F TNC compatibility shim.
+- [ ] **On-Air Field Trials:** Benchmark live NVIS (80m/40m) and skywave (20m/15m/10m) goodput, turnaround efficiency, and weak-signal 500 Hz ACDS fallback.
+- [ ] **Exit criteria:** Sustained two-station on-air file/email/chat sessions across NVIS and skywave with logged SNR vs. goodput curves matching simulation within ~2–3 dB.
+
+---
+
+### Phase 4 — Open Spec Publication, IP Gateway, DTN & Frontier SDR Modes
+- [ ] **Public Open Specification (RFC):** Publish complete wire format, FEC parity matrices, framing, and public `zstd` dictionary for **§ 97.309(a)(4)** compliance and independent third-party decoders.
+- [ ] **Profile 2 (`ohf-ipd`):** User-space `tun0` IP gateway with Split-TCP PEP, ROHC/SCHC UDP/ICMP compression, and strict Part 97 outbound firewall (blocking OS chatter & encrypted transports under § 97.113(a)(4)).
+- [ ] **Profile 3 (Cleartext Amateur DTN):** Bundle Protocol v7 convergence layer with store-and-forward custody transfer and optional Ed25519 authentication signatures (100% cleartext payload).
+- [ ] **Tier 2 SDR Frontier Modes On Air:** Real-time `OTFS` disturbed-channel fallback and coherent dual-channel SDR `2×2 Dual-Pol MIMO` trials.

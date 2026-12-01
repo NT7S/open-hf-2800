@@ -15,13 +15,19 @@ An open-source, FCC Part 97–compliant high-throughput HF data modulation archi
 open-hf-2800/
 ├── README.md
 ├── docs/
-│   ├── 01-regulatory-envelope.md   # Current FCC Part 97 constraints (post-Jan 2024)
-│   ├── 02-architecture-plan.md     # PHY/MAC design, hardware tiers, and phased roadmap
-│   └── 03-dsp-primer.md            # Plain-English RF & DSP concept reference
+│   ├── 01-regulatory-envelope.md       # Current FCC Part 97 constraints (post-Jan 2024)
+│   ├── 02-architecture-plan.md         # PHY/MAC design, hardware tiers, and phased roadmap
+│   ├── 03-dsp-primer.md                # Plain-English RF & DSP concept reference
+│   ├── 04-design-rationale.md          # Detailed design choices, trade-offs & discarded alternatives
+│   ├── 05-average-ham-primer.md        # Approachable guide for the everyday ham operator
+│   ├── 06-upper-layers-and-networking.md # L2 Link API, Native Streams, Split-TCP IP & DTN
+│   └── 07-roadmap.md                   # Consolidated master roadmap, phases & exit criteria
 ├── sandbox/
 │   └── hf_modulation_sandbox.html  # Interactive browser baseband DSP simulator
 └── sim/
-    └── README.md                   # Roadmap for Phase 1 Python/NumPy batch simulations
+    ├── README.md                   # Phase 1 quantitative RF/DSP simulation suite & results
+    ├── open_hf_sim/                # Modular Python/NumPy PHY, PA, Watterson/QRN & benchmark engine
+    └── tests/                      # Unit & RF physics verification suite
 ```
 
 ## Quick Start — Interactive Sandbox
@@ -30,3 +36,4 @@ Open [`sandbox/hf_modulation_sandbox.html`](sandbox/hf_modulation_sandbox.html) 
 - Real-time RF spectrum vs. the **2.8 kHz Part 97 mask** and **−43 dBc** spurious threshold
 - Head-to-head **UW-SC-FDE (APSK)** vs. **W-OFDM (QAM)** through the same 100 W Class AB PA
 - Live **Watterson multipath/Doppler** fading notches, **lightning QRN** crashes, **Turbo-FDE** equalization, and **Auto-Gearbox** graceful fallback
+- Real-time **Web Audio USB/SSB audio simulation** (1.5 kHz USB passband, AGC-Slow, S-meter, RX 2.8 kHz / RX Wideband splatter / TX Post-PA monitor taps, and Head-to-Head SC-FDE vs. OFDM A/B auditioning)
