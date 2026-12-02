@@ -221,6 +221,12 @@ class OpenHFLinkEngine:
                 if resume_offset > 0:
                     st.tx_offset = resume_offset
                     st.tx_acked_offset = resume_offset
+                    st.tx_closed = False
+                elif st.tx_closed and len(st.tx_buf) == 0:
+                    # Allow clean back-to-back transfers on the same stream_id (e.g. multiple files on Stream #2)
+                    st.tx_offset = 0
+                    st.tx_acked_offset = 0
+                    st.tx_closed = False
             return st
 
     def send_stream_data(
@@ -320,6 +326,8 @@ class OpenHFLinkEngine:
                 "bytes_tx_app": self.bytes_tx_app,
                 "bytes_rx_app": self.bytes_rx_app,
                 "bytes_tx_wire": self.bytes_tx_wire,
+                "stream_tx_acked": {str(sid): s.tx_acked_offset for sid, s in self._streams.items()},
+                "stream_tx_queued": {str(sid): len(s.tx_buf) for sid, s in self._streams.items()},
                 "id_count": self.id_tracker.id_count,
                 "id_due_in_sec": round(self.id_tracker.seconds_until_id_due(), 1),
             }
@@ -683,6 +691,11 @@ class OpenHFLinkEngine:
 
                 st = self.open_stream(frame.stream_id, urgent=frame.is_urgent)
                 off = frame.stream_offset
+                if st.rx_closed and off == 0:
+                    # Fresh transfer starting on a previously completed stream (e.g. second file on Stream #2)
+                    st.rx_offset = 0
+                    st.rx_closed = False
+                    st.rx_ooo.clear()
                 if off >= st.rx_offset:
                     st.rx_ooo[off] = raw_data
                 # Deliver contiguous in-order chunks starting at st.rx_offset

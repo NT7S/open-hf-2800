@@ -10,19 +10,27 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 import queue
 import socket
 import threading
 from typing import Any
 
 from .callsign import CallsignAddress
+from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
 
 
 class L2ApiServer:
-    """Multi-client local TCP JSON-lines server exposing OpenHFLinkEngine."""
+    """Multi-client local TCP JSON-lines server exposing OpenHFLinkEngine (with optional auto-receive inbox)."""
 
-    def __init__(self, engine: OpenHFLinkEngine, host: str = "127.0.0.1", port: int = 7350) -> None:
+    def __init__(
+        self,
+        engine: OpenHFLinkEngine,
+        host: str = "127.0.0.1",
+        port: int = 7350,
+        rx_dir: Path | str | None = None,
+    ) -> None:
         self.engine = engine
         self.host = host
         self.port = int(port)
@@ -31,6 +39,9 @@ class L2ApiServer:
         self._clients_lock = threading.Lock()
         self._running = False
         self._accept_thread: threading.Thread | None = None
+        self.file_receiver: AutoFileReceiver | None = (
+            AutoFileReceiver(Path(rx_dir), on_event=self._broadcast) if rx_dir else None
+        )
 
         # Chain engine callbacks (preserving any existing callbacks, e.g. WinlinkTncShim!)
         self._prev_on_stream_data = engine.on_stream_data
@@ -107,6 +118,8 @@ class L2ApiServer:
                 "fin": fin,
             }
         )
+        if stream_id == FILE_STREAM_ID and self.file_receiver is not None:
+            self.file_receiver.feed_chunk(offset, data, fin, snr_db=self.engine.last_rx_snr_db)
         if self._prev_on_stream_data is not None:
             self._prev_on_stream_data(stream_id, offset, data, fin)
 
@@ -125,6 +138,9 @@ class L2ApiServer:
 
     def _on_state_change(self, state: str, peer: str | None) -> None:
         self._broadcast({"event": "STATE", "state": state, "peer": peer})
+        # If auto-receive inbox has a partial file on disk when peer reconnects, request automatic STREAM_RESUME!
+        if state == "CONNECTED" and self.file_receiver is not None and self.file_receiver.partial_bytes > 0:
+            self.engine.request_stream_resume(FILE_STREAM_ID, self.file_receiver.partial_bytes)
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 

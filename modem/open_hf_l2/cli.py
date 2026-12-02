@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 from pathlib import Path
 import signal
-import struct
 import threading
 import time
+from typing import Any
 
 from .api_server import L2ApiClient, L2ApiServer
-from .cbor_codec import cbor_dumps, cbor_loads
+from .file_transfer import (
+    AutoFileReceiver,
+    FILE_STREAM_ID,
+    pack_file_stream_payload,
+    unpack_file_stream_payload,
+)
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .rig_io import (
@@ -36,31 +40,14 @@ from .winlink_shim import WinlinkTncShim
 
 
 CHAT_STREAM_ID = 1
-FILE_STREAM_ID = 2
 
-
-# ---------------------------------------------------------------------------
-# Shared Profile 1 Resumable File Framing Helpers
-# ---------------------------------------------------------------------------
-
-
-def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:
-    """Pack file into [4B meta_len][CBOR {name, size, sha256}][raw bytes] -> (stream_bytes, sha256_hex)."""
-    raw = file_path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    meta = cbor_dumps({"name": file_path.name, "size": len(raw), "sha256": digest})
-    return struct.pack(">I", len(meta)) + meta + raw, digest
-
-
-def unpack_file_stream_payload(stream_bytes: bytes) -> tuple[str, int, str, bytes, bool]:
-    """Unpack completed file stream and verify SHA-256 integrity."""
-    if len(stream_bytes) < 4:
-        raise ValueError("Stream too short for file metadata length")
-    meta_len = struct.unpack_from(">I", stream_bytes, 0)[0]
-    meta = cbor_loads(stream_bytes[4 : 4 + meta_len])
-    body = stream_bytes[4 + meta_len : 4 + meta_len + int(meta["size"])]
-    calc = hashlib.sha256(body).hexdigest()
-    return str(meta["name"]), int(meta["size"]), str(meta["sha256"]), body, (calc == meta["sha256"])
+__all__ = [
+    "cli_daemon",
+    "cli_chat",
+    "cli_file",
+    "pack_file_stream_payload",
+    "unpack_file_stream_payload",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +118,11 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "--calibrate-tx",
         action="store_true",
         help="Transmit one ~2.0 s G4 calibration burst (with § 97.119 ID) to adjust TX drive to 0-1 bar ALC, then exit",
+    )
+    p.add_argument(
+        "--rx-dir",
+        default="./ohf_inbox",
+        help="Always-on auto-receive inbox folder for incoming Stream #2 files (pass '' to disable)",
     )
     p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7)")
     p.add_argument("--min-gear", default="G0", help="Minimum ACM gear")
@@ -205,7 +197,23 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         max_gear=args.max_gear,
         ack_timeout_sec=args.ack_timeout,
     )
-    api = L2ApiServer(engine, host=args.host, port=args.api_port)
+    rx_dir = args.rx_dir.strip() or None
+    api = L2ApiServer(engine, host=args.host, port=args.api_port, rx_dir=rx_dir)
+    if api.file_receiver is not None:
+        orig_on_ev = api.file_receiver.on_event
+
+        def _log_file_ev(ev: dict[str, Any]) -> None:
+            phase = ev.get("phase")
+            if phase == "start":
+                print(f"[ohf-daemon] Incoming file: {ev.get('name')} ({ev.get('size')} B)...", flush=True)
+            elif phase == "complete":
+                tag = "PASS" if ev.get("sha_ok") else "FAIL"
+                print(f"[ohf-daemon] Saved {ev.get('path')} ({ev.get('size')} B, SHA-256 {tag})", flush=True)
+            if orig_on_ev is not None:
+                orig_on_ev(ev)
+
+        api.file_receiver.on_event = _log_file_ev
+
     tnc = (
         WinlinkTncShim(engine, host=args.host, ctrl_port=args.tnc_ctrl_port, data_port=args.tnc_data_port)
         if args.tnc_ctrl_port > 0
@@ -220,7 +228,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     print(
         f"[ohf-daemon] Callsign={engine.local_addr.format()} | Backend={args.backend} | PTT={args.ptt} | "
         f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
-        + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else ""),
+        + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
+        + (f" | Inbox={rx_dir}" if rx_dir else ""),
         flush=True,
     )
 
@@ -248,7 +257,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 2. `ohf-chat` — Profile 1 Interactive Chat Client
+# 2. `ohf-chat` — Profile 1 Interactive Chat Client (with /sendfile & FILE_RX alerts)
 # ---------------------------------------------------------------------------
 
 
@@ -265,8 +274,10 @@ def cli_chat(argv: list[str] | None = None) -> int:
         cli.connect_peer(args.peer)
 
     stop = threading.Event()
+    active_send: dict[str, Any] = {"name": None, "total": 0, "last_acked": -1}
 
     def _event_printer() -> None:
+        last_rx_pct = -20.0
         while not stop.is_set():
             ev = cli.next_event(timeout=0.3)
             if ev is None:
@@ -281,9 +292,54 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 print(f"\r[DGRAM {ev.get('src')} | SNR {ev.get('snr_db')} dB] {txt}\n> ", end="", flush=True)
             elif et == "STATE":
                 print(f"\r[LINK] State={ev.get('state')} Peer={ev.get('peer')}\n> ", end="", flush=True)
+            elif et == "FILE_RX":
+                phase = ev.get("phase")
+                if phase == "start":
+                    last_rx_pct = 0.0
+                    print(f"\r[FILE RX] Incoming {ev.get('name')} ({ev.get('size'):,} B)...\n> ", end="", flush=True)
+                elif phase == "progress":
+                    pct = float(ev.get("pct", 0.0))
+                    if pct - last_rx_pct >= 20.0 and pct < 100.0:
+                        last_rx_pct = pct
+                        snr = ev.get("snr_db")
+                        snr_s = f" | SNR={snr:+.1f} dB" if snr is not None else ""
+                        print(
+                            f"\r[FILE RX] {ev.get('name')} {ev.get('received'):,} / {ev.get('total'):,} B ({pct:.0f}%){snr_s}\n> ",
+                            end="",
+                            flush=True,
+                        )
+                elif phase == "complete":
+                    tag = "PASS" if ev.get("sha_ok") else "FAIL"
+                    print(
+                        f"\r[FILE RX] Saved {ev.get('path')} ({ev.get('size'):,} B, SHA-256 {tag})\n> ",
+                        end="",
+                        flush=True,
+                    )
+            elif et == "LINK_STATUS" and active_send["name"] is not None:
+                acked = int(ev.get("stream_tx_acked", {}).get(str(FILE_STREAM_ID), 0))
+                total = int(active_send["total"])
+                if acked != active_send["last_acked"] and total > 0:
+                    active_send["last_acked"] = acked
+                    pct = min(100.0, 100.0 * acked / float(total))
+                    if acked >= total:
+                        print(
+                            f"\r[FILE TX] Sent {active_send['name']} (100% ACKed, Gear={ev.get('tx_gear')}, HARQ={ev.get('harq_repairs_tx')})\n> ",
+                            end="",
+                            flush=True,
+                        )
+                        active_send["name"] = None
+                    else:
+                        print(
+                            f"\r[FILE TX] {active_send['name']} {acked:,} / {total:,} B ({pct:.0f}%) | Gear={ev.get('tx_gear')}\n> ",
+                            end="",
+                            flush=True,
+                        )
 
     threading.Thread(target=_event_printer, daemon=True).start()
-    print(f"Connected to ohf-daemon at {args.host}:{args.port}. Type /status, /connect <CALL>, /cq <msg>, or text.")
+    print(
+        f"Connected to ohf-daemon at {args.host}:{args.port}.\n"
+        f"Commands: /connect <CALL>, /cq <msg>, /sendfile <path>, /status, /id, /disconnect, /quit"
+    )
 
     try:
         while True:
@@ -300,6 +356,19 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 cli.disconnect_peer()
             elif s.startswith("/cq "):
                 cli.send_dgram("CQ", s[4:].encode("utf-8"))
+            elif s.startswith("/sendfile "):
+                fpath = Path(s[10:].strip()).expanduser()
+                if not fpath.is_file():
+                    print(f"[FILE TX] File not found: {fpath}")
+                    continue
+                stream_bytes, digest = pack_file_stream_payload(fpath)
+                active_send.update({"name": fpath.name, "total": len(stream_bytes), "last_acked": -1})
+                cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=True, urgent=False, resume_offset=0)
+                cli.send_stream_data(FILE_STREAM_ID, stream_bytes, fin=True)
+                print(
+                    f"[FILE TX] Queued {fpath.name} ({fpath.stat().st_size:,} B, sha256={digest[:12]}...) "
+                    f"on background Stream #2 — keep typing chat anytime!"
+                )
             elif s == "/id":
                 cli.send_cmd({"cmd": "ID_NOW"})
             elif s == "/status":
@@ -321,13 +390,14 @@ def cli_chat(argv: list[str] | None = None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 3. `ohf-file` — Profile 1 Resumable Chunked File Transfer Client
+# 3. `ohf-file` — Profile 1 Resumable Chunked File Transfer Client (Live Progress)
 # ---------------------------------------------------------------------------
 
 
 def _file_send(args: argparse.Namespace) -> int:
     fpath = Path(args.file)
     stream_bytes, digest = pack_file_stream_payload(fpath)
+    total_stream = len(stream_bytes)
     cli = L2ApiClient(args.host, args.port)
     try:
         st = cli.get_status()
@@ -351,21 +421,43 @@ def _file_send(args: argparse.Namespace) -> int:
             urgent=False,
             resume_offset=offset,
         )
-        print(f"[SEND] {fpath.name} ({len(stream_bytes)} B stream, sha256={digest[:12]}...) from offset {offset}")
+        t_start = time.monotonic()
+        print(f"[SEND] {fpath.name} ({fpath.stat().st_size:,} B file, {total_stream:,} B stream, sha256={digest[:12]}...) from offset {offset}")
         cli.send_stream_data(FILE_STREAM_ID, stream_bytes[offset:], fin=True)
 
+        last_acked = offset
         while True:
-            ev = cli.next_event(timeout=0.3)
+            ev = cli.next_event(timeout=0.25)
             if ev and ev.get("event") == "STREAM_RESUME_REQ" and ev.get("stream_id") == FILE_STREAM_ID:
                 new_off = int(ev["rx_offset"])
-                print(f"[SEND] Peer requested STREAM_RESUME at byte {new_off}")
+                print(f"[SEND] Peer requested STREAM_RESUME at byte {new_off:,}")
+                offset = new_off
+                last_acked = new_off
                 cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=not args.no_compress, resume_offset=new_off)
                 cli.send_stream_data(FILE_STREAM_ID, stream_bytes[new_off:], fin=True)
+
             st = cli.get_status()
-            if st.get("tx_queue_bytes", 0) == 0 and st.get("in_flight_seq") is None:
+            acked = int(st.get("stream_tx_acked", {}).get(str(FILE_STREAM_ID), last_acked))
+            queued = int(st.get("stream_tx_queued", {}).get(str(FILE_STREAM_ID), 0))
+            if acked > last_acked:
+                last_acked = acked
+                elapsed = max(time.monotonic() - t_start, 0.05)
+                pct = min(100.0, 100.0 * acked / float(max(total_stream, 1)))
+                eff_bps = 8.0 * max(0, acked - offset) / elapsed
+                snr = st.get("rx_snr_db")
+                snr_s = f" | SNR={snr:+.1f} dB" if snr is not None else ""
                 print(
-                    f"[SEND] Transfer complete! Gear={st.get('tx_gear')} "
-                    f"HARQ repairs={st.get('harq_repairs_tx')} Wire bytes={st.get('bytes_tx_wire')}"
+                    f"[SEND] {fpath.name}  {acked:,} / {total_stream:,} B ({pct:5.1f}%) | "
+                    f"Gear={st.get('tx_gear')} ({st.get('tx_bps')} bps){snr_s} | "
+                    f"HARQ={st.get('harq_repairs_tx')} | {eff_bps/1000.0:.2f} kbps eff",
+                    flush=True,
+                )
+
+            if queued == 0 and st.get("in_flight_seq") is None and acked >= total_stream:
+                elapsed = max(time.monotonic() - t_start, 0.05)
+                print(
+                    f"[SEND] Transfer complete in {elapsed:.1f}s! Gear={st.get('tx_gear')} "
+                    f"HARQ repairs={st.get('harq_repairs_tx')} Wire bytes={st.get('bytes_tx_wire'):,}"
                 )
                 return 0
     finally:
@@ -374,36 +466,51 @@ def _file_send(args: argparse.Namespace) -> int:
 
 def _file_recv(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    part_path = out_dir / "incoming.ohf.part"
-    buf = bytearray(part_path.read_bytes()) if part_path.exists() else bytearray()
 
+    def _printer(ev: dict[str, Any]) -> None:
+        phase = ev.get("phase")
+        snr = ev.get("snr_db")
+        snr_s = f" | SNR={snr:+.1f} dB" if snr is not None else ""
+        if phase == "start":
+            print(f"[RECV] Incoming: {ev.get('name')} ({ev.get('size'):,} B, sha256={str(ev.get('sha256'))[:12]}...){snr_s}", flush=True)
+        elif phase == "progress" and ev.get("total", 0) > 0:
+            print(
+                f"[RECV] {ev.get('name')}  {ev.get('received'):,} / {ev.get('total'):,} B ({ev.get('pct'):5.1f}%){snr_s}",
+                flush=True,
+            )
+        elif phase == "complete":
+            tag = "PASS" if ev.get("sha_ok") else "FAIL"
+            print(
+                f"[RECV] Saved {ev.get('path')} ({ev.get('size'):,} B) | SHA-256={tag} ({str(ev.get('sha256'))[:12]}...)",
+                flush=True,
+            )
+
+    receiver = AutoFileReceiver(out_dir, on_event=_printer)
     cli = L2ApiClient(args.host, args.port)
+    last_snr: float | None = None
     try:
-        cli.open_stream(FILE_STREAM_ID, name="recv", resume_offset=len(buf))
-        if len(buf) > 0:
-            print(f"[RECV] Existing partial transfer found ({len(buf)} bytes); will send STREAM_RESUME on connect.")
-        print(f"[RECV] Waiting for Stream #{FILE_STREAM_ID} on {args.host}:{args.port}...")
+        cli.open_stream(FILE_STREAM_ID, name="recv", resume_offset=receiver.partial_bytes)
+        if receiver.partial_bytes > 0:
+            print(f"[RECV] Existing partial transfer found ({receiver.partial_bytes:,} B); will send STREAM_RESUME on connect.")
+        mode_s = "watch mode (multi-file)" if args.watch else "single-file mode"
+        print(f"[RECV] Listening for Stream #{FILE_STREAM_ID} on {args.host}:{args.port} ({mode_s}) -> {out_dir}", flush=True)
         while True:
             ev = cli.next_event(timeout=0.5)
             if ev is None:
                 continue
-            if ev.get("event") == "STATE" and ev.get("state") == "CONNECTED" and len(buf) > 0:
-                cli.send_cmd({"cmd": "STREAM_RESUME", "stream_id": FILE_STREAM_ID, "rx_offset": len(buf)})
-            elif ev.get("event") == "STREAM_DATA" and ev.get("stream_id") == FILE_STREAM_ID:
+            et = ev.get("event")
+            if et == "LINK_STATUS":
+                last_snr = ev.get("rx_snr_db")
+            elif et == "STATE" and ev.get("state") == "CONNECTED" and receiver.partial_bytes > 0:
+                cli.send_cmd({"cmd": "STREAM_RESUME", "stream_id": FILE_STREAM_ID, "rx_offset": receiver.partial_bytes})
+            elif et == "STREAM_DATA" and ev.get("stream_id") == FILE_STREAM_ID:
                 off = int(ev["offset"])
                 chunk = base64.b64decode(ev["data_b64"])
-                if off == len(buf):
-                    buf.extend(chunk)
-                    part_path.write_bytes(buf)
-                print(f"[RECV] Received {len(buf)} bytes (fin={ev.get('fin')})")
-                if ev.get("fin"):
-                    name, size, sha, body, ok = unpack_file_stream_payload(bytes(buf))
-                    dest = out_dir / Path(name).name
-                    dest.write_bytes(body)
-                    part_path.unlink(missing_ok=True)
-                    print(f"[RECV] Saved {dest} ({size} B) | SHA-256={'PASS' if ok else 'FAIL'} ({sha[:12]}...)")
-                    return 0 if ok else 1
+                rec = receiver.feed_chunk(off, chunk, bool(ev.get("fin")), snr_db=last_snr)
+                if rec is not None and not args.watch:
+                    return 0 if rec.get("sha_ok") else 1
+    except KeyboardInterrupt:
+        return 0
     finally:
         cli.close()
 
@@ -412,7 +519,7 @@ def cli_file(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="open-hf-2800 Profile 1 Resumable File Transfer")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    ps = sub.add_parser("send", help="Send a file over L2 Stream #2")
+    ps = sub.add_parser("send", help="Send a file over L2 Stream #2 with live progress")
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=7350)
     ps.add_argument("--peer", default="")
@@ -421,10 +528,11 @@ def cli_file(argv: list[str] | None = None) -> int:
     ps.add_argument("--resume-offset", type=int, default=0)
     ps.add_argument("--no-compress", action="store_true")
 
-    pr = sub.add_parser("recv", help="Receive a file over L2 Stream #2")
+    pr = sub.add_parser("recv", help="Receive file(s) over L2 Stream #2 with live progress")
     pr.add_argument("--host", default="127.0.0.1")
     pr.add_argument("--port", type=int, default=7351)
     pr.add_argument("--out-dir", required=True)
+    pr.add_argument("--watch", action="store_true", help="Stay running to receive unlimited back-to-back files")
 
     args = p.parse_args(argv)
     return _file_send(args) if args.cmd == "send" else _file_recv(args)

@@ -390,6 +390,65 @@ def test_streaming_preamble_detector_and_comp_negotiation() -> None:
     print(f"[PASS] test_streaming_preamble_detector_and_comp_negotiation (0 dB band-noise G1 caught & decoded, SNR={rx.est_snr_db:+.1f} dB)")
 
 
+def test_auto_inbox_back_to_back_files_and_events() -> None:
+    """Verify always-on daemon --rx-dir auto-receives two back-to-back files with zero receiver command + emits FILE_RX."""
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, cfo_hz=-8.0), seed=88)
+    eng_a = OpenHFLinkEngine("NT7S", hub.register("NT7S"), initial_gear="G6")
+    eng_b = OpenHFLinkEngine("W7AW", hub.register("W7AW"), initial_gear="G6")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        inbox_b = td_path / "inbox_b"
+        f1 = td_path / "first_wx.txt"
+        f2 = td_path / "second_log.txt"
+        f1.write_text("FIRST AUTO-INBOX FILE DE NT7S 73!\n" * 45)
+        f2.write_text("SECOND BACK-TO-BACK FILE ON SAME STREAM #2 DE NT7S!\n" * 35)
+
+        api_a = L2ApiServer(eng_a, port=0)
+        api_b = L2ApiServer(eng_b, port=0, rx_dir=inbox_b)
+        api_a.start()
+        api_b.start()
+        eng_a.start()
+        eng_b.start()
+        try:
+            # Simulate ohf-chat connected to W7AW (no ohf-file recv running!)
+            chat_b = L2ApiClient("127.0.0.1", api_b.bound_port)
+            cli_a = L2ApiClient("127.0.0.1", api_a.bound_port)
+
+            cli_a.connect_peer("W7AW", gear="G6")
+            assert _wait_until(lambda: eng_a.state == "CONNECTED" and eng_b.state == "CONNECTED", timeout_sec=10.0)
+
+            # Send File 1 then File 2 back-to-back on Stream #2!
+            for idx_f, fp in enumerate((f1, f2), start=1):
+                sb, _ = pack_file_stream_payload(fp)
+                cli_a.open_stream(2, name=fp.name, compressible=True, urgent=False, resume_offset=0)
+                cli_a.send_stream_data(2, sb, fin=True)
+                assert _wait_until(lambda p=inbox_b / fp.name: p.exists(), timeout_sec=15.0), f"File {idx_f} not auto-saved"
+                assert (inbox_b / fp.name).read_bytes() == fp.read_bytes()
+                assert _wait_until(lambda: eng_a.is_tx_idle(), timeout_sec=10.0)
+
+            # Verify ohf-chat client on W7AW received FILE_RX start/progress/complete events for both files!
+            file_events = []
+            while True:
+                ev = chat_b.next_event(timeout=0.1)
+                if ev is None:
+                    break
+                if ev.get("event") == "FILE_RX":
+                    file_events.append(ev)
+            completes = [e for e in file_events if e.get("phase") == "complete"]
+            starts = [e for e in file_events if e.get("phase") == "start"]
+            assert len(starts) == 2 and len(completes) == 2 and all(e.get("sha_ok") for e in completes)
+
+            cli_a.close()
+            chat_b.close()
+            print(f"[PASS] test_auto_inbox_back_to_back_files_and_events (2 files auto-saved SHA-256 PASS, {len(file_events)} FILE_RX events)")
+        finally:
+            eng_a.stop()
+            eng_b.stop()
+            api_a.stop()
+            api_b.stop()
+
+
 if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
@@ -397,4 +456,5 @@ if __name__ == "__main__":
     test_streaming_preamble_detector_and_comp_negotiation()
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()
+    test_auto_inbox_back_to_back_files_and_events()
     print("\nALL PHASE 3 LAYER 2 & PROFILE 1 VERIFICATION TESTS PASSED.")

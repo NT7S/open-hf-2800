@@ -136,33 +136,40 @@ Pick whichever PTT method matches your station:
 
 ---
 
-## 5. Operating `open-hf-2800` (Chat, Resumable Files & Pat/Winlink)
+## 5. Operating `open-hf-2800` (Chat, Auto-Receive Files & Multi-Terminal Workflow)
 
-Once `ohf-daemon` is running, open a second terminal window:
+`ohf-daemon` is a **multi-client local TCP server**, so you can freely run **`ohf-daemon` (Terminal 1)**, **`ohf-chat` (Terminal 2)**, and **`ohf-file` (Terminal 3)** **all at the same time**. Because Layer 2 multiplexes independent streams over one RF link, interactive chat (`Stream #1`, `URGENT`) automatically preempts background file transfers (`Stream #2`) — you can keep chatting smoothly while a file transfers in the background!
 
-### A. Interactive Keyboard-to-Keyboard Chat + CQ Datagrams (`ohf-chat`)
+### A. Always-On Auto-Receive Inbox (Zero Receiver Coordination Required!)
+By default, `ohf-daemon` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):
+- **The receiving station does NOT need to know a file is coming or launch `ohf-file recv` beforehand.**
+- The instant a peer sends a file on Stream `#2`, `ohf-daemon` parses the filename & size from the first chunk, displays live progress in the daemon log **and inside `ohf-chat`**, verifies **SHA-256**, and saves the completed file straight into `./ohf_inbox/`.
+- If propagation drops mid-transfer, partial bytes stay safely in `./ohf_inbox/.ohf_incoming.part` and `ohf-daemon` automatically sends `STREAM_RESUME` on reconnect to pick up at the exact byte offset!
+
+### B. Interactive Keyboard-to-Keyboard Chat + `/sendfile` (`ohf-chat`)
 ```bash
 ohf-chat --port 7350
 ```
 Commands inside `ohf-chat`:
 - `/cq CQ CQ DE NT7S CN85 OPEN-HF-2800` — sends a single-shot FEC-only CQ datagram (zero ARQ turnaround)
 - `/connect W7AW` — establishes a 1-RTT L2 link with automatic closed-loop ACM & Type-II IR-HARQ
-- Type any line + Enter — sends on **URGENT Stream #1** (immediately preempts any background file transfer!)
+- Type any line + Enter — sends on **URGENT Stream `#1`** (immediately preempts any background file transfer!)
+- `/sendfile path/to/weather.txt` — queues a file on background Stream `#2` right from the chat prompt while you keep chatting; displays live `[FILE TX]` progress as chunks ACK, and the far station sees `[FILE RX]` progress + `Saved ./ohf_inbox/weather.txt (SHA-256 PASS)` right in their chat window!
 - `/status` — shows live gear (`G0`–`G7`), estimated bps, measured SNR/EVM, HARQ repair count, and § 97.119 ID timer
 - `/id` — sends an explicit § 97.119 station ID frame on demand
 - `/disconnect` — graceful close + automatic § 97.119 end-of-transmission ID
 
-### B. Resumable Chunked File Transfer (`ohf-file`)
+### C. Standalone Resumable File Transfer (`ohf-file`) — Can Run Alongside `ohf-chat`!
+You can also run `ohf-file` in its own terminal window simultaneously with `ohf-chat` for detailed per-chunk progress and throughput telemetry:
 ```bash
-# Receiving station:
-ohf-file recv --port 7350 --out-dir ./received_files
-
-# Sending station (automatically compresses compressible files via zstd/zlib & verifies SHA-256):
+# Sending station (prints live bytes, %, Gear, SNR, HARQ count & effective kbps on every ACKed chunk):
 ohf-file send --port 7350 --peer W7AW --file weather_brief.txt
-```
-If propagation collapses mid-transfer, the partial file is preserved in `incoming.ohf.part`. On reconnect, `ohf-file recv` automatically sends `STREAM_RESUME` with its exact received byte offset so transfer picks up right where it left off.
 
-### C. Pat / Winlink B2F Compatibility Shim (Ports `8300` / `8301`)
+# Optional dedicated receiver terminal (e.g., to save into a custom directory or watch multiple files):
+ohf-file recv --port 7350 --out-dir ./received_files --watch
+```
+
+### D. Pat / Winlink B2F Compatibility Shim (Ports `8300` / `8301`)
 `ohf-daemon` automatically exposes a classic dual-port TCP TNC interface (`127.0.0.1:8300` control / `127.0.0.1:8301` raw data) supporting `MYCALL`, `LISTEN ON`, `BW2750`, `BW500` (locks to 500 Hz `G0` ACDS mode), `CONNECT <SRC> <DST>`, `DISCONNECT`, `STATUS`, and `ID`.
 
 ---

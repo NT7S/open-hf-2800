@@ -1,0 +1,172 @@
+"""Profile 1 Resumable File Transfer Protocol + Always-On Auto-Receive Inbox for open-hf-2800.
+
+Wire format inside L2 Reliable Stream #2:
+  [4-byte big-endian meta_len] + [CBOR {name, size, sha256}] + [raw file bytes ...]
+
+AutoFileReceiver parses the CBOR header as soon as chunk #1 arrives, persists partial
+bytes to `<out_dir>/.ohf_incoming.part` for seamless STREAM_RESUME across fades, verifies
+SHA-256 on completion, and resets cleanly for unlimited back-to-back files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import struct
+from typing import Any, Callable
+
+from .cbor_codec import cbor_dumps, cbor_loads
+
+
+FILE_STREAM_ID = 2
+
+
+def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:
+    """Pack file into [4B meta_len][CBOR {name, size, sha256}][raw bytes] -> (stream_bytes, sha256_hex)."""
+    raw = file_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    meta = cbor_dumps({"name": file_path.name, "size": len(raw), "sha256": digest})
+    return struct.pack(">I", len(meta)) + meta + raw, digest
+
+
+def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None:
+    """If enough leading bytes have arrived, parse (name, body_size, sha256, header_total_bytes)."""
+    if len(buf) < 4:
+        return None
+    meta_len = struct.unpack_from(">I", buf, 0)[0]
+    if meta_len <= 0 or meta_len > 16384:
+        return None
+    if len(buf) < 4 + meta_len:
+        return None
+    meta = cbor_loads(bytes(buf[4 : 4 + meta_len]))
+    if not isinstance(meta, dict) or "name" not in meta or "size" not in meta or "sha256" not in meta:
+        return None
+    return str(meta["name"]), int(meta["size"]), str(meta["sha256"]), 4 + meta_len
+
+
+def unpack_file_stream_payload(stream_bytes: bytes) -> tuple[str, int, str, bytes, bool]:
+    """Unpack completed file stream and verify SHA-256 integrity."""
+    hdr = peek_file_header(stream_bytes)
+    if hdr is None:
+        raise ValueError("Stream too short or invalid file metadata header")
+    name, size, sha, hdr_bytes = hdr
+    body = stream_bytes[hdr_bytes : hdr_bytes + size]
+    calc = hashlib.sha256(body).hexdigest()
+    return name, size, sha, body, (calc == sha)
+
+
+class AutoFileReceiver:
+    """Stateful Stream #2 file receiver with chunk-#1 header parsing, `.part` resume, and back-to-back support."""
+
+    def __init__(
+        self,
+        out_dir: Path,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.part_path = self.out_dir / ".ohf_incoming.part"
+        self.on_event = on_event
+
+        self._buf = bytearray(self.part_path.read_bytes()) if self.part_path.exists() else bytearray()
+        self._hdr: tuple[str, int, str, int] | None = peek_file_header(self._buf) if self._buf else None
+        self._announced_start: bool = False
+        self.completed_files: list[dict[str, Any]] = []
+
+    @property
+    def partial_bytes(self) -> int:
+        return len(self._buf)
+
+    def _emit(self, ev: dict[str, Any]) -> None:
+        if self.on_event is not None:
+            self.on_event(ev)
+
+    def feed_chunk(self, offset: int, chunk: bytes, fin: bool, snr_db: float | None = None) -> dict[str, Any] | None:
+        """Feed an in-order Stream #2 chunk; returns completion record when `fin=True`."""
+        # If a brand-new transfer starts at offset 0 while stale partial bytes existed, start fresh cleanly
+        if offset == 0 and len(self._buf) > 0:
+            self._buf.clear()
+            self._hdr = None
+            self._announced_start = False
+
+        if offset == len(self._buf):
+            self._buf.extend(chunk)
+            self.part_path.write_bytes(self._buf)
+        elif offset < len(self._buf) and offset + len(chunk) > len(self._buf):
+            # Partial overlap
+            overlap = len(self._buf) - offset
+            self._buf.extend(chunk[overlap:])
+            self.part_path.write_bytes(self._buf)
+        elif offset > len(self._buf):
+            return None
+
+        if self._hdr is None:
+            self._hdr = peek_file_header(self._buf)
+
+        if self._hdr is not None:
+            name, size, sha, hdr_bytes = self._hdr
+            body_rx = max(0, min(size, len(self._buf) - hdr_bytes))
+            pct = 100.0 if size == 0 else min(100.0, 100.0 * body_rx / float(size))
+            if not self._announced_start:
+                self._announced_start = True
+                self._emit(
+                    {
+                        "event": "FILE_RX",
+                        "phase": "start",
+                        "name": Path(name).name,
+                        "size": size,
+                        "sha256": sha,
+                        "snr_db": snr_db,
+                    }
+                )
+            self._emit(
+                {
+                    "event": "FILE_RX",
+                    "phase": "progress",
+                    "name": Path(name).name,
+                    "received": body_rx,
+                    "total": size,
+                    "pct": round(pct, 1),
+                    "snr_db": snr_db,
+                }
+            )
+        else:
+            self._emit(
+                {
+                    "event": "FILE_RX",
+                    "phase": "progress",
+                    "name": "(header)",
+                    "received": len(self._buf),
+                    "total": 0,
+                    "pct": 0.0,
+                    "snr_db": snr_db,
+                }
+            )
+
+        if not fin:
+            return None
+
+        # Transfer finished: verify SHA-256, save file, clear `.part`, reset for next file!
+        try:
+            name, size, sha, body, sha_ok = unpack_file_stream_payload(bytes(self._buf))
+            safe_name = Path(name).name or "received_file.bin"
+            dest = self.out_dir / safe_name
+            dest.write_bytes(body)
+            self.part_path.unlink(missing_ok=True)
+            rec = {
+                "event": "FILE_RX",
+                "phase": "complete",
+                "name": safe_name,
+                "path": str(dest),
+                "size": size,
+                "sha256": sha,
+                "sha_ok": sha_ok,
+                "snr_db": snr_db,
+            }
+            self.completed_files.append(rec)
+            self._emit(rec)
+            return rec
+        finally:
+            self._buf.clear()
+            self._hdr = None
+            self._announced_start = False

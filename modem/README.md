@@ -20,7 +20,9 @@ modem/
 │   ├── phy_bridge.py              # Extends Phase 2 BenchModem with RV0..RV3 TX/RX & soft-LLR combining
 │   ├── rig_io.py                  # Pluggable backends: SimHFChannelHub (Watterson+QRN+CFO), UdpAudioBackend, PipeWireCivBackend
 │   ├── link_engine.py             # Half-duplex L2 ARQ engine: multiplexed priority streams, resumable offsets, § 97.119 ID
-│   ├── api_server.py              # Local TCP JSON-lines L2 Link API server + L2ApiClient
+│   ├── file_transfer.py           # Profile 1 resumable file framing + AutoFileReceiver always-on inbox (`--rx-dir`)
+│   ├── api_server.py              # Multi-client local TCP JSON-lines L2 Link API server + L2ApiClient
+│   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (`/sendfile`), and `ohf-file` (live progress / `--watch`)
 │   └── winlink_shim.py            # Pat / Winlink B2F dual-port TCP TNC compatibility shim (ports 8300 / 8301)
 └── tests/
     └── test_phase3.py             # Full end-to-end Phase 3 verification suite
