@@ -16,7 +16,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
 | **Phase 3** | Live on-air prototype: cross-platform audio/PTT daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS), Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API, Profile 1 & Operator Guide | **Software Done; Ready for On-Air Trials** | `pyproject.toml`, `modem/`, `docs/08-operator-setup-guide.md` |
 | **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
-| **Phase 5** | **Compiled Native Binary Migration (Rust or C++20):** Drop-in zero-runtime single executable (`.exe` / `.AppImage` / `.deb` / macOS) with AVX2/NEON SIMD LDPC+FFT, PortAudio/PipeWire, and C ABI for third-party ham apps | **Planned** | Native `ohf-modem` binary + golden vector parity |
+| **Phase 5** | **Compiled Native Core, GUI/TUI Clients & Gateway Services:** Rust/C++20 SIMD core, native GUI + TUI operator clients, headless Winlink-style gateway services (`systemd`/Windows Service/`launchd`), and single-binary releases | **Planned** | Native `ohf-modem` service, GUI/TUI clients & C ABI |
 
 ---
 
@@ -71,6 +71,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [x] **Profile 1 Clients & Operator Documentation (`ohf_chat.py`, `ohf_file.py`, `winlink_shim.py`, `docs/08-operator-setup-guide.md`):** Interactive chat (`URGENT` Stream #1), resumable SHA-256 file transfer (`STREAM_RESUME`), Pat/Winlink B2F dual-port TCP TNC shim (`8300`/`8301`), and a complete ham operator setup & US HF band-plan guide.
 - [x] **End-to-End Verification (`modem/tests/test_phase3.py`):** Passed over modulated HF Watterson + CFO + SRO + live QSB fade, sliding-window weak-signal preamble RX, `zstd`/`zlib` negotiation, TCP L2 API, Winlink B2F TNC shim, and live two-daemon 48 kHz UDP audio file transfer.
 - [ ] **Two-Rig Local RF Verification (`IC-7300` ↔ `IC-705`):** Live interactive chat + resumable file transfer across both physical transceivers.
+- [ ] **Shared-Channel MAC Polish (Before Unattended / Busy-Band Ops):** Virtual Carrier Sense (NAV from overheard `BurstHeader` durations to mitigate HF hidden nodes), physical Busy-Channel Detect (LBT/CSMA + random backoff), and optional CAT `/qsy ±3` calling-channel handoff.
 - [ ] **On-Air Field Trials (Multi-Operator Beta):** Benchmark live NVIS (80m/40m) and skywave (20m/15m/10m) goodput, turnaround efficiency, and weak-signal 500 Hz ACDS fallback across diverse transceivers & OSes.
 - [ ] **Exit criteria:** Sustained two-station on-air file/email/chat sessions across NVIS and skywave with logged SNR vs. goodput curves matching simulation within ~2–3 dB.
 
@@ -84,7 +85,11 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 
 ---
 
-### Phase 5 — Compiled Native Binary Migration (Zero-Friction Distribution & SIMD Speed)
+### Phase 5 — Compiled Native Binary Migration, GUI/TUI Clients & Gateway Services
 - [ ] **Native Core Rewrite (Rust or C++20):** Once the Phase 3/4 wire format and DSP algorithms stabilize on air, port the PHY (`UW-SC-FDE` + Turbo-FDE + QC-LDPC/IR-HARQ + OTFS) and Layer 2 engine off Python into a compiled native binary with **SIMD (AVX2 / ARM NEON)** LDPC & FFT kernels — cutting RX decode latency from ~50 ms to <2 ms and enabling Raspberry Pi / embedded field rigs.
 - [ ] **Bit-Exact Golden Vector Parity:** Validate the compiled binary bit-for-bit against the Python reference implementation's golden test vectors (ensuring 100% over-the-air interoperability during transition).
+- [ ] **Native GUI & TUI Operator Clients:**
+  - **GUI client:** Cross-platform desktop UI with live waterfall/constellation/EVM/SNR HUD, one-click audio/CAT/ALC calibration, chat, drag-and-drop resumable file transfers, and inbox viewer.
+  - **TUI client:** Lightweight keyboard-driven terminal UI (for SSH, headless field boxes, Raspberry Pi, and low-resource laptops) exposing the same chat, file transfer, and live link telemetry over the L2 API.
+- [ ] **Headless Gateway & Winlink-Style System Services:** Ship turnkey background service units (`systemd` on Linux, Windows Service, `launchd` on macOS) for unattended ACDS / Winlink-style RMS gateways (`ohf-modemd` + TNC/B2F bridge + busy-channel detect + § 97.119 / § 97.221 watchdog).
 - [ ] **Single-Binary Cross-Platform Releases:** Ship zero-runtime-dependency GitHub Releases (`.exe` / `.msi` for Windows, `.AppImage` / `.deb` / AUR for Linux, `.dmg` / Homebrew for macOS) plus a clean C ABI / shared library for direct embedding in Pat, FLDIGI, SDR++, and future amateur apps.
