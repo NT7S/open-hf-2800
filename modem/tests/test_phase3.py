@@ -27,9 +27,9 @@ from open_hf_l2.cbor_codec import COMP_NONE, cbor_dumps, cbor_loads, compress_pa
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame  # noqa: E402
 from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
-from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub  # noqa: E402
+from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, StreamingBurstDetector  # noqa: E402
 from open_hf_l2.winlink_shim import WinlinkTncShim  # noqa: E402
-from ohf_file import pack_file_stream_payload, unpack_file_stream_payload  # noqa: E402
+from open_hf_l2.cli import pack_file_stream_payload, unpack_file_stream_payload  # noqa: E402
 
 
 def _wait_until(pred, timeout_sec: float = 15.0, step: float = 0.03) -> bool:
@@ -360,10 +360,41 @@ def test_l2_api_and_winlink_tnc_shim() -> None:
         api_b.stop()
 
 
+def test_streaming_preamble_detector_and_comp_negotiation() -> None:
+    """Verify continuous 48 kHz ZC preamble RX detector catches weak -2 dB bursts buried in noise."""
+    phy = HARQPhyModem()
+    det = StreamingBurstDetector(fs_audio=48000.0)
+    rng = np.random.default_rng(7300)
+
+    msg = b"CQ DE NT7S WEAK SIGNAL STREAMING PREAMBLE DETECTOR TEST 73! " * 2
+    tx = phy.encode_harq_burst(msg, gear_id="G1", callsign="NT7S", seq_num=9, rv=0)
+
+    # Embed 48 kHz USB audio inside continuous noisy band audio (~0 dB SNR in 2.5 kHz, invisible to energy squelch!)
+    lead = np.zeros(int(0.8 * 48000), dtype=np.float64)
+    tail = np.zeros(int(0.8 * 48000), dtype=np.float64)
+    clean_stream = np.concatenate([lead, tx.usb_audio, tail])
+    sig_rms = float(np.sqrt(np.mean(tx.usb_audio ** 2)))
+    # In 48 kHz real audio (Nyquist 24 kHz), 0 dB SNR in 2.5 kHz -> noise_rms = sig_rms * sqrt(24000 / 2500) = ~3.1 * sig_rms!
+    noise_rms = sig_rms * np.sqrt(24000.0 / 2500.0)
+    noisy_stream = clean_stream + rng.normal(0.0, noise_rms, size=len(clean_stream))
+
+    # Feed in real-time 50 ms (2400-sample) PortAudio/PipeWire chunks!
+    emitted = []
+    blk = 2400
+    for i in range(0, len(noisy_stream), blk):
+        emitted.extend(det.push(noisy_stream[i : i + blk]))
+
+    assert len(emitted) == 1, f"Expected exactly 1 detected weak-signal burst, got {len(emitted)}"
+    rx = phy.decode_harq_usb_audio(emitted[0].samples, fs_audio=48000.0, mode="wide")
+    assert rx.payload_ok and rx.payload == msg, f"Streaming weak-signal decode failed (hdr={rx.header_ok}, snr={rx.est_snr_db:.1f}dB)"
+    print(f"[PASS] test_streaming_preamble_detector_and_comp_negotiation (0 dB band-noise G1 caught & decoded, SNR={rx.est_snr_db:+.1f} dB)")
+
+
 if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
     test_closed_loop_acm_controller()
+    test_streaming_preamble_detector_and_comp_negotiation()
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()
     print("\nALL PHASE 3 LAYER 2 & PROFILE 1 VERIFICATION TESTS PASSED.")

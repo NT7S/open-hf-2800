@@ -1,0 +1,195 @@
+# `open-hf-2800` Operator Setup & Field Trial Guide
+
+This guide is written for motivated, experienced amateur HF digital-mode operators (familiar with WSJT-X, JS8Call, FLDIGI, or VARA/Winlink) who want to get `open-hf-2800` on the air quickly on **Windows, Linux, or macOS**.
+
+> **Zero wall-clock sync required.** Unlike FT8/FT4, `open-hf-2800` uses an asynchronous Zadoff-Chu preamble — your computer clock does not need NTP/GPS accuracy.
+
+---
+
+## 1. Compatible Transceivers & Hardware
+
+`open-hf-2800` operates at **48 kHz mono USB audio centered at 1,500 Hz** (`250 – 2,750 Hz` occupied passband) and works with virtually any **linear HF SSB or direct-sampling SDR transceiver**:
+
+| Tier | Example Transceivers | Expected Real-World Peak Gear | Notes |
+| :--- | :--- | :---: | :--- |
+| **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps clean) | Verified bit-exact through **`G7` (10,500 bps)** on IC-7300 → IC-705! Keep ALC at **0–1 bar**. |
+| **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps effortless; higher average clean Watts) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
+| **Not Supported for Wide APSK** | Constant-envelope / Class E polar rigs (**QMX, QDX, uSDX/truSDX**) | *(Not recommended)* | APSK relies on linear amplitude modulation across concentric rings. |
+
+---
+
+## 2. One-Command Installation (Windows, Linux, macOS)
+
+All runtime dependencies (`numpy`, `sounddevice`, `pyserial`) ship prebuilt binary wheels on Windows, macOS, and Linux — **no C/C++ compiler is required**.
+
+### Prerequisites
+- **Python 3.10 or newer** (Python 3.14+ includes native `zstd` in the standard library; Python 3.10–3.13 automatically negotiates `zlib` or uses optional `pip install zstandard`).
+  - *Windows:* Install from [python.org](https://www.python.org/downloads/) and check **"Add python.exe to PATH"**.
+  - *Linux / macOS:* Standard system Python 3.10+ (or `uv`).
+
+### Install in One Command
+
+```bash
+# Recommended: install inside a clean virtual environment (works on Windows PowerShell, Linux, macOS)
+python -m venv ohf-venv
+
+# Activate the venv:
+#   Windows (PowerShell):  .\ohf-venv\Scripts\Activate.ps1
+#   Linux / macOS:         source ohf-venv/bin/activate
+
+# Install open-hf-2800 straight from GitHub (gives you `ohf-daemon`, `ohf-chat`, `ohf-file`):
+pip install git+https://github.com/NT7S/open-hf-2800.git
+```
+
+*(Or from a local git clone: `pip install -e .`)*
+
+Verify the install by listing your audio devices:
+```bash
+ohf-daemon --list-audio
+```
+
+---
+
+## 3. Transceiver Settings Checklist (Do This First!)
+
+Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends heavily on clean linear audio and passband flatness:
+
+1. **Mode:** **`USB-DATA`** (`DATA-U` / `DIGU`) on **all HF bands** (including 80m and 40m).
+2. **RX & TX Filter Width:** **`2.8 – 3.0 kHz`** (e.g., Icom `FIL1` 3.0 kHz, TX `TBW WIDE` `100–2900 Hz` or `200–2800 Hz`). Narrower 2.4 kHz filters still work great up to `G4`/`G5`, while `G6`/`G7` benefit from a full 2.8–3.0 kHz passband.
+3. **DSP & Speech Processing — TURN ALL OFF:**
+   - **Noise Blanker (NB):** **OFF** (rig NB can distort clean APSK peaks; `open-hf-2800` has its own kurtosis-gated QRN blanker)
+   - **Noise Reduction (NR / DNR):** **OFF**
+   - **Speech Processor / Compressor (COMP):** **OFF**
+   - **Auto-Notch (ANF):** **OFF**
+   - **TX Equalizer:** **Flat (0 dB)**
+4. **RX AGC:** **`AGC-SLOW`** (or `AGC-MID`). Avoid `AGC-FAST` — fast pumping between symbol peaks degrades 64/128-APSK EVM.
+5. **RF Power & Drive (Crucial!):**
+   - Start at **25–50 W** on a 100 W Class AB rig (or 5–10 W into a dummy load during initial calibration).
+   - **Adjust audio drive for 0 to barely-flickering 1 bar of ALC.** On real IC-7300 bench tests, pushing audio drive into ALC compression degraded `G7` from **18/18 LDPC PASS** (`−23.0 dB` EVM) to `0/18` (`−20.8 dB` EVM) even though output power looked higher!
+   - **Power Supply Note:** High-order `G7` (128-APSK) is sensitive to 120 Hz/100 Hz ripple on older linear 13.8 V supplies. `open-hf-2800` includes an automatic **blind UW-only 50/60 Hz mains-hum canceller**, so it handles moderate linear-PSU hum automatically, but a clean switching supply or LiFePO4 battery gives maximum headroom.
+
+---
+
+## 4. Selecting Audio & PTT (Works With Your Existing Digimode Setup)
+
+First find your rig's USB Audio CODEC indices:
+```bash
+ohf-daemon --list-audio
+```
+Note the `[index]` (or unique name substring like `"USB Audio CODEC"`) for your rig's input and output.
+
+### Step A — Calibrate TX Audio Drive on a Dummy Load (Zero ALC)
+Use `--calibrate-tx` to transmit a single ~2-second `G4` test burst (carrying your § 97.119 callsign) while watching your rig's ALC meter:
+
+```bash
+# Example using FLRIG (Windows / Linux / macOS — easiest if you already run flrig!):
+ohf-daemon --callsign NT7S --backend sounddevice \
+  --audio-in "USB Audio" --audio-out "USB Audio" \
+  --ptt flrig --tx-gain 0.45 --calibrate-tx
+```
+Raise or lower `--tx-gain` (between `0.10` and `0.90`, or adjust the OS mixer slider) until the rig's ALC meter sits at **0 to barely tickling the first bar**.
+
+### Step B — Start the Live Modem Daemon (`ohf-daemon`)
+
+Pick whichever PTT method matches your station:
+
+- **Option 1 — FLRIG (`--ptt flrig`, recommended for Windows & Linux):**
+  Start `flrig` as usual (XML-RPC port `12345`), then run:
+  ```bash
+  ohf-daemon --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt flrig --tx-gain 0.45
+  ```
+- **Option 2 — Hamlib `rigctld` (`--ptt rigctld`, 250+ rigs):**
+  ```bash
+  ohf-daemon --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt rigctld --rigctld-host 127.0.0.1 --rigctld-port 4532 --tx-gain 0.45
+  ```
+- **Option 3 — Serial `RTS` or `DTR` pin (`--ptt rts` / `--ptt dtr`, Digirig / SCU-17 / Yaesu / Kenwood):**
+  ```bash
+  # Windows: --serial-port COM4  |  Linux: --serial-port /dev/ttyUSB0
+  ohf-daemon --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt rts --serial-port COM4 --tx-gain 0.45
+  ```
+- **Option 4 — Direct Icom CI-V (`--ptt civ`, IC-7300=`0x94`, IC-705=`0xA4`, IC-7610=`0x98`):**
+  ```bash
+  # Windows: --civ-port COM3  |  Linux: --civ-port /dev/ttyUSB0
+  ohf-daemon --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt civ --civ-port COM3 --civ-baud 19200 --civ-addr 0x94 --tx-gain 0.45
+  ```
+- **Option 5 — SignaLink USB / DATA-VOX (`--ptt vox`):**
+  ```bash
+  ohf-daemon --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt vox --tx-gain 0.45
+  ```
+- **Option 6 — Linux PipeWire Native (zero `sounddevice` needed):**
+  ```bash
+  ohf-daemon --callsign NT7S --backend pipewire \
+    --sink alsa_output.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo \
+    --source alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo \
+    --ptt civ --civ-port /dev/ttyUSB0 --civ-baud 19200
+  ```
+
+---
+
+## 5. Operating `open-hf-2800` (Chat, Resumable Files & Pat/Winlink)
+
+Once `ohf-daemon` is running, open a second terminal window:
+
+### A. Interactive Keyboard-to-Keyboard Chat + CQ Datagrams (`ohf-chat`)
+```bash
+ohf-chat --port 7350
+```
+Commands inside `ohf-chat`:
+- `/cq CQ CQ DE NT7S CN85 OPEN-HF-2800` — sends a single-shot FEC-only CQ datagram (zero ARQ turnaround)
+- `/connect W7AW` — establishes a 1-RTT L2 link with automatic closed-loop ACM & Type-II IR-HARQ
+- Type any line + Enter — sends on **URGENT Stream #1** (immediately preempts any background file transfer!)
+- `/status` — shows live gear (`G0`–`G7`), estimated bps, measured SNR/EVM, HARQ repair count, and § 97.119 ID timer
+- `/id` — sends an explicit § 97.119 station ID frame on demand
+- `/disconnect` — graceful close + automatic § 97.119 end-of-transmission ID
+
+### B. Resumable Chunked File Transfer (`ohf-file`)
+```bash
+# Receiving station:
+ohf-file recv --port 7350 --out-dir ./received_files
+
+# Sending station (automatically compresses compressible files via zstd/zlib & verifies SHA-256):
+ohf-file send --port 7350 --peer W7AW --file weather_brief.txt
+```
+If propagation collapses mid-transfer, the partial file is preserved in `incoming.ohf.part`. On reconnect, `ohf-file recv` automatically sends `STREAM_RESUME` with its exact received byte offset so transfer picks up right where it left off.
+
+### C. Pat / Winlink B2F Compatibility Shim (Ports `8300` / `8301`)
+`ohf-daemon` automatically exposes a classic dual-port TCP TNC interface (`127.0.0.1:8300` control / `127.0.0.1:8301` raw data) supporting `MYCALL`, `LISTEN ON`, `BW2750`, `BW500` (locks to 500 Hz `G0` ACDS mode), `CONNECT <SRC> <DST>`, `DISCONNECT`, `STATUS`, and `ID`.
+
+---
+
+## 6. Recommended US HF Operating Frequencies (FCC Part 97 Compliant)
+
+All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (audio center **1,500 Hz** → 99% RF occupancy `f_dial + 0.25 kHz` to `f_dial + 2.75 kHz`, strictly inside the **2.8 kHz** cap of 47 CFR § 97.307(f)(3)). Always listen for ~30 seconds before transmitting and QSY ±3 kHz if the slot is occupied.
+
+| Band | Suggested Dial (`USB-D`) | Occupied RF Footprint | US License Scope | Best Use & Neighbor Notes |
+| :---: | :---: | :---: | :---: | :--- |
+| **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). |
+| **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). |
+| **30m** | **`10.133 MHz`** *(Narrow `G0` only)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--max-gear G0` (`BW500`) here. |
+| **20m** | **`14.115 MHz`** | `14.11525 – 14.11775` | General / Extra | **Primary skywave / DX test band**; well above the `14.100` NCDXF beacon (**never TX on 14.100!**) and Winlink/VarAC (`14.1005–14.112`). |
+| **17m** | **`18.095 MHz`** | `18.09525 – 18.09775` | General / Extra | Quiet daytime skywave; safely below FT8 (`18.100`) and above CW (`18.068–18.090`). |
+| **15m** | **`21.085 MHz`** | `21.08525 – 21.08775` | General / Extra | Daytime DX slot between JS8 (`21.078`) and ACDS (`21.090–21.100`). |
+| **12m** | **`24.910 MHz`** | `24.91025 – 24.91275` | General / Extra | Quiet upper-HF propagation slot with 5 kHz buffer below FT8 (`24.915`). |
+| **10m** | **`28.110 MHz`** | `28.11025 – 28.11275` | **Tech** / General / Extra | Open to **Technician** licensees too (200 W PEP); sits cleanly between RTTY and ACDS (`28.120–28.189`). |
+
+---
+
+## 7. Quick Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| **Header decodes (`NT7S`) but `G6`/`G7` drops back to `G4`** | TX drive hitting ALC or PA compression, or narrow RX filter | Lower `--tx-gain` until ALC = 0–1 bar; verify RX/TX filter is `2.8–3.0 kHz` and NB/NR/COMP are OFF. |
+| **No RX decode on loud signal** | Wrong sideband (`LSB`), wrong audio input device, or AGC-Fast | Confirm **`USB-DATA`** (even on 40m/80m!), verify audio input index with `--list-audio`, switch to `AGC-SLOW`. |
+| **PTT keys but no RF power out** | Rig TX audio source set to Mic instead of USB/DATA | In rig menu, set `DATA MOD` / `USB-D` input source to **USB** (not MIC or ACC). |
+| **EVM stalls near −20 dB on a clean local bench** | 120 Hz / 100 Hz linear PSU ripple or audio ground loop | `open-hf-2800` auto-cancels moderate mains hum (`HumCancel=60.0 Hz` in status); for heavy hum, check 13.8 V supply ripple or add USB audio isolation. |
+| **Windows `Access Denied` on `COMx`** | Another app (WSJT-X, logger) holds the serial port | Use `--ptt flrig` or `--ptt rigctld` so multiple apps can share CAT/PTT cleanly. |

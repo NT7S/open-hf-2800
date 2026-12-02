@@ -17,6 +17,11 @@ try:
 except ImportError:  # pragma: no cover
     _stdlib_zstd = None
 
+try:
+    import zstandard as _pypi_zstd  # Optional PyPI fallback on Python 3.10-3.13
+except ImportError:  # pragma: no cover
+    _pypi_zstd = None
+
 
 COMP_NONE = 0
 COMP_ZSTD = 1
@@ -24,7 +29,28 @@ COMP_ZLIB = 2
 
 
 def has_zstd() -> bool:
-    return _stdlib_zstd is not None
+    return (_stdlib_zstd is not None) or (_pypi_zstd is not None)
+
+
+def supported_comp_names() -> list[str]:
+    """Return ordered list of supported open compression algorithms for L2 CONNECT negotiation."""
+    return ["zstd", "zlib"] if has_zstd() else ["zlib"]
+
+
+def _zstd_compress(data: bytes) -> bytes:
+    if _stdlib_zstd is not None:
+        return _stdlib_zstd.compress(data, level=3)
+    if _pypi_zstd is not None:
+        return _pypi_zstd.ZstdCompressor(level=3).compress(data)
+    raise RuntimeError("zstd unavailable")
+
+
+def _zstd_decompress(data: bytes) -> bytes:
+    if _stdlib_zstd is not None:
+        return _stdlib_zstd.decompress(data)
+    if _pypi_zstd is not None:
+        return _pypi_zstd.ZstdDecompressor().decompress(data)
+    raise RuntimeError("Payload requires zstd (Python 3.14+ or `pip install zstandard`)")
 
 
 def compress_payload(data: bytes, prefer_zstd: bool = True, min_gain_bytes: int = 4) -> tuple[bytes, int]:
@@ -35,8 +61,8 @@ def compress_payload(data: bytes, prefer_zstd: bool = True, min_gain_bytes: int 
     """
     if len(data) < 24:
         return data, COMP_NONE
-    if prefer_zstd and _stdlib_zstd is not None:
-        comp = _stdlib_zstd.compress(data, level=3)
+    if prefer_zstd and has_zstd():
+        comp = _zstd_compress(data)
         if len(comp) + min_gain_bytes <= len(data):
             return comp, COMP_ZSTD
         return data, COMP_NONE
@@ -51,9 +77,7 @@ def decompress_payload(data: bytes, alg: int) -> bytes:
     if alg == COMP_NONE:
         return data
     if alg == COMP_ZSTD:
-        if _stdlib_zstd is None:
-            raise RuntimeError("Payload requires zstd (Python 3.14+ compression.zstd)")
-        return _stdlib_zstd.decompress(data)
+        return _zstd_decompress(data)
     if alg == COMP_ZLIB:
         return zlib.decompress(data)
     raise ValueError(f"Unknown compression algorithm tag: {alg}")

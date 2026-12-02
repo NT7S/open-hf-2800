@@ -21,7 +21,10 @@ open-hf-2800/
 │   ├── 04-design-rationale.md          # Detailed design choices, trade-offs & discarded alternatives
 │   ├── 05-average-ham-primer.md        # Approachable guide for the everyday ham operator
 │   ├── 06-upper-layers-and-networking.md # L2 Link API, Native Streams, Split-TCP IP & DTN
-│   └── 07-roadmap.md                   # Consolidated master roadmap, phases & exit criteria
+│   ├── 07-roadmap.md                   # Consolidated master roadmap, phases & exit criteria
+│   └── 08-operator-setup-guide.md      # Windows/Linux/macOS ham setup, rig settings & HF frequencies
+├── pyproject.toml                  # One-command `pip install` (`ohf-daemon`, `ohf-chat`, `ohf-file`)
+├── requirements.txt                # Prebuilt wheel deps (`numpy`, `sounddevice`, `pyserial`)
 ├── sandbox/
 │   └── hf_modulation_sandbox.html  # Interactive browser baseband DSP simulator
 ├── sim/

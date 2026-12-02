@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-hf-2800"
+version = "0.3.1"
+description = "Open-source, FCC Part 97-compliant 2.8 kHz high-throughput HF data modem (UW-SC-FDE + APSK + QC-LDPC + IR-HARQ)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "sounddevice>=0.4.6",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+zstd = ["zstandard>=0.22"]
+plots = ["matplotlib>=3.7"]
+
+[project.scripts]
+ohf-daemon = "open_hf_l2.cli:cli_daemon"
+ohf-chat = "open_hf_l2.cli:cli_chat"
+ohf-file = "open_hf_l2.cli:cli_file"
+
+[tool.setuptools]
+packages = ["open_hf_sim", "open_hf_sim.waveforms", "open_hf_bench", "open_hf_l2"]
+
+[tool.setuptools.package-dir]
+open_hf_sim = "sim/open_hf_sim"
+open_hf_bench = "bench/open_hf_bench"
+open_hf_l2 = "modem/open_hf_l2"

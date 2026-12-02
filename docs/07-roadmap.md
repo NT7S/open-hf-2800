@@ -14,8 +14,9 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration, Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
 | **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
-| **Phase 3** | Live on-air prototype: real-time audio/SDR daemon, QC-LDPC + Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API & Profile 1 (Native Streams / Pat-Winlink shim) | **Software Done; Ready for On-Air Trials** | `modem/ohf_daemon.py`, `modem/ohf_{chat,file}.py`, `modem/open_hf_l2/` |
+| **Phase 3** | Live on-air prototype: cross-platform audio/PTT daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS), Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API, Profile 1 & Operator Guide | **Software Done; Ready for On-Air Trials** | `pyproject.toml`, `modem/`, `docs/08-operator-setup-guide.md` |
 | **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
+| **Phase 5** | **Compiled Native Binary Migration (Rust or C++20):** Drop-in zero-runtime single executable (`.exe` / `.AppImage` / `.deb` / macOS) with AVX2/NEON SIMD LDPC+FFT, PortAudio/PipeWire, and C ABI for third-party ham apps | **Planned** | Native `ohf-modem` binary + golden vector parity |
 
 ---
 
@@ -65,11 +66,12 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 ---
 
 ### Phase 3 — Live On-Air Prototype & Upper-Layer Profile 1 *(Software Verified; Ready for On-Air Trials)*
-- [x] **Layer 2 ARQ & Framing Engine (`modem/open_hf_l2/`):** 5G-NR-style Extended QC-LDPC Type-II IR-HARQ (`RV0` 576b + 50%-length `RV1`/`RV2` +288b incremental parity + `RV3` Chase refresh), rugged `SACK` feedback bursts, closed-loop ACM (`G0`–`G7`) with hysteresis, compact 6-byte callsign+SSID addressing, and central **47 CFR § 97.119** periodic + EOT ID enforcement.
-- [x] **Layer 2 Link API Daemon (`modem/ohf_daemon.py`, `api_server.py`, `rig_io.py`):** Local TCP JSON-lines IPC exposing Multiplexed Priority Reliable Streams (resumable byte offsets + stdlib `zstd`), Best-Effort FEC-Only Datagrams, and live `LINK_STATUS` telemetry over pluggable PipeWire+CI-V/rigctld/VOX, UDP loopback, or simulated HF Watterson backends.
-- [x] **Profile 1 Clients (`modem/ohf_chat.py`, `modem/ohf_file.py`, `winlink_shim.py`):** Interactive keyboard-to-keyboard chat (`URGENT` Stream #1 preempting bulk transfers), resumable SHA-256 chunked file transfer (Stream #2 + `STREAM_RESUME`), and Pat/Winlink B2F dual-port TCP TNC compatibility shim (`8300`/`8301`).
-- [x] **End-to-End Verification (`modem/tests/test_phase3.py`):** Passed over modulated HF Watterson + CFO + SRO + live QSB fade (IR-HARQ repair, urgent preemption, byte-offset resume, TCP L2 API, Winlink B2F TNC shim, and live two-daemon 48 kHz UDP audio file transfer).
-- [ ] **On-Air Field Trials:** Benchmark live NVIS (80m/40m) and skywave (20m/15m/10m) goodput, turnaround efficiency, and weak-signal 500 Hz ACDS fallback.
+- [x] **Layer 2 ARQ & Framing Engine (`modem/open_hf_l2/`):** 5G-NR-style Extended QC-LDPC Type-II IR-HARQ (`RV0` 576b + 50%-length `RV1`/`RV2` +288b incremental parity + `RV3` Chase refresh), rugged `SACK` feedback bursts, closed-loop ACM (`G0`–`G7`) with hysteresis, compact 6-byte callsign+SSID addressing, `zstd`/`zlib` cross-version capability negotiation, and central **47 CFR § 97.119** periodic + EOT ID enforcement.
+- [x] **Cross-Platform Daemon & Continuous Preamble RX (`modem/ohf_daemon.py`, `rig_io.py`, `pyproject.toml`):** One-command `pip install` (`ohf-daemon`, `ohf-chat`, `ohf-file`), Windows/Linux/macOS `SoundDeviceBackend` + Linux PipeWire + UDP loopback, universal PTT (`flrig`, Hamlib `rigctld`, serial `RTS`/`DTR`, cross-platform CI-V, `vox`), `--calibrate-tx` zero-ALC helper, and continuous sliding-window ZC preamble RX detector (acquires bursts down to −12 dB SNR with zero energy-squelch blind spots).
+- [x] **Profile 1 Clients & Operator Documentation (`ohf_chat.py`, `ohf_file.py`, `winlink_shim.py`, `docs/08-operator-setup-guide.md`):** Interactive chat (`URGENT` Stream #1), resumable SHA-256 file transfer (`STREAM_RESUME`), Pat/Winlink B2F dual-port TCP TNC shim (`8300`/`8301`), and a complete ham operator setup & US HF band-plan guide.
+- [x] **End-to-End Verification (`modem/tests/test_phase3.py`):** Passed over modulated HF Watterson + CFO + SRO + live QSB fade, sliding-window weak-signal preamble RX, `zstd`/`zlib` negotiation, TCP L2 API, Winlink B2F TNC shim, and live two-daemon 48 kHz UDP audio file transfer.
+- [ ] **Two-Rig Local RF Verification (`IC-7300` ↔ `IC-705`):** Live interactive chat + resumable file transfer across both physical transceivers.
+- [ ] **On-Air Field Trials (Multi-Operator Beta):** Benchmark live NVIS (80m/40m) and skywave (20m/15m/10m) goodput, turnaround efficiency, and weak-signal 500 Hz ACDS fallback across diverse transceivers & OSes.
 - [ ] **Exit criteria:** Sustained two-station on-air file/email/chat sessions across NVIS and skywave with logged SNR vs. goodput curves matching simulation within ~2–3 dB.
 
 ---
@@ -79,3 +81,10 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [ ] **Profile 2 (`ohf-ipd`):** User-space `tun0` IP gateway with Split-TCP PEP, ROHC/SCHC UDP/ICMP compression, and strict Part 97 outbound firewall (blocking OS chatter & encrypted transports under § 97.113(a)(4)).
 - [ ] **Profile 3 (Cleartext Amateur DTN):** Bundle Protocol v7 convergence layer with store-and-forward custody transfer and optional Ed25519 authentication signatures (100% cleartext payload).
 - [ ] **Tier 2 SDR Frontier Modes On Air:** Real-time `OTFS` disturbed-channel fallback and coherent dual-channel SDR `2×2 Dual-Pol MIMO` trials.
+
+---
+
+### Phase 5 — Compiled Native Binary Migration (Zero-Friction Distribution & SIMD Speed)
+- [ ] **Native Core Rewrite (Rust or C++20):** Once the Phase 3/4 wire format and DSP algorithms stabilize on air, port the PHY (`UW-SC-FDE` + Turbo-FDE + QC-LDPC/IR-HARQ + OTFS) and Layer 2 engine off Python into a compiled native binary with **SIMD (AVX2 / ARM NEON)** LDPC & FFT kernels — cutting RX decode latency from ~50 ms to <2 ms and enabling Raspberry Pi / embedded field rigs.
+- [ ] **Bit-Exact Golden Vector Parity:** Validate the compiled binary bit-for-bit against the Python reference implementation's golden test vectors (ensuring 100% over-the-air interoperability during transition).
+- [ ] **Single-Binary Cross-Platform Releases:** Ship zero-runtime-dependency GitHub Releases (`.exe` / `.msi` for Windows, `.AppImage` / `.deb` / AUR for Linux, `.dmg` / Homebrew for macOS) plus a clean C ABI / shared library for direct embedding in Pat, FLDIGI, SDR++, and future amateur apps.

@@ -1,17 +1,24 @@
-"""Pluggable Audio + PTT Rig Backends for open-hf-2800 Phase 3.
+"""Pluggable Cross-Platform Audio + Universal PTT Rig Backends for open-hf-2800 Phase 3.
 
-Supports three interchangeable backends:
+Supports four interchangeable audio/RF backends:
   1. SimHFChannelHub / SimRigBackend: In-memory half-duplex HF RF medium with dynamic
      ITU-R Watterson fading, SNR profiles, Middleton Class A QRN, CFO, SRO, and T/R delay.
   2. UdpAudioBackend: Real-time 48 kHz burst transport over UDP for local/LAN two-daemon tests.
-  3. PipeWireCivBackend: Live hardware transceiver backend using PipeWire (`paplay`/`parecord`)
-     plus pluggable PTT (`CivPtt` pure-stdlib termios CI-V, `RigctldPtt` Hamlib TCP, or `VoxPtt`).
+  3. SoundDeviceBackend: Cross-platform (Windows WASAPI/MME, Linux PipeWire/ALSA, macOS CoreAudio)
+     live 48 kHz audio via `python-sounddevice` (PortAudio) + continuous ZC preamble RX detector.
+  4. PipeWireCivBackend: Zero-pip-dep Linux PipeWire (`paplay`/`parecord`) + ZC preamble RX detector.
+
+Universal PTT Drivers (Windows, Linux, macOS):
+  - RigctldPtt: Hamlib `rigctld` TCP (250+ rigs)
+  - FlrigPtt:   FLRIG XML-RPC TCP (`localhost:12345`, zero external deps)
+  - SerialPtt:  Hardware RTS / DTR serial pin keying via `pyserial` (Digirig, SCU-17, Yaesu/Kenwood)
+  - CivPtt:     Direct Icom CI-V serial PTT (pure-stdlib Linux `termios` OR cross-platform `pyserial`)
+  - VoxPtt:     No-op driver for SignaLink USB / DATA-VOX interfaces
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import fcntl
 import math
 import os
 from pathlib import Path
@@ -20,11 +27,20 @@ import socket
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
+import xmlrpc.client
 import numpy as np
+
+try:
+    import fcntl
+    import termios
+    _HAS_TERMIOS = True
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    _HAS_TERMIOS = False
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench"):
@@ -33,8 +49,15 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench"):
 
 from open_hf_sim.channels import apply_watterson_channel, generate_noise, pep_noise_variance_per_sample  # noqa: E402
 from open_hf_sim.config import CHANNEL_PRESETS, QRNConfig  # noqa: E402
-from open_hf_bench.audio_io import AUDIO_FS_HZ, BASEBAND_FS_HZ, USB_CARRIER_HZ, write_wav_mono  # noqa: E402
+from open_hf_bench.audio_io import AUDIO_FS_HZ, BASEBAND_FS_HZ, USB_CARRIER_HZ, usb_audio_to_baseband  # noqa: E402
+from open_hf_bench.framing import bits_to_bytes, unpack_header  # noqa: E402
 from open_hf_bench.impairments import apply_cfo_and_sro  # noqa: E402
+from open_hf_bench.modem import BenchModem, _sample_symbols_fractional  # noqa: E402
+from open_hf_bench.sync import (  # noqa: E402
+    _fast_matched_filter_bb,
+    acquire_preamble,
+    track_fine_cfo_and_sro_from_uws,
+)
 
 
 @dataclass
@@ -61,6 +84,182 @@ class BaseRigBackend:
 
 
 # ---------------------------------------------------------------------------
+# Continuous Sliding-Window ZC Preamble RX Segmenter (Works Down to -12 dB SNR!)
+# ---------------------------------------------------------------------------
+
+
+class StreamingBurstDetector:
+    """Continuous 48 kHz audio burst detector driven by ZC preamble correlation + header length.
+
+    Unlike energy-only squelch (which is blind below ~+6 dB SNR on noisy HF bands and adds
+    300 ms silence-hang latency), this detector runs periodic FFT ZC preamble acquisition
+    over a rolling 1.6 s audio ring buffer:
+      - Acquires signals buried down to -12 dB SNR (Narrow) / -8 dB SNR (Wide)
+      - Decodes the rugged 24-byte BurstHeader as soon as header samples arrive to learn the
+        EXACT payload length (zero mid-burst QSB cutoff, zero wasted hang-timer latency!)
+      - Emits cleanly framed 48 kHz RxBurstPackets ready for HARQPhyModem.
+    """
+
+    def __init__(
+        self,
+        fs_audio: float = AUDIO_FS_HZ,
+        carrier_hz: float = USB_CARRIER_HZ,
+        max_cfo_hz: float = 250.0,
+        scan_interval_sec: float = 0.25,
+        check_narrow_every: int = 2,
+    ) -> None:
+        self.fs_audio = float(fs_audio)
+        self.carrier_hz = float(carrier_hz)
+        self.max_cfo_hz = float(max_cfo_hz)
+        self.scan_step_samples = max(1, int(round(scan_interval_sec * self.fs_audio)))
+        self.check_narrow_every = max(1, int(check_narrow_every))
+        self._bench = BenchModem()
+
+        # Rolling buffer state (all indices relative to self._buf_start_abs)
+        self._buf = np.zeros(0, dtype=np.float64)
+        self._buf_start_abs: int = 0
+        self._samples_since_scan: int = 0
+        self._scan_count: int = 0
+
+        # Active burst capture state
+        self._active: bool = False
+        self._burst_start_abs: int = 0
+        self._payload_start_abs: int = 0
+        self._active_narrow: bool = False
+        self._active_cfo: float = 0.0
+        self._header_parsed: bool = False
+        self._target_end_abs: int = 0
+        self._ignore_before_abs: int = 0
+
+    def reset(self) -> None:
+        """Clear rolling buffer (call when TX starts/stops so monitor audio never triggers RX)."""
+        self._buf = np.zeros(0, dtype=np.float64)
+        self._samples_since_scan = 0
+        self._active = False
+        self._header_parsed = False
+
+    def _try_parse_header_end(self) -> None:
+        """Once header samples have arrived, decode BurstHeader to find the exact burst end sample."""
+        baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self._bench._mode_geom(self._active_narrow)
+        n_block = n_data + n_uw
+        # Samples needed after payload_start to decode header (plus RRC tail margin)
+        hdr_dur_sec = (n_uw + hdr_blk * n_block + 32) / baud
+        hdr_end_abs = self._payload_start_abs + int(math.ceil(hdr_dur_sec * self.fs_audio))
+        cur_end_abs = self._buf_start_abs + len(self._buf)
+        if cur_end_abs < hdr_end_abs:
+            return
+
+        seg_start = max(0, self._burst_start_abs - self._buf_start_abs)
+        seg_end = min(len(self._buf), hdr_end_abs - self._buf_start_abs)
+        seg = self._buf[seg_start:seg_end]
+        bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
+
+        # Re-anchor payload start inside bb
+        pay_rel_audio = self._payload_start_abs - (self._buf_start_abs + seg_start)
+        pay_rel_bb = pay_rel_audio * (BASEBAND_FS_HZ / self.fs_audio)
+        t_all = np.arange(len(bb), dtype=np.float64) / BASEBAND_FS_HZ
+        bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
+        trk = track_fine_cfo_and_sro_from_uws(
+            bb_c1, pay_rel_bb, hdr_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
+        )
+        cfo = self._active_cfo + trk.fine_cfo_hz
+        mf = _fast_matched_filter_bb(bb * np.exp(-2j * np.pi * cfo * t_all), sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+        hdr_syms = _sample_symbols_fractional(mf, pay_rel_bb, n_uw + hdr_blk * n_block, sps)
+        hdr_bits, _, _, _, _, _ = self._bench._equalize_and_decode_blocks(
+            hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=20.0
+        )
+        hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
+        self._header_parsed = True
+        if ok and hdr is not None:
+            n_tot_blk = hdr_blk + hdr.n_payload_blocks
+            total_dur_sec = (n_uw + n_tot_blk * n_block + 36) / baud + 0.08
+            self._target_end_abs = self._payload_start_abs + int(math.ceil(total_dur_sec * self.fs_audio))
+
+    def push(self, chunk: np.ndarray) -> list[RxBurstPacket]:
+        """Feed a contiguous 48 kHz mono float64 audio chunk; returns any completed RxBurstPackets."""
+        c = np.asarray(chunk, dtype=np.float64)
+        if len(c) == 0:
+            return []
+        self._buf = np.concatenate([self._buf, c]) if len(self._buf) else c.copy()
+        self._samples_since_scan += len(c)
+        emitted: list[RxBurstPacket] = []
+
+        # Cap idle rolling buffer to 1.8 s so memory stays tiny
+        if not self._active:
+            max_idle = int(1.8 * self.fs_audio)
+            if len(self._buf) > max_idle:
+                drop = len(self._buf) - max_idle
+                self._buf = self._buf[drop:]
+                self._buf_start_abs += drop
+
+        # If actively capturing a detected burst, check header length and completion!
+        if self._active:
+            if not self._header_parsed:
+                self._try_parse_header_end()
+            cur_end_abs = self._buf_start_abs + len(self._buf)
+            if cur_end_abs >= self._target_end_abs:
+                s0 = max(0, self._burst_start_abs - self._buf_start_abs)
+                s1 = min(len(self._buf), self._target_end_abs - self._buf_start_abs)
+                burst = self._buf[s0:s1].copy()
+                # Pad 100 ms silence lead/tail for clean matched-filter edge behavior
+                pad = np.zeros(int(0.10 * self.fs_audio), dtype=np.float64)
+                emitted.append(
+                    RxBurstPacket(
+                        samples=np.concatenate([pad, burst, pad]),
+                        is_baseband=False,
+                        fs_hz=self.fs_audio,
+                        timestamp=time.monotonic(),
+                    )
+                )
+                # Advance past this burst so the same preamble is never double-triggered!
+                self._ignore_before_abs = self._target_end_abs - int(0.05 * self.fs_audio)
+                keep_from = max(0, s1 - int(0.15 * self.fs_audio))
+                self._buf = self._buf[keep_from:]
+                self._buf_start_abs += keep_from
+                self._active = False
+                self._header_parsed = False
+                self._samples_since_scan = 0
+            return emitted
+
+        # Idle scan: run fast FFT ZC preamble acquisition every scan_interval_sec
+        min_scan_samples = int(0.45 * self.fs_audio)
+        if self._samples_since_scan < self.scan_step_samples or len(self._buf) < min_scan_samples:
+            return emitted
+
+        self._samples_since_scan = 0
+        self._scan_count += 1
+        scan_len = min(len(self._buf), int(1.5 * self.fs_audio))
+        scan_offset = len(self._buf) - scan_len
+        seg = self._buf[scan_offset:]
+        bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
+
+        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz)
+        if not sync.detected and (self._scan_count % self.check_narrow_every == 0) and len(seg) >= int(1.1 * self.fs_audio):
+            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz)
+            if sync_n.detected:
+                sync = sync_n
+
+        if sync.detected:
+            scale = self.fs_audio / BASEBAND_FS_HZ
+            sps_mode = 48 if sync.narrow_mode else 8
+            pre_start_bb = sync.payload_start_sample_bb - 256.0 * sps_mode
+            pre_start_abs = self._buf_start_abs + scan_offset + int(round(pre_start_bb * scale))
+            pay_start_abs = self._buf_start_abs + scan_offset + int(round(sync.payload_start_sample_bb * scale))
+            if pre_start_abs >= self._ignore_before_abs:
+                self._active = True
+                self._header_parsed = False
+                self._active_narrow = sync.narrow_mode
+                self._active_cfo = sync.cfo_hz
+                self._burst_start_abs = max(self._buf_start_abs, pre_start_abs - int(0.10 * self.fs_audio))
+                self._payload_start_abs = pay_start_abs
+                # Conservative fallback cap until BurstHeader gives exact payload length
+                fallback_sec = 5.5 if sync.narrow_mode else 2.2
+                self._target_end_abs = pay_start_abs + int(round(fallback_sec * self.fs_audio))
+                self._try_parse_header_end()
+        return emitted
+
+
+# ---------------------------------------------------------------------------
 # 1. In-Memory Simulated HF RF Channel Hub (Watterson + QRN + CFO + Dynamic SNR)
 # ---------------------------------------------------------------------------
 
@@ -76,8 +275,8 @@ class HFChannelConditions:
     qrn_enabled: bool = False
     qrn_A: float = 0.01
     qrn_gamma: float = 0.005
-    tr_turnaround_sec: float = 0.0  # Optional simulated relay turnaround sleep
-    drop_next_n: int = 0  # Fault-injection counter to drop N bursts completely
+    tr_turnaround_sec: float = 0.0
+    drop_next_n: int = 0
 
 
 class SimHFChannelHub:
@@ -114,7 +313,6 @@ class SimHFChannelHub:
         if cond.tr_turnaround_sec > 0:
             time.sleep(cond.tr_turnaround_sec)
 
-        # Pad random silence lead/tail so async preamble acquisition is genuinely exercised!
         lead = int(self.rng.integers(1200, 3200))
         tail = int(self.rng.integers(800, 2000))
         sig = np.concatenate([np.zeros(lead, dtype=np.complex128), baseband_iq, np.zeros(tail, dtype=np.complex128)])
@@ -160,7 +358,7 @@ class SimRigBackend(BaseRigBackend):
 
 
 class UdpAudioBackend(BaseRigBackend):
-    """Framing 48 kHz mono float32 burst audio over UDP (chunked) for live two-daemon testing."""
+    """Framing 48 kHz mono s16le burst audio over UDP for live two-daemon testing."""
 
     _CHUNK_BYTES = 32768
 
@@ -177,7 +375,6 @@ class UdpAudioBackend(BaseRigBackend):
         self._rx_thread.start()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
-        # Send 48 kHz s16le mono audio chunks (header: msg_id H, seq H, total H)
         pcm = np.clip(np.round(usb_audio * 32767.0), -32768, 32767).astype("<i2").tobytes()
         self._tx_id = (self._tx_id + 1) & 0xFFFF
         chunks = [pcm[i : i + self._CHUNK_BYTES] for i in range(0, len(pcm), self._CHUNK_BYTES)]
@@ -207,7 +404,6 @@ class UdpAudioBackend(BaseRigBackend):
                 del assemblies[msg_id]
                 del totals[msg_id]
                 samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
-                # Pad 150 ms silence lead/tail for clean async preamble detection
                 pad = np.zeros(int(0.15 * AUDIO_FS_HZ), dtype=np.float64)
                 full = np.concatenate([pad, samples, pad])
                 self._rx_q.put(RxBurstPacket(samples=full, is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=time.monotonic()))
@@ -227,7 +423,7 @@ class UdpAudioBackend(BaseRigBackend):
 
 
 # ---------------------------------------------------------------------------
-# 3. Real Hardware Transceiver Backend: PipeWire Audio + CI-V / rigctld / VOX PTT
+# 3. Universal PTT Drivers (Windows, Linux, macOS)
 # ---------------------------------------------------------------------------
 
 
@@ -240,11 +436,11 @@ class BasePttDriver:
 
 
 class VoxPtt(BasePttDriver):
-    """No-op PTT driver for VOX / SignaLink / audio-keyed interfaces."""
+    """No-op PTT driver for VOX / SignaLink USB / DATA-VOX interfaces."""
 
 
 class RigctldPtt(BasePttDriver):
-    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0` on localhost:4532)."""
+    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS)."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 4532, timeout: float = 1.5) -> None:
         self.host = host
@@ -259,58 +455,251 @@ class RigctldPtt(BasePttDriver):
             return b"RPRT 0" in resp
 
 
+class FlrigPtt(BasePttDriver):
+    """FLRIG XML-RPC PTT driver (default http://127.0.0.1:12345, zero external deps)."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 12345) -> None:
+        self.url = f"http://{host}:{int(port)}/"
+        self._proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
+
+    def set_ptt(self, on: bool) -> bool:
+        self._proxy.rig.set_ptt(1 if on else 0)
+        return True
+
+
+class SerialPtt(BasePttDriver):
+    """Cross-platform hardware RTS or DTR serial-pin PTT via `pyserial` (Digirig, SCU-17, COMx)."""
+
+    def __init__(self, port: str, line: str = "rts") -> None:
+        try:
+            import serial  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("Serial RTS/DTR PTT requires `pyserial` (`pip install pyserial`).") from exc
+        self.line = line.lower()
+        if self.line not in ("rts", "dtr"):
+            raise ValueError(f"Serial PTT line must be 'rts' or 'dtr', got {line!r}")
+        self._ser = serial.Serial(port=port, baudrate=9600, rtscts=False, dsrdtr=False)
+        self._ser.rts = False
+        self._ser.dtr = False
+
+    def set_ptt(self, on: bool) -> bool:
+        if self.line == "rts":
+            self._ser.rts = bool(on)
+        else:
+            self._ser.dtr = bool(on)
+        return True
+
+    def close(self) -> None:
+        try:
+            self.set_ptt(False)
+        finally:
+            self._ser.close()
+
+
 class CivPtt(BasePttDriver):
-    """Pure-stdlib Linux termios Icom CI-V PTT driver (verified on IC-7300 / IC-705)."""
+    """Cross-platform Icom CI-V PTT driver (pure-stdlib Linux `termios`, or `pyserial` on Windows/macOS)."""
 
     def __init__(self, port: str, baud: int = 19200, rig_addr: int = 0x94, pc_addr: int = 0xE0) -> None:
         self.port = port
         self.baud = int(baud)
         self.rig_addr = rig_addr
         self.pc_addr = pc_addr
-        self._fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        attrs = termios.tcgetattr(self._fd)
-        bconst = getattr(termios, f"B{self.baud}")
-        attrs[0] = 0
-        attrs[1] = 0
-        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-        attrs[3] = 0
-        attrs[4] = bconst
-        attrs[5] = bconst
-        termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
-        fcntl.fcntl(self._fd, fcntl.F_SETFL, 0)
+        self._fd: int | None = None
+        self._ser: Any = None
+
+        if _HAS_TERMIOS:
+            assert termios is not None and fcntl is not None
+            self._fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            attrs = termios.tcgetattr(self._fd)
+            bconst = getattr(termios, f"B{self.baud}")
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            attrs[4] = bconst
+            attrs[5] = bconst
+            termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+            fcntl.fcntl(self._fd, fcntl.F_SETFL, 0)
+        else:
+            try:
+                import serial  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError("Icom CI-V on Windows/macOS requires `pyserial` (`pip install pyserial`).") from exc
+            self._ser = serial.Serial(port=port, baudrate=self.baud, timeout=0.05)
 
     def set_ptt(self, on: bool) -> bool:
         frame = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x1C, 0x00, 0x01 if on else 0x00, 0xFD])
-        termios.tcflush(self._fd, termios.TCIFLUSH)
-        os.write(self._fd, frame)
+        ack = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD])
+        if self._fd is not None and termios is not None:
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            os.write(self._fd, frame)
+            deadline = time.monotonic() + 0.5
+            buf = bytearray()
+            while time.monotonic() < deadline:
+                try:
+                    chunk = os.read(self._fd, 64)
+                    if chunk:
+                        buf.extend(chunk)
+                        if ack in buf:
+                            return True
+                except BlockingIOError:
+                    time.sleep(0.01)
+                time.sleep(0.005)
+            return False
+
+        assert self._ser is not None
+        self._ser.reset_input_buffer()
+        self._ser.write(frame)
         deadline = time.monotonic() + 0.5
         buf = bytearray()
         while time.monotonic() < deadline:
-            try:
-                chunk = os.read(self._fd, 64)
-                if chunk:
-                    buf.extend(chunk)
-                    if bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD]) in buf:
-                        return True
-            except BlockingIOError:
-                time.sleep(0.01)
-            time.sleep(0.005)
+            chunk = self._ser.read(64)
+            if chunk:
+                buf.extend(chunk)
+                if ack in buf:
+                    return True
         return False
 
     def close(self) -> None:
         try:
             self.set_ptt(False)
         finally:
-            os.close(self._fd)
+            if self._fd is not None:
+                os.close(self._fd)
+            if self._ser is not None:
+                self._ser.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Cross-Platform Live Audio Backend (PortAudio via `python-sounddevice`)
+# ---------------------------------------------------------------------------
+
+
+def list_sounddevice_devices() -> list[dict[str, Any]]:
+    """Return available PortAudio input/output audio devices (Windows/Linux/macOS)."""
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("`python-sounddevice` is required (`pip install sounddevice`).") from exc
+    devs = sd.query_devices()
+    out: list[dict[str, Any]] = []
+    for idx, d in enumerate(devs):
+        out.append(
+            {
+                "index": idx,
+                "name": str(d["name"]),
+                "max_in": int(d["max_input_channels"]),
+                "max_out": int(d["max_output_channels"]),
+                "default_sr": float(d["default_samplerate"]),
+            }
+        )
+    return out
+
+
+class SoundDeviceBackend(BaseRigBackend):
+    """Cross-platform live 48 kHz audio backend (Windows WASAPI/MME, Linux ALSA/PipeWire, macOS CoreAudio)."""
+
+    def __init__(
+        self,
+        input_device: int | str | None = None,
+        output_device: int | str | None = None,
+        ptt: BasePttDriver | None = None,
+        ptt_lead_ms: float = 120.0,
+        ptt_tail_ms: float = 120.0,
+        tx_gain: float = 1.0,
+    ) -> None:
+        try:
+            import sounddevice as sd  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("SoundDeviceBackend requires `sounddevice` (`pip install sounddevice`).") from exc
+        self._sd = sd
+        self.input_device = input_device
+        self.output_device = output_device
+        self.ptt = ptt or VoxPtt()
+        self.ptt_lead_ms = float(ptt_lead_ms)
+        self.ptt_tail_ms = float(ptt_tail_ms)
+        self.tx_gain = float(tx_gain)
+
+        self._tx_active = threading.Event()
+        self._closed = False
+        self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=64)
+        self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
+        self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+
+        block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
+        self._in_stream = sd.InputStream(
+            device=self.input_device,
+            samplerate=int(AUDIO_FS_HZ),
+            channels=1,
+            dtype="float32",
+            blocksize=block_samples,
+            callback=self._audio_callback,
+        )
+        self._in_stream.start()
+        self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
+        self._proc_thread.start()
+
+    def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+        if self._tx_active.is_set() or self._closed:
+            return
+        try:
+            self._raw_rx_q.put_nowait(indata[:, 0].astype(np.float64, copy=True))
+        except queue.Full:
+            pass
+
+    def _detector_loop(self) -> None:
+        while not self._closed:
+            try:
+                blk = self._raw_rx_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._tx_active.is_set():
+                self._detector.reset()
+                continue
+            for pkt in self._detector.push(blk):
+                try:
+                    self._rx_q.put_nowait(pkt)
+                except queue.Full:
+                    pass
+
+    def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
+        self._tx_active.set()
+        self._detector.reset()
+        out = np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32)
+        try:
+            self.ptt.set_ptt(True)
+            time.sleep(self.ptt_lead_ms / 1000.0)
+            self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
+            time.sleep(self.ptt_tail_ms / 1000.0)
+        finally:
+            self.ptt.set_ptt(False)
+            time.sleep(0.08)
+            self._detector.reset()
+            self._tx_active.clear()
+
+    def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
+        try:
+            return self._rx_q.get(timeout=timeout_sec)
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._in_stream.stop()
+            self._in_stream.close()
+        except Exception:
+            pass
+        self.ptt.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Linux PipeWire Audio Backend (`paplay`/`parecord`, zero pip dependencies)
+# ---------------------------------------------------------------------------
 
 
 class PipeWireCivBackend(BaseRigBackend):
-    """Real-time PipeWire (`paplay`/`parecord`) 48 kHz mono audio + hardware PTT backend.
-
-    Uses an adaptive energy-squelch burst segmenter on the continuous 48 kHz `parecord`
-    stream with a 250 ms pre-trigger ring buffer so complete asynchronous RF bursts are
-    handed cleanly to the PHY receiver without missing the leading ZC preamble.
-    """
+    """Zero-pip-dependency Linux PipeWire (`paplay`/`parecord`) 48 kHz mono audio + ZC preamble RX."""
 
     def __init__(
         self,
@@ -319,29 +708,28 @@ class PipeWireCivBackend(BaseRigBackend):
         ptt: BasePttDriver | None = None,
         ptt_lead_ms: float = 120.0,
         ptt_tail_ms: float = 120.0,
-        squelch_ratio: float = 3.5,
-        min_burst_sec: float = 0.25,
-        max_burst_sec: float = 4.5,
+        tx_gain: float = 1.0,
     ) -> None:
         self.sink_name = sink_name
         self.source_name = source_name
         self.ptt = ptt or VoxPtt()
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
-        self.squelch_ratio = float(squelch_ratio)
-        self.min_burst_sec = float(min_burst_sec)
-        self.max_burst_sec = float(max_burst_sec)
+        self.tx_gain = float(tx_gain)
 
         self._tx_active = threading.Event()
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
+        self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
         self._rec_proc: subprocess.Popen[bytes] | None = None
-        self._rx_thread = threading.Thread(target=self._rx_capture_loop, daemon=True)
+        self._rx_thread = threading.Thread(target=self._rx_capture_loop, name="ohf-pw-rx", daemon=True)
         self._rx_thread.start()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
-        pcm = np.clip(np.round(usb_audio * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        self._detector.reset()
+        scaled = np.clip(usb_audio * self.tx_gain, -0.99, 0.99)
+        pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
         try:
             self.ptt.set_ptt(True)
             time.sleep(self.ptt_lead_ms / 1000.0)
@@ -363,17 +751,13 @@ class PipeWireCivBackend(BaseRigBackend):
             time.sleep(self.ptt_tail_ms / 1000.0)
         finally:
             self.ptt.set_ptt(False)
-            time.sleep(0.08)  # Let relay settle before re-arming RX squelch
+            time.sleep(0.08)
+            self._detector.reset()
             self._tx_active.clear()
 
     def _rx_capture_loop(self) -> None:
-        block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks = 2400 samples
+        block_samples = int(0.05 * AUDIO_FS_HZ)
         block_bytes = block_samples * 2
-        pre_blocks = 5  # 250 ms pre-trigger buffer
-        hang_blocks = 6  # 300 ms silence hang before emitting burst
-        max_blocks = int(math.ceil(self.max_burst_sec / 0.05))
-        min_blocks = int(math.ceil(self.min_burst_sec / 0.05))
-
         try:
             self._rec_proc = subprocess.Popen(
                 [
@@ -391,53 +775,19 @@ class PipeWireCivBackend(BaseRigBackend):
             return
         assert self._rec_proc.stdout is not None
 
-        ring: list[np.ndarray] = []
-        capturing = False
-        capture_buf: list[np.ndarray] = []
-        quiet_streak = 0
-        noise_floor = 0.015
-
         while not self._closed:
             raw = self._rec_proc.stdout.read(block_bytes)
             if len(raw) < block_bytes:
                 break
-            blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
             if self._tx_active.is_set():
-                capturing = False
-                capture_buf.clear()
-                ring.clear()
+                self._detector.reset()
                 continue
-
-            rms = float(np.sqrt(np.mean(blk ** 2)))
-            if not capturing:
-                ring.append(blk)
-                if len(ring) > pre_blocks:
-                    ring.pop(0)
-                if rms > max(noise_floor * self.squelch_ratio, 0.025):
-                    capturing = True
-                    capture_buf = list(ring)
-                    quiet_streak = 0
-                else:
-                    noise_floor = 0.95 * noise_floor + 0.05 * max(rms, 1e-4)
-            else:
-                capture_buf.append(blk)
-                if rms < max(noise_floor * (self.squelch_ratio * 0.65), 0.015):
-                    quiet_streak += 1
-                else:
-                    quiet_streak = 0
-                if quiet_streak >= hang_blocks or len(capture_buf) >= max_blocks:
-                    if len(capture_buf) >= min_blocks:
-                        audio = np.concatenate(capture_buf)
-                        try:
-                            self._rx_q.put_nowait(
-                                RxBurstPacket(samples=audio, is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=time.monotonic())
-                            )
-                        except queue.Full:
-                            pass
-                    capturing = False
-                    capture_buf.clear()
-                    ring.clear()
-                    quiet_streak = 0
+            blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+            for pkt in self._detector.push(blk):
+                try:
+                    self._rx_q.put_nowait(pkt)
+                except queue.Full:
+                    pass
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:

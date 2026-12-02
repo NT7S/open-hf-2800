@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from .acm import ACMController, GEAR_LADDER
 from .callsign import CallsignAddress, StationIDTracker
-from .cbor_codec import COMP_NONE, compress_payload, decompress_payload
+from .cbor_codec import COMP_NONE, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame
 from .phy_bridge import HARQPhyModem, HARQRxResult
 from .rig_io import BaseRigBackend, RxBurstPacket
@@ -99,6 +99,7 @@ class OpenHFLinkEngine:
         self._lock = threading.RLock()
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
+        self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         self._next_seq: int = 1
         self._in_flight: InFlightFrame | None = None
         self._streams: dict[int, StreamState] = {}
@@ -165,7 +166,11 @@ class OpenHFLinkEngine:
                 dst=self.peer_addr,
                 seq=seq,
                 flags=make_flags(eot_id=True),
-                meta={"gear": self.acm.current_gear.gear_id, "proto": "ohf2800-l2-v3"},
+                meta={
+                    "gear": self.acm.current_gear.gear_id,
+                    "proto": "ohf2800-l2-v3",
+                    "comp": supported_comp_names(),
+                },
             )
             self._set_in_flight(frame, gear_id=self.control_gear)
             self._emit_state()
@@ -390,7 +395,7 @@ class OpenHFLinkEngine:
         fin = st.tx_closed and len(st.tx_buf) == 0
 
         if st.compressible:
-            comp_bytes, alg = compress_payload(raw_chunk, prefer_zstd=True)
+            comp_bytes, alg = compress_payload(raw_chunk, prefer_zstd=(has_zstd() and self.peer_supports_zstd))
         else:
             comp_bytes, alg = raw_chunk, COMP_NONE
 
@@ -560,6 +565,8 @@ class OpenHFLinkEngine:
                 self.peer_addr = frame.src
                 self.state = "CONNECTED"
                 self._rx_delivered_seqs.clear()
+                peer_comp = frame.meta.get("comp", ["zlib"])
+                self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                 rec_gear = self.acm.recommend_gear_for_snr(rx.est_snr_db, rx.evm_db)
                 self.acm.update_from_feedback(rx_snr_db=rx.est_snr_db, rx_evm_db=rx.evm_db, acked=True, rv_used=0)
                 reply = L2Frame(
@@ -573,6 +580,7 @@ class OpenHFLinkEngine:
                         "snr": round(float(rx.est_snr_db), 2),
                         "evm": round(float(rx.evm_db), 2),
                         "rec_gear": rec_gear,
+                        "comp": supported_comp_names(),
                     },
                 )
                 self._pending_control_tx.append((reply, self.control_gear))
@@ -584,6 +592,8 @@ class OpenHFLinkEngine:
                 if self.state == "CONNECTING" and self._in_flight is not None and frame.meta.get("ack_seq") == self._in_flight.seq:
                     self._in_flight = None
                     self.state = "CONNECTED"
+                    peer_comp = frame.meta.get("comp", ["zlib"])
+                    self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                     self.acm.update_from_feedback(
                         rx_snr_db=frame.meta.get("snr"),
                         rx_evm_db=frame.meta.get("evm"),
