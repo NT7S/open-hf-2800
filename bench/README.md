@@ -94,4 +94,21 @@ python3 bench/tests/test_bench.py
 
 ### Hostile Tier 1 SSB Rig Loopback (`G4` 16-APSK R3/4, `bench_loopback_g4_moderate.png`)
 - **Injected impairments:** Dual 6th-order IIR SSB filters (250–2750 Hz with ~2.5 ms band-edge group-delay ripple), Tier 1 Class AB Rapp PA (19.6 W avg, −43.2 dBc ACPR), ITU-R Moderate Watterson fading, **+115.0 Hz CFO**, **+55.0 ppm SRO**, 0.37 fractional sample offset, 240 ms random silence lead-in.
-- **Measured blind RX:** Sync **$Z = 247.5$**, CFO **`+114.91 Hz`** (−0.09 Hz error), SRO **`+44.5 ppm`**, Post-EQ EVM **`−13.5 dB`**, **Header CRC-16 PASS (`NT7S`)**, **Payload CRC-32 PASS** (bit-exact).
+- **Measured blind RX:** Sync **$Z = 247.5$**, CFO **`+114.91 Hz`** (−0.09 Hz error), SRO **`+44.5 ppm`**, Post-EQ EVM **`−14.2 dB`**, **Header CRC-16 PASS (`NT7S`)**, **Payload CRC-32 PASS** (bit-exact).
+
+---
+
+## 5. First Real Hardware Bench RF Loopback (IC-7300 → Dummy Load → IC-705, 14.100 MHz `USB-D`)
+
+On December 1, 2026, four bursts (`G0`, `G2`, `G4`, `G6`) were transmitted via CI-V (`bench/ic7300_tx.py`, 19200 baud, zero ALC at 5% RF power into a dummy load) from an **Icom IC-7300** (`14.100 MHz USB-D`) and recorded off-air on an **Icom IC-705** built-in **8 kHz mono microSD WAV** recorder. All four bursts were blindly acquired and decoded **100% bit-exact (`CRC-32 PASS`)**:
+
+| Gear | Modulation & Rate | Net PHY Rate | Sync $Z$ | Measured CFO | Measured SRO | Est. SNR | Post-EQ EVM | OBW99 (RX) | Result |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **G0** | Narrow 400 Bd $\pi/2$-BPSK $R=1/3$ | 100 bps | `385.2` | `−12.40 Hz` | `−22.2 ppm` | `+21.1 dB` | **`−14.1 dB`** | 465 Hz | **CRC-32 PASS (61 B)** |
+| **G2** | Wide 2400 Bd QPSK $R=1/2$ | 1,800 bps | `118.6` | `−12.57 Hz` | `−1.6 ppm` | `+18.8 dB` | **`−19.2 dB`** | 2,303 Hz | **CRC-32 PASS (270 B)** |
+| **G4** | Wide 2400 Bd 16-APSK $R=3/4$ | 5,400 bps | `194.2` | `−12.68 Hz` | `+7.9 ppm` | `+20.1 dB` | **`−20.8 dB`** | 2,335 Hz | **CRC-32 PASS (465 B)** |
+| **G6** | Wide 2400 Bd 64-APSK $R=5/6$ | **9,000 bps** | `214.9` | `−12.77 Hz` | `+2.2 ppm` | `+21.1 dB` | **`−20.9 dB`** | 2,335 Hz | **CRC-32 PASS (744 B)** |
+
+### Real-Hardware DSP Lessons Learned & Baked Into `modem.py`
+1. **Linear-phase DSP SSB filter pre-cursor taps:** Measuring the real IC-7300 → IC-705 CIR via the 256-symbol preamble revealed significant symmetric pre-cursor energy at `lag = -2` (−20 dB) and `lag = -1` (−6.1 dB). Expanding the blind UW CIR window to `l_pre=3, l_post=11` plus coherence-adaptive UW smoothing improved equalized EVM by **+10 to +14 dB**.
+2. **Active-burst-window QRN blanking:** Running a global-median kurtosis blanker over a capture containing several seconds of quiet background before/after a short burst treats the burst itself as a high-kurtosis impulse and clips it. Restricting `apply_qrn_blanker()` to the acquired active burst window completely eliminated burst clipping while keeping full Middleton Class A protection.

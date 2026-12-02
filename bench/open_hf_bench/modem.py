@@ -136,11 +136,16 @@ class BenchModem:
         self.gears = {g.gear_id: g for g in self.wf.default_gears()}
 
     def _mode_geom(self, narrow_mode: bool) -> tuple[float, float, int, int, int, int, int, int]:
-        """Return (baud, alpha, sps, n_data, n_uw, hdr_blocks, l_pre, l_post)."""
+        """Return (baud, alpha, sps, n_data, n_uw, hdr_blocks, l_pre, l_post).
+
+        Wide mode uses l_pre=3, l_post=11 (15 taps, 18 ISI-free UW obs) so the CIR captures
+        both symmetric pre-cursor ringing of linear-phase DSP SSB filters (e.g. IC-7300/IC-705)
+        AND up to 4.58 ms of post-cursor HF multipath.
+        """
         if narrow_mode:
-            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 400.0, 0.18, 48, 16, 12, 1, 3
+            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 400.0, 0.18, 48, 16, 12, 2, 4
         else:
-            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 2400.0, 0.15, 96, 32, 6, 1, 12
+            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 2400.0, 0.15, 96, 32, 6, 3, 11
         sps = int(round(self.sim_cfg.fs_hz / baud))
         return baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post
 
@@ -301,10 +306,24 @@ class BenchModem:
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             h_uws[k] = pinv_lmmse @ y_obs
 
+        # Measure UW-to-UW channel coherence: on quiet/static/bench channels (coh > 0.96), smooth
+        # across 6 neighboring UWs (~7.8 dB cleaner CIR); on fast fading paths, use local 2-UW interp.
+        if n_blocks >= 2:
+            num_c = float(np.abs(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
+            den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
+            coh = num_c / den_c
+        else:
+            coh = 0.0
+
         H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
         lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
         for k in range(n_blocks):
-            h_mid = 0.5 * (h_uws[k] + h_uws[k + 1])
+            if coh > 0.96:
+                lo = max(0, k - 2)
+                hi = min(n_blocks + 1, k + 4)
+                h_mid = np.mean(h_uws[lo:hi], axis=0)
+            else:
+                h_mid = 0.5 * (h_uws[k] + h_uws[k + 1])
             h_circ = np.zeros(n_block, dtype=np.complex128)
             for i_t, lag in enumerate(lags):
                 h_circ[lag % n_block] = h_mid[i_t]
@@ -385,17 +404,16 @@ class BenchModem:
         blk_cfg = blanker if blanker is not None else BlankerConfig(enabled=True, stage="pre_filter", adaptive_kurtosis=True)
         rx_spec = measure_spectrum_and_acpr(sig, fs_hz=self.sim_cfg.fs_hz, mask_bw_hz=self.sim_cfg.mask_bw_hz)
 
-        # 1. Kurtosis-gated adaptive pre-FFT QRN blanking
-        sig_clean, blanked_frac = apply_qrn_blanker(sig, blk_cfg)
-
-        # 2. Asynchronous preamble acquisition (Wide first, or Narrow if mode='narrow' or Wide misses in 'auto')
+        # 1. Asynchronous preamble acquisition directly on raw capture (never run a global-median
+        # QRN blanker across seconds of leading/trailing silence, or the burst itself looks like a
+        # high-kurtosis impulse and gets clipped!). Pre-FFT blanking runs on the active burst below.
         if mode == "wide":
-            sync = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
         elif mode == "narrow":
-            sync = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
         else:
-            sync_w = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
-            sync_n = acquire_preamble(sig_clean, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+            sync_w = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            sync_n = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
             if sync_w.detected and sync_n.detected:
                 sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
             elif sync_w.detected:
@@ -405,6 +423,7 @@ class BenchModem:
             else:
                 sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
 
+        blanked_frac = 0.0
         if not sync.detected:
             return RxResult(
                 detected=False,
@@ -418,7 +437,7 @@ class BenchModem:
                 sro_ppm=0.0,
                 est_snr_db=-30.0,
                 evm_db=0.0,
-                blanked_fraction=blanked_frac,
+                blanked_fraction=0.0,
                 eq_symbols=np.zeros(0, dtype=np.complex128),
                 ch_freqs_hz=np.zeros(0),
                 ch_H_mean=np.zeros(0, dtype=np.complex128),
@@ -428,6 +447,14 @@ class BenchModem:
         narrow = sync.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self._mode_geom(narrow)
         n_block = n_data + n_uw
+
+        # Apply kurtosis-gated pre-FFT QRN blanker strictly over the active header window first
+        # (and later over the exact known active burst window once the header gives n_payload_blocks)
+        sig_clean = sig.copy()
+        hdr_lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 2 * sps)
+        hdr_hi = min(len(sig_clean), int(math.ceil(sync.payload_start_sample_bb + (n_uw + hdr_blk * n_block + 4) * sps)))
+        if hdr_hi > hdr_lo + 64:
+            sig_clean[hdr_lo:hdr_hi], blanked_frac = apply_qrn_blanker(sig[hdr_lo:hdr_hi], blk_cfg)
 
         # 3. Strip coarse CFO from baseband capture
         t_all = np.arange(len(sig_clean), dtype=np.float64) / self.sim_cfg.fs_hz
@@ -490,8 +517,16 @@ class BenchModem:
                 rx_spectrum=rx_spec,
             )
 
-        # 6. Full-burst UW Fine CFO + Soundcard SRO tracking across ALL (header + payload) blocks!
+        # 6. Now that we know the exact active burst length, apply kurtosis-gated QRN blanking
+        # strictly across the active burst samples (zero silence dilution!) and run full-burst CFO/SRO tracking.
         n_total_blocks = hdr_blk + hdr.n_payload_blocks
+        burst_lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 4 * sps)
+        burst_hi = min(len(sig), int(math.ceil(sync.payload_start_sample_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
+        sig_clean = sig.copy()
+        if burst_hi > burst_lo + 64:
+            sig_clean[burst_lo:burst_hi], blanked_frac = apply_qrn_blanker(sig[burst_lo:burst_hi], blk_cfg)
+        bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
+
         trk_full = track_fine_cfo_and_sro_from_uws(
             rx_bb_derot=bb_c2,
             payload_start_sample=sync.payload_start_sample_bb,
@@ -508,9 +543,12 @@ class BenchModem:
 
         # Re-derotate full capture with exact total CFO
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
-        # Compensate soundcard SRO if |sro_ppm| > 3 ppm (anchoring origin at payload_start_sample_bb)
+        # Compensate soundcard SRO only when total burst timing drift exceeds ~0.04 symbols
+        # (prevents unnecessary fractional resampling from tiny measurement noise on short bursts)
+        burst_syms = n_total_blocks * n_block
+        est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
         pay_origin = sync.payload_start_sample_bb
-        if abs(sro_ppm) > 3.0:
+        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0:
             # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
