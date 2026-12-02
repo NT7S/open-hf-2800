@@ -19,6 +19,7 @@ Universal PTT Drivers (Windows, Linux, macOS):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import atexit
 import math
 import os
 from pathlib import Path
@@ -442,6 +443,79 @@ class BasePttDriver:
         pass
 
 
+class PttWatchdog(BasePttDriver):
+    """Independent hardware-style TX Time-Out Timer (TOT) wrapping any BasePttDriver.
+
+    Runs its own dedicated monitor thread completely independent of audio playback
+    (`sd.play` / `paplay`) and the Layer 2 engine:
+      - If PTT remains keyed longer than `max_tx_sec`, invokes `on_timeout()` (e.g. `sd.stop()`)
+        and immediately forces `inner.set_ptt(False)` under a lock.
+      - Registers an `atexit` hook so unexpected process termination attempts `PTT OFF`.
+    """
+
+    def __init__(
+        self,
+        inner: BasePttDriver,
+        max_tx_sec: float = 15.0,
+        on_timeout: Callable[[], None] | None = None,
+    ) -> None:
+        self.inner = inner
+        self.max_tx_sec = max(0.2, float(max_tx_sec))
+        self.on_timeout = on_timeout
+        self._lock = threading.Lock()
+        self._tx_started_at: float | None = None
+        self._closed = False
+        self.trip_count: int = 0
+        self._thread = threading.Thread(target=self._watch_loop, name="ohf-ptt-watchdog", daemon=True)
+        self._thread.start()
+        atexit.register(self._atexit_unkey)
+
+    def _atexit_unkey(self) -> None:
+        if not self._closed:
+            try:
+                self.set_ptt(False)
+            except Exception:
+                pass
+
+    def _watch_loop(self) -> None:
+        while not self._closed:
+            time.sleep(0.05)
+            tripped = False
+            with self._lock:
+                if self._tx_started_at is not None and (time.monotonic() - self._tx_started_at) >= self.max_tx_sec:
+                    tripped = True
+                    self._tx_started_at = None
+                    self.trip_count += 1
+                    try:
+                        if self.on_timeout is not None:
+                            self.on_timeout()
+                    except Exception:
+                        pass
+                    try:
+                        self.inner.set_ptt(False)
+                    except Exception:
+                        pass
+            if tripped:
+                print(
+                    f"[WATCHDOG] TX exceeded {self.max_tx_sec:.1f}s limit — FORCED PTT OFF! (trips={self.trip_count})",
+                    flush=True,
+                )
+
+    def set_ptt(self, on: bool) -> bool:
+        with self._lock:
+            if on:
+                self._tx_started_at = time.monotonic()
+            else:
+                self._tx_started_at = None
+            return self.inner.set_ptt(on)
+
+    def close(self) -> None:
+        self._closed = True
+        with self._lock:
+            self._tx_started_at = None
+            self.inner.close()
+
+
 class VoxPtt(BasePttDriver):
     """No-op PTT driver for VOX / SignaLink USB / DATA-VOX interfaces."""
 
@@ -645,6 +719,7 @@ class SoundDeviceBackend(BaseRigBackend):
         ptt_lead_ms: float = 120.0,
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
+        tx_timeout_sec: float = 15.0,
     ) -> None:
         try:
             import sounddevice as sd  # type: ignore[import-not-found]
@@ -653,7 +728,10 @@ class SoundDeviceBackend(BaseRigBackend):
         self._sd = sd
         self.input_device = input_device
         self.output_device = output_device
-        self.ptt = ptt or VoxPtt()
+        raw_ptt = ptt or VoxPtt()
+        self.ptt: BasePttDriver = (
+            raw_ptt if isinstance(raw_ptt, PttWatchdog) else PttWatchdog(raw_ptt, max_tx_sec=tx_timeout_sec, on_timeout=sd.stop)
+        )
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
@@ -764,10 +842,24 @@ class PipeWireCivBackend(BaseRigBackend):
         ptt_lead_ms: float = 120.0,
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
+        tx_timeout_sec: float = 15.0,
     ) -> None:
         self.sink_name = sink_name
         self.source_name = source_name
-        self.ptt = ptt or VoxPtt()
+        self._play_proc: subprocess.Popen[bytes] | None = None
+        raw_ptt = ptt or VoxPtt()
+
+        def _kill_play() -> None:
+            p = self._play_proc
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+        self.ptt: BasePttDriver = (
+            raw_ptt if isinstance(raw_ptt, PttWatchdog) else PttWatchdog(raw_ptt, max_tx_sec=tx_timeout_sec, on_timeout=_kill_play)
+        )
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
@@ -801,12 +893,15 @@ class PipeWireCivBackend(BaseRigBackend):
                 ],
                 stdin=subprocess.PIPE,
             )
+            self._play_proc = proc
             assert proc.stdin is not None
             proc.stdin.write(pcm)
             proc.stdin.close()
-            proc.wait(timeout=max(5.0, len(usb_audio) / AUDIO_FS_HZ + 3.0))
+            proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 3.0))
+            self._play_proc = None
             time.sleep(self.ptt_tail_ms / 1000.0)
         finally:
+            self._play_proc = None
             self.ptt.set_ptt(False)
             time.sleep(0.08)
             self._detector.reset()

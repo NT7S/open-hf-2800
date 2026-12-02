@@ -35,6 +35,13 @@ _L2_HDR_FMT = ">BBBBH6s6s"
 L2_HDR_BYTES = struct.calcsize(_L2_HDR_FMT)
 assert L2_HDR_BYTES == 18
 
+# Compact 7-byte binary SACK body (total SACK = 25 B -> 1 single G2 CW = 0.56s!):
+#   ack_seq (H, 2B) | sack_bits (B, 1B: bit0=ok, bits1..2=next_rv, bits3..5=rec_gear 0..7, bit6=has_snr, bit7=has_evm) |
+#   snr_c_db (h, 2B signed int16 in 0.01 dB) | evm_c_db (h, 2B signed int16 in 0.01 dB)
+_SACK_BIN_FMT = ">HBhh"
+_SACK_BIN_BYTES = struct.calcsize(_SACK_BIN_FMT)
+assert _SACK_BIN_BYTES == 7
+
 
 class FrameType(IntEnum):
     CONNECT = 0x01
@@ -130,6 +137,21 @@ def pack_l2_frame(frame: L2Frame) -> bytes:
     if frame.ftype == FrameType.DGRAM:
         # Raw FEC-only datagram bytes (zero CBOR overhead)
         return hdr + frame.payload
+    if frame.ftype == FrameType.SACK and frame.meta:
+        # Compact 7-byte binary SACK (25 B total wire frame -> 3x faster turnaround than verbose CBOR!)
+        ack_seq = int(frame.meta.get("ack_seq", 0)) & 0xFFFF
+        ok = 1 if frame.meta.get("ok", False) else 0
+        next_rv = int(frame.meta.get("next_rv", 0)) & 0x03
+        rec_g_s = str(frame.meta.get("rec_gear", "G2")).upper()
+        rec_g_i = int(rec_g_s[1:]) if (len(rec_g_s) == 2 and rec_g_s[0] == "G" and rec_g_s[1].isdigit()) else 2
+        snr_v = frame.meta.get("snr")
+        evm_v = frame.meta.get("evm")
+        has_snr = 1 if snr_v is not None else 0
+        has_evm = 1 if evm_v is not None else 0
+        bits = (ok & 0x01) | (next_rv << 1) | ((rec_g_i & 0x07) << 3) | (has_snr << 6) | (has_evm << 7)
+        snr_i = max(-32768, min(32767, int(round(float(snr_v) * 100.0)))) if has_snr else 0
+        evm_i = max(-32768, min(32767, int(round(float(evm_v) * 100.0)))) if has_evm else 0
+        return hdr + struct.pack(_SACK_BIN_FMT, ack_seq, bits, snr_i, evm_i)
     # Compact CBOR control body
     body = cbor_dumps(frame.meta) if frame.meta else b""
     return hdr + body
@@ -170,6 +192,27 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
             stream_id=sid,
             flags=flags,
             payload=rest,
+        )
+    if ftype == FrameType.SACK and len(rest) == _SACK_BIN_BYTES:
+        ack_seq, bits, snr_i, evm_i = struct.unpack_from(_SACK_BIN_FMT, rest, 0)
+        meta_s: dict[str, Any] = {
+            "ack_seq": ack_seq,
+            "ok": bool(bits & 0x01),
+            "next_rv": (bits >> 1) & 0x03,
+            "rec_gear": f"G{(bits >> 3) & 0x07}",
+        }
+        if bits & 0x40:
+            meta_s["snr"] = round(snr_i / 100.0, 2)
+        if bits & 0x80:
+            meta_s["evm"] = round(evm_i / 100.0, 2)
+        return L2Frame(
+            ftype=ftype,
+            src=src,
+            dst=dst,
+            seq=seq,
+            stream_id=sid,
+            flags=flags,
+            meta=meta_s,
         )
     meta = cbor_loads(rest) if rest else {}
     if not isinstance(meta, dict):

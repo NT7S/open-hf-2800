@@ -67,6 +67,9 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
    - Start at **25–50 W** on a 100 W Class AB rig (or 5–10 W into a dummy load during initial calibration).
    - **Adjust audio drive for 0 to barely-flickering 1 bar of ALC.** On real IC-7300 bench tests, pushing audio drive into ALC compression degraded `G7` from **18/18 LDPC PASS** (`−23.0 dB` EVM) to `0/18` (`−20.8 dB` EVM) even though output power looked higher!
    - **Power Supply Note:** High-order `G7` (128-APSK) is sensitive to 120 Hz/100 Hz ripple on older linear 13.8 V supplies. `open-hf-2800` includes an automatic **blind UW-only 50/60 Hz mains-hum canceller**, so it handles moderate linear-PSU hum automatically, but a clean switching supply or LiFePO4 battery gives maximum headroom.
+6. **TX Time-Out Timer (TOT — Belt-and-Suspenders Safety):**
+   - `ohf-daemon` runs an independent software **PTT Watchdog (`--tx-timeout 15` s default)** that forces `PTT OFF` + stops audio if a driver ever hangs mid-TX, plus a dead-peer watchdog (`--max-link-timeouts 3`) that stops retrying and drops cleanly to `IDLE` if the far station disappears.
+   - As an independent hardware backstop against any OS/USB freeze, also enable your transceiver's built-in **Time-Out Timer (TOT = 3 min)** (e.g., IC-7300 / IC-705: `SET → Function → Time-Out Timer`).
 
 ---
 

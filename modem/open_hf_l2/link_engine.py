@@ -86,6 +86,7 @@ class OpenHFLinkEngine:
         control_gear: str = "G1",
         ack_timeout_sec: float = 4.0,
         max_harq_attempts: int = 5,
+        max_link_timeouts: int = 3,
         id_interval_sec: float = 540.0,
         phy: HARQPhyModem | None = None,
     ) -> None:
@@ -96,6 +97,7 @@ class OpenHFLinkEngine:
         self.control_gear = control_gear
         self.ack_timeout_sec = float(ack_timeout_sec)
         self.max_harq_attempts = int(max_harq_attempts)
+        self.max_link_timeouts = max(1, int(max_link_timeouts))
         self.id_tracker = StationIDTracker(self.local_addr.format(), max_interval_sec=id_interval_sec)
 
         self._lock = threading.RLock()
@@ -104,6 +106,7 @@ class OpenHFLinkEngine:
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         self._next_seq: int = 1
         self._in_flight: InFlightFrame | None = None
+        self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: set[int] = set()
         self._pending_control_tx: list[tuple[L2Frame, str]] = []
@@ -160,6 +163,7 @@ class OpenHFLinkEngine:
             self.state = "CONNECTING"
             self._rx_delivered_seqs.clear()
             self._in_flight = None
+            self._consecutive_link_timeouts = 0
             if initial_gear:
                 self.acm = ACMController(initial_gear=initial_gear, min_gear=GEAR_LADDER[self.acm.min_idx].gear_id, max_gear=GEAR_LADDER[self.acm.max_idx].gear_id)
             seq = self._alloc_seq()
@@ -501,6 +505,21 @@ class OpenHFLinkEngine:
                     inf = self._in_flight
                     if inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= self.ack_timeout_sec:
                         if inf.attempts >= self.max_harq_attempts:
+                            self._consecutive_link_timeouts += 1
+                            if self._consecutive_link_timeouts >= self.max_link_timeouts:
+                                # Dead-peer watchdog: stop retrying into an empty band and drop cleanly to IDLE!
+                                peer_s = self.peer_addr.format() if self.peer_addr else "peer"
+                                self._trace(
+                                    f"[WATCHDOG] Peer {peer_s} unresponsive after {self._consecutive_link_timeouts} cycles — auto-disconnecting to IDLE"
+                                )
+                                self._in_flight = None
+                                self._consecutive_link_timeouts = 0
+                                for st_q in self._streams.values():
+                                    st_q.tx_buf.clear()
+                                self.state = "IDLE"
+                                self.peer_addr = None
+                                self._emit_state()
+                                return
                             # Exhausted HARQ attempts: step down ACM and retry fresh RV0 at lower gear
                             new_gear = self.acm.update_from_feedback(acked=False)
                             inf.gear_id = new_gear if inf.frame.ftype == FrameType.DATA else self.control_gear
@@ -531,8 +550,14 @@ class OpenHFLinkEngine:
 
     def _send_sack(self, dst: CallsignAddress, ack_seq: int, ok: bool, next_rv: int, rx_res: HARQRxResult) -> None:
         rec_gear = self.acm.recommend_gear_for_snr(rx_res.est_snr_db, rx_res.evm_db)
-        # Drop control SACK to Narrow G0 only in deep negative SNR; otherwise Wide G1 (600 bps, ~0.45s)
-        ack_gear = "G0" if rx_res.est_snr_db < -3.0 else self.control_gear
+        # Compact 25-byte SACK fits in 1 single G2 codeword (0.56s!) when SNR >= +8 dB;
+        # falls back to G1 (1.04s) at -3..+8 dB, and Narrow G0 below -3 dB!
+        if rx_res.est_snr_db < -3.0:
+            ack_gear = "G0"
+        elif rx_res.est_snr_db >= 8.0 and self.acm.max_idx >= 2:
+            ack_gear = "G2"
+        else:
+            ack_gear = self.control_gear
         sack = L2Frame(
             ftype=FrameType.SACK,
             src=self.local_addr,
@@ -606,6 +631,8 @@ class OpenHFLinkEngine:
 
         with self._lock:
             self.frames_rx += 1
+            if self.peer_addr is not None and frame.src.callsign == self.peer_addr.callsign:
+                self._consecutive_link_timeouts = 0
 
         if frame.ftype == FrameType.DGRAM:
             if self.on_dgram_rx is not None:

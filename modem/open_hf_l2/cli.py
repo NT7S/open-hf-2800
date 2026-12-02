@@ -96,6 +96,8 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--tx-gain", type=float, default=0.5, help="Digital TX audio scaling (0.05..1.0, default 0.5 for zero-ALC headroom)")
     p.add_argument("--ptt-lead-ms", type=float, default=120.0, help="PTT key-up lead time before audio (ms)")
     p.add_argument("--ptt-tail-ms", type=float, default=120.0, help="PTT release tail time after audio (ms)")
+    p.add_argument("--tx-timeout", type=float, default=15.0, help="Independent hardware-style PTT watchdog TOT in seconds (default 15.0)")
+    p.add_argument("--max-link-timeouts", type=int, default=3, help="Dead-peer retry cycles before auto-disconnecting to IDLE (default 3)")
     p.add_argument("--sink", default="", help="PipeWire TX sink name (for --backend pipewire)")
     p.add_argument("--source", default="", help="PipeWire RX source name (for --backend pipewire)")
     p.add_argument("--udp-bind", default="127.0.0.1:9100", help="UDP bind host:port")
@@ -163,6 +165,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ptt_lead_ms=args.ptt_lead_ms,
             ptt_tail_ms=args.ptt_tail_ms,
             tx_gain=args.tx_gain,
+            tx_timeout_sec=args.tx_timeout,
         )
     else:
         backend = SoundDeviceBackend(
@@ -172,6 +175,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ptt_lead_ms=args.ptt_lead_ms,
             ptt_tail_ms=args.ptt_tail_ms,
             tx_gain=args.tx_gain,
+            tx_timeout_sec=args.tx_timeout,
         )
 
     if args.calibrate_tx:
@@ -196,6 +200,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         min_gear=args.min_gear,
         max_gear=args.max_gear,
         ack_timeout_sec=args.ack_timeout,
+        max_link_timeouts=args.max_link_timeouts,
     )
     engine.on_trace = lambda line: print(line, flush=True)
     rx_dir = args.rx_dir.strip() or None

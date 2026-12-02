@@ -27,7 +27,7 @@ from open_hf_l2.cbor_codec import COMP_NONE, cbor_dumps, cbor_loads, compress_pa
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame  # noqa: E402
 from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
-from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, StreamingBurstDetector  # noqa: E402
+from open_hf_l2.rig_io import BasePttDriver, HFChannelConditions, PttWatchdog, SimHFChannelHub, StreamingBurstDetector  # noqa: E402
 from open_hf_l2.winlink_shim import WinlinkTncShim  # noqa: E402
 from open_hf_l2.cli import pack_file_stream_payload, unpack_file_stream_payload  # noqa: E402
 
@@ -449,6 +449,62 @@ def test_auto_inbox_back_to_back_files_and_events() -> None:
             api_b.stop()
 
 
+def test_ptt_watchdog_dead_peer_and_compact_sack() -> None:
+    """Verify independent PttWatchdog forces PTT OFF, dead-peer auto-disconnects to IDLE, and compact SACK is 25 B."""
+    # 1. Compact binary SACK size & duration check
+    f_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=CallsignAddress.parse("NT7S-2"),
+        dst=CallsignAddress.parse("NT7S-1"),
+        seq=5,
+        meta={"ack_seq": 42, "ok": True, "next_rv": 0, "snr": 23.45, "evm": -22.10, "rec_gear": "G6"},
+    )
+    wire_sack = pack_l2_frame(f_sack)
+    assert len(wire_sack) == 25, f"Expected 25-byte compact SACK, got {len(wire_sack)}"
+    dec_sack = unpack_l2_frame(wire_sack)
+    assert dec_sack.meta == f_sack.meta, f"Compact SACK mismatch: {dec_sack.meta}"
+    phy = HARQPhyModem()
+    tx_sack_g2 = phy.encode_harq_burst(wire_sack, gear_id="G2", callsign="NT7S", seq_num=5, rv=0)
+    assert tx_sack_g2.duration_sec < 0.65, f"Expected <0.65s G2 SACK, got {tx_sack_g2.duration_sec:.2f}s"
+
+    # 2. Independent PttWatchdog thread forces PTT OFF + calls on_timeout when TX hangs!
+    class _MockPtt(BasePttDriver):
+        def __init__(self) -> None:
+            self.state = False
+            self.events: list[bool] = []
+
+        def set_ptt(self, on: bool) -> bool:
+            self.state = on
+            self.events.append(on)
+            return True
+
+    mock = _MockPtt()
+    stopped = threading.Event()
+    wd = PttWatchdog(mock, max_tx_sec=0.25, on_timeout=stopped.set)
+    try:
+        wd.set_ptt(True)
+        assert mock.state is True
+        assert stopped.wait(timeout=1.5), "PttWatchdog did not fire on_timeout!"
+        assert mock.state is False and wd.trip_count == 1
+    finally:
+        wd.close()
+
+    # 3. Dead-peer watchdog: connecting to a dark station auto-disconnects to IDLE instead of retrying forever!
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=20.0), seed=55)
+    eng = OpenHFLinkEngine("NT7S-1", hub.register("NT7S-1"), ack_timeout_sec=0.05, max_harq_attempts=2, max_link_timeouts=2)
+    eng.start()
+    try:
+        eng.connect("W7AW")  # Nobody listening!
+        assert _wait_until(lambda: eng.state == "IDLE", timeout_sec=5.0), f"Expected dead-peer auto-IDLE, still {eng.state}"
+    finally:
+        eng.stop()
+
+    print(
+        f"[PASS] test_ptt_watchdog_dead_peer_and_compact_sack "
+        f"(SACK={len(wire_sack)}B/{tx_sack_g2.duration_sec:.2f}s@G2, watchdog_trips=1, dead_peer->IDLE)"
+    )
+
+
 if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
@@ -457,4 +513,5 @@ if __name__ == "__main__":
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()
     test_auto_inbox_back_to_back_files_and_events()
+    test_ptt_watchdog_dead_peer_and_compact_sack()
     print("\nALL PHASE 3 LAYER 2 & PROFILE 1 VERIFICATION TESTS PASSED.")
