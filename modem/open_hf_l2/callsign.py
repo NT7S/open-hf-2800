@@ -19,6 +19,9 @@ _BASE = len(_ALPHABET)  # 38
 assert _BASE ** 8 < (1 << 42)
 _CHAR_TO_VAL = {ch: i for i, ch in enumerate(_ALPHABET)}
 
+# Well-known connectionless broadcast / anycast destinations (carried with broadcast=True in 6B address)
+ANYCAST_DESTINATIONS: frozenset[str] = frozenset({"CQ", "APRS", "IGATE", "BEACON", "ALL", "QST"})
+
 
 @dataclass(frozen=True)
 class CallsignAddress:
@@ -41,18 +44,25 @@ class CallsignAddress:
 
     @classmethod
     def parse(cls, text: str) -> "CallsignAddress":
-        """Parse 'NT7S', 'NT7S-7', or 'CQ' into CallsignAddress."""
+        """Parse 'NT7S', 'NT7S-7', 'CQ', 'APRS', 'IGATE', or '#TALKGROUP' into CallsignAddress."""
         s = text.strip().upper()
-        if s == "CQ" or s == "CQ-0":
-            return cls("CQ", ssid=0, broadcast=True)
+        if s.startswith("#"):
+            # Named broadcast talkgroup / net (e.g. '#PNWNET' -> callsign='PNWNET', broadcast=True)
+            grp = s[1:].strip()
+            return cls(grp, ssid=0, broadcast=True)
+        if s in ANYCAST_DESTINATIONS or (s.endswith("-0") and s[:-2] in ANYCAST_DESTINATIONS):
+            base = s[:-2] if s.endswith("-0") else s
+            return cls(base, ssid=0, broadcast=True)
         if "-" in s:
             base, ssid_s = s.rsplit("-", 1)
             return cls(base, ssid=int(ssid_s))
         return cls(s, ssid=0)
 
     def format(self) -> str:
-        if self.broadcast and self.callsign == "CQ":
-            return "CQ"
+        if self.broadcast and self.callsign in ANYCAST_DESTINATIONS and self.ssid == 0:
+            return self.callsign
+        if self.broadcast and self.ssid == 0:
+            return f"#{self.callsign}"
         return f"{self.callsign}-{self.ssid}" if self.ssid else self.callsign
 
 

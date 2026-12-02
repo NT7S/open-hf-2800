@@ -23,7 +23,7 @@ open-hf-2800/
 │   ├── 06-upper-layers-and-networking.md # L2 Link API, Native Streams, Split-TCP IP & DTN
 │   ├── 07-roadmap.md                   # Consolidated master roadmap, phases & exit criteria
 │   └── 08-operator-setup-guide.md      # Windows/Linux/macOS ham setup, rig settings & HF frequencies
-├── pyproject.toml                  # One-command `pip install` (`ohf-daemon`, `ohf-chat`, `ohf-file`)
+├── pyproject.toml                  # One-command `pip install` (`ohf-daemon`, `ohf-chat`, `ohf-file`, `ohf-qso`)
 ├── requirements.txt                # Prebuilt wheel deps (`numpy`, `sounddevice`, `pyserial`)
 ├── sandbox/
 │   └── hf_modulation_sandbox.html  # Interactive browser baseband DSP simulator
@@ -35,15 +35,16 @@ open-hf-2800/
 │   ├── README.md                   # Phase 2 bench RF loopback wiring guide & IC-7300 -> IC-705 results (G0-G7)
 │   ├── ohf_bench.py                # CLI: 48 kHz USB-DATA WAV & .cf32 I/Q TX/RX/loopback/analyze
 │   ├── ic7300_tx.py                # Linux PipeWire + CI-V PTT helper for IC-7300 bench bursts
-│   ├── open_hf_bench/              # Async ZC sync, CFO/SRO tracker, blind hum canceller, Hilbert SSB & modem
+│   ├── open_hf_bench/              # Async ZC sync, CFO/SRO tracker, blind hum canceller, micro-beacons & modem
 │   └── tests/                      # Phase 2 loopback, SSB filter, CFO/SRO, hum & sync Pd/Pfa tests
 └── modem/
     ├── README.md                   # Phase 3 live L2 daemon, IR-HARQ, ACM, L2 API & Profile 1 guide
-    ├── ohf_daemon.py               # Live Layer 2 modem daemon (PipeWire+CI-V/rigctld/VOX or UDP loopback)
-    ├── ohf_chat.py                 # Profile 1: Interactive HF chat (URGENT Stream #1 + CQ datagrams)
+    ├── ohf_daemon.py               # Live Layer 2 modem daemon (sounddevice/PipeWire/UDP + multi-slot 500 Hz RX)
+    ├── ohf_chat.py                 # Profile 1: Interactive UTF-8/emoji HF chat (URGENT Stream #1 + CQ datagrams)
     ├── ohf_file.py                 # Profile 1: Resumable chunked file transfer (Stream #2, CBOR + zstd + SHA-256)
-    ├── open_hf_l2/                 # Type-II IR-HARQ, ACM, §97.119 ID, L2 Link Engine, TCP API & Winlink TNC shim
-    └── tests/                      # Phase 3 end-to-end Watterson/QSB session, IR-HARQ, API & Winlink tests
+    ├── ohf_qso.py                  # Profile 1: Async rapid QSO / POTA / SOTA / Contest client + ADIF logger
+    ├── open_hf_l2/                 # IR-HARQ, Wide+Narrow ACM (G0-G7/N1-N3), QSO/APRS/Beacon engine, TCP API & Winlink shim
+    └── tests/                      # Phase 3 ARQ/Winlink + N1-N3/Multi-Slot/Micro-Beacon/APRS/UTF-8 test suites
 ```
 
 ## Quick Start — Interactive Sandbox

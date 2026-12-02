@@ -30,6 +30,7 @@ from .audio_io import (
     usb_audio_to_baseband,
 )
 from .framing import (
+    BeaconInfo,
     BurstHeader,
     bits_to_bytes,
     bytes_to_bits,
@@ -135,7 +136,7 @@ class BenchModem:
     def __init__(self, sim_cfg: SimConfig | None = None) -> None:
         self.sim_cfg = sim_cfg or SimConfig()
         self.wf = UWSCFDEWaveform(self.sim_cfg)
-        self.gears = {g.gear_id: g for g in self.wf.default_gears()}
+        self.gears = {g.gear_id: g for g in self.wf.all_gears()}
 
     def _mode_geom(self, narrow_mode: bool) -> tuple[float, float, int, int, int, int, int, int]:
         """Return (baud, alpha, sps, n_data, n_uw, hdr_blocks, l_pre, l_post).
@@ -249,6 +250,124 @@ class BenchModem:
             papr_999_db=papr_999,
             spectrum=spec,
         )
+
+    def encode_beacon(
+        self,
+        callsign: str = "NT7S",
+        grid: str = "CN85kc",
+        pwr_dbm: int = 37,
+        caps: int = 0,
+        seq_num: int = 0,
+        narrow_mode: bool = True,
+        carrier_hz: float = USB_CARRIER_HZ,
+        peak_dbfs: float = -1.5,
+    ) -> TxResult:
+        """Encode a Header-Only Micro-Beacon (n_payload_blocks=0: 2.60 s Narrow G0 / 0.44 s Wide)."""
+        baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self._mode_geom(narrow_mode)
+        const_hdr = get_constellation("pi2_bpsk")
+        ldpc_hdr = get_ldpc_code("1/3")
+
+        binfo = BeaconInfo(grid=grid, pwr_dbm=pwr_dbm, caps=caps, beacon_seq=seq_num & 0xFF)
+        hdr = BurstHeader(
+            gear_id="G0" if narrow_mode else "G1",
+            narrow_mode=narrow_mode,
+            n_payload_blocks=0,
+            payload_len=0,
+            callsign=callsign,
+            seq_num=binfo.beacon_seq,
+            rv=0,
+            is_beacon=True,
+            beacon=binfo,
+        )
+        hdr_bits = bytes_to_bits(pack_header(hdr))
+        hdr_coded = ldpc_hdr.encode(hdr_bits)
+        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), seed=0x2800)
+        hdr_syms = map_bits(hdr_coded[perm_hdr], const_hdr)
+
+        pre = get_preamble_symbols(narrow_mode)
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        blocks = hdr_syms.reshape(hdr_blk, n_data)
+        uw_rep = np.broadcast_to(uw[None, :], (hdr_blk, n_uw))
+        framed = np.concatenate([uw, np.concatenate([blocks, uw_rep], axis=1).reshape(-1)])
+        stream = np.concatenate([pre, framed])
+
+        tx_bb = rrc_upsample_filter(stream, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+        trim = self.RRC_SPAN_SYM * sps
+        steady = tx_bb[trim:-trim]
+        rms = math.sqrt(float(np.mean(steady.real ** 2 + steady.imag ** 2)))
+        tx_bb = tx_bb / max(rms, 1e-12)
+
+        papr_999, _ = measure_papr(tx_bb[trim:-trim])
+        mask_bw = 500.0 if narrow_mode else self.sim_cfg.mask_bw_hz
+        spec = measure_spectrum_and_acpr(tx_bb[trim:-trim], fs_hz=self.sim_cfg.fs_hz, mask_bw_hz=mask_bw)
+        usb_audio = baseband_to_usb_audio(
+            tx_bb,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            carrier_hz=carrier_hz,
+            peak_dbfs=peak_dbfs,
+        )
+        return TxResult(
+            header=hdr,
+            baseband_iq=tx_bb,
+            usb_audio=usb_audio,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            duration_sec=len(tx_bb) / self.sim_cfg.fs_hz,
+            papr_999_db=papr_999,
+            spectrum=spec,
+        )
+
+    def measure_uw_channel_metrics(
+        self,
+        rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        baud: float,
+    ) -> tuple[float, float]:
+        """Compute (rms_delay_spread_ms, doppler_coherence) from UW CIR taps for propagation reporting."""
+        n_block = n_data + n_uw
+        if n_blocks < 1 or len(rx_syms) < n_uw + n_blocks * n_block:
+            return 0.0, 0.0
+        U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=self.ZC_ROOT)
+        n_obs, n_taps = U.shape
+        Uh = U.conj().T
+        pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
+
+        h_arr = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
+        resid_pwrs: list[float] = []
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
+            hk = pinv_ls @ y_obs
+            h_arr[k] = hk
+            res = y_obs - U @ hk
+            dof = max(n_obs - n_taps, 1)
+            resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
+
+        est_noise_var = max(float(np.median(resid_pwrs)), 1e-8)
+        if n_blocks >= 2:
+            num_c = float(np.abs(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
+            den_c = max(float(np.sum(np.abs(h_arr[:-1]) * np.abs(h_arr[1:]))), 1e-12)
+            coh = float(np.clip(num_c / den_c, 0.0, 1.0))
+        else:
+            coh = 1.0
+
+        # Average power delay profile (thresholded against noise floor so AWGN reports ~0.0 ms)
+        pdp = np.mean(h_arr.real ** 2 + h_arr.imag ** 2, axis=0)
+        p_max = float(np.max(pdp))
+        thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(n_obs, 1)))
+        p_clean = np.where(pdp >= thresh, pdp, 0.0)
+        p_sum = float(np.sum(p_clean))
+        if p_sum <= 1e-12:
+            return 0.0, coh
+        lags_ms = (np.arange(-l_pre, l_post + 1, dtype=np.float64) / float(baud)) * 1000.0
+        tau_mean = float(np.sum(p_clean * lags_ms)) / p_sum
+        tau_var = float(np.sum(p_clean * ((lags_ms - tau_mean) ** 2))) / p_sum
+        return float(math.sqrt(max(tau_var, 0.0))), coh
 
     def _cancel_uw_mains_hum(
         self,
@@ -583,7 +702,7 @@ class BenchModem:
         n_hdr_syms = n_uw + hdr_blk * n_block
         hdr_rx_syms = _sample_symbols_fractional(mf_hdr, sync.payload_start_sample_bb, n_hdr_syms, sps)
 
-        hdr_info_bits, _, H_hdr, _, est_snr_hdr, _ = self._equalize_and_decode_blocks(
+        hdr_info_bits, eq_hdr, H_hdr, _, est_snr_hdr, evm_hdr = self._equalize_and_decode_blocks(
             rx_syms=hdr_rx_syms,
             n_blocks=hdr_blk,
             n_data=n_data,
@@ -615,6 +734,28 @@ class BenchModem:
                 evm_db=0.0,
                 blanked_fraction=blanked_frac,
                 eq_symbols=np.zeros(0, dtype=np.complex128),
+                ch_freqs_hz=ch_f,
+                ch_H_mean=np.fft.fftshift(np.mean(H_hdr, axis=0)),
+                rx_spectrum=rx_spec,
+            )
+
+        # Header-Only Micro-Beacon (n_payload_blocks == 0): header carries full 48-bit beacon payload!
+        if hdr.is_beacon or hdr.n_payload_blocks == 0:
+            ch_f = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
+            return RxResult(
+                detected=True,
+                header_ok=True,
+                payload_ok=True,
+                header=hdr,
+                payload=b"",
+                sync=sync,
+                tracking=trk_hdr,
+                total_cfo_hz=cfo_so_far,
+                sro_ppm=trk_hdr.sro_ppm,
+                est_snr_db=est_snr_hdr,
+                evm_db=evm_hdr,
+                blanked_fraction=blanked_frac,
+                eq_symbols=eq_hdr,
                 ch_freqs_hz=ch_f,
                 ch_H_mean=np.fft.fftshift(np.mean(H_hdr, axis=0)),
                 rx_spectrum=rx_spec,

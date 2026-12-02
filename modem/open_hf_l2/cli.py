@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 from pathlib import Path
 import signal
 import threading
 import time
 from typing import Any
+
+from open_hf_bench.framing import BeaconCaps
 
 from .api_server import L2ApiClient, L2ApiServer
 from .file_transfer import (
@@ -24,11 +27,13 @@ from .file_transfer import (
 from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
+from .qso_cli import cli_qso
 from .telemetry import FieldTrialLogger
 from .rig_io import (
     BasePttDriver,
     BaseRigBackend,
     CivPtt,
+    DEFAULT_NARROW_SLOTS_HZ,
     FlrigPtt,
     PipeWireCivBackend,
     RigctldPtt,
@@ -47,6 +52,7 @@ __all__ = [
     "cli_daemon",
     "cli_chat",
     "cli_file",
+    "cli_qso",
     "pack_file_stream_payload",
     "unpack_file_stream_payload",
 ]
@@ -138,9 +144,43 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Save up to 20 failed 48 kHz burst WAVs (Hdr=FAIL / CRC_FAIL) into <log-dir>/failed_bursts/ for RF forensics",
     )
-    p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7)")
+    p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7 or N1..N3 with --narrow-only)")
     p.add_argument("--min-gear", default="G0", help="Minimum ACM gear")
     p.add_argument("--max-gear", default="G7", help="Maximum ACM gear")
+    p.add_argument(
+        "--narrow-only",
+        action="store_true",
+        help="Lock ACM to 500 Hz Narrowband ladder (G0, N1..N3; 100..900 bps, § 97.221(c)(2) ACDS & crowded bands)",
+    )
+    p.add_argument(
+        "--narrow-slots",
+        default="",
+        help="Enable simultaneous multi-slot 500 Hz RX: 'default' (600,1150,1700,2250 Hz) or comma-separated Hz list",
+    )
+    p.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Enable promiscuous DGRAM forwarding (needed for POTA/SOTA/contest S&P monitoring)",
+    )
+    p.add_argument(
+        "--auto-ack-anycast",
+        action="store_true",
+        help="Send stateless 1-shot SACK for FLAG_ACK_REQ anycast DGRAMs (e.g. APRS/IGATE gateway mode)",
+    )
+    p.add_argument("--freq-hz", type=float, default=0.0, help="Manual dial frequency in Hz fallback for SPOT_RX / ADIF")
+    p.add_argument("--grid", default="", help="Station 4- or 6-char Maidenhead grid (e.g. CN85kc) for micro-beacons")
+    p.add_argument("--pwr-dbm", type=int, default=37, help="Station TX power in dBm for micro-beacons (37=5W, 50=100W)")
+    p.add_argument(
+        "--beacon-interval",
+        type=float,
+        default=0.0,
+        help="Periodic LBT-gated Header-Only Micro-Beacon interval in seconds (0=off; see FCC § 97.203)",
+    )
+    p.add_argument(
+        "--beacon-caps",
+        default="",
+        help="Comma-separated BeaconCaps flags (QRP,POTA,SOTA,IGATE,BBS,WINLINK,WIDE,SPOTTER)",
+    )
     p.add_argument("--ack-timeout", type=float, default=6.0, help="ARQ/HARQ ACK timeout after TX completes (seconds)")
     p.add_argument("--host", default="127.0.0.1", help="Local bind host for L2 API and Winlink TNC")
     p.add_argument("--api-port", type=int, default=7350, help="Layer 2 Link API TCP port")
@@ -162,11 +202,22 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     if not args.callsign:
         raise SystemExit("--callsign is required (e.g. --callsign NT7S)")
 
+    narrow_slots: tuple[float, ...] | None = None
+    if args.narrow_slots.strip():
+        ns = args.narrow_slots.strip().lower()
+        if ns in ("default", "auto", "4"):
+            narrow_slots = DEFAULT_NARROW_SLOTS_HZ
+        else:
+            narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
+    manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
+
     backend: BaseRigBackend
     if args.backend == "udp":
         bh, bp = _parse_host_port(args.udp_bind)
         ph, pp = _parse_host_port(args.udp_peer)
         backend = UdpAudioBackend(bh, bp, ph, pp)
+        if manual_freq is not None:
+            backend.set_manual_freq_hz(manual_freq)
     elif args.backend == "pipewire":
         if not args.sink or not args.source:
             raise SystemExit("--sink and --source are required for --backend pipewire")
@@ -178,6 +229,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ptt_tail_ms=args.ptt_tail_ms,
             tx_gain=args.tx_gain,
             tx_timeout_sec=args.tx_timeout,
+            narrow_slots_hz=narrow_slots,
+            manual_freq_hz=manual_freq,
         )
     else:
         backend = SoundDeviceBackend(
@@ -188,6 +241,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ptt_tail_ms=args.ptt_tail_ms,
             tx_gain=args.tx_gain,
             tx_timeout_sec=args.tx_timeout,
+            narrow_slots_hz=narrow_slots,
+            manual_freq_hz=manual_freq,
         )
 
     if args.calibrate_tx:
@@ -261,7 +316,24 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         ack_timeout_sec=args.ack_timeout,
         max_link_timeouts=args.max_link_timeouts,
         logger=logger,
+        narrow_only=args.narrow_only,
+        monitor_dgrams=args.monitor,
+        auto_ack_anycast_dgrams=args.auto_ack_anycast,
     )
+    bcn_caps = 0
+    if args.beacon_caps.strip():
+        for tok in args.beacon_caps.split(","):
+            name = tok.strip().upper()
+            if name and hasattr(BeaconCaps, name):
+                bcn_caps |= int(getattr(BeaconCaps, name))
+    if args.grid.strip() or args.beacon_interval > 0.0:
+        engine.configure_beacon(
+            grid=args.grid.strip(),
+            pwr_dbm=args.pwr_dbm,
+            interval_sec=args.beacon_interval,
+            caps=bcn_caps,
+            narrow_mode=True,
+        )
     engine.on_trace = lambda line: print(line, flush=True)
     rx_dir = args.rx_dir.strip() or None
     api = L2ApiServer(engine, host=args.host, port=args.api_port, rx_dir=rx_dir)
@@ -356,18 +428,22 @@ def cli_chat(argv: list[str] | None = None) -> int:
 
     def _event_printer() -> None:
         last_rx_pct = -20.0
+        utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
         while not stop.is_set():
             ev = cli.next_event(timeout=0.3)
             if ev is None:
                 continue
             et = ev.get("event")
             if et == "STREAM_DATA" and ev.get("stream_id") == CHAT_STREAM_ID:
-                txt = base64.b64decode(ev["data_b64"]).decode("utf-8", errors="replace")
-                print(f"\r[PEER] {txt}", end="" if txt.endswith("\n") else "\n", flush=True)
-                print("> ", end="", flush=True)
+                raw_chunk = base64.b64decode(ev["data_b64"])
+                txt = utf8_dec.decode(raw_chunk, final=bool(ev.get("fin", False)))
+                if txt:
+                    print(f"\r[PEER] {txt}", end="" if txt.endswith("\n") else "\n", flush=True)
+                    print("> ", end="", flush=True)
             elif et == "DGRAM_RX":
                 txt = base64.b64decode(ev["data_b64"]).decode("utf-8", errors="replace")
-                print(f"\r[DGRAM {ev.get('src')} | SNR {ev.get('snr_db')} dB] {txt}\n> ", end="", flush=True)
+                dst_s = f"->{ev.get('dst')}" if ev.get("dst") else ""
+                print(f"\r[DGRAM {ev.get('src')}{dst_s} | SNR {ev.get('snr_db')} dB] {txt}\n> ", end="", flush=True)
             elif et == "STATE":
                 print(f"\r[LINK] State={ev.get('state')} Peer={ev.get('peer')}\n> ", end="", flush=True)
             elif et == "FILE_RX":

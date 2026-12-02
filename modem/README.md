@@ -8,25 +8,29 @@ Phase 3 turns the RF-verified Phase 2 `UW-SC-FDE` physical layer (`G0`–`G7`, 1
 
 ```text
 modem/
-├── ohf_daemon.py                  # Live L2 modem daemon (PipeWire+CI-V/rigctld/VOX or UDP loopback)
-├── ohf_chat.py                    # Profile 1: Interactive keyboard-to-keyboard chat (URGENT Stream #1 + CQ DGRAM)
+├── ohf_daemon.py                  # Live L2 modem daemon (sounddevice/PipeWire/UDP + CAT/PTT + multi-slot 500 Hz RX)
+├── ohf_chat.py                    # Profile 1: Interactive UTF-8/emoji chat (URGENT Stream #1 + CQ DGRAM + /sendfile)
 ├── ohf_file.py                    # Profile 1: Resumable chunked file transfer (Stream #2, CBOR + zstd + SHA-256)
+├── ohf_qso.py                     # Profile 1: Async FT8-style rapid QSO / POTA / SOTA / Contest client + ADIF logger
 ├── open_hf_l2/
 │   ├── cbor_codec.py              # Minimal RFC 8949 CBOR + stdlib zstd/zlib compression (100% cleartext, zero deps)
-│   ├── callsign.py                # 6-byte callsign+SSID packer + central 47 CFR § 97.119 10-min/EOT ID tracker
-│   ├── frames.py                  # 18-byte L2 wire header: CONNECT/CONN_ACK/DATA/SACK/STREAM_RESUME/DGRAM/ID/DISCONNECT
+│   ├── callsign.py                # 6-byte callsign+SSID/anycast packer + central 47 CFR § 97.119 10-min/EOT ID tracker
+│   ├── frames.py                  # 18-byte L2 wire header, StreamID registry (0..11), compact 25B binary SACK (FLAG_NARROW)
 │   ├── harq.py                    # 5G-NR-style Extended QC-LDPC Type-II IR-HARQ (RV0=576b, RV1/RV2=+288b IR parity, RV3=Chase)
-│   ├── acm.py                     # Closed-loop ACM state machine (G0..G7) with asymmetric hysteresis
-│   ├── phy_bridge.py              # Extends Phase 2 BenchModem with RV0..RV3 TX/RX & soft-LLR combining
-│   ├── rig_io.py                  # Pluggable backends: SimHFChannelHub (Watterson+QRN+CFO), UdpAudioBackend, PipeWireCivBackend
-│   ├── link_engine.py             # Half-duplex L2 ARQ engine: multiplexed priority streams, resumable offsets, § 97.119 ID
+│   ├── acm.py                     # Closed-loop ACM state machine (Wide G0..G7 & 500 Hz Narrow G0/N1..N3)
+│   ├── phy_bridge.py              # Extends Phase 2 BenchModem with RV0..RV3 combining, L1 micro-beacons & UW delay spread
+│   ├── rig_io.py                  # Pluggable backends, MultiSlotBurstDetector (4x 500 Hz RX), PTT watchdog & CAT dial freq
+│   ├── link_engine.py             # Half-duplex L2 engine: streams, LBT DGRAMs, Chase rv=3, 1-shot ACK, monitor, SPOT_RX & beacons
+│   ├── qso.py                     # StreamID.QSO (10) CBOR codec, ADIF 3.1.4 logger & StreamID.APRS (11) TNC2 helpers
+│   ├── qso_cli.py                 # `ohf-qso` interactive async caller-queue & canned POTA/SOTA/Contest macro client
 │   ├── file_transfer.py           # Profile 1 resumable file framing + AutoFileReceiver always-on inbox (`--rx-dir`)
 │   ├── telemetry.py               # Structured UTC JSONL field-trial logger (`--log-dir`) + capped failed-burst WAV capture
 │   ├── api_server.py              # Multi-client local TCP JSON-lines L2 Link API server + L2ApiClient
-│   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (`/sendfile`), and `ohf-file` (live progress / `--watch`)
+│   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (incremental UTF-8), and `ohf-file`
 │   └── winlink_shim.py            # Pat / Winlink B2F dual-port TCP TNC compatibility shim (ports 8300 / 8301)
 └── tests/
-    └── test_phase3.py             # Full end-to-end Phase 3 verification suite
+    ├── test_phase3.py             # Full end-to-end Phase 3 ARQ/IR-HARQ/ACM/Winlink verification suite
+    └── test_qso_beacon_aprs.py    # N1-N3 Narrow, Multi-Slot 500 Hz RX, Micro-Beacons, Chase DGRAM, QSO/APRS & UTF-8 tests
 ```
 
 ---
@@ -81,8 +85,9 @@ python3 modem/ohf_daemon.py --callsign NT7S --backend pipewire \
   --api-port 7350 --tnc-ctrl-port 8300 --tnc-data-port 8301
 ```
 
-## 5. Verification Test Suite
+## 5. Verification Test Suites
 
 ```bash
 python3 modem/tests/test_phase3.py
+python3 modem/tests/test_qso_beacon_aprs.py
 ```

@@ -84,6 +84,18 @@ class UWSCFDEWaveform(WaveformBase):
             GearSpec("G7", "Wide 2400Bd 128-APSK R5/6", "128apsk", 5.0 / 6.0, narrow_mode=False),
         ]
 
+    def narrow_high_snr_gears(self) -> list[GearSpec]:
+        """High-SNR 500 Hz Narrowband gears (472 Hz OBW) for POTA/SOTA, contesting, and §97.221(c)(2) ACDS."""
+        return [
+            GearSpec("N1", "Narrow 400Bd QPSK R1/2", "qpsk", 1.0 / 2.0, narrow_mode=True),
+            GearSpec("N2", "Narrow 400Bd 8-PSK R2/3", "8psk", 2.0 / 3.0, narrow_mode=True),
+            GearSpec("N3", "Narrow 400Bd 16-APSK R3/4", "16apsk", 3.0 / 4.0, narrow_mode=True),
+        ]
+
+    def all_gears(self) -> list[GearSpec]:
+        """Complete operational gear catalog: Wide/ACDS G0..G7 plus high-SNR 500 Hz Narrow N1..N3."""
+        return self.default_gears() + self.narrow_high_snr_gears()
+
     def _mode_params(self, gear: GearSpec) -> tuple[float, float, int, int, int, int, int, int]:
         """Return (baud, alpha, sps, n_data, n_uw, n_blocks, l_pre, l_post)."""
         if gear.narrow_mode:

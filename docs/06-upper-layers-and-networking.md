@@ -90,12 +90,32 @@ Every Layer 2 frame carries a **1-byte `stream_id`** (`0..255`), functioning lik
 | `4` | `IMAGE` | Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV) | Bulk Reliable / Broadcast |
 | `5` | `WINLINK` | Pat / Winlink B2F TNC compatibility bridge (`WinlinkTncShim`) | Bulk Reliable |
 | `6` | `VOICE` | Low-latency Digital Voice frames (Codec2 / FreeDV) | Low-Latency `DGRAM` |
-| `7` | `TELEMETRY` | Compact CBOR heartbeats, APRS, Maidenhead grid & SNR beacons | Broadcast `DGRAM` |
+| `7` | `TELEMETRY` | Compact CBOR heartbeats, sensor telemetry, Maidenhead grid & SNR beacons | Broadcast `DGRAM` |
 | `8` | `IP_GATEWAY` | Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (`ohf-ipd`) | Reliable / `DGRAM` |
 | `9` | `DTN` | Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward bundles) | Bulk Reliable |
-| `10 – 127` | *(Reserved)* | Future standard `open-hf-2800` profiles | — |
+| `10` | `QSO` | Structured rapid QSO / POTA / SOTA / Contest exchanges (compact CBOR, `TUNEXT` pipelining) | Connectionless `DGRAM` |
+| `11` | `APRS` | Verbatim APRS TNC2 info payloads (zero CBOR tax for HF iGates & KISS bridges) | Connectionless / 1-Shot ACK `DGRAM` |
+| `12 – 127` | *(Reserved)* | Future standard `open-hf-2800` profiles | — |
 | `128 – 254` | *(Experimental)* | Open user-defined / experimental application sandbox | Any |
 | `255` | `EXTENDED` | Reserved escape for future sub-protocol / extended service dispatch | Any |
+
+### Connectionless Primitives for Rapid QSOs, Propagation Beacons & HF APRS iGates
+
+Beyond 1-to-1 connected sessions, Layer 2 exposes five zero-bloat primitives tailored to POTA/SOTA activations, HF contesting, propagation spotting, and HF APRS/telemetry gateways:
+
+1. **Promiscuous Monitor Mode & Rich `DGRAM_RX` Metadata (`SET_MONITOR`):**
+   - Forwards overheard `DGRAM`s addressed to other stations with `dst`, `addressed_to_us`, `gear`, `seq`, `cfo_hz`, `carrier_hz`, `rf_freq_hz`, `delay_spread_ms`, and `coherence`, allowing S&P operators and hunters to follow an activator's QSOs and time tail-end calls cleanly.
+2. **Listen-Before-Talk (LBT), Contention Jitter & `DGRAM_CANCEL`:**
+   - All `DGRAM` and micro-beacon transmissions hold off while `is_rx_active()` is true, support optional randomized `backoff_ms` pileup jitter, and can be instantly aborted (`DGRAM_CANCEL`) before PTT keys.
+3. **Connectionless Chase HARQ (`rv=3`) & Passive Heard List (`GET_HEARD`):**
+   - Because `HARQPhyModem._soft_buf` keys on `(callsign, seq_num, gear_id, payload_len)` independently of L2 connection state, repeating a `DGRAM` with the same `seq` and **`rv=3` (self-decodable Chase refresh)** gives any receiver that caught a noisy first burst an automatic **+3 dB soft-combining boost** while remaining 100% decodable by fresh listeners.
+   - Every decoded burst updates a passive **Heard List** (`snr_db`, `evm_db`, recommended Wide & 500 Hz Narrow gear, `carrier_hz`, `delay_spread_ms`, `grid`).
+4. **Stateless 1-Shot Datagram ACK (`FLAG_ACK_REQ`), Named Anycast & Dedup:**
+   - Named broadcast/anycast targets (`CQ`, `APRS`, `IGATE`, `BEACON`, `ALL`, `#TALKGROUP`) reuse the existing `broadcast` bit in the 6-byte `CallsignAddress`.
+   - Setting `FLAG_ACK_REQ` (`0x04`) on a `DGRAM` (e.g., an APRS `:SOTA` or `:SMSGTE` message addressed to `IGATE`) requests a single compact **25-byte `SACK`** (`DGRAM_ACK` event) without establishing an L2 session; a 120 s `(src, seq)` deduplication cache prevents duplicate APRS-IS gating on Chase retries.
+5. **Unified Propagation Spotting (`SPOT_RX`) & Header-Only Micro-Beacons (`BEACON_TX` / `BEACON_RX`):**
+   - Every decoded burst (beacons, CQs, QSOs, APRS, DATA) emits a UTC `SPOT_RX` event containing CAT/configured `rf_freq_hz`, `snr_db`, `evm_db`, UW `delay_spread_ms`, `coherence`, and optional `tx_grid`/`tx_pwr_dbm`, cleanly feeding external PSKReporter IPFIX or self-hosted propagation maps without embedding internet dependencies in the modem core.
+   - All text payloads (`StreamID.RAW_CQ`, `CHAT`, `QSO`, `APRS`) are **8-bit clean UTF-8** (full international Unicode & emoji support; stream clients use incremental UTF-8 decoding across chunk boundaries).
 
 ---
 

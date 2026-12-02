@@ -9,6 +9,16 @@ from .frames import (
     pack_l2_frame,
     unpack_l2_frame,
 )
+from .qso import (
+    QsoMessage,
+    append_adif_log,
+    format_adif_record,
+    format_aprs_tnc2,
+    format_qso_human,
+    gear_1cw_user_bytes,
+    pack_qso_cbor,
+    unpack_qso_cbor,
+)
 
 __all__ = [
     "CallsignAddress",
@@ -24,4 +34,12 @@ __all__ = [
     "StreamID",
     "pack_l2_frame",
     "unpack_l2_frame",
+    "QsoMessage",
+    "pack_qso_cbor",
+    "unpack_qso_cbor",
+    "format_qso_human",
+    "format_adif_record",
+    "append_adif_log",
+    "format_aprs_tnc2",
+    "gear_1cw_user_bytes",
 ]

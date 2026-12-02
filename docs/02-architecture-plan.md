@@ -40,14 +40,26 @@ Four practical constraints dominate real amateur HF links:
 
 | Band Condition | Typical SNR (2.5 kHz) | Gear | Approx. Net Goodput (1×1) |
 | :--- | :--- | :--- | :--- |
-| Loud & clean | +20 to +28 dB | 64-APSK / 128-APSK (R5/6) | ~9,000–13,500 bps |
-| Good HF path | +10 to +18 dB | 16-APSK / 32-APSK (R3/4–R4/5) | ~4,500–8,000 bps |
-| Noisy / fading | +2 to +9 dB | QPSK / 8-PSK (R1/2–R2/3) | ~1,500–3,500 bps |
-| At noise floor | −4 to +1 dB | $\pi/2$-BPSK (R1/3) | ~300–1,000 bps |
-| Buried in noise | −12 to −5 dB | 500 Hz Narrow BPSK (R1/3) | ~30–200 bps |
+| Loud & clean | +20 to +28 dB | `G6`/`G7` 64/128-APSK (R5/6) | ~9,000–10,500+ bps |
+| Good HF path | +10 to +18 dB | `G4`/`G5` 16/32-APSK (R3/4) | ~5,400–7,500 bps |
+| Noisy / fading | +2 to +9 dB | `G2`/`G3` QPSK / 8-PSK (R1/2–R2/3) | ~1,800–3,600 bps |
+| At noise floor | −4 to +1 dB | `G1` $\pi/2$-BPSK (R1/3) | ~600 bps |
+| Buried in noise | −12 to −5 dB | `G0` 500 Hz Narrow BPSK (R1/3) | ~100 bps |
 
-- **FEC & ARQ:** Rate-compatible **QC-LDPC** data blocks + **Polar-coded** short ACK/CSI bursts with **Type-II Incremental Redundancy HARQ** (corrupted blocks are kept and repaired with incremental parity rather than discarded).
-- **Optional Link Compression:** Open `zstd` framing with a published dictionary (~2×–4× effective multiplier on text/email/telemetry).
+#### High-SNR 500 Hz Narrowband Sub-Ladder (`N1`–`N3`, 472 Hz OBW)
+For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (`472 Hz` OBW) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband:
+
+| Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Net Goodput | 1-CW User Payload (`DGRAM`) |
+| :---: | :--- | :---: | :---: | :---: |
+| **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 100 bps | 2 B *(2 CW = 26 B)* |
+| **`N1`** | QPSK $R=1/2$ | −2 dB | **300 bps** | **14 B** (~3.56 s burst) |
+| **`N2`** | 8-PSK $R=2/3$ | +3 dB | **600 bps** | **26 B** (~3.24 s burst) |
+| **`N3`** | 16-APSK $R=3/4$ | +8 dB | **900 bps** | **32 B** (~3.08 s burst) |
+
+- **L1 Header-Only Micro-Beacons (`n_payload_blocks = 0`):** Setting `HDR_FLAG_BEACON` inside the 24-byte rugged `BurstHeader` packs a **6-char Maidenhead grid** (25 b) + precision flag (1 b) + **TX power (0–63 dBm)** (6 b) + **8-bit station capability mask** (`QRP`, `POTA`, `SOTA`, `IGATE`, `BBS`, `WINLINK`, `WIDE`, `SPOTTER`) + **8-bit beacon sequence** directly into the header with zero payload blocks — **2.66 s** in 500 Hz `G0` (−10 to −12 dB SNR) or **0.45 s** in Wide mode.
+- **Channel-Quality Telemetry:** Every decoded burst exports blind UW-measured **SNR**, **post-EQ EVM**, **RMS multipath delay spread ($\tau_{\text{rms}}$ in ms)**, and **Doppler temporal coherence** for propagation spotting.
+- **FEC & ARQ:** Rate-compatible **QC-LDPC** data blocks + compact 25-byte binary **SACK** bursts (`FLAG_NARROW` supports closed-loop `G0 → N1 → N2 → N3` ACDS ACM too) with **Type-II Incremental Redundancy HARQ** (`RV0`..`RV3`, including connectionless Chase `RV3` repeats on `DGRAM`s).
+- **8-Bit Clean UTF-8 & Compression:** All payloads are 8-bit clean (full Unicode/emoji UTF-8 support), with optional open `zstd`/`zlib` stream compression.
 
 ---
 

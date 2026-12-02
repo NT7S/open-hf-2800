@@ -35,6 +35,29 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
 )
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
+# 500 Hz Narrowband ACM ladder (472 Hz OBW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
+# 500 Hz enjoys a +7 dB noise-bandwidth advantage relative to the 2.5 kHz SNR reference!
+NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
+    GearProfile("G0", True, 100, -10.0, -99.0,  48),
+    GearProfile("N1", True, 300,  -2.0,   0.0,  96),
+    GearProfile("N2", True, 600,   3.0,   5.0, 160),
+    GearProfile("N3", True, 900,   8.0,  10.0, 224),
+)
+NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
+ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}
+
+
+def recommend_narrow_gear_for_snr(snr_db: float, evm_db: float | None = None) -> str:
+    """Recommend best 500 Hz Narrow gear (G0, N1..N3) for a measured SNR/EVM."""
+    eff_snr = float(snr_db)
+    if evm_db is not None and evm_db < -1.0:
+        eff_snr = min(eff_snr, -float(evm_db) + 1.5)
+    best = NARROW_GEAR_LADDER[0].gear_id
+    for gp in NARROW_GEAR_LADDER:
+        if eff_snr >= gp.upshift_snr_db:
+            best = gp.gear_id
+    return best
+
 
 class ACMController:
     """Closed-loop ACM state machine with asymmetric hysteresis and HARQ feedback."""
@@ -45,11 +68,24 @@ class ACMController:
         min_gear: str = "G0",
         max_gear: str = "G7",
         allow_narrow_fallback: bool = True,
+        narrow_only: bool = False,
         ewma_alpha: float = 0.35,
     ) -> None:
-        self.min_idx = GEAR_INDEX[min_gear] if allow_narrow_fallback else max(1, GEAR_INDEX[min_gear])
-        self.max_idx = GEAR_INDEX[max_gear]
-        self.current_idx = max(self.min_idx, min(self.max_idx, GEAR_INDEX[initial_gear]))
+        self.narrow_only = bool(narrow_only)
+        self.ladder: tuple[GearProfile, ...] = NARROW_GEAR_LADDER if self.narrow_only else GEAR_LADDER
+        self.index_map: dict[str, int] = NARROW_GEAR_INDEX if self.narrow_only else GEAR_INDEX
+
+        if self.narrow_only:
+            min_g = min_gear if min_gear in self.index_map else "G0"
+            max_g = max_gear if max_gear in self.index_map else "N3"
+            init_g = initial_gear if initial_gear in self.index_map else "N1"
+            self.min_idx = self.index_map[min_g]
+            self.max_idx = self.index_map[max_g]
+            self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[init_g]))
+        else:
+            self.min_idx = self.index_map[min_gear] if allow_narrow_fallback else max(1, self.index_map[min_gear])
+            self.max_idx = self.index_map[max_gear]
+            self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[initial_gear]))
         self.ewma_alpha = float(ewma_alpha)
         self.snr_ewma_db: float | None = None
         self.evm_ewma_db: float | None = None
@@ -58,7 +94,7 @@ class ACMController:
 
     @property
     def current_gear(self) -> GearProfile:
-        return GEAR_LADDER[self.current_idx]
+        return self.ladder[self.current_idx]
 
     def recommend_gear_for_snr(self, snr_db: float, evm_db: float | None = None) -> str:
         """Compute receiver-side recommended TX gear given measured link SNR & EVM."""
@@ -69,9 +105,9 @@ class ACMController:
             eff_snr = min(eff_snr, -float(evm_db) + 1.5)
         best = self.min_idx
         for idx in range(self.min_idx, self.max_idx + 1):
-            if eff_snr >= GEAR_LADDER[idx].upshift_snr_db:
+            if eff_snr >= self.ladder[idx].upshift_snr_db:
                 best = idx
-        return GEAR_LADDER[best].gear_id
+        return self.ladder[best].gear_id
 
     def update_from_feedback(
         self,
@@ -118,10 +154,10 @@ class ACMController:
 
         # Determine target index from peer recommendation or local SNR EWMA
         target_idx = self.current_idx
-        if peer_recommended_gear is not None and peer_recommended_gear in GEAR_INDEX:
-            target_idx = GEAR_INDEX[peer_recommended_gear]
+        if peer_recommended_gear is not None and peer_recommended_gear in self.index_map:
+            target_idx = self.index_map[peer_recommended_gear]
         elif self.snr_ewma_db is not None:
-            target_idx = GEAR_INDEX[self.recommend_gear_for_snr(self.snr_ewma_db, self.evm_ewma_db)]
+            target_idx = self.index_map[self.recommend_gear_for_snr(self.snr_ewma_db, self.evm_ewma_db)]
 
         target_idx = max(self.min_idx, min(self.max_idx, target_idx))
 
@@ -131,7 +167,7 @@ class ACMController:
             self.consecutive_rv0_acks = 0
         elif target_idx > self.current_idx and self.consecutive_rv0_acks >= 2:
             # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if huge SNR headroom >= +7 dB)
-            step = 2 if (target_idx - self.current_idx >= 3 and self.snr_ewma_db is not None and self.snr_ewma_db >= GEAR_LADDER[self.current_idx + 2].upshift_snr_db + 2.0) else 1
+            step = 2 if (target_idx - self.current_idx >= 3 and self.snr_ewma_db is not None and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
             self.current_idx = min(target_idx, self.current_idx + step)
             self.consecutive_rv0_acks = 0
 

@@ -76,6 +76,9 @@ class HARQRxResult:
     evm_db: float
     hum_freq_hz: float = 0.0
     hum_gain_db: float = 0.0
+    delay_spread_ms: float = 0.0
+    doppler_coherence: float = 0.0
+    carrier_hz: float = USB_CARRIER_HZ
     sync: SyncAcquisition | None = None
     tracking: TrackingEstimate | None = None
 
@@ -102,6 +105,29 @@ class HARQPhyModem:
         keys = [k for k in self._soft_buf if k[0] == callsign and k[1] == seq_num]
         for k in keys:
             del self._soft_buf[k]
+
+    def encode_beacon(
+        self,
+        callsign: str = "NT7S",
+        grid: str = "CN85kc",
+        pwr_dbm: int = 37,
+        caps: int = 0,
+        seq_num: int = 0,
+        narrow_mode: bool = True,
+        carrier_hz: float = USB_CARRIER_HZ,
+        peak_dbfs: float = -1.5,
+    ) -> TxResult:
+        """Encode a Header-Only Micro-Beacon (2.60 s Narrow G0 / 0.44 s Wide, zero payload blocks)."""
+        return self.bench.encode_beacon(
+            callsign=callsign,
+            grid=grid,
+            pwr_dbm=pwr_dbm,
+            caps=caps,
+            seq_num=seq_num,
+            narrow_mode=narrow_mode,
+            carrier_hz=carrier_hz,
+            peak_dbfs=peak_dbfs,
+        )
 
     def encode_harq_burst(
         self,
@@ -348,7 +374,7 @@ class HARQPhyModem:
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         hdr_rx_syms = _sample_symbols_fractional(mf_hdr, sync.payload_start_sample_bb, n_uw + hdr_blk * n_block, sps)
-        hdr_info_bits, _, _, _, est_snr_hdr, _ = self.bench._equalize_and_decode_blocks(
+        hdr_info_bits, _, _, _, est_snr_hdr, evm_hdr = self.bench._equalize_and_decode_blocks(
             hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=blk_cfg.llr_clip
         )
         hdr, hdr_ok = unpack_header(bits_to_bytes(hdr_info_bits))
@@ -357,6 +383,19 @@ class HARQPhyModem:
                 detected=True, header_ok=False, payload_ok=False, header=None, payload=b"",
                 rv=0, harq_combined=False, harq_rv_count=0, next_rv_needed=0,
                 total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=0.0,
+                sync=sync, tracking=trk_hdr,
+            )
+
+        # Header-Only Micro-Beacon (n_payload_blocks == 0): return immediately with UW channel quality metrics!
+        if hdr.is_beacon or hdr.n_payload_blocks == 0:
+            tau_rms_ms, dop_coh = self.bench.measure_uw_channel_metrics(
+                hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, baud
+            )
+            return HARQRxResult(
+                detected=True, header_ok=True, payload_ok=True, header=hdr, payload=b"",
+                rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
+                total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=evm_hdr,
+                delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
                 sync=sync, tracking=trk_hdr,
             )
 
@@ -400,6 +439,9 @@ class HARQPhyModem:
         all_rx_syms, hum_f0, hum_gain_db = self.bench._cancel_uw_mains_hum(
             all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
         )
+        tau_rms_ms, dop_coh = self.bench.measure_uw_channel_metrics(
+            all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+        )
         pay_rx_syms = all_rx_syms[hdr_blk * n_block :]
 
         # 4. Payload equalization + Type-II IR-HARQ soft-LLR combining!
@@ -427,7 +469,9 @@ class HARQPhyModem:
                     detected=True, header_ok=True, payload_ok=True, header=hdr, payload=payload,
                     rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
                     total_cfo_hz=total_cfo, sro_ppm=sro_ppm, est_snr_db=est_snr_db, evm_db=evm_db,
-                    hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db, sync=sync, tracking=trk_full,
+                    hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db,
+                    delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
+                    sync=sync, tracking=trk_full,
                 )
 
         # Extract 1-pass soft LLRs for HARQ soft-buffer combining (RV0 fail, or RV1/RV2/RV3 repair!)
@@ -473,6 +517,8 @@ class HARQPhyModem:
             evm_db=evm_db,
             hum_freq_hz=hum_f0,
             hum_gain_db=hum_gain_db,
+            delay_spread_ms=tau_rms_ms,
+            doppler_coherence=dop_coh,
             sync=sync,
             tracking=trk_full,
         )
@@ -488,4 +534,6 @@ class HARQPhyModem:
         turbo_passes: int = 3,
     ) -> HARQRxResult:
         bb = usb_audio_to_baseband(audio, fs_audio=fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=carrier_hz)
-        return self.decode_harq_baseband(bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes)
+        res = self.decode_harq_baseband(bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes)
+        res.carrier_hz = float(carrier_hz)
+        return res

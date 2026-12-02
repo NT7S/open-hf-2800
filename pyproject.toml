@@ -23,6 +23,7 @@ plots = ["matplotlib>=3.7"]
 ohf-daemon = "open_hf_l2.cli:cli_daemon"
 ohf-chat = "open_hf_l2.cli:cli_chat"
 ohf-file = "open_hf_l2.cli:cli_file"
+ohf-qso = "open_hf_l2.qso_cli:cli_qso"
 
 [tool.setuptools]
 packages = ["open_hf_sim", "open_hf_sim.waveforms", "open_hf_bench", "open_hf_l2"]

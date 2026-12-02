@@ -45,13 +45,19 @@ class L2ApiServer:
 
         # Chain engine callbacks (preserving any existing callbacks, e.g. WinlinkTncShim!)
         self._prev_on_stream_data = engine.on_stream_data
-        self._prev_on_dgram_rx = engine.on_dgram_rx
+        self._prev_on_dgram_rx_meta = engine.on_dgram_rx_meta
+        self._prev_on_dgram_ack = engine.on_dgram_ack
+        self._prev_on_beacon_rx = engine.on_beacon_rx
+        self._prev_on_spot_rx = engine.on_spot_rx
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_resume_req = engine.on_stream_resume_req
 
         engine.on_stream_data = self._on_stream_data
-        engine.on_dgram_rx = self._on_dgram_rx
+        engine.on_dgram_rx_meta = self._on_dgram_rx_meta
+        engine.on_dgram_ack = self._on_dgram_ack
+        engine.on_beacon_rx = self._on_beacon_rx
+        engine.on_spot_rx = self._on_spot_rx
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_stream_resume_req = self._on_resume_req
@@ -123,18 +129,29 @@ class L2ApiServer:
         if self._prev_on_stream_data is not None:
             self._prev_on_stream_data(stream_id, offset, data, fin)
 
-    def _on_dgram_rx(self, src: CallsignAddress, stream_id: int, payload: bytes, snr_db: float) -> None:
-        self._broadcast(
-            {
-                "event": "DGRAM_RX",
-                "src": src.format(),
-                "stream_id": stream_id,
-                "data_b64": base64.b64encode(payload).decode("ascii"),
-                "snr_db": round(float(snr_db), 2),
-            }
-        )
-        if self._prev_on_dgram_rx is not None:
-            self._prev_on_dgram_rx(src, stream_id, payload, snr_db)
+    def _on_dgram_rx_meta(self, meta: dict[str, Any]) -> None:
+        payload = meta.get("payload", b"")
+        ev = {k: v for k, v in meta.items() if k != "payload"}
+        ev["event"] = "DGRAM_RX"
+        ev["data_b64"] = base64.b64encode(payload).decode("ascii")
+        self._broadcast(ev)
+        if self._prev_on_dgram_rx_meta is not None:
+            self._prev_on_dgram_rx_meta(meta)
+
+    def _on_dgram_ack(self, ack: dict[str, Any]) -> None:
+        self._broadcast({"event": "DGRAM_ACK", **ack})
+        if self._prev_on_dgram_ack is not None:
+            self._prev_on_dgram_ack(ack)
+
+    def _on_beacon_rx(self, bcn: dict[str, Any]) -> None:
+        self._broadcast({"event": "BEACON_RX", **bcn})
+        if self._prev_on_beacon_rx is not None:
+            self._prev_on_beacon_rx(bcn)
+
+    def _on_spot_rx(self, spot: dict[str, Any]) -> None:
+        self._broadcast({"event": "SPOT_RX", **spot})
+        if self._prev_on_spot_rx is not None:
+            self._prev_on_spot_rx(spot)
 
     def _on_state_change(self, state: str, peer: str | None) -> None:
         self._broadcast({"event": "STATE", "state": state, "peer": peer})
@@ -240,13 +257,51 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd}
             if cmd == "DGRAM_TX":
                 raw = base64.b64decode(req["data_b64"])
-                self.engine.send_datagram(
+                seq = self.engine.send_datagram(
                     dst_callsign=str(req.get("dst", "CQ")),
                     payload=raw,
                     gear_id=req.get("gear"),
                     stream_id=int(req.get("stream_id", 0)),
+                    seq=int(req["seq"]) if req.get("seq") is not None else None,
+                    rv=int(req.get("rv", 0)),
+                    ack_req=bool(req.get("ack_req", False)),
+                    carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
+                    backoff_ms=float(req.get("backoff_ms", 0.0)),
                 )
-                return {"ok": True, "cmd": cmd}
+                return {"ok": True, "cmd": cmd, "seq": seq}
+            if cmd == "DGRAM_CANCEL":
+                n_cancelled = self.engine.cancel_pending_dgrams()
+                return {"ok": True, "cmd": cmd, "cancelled": n_cancelled}
+            if cmd == "SET_MONITOR":
+                enabled = bool(req.get("enabled", True))
+                self.engine.set_monitor_dgrams(enabled)
+                return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
+            if cmd == "GET_HEARD":
+                max_age = float(req["max_age_sec"]) if req.get("max_age_sec") is not None else None
+                return {"ok": True, "cmd": cmd, "heard": self.engine.get_heard(max_age_sec=max_age)}
+            if cmd == "BEACON_TX":
+                bseq = self.engine.send_beacon_now(
+                    grid=req.get("grid"),
+                    pwr_dbm=int(req["pwr_dbm"]) if req.get("pwr_dbm") is not None else None,
+                    caps=int(req["caps"]) if req.get("caps") is not None else None,
+                    narrow_mode=bool(req["narrow"]) if req.get("narrow") is not None else None,
+                    carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
+                )
+                return {"ok": True, "cmd": cmd, "beacon_seq": bseq}
+            if cmd == "BEACON_CONFIG":
+                cfg = self.engine.configure_beacon(
+                    grid=str(req.get("grid", "")),
+                    pwr_dbm=int(req.get("pwr_dbm", 37)),
+                    interval_sec=float(req.get("interval_sec", 0.0)),
+                    caps=int(req.get("caps", 0)),
+                    narrow_mode=bool(req.get("narrow", True)),
+                    carrier_hz=float(req.get("carrier_hz", 1500.0)),
+                )
+                return {"ok": True, "cmd": cmd, "config": cfg}
+            if cmd == "SET_FREQ":
+                f_hz = float(req["freq_hz"]) if req.get("freq_hz") is not None else None
+                self.engine.backend.set_manual_freq_hz(f_hz)
+                return {"ok": True, "cmd": cmd, "freq_hz": self.engine.backend.get_dial_freq_hz()}
             if cmd == "ID_NOW":
                 self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}
@@ -337,15 +392,89 @@ class L2ApiClient:
             }
         )
 
-    def send_dgram(self, dst: str, data: bytes, gear: str | None = None) -> dict[str, Any]:
+    def send_dgram(
+        self,
+        dst: str,
+        data: bytes,
+        gear: str | None = None,
+        stream_id: int = 0,
+        seq: int | None = None,
+        rv: int = 0,
+        ack_req: bool = False,
+        carrier_hz: float | None = None,
+        backoff_ms: float = 0.0,
+    ) -> dict[str, Any]:
         req: dict[str, Any] = {
             "cmd": "DGRAM_TX",
             "dst": dst,
+            "stream_id": int(stream_id),
             "data_b64": base64.b64encode(data).decode("ascii"),
+            "rv": int(rv),
+            "ack_req": bool(ack_req),
+            "backoff_ms": float(backoff_ms),
         }
         if gear:
             req["gear"] = gear
+        if seq is not None:
+            req["seq"] = int(seq)
+        if carrier_hz is not None:
+            req["carrier_hz"] = float(carrier_hz)
         return self.send_cmd(req)
+
+    def cancel_dgrams(self) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "DGRAM_CANCEL"})
+
+    def set_monitor(self, enabled: bool = True) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "SET_MONITOR", "enabled": bool(enabled)})
+
+    def get_heard(self, max_age_sec: float | None = None) -> dict[str, Any]:
+        req: dict[str, Any] = {"cmd": "GET_HEARD"}
+        if max_age_sec is not None:
+            req["max_age_sec"] = float(max_age_sec)
+        return self.send_cmd(req)
+
+    def send_beacon(
+        self,
+        grid: str | None = None,
+        pwr_dbm: int | None = None,
+        caps: int | None = None,
+        narrow: bool = True,
+        carrier_hz: float | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"cmd": "BEACON_TX", "narrow": bool(narrow)}
+        if grid is not None:
+            req["grid"] = grid
+        if pwr_dbm is not None:
+            req["pwr_dbm"] = int(pwr_dbm)
+        if caps is not None:
+            req["caps"] = int(caps)
+        if carrier_hz is not None:
+            req["carrier_hz"] = float(carrier_hz)
+        return self.send_cmd(req)
+
+    def configure_beacon(
+        self,
+        grid: str,
+        pwr_dbm: int = 37,
+        interval_sec: float = 0.0,
+        caps: int = 0,
+        narrow: bool = True,
+        carrier_hz: float = 1500.0,
+    ) -> dict[str, Any]:
+        return self.send_cmd(
+            {
+                "cmd": "BEACON_CONFIG",
+                "grid": grid,
+                "pwr_dbm": int(pwr_dbm),
+                "interval_sec": float(interval_sec),
+                "caps": int(caps),
+                "narrow": bool(narrow),
+                "carrier_hz": float(carrier_hz),
+            }
+        )
+
+    def set_freq(self, freq_hz: float | None) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "SET_FREQ", "freq_hz": freq_hz})
 
     def get_status(self) -> dict[str, Any]:
         return self.send_cmd({"cmd": "STATUS"})

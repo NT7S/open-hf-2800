@@ -62,6 +62,9 @@ from open_hf_bench.sync import (  # noqa: E402
 )
 
 
+DEFAULT_NARROW_SLOTS_HZ: tuple[float, ...] = (600.0, 1150.0, 1700.0, 2250.0)
+
+
 @dataclass
 class RxBurstPacket:
     """One captured burst delivered by a RigBackend to the L2 receiver."""
@@ -70,10 +73,14 @@ class RxBurstPacket:
     is_baseband: bool
     fs_hz: float
     timestamp: float
+    carrier_hz: float = USB_CARRIER_HZ
+    mode_hint: str = "auto"  # 'auto', 'wide', or 'narrow'
 
 
 class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
+
+    _manual_freq_hz: float | None = None
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
@@ -84,6 +91,13 @@ class BaseRigBackend:
     def is_rx_active(self) -> bool:
         """True if an incoming RF burst is currently being received (prevents timeout self-collisions)."""
         return False
+
+    def set_manual_freq_hz(self, freq_hz: float | None) -> None:
+        self._manual_freq_hz = float(freq_hz) if (freq_hz is not None and freq_hz > 0) else None
+
+    def get_dial_freq_hz(self) -> float | None:
+        """Return transceiver dial frequency in Hz (from CAT if available, else manual fallback)."""
+        return self._manual_freq_hz
 
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         """Sample live RX audio for `duration_sec` and return (peak, rms), or None if not a live audio backend."""
@@ -117,12 +131,16 @@ class StreamingBurstDetector:
         max_cfo_hz: float = 250.0,
         scan_interval_sec: float = 0.25,
         check_narrow_every: int = 2,
+        enable_wide: bool = True,
+        enable_narrow: bool = True,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.carrier_hz = float(carrier_hz)
         self.max_cfo_hz = float(max_cfo_hz)
         self.scan_step_samples = max(1, int(round(scan_interval_sec * self.fs_audio)))
         self.check_narrow_every = max(1, int(check_narrow_every))
+        self.enable_wide = bool(enable_wide)
+        self.enable_narrow = bool(enable_narrow)
         self._bench = BenchModem()
 
         # Rolling buffer state (all indices relative to self._buf_start_abs)
@@ -221,6 +239,8 @@ class StreamingBurstDetector:
                         is_baseband=False,
                         fs_hz=self.fs_audio,
                         timestamp=time.monotonic(),
+                        carrier_hz=self.carrier_hz,
+                        mode_hint="narrow" if self._active_narrow else "wide",
                     )
                 )
                 # Advance past this burst so the same preamble is never double-triggered!
@@ -245,13 +265,18 @@ class StreamingBurstDetector:
         seg = self._buf[scan_offset:]
         bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
 
-        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
-        if not sync.detected and (self._scan_count % self.check_narrow_every == 0) and len(seg) >= int(1.1 * self.fs_audio):
-            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
-            if sync_n.detected:
-                sync = sync_n
+        sync = None
+        if self.enable_wide:
+            sync_w = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
+            if sync_w.detected:
+                sync = sync_w
+        if sync is None and self.enable_narrow and len(seg) >= int(1.1 * self.fs_audio):
+            if (not self.enable_wide) or (self._scan_count % self.check_narrow_every == 0):
+                sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
+                if sync_n.detected:
+                    sync = sync_n
 
-        if sync.detected:
+        if sync is not None and sync.detected:
             scale = self.fs_audio / BASEBAND_FS_HZ
             sps_mode = 48 if sync.narrow_mode else 8
             pre_start_bb = sync.payload_start_sample_bb - 256.0 * sps_mode
@@ -269,6 +294,77 @@ class StreamingBurstDetector:
                 self._target_end_abs = pay_start_abs + int(round(fallback_sec * self.fs_audio))
                 self._try_parse_header_end()
         return emitted
+
+
+class MultiSlotBurstDetector:
+    """Simultaneous Wide (1500 Hz) + Multi-Slot 500 Hz Narrowband RX detector inside one 2.8 kHz SSB passband.
+
+    Allows a POTA/SOTA activator, contest station, or HF APRS iGate to decode multiple callers
+    transmitting concurrently on separate 500 Hz audio slots (e.g. 600, 1150, 1700, 2250 Hz)
+    without needing UTC time slots.
+    """
+
+    def __init__(
+        self,
+        fs_audio: float = AUDIO_FS_HZ,
+        wide_carrier_hz: float = USB_CARRIER_HZ,
+        narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
+        enable_wide: bool = True,
+        scan_interval_sec: float = 0.25,
+    ) -> None:
+        slots = tuple(float(f) for f in (narrow_slots_hz or ()))
+        self.narrow_slots_hz = slots
+        self._detectors: list[StreamingBurstDetector] = []
+        if not slots:
+            # Classic single-carrier Wide + Narrow detector at 1500 Hz
+            self._detectors.append(
+                StreamingBurstDetector(
+                    fs_audio=fs_audio,
+                    carrier_hz=wide_carrier_hz,
+                    max_cfo_hz=250.0,
+                    scan_interval_sec=scan_interval_sec,
+                    enable_wide=enable_wide,
+                    enable_narrow=True,
+                )
+            )
+        else:
+            if enable_wide:
+                self._detectors.append(
+                    StreamingBurstDetector(
+                        fs_audio=fs_audio,
+                        carrier_hz=wide_carrier_hz,
+                        max_cfo_hz=250.0,
+                        scan_interval_sec=scan_interval_sec,
+                        enable_wide=True,
+                        enable_narrow=False,
+                    )
+                )
+            for slot_hz in slots:
+                self._detectors.append(
+                    StreamingBurstDetector(
+                        fs_audio=fs_audio,
+                        carrier_hz=slot_hz,
+                        max_cfo_hz=180.0,
+                        scan_interval_sec=scan_interval_sec,
+                        check_narrow_every=1,
+                        enable_wide=False,
+                        enable_narrow=True,
+                    )
+                )
+
+    @property
+    def _active(self) -> bool:
+        return any(d._active for d in self._detectors)
+
+    def reset(self) -> None:
+        for d in self._detectors:
+            d.reset()
+
+    def push(self, chunk: np.ndarray) -> list[RxBurstPacket]:
+        out: list[RxBurstPacket] = []
+        for d in self._detectors:
+            out.extend(d.push(chunk))
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +449,10 @@ class SimRigBackend(BaseRigBackend):
         self.hub = hub
         self.callsign = callsign
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
+        self.forced_rx_active: bool = False
+
+    def is_rx_active(self) -> bool:
+        return bool(self.forced_rx_active)
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self.hub.broadcast(self.callsign, baseband_iq)
@@ -443,6 +543,10 @@ class BasePttDriver:
     def set_ptt(self, on: bool) -> bool:
         return True
 
+    def get_dial_freq_hz(self) -> float | None:
+        """Query transceiver dial frequency in Hz via CAT, or None if unsupported."""
+        return None
+
     def close(self) -> None:
         pass
 
@@ -513,6 +617,12 @@ class PttWatchdog(BasePttDriver):
                 self._tx_started_at = None
             return self.inner.set_ptt(on)
 
+    def get_dial_freq_hz(self) -> float | None:
+        with self._lock:
+            if self._tx_started_at is not None:
+                return None
+            return self.inner.get_dial_freq_hz()
+
     def close(self) -> None:
         self._closed = True
         with self._lock:
@@ -539,6 +649,18 @@ class RigctldPtt(BasePttDriver):
             resp = s.recv(128)
             return b"RPRT 0" in resp
 
+    def get_dial_freq_hz(self) -> float | None:
+        try:
+            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                s.sendall(b"f\n")
+                resp = s.recv(128).decode("ascii", errors="ignore").strip().splitlines()
+                if resp:
+                    val = float(resp[0].strip())
+                    return val if val > 0 else None
+        except Exception:
+            return None
+        return None
+
 
 class FlrigPtt(BasePttDriver):
     """FLRIG XML-RPC PTT driver (default http://127.0.0.1:12345, zero external deps)."""
@@ -550,6 +672,13 @@ class FlrigPtt(BasePttDriver):
     def set_ptt(self, on: bool) -> bool:
         self._proxy.rig.set_ptt(1 if on else 0)
         return True
+
+    def get_dial_freq_hz(self) -> float | None:
+        try:
+            val = float(self._proxy.rig.get_vfo())
+            return val if val > 0 else None
+        except Exception:
+            return None
 
 
 class SerialPtt(BasePttDriver):
@@ -674,6 +803,68 @@ class CivPtt(BasePttDriver):
                 time.sleep(0.03)
         return False
 
+    def get_dial_freq_hz(self) -> float | None:
+        """Query Icom operating frequency via CI-V command 0x03 (5-byte LSB-first BCD)."""
+        req = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x03, 0xFD])
+        prefix = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0x03])
+        buf = bytearray()
+        deadline = time.monotonic() + 0.2
+        try:
+            if self._fd is not None:
+                while True:
+                    rlist, _, _ = select.select([self._fd], [], [], 0.0)
+                    if not rlist:
+                        break
+                    try:
+                        if not os.read(self._fd, 256):
+                            break
+                    except BlockingIOError:
+                        break
+                os.write(self._fd, req)
+                while time.monotonic() < deadline:
+                    rem = max(0.0, deadline - time.monotonic())
+                    rlist, _, _ = select.select([self._fd], [], [], min(0.02, rem))
+                    if not rlist:
+                        continue
+                    try:
+                        chunk = os.read(self._fd, 64)
+                        if chunk:
+                            buf.extend(chunk)
+                            idx = buf.find(prefix)
+                            if idx >= 0 and len(buf) >= idx + 11 and buf[idx + 10] == 0xFD:
+                                bcd = buf[idx + 5 : idx + 10]
+                                hz = 0
+                                mul = 1
+                                for byte in bcd:
+                                    lo = byte & 0x0F
+                                    hi = (byte >> 4) & 0x0F
+                                    hz += lo * mul + hi * (mul * 10)
+                                    mul *= 100
+                                return float(hz) if hz > 0 else None
+                    except BlockingIOError:
+                        continue
+            elif self._ser is not None:
+                self._ser.reset_input_buffer()
+                self._ser.write(req)
+                while time.monotonic() < deadline:
+                    chunk = self._ser.read(64)
+                    if chunk:
+                        buf.extend(chunk)
+                        idx = buf.find(prefix)
+                        if idx >= 0 and len(buf) >= idx + 11 and buf[idx + 10] == 0xFD:
+                            bcd = buf[idx + 5 : idx + 10]
+                            hz = 0
+                            mul = 1
+                            for byte in bcd:
+                                lo = byte & 0x0F
+                                hi = (byte >> 4) & 0x0F
+                                hz += lo * mul + hi * (mul * 10)
+                                mul *= 100
+                            return float(hz) if hz > 0 else None
+        except Exception:
+            return None
+        return None
+
     def close(self) -> None:
         try:
             self.set_ptt(False)
@@ -724,6 +915,8 @@ class SoundDeviceBackend(BaseRigBackend):
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
         tx_timeout_sec: float = 15.0,
+        narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
+        manual_freq_hz: float | None = None,
     ) -> None:
         try:
             import sounddevice as sd  # type: ignore[import-not-found]
@@ -739,12 +932,19 @@ class SoundDeviceBackend(BaseRigBackend):
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
+        self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
+        self._cached_cat_freq_hz: float | None = None
+        self._cached_cat_freq_ts: float = 0.0
 
         self._tx_active = threading.Event()
         self._closed = False
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
-        self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
-        self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
+        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            if narrow_slots_hz
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
         self._recent_rms: list[float] = []
@@ -817,6 +1017,15 @@ class SoundDeviceBackend(BaseRigBackend):
     def is_rx_active(self) -> bool:
         return bool(self._detector._active)
 
+    def get_dial_freq_hz(self) -> float | None:
+        now = time.monotonic()
+        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
+            self._cached_cat_freq_ts = now
+            cat_f = self.ptt.get_dial_freq_hz()
+            if cat_f is not None and cat_f > 0:
+                self._cached_cat_freq_hz = cat_f
+        return self._cached_cat_freq_hz if self._cached_cat_freq_hz is not None else self._manual_freq_hz
+
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
@@ -875,6 +1084,8 @@ class PipeWireCivBackend(BaseRigBackend):
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
         tx_timeout_sec: float = 15.0,
+        narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
+        manual_freq_hz: float | None = None,
     ) -> None:
         self.sink_name = sink_name
         self.source_name = source_name
@@ -895,11 +1106,18 @@ class PipeWireCivBackend(BaseRigBackend):
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
+        self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
+        self._cached_cat_freq_hz: float | None = None
+        self._cached_cat_freq_ts: float = 0.0
 
         self._tx_active = threading.Event()
         self._closed = False
-        self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
-        self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
+        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            if narrow_slots_hz
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
         self._recent_rms: list[float] = []
@@ -997,6 +1215,15 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def is_rx_active(self) -> bool:
         return bool(self._detector._active)
+
+    def get_dial_freq_hz(self) -> float | None:
+        now = time.monotonic()
+        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
+            self._cached_cat_freq_ts = now
+            cat_f = self.ptt.get_dial_freq_hz()
+            if cat_f is not None and cat_f > 0:
+                self._cached_cat_freq_hz = cat_f
+        return self._cached_cat_freq_hz if self._cached_cat_freq_hz is not None else self._manual_freq_hz
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:

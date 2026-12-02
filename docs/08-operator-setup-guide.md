@@ -173,7 +173,35 @@ ohf-file recv --port 7350 --out-dir ./received_files --watch
 ```
 
 ### D. Pat / Winlink B2F Compatibility Shim (Ports `8300` / `8301`)
-`ohf-daemon` automatically exposes a classic dual-port TCP TNC interface (`127.0.0.1:8300` control / `127.0.0.1:8301` raw data) supporting `MYCALL`, `LISTEN ON`, `BW2750`, `BW500` (locks to 500 Hz `G0` ACDS mode), `CONNECT <SRC> <DST>`, `DISCONNECT`, `STATUS`, and `ID`.
+`ohf-daemon` automatically exposes a classic dual-port TCP TNC interface (`127.0.0.1:8300` control / `127.0.0.1:8301` raw data) supporting `MYCALL`, `LISTEN ON`, `BW2750`, `BW500` (locks to 500 Hz `G0`/`N1`–`N3` ACDS mode), `CONNECT <SRC> <DST>`, `DISCONNECT`, `STATUS`, and `ID`.
+
+### E. Rapid POTA / SOTA / Contest QSOs (`ohf-qso`) & Multi-Slot 500 Hz Sharing
+For fast, zero-handshake QSOs without FT8's 15-second UTC time slots, start `ohf-daemon` with **`--monitor`** (and optionally **`--narrow-slots default`** to decode 4 simultaneous 500 Hz callers at `600 / 1150 / 1700 / 2250 Hz` inside your 2.8 kHz SSB passband!):
+
+```bash
+# Terminal 1 — Daemon with 4-slot 500 Hz RX + promiscuous monitor + micro-beacon grid
+ohf-daemon --callsign NT7S --backend sounddevice \
+  --audio-in "USB Audio" --audio-out "USB Audio" --ptt flrig \
+  --monitor --narrow-slots default --grid CN85kc --pwr-dbm 37
+
+# Terminal 2 — Async POTA / SOTA / Contest client (Stream 0 UTF-8/emoji or Stream 10 structured CBOR)
+ohf-qso --port 7350 --profile pota --my-ref US-1234 --my-exch "599 OR" --my-grid CN85kc --gear N2
+```
+
+Inside `ohf-qso`:
+- **`c`** — transmit CQ (`CQ POTA US-1234`) immediately (LBT-safe, zero time slots)
+- **`1`–`9`** — pick caller #N from the live **"Calling You"** queue and send your canned report on their 500 Hz slot
+- **`t [73 🌲]`** — send `TU` and auto-log the QSO to **ADIF 3.1.4** (`MY_SIG=POTA`, `MY_SIG_INFO=US-1234`, `SUBMODE=OHF500`/`OHF2800`, CAT dial frequency & band)
+- **`n`** — single-burst **`TU <prev> / NOW <next>`** pipelining (logs previous QSO and answers the next caller in one burst)
+- **`r`** — repeat your last transmission with **Connectionless Chase HARQ (`rv=3`)** for an automatic **+3 dB** soft-combine boost
+- **`x`** — instant `DGRAM_CANCEL` abort if the Run station picks someone else
+- **`b`** — transmit a 2.66 s L1 Header-Only Micro-Beacon (`CN85kc`, dBm, role caps)
+- **`m`** — toggle between **Stream 0 (raw UTF-8/emoji)** and **Stream 10 (structured CBOR QSO)**; **`g <GEAR>`** switches gears (`N1`–`N3` / `G2`–`G4`) and shows the exact 1-codeword UTF-8 byte budget.
+
+### F. Propagation Micro-Beacons & HF APRS / Telemetry iGates
+- **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-daemon` to transmit LBT-gated 2.66 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
+  - **FCC Part 97 Note:** Under **47 CFR § 97.203**, *unattended* automatically controlled HF beacons are restricted to **28.200–28.300 MHz**; on all other HF bands, periodic beaconing must be under local control (operator at the control point).
+- **HF APRS / Telemetry iGate Mode:** Start `ohf-daemon` with `--narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER`. Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 25-byte `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit.
 
 ---
 
@@ -185,7 +213,7 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | :---: | :---: | :---: | :---: | :--- |
 | **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). |
 | **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). |
-| **30m** | **`10.133 MHz`** *(Narrow `G0` only)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--max-gear G0` (`BW500`) here. |
+| **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 100–900 bps) here. |
 | **20m** | **`14.115 MHz`** | `14.11525 – 14.11775` | General / Extra | **Primary skywave / DX test band**; well above the `14.100` NCDXF beacon (**never TX on 14.100!**) and Winlink/VarAC (`14.1005–14.112`). |
 | **17m** | **`18.095 MHz`** | `18.09525 – 18.09775` | General / Extra | Quiet daytime skywave; safely below FT8 (`18.100`) and above CW (`18.068–18.090`). |
 | **15m** | **`21.085 MHz`** | `21.08525 – 21.08775` | General / Extra | Daytime DX slot between JS8 (`21.078`) and ACDS (`21.090–21.100`). |

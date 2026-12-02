@@ -69,24 +69,29 @@ class StreamID(IntEnum):
     IMAGE = 4         # Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV)
     WINLINK = 5       # Pat / Winlink B2F TNC bridge (WinlinkTncShim)
     VOICE = 6         # Low-latency Digital Voice frames (Codec2 / FreeDV over DGRAM)
-    TELEMETRY = 7     # Compact CBOR heartbeats, APRS, Maidenhead grid & SNR beacons
+    TELEMETRY = 7     # Compact CBOR heartbeats, sensor telemetry, Maidenhead grid & SNR beacons
     IP_GATEWAY = 8    # Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (ohf-ipd)
     DTN = 9           # Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward)
+    QSO = 10          # Structured rapid QSO / POTA / SOTA / Contest exchanges (compact CBOR over DGRAM)
+    APRS = 11         # Verbatim APRS TNC2 info payloads (zero CBOR tax for HF iGates & KISS bridges)
     EXTENDED = 255    # Reserved escape for future extended service multiplexing
 
 
 # L2 flags bitfield:
 #   bits 0..1: compression algorithm (0=none, 1=zstd, 2=zlib)
-#   bit  2:    FIN / end-of-stream
+#   bit  2:    FIN (on DATA stream frames) / ACK_REQ (on connectionless DGRAM frames -> 1-shot SACK!)
 #   bit  3:    EOT / explicit §97.119 ID flag
 #   bit  4:    URGENT / high-priority interactive stream (e.g., chat)
 #   bits 5..6: HARQ redundancy version (RV 0..3)
+#   bit  7:    NARROW (on SACK: rec_gear 0..3 maps to 500 Hz ladder G0, N1, N2, N3)
 FLAG_COMP_MASK = 0x03
 FLAG_FIN = 0x04
+FLAG_ACK_REQ = 0x04
 FLAG_EOT_ID = 0x08
 FLAG_URGENT = 0x10
 FLAG_RV_SHIFT = 5
 FLAG_RV_MASK = 0x03
+FLAG_NARROW = 0x80
 
 
 @dataclass
@@ -114,8 +119,16 @@ class L2Frame:
         return bool(self.flags & FLAG_FIN)
 
     @property
+    def is_ack_req(self) -> bool:
+        return self.ftype == FrameType.DGRAM and bool(self.flags & FLAG_ACK_REQ)
+
+    @property
     def is_urgent(self) -> bool:
         return bool(self.flags & FLAG_URGENT)
+
+    @property
+    def is_narrow(self) -> bool:
+        return bool(self.flags & FLAG_NARROW)
 
     @property
     def rv(self) -> int:
@@ -128,25 +141,53 @@ def make_flags(
     eot_id: bool = False,
     urgent: bool = False,
     rv: int = 0,
+    ack_req: bool = False,
+    narrow: bool = False,
 ) -> int:
     f = comp_alg & FLAG_COMP_MASK
-    if fin:
+    if fin or ack_req:
         f |= FLAG_FIN
     if eot_id:
         f |= FLAG_EOT_ID
     if urgent:
         f |= FLAG_URGENT
     f |= (rv & FLAG_RV_MASK) << FLAG_RV_SHIFT
+    if narrow:
+        f |= FLAG_NARROW
     return f
 
 
 def pack_l2_frame(frame: L2Frame) -> bytes:
     """Serialize L2Frame to compact wire bytes."""
+    flags_out = frame.flags & 0xFF
+    sack_body: bytes | None = None
+    if frame.ftype == FrameType.SACK and frame.meta:
+        # Compact 7-byte binary SACK (25 B total wire frame -> 3x faster turnaround than verbose CBOR!)
+        ack_seq = int(frame.meta.get("ack_seq", 0)) & 0xFFFF
+        ok = 1 if frame.meta.get("ok", False) else 0
+        next_rv = int(frame.meta.get("next_rv", 0)) & 0x03
+        rec_g_s = str(frame.meta.get("rec_gear", "G2")).upper()
+        if len(rec_g_s) == 2 and rec_g_s[0] == "N" and rec_g_s[1].isdigit():
+            flags_out |= FLAG_NARROW
+            rec_g_i = int(rec_g_s[1:]) & 0x07
+        elif len(rec_g_s) == 2 and rec_g_s[0] == "G" and rec_g_s[1].isdigit():
+            rec_g_i = int(rec_g_s[1:]) & 0x07
+        else:
+            rec_g_i = 2
+        snr_v = frame.meta.get("snr")
+        evm_v = frame.meta.get("evm")
+        has_snr = 1 if snr_v is not None else 0
+        has_evm = 1 if evm_v is not None else 0
+        bits = (ok & 0x01) | (next_rv << 1) | ((rec_g_i & 0x07) << 3) | (has_snr << 6) | (has_evm << 7)
+        snr_i = max(-32768, min(32767, int(round(float(snr_v) * 100.0)))) if has_snr else 0
+        evm_i = max(-32768, min(32767, int(round(float(evm_v) * 100.0)))) if has_evm else 0
+        sack_body = struct.pack(_SACK_BIN_FMT, ack_seq, bits, snr_i, evm_i)
+
     hdr = struct.pack(
         _L2_HDR_FMT,
         L2_MAGIC_VER,
         int(frame.ftype),
-        frame.flags & 0xFF,
+        flags_out,
         frame.stream_id & 0xFF,
         frame.seq & 0xFFFF,
         pack_callsign_6b(frame.src),
@@ -158,21 +199,8 @@ def pack_l2_frame(frame: L2Frame) -> bytes:
     if frame.ftype == FrameType.DGRAM:
         # Raw FEC-only datagram bytes (zero CBOR overhead)
         return hdr + frame.payload
-    if frame.ftype == FrameType.SACK and frame.meta:
-        # Compact 7-byte binary SACK (25 B total wire frame -> 3x faster turnaround than verbose CBOR!)
-        ack_seq = int(frame.meta.get("ack_seq", 0)) & 0xFFFF
-        ok = 1 if frame.meta.get("ok", False) else 0
-        next_rv = int(frame.meta.get("next_rv", 0)) & 0x03
-        rec_g_s = str(frame.meta.get("rec_gear", "G2")).upper()
-        rec_g_i = int(rec_g_s[1:]) if (len(rec_g_s) == 2 and rec_g_s[0] == "G" and rec_g_s[1].isdigit()) else 2
-        snr_v = frame.meta.get("snr")
-        evm_v = frame.meta.get("evm")
-        has_snr = 1 if snr_v is not None else 0
-        has_evm = 1 if evm_v is not None else 0
-        bits = (ok & 0x01) | (next_rv << 1) | ((rec_g_i & 0x07) << 3) | (has_snr << 6) | (has_evm << 7)
-        snr_i = max(-32768, min(32767, int(round(float(snr_v) * 100.0)))) if has_snr else 0
-        evm_i = max(-32768, min(32767, int(round(float(evm_v) * 100.0)))) if has_evm else 0
-        return hdr + struct.pack(_SACK_BIN_FMT, ack_seq, bits, snr_i, evm_i)
+    if sack_body is not None:
+        return hdr + sack_body
     # Compact CBOR control body
     body = cbor_dumps(frame.meta) if frame.meta else b""
     return hdr + body
@@ -216,11 +244,16 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
         )
     if ftype == FrameType.SACK and len(rest) == _SACK_BIN_BYTES:
         ack_seq, bits, snr_i, evm_i = struct.unpack_from(_SACK_BIN_FMT, rest, 0)
+        rec_g_i = (bits >> 3) & 0x07
+        if (flags & FLAG_NARROW) and rec_g_i > 0:
+            rec_g_str = f"N{rec_g_i}"
+        else:
+            rec_g_str = f"G{rec_g_i}"
         meta_s: dict[str, Any] = {
             "ack_seq": ack_seq,
             "ok": bool(bits & 0x01),
             "next_rv": (bits >> 1) & 0x03,
-            "rec_gear": f"G{(bits >> 3) & 0x07}",
+            "rec_gear": rec_g_str,
         }
         if bits & 0x40:
             meta_s["snr"] = round(snr_i / 100.0, 2)

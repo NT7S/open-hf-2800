@@ -14,18 +14,94 @@ Implements the complete Layer 2 Link Convergence Layer specified in docs/06-uppe
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import random
 import threading
 import time
 from typing import Any, Callable
 import numpy as np
 
-from .acm import ACMController, GEAR_LADDER
+from open_hf_bench.audio_io import USB_CARRIER_HZ
+from open_hf_bench.framing import BeaconCaps, BeaconInfo
+
+from .acm import ACMController, GEAR_LADDER, recommend_narrow_gear_for_snr
 from .callsign import CallsignAddress, StationIDTracker
-from .cbor_codec import COMP_NONE, compress_payload, decompress_payload, has_zstd, supported_comp_names
-from .frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame
+from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
+from .frames import FrameType, L2Frame, StreamID, make_flags, pack_l2_frame, unpack_l2_frame
 from .phy_bridge import HARQPhyModem, HARQRxResult
 from .rig_io import BaseRigBackend, RxBurstPacket
 from .telemetry import FieldTrialLogger
+
+
+@dataclass
+class PendingDatagram:
+    """Queued connectionless FEC-only datagram with optional Chase RV, slot carrier, and LBT backoff."""
+
+    frame: L2Frame
+    gear_id: str
+    rv: int = 0
+    carrier_hz: float = USB_CARRIER_HZ
+    ready_at: float = 0.0
+
+
+@dataclass
+class PendingBeacon:
+    """Queued L1 Header-Only Micro-Beacon."""
+
+    grid: str
+    pwr_dbm: int = 37
+    caps: int = 0
+    seq_num: int = 0
+    narrow_mode: bool = True
+    carrier_hz: float = USB_CARRIER_HZ
+
+
+@dataclass
+class HeardStation:
+    """Passive link/propagation cache entry updated on every decoded burst."""
+
+    callsign: str
+    last_seen_utc: str
+    last_seen_mono: float
+    snr_db: float
+    evm_db: float
+    cfo_hz: float
+    carrier_hz: float
+    rf_freq_hz: float | None
+    gear_id: str
+    rec_wide_gear: str
+    rec_narrow_gear: str
+    delay_spread_ms: float = 0.0
+    doppler_coherence: float = 0.0
+    grid: str = ""
+    pwr_dbm: int | None = None
+    caps: int = 0
+    last_ftype: str = ""
+    last_dst: str = ""
+    rx_count: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "callsign": self.callsign,
+            "last_seen_utc": self.last_seen_utc,
+            "age_sec": round(max(0.0, time.monotonic() - self.last_seen_mono), 1),
+            "snr_db": round(self.snr_db, 2),
+            "evm_db": round(self.evm_db, 2),
+            "cfo_hz": round(self.cfo_hz, 2),
+            "carrier_hz": round(self.carrier_hz, 1),
+            "rf_freq_hz": round(self.rf_freq_hz, 1) if self.rf_freq_hz is not None else None,
+            "gear": self.gear_id,
+            "rec_wide_gear": self.rec_wide_gear,
+            "rec_narrow_gear": self.rec_narrow_gear,
+            "delay_spread_ms": round(self.delay_spread_ms, 3),
+            "coherence": round(self.doppler_coherence, 3),
+            "grid": self.grid,
+            "pwr_dbm": self.pwr_dbm,
+            "caps": self.caps,
+            "last_ftype": self.last_ftype,
+            "last_dst": self.last_dst,
+            "rx_count": self.rx_count,
+        }
 
 
 @dataclass
@@ -92,37 +168,69 @@ class OpenHFLinkEngine:
         phy: HARQPhyModem | None = None,
         logger: FieldTrialLogger | None = None,
         capabilities: list[str] | None = None,
+        narrow_only: bool = False,
+        monitor_dgrams: bool = False,
+        auto_ack_anycast_dgrams: bool = False,
+        dgram_dedup_ttl_sec: float = 120.0,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.backend = backend
         self.phy = phy or HARQPhyModem()
         self.logger = logger
-        self.capabilities: list[str] = list(capabilities) if capabilities is not None else ["chat", "file"]
+        self.capabilities: list[str] = list(capabilities) if capabilities is not None else ["chat", "file", "qso"]
         self.peer_capabilities: list[str] = []
-        self.acm = ACMController(initial_gear=initial_gear, min_gear=min_gear, max_gear=max_gear)
-        self.control_gear = control_gear
+        self.narrow_only = bool(narrow_only)
+        self.acm = ACMController(
+            initial_gear=initial_gear,
+            min_gear=min_gear,
+            max_gear=max_gear,
+            narrow_only=self.narrow_only,
+        )
+        self.control_gear = "N1" if (self.narrow_only and control_gear not in ("G0", "N1", "N2", "N3")) else control_gear
         self.ack_timeout_sec = float(ack_timeout_sec)
         self.max_harq_attempts = int(max_harq_attempts)
         self.max_link_timeouts = max(1, int(max_link_timeouts))
         self.id_tracker = StationIDTracker(self.local_addr.format(), max_interval_sec=id_interval_sec)
+        self.monitor_dgrams = bool(monitor_dgrams)
+        self.auto_ack_anycast_dgrams = bool(auto_ack_anycast_dgrams)
+        self.dgram_dedup_ttl_sec = float(dgram_dedup_ttl_sec)
 
         self._lock = threading.RLock()
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         self._next_seq: int = 1
+        self._beacon_seq: int = 0
         self._in_flight: InFlightFrame | None = None
         self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: set[int] = set()
-        self._pending_control_tx: list[tuple[L2Frame, str]] = []
-        self._pending_dgrams_tx: list[tuple[L2Frame, str]] = []
+        self._pending_control_tx: list[tuple[L2Frame, str, float]] = []
+        self._pending_dgrams_tx: list[PendingDatagram] = []
+        self._pending_beacons_tx: list[PendingBeacon] = []
+        self._recent_ack_req_dgrams: dict[int, float] = {}  # seq -> tx_mono
+        self._rx_dgram_dedup: dict[tuple[str, int], float] = {}  # (src, seq) -> rx_mono
+        self._heard: dict[str, HeardStation] = {}
+
+        # Optional periodic LBT-gated micro-beacon configuration
+        self._beacon_cfg: dict[str, Any] = {
+            "enabled": False,
+            "grid": "",
+            "pwr_dbm": 37,
+            "caps": int(BeaconCaps.NONE),
+            "interval_sec": 0.0,
+            "narrow_mode": True,
+            "carrier_hz": USB_CARRIER_HZ,
+            "next_tx_mono": 0.0,
+        }
 
         # Telemetry counters
         self.last_rx_snr_db: float | None = None
         self.last_rx_evm_db: float | None = None
         self.last_rx_cfo_hz: float = 0.0
         self.last_hum_freq_hz: float = 0.0
+        self.last_delay_spread_ms: float = 0.0
+        self.last_doppler_coherence: float = 0.0
         self.frames_tx: int = 0
         self.frames_rx: int = 0
         self.harq_repairs_tx: int = 0
@@ -134,6 +242,10 @@ class OpenHFLinkEngine:
         # Upper-layer event callbacks
         self.on_stream_data: Callable[[int, int, bytes, bool], None] | None = None
         self.on_dgram_rx: Callable[[CallsignAddress, int, bytes, float], None] | None = None
+        self.on_dgram_rx_meta: Callable[[dict[str, Any]], None] | None = None
+        self.on_dgram_ack: Callable[[dict[str, Any]], None] | None = None
+        self.on_beacon_rx: Callable[[dict[str, Any]], None] | None = None
+        self.on_spot_rx: Callable[[dict[str, Any]], None] | None = None
         self.on_state_change: Callable[[str, str | None], None] | None = None
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
@@ -171,7 +283,12 @@ class OpenHFLinkEngine:
             self._in_flight = None
             self._consecutive_link_timeouts = 0
             if initial_gear:
-                self.acm = ACMController(initial_gear=initial_gear, min_gear=GEAR_LADDER[self.acm.min_idx].gear_id, max_gear=GEAR_LADDER[self.acm.max_idx].gear_id)
+                self.acm = ACMController(
+                    initial_gear=initial_gear,
+                    min_gear=self.acm.ladder[self.acm.min_idx].gear_id,
+                    max_gear=self.acm.ladder[self.acm.max_idx].gear_id,
+                    narrow_only=self.narrow_only,
+                )
             seq = self._alloc_seq()
             frame = L2Frame(
                 ftype=FrameType.CONNECT,
@@ -204,7 +321,7 @@ class OpenHFLinkEngine:
                 flags=make_flags(eot_id=True),
                 meta={"id": f"DE {self.local_addr.format()} SK"},
             )
-            self._pending_control_tx.append((frame, self.control_gear))
+            self._pending_control_tx.append((frame, self.control_gear, USB_CARRIER_HZ))
             self._in_flight = None
 
     def open_stream(
@@ -284,23 +401,121 @@ class OpenHFLinkEngine:
                 stream_id=stream_id,
                 meta={"rx_offset": int(rx_offset)},
             )
-            self._pending_control_tx.append((frame, self.control_gear))
+            self._pending_control_tx.append((frame, self.control_gear, USB_CARRIER_HZ))
 
-    def send_datagram(self, dst_callsign: str, payload: bytes, gear_id: str | None = None, stream_id: int = 0) -> None:
-        """Send a best-effort FEC-only datagram (CQ, beacon, APRS/telemetry, Codec2 — zero ARQ)."""
+    def send_datagram(
+        self,
+        dst_callsign: str,
+        payload: bytes,
+        gear_id: str | None = None,
+        stream_id: int = 0,
+        seq: int | None = None,
+        rv: int = 0,
+        ack_req: bool = False,
+        carrier_hz: float | None = None,
+        backoff_ms: float = 0.0,
+    ) -> int:
+        """Send a connectionless FEC-only datagram (CQ, QSO, APRS, telemetry, Codec2).
+
+        Supports:
+          - Connectionless Chase HARQ repeat: pass previous `seq` with `rv=3` (+3 dB soft combine)
+          - Stateless 1-shot ACK: set `ack_req=True` (peer/iGate replies with compact 25B SACK)
+          - Multi-slot 500 Hz TX: set `carrier_hz` (e.g. 600, 1150, 1700, 2250 Hz)
+          - Pileup contention jitter: set `backoff_ms` > 0 (delays TX by `backoff_ms` ms)
+        Returns the 16-bit sequence number assigned to the datagram.
+        """
         with self._lock:
             dst = CallsignAddress.parse(dst_callsign)
+            use_seq = int(seq) & 0xFFFF if seq is not None else self._alloc_seq()
+            use_rv = max(0, min(3, int(rv)))
             frame = L2Frame(
                 ftype=FrameType.DGRAM,
                 src=self.local_addr,
                 dst=dst,
-                seq=self._alloc_seq(),
+                seq=use_seq,
                 stream_id=stream_id,
-                flags=make_flags(eot_id=True),
+                flags=make_flags(eot_id=True, ack_req=ack_req, rv=use_rv),
                 payload=payload,
             )
-            g = gear_id or self.control_gear
-            self._pending_dgrams_tx.append((frame, g))
+            g = (gear_id or self.control_gear).upper()
+            c_hz = float(carrier_hz) if carrier_hz is not None else USB_CARRIER_HZ
+            ready_at = time.monotonic() + max(0.0, float(backoff_ms)) / 1000.0
+            self._pending_dgrams_tx.append(PendingDatagram(frame=frame, gear_id=g, rv=use_rv, carrier_hz=c_hz, ready_at=ready_at))
+            if ack_req:
+                self._recent_ack_req_dgrams[use_seq] = time.monotonic()
+            return use_seq
+
+    def cancel_pending_dgrams(self) -> int:
+        """Immediately cancel all queued (not-yet-transmitted) datagrams (e.g. Escape key in QSO/contest)."""
+        with self._lock:
+            n = len(self._pending_dgrams_tx)
+            self._pending_dgrams_tx.clear()
+            return n
+
+    def set_monitor_dgrams(self, enabled: bool) -> None:
+        """Enable/disable promiscuous forwarding of overheard DGRAMs addressed to other stations."""
+        with self._lock:
+            self.monitor_dgrams = bool(enabled)
+
+    def configure_beacon(
+        self,
+        grid: str = "",
+        pwr_dbm: int = 37,
+        interval_sec: float = 0.0,
+        caps: int = 0,
+        narrow_mode: bool = True,
+        carrier_hz: float = USB_CARRIER_HZ,
+    ) -> dict[str, Any]:
+        """Configure optional LBT-gated periodic Header-Only Micro-Beacons (interval_sec <= 0 disables)."""
+        with self._lock:
+            iv = max(0.0, float(interval_sec))
+            self._beacon_cfg.update(
+                {
+                    "enabled": iv > 0.0,
+                    "grid": grid.strip(),
+                    "pwr_dbm": max(0, min(63, int(pwr_dbm))),
+                    "caps": int(caps) & 0xFF,
+                    "interval_sec": iv,
+                    "narrow_mode": bool(narrow_mode),
+                    "carrier_hz": float(carrier_hz),
+                    "next_tx_mono": time.monotonic() + iv * random.uniform(0.9, 1.1) if iv > 0.0 else 0.0,
+                }
+            )
+            return dict(self._beacon_cfg)
+
+    def send_beacon_now(
+        self,
+        grid: str | None = None,
+        pwr_dbm: int | None = None,
+        caps: int | None = None,
+        narrow_mode: bool | None = None,
+        carrier_hz: float | None = None,
+    ) -> int:
+        """Queue an immediate L1 Header-Only Micro-Beacon (2.60 s Narrow G0 / 0.44 s Wide)."""
+        with self._lock:
+            self._beacon_seq = (self._beacon_seq + 1) & 0xFF
+            bseq = self._beacon_seq
+            self._pending_beacons_tx.append(
+                PendingBeacon(
+                    grid=(grid if grid is not None else str(self._beacon_cfg.get("grid", ""))).strip(),
+                    pwr_dbm=max(0, min(63, int(pwr_dbm if pwr_dbm is not None else self._beacon_cfg.get("pwr_dbm", 37)))),
+                    caps=(int(caps) if caps is not None else int(self._beacon_cfg.get("caps", 0))) & 0xFF,
+                    seq_num=bseq,
+                    narrow_mode=bool(narrow_mode if narrow_mode is not None else self._beacon_cfg.get("narrow_mode", True)),
+                    carrier_hz=float(carrier_hz if carrier_hz is not None else self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
+                )
+            )
+            return bseq
+
+    def get_heard(self, max_age_sec: float | None = None) -> list[dict[str, Any]]:
+        """Return passive Heard List sorted by most recently heard."""
+        now = time.monotonic()
+        with self._lock:
+            items = list(self._heard.values())
+        if max_age_sec is not None:
+            items = [h for h in items if (now - h.last_seen_mono) <= max_age_sec]
+        items.sort(key=lambda h: h.last_seen_mono, reverse=True)
+        return [h.to_dict() for h in items]
 
     def send_station_id(self, text: str = "") -> None:
         """Queue an explicit 47 CFR § 97.119 cleartext ID_FRAME."""
@@ -314,9 +529,10 @@ class OpenHFLinkEngine:
                 flags=make_flags(eot_id=True),
                 meta={"id": text or f"DE {self.local_addr.format()} OPEN-HF-2800"},
             )
-            self._pending_control_tx.append((frame, self.control_gear))
+            self._pending_control_tx.append((frame, self.control_gear, USB_CARRIER_HZ))
 
     def get_status(self) -> dict[str, Any]:
+        dial_hz = self.backend.get_dial_freq_hz()
         with self._lock:
             tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values())
             g = self.acm.current_gear
@@ -326,11 +542,19 @@ class OpenHFLinkEngine:
                 "peer": self.peer_addr.format() if self.peer_addr else None,
                 "tx_gear": g.gear_id,
                 "tx_bps": g.net_bps,
+                "narrow_only": self.narrow_only,
+                "monitor_dgrams": self.monitor_dgrams,
+                "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
                 "rx_snr_db": round(self.last_rx_snr_db, 2) if self.last_rx_snr_db is not None else None,
                 "rx_evm_db": round(self.last_rx_evm_db, 2) if self.last_rx_evm_db is not None else None,
                 "rx_cfo_hz": round(self.last_rx_cfo_hz, 2),
                 "hum_freq_hz": round(self.last_hum_freq_hz, 2),
+                "delay_spread_ms": round(self.last_delay_spread_ms, 3),
+                "doppler_coherence": round(self.last_doppler_coherence, 3),
                 "tx_queue_bytes": tx_q_bytes,
+                "pending_dgrams": len(self._pending_dgrams_tx),
+                "pending_beacons": len(self._pending_beacons_tx),
+                "heard_count": len(self._heard),
                 "in_flight_seq": self._in_flight.seq if self._in_flight else None,
                 "in_flight_rv": self._in_flight.rv if self._in_flight else None,
                 "frames_tx": self.frames_tx,
@@ -344,6 +568,9 @@ class OpenHFLinkEngine:
                 "stream_tx_queued": {str(sid): len(s.tx_buf) for sid, s in self._streams.items()},
                 "capabilities": list(self.capabilities),
                 "peer_capabilities": list(self.peer_capabilities),
+                "beacon_enabled": bool(self._beacon_cfg.get("enabled", False)),
+                "beacon_grid": str(self._beacon_cfg.get("grid", "")),
+                "beacon_interval_sec": float(self._beacon_cfg.get("interval_sec", 0.0)),
                 "id_count": self.id_tracker.id_count,
                 "id_due_in_sec": round(self.id_tracker.seconds_until_id_due(), 1),
             }
@@ -354,6 +581,7 @@ class OpenHFLinkEngine:
                 self._in_flight is None
                 and not self._pending_control_tx
                 and not self._pending_dgrams_tx
+                and not self._pending_beacons_tx
                 and all(len(s.tx_buf) == 0 for s in self._streams.values())
             )
 
@@ -399,6 +627,7 @@ class OpenHFLinkEngine:
         rv: int = 0,
         explicit_id: bool = False,
         label: str = "FRAME",
+        carrier_hz: float = USB_CARRIER_HZ,
     ) -> None:
         tx_res = self.phy.encode_harq_burst(
             payload=wire_bytes,
@@ -406,13 +635,15 @@ class OpenHFLinkEngine:
             callsign=self.local_addr.callsign,
             seq_num=seq_num,
             rv=rv,
+            carrier_hz=carrier_hz,
         )
         self.frames_tx += 1
         self.bytes_tx_wire += len(wire_bytes)
         if rv > 0:
             self.harq_repairs_tx += 1
         self.id_tracker.record_tx(included_explicit_id=explicit_id)
-        self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
+        slot_s = f" @{carrier_hz:.0f}Hz" if abs(carrier_hz - USB_CARRIER_HZ) > 1.0 else ""
+        self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv}{slot_s} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
         if self.logger is not None:
             self.logger.log_event(
                 "tx",
@@ -420,10 +651,42 @@ class OpenHFLinkEngine:
                 seq=seq_num,
                 gear=gear_id,
                 rv=rv,
+                carrier_hz=round(carrier_hz, 1),
                 wire_bytes=len(wire_bytes),
                 dur_sec=round(tx_res.duration_sec, 3),
                 obw99_hz=round(tx_res.spectrum.obw_99_hz, 1),
                 papr_db=round(tx_res.papr_999_db, 2),
+            )
+        self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
+
+    def _transmit_beacon(self, bcn: PendingBeacon) -> None:
+        tx_res = self.phy.encode_beacon(
+            callsign=self.local_addr.callsign,
+            grid=bcn.grid,
+            pwr_dbm=bcn.pwr_dbm,
+            caps=bcn.caps,
+            seq_num=bcn.seq_num,
+            narrow_mode=bcn.narrow_mode,
+            carrier_hz=bcn.carrier_hz,
+        )
+        self.frames_tx += 1
+        self.id_tracker.record_tx(included_explicit_id=True)
+        mode_s = "G0/500Hz" if bcn.narrow_mode else "G1/Wide"
+        self._trace(
+            f"[TX] BEACON seq={bcn.seq_num} {mode_s} @{bcn.carrier_hz:.0f}Hz grid={bcn.grid or '-'} pwr={bcn.pwr_dbm}dBm ({tx_res.duration_sec:.2f}s)"
+        )
+        if self.logger is not None:
+            self.logger.log_event(
+                "tx",
+                ftype="BEACON",
+                seq=bcn.seq_num,
+                gear=tx_res.header.gear_id,
+                carrier_hz=round(bcn.carrier_hz, 1),
+                grid=bcn.grid,
+                pwr_dbm=bcn.pwr_dbm,
+                caps=bcn.caps,
+                dur_sec=round(tx_res.duration_sec, 3),
+                obw99_hz=round(tx_res.spectrum.obw_99_hz, 1),
             )
         self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
 
@@ -484,14 +747,22 @@ class OpenHFLinkEngine:
                     self.send_station_id()
 
             # 3. Drain immediate control frames (SACK, CONN_ACK, STREAM_RESUME, ID_FRAME, DISCONNECT)
-            ctrl_item: tuple[L2Frame, str] | None = None
+            ctrl_item: tuple[L2Frame, str, float] | None = None
             with self._lock:
                 if self._pending_control_tx:
                     ctrl_item = self._pending_control_tx.pop(0)
             if ctrl_item is not None:
-                frm, g = ctrl_item
+                frm, g, c_hz = ctrl_item
                 is_id = frm.ftype in (FrameType.ID_FRAME, FrameType.DISCONNECT, FrameType.CONNECT, FrameType.CONN_ACK)
-                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=is_id, label=frm.ftype.name)
+                self._transmit_wire(
+                    pack_l2_frame(frm),
+                    gear_id=g,
+                    seq_num=frm.seq,
+                    rv=0,
+                    explicit_id=is_id,
+                    label=frm.ftype.name,
+                    carrier_hz=c_hz,
+                )
                 if frm.ftype == FrameType.DISCONNECT:
                     with self._lock:
                         self.state = "IDLE"
@@ -499,23 +770,58 @@ class OpenHFLinkEngine:
                         self._emit_state()
                 return
 
-            # 4. Drain best-effort FEC-only datagrams (when no ARQ frame is actively waiting)
-            dgram_item: tuple[L2Frame, str] | None = None
-            with self._lock:
-                if self._in_flight is None and self._pending_dgrams_tx:
-                    dgram_item = self._pending_dgrams_tx.pop(0)
-            if dgram_item is not None:
-                frm, g = dgram_item
-                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=True, label="DGRAM")
-                return
-
-            # 5. Schedule next reliable DATA frame or retransmit/timeout active in-flight frame
-            # Hold off TX if an incoming RF burst (e.g. peer SACK/CONN_ACK) is actively arriving!
+            # Listen-Before-Talk (LBT): hold off datagrams, beacons, and DATA while an incoming RF burst is arriving!
             if self.backend.is_rx_active():
                 return
 
-            to_tx: tuple[bytes, str, int, int, bool, str] | None = None
             now = time.monotonic()
+
+            # 4. Drain connectionless FEC-only datagrams (with LBT + optional contention backoff + Chase RV)
+            dgram_item: PendingDatagram | None = None
+            with self._lock:
+                if self._in_flight is None and self._pending_dgrams_tx:
+                    if now >= self._pending_dgrams_tx[0].ready_at:
+                        dgram_item = self._pending_dgrams_tx.pop(0)
+            if dgram_item is not None:
+                self._transmit_wire(
+                    pack_l2_frame(dgram_item.frame),
+                    gear_id=dgram_item.gear_id,
+                    seq_num=dgram_item.frame.seq,
+                    rv=dgram_item.rv,
+                    explicit_id=True,
+                    label="DGRAM",
+                    carrier_hz=dgram_item.carrier_hz,
+                )
+                return
+
+            # 4b. Drain queued or scheduled periodic L1 Header-Only Micro-Beacons (LBT-safe, IDLE-only for periodic)
+            beacon_item: PendingBeacon | None = None
+            with self._lock:
+                if self._in_flight is None and self._pending_beacons_tx:
+                    beacon_item = self._pending_beacons_tx.pop(0)
+                elif (
+                    self.state == "IDLE"
+                    and self._in_flight is None
+                    and self._beacon_cfg.get("enabled", False)
+                    and now >= float(self._beacon_cfg.get("next_tx_mono", 0.0))
+                ):
+                    iv = float(self._beacon_cfg["interval_sec"])
+                    self._beacon_cfg["next_tx_mono"] = now + iv * random.uniform(0.9, 1.1)
+                    self._beacon_seq = (self._beacon_seq + 1) & 0xFF
+                    beacon_item = PendingBeacon(
+                        grid=str(self._beacon_cfg.get("grid", "")),
+                        pwr_dbm=int(self._beacon_cfg.get("pwr_dbm", 37)),
+                        caps=int(self._beacon_cfg.get("caps", 0)),
+                        seq_num=self._beacon_seq,
+                        narrow_mode=bool(self._beacon_cfg.get("narrow_mode", True)),
+                        carrier_hz=float(self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
+                    )
+            if beacon_item is not None:
+                self._transmit_beacon(beacon_item)
+                return
+
+            # 5. Schedule next reliable DATA frame or retransmit/timeout active in-flight frame
+            to_tx: tuple[bytes, str, int, int, bool, str] | None = None
             with self._lock:
                 if self._in_flight is None:
                     nxt = self._pick_next_data_frame()
@@ -575,21 +881,36 @@ class OpenHFLinkEngine:
                     if self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         self._in_flight.last_tx_time = time.monotonic()
 
-    def _send_sack(self, dst: CallsignAddress, ack_seq: int, ok: bool, next_rv: int, rx_res: HARQRxResult) -> None:
-        rec_gear = self.acm.recommend_gear_for_snr(rx_res.est_snr_db, rx_res.evm_db)
-        # Compact 25-byte SACK fits in 1 single G2 codeword (0.56s!) when SNR >= +8 dB;
-        # falls back to G1 (1.04s) at -3..+8 dB, and Narrow G0 below -3 dB!
-        if rx_res.est_snr_db < -3.0:
-            ack_gear = "G0"
-        elif rx_res.est_snr_db >= 8.0 and self.acm.max_idx >= 2:
-            ack_gear = "G2"
+    def _send_sack(
+        self,
+        dst: CallsignAddress,
+        ack_seq: int,
+        ok: bool,
+        next_rv: int,
+        rx_res: HARQRxResult,
+        reply_narrow: bool | None = None,
+        carrier_hz: float = USB_CARRIER_HZ,
+    ) -> None:
+        use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
+        if use_narrow:
+            rec_gear = recommend_narrow_gear_for_snr(rx_res.est_snr_db, rx_res.evm_db)
+            ack_gear = "N1" if rx_res.est_snr_db >= 0.0 else "G0"
         else:
-            ack_gear = self.control_gear
+            rec_gear = self.acm.recommend_gear_for_snr(rx_res.est_snr_db, rx_res.evm_db)
+            # Compact 25-byte SACK fits in 1 single G2 codeword (0.56s!) when SNR >= +8 dB;
+            # falls back to G1 (1.04s) at -3..+8 dB, and Narrow G0 below -3 dB!
+            if rx_res.est_snr_db < -3.0:
+                ack_gear = "G0"
+            elif rx_res.est_snr_db >= 8.0 and self.acm.max_idx >= 2:
+                ack_gear = "G2"
+            else:
+                ack_gear = self.control_gear
         sack = L2Frame(
             ftype=FrameType.SACK,
             src=self.local_addr,
             dst=dst,
             seq=self._alloc_seq(),
+            flags=make_flags(narrow=use_narrow),
             meta={
                 "ack_seq": int(ack_seq),
                 "ok": bool(ok),
@@ -600,15 +921,94 @@ class OpenHFLinkEngine:
             },
         )
         with self._lock:
-            self._pending_control_tx.append((sack, ack_gear))
+            self._pending_control_tx.append((sack, ack_gear, float(carrier_hz)))
+
+    def _record_heard_and_spot(
+        self,
+        src_call: str,
+        rx: HARQRxResult,
+        pkt: RxBurstPacket,
+        ftype_name: str,
+        dst_str: str = "",
+        grid: str = "",
+        pwr_dbm: int | None = None,
+        caps: int = 0,
+        stream_id: int | None = None,
+        emit_spot: bool = True,
+    ) -> dict[str, Any]:
+        """Update passive Heard List and optionally emit a unified propagation SPOT_RX event."""
+        now_mono = time.monotonic()
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        dial_hz = self.backend.get_dial_freq_hz()
+        carrier_hz = float(pkt.carrier_hz)
+        rf_freq_hz = (dial_hz + carrier_hz + float(rx.total_cfo_hz)) if (dial_hz is not None and dial_hz > 0) else None
+        rec_wide = self.acm.recommend_gear_for_snr(rx.est_snr_db, rx.evm_db) if not self.narrow_only else "G2"
+        rec_narrow = recommend_narrow_gear_for_snr(rx.est_snr_db, rx.evm_db)
+        gear_id = rx.header.gear_id if rx.header is not None else "G0"
+        cs_key = src_call.strip().upper()
+
+        with self._lock:
+            prev = self._heard.get(cs_key)
+            self._heard[cs_key] = HeardStation(
+                callsign=cs_key,
+                last_seen_utc=now_utc,
+                last_seen_mono=now_mono,
+                snr_db=float(rx.est_snr_db),
+                evm_db=float(rx.evm_db),
+                cfo_hz=float(rx.total_cfo_hz),
+                carrier_hz=carrier_hz,
+                rf_freq_hz=rf_freq_hz,
+                gear_id=gear_id,
+                rec_wide_gear=rec_wide,
+                rec_narrow_gear=rec_narrow,
+                delay_spread_ms=float(rx.delay_spread_ms),
+                doppler_coherence=float(rx.doppler_coherence),
+                grid=grid or (prev.grid if prev is not None else ""),
+                pwr_dbm=pwr_dbm if pwr_dbm is not None else (prev.pwr_dbm if prev is not None else None),
+                caps=caps if caps else (prev.caps if prev is not None else 0),
+                last_ftype=ftype_name,
+                last_dst=dst_str,
+                rx_count=(prev.rx_count + 1) if prev is not None else 1,
+            )
+
+        spot = {
+            "ts_utc": now_utc,
+            "rx_call": self.local_addr.format(),
+            "src": cs_key,
+            "dst": dst_str,
+            "ftype": ftype_name,
+            "stream_id": stream_id,
+            "gear": gear_id,
+            "mode": "OHF500" if (rx.header is not None and rx.header.narrow_mode) else "OHF2800",
+            "rf_freq_hz": round(rf_freq_hz, 1) if rf_freq_hz is not None else None,
+            "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
+            "carrier_hz": round(carrier_hz, 1),
+            "cfo_hz": round(float(rx.total_cfo_hz), 2),
+            "snr_db": round(float(rx.est_snr_db), 2),
+            "evm_db": round(float(rx.evm_db), 2),
+            "delay_spread_ms": round(float(rx.delay_spread_ms), 3),
+            "coherence": round(float(rx.doppler_coherence), 3),
+            "tx_grid": grid,
+            "tx_pwr_dbm": pwr_dbm,
+            "caps": caps,
+        }
+        if emit_spot and self.on_spot_rx is not None:
+            self.on_spot_rx(spot)
+        return spot
 
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:
         if pkt.is_baseband:
-            rx = self.phy.decode_harq_baseband(pkt.samples, mode="auto")
+            rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint)
+            rx.carrier_hz = float(pkt.carrier_hz)
             rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
             rx_rms = float(np.sqrt(np.mean(np.abs(pkt.samples) ** 2))) if len(pkt.samples) else 0.0
         else:
-            rx = self.phy.decode_harq_usb_audio(pkt.samples, fs_audio=pkt.fs_hz, mode="auto")
+            rx = self.phy.decode_harq_usb_audio(
+                pkt.samples,
+                fs_audio=pkt.fs_hz,
+                carrier_hz=pkt.carrier_hz,
+                mode=pkt.mode_hint,
+            )
             rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
             rx_rms = float(np.sqrt(np.mean(pkt.samples ** 2))) if len(pkt.samples) else 0.0
 
@@ -636,13 +1036,76 @@ class OpenHFLinkEngine:
             self.last_rx_snr_db = rx.est_snr_db
             self.last_rx_evm_db = rx.evm_db
             self.last_rx_cfo_hz = rx.total_cfo_hz
+            self.last_delay_spread_ms = rx.delay_spread_ms
+            self.last_doppler_coherence = rx.doppler_coherence
             if rx.hum_freq_hz > 0.0:
                 self.last_hum_freq_hz = rx.hum_freq_hz
             if rx.harq_combined and rx.payload_ok:
                 self.harq_repairs_rx += 1
 
-        # Case A: Header decoded cleanly, but Payload CRC-32 FAILED -> Type-II IR-HARQ NACK!
+        # Case 0: L1 Header-Only Micro-Beacon (n_payload_blocks == 0)!
+        if rx.header.is_beacon and rx.header.beacon is not None:
+            binfo: BeaconInfo = rx.header.beacon
+            with self._lock:
+                self.frames_rx += 1
+            self._trace(
+                f"[RX] BEACON {rx.header.callsign} ({rx.header.gear_id} @{pkt.carrier_hz:.0f}Hz seq={binfo.beacon_seq}) | "
+                f"grid={binfo.grid or '-'} pwr={binfo.pwr_dbm}dBm caps={binfo.caps_names()} | "
+                f"SNR={rx.est_snr_db:+.1f}dB tau={rx.delay_spread_ms:.2f}ms coh={rx.doppler_coherence:.2f}"
+            )
+            spot = self._record_heard_and_spot(
+                src_call=rx.header.callsign,
+                rx=rx,
+                pkt=pkt,
+                ftype_name="BEACON",
+                dst_str="BEACON",
+                grid=binfo.grid,
+                pwr_dbm=binfo.pwr_dbm,
+                caps=binfo.caps,
+                stream_id=int(StreamID.TELEMETRY),
+                emit_spot=True,
+            )
+            if self.logger is not None:
+                self.logger.log_event(
+                    "rx",
+                    detected=True,
+                    hdr_ok=True,
+                    pay_ok=True,
+                    ftype="BEACON",
+                    src=rx.header.callsign,
+                    gear=rx.header.gear_id,
+                    seq=binfo.beacon_seq,
+                    grid=binfo.grid,
+                    pwr_dbm=binfo.pwr_dbm,
+                    caps=binfo.caps,
+                    snr_db=round(rx.est_snr_db, 2),
+                    evm_db=round(rx.evm_db, 2),
+                    delay_spread_ms=round(rx.delay_spread_ms, 3),
+                    coherence=round(rx.doppler_coherence, 3),
+                    cfo_hz=round(rx.total_cfo_hz, 2),
+                    carrier_hz=round(pkt.carrier_hz, 1),
+                )
+            if self.on_beacon_rx is not None:
+                self.on_beacon_rx(
+                    {
+                        **spot,
+                        "beacon_seq": binfo.beacon_seq,
+                        "caps_names": binfo.caps_names(),
+                    }
+                )
+            if self.on_status_update is not None:
+                self.on_status_update(self.get_status())
+            return
+
+        # Case A: Header decoded cleanly, but Payload CRC-32 FAILED -> update Heard List + Type-II IR-HARQ NACK!
         if not rx.payload_ok:
+            self._record_heard_and_spot(
+                src_call=rx.header.callsign,
+                rx=rx,
+                pkt=pkt,
+                ftype_name="HDR_ONLY",
+                emit_spot=False,
+            )
             self._trace(
                 f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
                 f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
@@ -663,6 +1126,8 @@ class OpenHFLinkEngine:
                     next_rv=rx.next_rv_needed,
                     snr_db=round(rx.est_snr_db, 2),
                     evm_db=round(rx.evm_db, 2),
+                    delay_spread_ms=round(rx.delay_spread_ms, 3),
+                    coherence=round(rx.doppler_coherence, 3),
                     cfo_hz=round(rx.total_cfo_hz, 2),
                     sro_ppm=round(rx.sro_ppm, 1),
                     hum_hz=round(rx.hum_freq_hz, 2),
@@ -687,8 +1152,8 @@ class OpenHFLinkEngine:
         comb_s = f" HARQ({rx.harq_rv_count}RVs)" if rx.harq_combined else ""
         self._trace(
             f"[RX] {frame.ftype.name} {frame.src.format()}->{frame.dst.format()} "
-            f"({rx.header.gear_id} seq={frame.seq} rv={rx.rv}{comb_s}) | "
-            f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}{hum_s}"
+            f"({rx.header.gear_id} @{pkt.carrier_hz:.0f}Hz seq={frame.seq} rv={rx.rv}{comb_s}) | "
+            f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB tau={rx.delay_spread_ms:.2f}ms CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}{hum_s}"
         )
         if self.logger is not None:
             self.logger.log_event(
@@ -699,13 +1164,17 @@ class OpenHFLinkEngine:
                 ftype=frame.ftype.name,
                 src=frame.src.format(),
                 dst=frame.dst.format(),
+                stream_id=frame.stream_id,
                 gear=rx.header.gear_id,
+                carrier_hz=round(pkt.carrier_hz, 1),
                 seq=frame.seq,
                 rv=rx.rv,
                 harq_rvs=rx.harq_rv_count,
                 payload_bytes=len(rx.payload),
                 snr_db=round(rx.est_snr_db, 2),
                 evm_db=round(rx.evm_db, 2),
+                delay_spread_ms=round(rx.delay_spread_ms, 3),
+                coherence=round(rx.doppler_coherence, 3),
                 cfo_hz=round(rx.total_cfo_hz, 2),
                 sro_ppm=round(rx.sro_ppm, 1),
                 hum_hz=round(rx.hum_freq_hz, 2),
@@ -714,8 +1183,91 @@ class OpenHFLinkEngine:
                 rx_rms=round(rx_rms, 4),
             )
 
-        # Filter addressing: accept frames addressed to us or broadcast CQ
+        # Extract optional telemetry grid/power for Heard List + unified SPOT_RX
+        tx_grid = ""
+        tx_pwr_dbm: int | None = None
+        if frame.ftype == FrameType.DGRAM and frame.stream_id == int(StreamID.TELEMETRY) and frame.payload:
+            try:
+                t_obj = cbor_loads(frame.payload)
+                if isinstance(t_obj, dict):
+                    tx_grid = str(t_obj.get("grid", "")).strip()
+                    if "pwr_dbm" in t_obj:
+                        tx_pwr_dbm = int(t_obj["pwr_dbm"])
+            except Exception:
+                pass
+
+        spot = self._record_heard_and_spot(
+            src_call=frame.src.format(),
+            rx=rx,
+            pkt=pkt,
+            ftype_name=frame.ftype.name,
+            dst_str=frame.dst.format(),
+            grid=tx_grid,
+            pwr_dbm=tx_pwr_dbm,
+            stream_id=frame.stream_id,
+            emit_spot=True,
+        )
+
+        # Filter addressing: accept frames addressed to us, broadcast/anycast, or promiscuous DGRAM monitor!
         addressed_to_us = (frame.dst.callsign == self.local_addr.callsign and frame.dst.ssid == self.local_addr.ssid)
+        if frame.ftype == FrameType.DGRAM:
+            if not addressed_to_us and not frame.dst.broadcast and not self.monitor_dgrams:
+                return
+            now_mono = time.monotonic()
+            dedup_key = (frame.src.format(), frame.seq)
+            with self._lock:
+                self.frames_rx += 1
+                # Evict stale dedup entries
+                if len(self._rx_dgram_dedup) > 256:
+                    cutoff = now_mono - self.dgram_dedup_ttl_sec
+                    self._rx_dgram_dedup = {k: ts for k, ts in self._rx_dgram_dedup.items() if ts >= cutoff}
+                prev_ts = self._rx_dgram_dedup.get(dedup_key)
+                is_dup = (prev_ts is not None) and ((now_mono - prev_ts) <= self.dgram_dedup_ttl_sec)
+                self._rx_dgram_dedup[dedup_key] = now_mono
+
+            # Stateless 1-shot ACK for FLAG_ACK_REQ datagrams (re-ACK even on Chase retry duplicate!)
+            if frame.is_ack_req and (addressed_to_us or (frame.dst.broadcast and self.auto_ack_anycast_dgrams)):
+                self._send_sack(
+                    frame.src,
+                    ack_seq=frame.seq,
+                    ok=True,
+                    next_rv=0,
+                    rx_res=rx,
+                    reply_narrow=rx.header.narrow_mode,
+                    carrier_hz=pkt.carrier_hz,
+                )
+
+            if not is_dup:
+                if self.on_dgram_rx is not None:
+                    self.on_dgram_rx(frame.src, frame.stream_id, frame.payload, rx.est_snr_db)
+                if self.on_dgram_rx_meta is not None:
+                    self.on_dgram_rx_meta(
+                        {
+                            "src": frame.src.format(),
+                            "dst": frame.dst.format(),
+                            "addressed_to_us": addressed_to_us,
+                            "broadcast": frame.dst.broadcast,
+                            "stream_id": frame.stream_id,
+                            "seq": frame.seq,
+                            "gear": rx.header.gear_id,
+                            "rv": rx.rv,
+                            "harq_combined": rx.harq_combined,
+                            "ack_req": frame.is_ack_req,
+                            "snr_db": round(float(rx.est_snr_db), 2),
+                            "evm_db": round(float(rx.evm_db), 2),
+                            "cfo_hz": round(float(rx.total_cfo_hz), 2),
+                            "carrier_hz": round(float(pkt.carrier_hz), 1),
+                            "rf_freq_hz": spot["rf_freq_hz"],
+                            "delay_spread_ms": round(float(rx.delay_spread_ms), 3),
+                            "coherence": round(float(rx.doppler_coherence), 3),
+                            "ts_utc": spot["ts_utc"],
+                            "payload": frame.payload,
+                        }
+                    )
+            if self.on_status_update is not None:
+                self.on_status_update(self.get_status())
+            return
+
         if not addressed_to_us and not frame.dst.broadcast:
             return
 
@@ -723,13 +1275,6 @@ class OpenHFLinkEngine:
             self.frames_rx += 1
             if self.peer_addr is not None and frame.src.callsign == self.peer_addr.callsign:
                 self._consecutive_link_timeouts = 0
-
-        if frame.ftype == FrameType.DGRAM:
-            if self.on_dgram_rx is not None:
-                self.on_dgram_rx(frame.src, frame.stream_id, frame.payload, rx.est_snr_db)
-            if self.on_status_update is not None:
-                self.on_status_update(self.get_status())
-            return
 
         if frame.ftype == FrameType.ID_FRAME:
             if self.on_status_update is not None:
@@ -762,7 +1307,7 @@ class OpenHFLinkEngine:
                         "caps": list(self.capabilities),
                     },
                 )
-                self._pending_control_tx.append((reply, self.control_gear))
+                self._pending_control_tx.append((reply, self.control_gear, USB_CARRIER_HZ))
                 self._emit_state()
             return
 
@@ -818,6 +1363,7 @@ class OpenHFLinkEngine:
             peer_snr = frame.meta.get("snr")
             peer_evm = frame.meta.get("evm")
             rec_gear = frame.meta.get("rec_gear")
+            dgram_ack_evt: dict[str, Any] | None = None
             with self._lock:
                 inf = self._in_flight
                 if inf is not None and inf.seq == ack_seq:
@@ -841,6 +1387,19 @@ class OpenHFLinkEngine:
                         inf.nack_ready = True
                         if peer_snr is not None:
                             self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=inf.rv)
+                elif ack_seq in self._recent_ack_req_dgrams:
+                    # Stateless 1-shot DGRAM ACK (e.g. from an APRS iGate or QSO peer)!
+                    self._recent_ack_req_dgrams.pop(ack_seq, None)
+                    dgram_ack_evt = {
+                        "src": frame.src.format(),
+                        "ack_seq": ack_seq,
+                        "ok": ok,
+                        "snr_db": peer_snr,
+                        "evm_db": peer_evm,
+                        "rec_gear": rec_gear,
+                    }
+            if dgram_ack_evt is not None and self.on_dgram_ack is not None:
+                self.on_dgram_ack(dgram_ack_evt)
             if self.on_status_update is not None:
                 self.on_status_update(self.get_status())
             return
