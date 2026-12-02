@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import select
 import socket
 import struct
 import subprocess
@@ -497,7 +498,13 @@ class SerialPtt(BasePttDriver):
 
 
 class CivPtt(BasePttDriver):
-    """Cross-platform Icom CI-V PTT driver (pure-stdlib Linux `termios`, or `pyserial` on Windows/macOS)."""
+    """Cross-platform Icom CI-V PTT driver (pure-stdlib Linux `termios`, or `pyserial` on Windows/macOS).
+
+    Safety guarantees:
+      - Always uses non-blocking `select()` + `VMIN=0/VTIME=1` so `set_ptt()` can NEVER hang waiting for ACK.
+      - Clears DTR & RTS immediately on open so Icom `USB SEND = DTR/RTS` never accidentally holds TX.
+      - Retries PTT-OFF up to 3 times if no CI-V `0xFB` ACK arrives within 150 ms.
+    """
 
     def __init__(self, port: str, baud: int = 19200, rig_addr: int = 0x94, pc_addr: int = 0xE0) -> None:
         self.port = port
@@ -518,24 +525,37 @@ class CivPtt(BasePttDriver):
             attrs[3] = 0
             attrs[4] = bconst
             attrs[5] = bconst
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 1
             termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
-            fcntl.fcntl(self._fd, fcntl.F_SETFL, 0)
+            # Explicitly de-assert DTR & RTS so Icom USB-SEND=DTR/RTS cannot accidentally hold TX!
+            try:
+                TIOCMBIC = getattr(termios, "TIOCMBIC", 0x5417)
+                TIOCM_DTR = getattr(termios, "TIOCM_DTR", 0x002)
+                TIOCM_RTS = getattr(termios, "TIOCM_RTS", 0x004)
+                fcntl.ioctl(self._fd, TIOCMBIC, struct.pack("I", TIOCM_DTR | TIOCM_RTS))
+            except OSError:
+                pass
         else:
             try:
                 import serial  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError("Icom CI-V on Windows/macOS requires `pyserial` (`pip install pyserial`).") from exc
-            self._ser = serial.Serial(port=port, baudrate=self.baud, timeout=0.05)
+            self._ser = serial.Serial(port=port, baudrate=self.baud, timeout=0.05, rtscts=False, dsrdtr=False)
+            self._ser.dtr = False
+            self._ser.rts = False
 
-    def set_ptt(self, on: bool) -> bool:
-        frame = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x1C, 0x00, 0x01 if on else 0x00, 0xFD])
-        ack = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD])
+    def _send_civ_once(self, frame: bytes, ack: bytes, timeout_sec: float = 0.25) -> bool:
         if self._fd is not None and termios is not None:
             termios.tcflush(self._fd, termios.TCIFLUSH)
             os.write(self._fd, frame)
-            deadline = time.monotonic() + 0.5
+            deadline = time.monotonic() + timeout_sec
             buf = bytearray()
             while time.monotonic() < deadline:
+                rem = max(0.0, deadline - time.monotonic())
+                rlist, _, _ = select.select([self._fd], [], [], min(0.02, rem))
+                if not rlist:
+                    continue
                 try:
                     chunk = os.read(self._fd, 64)
                     if chunk:
@@ -543,14 +563,13 @@ class CivPtt(BasePttDriver):
                         if ack in buf:
                             return True
                 except BlockingIOError:
-                    time.sleep(0.01)
-                time.sleep(0.005)
+                    continue
             return False
 
         assert self._ser is not None
         self._ser.reset_input_buffer()
         self._ser.write(frame)
-        deadline = time.monotonic() + 0.5
+        deadline = time.monotonic() + timeout_sec
         buf = bytearray()
         while time.monotonic() < deadline:
             chunk = self._ser.read(64)
@@ -560,14 +579,27 @@ class CivPtt(BasePttDriver):
                     return True
         return False
 
+    def set_ptt(self, on: bool) -> bool:
+        frame = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x1C, 0x00, 0x01 if on else 0x00, 0xFD])
+        ack = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD])
+        attempts = 1 if on else 3
+        for _ in range(attempts):
+            if self._send_civ_once(frame, ack, timeout_sec=0.25 if on else 0.15):
+                return True
+            if not on:
+                time.sleep(0.03)
+        return False
+
     def close(self) -> None:
         try:
             self.set_ptt(False)
         finally:
             if self._fd is not None:
                 os.close(self._fd)
+                self._fd = None
             if self._ser is not None:
                 self._ser.close()
+                self._ser = None
 
 
 # ---------------------------------------------------------------------------
