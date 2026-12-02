@@ -80,6 +80,10 @@ class BaseRigBackend:
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         raise NotImplementedError
 
+    def is_rx_active(self) -> bool:
+        """True if an incoming RF burst is currently being received (prevents timeout self-collisions)."""
+        return False
+
     def close(self) -> None:
         pass
 
@@ -135,6 +139,8 @@ class StreamingBurstDetector:
     def reset(self) -> None:
         """Clear rolling buffer (call when TX starts/stops so monitor audio never triggers RX)."""
         self._buf = np.zeros(0, dtype=np.float64)
+        self._buf_start_abs = max(self._buf_start_abs, self._ignore_before_abs)
+        self._ignore_before_abs = self._buf_start_abs
         self._samples_since_scan = 0
         self._active = False
         self._header_parsed = False
@@ -688,11 +694,18 @@ class SoundDeviceBackend(BaseRigBackend):
             if self._tx_active.is_set():
                 self._detector.reset()
                 continue
-            for pkt in self._detector.push(blk):
-                try:
-                    self._rx_q.put_nowait(pkt)
-                except queue.Full:
-                    pass
+            try:
+                for pkt in self._detector.push(blk):
+                    try:
+                        self._rx_q.put_nowait(pkt)
+                    except queue.Full:
+                        pass
+            except Exception as exc:
+                print(f"[ohf-rx] Detector error (recovered): {exc}", flush=True)
+                self._detector.reset()
+
+    def is_rx_active(self) -> bool:
+        return bool(self._detector._active)
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
@@ -706,6 +719,12 @@ class SoundDeviceBackend(BaseRigBackend):
         finally:
             self.ptt.set_ptt(False)
             time.sleep(0.08)
+            # Drain any stale mic chunks captured during TX before re-arming RX
+            while True:
+                try:
+                    self._raw_rx_q.get_nowait()
+                except queue.Empty:
+                    break
             self._detector.reset()
             self._tx_active.clear()
 
@@ -815,11 +834,18 @@ class PipeWireCivBackend(BaseRigBackend):
                 self._detector.reset()
                 continue
             blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
-            for pkt in self._detector.push(blk):
-                try:
-                    self._rx_q.put_nowait(pkt)
-                except queue.Full:
-                    pass
+            try:
+                for pkt in self._detector.push(blk):
+                    try:
+                        self._rx_q.put_nowait(pkt)
+                    except queue.Full:
+                        pass
+            except Exception as exc:
+                print(f"[ohf-rx] PipeWire detector error (recovered): {exc}", flush=True)
+                self._detector.reset()
+
+    def is_rx_active(self) -> bool:
+        return bool(self._detector._active)
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:

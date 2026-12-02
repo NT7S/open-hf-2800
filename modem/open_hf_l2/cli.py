@@ -127,7 +127,7 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7)")
     p.add_argument("--min-gear", default="G0", help="Minimum ACM gear")
     p.add_argument("--max-gear", default="G7", help="Maximum ACM gear")
-    p.add_argument("--ack-timeout", type=float, default=4.0, help="ARQ/HARQ ACK timeout in seconds")
+    p.add_argument("--ack-timeout", type=float, default=6.0, help="ARQ/HARQ ACK timeout after TX completes (seconds)")
     p.add_argument("--host", default="127.0.0.1", help="Local bind host for L2 API and Winlink TNC")
     p.add_argument("--api-port", type=int, default=7350, help="Layer 2 Link API TCP port")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
@@ -197,6 +197,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         max_gear=args.max_gear,
         ack_timeout_sec=args.ack_timeout,
     )
+    engine.on_trace = lambda line: print(line, flush=True)
     rx_dir = args.rx_dir.strip() or None
     api = L2ApiServer(engine, host=args.host, port=args.api_port, rx_dir=rx_dir)
     if api.file_receiver is not None:

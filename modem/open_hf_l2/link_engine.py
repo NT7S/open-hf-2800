@@ -126,6 +126,7 @@ class OpenHFLinkEngine:
         self.on_state_change: Callable[[str, str | None], None] | None = None
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
+        self.on_trace: Callable[[str], None] | None = None
 
         self._running = False
         self._thread: threading.Thread | None = None
@@ -371,7 +372,19 @@ class OpenHFLinkEngine:
         if self.on_status_update is not None:
             self.on_status_update(self.get_status())
 
-    def _transmit_wire(self, wire_bytes: bytes, gear_id: str, seq_num: int, rv: int = 0, explicit_id: bool = False) -> None:
+    def _trace(self, msg: str) -> None:
+        if self.on_trace is not None:
+            self.on_trace(msg)
+
+    def _transmit_wire(
+        self,
+        wire_bytes: bytes,
+        gear_id: str,
+        seq_num: int,
+        rv: int = 0,
+        explicit_id: bool = False,
+        label: str = "FRAME",
+    ) -> None:
         tx_res = self.phy.encode_harq_burst(
             payload=wire_bytes,
             gear_id=gear_id,
@@ -384,6 +397,7 @@ class OpenHFLinkEngine:
         if rv > 0:
             self.harq_repairs_tx += 1
         self.id_tracker.record_tx(included_explicit_id=explicit_id)
+        self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
         self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
 
     def _pick_next_data_frame(self) -> tuple[L2Frame, str, int] | None:
@@ -443,7 +457,7 @@ class OpenHFLinkEngine:
             if ctrl_item is not None:
                 frm, g = ctrl_item
                 is_id = frm.ftype in (FrameType.ID_FRAME, FrameType.DISCONNECT, FrameType.CONNECT, FrameType.CONN_ACK)
-                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=is_id)
+                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=is_id, label=frm.ftype.name)
                 if frm.ftype == FrameType.DISCONNECT:
                     with self._lock:
                         self.state = "IDLE"
@@ -458,11 +472,15 @@ class OpenHFLinkEngine:
                     dgram_item = self._pending_dgrams_tx.pop(0)
             if dgram_item is not None:
                 frm, g = dgram_item
-                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=True)
+                self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=True, label="DGRAM")
                 continue
 
             # 5. Schedule next reliable DATA frame or retransmit/timeout active in-flight frame
-            to_tx: tuple[bytes, str, int, int, bool] | None = None
+            # Hold off TX if an incoming RF burst (e.g. peer SACK/CONN_ACK) is actively arriving!
+            if self.backend.is_rx_active():
+                continue
+
+            to_tx: tuple[bytes, str, int, int, bool, str] | None = None
             now = time.monotonic()
             with self._lock:
                 if self._in_flight is None:
@@ -489,10 +507,14 @@ class OpenHFLinkEngine:
                         inf.attempts += 1
                         inf.last_tx_time = now
                         is_id = inf.frame.ftype in (FrameType.CONNECT, FrameType.DISCONNECT, FrameType.ID_FRAME)
-                        to_tx = (inf.wire_bytes, inf.gear_id, inf.seq, inf.rv, is_id)
+                        to_tx = (inf.wire_bytes, inf.gear_id, inf.seq, inf.rv, is_id, inf.frame.ftype.name)
 
             if to_tx is not None:
                 self._transmit_wire(*to_tx)
+                # Stamp post-TX time so ack_timeout measures pure peer turnaround (not our own TX duration!)
+                with self._lock:
+                    if self._in_flight is not None and self._in_flight.seq == to_tx[2]:
+                        self._in_flight.last_tx_time = time.monotonic()
 
     def _send_sack(self, dst: CallsignAddress, ack_seq: int, ok: bool, next_rv: int, rx_res: HARQRxResult) -> None:
         rec_gear = self.acm.recommend_gear_for_snr(rx_res.est_snr_db, rx_res.evm_db)
@@ -522,6 +544,9 @@ class OpenHFLinkEngine:
             rx = self.phy.decode_harq_usb_audio(pkt.samples, fs_audio=pkt.fs_hz, mode="auto")
 
         if not rx.detected or not rx.header_ok or rx.header is None:
+            if rx.detected:
+                z = rx.sync.metric_z if rx.sync else 0.0
+                self._trace(f"[RX] Preamble Z={z:.1f} | Hdr=FAIL | CFO={rx.total_cfo_hz:+.1f}Hz SNR={rx.est_snr_db:+.1f}dB")
             return
 
         with self._lock:
@@ -535,6 +560,10 @@ class OpenHFLinkEngine:
 
         # Case A: Header decoded cleanly, but Payload CRC-32 FAILED -> Type-II IR-HARQ NACK!
         if not rx.payload_ok:
+            self._trace(
+                f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
+                f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz"
+            )
             # Only NACK frames from our connected peer (or ignore random CQ/beacons with bad CRC)
             with self._lock:
                 peer = self.peer_addr
@@ -547,6 +576,13 @@ class OpenHFLinkEngine:
             frame = unpack_l2_frame(rx.payload)
         except Exception:
             return
+        hum_s = f" Hum={rx.hum_freq_hz:.0f}Hz" if rx.hum_freq_hz > 0 else ""
+        comb_s = f" HARQ({rx.harq_rv_count}RVs)" if rx.harq_combined else ""
+        self._trace(
+            f"[RX] {frame.ftype.name} {frame.src.format()}->{frame.dst.format()} "
+            f"({rx.header.gear_id} seq={frame.seq} rv={rx.rv}{comb_s}) | "
+            f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz{hum_s}"
+        )
 
         # Filter addressing: accept frames addressed to us or broadcast CQ
         addressed_to_us = (frame.dst.callsign == self.local_addr.callsign and frame.dst.ssid == self.local_addr.ssid)
