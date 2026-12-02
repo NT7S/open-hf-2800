@@ -52,6 +52,7 @@ class InFlightFrame:
     attempts: int = 0
     last_tx_time: float = 0.0
     raw_payload_len: int = 0
+    nack_ready: bool = False
 
 
 @dataclass
@@ -498,17 +499,21 @@ class OpenHFLinkEngine:
                         self._set_in_flight(frm, gear_id=g, raw_payload_len=raw_len)
                 if self._in_flight is not None:
                     inf = self._in_flight
-                    if inf.attempts == 0 or (now - inf.last_tx_time) >= self.ack_timeout_sec:
+                    if inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= self.ack_timeout_sec:
                         if inf.attempts >= self.max_harq_attempts:
                             # Exhausted HARQ attempts: step down ACM and retry fresh RV0 at lower gear
                             new_gear = self.acm.update_from_feedback(acked=False)
                             inf.gear_id = new_gear if inf.frame.ftype == FrameType.DATA else self.control_gear
                             inf.rv = 0
                             inf.attempts = 0
+                            inf.nack_ready = False
                             # Allocate fresh seq so receiver clears stale soft buffer for old gear
                             inf.frame.seq = self._alloc_seq()
                             inf.seq = inf.frame.seq
                             inf.wire_bytes = pack_l2_frame(inf.frame)
+                        elif inf.nack_ready:
+                            # Explicit HARQ NACK already set the exact requested inf.rv (e.g. RV1)!
+                            inf.nack_ready = False
                         elif inf.attempts > 0 and inf.frame.ftype == FrameType.DATA:
                             # Timeout without SACK: advance RV on DATA frames
                             inf.rv = min(3, inf.rv + 1)
@@ -709,9 +714,9 @@ class OpenHFLinkEngine:
                             rv_used=rv_used,
                         )
                     else:
-                        # Type-II IR-HARQ repair requested! Immediately arm RV1/RV2/RV3 on next loop tick!
+                        # Type-II IR-HARQ repair requested! Immediately arm exact requested RV1/RV2/RV3!
                         inf.rv = max(1, min(3, next_rv))
-                        inf.last_tx_time = 0.0  # Transmit immediately without waiting for timeout!
+                        inf.nack_ready = True
                         if peer_snr is not None:
                             self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=inf.rv)
             if self.on_status_update is not None:

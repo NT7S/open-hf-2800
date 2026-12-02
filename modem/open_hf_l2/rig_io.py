@@ -240,9 +240,9 @@ class StreamingBurstDetector:
         seg = self._buf[scan_offset:]
         bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
 
-        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=24.0)
+        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
         if not sync.detected and (self._scan_count % self.check_narrow_every == 0) and len(seg) >= int(1.1 * self.fs_audio):
-            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=24.0)
+            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
             if sync_n.detected:
                 sync = sync_n
 
@@ -710,12 +710,16 @@ class SoundDeviceBackend(BaseRigBackend):
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
-        out = np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32)
+        # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
+        # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
+        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
+        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
+        out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
         try:
             self.ptt.set_ptt(True)
             time.sleep(self.ptt_lead_ms / 1000.0)
             self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
-            time.sleep(self.ptt_tail_ms / 1000.0)
+            time.sleep(max(self.ptt_tail_ms, 180.0) / 1000.0)
         finally:
             self.ptt.set_ptt(False)
             time.sleep(0.08)
@@ -779,7 +783,9 @@ class PipeWireCivBackend(BaseRigBackend):
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
-        scaled = np.clip(usb_audio * self.tx_gain, -0.99, 0.99)
+        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
+        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
+        scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
         pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
         try:
             self.ptt.set_ptt(True)
