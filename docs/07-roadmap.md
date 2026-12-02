@@ -13,8 +13,8 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 0** | Regulatory envelope, architecture, rationale, primers & interactive browser sandbox | **Done** | `docs/01`–`06`, `sandbox/hf_modulation_sandbox.html` |
 | **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration, Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
-| **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G6 PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
-| **Phase 3** | Live on-air prototype: real-time audio/SDR daemon, QC-LDPC + Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API & Profile 1 (Native Streams / Pat-Winlink shim) | **Planned** | Real-time modem + L2 daemon + on-air logs |
+| **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
+| **Phase 3** | Live on-air prototype: real-time audio/SDR daemon, QC-LDPC + Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API & Profile 1 (Native Streams / Pat-Winlink shim) | **Software Done; Ready for On-Air Trials** | `modem/ohf_daemon.py`, `modem/ohf_{chat,file}.py`, `modem/open_hf_l2/` |
 | **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
 
 ---
@@ -56,18 +56,19 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [x] **Self-Describing Framing & § 97.119 ID (`bench/open_hf_bench/framing.py`):** 24-byte (192-bit) rugged $\pi/2$-BPSK $R=1/3$ header carrying gear, payload length, mandatory ASCII callsign, and CRC-16, followed by Turbo-FDE QC-LDPC payload blocks with CRC-32.
 - [x] **USB-DATA Audio & Direct I/Q Loopback CLI (`bench/ohf_bench.py`):** 48 kHz mono WAV (1,500 Hz analytic Hilbert USB passband, >100 dB image rejection) and 19.2 kHz `.cf32` I/Q `tx` / `rx` / `loopback` / `analyze` / `verify-sync` commands plus 4-panel diagnostic report PNG (`diagnostics.py`).
 - [x] **Synthetic Hostile Rig Validation (`bench/tests/test_bench.py`):** Verified bit-exact CRC-32 decode across `G0`–`G6` WAV/I/Q roundtrips and hostile loopback (dual 6th-order IIR SSB filters with ~2.5 ms group-delay ripple + Class AB PA + Moderate multipath + +125 Hz CFO + +60 ppm SRO + QRN).
-- [x] **Bench Hardware Verification — First Real RF Loopback (IC-7300 → Dummy Load → IC-705 8 kHz SD WAV, 14.100 MHz `USB-D`):**
-  - Transmitted `G0` (100 bps Narrow), `G2` (1,800 bps QPSK), `G4` (5,400 bps 16-APSK), and `G6` (**9,000 bps 64-APSK R5/6**) via CI-V (`bench/ic7300_tx.py`) at zero ALC.
-  - All 4 gears blindly acquired ($Z = 119\text{–}385$), tracked real rig TCXO offset (`−12.40` to `−12.77 Hz` with warm-up drift), equalized the real IC-7300/IC-705 passband & group delay to **−19.2 to −20.9 dB EVM**, and passed **Header CRC-16 (`NT7S`) + Payload CRC-32** 100% bit-exact.
+- [x] **Bench Hardware Verification — Real RF Loopback (IC-7300 → Dummy Load → IC-705 8 kHz SD WAV, 14.100 MHz `USB-D`):**
+  - Transmitted `G0` (100 bps Narrow), `G2` (1,800 bps QPSK), `G4` (5,400 bps 16-APSK), `G6` (9,000 bps 64-APSK), and **`G7` (10,500 bps uncompressed 128-APSK $R=5/6$)** via CI-V (`bench/ic7300_tx.py`) at 40% PipeWire drive (zero ALC).
+  - Uncovered and solved real shack **120 Hz linear-PSU hum (`4.7°` PM + `1.1%` AM at −27 dBc)** via an F-test-gated blind UW-only harmonic canceller (`modem.py`), unlocking **`G7` 18/18 LDPC / 1,050 B bit-exact (`CRC-32 PASS`, −23.0 dB EVM, +26.3 dB EstSNR)**.
 - [ ] **Wideband RF IMD3 / ACPR Skirt Verification (Optional, Pending Hermes-Lite 2 / Wide SDR Capture):**
   - Measure real out-of-band IMD3 / ACPR skirts outside 2.8 kHz on a dummy-load tap at 100 W PEP Class AB vs. Hermes-Lite 2 DPD, and log mechanical relay T/R turnaround latency.
 
 ---
 
-### Phase 3 — Live On-Air Prototype & Upper-Layer Profile 1
-- [ ] **Layer 2 ARQ & Framing Engine:** Type-II IR-HARQ (rate-compatible punctured/extended QC-LDPC), CRC-aided short control/ACK bursts, closed-loop ACM gear shifting, compact callsign+SSID addressing, and mandatory **47 CFR § 97.119** station ID enforcement.
-- [ ] **Layer 2 Link API Daemon:** Local TCP/IPC boundary exposing Multiplexed Cleartext Reliable Streams (resumable byte offsets + optional public `zstd`), Best-Effort FEC Datagrams, and live `LINK_STATUS` telemetry.
-- [ ] **Profile 1 Clients (Day-1 On-Air):** Interactive keyboard chat, resumable chunked file transfer, and Pat/Winlink B2F TNC compatibility shim.
+### Phase 3 — Live On-Air Prototype & Upper-Layer Profile 1 *(Software Verified; Ready for On-Air Trials)*
+- [x] **Layer 2 ARQ & Framing Engine (`modem/open_hf_l2/`):** 5G-NR-style Extended QC-LDPC Type-II IR-HARQ (`RV0` 576b + 50%-length `RV1`/`RV2` +288b incremental parity + `RV3` Chase refresh), rugged `SACK` feedback bursts, closed-loop ACM (`G0`–`G7`) with hysteresis, compact 6-byte callsign+SSID addressing, and central **47 CFR § 97.119** periodic + EOT ID enforcement.
+- [x] **Layer 2 Link API Daemon (`modem/ohf_daemon.py`, `api_server.py`, `rig_io.py`):** Local TCP JSON-lines IPC exposing Multiplexed Priority Reliable Streams (resumable byte offsets + stdlib `zstd`), Best-Effort FEC-Only Datagrams, and live `LINK_STATUS` telemetry over pluggable PipeWire+CI-V/rigctld/VOX, UDP loopback, or simulated HF Watterson backends.
+- [x] **Profile 1 Clients (`modem/ohf_chat.py`, `modem/ohf_file.py`, `winlink_shim.py`):** Interactive keyboard-to-keyboard chat (`URGENT` Stream #1 preempting bulk transfers), resumable SHA-256 chunked file transfer (Stream #2 + `STREAM_RESUME`), and Pat/Winlink B2F dual-port TCP TNC compatibility shim (`8300`/`8301`).
+- [x] **End-to-End Verification (`modem/tests/test_phase3.py`):** Passed over modulated HF Watterson + CFO + SRO + live QSB fade (IR-HARQ repair, urgent preemption, byte-offset resume, TCP L2 API, Winlink B2F TNC shim, and live two-daemon 48 kHz UDP audio file transfer).
 - [ ] **On-Air Field Trials:** Benchmark live NVIS (80m/40m) and skywave (20m/15m/10m) goodput, turnaround efficiency, and weak-signal 500 Hz ACDS fallback.
 - [ ] **Exit criteria:** Sustained two-station on-air file/email/chat sessions across NVIS and skywave with logged SNR vs. goodput curves matching simulation within ~2–3 dB.
 

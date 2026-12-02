@@ -24,15 +24,23 @@ open-hf-2800/
 │   └── 07-roadmap.md                   # Consolidated master roadmap, phases & exit criteria
 ├── sandbox/
 │   └── hf_modulation_sandbox.html  # Interactive browser baseband DSP simulator
-└── sim/
-    ├── README.md                   # Phase 1 quantitative RF/DSP simulation suite & results
-    ├── open_hf_sim/                # Modular Python/NumPy PHY, PA, Watterson/QRN & benchmark engine
-    └── tests/                      # Unit & RF physics verification suite
-└── bench/
-    ├── README.md                   # Phase 2 bench RF loopback wiring guide & validation results
-    ├── ohf_bench.py                # CLI: 48 kHz USB-DATA WAV & .cf32 I/Q TX/RX/loopback/analyze
-    ├── open_hf_bench/              # Async ZC sync, CFO/SRO tracker, framing, Hilbert SSB audio & modem
-    └── tests/                      # Phase 2 loopback, SSB filter, CFO/SRO & sync Pd/Pfa tests
+├── sim/
+│   ├── README.md                   # Phase 1 quantitative RF/DSP simulation suite & results
+│   ├── open_hf_sim/                # Modular Python/NumPy PHY, PA, Watterson/QRN & benchmark engine
+│   └── tests/                      # Unit & RF physics verification suite
+├── bench/
+│   ├── README.md                   # Phase 2 bench RF loopback wiring guide & IC-7300 -> IC-705 results (G0-G7)
+│   ├── ohf_bench.py                # CLI: 48 kHz USB-DATA WAV & .cf32 I/Q TX/RX/loopback/analyze
+│   ├── ic7300_tx.py                # Linux PipeWire + CI-V PTT helper for IC-7300 bench bursts
+│   ├── open_hf_bench/              # Async ZC sync, CFO/SRO tracker, blind hum canceller, Hilbert SSB & modem
+│   └── tests/                      # Phase 2 loopback, SSB filter, CFO/SRO, hum & sync Pd/Pfa tests
+└── modem/
+    ├── README.md                   # Phase 3 live L2 daemon, IR-HARQ, ACM, L2 API & Profile 1 guide
+    ├── ohf_daemon.py               # Live Layer 2 modem daemon (PipeWire+CI-V/rigctld/VOX or UDP loopback)
+    ├── ohf_chat.py                 # Profile 1: Interactive HF chat (URGENT Stream #1 + CQ datagrams)
+    ├── ohf_file.py                 # Profile 1: Resumable chunked file transfer (Stream #2, CBOR + zstd + SHA-256)
+    ├── open_hf_l2/                 # Type-II IR-HARQ, ACM, §97.119 ID, L2 Link Engine, TCP API & Winlink TNC shim
+    └── tests/                      # Phase 3 end-to-end Watterson/QSB session, IR-HARQ, API & Winlink tests
 ```
 
 ## Quick Start — Interactive Sandbox

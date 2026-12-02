@@ -30,6 +30,7 @@ class BurstHeader:
     callsign: str = "NT7S"  # Mandatory 47 CFR § 97.119 Station ID
     seq_num: int = 0
     version: int = PROTOCOL_VERSION
+    rv: int = 0  # Type-II IR-HARQ redundancy version (0=initial, 1=IR1, 2=IR2, 3=Chase refresh)
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -63,7 +64,7 @@ def bits_to_bytes(bits: np.ndarray) -> bytes:
 def pack_header(hdr: BurstHeader) -> bytes:
     """Serialize BurstHeader into exact 24 bytes (192 bits) with CRC-16."""
     gear_idx = int(hdr.gear_id[1:])
-    flags = 0x01 if hdr.narrow_mode else 0x00
+    flags = (0x01 if hdr.narrow_mode else 0x00) | ((hdr.rv & 0x03) << 1)
     call_bytes = hdr.callsign.upper().encode("ascii", errors="ignore")[:10].ljust(10, b" ")
     body = struct.pack(
         _HDR_FMT_NOCRC,
@@ -98,6 +99,7 @@ def unpack_header(raw: bytes) -> tuple[BurstHeader | None, bool]:
         callsign=callsign,
         seq_num=seq,
         version=ver,
+        rv=(flags >> 1) & 0x03,
     )
     return hdr, True
 
