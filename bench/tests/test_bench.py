@@ -216,9 +216,43 @@ def test_async_weak_signal_sync() -> None:
     print(f"[PASS] test_async_weak_signal_sync (Pfa=0/20, Narrow@-12dB={det_n}/10, Wide@-8dB={det_w}/10)")
 
 
+def test_blind_uw_mains_hum_cancellation() -> None:
+    """Verify blind UW-only 120 Hz PSU hum cancellation rescues G7 (128-APSK R=5/6) and does not false-trigger."""
+    modem = BenchModem()
+    rng = np.random.default_rng(120)
+    msg = (b"DE NT7S 128-APSK MAINS HUM RESCUE TEST 73! " * 25)[:1000]
+    tx = modem.encode_burst(msg, gear_id="G7", callsign="NT7S", seq_num=7)
+
+    # 1. Clean 28 dB AWGN capture: hum canceller MUST NOT false-trigger
+    lead = np.zeros(int(0.2 * BASEBAND_FS_HZ), dtype=np.complex128)
+    tail = np.zeros(int(0.2 * BASEBAND_FS_HZ), dtype=np.complex128)
+    bb_clean = np.concatenate([lead, tx.baseband_iq, tail])
+    sigma2 = pep_noise_variance_per_sample(28.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)
+    noise = np.sqrt(sigma2 / 2.0) * (rng.standard_normal(len(bb_clean)) + 1j * rng.standard_normal(len(bb_clean)))
+    rx_clean = modem.decode_baseband(bb_clean + noise, mode="wide")
+    assert rx_clean.payload_ok and rx_clean.payload == msg
+    assert rx_clean.hum_freq_hz == 0.0, f"Unexpected hum false-trigger on clean AWGN: {rx_clean.hum_freq_hz} Hz"
+
+    # 2. Inject realistic linear 13.8V PSU 120 Hz full-wave ripple (~5.0 deg PM + 1.5% AM + 240 Hz harmonic)
+    t = np.arange(len(bb_clean), dtype=np.float64) / BASEBAND_FS_HZ
+    hum_am = 1.0 + 0.015 * np.cos(2.0 * np.pi * 120.0 * t + 0.4)
+    hum_pm = np.deg2rad(5.0) * np.cos(2.0 * np.pi * 120.0 * t + 1.1) + np.deg2rad(1.6) * np.cos(2.0 * np.pi * 240.0 * t - 0.5)
+    bb_hum = bb_clean * hum_am * np.exp(1j * hum_pm) + noise
+    rx_hum = modem.decode_baseband(bb_hum, mode="wide")
+    assert rx_hum.payload_ok and rx_hum.payload == msg, f"G7 failed under 120 Hz PSU hum (EVM={rx_hum.evm_db:.2f} dB)"
+    assert abs(rx_hum.hum_freq_hz - 60.0) < 0.3 and rx_hum.hum_gain_db > 1.5, (
+        f"Expected 60 Hz mains detection, got f0={rx_hum.hum_freq_hz} Hz (+{rx_hum.hum_gain_db:.2f} dB)"
+    )
+    print(
+        f"[PASS] test_blind_uw_mains_hum_cancellation "
+        f"(clean false-trig=0, hum f0={rx_hum.hum_freq_hz:.2f} Hz, gain=+{rx_hum.hum_gain_db:.2f} dB, EVM={rx_hum.evm_db:.2f} dB)"
+    )
+
+
 if __name__ == "__main__":
     test_framing_and_crc()
     test_wav_and_cf32_roundtrip()
     test_hostile_bench_rig_loopback()
     test_async_weak_signal_sync()
+    test_blind_uw_mains_hum_cancellation()
     print("\nALL PHASE 2 BENCH VERIFICATION TESTS PASSED.")

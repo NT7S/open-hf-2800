@@ -105,13 +105,14 @@ def render_bench_diagnostic_png(
     status = "CRC-32 PASS" if rx.payload_ok else ("HDR OK / CRC FAIL" if rx.header_ok else "SYNC FAIL")
     badge_col = "#16a34a" if rx.payload_ok else "#dc2626"
     gear_txt = f"{rx.header.gear_id} ({rx.header.callsign})" if rx.header else "N/A"
+    hum_line = f"\nHum Cancel: {rx.hum_freq_hz:.1f} Hz (+{rx.hum_gain_db:.1f} dB)" if rx.hum_freq_hz > 0.0 else ""
     info_box = (
         f"Status: {status}\n"
         f"Gear / ID: {gear_txt}\n"
         f"Total CFO: {rx.total_cfo_hz:+.2f} Hz\n"
         f"Est. SRO:  {rx.sro_ppm:+.1f} ppm\n"
         f"Est. SNR:  {rx.est_snr_db:+.1f} dB\n"
-        f"Post-EQ EVM: {rx.evm_db:.1f} dB"
+        f"Post-EQ EVM: {rx.evm_db:.1f} dB{hum_line}"
     )
     ax_con.text(
         0.03,

@@ -81,10 +81,11 @@ def cmd_rx(args: argparse.Namespace) -> int:
     else:
         raise SystemExit("Provide either --wav or --iq")
 
+    hum_str = f" | HumCancel={rx.hum_freq_hz:.1f}Hz (+{rx.hum_gain_db:.1f}dB)" if rx.hum_freq_hz > 0.0 else ""
     print(
         f"[RX] Detected={rx.detected} (Z={rx.sync.metric_z:.1f}) | HeaderOK={rx.header_ok} | "
         f"PayloadOK={rx.payload_ok} | CFO={rx.total_cfo_hz:+.2f} Hz | SRO={rx.sro_ppm:+.1f} ppm | "
-        f"SNR={rx.est_snr_db:+.1f} dB | EVM={rx.evm_db:.1f} dB"
+        f"SNR={rx.est_snr_db:+.1f} dB | EVM={rx.evm_db:.1f} dB{hum_str}"
     )
     if rx.header:
         print(f"[RX] Station ID (§97.119): {rx.header.callsign} | Gear={rx.header.gear_id} | Bytes={rx.header.payload_len}")

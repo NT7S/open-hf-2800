@@ -100,15 +100,19 @@ python3 bench/tests/test_bench.py
 
 ## 5. First Real Hardware Bench RF Loopback (IC-7300 → Dummy Load → IC-705, 14.100 MHz `USB-D`)
 
-On December 1, 2026, four bursts (`G0`, `G2`, `G4`, `G6`) were transmitted via CI-V (`bench/ic7300_tx.py`, 19200 baud, zero ALC at 5% RF power into a dummy load) from an **Icom IC-7300** (`14.100 MHz USB-D`) and recorded off-air on an **Icom IC-705** built-in **8 kHz mono microSD WAV** recorder. All four bursts were blindly acquired and decoded **100% bit-exact (`CRC-32 PASS`)**:
+On December 1, 2026, five bursts spanning **`G0` through `G7` (100 bps to 10,500 bps uncompressed)** were transmitted via CI-V (`bench/ic7300_tx.py`, 19200 baud, zero ALC at 5% RF power into a dummy load, 40% PipeWire TX drive) from an **Icom IC-7300** (`14.100 MHz USB-D`) and recorded off-air on an **Icom IC-705** built-in **8 kHz mono microSD WAV** recorder. All five gears were blindly acquired and decoded **100% bit-exact (`CRC-32 PASS`)**:
 
 | Gear | Modulation & Rate | Net PHY Rate | Sync $Z$ | Measured CFO | Measured SRO | Est. SNR | Post-EQ EVM | OBW99 (RX) | Result |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **G0** | Narrow 400 Bd $\pi/2$-BPSK $R=1/3$ | 100 bps | `385.2` | `−12.40 Hz` | `−22.2 ppm` | `+21.1 dB` | **`−14.1 dB`** | 465 Hz | **CRC-32 PASS (61 B)** |
-| **G2** | Wide 2400 Bd QPSK $R=1/2$ | 1,800 bps | `118.6` | `−12.57 Hz` | `−1.6 ppm` | `+18.8 dB` | **`−19.2 dB`** | 2,303 Hz | **CRC-32 PASS (270 B)** |
-| **G4** | Wide 2400 Bd 16-APSK $R=3/4$ | 5,400 bps | `194.2` | `−12.68 Hz` | `+7.9 ppm` | `+20.1 dB` | **`−20.8 dB`** | 2,335 Hz | **CRC-32 PASS (465 B)** |
-| **G6** | Wide 2400 Bd 64-APSK $R=5/6$ | **9,000 bps** | `214.9` | `−12.77 Hz` | `+2.2 ppm` | `+21.1 dB` | **`−20.9 dB`** | 2,335 Hz | **CRC-32 PASS (744 B)** |
+| **G0** | Narrow 400 Bd $\pi/2$-BPSK $R=1/3$ | 100 bps | `385.2` | `−12.40 Hz` | `−22.0 ppm` | `+21.1 dB` | **`−14.1 dB`** | 465 Hz | **CRC-32 PASS (61 B)** |
+| **G2** | Wide 2400 Bd QPSK $R=1/2$ | 1,800 bps | `118.6` | `−12.57 Hz` | `−0.2 ppm` | `+18.8 dB` | **`−19.2 dB`** | 2,303 Hz | **CRC-32 PASS (270 B)** |
+| **G4** | Wide 2400 Bd 16-APSK $R=3/4$ | 5,400 bps | `194.2` | `−12.68 Hz` | `+10.0 ppm` | `+24.3 dB` | **`−22.6 dB`** | 2,335 Hz | **CRC-32 PASS (465 B)** |
+| **G6** | Wide 2400 Bd 64-APSK $R=5/6$ | **9,000 bps** | `214.9` | `−12.77 Hz` | `+4.6 ppm` | `+24.9 dB` | **`−21.8 dB`** | 2,335 Hz | **CRC-32 PASS (744 B)** |
+| **G7** | Wide 2400 Bd **128-APSK $R=5/6$** | **10,500 bps** | `204.5` | `−11.18 Hz` | `+15.8 ppm` | `+26.3 dB` | **`−23.0 dB`** | 2,367 Hz | **CRC-32 PASS (1,050 B, 18/18 LDPC)** |
+
+*(A 3-step TX drive sweep on `G7` at 40% / 55% / 65% PipeWire volume also mapped the IC-7300 Class AB linear knee: `40%` → `+26.3 dB` SNR / `−23.0 dB` EVM / `18/18` LDPC PASS; `55%` → `−21.6 dB` EVM / `8/18` LDPC; `65%` → `−20.8 dB` EVM / `0/18` LDPC as low-power Class AB AM/AM+AM/PM expansion and ALC grew.)*
 
 ### Real-Hardware DSP Lessons Learned & Baked Into `modem.py`
 1. **Linear-phase DSP SSB filter pre-cursor taps:** Measuring the real IC-7300 → IC-705 CIR via the 256-symbol preamble revealed significant symmetric pre-cursor energy at `lag = -2` (−20 dB) and `lag = -1` (−6.1 dB). Expanding the blind UW CIR window to `l_pre=3, l_post=11` plus coherence-adaptive UW smoothing improved equalized EVM by **+10 to +14 dB**.
 2. **Active-burst-window QRN blanking:** Running a global-median kurtosis blanker over a capture containing several seconds of quiet background before/after a short burst treats the burst itself as a high-kurtosis impulse and clips it. Restricting `apply_qrn_blanker()` to the acquired active burst window completely eliminated burst clipping while keeping full Middleton Class A protection.
+3. **Blind UW-only 50/60 Hz mains PSU hum cancellation:** Spectral forensics on the real IC-7300 → IC-705 `G7` capture uncovered **`±120 Hz` (`−27.0 dBc`) and `±240 Hz` (`−36.0 dBc`) multiplicative full-wave rectifier hum** (`4.7°` peak PM + `1.1%` AM) that pushed outer-ring 128-APSK symbols across decision boundaries and capped raw SNR at `20.8 dB`. Because our 32-symbol ZC UWs span 13.3 ms (1.6 cycles of 120 Hz) every 53.3 ms, an F-test-gated (`F >= 8.0`, `coh >= 0.94`) blind UW-only harmonic estimator in `BenchModem._cancel_uw_mains_hum()` cancels 100/120 Hz PSU ripple with zero oracle knowledge, lifting `G7` from `0/18` to **`18/18` LDPC (`CRC-32 PASS`, 10,500 bps)** and improving `G4`/`G6` by `+1` to `+2 dB` EVM while never false-triggering on clean AWGN or fast Watterson fading.

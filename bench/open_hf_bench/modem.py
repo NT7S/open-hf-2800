@@ -82,6 +82,8 @@ class RxResult:
     ch_freqs_hz: np.ndarray  # Baseband frequency grid of estimated H(f)
     ch_H_mean: np.ndarray  # Mean estimated H(f) across payload blocks (captures SSB filter + multipath!)
     rx_spectrum: SpectralMetrics
+    hum_freq_hz: float = 0.0  # Detected mains fundamental (50 or 60 Hz) if blind UW hum cancellation fired
+    hum_gain_db: float = 0.0  # UW residual reduction (dB) from blind multiplicative hum cancellation
 
 
 def _deterministic_interleaver(n_bits: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -247,6 +249,107 @@ class BenchModem:
             papr_999_db=papr_999,
             spectrum=spec,
         )
+
+    def _cancel_uw_mains_hum(
+        self,
+        rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        baud: float,
+    ) -> tuple[np.ndarray, float, float]:
+        """Blindly detect and cancel multiplicative 50/60 Hz mains PSU hum (AM+PM ripple) using ONLY the UWs.
+
+        On real bench/shack linear 13.8 V supplies or LO/PA rails, full-wave rectifier ripple
+        (100/120 Hz + harmonics) can induce 3-5 deg PM + 1% AM sidebands (-27 dBc), which is
+        harmless to QPSK/16-APSK but pushes dense 128-APSK outer rings across decision boundaries.
+        Uses strictly the known ISI-free UW samples with an F-test gate (F >= 8.0, coh >= 0.94,
+        >= 0.8 dB UW residual reduction) so it never fires on clean AWGN or fast Watterson fading.
+        """
+        n_block = n_data + n_uw
+        if n_blocks < 4 or len(rx_syms) < n_uw + n_blocks * n_block:
+            return rx_syms, 0.0, 0.0
+
+        U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=self.ZC_ROOT)
+        n_obs, n_taps = U.shape
+        Uh = U.conj().T
+        pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
+
+        obs_list: list[np.ndarray] = []
+        t_list: list[np.ndarray] = []
+        h_arr = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_k = rx_syms[off + n_start : off + n_start + n_obs]
+            h_arr[k] = pinv_ls @ y_k
+            obs_list.append(y_k)
+            t_list.append((off + n_start + np.arange(n_obs, dtype=np.float64)) / baud)
+
+        num_c = float(np.abs(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
+        den_c = max(float(np.sum(np.abs(h_arr[:-1]) * np.abs(h_arr[1:]))), 1e-12)
+        coh = num_c / den_c
+        if coh < 0.94:
+            return rx_syms, 0.0, 0.0
+
+        y_all = np.concatenate(obs_list)
+        t_all = np.concatenate(t_list)
+        h_mean = np.mean(h_arr, axis=0)
+        yhat_all = np.tile(U @ h_mean, n_blocks + 1)
+        resid0 = y_all - yhat_all
+        y_norm = max(float(np.vdot(yhat_all, yhat_all).real), 1e-12)
+
+        # Search 60 Hz (Americas) and 50 Hz (Europe/Asia) mains fundamentals (+-0.4 Hz) via 2x full-wave line
+        best_f0 = 60.0
+        best_score = -1.0
+        for f_nom in (60.0, 50.0):
+            if 2.0 * (f_nom + 0.4) >= 0.45 * baud:
+                continue
+            for f0 in np.linspace(f_nom - 0.4, f_nom + 0.4, 33):
+                e_p = yhat_all * np.exp(+2j * np.pi * 2.0 * f0 * t_all)
+                e_m = yhat_all * np.exp(-2j * np.pi * 2.0 * f0 * t_all)
+                score = (abs(np.vdot(e_p, resid0)) ** 2 + abs(np.vdot(e_m, resid0)) ** 2) / y_norm
+                if score > best_score:
+                    best_score = score
+                    best_f0 = float(f0)
+
+        if best_score < 0.0:
+            return rx_syms, 0.0, 0.0
+
+        harm_freqs = [m * best_f0 for m in (-4, -3, -2, -1, 1, 2, 3, 4) if abs(m * best_f0) < 0.45 * baud]
+        n_h = len(harm_freqs)
+        if n_h == 0 or len(y_all) < 4 * (n_taps + n_h):
+            return rx_syms, 0.0, 0.0
+
+        # Alternating LS jointly refines static CIR and multiplicative hum harmonics on UW samples only
+        g_uw = np.ones_like(y_all)
+        c_hum = np.zeros(n_h, dtype=np.complex128)
+        for _ in range(3):
+            y_corr = (y_all / g_uw).reshape(n_blocks + 1, n_obs)
+            h_mean = pinv_ls @ np.mean(y_corr, axis=0)
+            yhat_all = np.tile(U @ h_mean, n_blocks + 1)
+            r_now = y_all - yhat_all
+            B = np.column_stack([yhat_all * np.exp(2j * np.pi * fh * t_all) for fh in harm_freqs])
+            c_hum, _, _, _ = np.linalg.lstsq(B, r_now, rcond=None)
+            g_uw = 1.0 + sum(ch * np.exp(2j * np.pi * fh * t_all) for ch, fh in zip(c_hum, harm_freqs))
+
+        p_before = float(np.sum(resid0.real ** 2 + resid0.imag ** 2))
+        r_after = y_all - g_uw * yhat_all
+        p_after = float(np.sum(r_after.real ** 2 + r_after.imag ** 2))
+        dof_den = max(len(y_all) - n_taps - n_h, 1)
+        f_stat = ((p_before - p_after) / float(n_h)) / max(p_after / float(dof_den), 1e-12)
+        gain_db = 10.0 * math.log10(max(p_before, 1e-12) / max(p_after, 1e-12))
+
+        max_mod = float(np.max(np.abs(g_uw - 1.0)))
+        if f_stat < 8.0 or gain_db < 0.8 or max_mod > 0.35:
+            return rx_syms, 0.0, 0.0
+
+        t_full = np.arange(len(rx_syms), dtype=np.float64) / baud
+        g_full = np.ones(len(rx_syms), dtype=np.complex128)
+        for ch, fh in zip(c_hum, harm_freqs):
+            g_full += ch * np.exp(2j * np.pi * fh * t_full)
+        return rx_syms / g_full, best_f0, gain_db
 
     def _equalize_and_decode_blocks(
         self,
@@ -578,15 +681,25 @@ class BenchModem:
             mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
             start_final = pay_origin
 
-        # 7. Extract payload block symbols (starting at leading UW of payload = block offset hdr_blk * n_block)
+        # 7. Extract full burst symbol stream (header + payload UWs) so blind UW-only mains-hum
+        # cancellation uses all available UWs, then slice payload blocks starting at hdr_blk * n_block.
         gear = self.gears[hdr.gear_id]
         ldpc_pay = get_ldpc_code(gear.code_rate)
         n_cw_pay = max(1, int(math.ceil(((hdr.payload_len + 4) * 8) / float(ldpc_pay.k_bits))))
         total_coded_bits = n_cw_pay * ldpc_pay.n_bits
 
-        pay_start_samp = start_final + float(hdr_blk * n_block * sps)
-        n_pay_syms = n_uw + hdr.n_payload_blocks * n_block
-        pay_rx_syms = _sample_symbols_fractional(mf_final, pay_start_samp, n_pay_syms, sps)
+        n_all_syms = n_uw + n_total_blocks * n_block
+        all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
+        all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
+            rx_syms=all_rx_syms,
+            n_blocks=n_total_blocks,
+            n_data=n_data,
+            n_uw=n_uw,
+            l_pre=l_pre,
+            l_post=l_post,
+            baud=baud,
+        )
+        pay_rx_syms = all_rx_syms[hdr_blk * n_block :]
 
         pay_info_bits, eq_syms, H_pay, _, est_snr_db, evm_db = self._equalize_and_decode_blocks(
             rx_syms=pay_rx_syms,
@@ -626,6 +739,8 @@ class BenchModem:
             ch_freqs_hz=ch_freqs,
             ch_H_mean=ch_H_mean,
             rx_spectrum=rx_spec,
+            hum_freq_hz=hum_freq_hz,
+            hum_gain_db=hum_gain_db,
         )
 
     def decode_usb_audio(
