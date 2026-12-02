@@ -1,0 +1,47 @@
+name: Deploy Interactive Sandbox to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "sandbox/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage Pages site
+        run: |
+          mkdir -p _site/sandbox
+          cp sandbox/hf_modulation_sandbox.html _site/index.html
+          cp sandbox/hf_modulation_sandbox.html _site/sandbox/hf_modulation_sandbox.html
+          touch _site/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

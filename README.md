@@ -48,7 +48,7 @@ open-hf-2800/
 
 ## Quick Start — Interactive Sandbox
 
-Open [`sandbox/hf_modulation_sandbox.html`](sandbox/hf_modulation_sandbox.html) directly in any modern browser to experiment with:
+Try the live browser demo at **[nt7s.github.io/open-hf-2800](https://nt7s.github.io/open-hf-2800/)** (or open [`sandbox/hf_modulation_sandbox.html`](sandbox/hf_modulation_sandbox.html) locally) to experiment with:
 - Real-time RF spectrum vs. the **2.8 kHz Part 97 mask** and **−43 dBc** spurious threshold
 - Head-to-head **UW-SC-FDE (APSK)** vs. **W-OFDM (QAM)** through the same 100 W Class AB PA
 - Live **Watterson multipath/Doppler** fading notches, **lightning QRN** crashes, **Turbo-FDE** equalization, and **Auto-Gearbox** graceful fallback
