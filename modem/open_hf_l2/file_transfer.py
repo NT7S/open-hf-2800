@@ -38,7 +38,10 @@ def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None
         return None
     if len(buf) < 4 + meta_len:
         return None
-    meta = cbor_loads(bytes(buf[4 : 4 + meta_len]))
+    try:
+        meta = cbor_loads(bytes(buf[4 : 4 + meta_len]))
+    except Exception:
+        return None
     if not isinstance(meta, dict) or "name" not in meta or "size" not in meta or "sha256" not in meta:
         return None
     return str(meta["name"]), int(meta["size"]), str(meta["sha256"]), 4 + meta_len
@@ -70,6 +73,10 @@ class AutoFileReceiver:
 
         self._buf = bytearray(self.part_path.read_bytes()) if self.part_path.exists() else bytearray()
         self._hdr: tuple[str, int, str, int] | None = peek_file_header(self._buf) if self._buf else None
+        if self._buf and self._hdr is None and len(self._buf) >= 256:
+            # Discard corrupt/incompatible stale `.part` file instead of poisoning future transfers!
+            self._buf.clear()
+            self.part_path.unlink(missing_ok=True)
         self._announced_start: bool = False
         self.completed_files: list[dict[str, Any]] = []
 

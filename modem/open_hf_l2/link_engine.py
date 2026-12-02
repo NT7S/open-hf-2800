@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import threading
 import time
 from typing import Any, Callable
+import numpy as np
 
 from .acm import ACMController, GEAR_LADDER
 from .callsign import CallsignAddress, StationIDTracker
@@ -439,6 +440,13 @@ class OpenHFLinkEngine:
 
     def _run_loop(self) -> None:
         while self._running:
+            try:
+                self._run_tick()
+            except Exception as exc:
+                self._trace(f"[ERR] L2 loop exception (recovered): {exc}")
+                time.sleep(0.05)
+
+    def _run_tick(self) -> None:
             # 1. Process any incoming RF bursts first (half-duplex courtesy + fast SACK handling)
             pkt = self.backend.receive(timeout_sec=0.05)
             if pkt is not None:
@@ -463,7 +471,7 @@ class OpenHFLinkEngine:
                         self.state = "IDLE"
                         self.peer_addr = None
                         self._emit_state()
-                continue
+                return
 
             # 4. Drain best-effort FEC-only datagrams (when no ARQ frame is actively waiting)
             dgram_item: tuple[L2Frame, str] | None = None
@@ -473,12 +481,12 @@ class OpenHFLinkEngine:
             if dgram_item is not None:
                 frm, g = dgram_item
                 self._transmit_wire(pack_l2_frame(frm), gear_id=g, seq_num=frm.seq, rv=0, explicit_id=True, label="DGRAM")
-                continue
+                return
 
             # 5. Schedule next reliable DATA frame or retransmit/timeout active in-flight frame
             # Hold off TX if an incoming RF burst (e.g. peer SACK/CONN_ACK) is actively arriving!
             if self.backend.is_rx_active():
-                continue
+                return
 
             to_tx: tuple[bytes, str, int, int, bool, str] | None = None
             now = time.monotonic()
@@ -540,13 +548,15 @@ class OpenHFLinkEngine:
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:
         if pkt.is_baseband:
             rx = self.phy.decode_harq_baseband(pkt.samples, mode="auto")
+            rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
         else:
             rx = self.phy.decode_harq_usb_audio(pkt.samples, fs_audio=pkt.fs_hz, mode="auto")
+            rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
 
         if not rx.detected or not rx.header_ok or rx.header is None:
             if rx.detected:
                 z = rx.sync.metric_z if rx.sync else 0.0
-                self._trace(f"[RX] Preamble Z={z:.1f} | Hdr=FAIL | CFO={rx.total_cfo_hz:+.1f}Hz SNR={rx.est_snr_db:+.1f}dB")
+                self._trace(f"[RX] Preamble Z={z:.1f} | Hdr=FAIL | CFO={rx.total_cfo_hz:+.1f}Hz SNR={rx.est_snr_db:+.1f}dB peak={rx_peak:.3f}")
             return
 
         with self._lock:
@@ -562,7 +572,7 @@ class OpenHFLinkEngine:
         if not rx.payload_ok:
             self._trace(
                 f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
-                f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz"
+                f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
             )
             # Only NACK frames from our connected peer (or ignore random CQ/beacons with bad CRC)
             with self._lock:
@@ -581,7 +591,7 @@ class OpenHFLinkEngine:
         self._trace(
             f"[RX] {frame.ftype.name} {frame.src.format()}->{frame.dst.format()} "
             f"({rx.header.gear_id} seq={frame.seq} rv={rx.rv}{comb_s}) | "
-            f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz{hum_s}"
+            f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}{hum_s}"
         )
 
         # Filter addressing: accept frames addressed to us or broadcast CQ

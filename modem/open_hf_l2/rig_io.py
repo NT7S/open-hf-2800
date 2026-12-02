@@ -240,9 +240,9 @@ class StreamingBurstDetector:
         seg = self._buf[scan_offset:]
         bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
 
-        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz)
+        sync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=24.0)
         if not sync.detected and (self._scan_count % self.check_narrow_every == 0) and len(seg) >= int(1.1 * self.fs_audio):
-            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz)
+            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=24.0)
             if sync_n.detected:
                 sync = sync_n
 
@@ -660,7 +660,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
         self._tx_active = threading.Event()
         self._closed = False
-        self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=64)
+        self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
         self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
 
