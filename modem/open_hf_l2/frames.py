@@ -54,6 +54,27 @@ class FrameType(IntEnum):
     DISCONNECT = 0x08
 
 
+class StreamID(IntEnum):
+    """Canonical 1-byte Well-Known Layer 2 Application Port Registry (0..255).
+
+    0..127   : Standard open-hf-2800 profiles / station personae
+    128..254 : User-defined / experimental application sandbox
+    255      : Extended service escape (reserved for future sub-protocol dispatch)
+    """
+
+    RAW_CQ = 0        # Raw unformatted CQ / general broadcast DGRAM
+    CHAT = 1          # Interactive 1-to-1 DM (URGENT DATA) or Group/IRC talkgroup (DGRAM)
+    FILE = 2          # Resumable chunked file transfer (CBOR header + SHA-256)
+    BBS = 3           # Remote BBS / file-request RPC (LIST, GET, MAILBOX)
+    IMAGE = 4         # Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV)
+    WINLINK = 5       # Pat / Winlink B2F TNC bridge (WinlinkTncShim)
+    VOICE = 6         # Low-latency Digital Voice frames (Codec2 / FreeDV over DGRAM)
+    TELEMETRY = 7     # Compact CBOR heartbeats, APRS, Maidenhead grid & SNR beacons
+    IP_GATEWAY = 8    # Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (ohf-ipd)
+    DTN = 9           # Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward)
+    EXTENDED = 255    # Reserved escape for future extended service multiplexing
+
+
 # L2 flags bitfield:
 #   bits 0..1: compression algorithm (0=none, 1=zstd, 2=zlib)
 #   bit  2:    FIN / end-of-stream

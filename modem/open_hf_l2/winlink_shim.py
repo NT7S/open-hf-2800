@@ -15,13 +15,14 @@ import socket
 import threading
 
 from .acm import GEAR_INDEX
+from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 
 
 class WinlinkTncShim:
-    """Dual-port TCP TNC bridge (Control + Raw B2F Data) riding on OpenHFLinkEngine Stream #1."""
+    """Dual-port TCP TNC bridge (Control + Raw B2F Data) riding on OpenHFLinkEngine Stream #5 (WINLINK)."""
 
-    STREAM_ID = 1
+    STREAM_ID = int(StreamID.WINLINK)
 
     def __init__(
         self,
@@ -31,6 +32,8 @@ class WinlinkTncShim:
         data_port: int = 8301,
     ) -> None:
         self.engine = engine
+        if "winlink" not in self.engine.capabilities:
+            self.engine.capabilities.append("winlink")
         self.host = host
         self.ctrl_port = int(ctrl_port)
         self.data_port = int(data_port)

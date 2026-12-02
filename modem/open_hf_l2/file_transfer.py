@@ -16,9 +16,10 @@ import struct
 from typing import Any, Callable
 
 from .cbor_codec import cbor_dumps, cbor_loads
+from .frames import StreamID
 
 
-FILE_STREAM_ID = 2
+FILE_STREAM_ID = int(StreamID.FILE)
 
 
 def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:

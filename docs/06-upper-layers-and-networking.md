@@ -78,6 +78,25 @@ Rather than hard-wiring `open-hf-2800` to one upper-layer protocol (either IP-on
 - Layer 2 headers carry compact **compressed callsign + SSID addressing** (similar to AX.25/APRS/FT8 packing, ~6–8 bytes instead of 32-byte IPv6 addresses).
 - **§ 97.119 Station ID** is enforced centrally at Layer 2 (periodic cleartext ASCII/CW ID frame every ≤10 minutes and at end of transmission), guaranteeing regulatory compliance regardless of which upper-layer profile is running.
 
+### Canonical 1-Byte `stream_id` Well-Known Application Registry (`0..255`)
+Every Layer 2 frame carries a **1-byte `stream_id`** (`0..255`), functioning like TCP/UDP port numbers over a single HF link without wasting header bytes on every packet. Stations also advertise their active service personae via `"caps"` in `CONNECT` / `CONN_ACK`.
+
+| `stream_id` | Constant (`StreamID`) | Application / Persona | Transport Mode |
+| :---: | :--- | :--- | :--- |
+| `0` | `RAW_CQ` | Raw unformatted CQ / general broadcast `DGRAM` | Broadcast FEC |
+| `1` | `CHAT` | Interactive 1-to-1 DM (`URGENT` `DATA`) or Group/IRC talkgroup (`DGRAM`) | Urgent Reliable / Broadcast |
+| `2` | `FILE` | Resumable chunked file transfer (CBOR header + SHA-256) | Bulk Reliable |
+| `3` | `BBS` | Remote BBS / file-request RPC (`LIST`, `GET`, `MAILBOX`) | Reliable CBOR |
+| `4` | `IMAGE` | Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV) | Bulk Reliable / Broadcast |
+| `5` | `WINLINK` | Pat / Winlink B2F TNC compatibility bridge (`WinlinkTncShim`) | Bulk Reliable |
+| `6` | `VOICE` | Low-latency Digital Voice frames (Codec2 / FreeDV) | Low-Latency `DGRAM` |
+| `7` | `TELEMETRY` | Compact CBOR heartbeats, APRS, Maidenhead grid & SNR beacons | Broadcast `DGRAM` |
+| `8` | `IP_GATEWAY` | Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (`ohf-ipd`) | Reliable / `DGRAM` |
+| `9` | `DTN` | Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward bundles) | Bulk Reliable |
+| `10 – 127` | *(Reserved)* | Future standard `open-hf-2800` profiles | — |
+| `128 – 254` | *(Experimental)* | Open user-defined / experimental application sandbox | Any |
+| `255` | `EXTENDED` | Reserved escape for future sub-protocol / extended service dispatch | Any |
+
 ---
 
 ## 3. The Three Upper-Layer Profiles

@@ -5,6 +5,7 @@ from .cbor_codec import cbor_dumps, cbor_loads, compress_payload, decompress_pay
 from .frames import (
     FrameType,
     L2Frame,
+    StreamID,
     pack_l2_frame,
     unpack_l2_frame,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "decompress_payload",
     "FrameType",
     "L2Frame",
+    "StreamID",
     "pack_l2_frame",
     "unpack_l2_frame",
 ]

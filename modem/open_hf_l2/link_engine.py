@@ -91,11 +91,14 @@ class OpenHFLinkEngine:
         id_interval_sec: float = 540.0,
         phy: HARQPhyModem | None = None,
         logger: FieldTrialLogger | None = None,
+        capabilities: list[str] | None = None,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.backend = backend
         self.phy = phy or HARQPhyModem()
         self.logger = logger
+        self.capabilities: list[str] = list(capabilities) if capabilities is not None else ["chat", "file"]
+        self.peer_capabilities: list[str] = []
         self.acm = ACMController(initial_gear=initial_gear, min_gear=min_gear, max_gear=max_gear)
         self.control_gear = control_gear
         self.ack_timeout_sec = float(ack_timeout_sec)
@@ -180,6 +183,7 @@ class OpenHFLinkEngine:
                     "gear": self.acm.current_gear.gear_id,
                     "proto": "ohf2800-l2-v3",
                     "comp": supported_comp_names(),
+                    "caps": list(self.capabilities),
                 },
             )
             self._set_in_flight(frame, gear_id=self.control_gear)
@@ -338,6 +342,8 @@ class OpenHFLinkEngine:
                 "bytes_tx_wire": self.bytes_tx_wire,
                 "stream_tx_acked": {str(sid): s.tx_acked_offset for sid, s in self._streams.items()},
                 "stream_tx_queued": {str(sid): len(s.tx_buf) for sid, s in self._streams.items()},
+                "capabilities": list(self.capabilities),
+                "peer_capabilities": list(self.peer_capabilities),
                 "id_count": self.id_tracker.id_count,
                 "id_due_in_sec": round(self.id_tracker.seconds_until_id_due(), 1),
             }
@@ -737,6 +743,8 @@ class OpenHFLinkEngine:
                 self._rx_delivered_seqs.clear()
                 peer_comp = frame.meta.get("comp", ["zlib"])
                 self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
+                p_caps = frame.meta.get("caps", [])
+                self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
                 rec_gear = self.acm.recommend_gear_for_snr(rx.est_snr_db, rx.evm_db)
                 self.acm.update_from_feedback(rx_snr_db=rx.est_snr_db, rx_evm_db=rx.evm_db, acked=True, rv_used=0)
                 reply = L2Frame(
@@ -751,6 +759,7 @@ class OpenHFLinkEngine:
                         "evm": round(float(rx.evm_db), 2),
                         "rec_gear": rec_gear,
                         "comp": supported_comp_names(),
+                        "caps": list(self.capabilities),
                     },
                 )
                 self._pending_control_tx.append((reply, self.control_gear))
@@ -764,6 +773,8 @@ class OpenHFLinkEngine:
                     self.state = "CONNECTED"
                     peer_comp = frame.meta.get("comp", ["zlib"])
                     self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
+                    p_caps = frame.meta.get("caps", [])
+                    self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
                     self.acm.update_from_feedback(
                         rx_snr_db=frame.meta.get("snr"),
                         rx_evm_db=frame.meta.get("evm"),

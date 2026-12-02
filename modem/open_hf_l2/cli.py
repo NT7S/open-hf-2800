@@ -21,6 +21,7 @@ from .file_transfer import (
     pack_file_stream_payload,
     unpack_file_stream_payload,
 )
+from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .telemetry import FieldTrialLogger
@@ -40,7 +41,7 @@ from .rig_io import (
 from .winlink_shim import WinlinkTncShim
 
 
-CHAT_STREAM_ID = 1
+CHAT_STREAM_ID = int(StreamID.CHAT)
 
 __all__ = [
     "cli_daemon",

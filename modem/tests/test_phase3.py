@@ -341,9 +341,11 @@ def test_l2_api_and_winlink_tnc_shim() -> None:
             rx_b2f += data_b.recv(1024)
         assert rx_b2f == b2f_msg, f"Winlink B2F payload mismatch: {rx_b2f!r}"
 
-        # Verify L2 API client also observed live status telemetry
+        # Verify L2 API client also observed live status telemetry & Winlink capability discovery on Stream #5
         st1 = cli_a.get_status()
         assert st1["state"] == "CONNECTED" and st1["peer"] == "W7AW"
+        assert "winlink" in st1["capabilities"] and "winlink" in st1["peer_capabilities"]
+        assert tnc_a.STREAM_ID == 5 and tnc_b.STREAM_ID == 5
 
         ctrl_a.sendall(b"DISCONNECT\r")
         assert _wait_until(lambda: eng_a.state == "IDLE", timeout_sec=8.0)
