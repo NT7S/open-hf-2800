@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import socket
 import sys
@@ -28,6 +29,7 @@ from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame, unp
 from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
 from open_hf_l2.rig_io import BasePttDriver, HFChannelConditions, PttWatchdog, SimHFChannelHub, StreamingBurstDetector  # noqa: E402
+from open_hf_l2.telemetry import FieldTrialLogger  # noqa: E402
 from open_hf_l2.winlink_shim import WinlinkTncShim  # noqa: E402
 from open_hf_l2.cli import pack_file_stream_payload, unpack_file_stream_payload  # noqa: E402
 
@@ -505,6 +507,44 @@ def test_ptt_watchdog_dead_peer_and_compact_sack() -> None:
     )
 
 
+def test_field_trial_logger_and_wav_cap() -> None:
+    """Verify UTC JSONL telemetry logging, failed-burst WAV capture, and max-WAV cap."""
+    with tempfile.TemporaryDirectory() as td:
+        log_dir = Path(td) / "logs"
+        logger = FieldTrialLogger(log_dir, callsign="NT7S-1", save_failed_wavs=True, max_failed_wavs=2)
+        try:
+            logger.log_startup(backend="sounddevice", ptt="civ", tx_gain=0.4)
+            # Save 3 failed 48 kHz bursts -> cap must keep exactly 2 WAV files!
+            dummy_audio = np.linspace(-0.2, 0.2, 4800, dtype=np.float64)
+            p1 = logger.maybe_save_failed_wav(dummy_audio, 48000.0, False, "crcfail", "G4", 1)
+            p2 = logger.maybe_save_failed_wav(dummy_audio, 48000.0, False, "hdrfail", "UNK", 0)
+            p3 = logger.maybe_save_failed_wav(dummy_audio, 48000.0, False, "crcfail", "G6", 2)
+            assert p1 is not None and Path(p1).exists()
+            assert p2 is not None and Path(p2).exists()
+            assert p3 is None, "Failed-WAV cap should prevent saving past max_failed_wavs"
+
+            # Wire logger into a brief live SimHFChannelHub exchange and verify TX/RX JSONL lines
+            hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=20.0), seed=33)
+            eng_a = OpenHFLinkEngine("NT7S-1", hub.register("NT7S-1"), initial_gear="G2", logger=logger)
+            eng_b = OpenHFLinkEngine("NT7S-2", hub.register("NT7S-2"), initial_gear="G2")
+            eng_a.start()
+            eng_b.start()
+            try:
+                eng_a.connect("NT7S-2")
+                assert _wait_until(lambda: eng_a.state == "CONNECTED", timeout_sec=10.0)
+            finally:
+                eng_a.stop()
+                eng_b.stop()
+        finally:
+            logger.close()
+
+        lines = [json.loads(ln) for ln in logger.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        kinds = [r["kind"] for r in lines]
+        assert "startup" in kinds and "tx" in kinds and "rx" in kinds
+        assert all(r["ts_utc"].endswith("Z") for r in lines)
+        print(f"[PASS] test_field_trial_logger_and_wav_cap ({len(lines)} JSONL events, wav_cap=2/3 enforced)")
+
+
 if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
@@ -514,4 +554,5 @@ if __name__ == "__main__":
     test_l2_api_and_winlink_tnc_shim()
     test_auto_inbox_back_to_back_files_and_events()
     test_ptt_watchdog_dead_peer_and_compact_sack()
+    test_field_trial_logger_and_wav_cap()
     print("\nALL PHASE 3 LAYER 2 & PROFILE 1 VERIFICATION TESTS PASSED.")

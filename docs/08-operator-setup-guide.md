@@ -205,3 +205,28 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | **Windows `Access Denied` on `COMx`** | Another app (WSJT-X, logger) holds the serial port | Use `--ptt flrig` or `--ptt rigctld` so multiple apps can share CAT/PTT cleanly. |
 | **Linux: Rig audio input missing in sound panel / `--list-audio`** | PipeWire / WirePlumber defaulted the Icom USB Audio CODEC to Output-Only | Run `pactl list cards` to find the card name, then switch to duplex: `pactl set-card-profile <CARD> output:analog-stereo+input:analog-stereo`. |
 | **Linux: `Permission denied` on `/dev/ttyACM0` or `/dev/ttyUSB0`** | User not in serial port group (`dialout` on Ubuntu/Debian, `uucp` on Arch) | Permanent: `sudo usermod -aG dialout $USER` (or `uucp`) and re-login / `newgrp`. Temporary for one session: `sudo chmod 666 /dev/ttyACM0`. |
+
+---
+
+## 8. Field-Trial Logging & Troubleshooting Diagnostics (Recommended for Beta Testers)
+
+Every `ohf-daemon` startup automatically runs a **0.5-second live RX audio check** and prints:
+- `RX Audio Check: peak=0.042 rms=0.009 (OK — live audio detected)` — good to go!
+- `WARNING: RX audio appears SILENT` — check rig USB AF Output, Linux PipeWire duplex profile, or `--audio-in` index.
+- `WARNING: RX audio CLIPPING` — lower rig USB AF output or OS capture volume until `peak` sits around `0.05 – 0.40`.
+
+### Enabling Structured Field-Trial Logs & Failed-Burst WAV Capture
+When testing on the air or trying a new transceiver/OS, add **`--log-dir ./ohf_logs --save-failed-wavs`** to your `ohf-daemon` command:
+
+```bash
+ohf-daemon --callsign NT7S --backend sounddevice \
+  --audio-in "USB Audio" --audio-out "USB Audio" \
+  --ptt flrig --tx-gain 0.45 \
+  --log-dir ./ohf_logs --save-failed-wavs
+```
+
+What gets saved inside `./ohf_logs/` (contains **no passwords or secrets**):
+1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording OS/Python/rig config, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, PortAudio overflows, watchdog events, and file SHA-256 outcomes.
+2. **`failed_bursts/*.wav`** *(when `--save-failed-wavs` is set, capped at 20 WAVs per session so disk usage stays tiny)* — Whenever a real preamble triggers (`Z ≥ 28`) and either the header or payload CRC fails, saves that ~1–2 s 48 kHz mono WAV snippet so we can run offline RF forensics (`ohf_bench.py`) on the exact waveform!
+
+**Reporting an issue or sharing an on-air field trial:** Simply attach the session `.jsonl` file (plus 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) along with your rig model, band, and power level!

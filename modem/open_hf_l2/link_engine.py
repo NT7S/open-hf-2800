@@ -25,6 +25,7 @@ from .cbor_codec import COMP_NONE, compress_payload, decompress_payload, has_zst
 from .frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame
 from .phy_bridge import HARQPhyModem, HARQRxResult
 from .rig_io import BaseRigBackend, RxBurstPacket
+from .telemetry import FieldTrialLogger
 
 
 @dataclass
@@ -89,10 +90,12 @@ class OpenHFLinkEngine:
         max_link_timeouts: int = 3,
         id_interval_sec: float = 540.0,
         phy: HARQPhyModem | None = None,
+        logger: FieldTrialLogger | None = None,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.backend = backend
         self.phy = phy or HARQPhyModem()
+        self.logger = logger
         self.acm = ACMController(initial_gear=initial_gear, min_gear=min_gear, max_gear=max_gear)
         self.control_gear = control_gear
         self.ack_timeout_sec = float(ack_timeout_sec)
@@ -404,6 +407,18 @@ class OpenHFLinkEngine:
             self.harq_repairs_tx += 1
         self.id_tracker.record_tx(included_explicit_id=explicit_id)
         self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
+        if self.logger is not None:
+            self.logger.log_event(
+                "tx",
+                ftype=label,
+                seq=seq_num,
+                gear=gear_id,
+                rv=rv,
+                wire_bytes=len(wire_bytes),
+                dur_sec=round(tx_res.duration_sec, 3),
+                obw99_hz=round(tx_res.spectrum.obw_99_hz, 1),
+                papr_db=round(tx_res.papr_999_db, 2),
+            )
         self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
 
     def _pick_next_data_frame(self) -> tuple[L2Frame, str, int] | None:
@@ -512,6 +527,12 @@ class OpenHFLinkEngine:
                                 self._trace(
                                     f"[WATCHDOG] Peer {peer_s} unresponsive after {self._consecutive_link_timeouts} cycles — auto-disconnecting to IDLE"
                                 )
+                                if self.logger is not None:
+                                    self.logger.log_event(
+                                        "dead_peer_timeout",
+                                        peer=peer_s,
+                                        cycles=self._consecutive_link_timeouts,
+                                    )
                                 self._in_flight = None
                                 self._consecutive_link_timeouts = 0
                                 for st_q in self._streams.values():
@@ -579,14 +600,30 @@ class OpenHFLinkEngine:
         if pkt.is_baseband:
             rx = self.phy.decode_harq_baseband(pkt.samples, mode="auto")
             rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
+            rx_rms = float(np.sqrt(np.mean(np.abs(pkt.samples) ** 2))) if len(pkt.samples) else 0.0
         else:
             rx = self.phy.decode_harq_usb_audio(pkt.samples, fs_audio=pkt.fs_hz, mode="auto")
             rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
+            rx_rms = float(np.sqrt(np.mean(pkt.samples ** 2))) if len(pkt.samples) else 0.0
 
         if not rx.detected or not rx.header_ok or rx.header is None:
             if rx.detected:
                 z = rx.sync.metric_z if rx.sync else 0.0
                 self._trace(f"[RX] Preamble Z={z:.1f} | Hdr=FAIL | CFO={rx.total_cfo_hz:+.1f}Hz SNR={rx.est_snr_db:+.1f}dB peak={rx_peak:.3f}")
+                if self.logger is not None:
+                    wav_p = self.logger.maybe_save_failed_wav(pkt.samples, pkt.fs_hz, pkt.is_baseband, reason="hdrfail")
+                    self.logger.log_event(
+                        "rx",
+                        detected=True,
+                        hdr_ok=False,
+                        pay_ok=False,
+                        z=round(z, 1),
+                        cfo_hz=round(rx.total_cfo_hz, 2),
+                        snr_db=round(rx.est_snr_db, 2),
+                        rx_peak=round(rx_peak, 4),
+                        rx_rms=round(rx_rms, 4),
+                        saved_wav=wav_p,
+                    )
             return
 
         with self._lock:
@@ -604,6 +641,30 @@ class OpenHFLinkEngine:
                 f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
                 f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
             )
+            if self.logger is not None:
+                wav_p = self.logger.maybe_save_failed_wav(
+                    pkt.samples, pkt.fs_hz, pkt.is_baseband, reason=f"crcfail_rv{rx.rv}", gear_id=rx.header.gear_id, seq=rx.header.seq_num
+                )
+                self.logger.log_event(
+                    "rx",
+                    detected=True,
+                    hdr_ok=True,
+                    pay_ok=False,
+                    src=rx.header.callsign,
+                    gear=rx.header.gear_id,
+                    seq=rx.header.seq_num,
+                    rv=rx.rv,
+                    next_rv=rx.next_rv_needed,
+                    snr_db=round(rx.est_snr_db, 2),
+                    evm_db=round(rx.evm_db, 2),
+                    cfo_hz=round(rx.total_cfo_hz, 2),
+                    sro_ppm=round(rx.sro_ppm, 1),
+                    hum_hz=round(rx.hum_freq_hz, 2),
+                    hum_gain_db=round(rx.hum_gain_db, 2),
+                    rx_peak=round(rx_peak, 4),
+                    rx_rms=round(rx_rms, 4),
+                    saved_wav=wav_p,
+                )
             # Only NACK frames from our connected peer (or ignore random CQ/beacons with bad CRC)
             with self._lock:
                 peer = self.peer_addr
@@ -623,6 +684,29 @@ class OpenHFLinkEngine:
             f"({rx.header.gear_id} seq={frame.seq} rv={rx.rv}{comb_s}) | "
             f"SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}{hum_s}"
         )
+        if self.logger is not None:
+            self.logger.log_event(
+                "rx",
+                detected=True,
+                hdr_ok=True,
+                pay_ok=True,
+                ftype=frame.ftype.name,
+                src=frame.src.format(),
+                dst=frame.dst.format(),
+                gear=rx.header.gear_id,
+                seq=frame.seq,
+                rv=rx.rv,
+                harq_rvs=rx.harq_rv_count,
+                payload_bytes=len(rx.payload),
+                snr_db=round(rx.est_snr_db, 2),
+                evm_db=round(rx.evm_db, 2),
+                cfo_hz=round(rx.total_cfo_hz, 2),
+                sro_ppm=round(rx.sro_ppm, 1),
+                hum_hz=round(rx.hum_freq_hz, 2),
+                hum_gain_db=round(rx.hum_gain_db, 2),
+                rx_peak=round(rx_peak, 4),
+                rx_rms=round(rx_rms, 4),
+            )
 
         # Filter addressing: accept frames addressed to us or broadcast CQ
         addressed_to_us = (frame.dst.callsign == self.local_addr.callsign and frame.dst.ssid == self.local_addr.ssid)

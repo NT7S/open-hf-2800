@@ -23,6 +23,7 @@ from .file_transfer import (
 )
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
+from .telemetry import FieldTrialLogger
 from .rig_io import (
     BasePttDriver,
     BaseRigBackend,
@@ -126,6 +127,16 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         default="./ohf_inbox",
         help="Always-on auto-receive inbox folder for incoming Stream #2 files (pass '' to disable)",
     )
+    p.add_argument(
+        "--log-dir",
+        default="",
+        help="Directory for structured UTC JSONL field-trial logs (e.g. ./ohf_logs)",
+    )
+    p.add_argument(
+        "--save-failed-wavs",
+        action="store_true",
+        help="Save up to 20 failed 48 kHz burst WAVs (Hdr=FAIL / CRC_FAIL) into <log-dir>/failed_bursts/ for RF forensics",
+    )
     p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7)")
     p.add_argument("--min-gear", default="G0", help="Minimum ACM gear")
     p.add_argument("--max-gear", default="G7", help="Maximum ACM gear")
@@ -193,6 +204,53 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         finally:
             backend.close()
 
+    log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
+    logger: FieldTrialLogger | None = (
+        FieldTrialLogger(log_dir_str, callsign=args.callsign, save_failed_wavs=args.save_failed_wavs)
+        if log_dir_str
+        else None
+    )
+    if logger is not None:
+        logger.log_startup(
+            backend=args.backend,
+            ptt=args.ptt,
+            audio_in=args.audio_in or args.source,
+            audio_out=args.audio_out or args.sink,
+            tx_gain=args.tx_gain,
+            initial_gear=args.initial_gear,
+            min_gear=args.min_gear,
+            max_gear=args.max_gear,
+            ack_timeout=args.ack_timeout,
+            tx_timeout=args.tx_timeout,
+            save_failed_wavs=args.save_failed_wavs,
+        )
+        if isinstance(backend, SoundDeviceBackend):
+            backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
+
+    # 0.5-second live RX audio health check on startup (immediately catches silent/muted/clipping rigs!)
+    rx_probe = backend.probe_rx_level(0.5)
+    if rx_probe is not None:
+        pk, rm = rx_probe
+        if pk < 0.0002:
+            print(
+                f"[ohf-daemon] WARNING: RX audio appears SILENT (peak={pk:.4f}, rms={rm:.4f})! "
+                "Check rig USB AF Output, Linux PipeWire duplex profile, or --audio-in index.",
+                flush=True,
+            )
+            rx_status = "silent"
+        elif pk > 0.95:
+            print(
+                f"[ohf-daemon] WARNING: RX audio CLIPPING (peak={pk:.3f}, rms={rm:.3f})! "
+                "Lower rig USB AF output level or OS capture volume.",
+                flush=True,
+            )
+            rx_status = "clipping"
+        else:
+            print(f"[ohf-daemon] RX Audio Check: peak={pk:.3f} rms={rm:.3f} (OK — live audio detected)", flush=True)
+            rx_status = "ok"
+        if logger is not None:
+            logger.log_event("rx_audio_check", status=rx_status, peak=round(pk, 4), rms=round(rm, 4))
+
     engine = OpenHFLinkEngine(
         callsign=args.callsign,
         backend=backend,
@@ -201,6 +259,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         max_gear=args.max_gear,
         ack_timeout_sec=args.ack_timeout,
         max_link_timeouts=args.max_link_timeouts,
+        logger=logger,
     )
     engine.on_trace = lambda line: print(line, flush=True)
     rx_dir = args.rx_dir.strip() or None
@@ -215,6 +274,14 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             elif phase == "complete":
                 tag = "PASS" if ev.get("sha_ok") else "FAIL"
                 print(f"[ohf-daemon] Saved {ev.get('path')} ({ev.get('size')} B, SHA-256 {tag})", flush=True)
+                if logger is not None:
+                    logger.log_event(
+                        "file_rx_complete",
+                        name=ev.get("name"),
+                        size=ev.get("size"),
+                        sha_ok=ev.get("sha_ok"),
+                        sha256=ev.get("sha256"),
+                    )
             if orig_on_ev is not None:
                 orig_on_ev(ev)
 
@@ -235,7 +302,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         f"[ohf-daemon] Callsign={engine.local_addr.format()} | Backend={args.backend} | PTT={args.ptt} | "
         f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
         + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
-        + (f" | Inbox={rx_dir}" if rx_dir else ""),
+        + (f" | Inbox={rx_dir}" if rx_dir else "")
+        + (f" | Log={logger.log_path}" if logger else ""),
         flush=True,
     )
 
@@ -259,6 +327,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             tnc.stop()
         api.stop()
         backend.close()
+        if logger is not None:
+            logger.log_event("shutdown", status=engine.get_status())
+            logger.close()
     return 0
 
 

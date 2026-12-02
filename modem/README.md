@@ -21,6 +21,7 @@ modem/
 │   ├── rig_io.py                  # Pluggable backends: SimHFChannelHub (Watterson+QRN+CFO), UdpAudioBackend, PipeWireCivBackend
 │   ├── link_engine.py             # Half-duplex L2 ARQ engine: multiplexed priority streams, resumable offsets, § 97.119 ID
 │   ├── file_transfer.py           # Profile 1 resumable file framing + AutoFileReceiver always-on inbox (`--rx-dir`)
+│   ├── telemetry.py               # Structured UTC JSONL field-trial logger (`--log-dir`) + capped failed-burst WAV capture
 │   ├── api_server.py              # Multi-client local TCP JSON-lines L2 Link API server + L2ApiClient
 │   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (`/sendfile`), and `ohf-file` (live progress / `--watch`)
 │   └── winlink_shim.py            # Pat / Winlink B2F dual-port TCP TNC compatibility shim (ports 8300 / 8301)

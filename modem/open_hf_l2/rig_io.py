@@ -85,6 +85,10 @@ class BaseRigBackend:
         """True if an incoming RF burst is currently being received (prevents timeout self-collisions)."""
         return False
 
+    def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
+        """Sample live RX audio for `duration_sec` and return (peak, rms), or None if not a live audio backend."""
+        return None
+
     def close(self) -> None:
         pass
 
@@ -741,6 +745,11 @@ class SoundDeviceBackend(BaseRigBackend):
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
         self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        self._level_lock = threading.Lock()
+        self._recent_peaks: list[float] = []
+        self._recent_rms: list[float] = []
+        self.input_overflows: int = 0
+        self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
         self._in_stream = sd.InputStream(
@@ -756,12 +765,35 @@ class SoundDeviceBackend(BaseRigBackend):
         self._proc_thread.start()
 
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+        if _status and getattr(_status, "input_overflow", False):
+            self.input_overflows += 1
+            if self.on_audio_warning is not None:
+                try:
+                    self.on_audio_warning("audio_overflow", {"count": self.input_overflows, "status": str(_status)})
+                except Exception:
+                    pass
         if self._tx_active.is_set() or self._closed:
             return
+        blk = indata[:, 0].astype(np.float64, copy=True)
+        pk = float(np.max(np.abs(blk))) if len(blk) else 0.0
+        rm = float(np.sqrt(np.mean(blk ** 2))) if len(blk) else 0.0
+        with self._level_lock:
+            self._recent_peaks.append(pk)
+            self._recent_rms.append(rm)
+            if len(self._recent_peaks) > 12:
+                self._recent_peaks.pop(0)
+                self._recent_rms.pop(0)
         try:
-            self._raw_rx_q.put_nowait(indata[:, 0].astype(np.float64, copy=True))
+            self._raw_rx_q.put_nowait(blk)
         except queue.Full:
             pass
+
+    def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
+        time.sleep(max(0.15, float(duration_sec)))
+        with self._level_lock:
+            if not self._recent_peaks:
+                return 0.0, 0.0
+            return max(self._recent_peaks), float(np.mean(self._recent_rms))
 
     def _detector_loop(self) -> None:
         while not self._closed:
@@ -868,9 +900,19 @@ class PipeWireCivBackend(BaseRigBackend):
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=16)
         self._detector = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+        self._level_lock = threading.Lock()
+        self._recent_peaks: list[float] = []
+        self._recent_rms: list[float] = []
         self._rec_proc: subprocess.Popen[bytes] | None = None
         self._rx_thread = threading.Thread(target=self._rx_capture_loop, name="ohf-pw-rx", daemon=True)
         self._rx_thread.start()
+
+    def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
+        time.sleep(max(0.15, float(duration_sec)))
+        with self._level_lock:
+            if not self._recent_peaks:
+                return 0.0, 0.0
+            return max(self._recent_peaks), float(np.mean(self._recent_rms))
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
@@ -935,6 +977,14 @@ class PipeWireCivBackend(BaseRigBackend):
                 self._detector.reset()
                 continue
             blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+            pk = float(np.max(np.abs(blk))) if len(blk) else 0.0
+            rm = float(np.sqrt(np.mean(blk ** 2))) if len(blk) else 0.0
+            with self._level_lock:
+                self._recent_peaks.append(pk)
+                self._recent_rms.append(rm)
+                if len(self._recent_peaks) > 12:
+                    self._recent_peaks.pop(0)
+                    self._recent_rms.pop(0)
             try:
                 for pkt in self._detector.push(blk):
                     try:
