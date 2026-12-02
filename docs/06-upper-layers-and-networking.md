@@ -129,7 +129,7 @@ Beyond 1-to-1 connected sessions, Layer 2 exposes five zero-bloat primitives tai
 - **Built-In Ham Primitives:**
   - Interactive keyboard-to-keyboard chat (low-latency high-priority stream multiplexed alongside file transfers).
   - Resumable chunked file/email transfer with SHA-256 integrity checks.
-  - **TNC Compatibility Shim:** Exposes a familiar local TCP control/data port (conceptually compatible with **Pat / Winlink B2F** and KISS-style clients) so existing amateur email and messaging software can adopt `open-hf-2800` without waiting for an entire ecosystem rewrite.
+  - **TNC Compatibility Shim (`WinlinkTncShim`, `StreamID.WINLINK = 5`):** Exposes a VARA-HF-compatible dual-port TCP interface (`8300` control / `8301` raw B2F data) with full `MYCALL`/`VERSION`/`COMPRESSION`/`LISTEN`/`BW500` (`G0`–`N3`)/`BW2750`/`CONNECT`/`DISCONNECT`/`ABORT`/`PTT`/`BUSY`/unacked `BUFFER` semantics so **Pat** (and Winlink Express P2P or private `linbpq` BBS gateways) can pass 1-to-1 P2P emails and EmComm forms over HF without modifying Pat. *(Official listing on the public `winlink.org` CMS network remains governed by ARSFI / Winlink Dev Team.)*
 
 ---
 

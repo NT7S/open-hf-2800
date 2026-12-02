@@ -27,7 +27,7 @@ modem/
 │   ├── telemetry.py               # Structured UTC JSONL field-trial logger (`--log-dir`) + capped failed-burst WAV capture
 │   ├── api_server.py              # Multi-client local TCP JSON-lines L2 Link API server + L2ApiClient
 │   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (incremental UTF-8), and `ohf-file`
-│   └── winlink_shim.py            # Pat / Winlink B2F dual-port TCP TNC compatibility shim (ports 8300 / 8301)
+│   └── winlink_shim.py            # Pat / Winlink P2P VARA-compatible TCP TNC shim (ports 8300 / 8301; see docs/08 for Pat setup)
 └── tests/
     ├── test_phase3.py             # Full end-to-end Phase 3 ARQ/IR-HARQ/ACM/Winlink verification suite
     └── test_qso_beacon_aprs.py    # N1-N3 Narrow, Multi-Slot 500 Hz RX, Micro-Beacons, Chase DGRAM, QSO/APRS & UTF-8 tests

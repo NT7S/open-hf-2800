@@ -172,8 +172,52 @@ ohf-file send --port 7350 --peer W7AW --file weather_brief.txt
 ohf-file recv --port 7350 --out-dir ./received_files --watch
 ```
 
-### D. Pat / Winlink B2F Compatibility Shim (Ports `8300` / `8301`)
-`ohf-daemon` automatically exposes a classic dual-port TCP TNC interface (`127.0.0.1:8300` control / `127.0.0.1:8301` raw data) supporting `MYCALL`, `LISTEN ON`, `BW2750`, `BW500` (locks to 500 Hz `G0`/`N1`–`N3` ACDS mode), `CONNECT <SRC> <DST>`, `DISCONNECT`, `STATUS`, and `ID`.
+### D. Pat / Winlink Peer-to-Peer (P2P) Email via the VARA-Compatible TNC Shim (Ports `8300` / `8301`)
+
+`ohf-daemon` automatically exposes a **VARA-HF-compatible dual-port TCP TNC shim** (`127.0.0.1:8300` control / `127.0.0.1:8301` raw B2F data, riding on `StreamID.WINLINK = 5`). It supports `MYCALL`, `VERSION`, `PUBLIC`, `COMPRESSION`, `CHAT`, `WINLINK`/`P2P SESSION`, `LISTEN ON|OFF`, `BW500` (uses the 500 Hz `G0`–`N3` 100–900 bps ladder), `BW2300`/`BW2750`, `CONNECT`, `DISCONNECT`, `ABORT`, `ID`, `STATUS`, accurate in-flight `BUFFER` accounting, caller-first `CONNECTED`, `PTT ON|OFF`, and `BUSY ON|OFF`.
+
+> **Scope note (P2P vs. Official Winlink CMS Gateways):**
+> - **1-to-1 Peer-to-Peer (P2P) Winlink email** works directly between any two stations running **Pat** (or Winlink Express P2P) pointed at `ohf-daemon`'s `8300`/`8301` ports — full B2F email, attachments, and EmComm/ICS forms with zero changes to Pat.
+> - **Private / Club BBS Gateways (`linbpq`):** Talk over the exact same `8300`/`8301` TNC interface (use `BW500` / `--narrow-only` for unattended § 97.221(c)(2) ACDS compliance).
+> - **Public Winlink CMS (`winlink.org`):** Listing `open-hf-2800` as an official named mode on the global Winlink CMS network is governed by ARSFI / the Winlink Development Team and is not part of this shim today.
+
+#### Step-by-Step: Setting Up **Pat** for 1-to-1 P2P HF Email
+
+1. **Install Pat** (free, open-source, Linux/macOS/Windows): <https://getpat.io/>
+2. **Start `ohf-daemon`** on both stations (default TNC ports `8300`/`8301` are enabled automatically):
+   ```bash
+   ohf-daemon --callsign NT7S --backend sounddevice \
+     --audio-in "USB Audio" --audio-out "USB Audio" --ptt flrig --tx-gain 0.45
+   ```
+3. **Configure Pat (`pat configure`)** — set your callsign/locator and point the `varahf` section at `ohf-daemon`:
+   ```json
+   {
+     "mycall": "NT7S",
+     "locator": "CN85kc",
+     "listen": ["varahf"],
+     "varahf": {
+       "addr": "127.0.0.1:8300",
+       "bandwidth": 2750,
+       "ptt_ctrl": false
+     }
+   }
+   ```
+   - Use `"bandwidth": 2750` for Wide mode (`G0`–`G7`, up to 10.5 kbps) or `"bandwidth": 500` for 500 Hz narrowband (`G0` + `N1`–`N3`, 100–900 bps — ideal for 30m or crowded bands).
+   - Keep `"ptt_ctrl": false` so `ohf-daemon` owns radio PTT cleanly (avoiding double-PTT conflicts).
+4. **Station B (Receiving / Listening Station):**
+   Start Pat's web UI & P2P listener:
+   ```bash
+   pat http
+   ```
+   Open `http://127.0.0.1:8080` in a browser — Pat automatically sends `MYCALL`, `BW2750`/`BW500`, and `LISTEN ON` to `ohf-daemon` and waits for incoming P2P mail.
+5. **Station A (Sending Station):**
+   Compose a **Peer-to-Peer** message in Pat's Web UI (Action → Compose → check **P2P Only** → To: `W7AW`), then connect either from the Web UI (**Action → Connect → Transport: `VARA HF` → Target: `W7AW` → check `P2P`**) or from the CLI:
+   ```bash
+   pat connect "varahf:///W7AW?p2p=true"
+   ```
+   Pat negotiates B2F over `ohf-daemon`, transfers all queued P2P messages/attachments in both directions, waits for `BUFFER 0` (final chunk ACKed over HF), and sends `DISCONNECT` (which triggers `ohf-daemon`'s automatic § 97.119 EOT ID).
+6. **Optional Local Dry-Run (No RF Needed):**
+   You can test two Pat instances on one machine before going on air by running two UDP-loopback daemons (`--tnc-ctrl-port 8300 --tnc-data-port 8301` and `--tnc-ctrl-port 8302 --tnc-data-port 8303`) with two Pat config directories (`pat --config pat_a.json ...` and `pat --config pat_b.json ...`).
 
 ### E. Rapid POTA / SOTA / Contest QSOs (`ohf-qso`) & Multi-Slot 500 Hz Sharing
 For fast, zero-handshake QSOs without FT8's 15-second UTC time slots, start `ohf-daemon` with **`--monitor`** (and optionally **`--narrow-slots default`** to decode 4 simultaneous 500 Hz callers at `600 / 1150 / 1700 / 2250 Hz` inside your 2.8 kHz SSB passband!):

@@ -1,20 +1,30 @@
 """Profile 1 Pat / Winlink B2F TCP TNC Compatibility Shim for open-hf-2800.
 
-Exposes the familiar dual-port TCP TNC interface used by Pat/Winlink HF clients:
+Exposes the VARA-HF-compatible dual-port TCP TNC interface used by Pat (`wl2k-go/transport/vara`),
+Winlink Express (P2P), and `linbpq` gateways:
   - Control port (default 8300, CR-terminated ASCII commands):
-      MYCALL <CALL>, LISTEN ON|OFF, BW2750|BW500, CONNECT <SRC> <DST>, DISCONNECT, ABORT, STATUS, ID
-      Async notifications: CONNECTED <SRC> <DST> <BW>, DISCONNECTED, BUFFER <bytes>, OK
+      MYCALL <CALL> [...], VERSION, PUBLIC ON|OFF, COMPRESSION OFF|TEXT|FILES, CHAT ON|OFF,
+      WINLINK SESSION, P2P SESSION, LISTEN ON|OFF|CQ, BW500|BW2300|BW2750,
+      CONNECT <SRC> <DST>, DISCONNECT, ABORT, ID, STATUS, CWID
+    Async notifications:
+      CONNECTED <CALLER> <CALLEE> <BW>, DISCONNECTED, BUFFER <unacked_bytes>,
+      PTT ON|OFF, BUSY ON|OFF
   - Data port (default 8301, raw cleartext byte stream):
-      Pipes raw Winlink B2F / BBS bytes directly over L2 Reliable Stream #1 (IR-HARQ + ACM + zstd),
-      eliminating double-ARQ and header tax while keeping existing ham email clients plug-and-play.
+      Pipes raw Winlink B2F / BBS bytes directly over L2 Reliable Stream #5 (`StreamID.WINLINK`,
+      IR-HARQ + ACM + optional zstd), eliminating double-ARQ and header tax.
+
+Note on scope:
+  - Ready for 1-to-1 Peer-to-Peer (P2P) email passing via Pat (`pat connect varahf:///...`)
+    and private/regional `linbpq` BBS gateways.
+  - Official public Winlink CMS directory listing as a named mode requires ARSFI / Winlink Dev Team approval.
 """
 
 from __future__ import annotations
 
 import socket
 import threading
+import time
 
-from .acm import GEAR_INDEX
 from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 
@@ -37,8 +47,12 @@ class WinlinkTncShim:
         self.host = host
         self.ctrl_port = int(ctrl_port)
         self.data_port = int(data_port)
-        self.bw_mode: int = 2750
+        self.bw_mode: int = 500 if engine.narrow_only else 2750
         self.listen_enabled: bool = True
+        self.compression_enabled: bool = True
+        self.registered_calls: list[str] = [engine.local_addr.format()]
+        self._last_buffer_sent: int | None = None
+        self._last_busy: bool = False
 
         self._ctrl_srv: socket.socket | None = None
         self._data_srv: socket.socket | None = None
@@ -50,10 +64,12 @@ class WinlinkTncShim:
         self._prev_on_stream_data = engine.on_stream_data
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
+        self._prev_on_ptt_change = engine.on_ptt_change
 
         engine.on_stream_data = self._on_stream_data
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
+        engine.on_ptt_change = self._on_ptt_change
 
     @property
     def bound_ctrl_port(self) -> int:
@@ -81,6 +97,7 @@ class WinlinkTncShim:
         self._running = True
         threading.Thread(target=self._accept_ctrl, name="ohf-tnc-ctrl", daemon=True).start()
         threading.Thread(target=self._accept_data, name="ohf-tnc-data", daemon=True).start()
+        threading.Thread(target=self._busy_watch_loop, name="ohf-tnc-busy", daemon=True).start()
 
     def stop(self) -> None:
         self._running = False
@@ -112,16 +129,44 @@ class WinlinkTncShim:
                 if c in self._ctrl_clients:
                     self._ctrl_clients.remove(c)
 
+    def _emit_buffer(self, force: bool = False) -> None:
+        unacked = self.engine.stream_tx_unacked_bytes(self.STREAM_ID)
+        if force or unacked != self._last_buffer_sent:
+            self._last_buffer_sent = unacked
+            self._send_ctrl_line(f"BUFFER {unacked}")
+
+    def _busy_watch_loop(self) -> None:
+        while self._running:
+            time.sleep(0.10)
+            busy = bool(self.engine.backend.is_rx_active())
+            if busy != self._last_busy:
+                self._last_busy = busy
+                self._send_ctrl_line("BUSY ON" if busy else "BUSY OFF")
+
+    def _on_ptt_change(self, on: bool) -> None:
+        self._send_ctrl_line("PTT ON" if on else "PTT OFF")
+        if self._prev_on_ptt_change is not None:
+            self._prev_on_ptt_change(on)
+
     def _on_state_change(self, state: str, peer: str | None) -> None:
         if state == "CONNECTED" and peer:
-            self._send_ctrl_line(f"CONNECTED {self.engine.local_addr.format()} {peer} {self.bw_mode}")
+            local = self.engine.local_addr.format()
+            # VARA/Pat convention: CONNECTED <caller> <callee> <bw>
+            if self.engine.connect_originator == "remote":
+                caller, callee = peer, local
+            else:
+                caller, callee = local, peer
+            self._last_buffer_sent = None
+            self._send_ctrl_line(f"CONNECTED {caller} {callee} {self.bw_mode}")
+            self._emit_buffer(force=True)
         elif state == "IDLE":
+            self._last_buffer_sent = None
             self._send_ctrl_line("DISCONNECTED")
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 
     def _on_status_update(self, status: dict) -> None:
-        self._send_ctrl_line(f"BUFFER {status.get('tx_queue_bytes', 0)}")
+        self._emit_buffer(force=False)
         if self._prev_on_status_update is not None:
             self._prev_on_status_update(status)
 
@@ -205,45 +250,57 @@ class WinlinkTncShim:
         parts = line.split()
         cmd = parts[0].upper()
         if cmd == "MYCALL":
-            return f"REGISTERED {self.engine.local_addr.format()}"
+            if len(parts) >= 2:
+                self.registered_calls = [p.upper() for p in parts[1:]]
+            return "OK"
+        if cmd == "VERSION":
+            return "VERSION VARA HF 4.8.0 (open-hf-2800)"
         if cmd == "LISTEN":
-            self.listen_enabled = (len(parts) < 2 or parts[1].upper() == "ON")
+            arg = parts[1].upper() if len(parts) >= 2 else "ON"
+            self.listen_enabled = (arg != "OFF")
+            self.engine.accept_inbound_connects = self.listen_enabled
+            return "OK"
+        if cmd == "COMPRESSION":
+            arg = parts[1].upper() if len(parts) >= 2 else "FILES"
+            self.compression_enabled = (arg != "OFF")
+            self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
+            return "OK"
+        if cmd in ("CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "SN", "BITRATE"):
             return "OK"
         if cmd == "BW500":
             self.bw_mode = 500
-            self.engine.acm.min_idx = GEAR_INDEX["G0"]
-            self.engine.acm.max_idx = GEAR_INDEX["G0"]
-            self.engine.acm.current_idx = GEAR_INDEX["G0"]
-            self.engine.control_gear = "G0"
+            # Uses full 500 Hz Narrowband ladder G0, N1..N3 (100..900 bps, <500 Hz OBW)!
+            self.engine.set_narrow_only(True)
             return "OK"
         if cmd in ("BW2300", "BW2750"):
-            self.bw_mode = 2750
-            self.engine.acm.max_idx = GEAR_INDEX["G7"]
-            self.engine.control_gear = "G1"
+            self.bw_mode = 2300 if cmd == "BW2300" else 2750
+            self.engine.set_narrow_only(False)
             return "OK"
         if cmd == "CONNECT":
-            # Accepts either `CONNECT <SRC> <DST>` (VARA style) or `CONNECT <DST>`
+            # Accepts either `CONNECT <SRC> <DST>` (VARA/Pat style) or `CONNECT <DST>`
             dst = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 else "")
             if not dst:
                 return "WRONG"
-            self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=True, urgent=False)
+            self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
             self.engine.connect(dst)
             return "OK"
-        if cmd in ("DISCONNECT", "ABORT"):
+        if cmd == "DISCONNECT":
             self.engine.disconnect()
+            return "OK"
+        if cmd == "ABORT":
+            self.engine.abort()
             return "OK"
         if cmd == "ID":
             self.engine.send_station_id()
             return "OK"
         if cmd == "STATUS":
             st = self.engine.get_status()
-            return f"STATUS {st['state']} GEAR={st['tx_gear']} BPS={st['tx_bps']} SNR={st['rx_snr_db']} BUFFER={st['tx_queue_bytes']}"
-        if cmd == "PUBLIC":
-            return "OK"
+            unacked = self.engine.stream_tx_unacked_bytes(self.STREAM_ID)
+            return f"STATUS {st['state']} GEAR={st['tx_gear']} BPS={st['tx_bps']} SNR={st['rx_snr_db']} BUFFER={unacked}"
         return "WRONG"
 
     def _handle_data_client(self, conn: socket.socket) -> None:
-        self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=True, urgent=False)
+        self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
         try:
             while self._running:
                 try:
@@ -252,9 +309,8 @@ class WinlinkTncShim:
                     continue
                 if not data:
                     break
-                self.engine.send_stream_data(self.STREAM_ID, data)
-                st = self.engine.get_status()
-                self._send_ctrl_line(f"BUFFER {st['tx_queue_bytes']}")
+                self.engine.send_stream_data(self.STREAM_ID, data, compressible=self.compression_enabled)
+                self._emit_buffer(force=True)
         except OSError:
             pass
         finally:

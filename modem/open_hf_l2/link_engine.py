@@ -198,6 +198,8 @@ class OpenHFLinkEngine:
         self._lock = threading.RLock()
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
+        self.connect_originator: str = ""  # 'local' or 'remote'
+        self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         self._next_seq: int = 1
         self._beacon_seq: int = 0
@@ -249,6 +251,7 @@ class OpenHFLinkEngine:
         self.on_state_change: Callable[[str, str | None], None] | None = None
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
+        self.on_ptt_change: Callable[[bool], None] | None = None
         self.on_trace: Callable[[str], None] | None = None
 
         self._running = False
@@ -278,6 +281,7 @@ class OpenHFLinkEngine:
     def connect(self, peer_callsign: str, initial_gear: str | None = None) -> None:
         with self._lock:
             self.peer_addr = CallsignAddress.parse(peer_callsign)
+            self.connect_originator = "local"
             self.state = "CONNECTING"
             self._rx_delivered_seqs.clear()
             self._in_flight = None
@@ -305,6 +309,43 @@ class OpenHFLinkEngine:
             )
             self._set_in_flight(frame, gear_id=self.control_gear)
             self._emit_state()
+
+    def abort(self) -> None:
+        """Immediately abort any active link/TX queue and return to IDLE (used by TNC ABORT)."""
+        with self._lock:
+            self._in_flight = None
+            self._pending_control_tx.clear()
+            for st in self._streams.values():
+                st.tx_buf.clear()
+            self.state = "IDLE"
+            self.peer_addr = None
+            self.connect_originator = ""
+            self._emit_state()
+
+    def set_narrow_only(self, enabled: bool) -> None:
+        """Switch ACM between 500 Hz Narrowband ladder (G0, N1..N3) and Wideband ladder (G0..G7)."""
+        with self._lock:
+            self.narrow_only = bool(enabled)
+            if self.narrow_only:
+                self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                self.control_gear = "N1"
+            else:
+                self.acm = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7", narrow_only=False)
+                self.control_gear = "G1"
+
+    def stream_tx_unacked_bytes(self, stream_id: int) -> int:
+        """Return total untransmitted + currently in-flight un-ACKed app bytes on a stream."""
+        with self._lock:
+            st = self._streams.get(stream_id)
+            queued = len(st.tx_buf) if st is not None else 0
+            inflight = 0
+            if (
+                self._in_flight is not None
+                and self._in_flight.frame.ftype == FrameType.DATA
+                and self._in_flight.frame.stream_id == stream_id
+            ):
+                inflight = self._in_flight.raw_payload_len
+            return queued + inflight
 
     def disconnect(self) -> None:
         with self._lock:
@@ -566,6 +607,7 @@ class OpenHFLinkEngine:
                 "bytes_tx_wire": self.bytes_tx_wire,
                 "stream_tx_acked": {str(sid): s.tx_acked_offset for sid, s in self._streams.items()},
                 "stream_tx_queued": {str(sid): len(s.tx_buf) for sid, s in self._streams.items()},
+                "stream_tx_unacked": {str(sid): self.stream_tx_unacked_bytes(sid) for sid in self._streams},
                 "capabilities": list(self.capabilities),
                 "peer_capabilities": list(self.peer_capabilities),
                 "beacon_enabled": bool(self._beacon_cfg.get("enabled", False)),
@@ -657,7 +699,13 @@ class OpenHFLinkEngine:
                 obw99_hz=round(tx_res.spectrum.obw_99_hz, 1),
                 papr_db=round(tx_res.papr_999_db, 2),
             )
-        self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
+        if self.on_ptt_change is not None:
+            self.on_ptt_change(True)
+        try:
+            self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
+        finally:
+            if self.on_ptt_change is not None:
+                self.on_ptt_change(False)
 
     def _transmit_beacon(self, bcn: PendingBeacon) -> None:
         tx_res = self.phy.encode_beacon(
@@ -688,7 +736,13 @@ class OpenHFLinkEngine:
                 dur_sec=round(tx_res.duration_sec, 3),
                 obw99_hz=round(tx_res.spectrum.obw_99_hz, 1),
             )
-        self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
+        if self.on_ptt_change is not None:
+            self.on_ptt_change(True)
+        try:
+            self.backend.transmit(tx_res.baseband_iq, tx_res.usb_audio)
+        finally:
+            if self.on_ptt_change is not None:
+                self.on_ptt_change(False)
 
     def _pick_next_data_frame(self) -> tuple[L2Frame, str, int] | None:
         """Priority scheduler: URGENT interactive streams (e.g., chat) always preempt bulk streams."""
@@ -1283,7 +1337,10 @@ class OpenHFLinkEngine:
 
         if frame.ftype == FrameType.CONNECT:
             with self._lock:
+                if not self.accept_inbound_connects:
+                    return
                 self.peer_addr = frame.src
+                self.connect_originator = "remote"
                 self.state = "CONNECTED"
                 self._rx_delivered_seqs.clear()
                 peer_comp = frame.meta.get("comp", ["zlib"])

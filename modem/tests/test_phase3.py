@@ -320,19 +320,38 @@ def test_l2_api_and_winlink_tnc_shim() -> None:
 
         # Connect simulated Pat/Winlink client to TNC A & B control/data ports!
         ctrl_a = socket.create_connection(("127.0.0.1", tnc_a.bound_ctrl_port), timeout=3.0)
+        ctrl_b = socket.create_connection(("127.0.0.1", tnc_b.bound_ctrl_port), timeout=3.0)
         data_a = socket.create_connection(("127.0.0.1", tnc_a.bound_data_port), timeout=3.0)
         data_b = socket.create_connection(("127.0.0.1", tnc_b.bound_data_port), timeout=3.0)
         ctrl_a.settimeout(5.0)
+        ctrl_b.settimeout(5.0)
         data_b.settimeout(10.0)
 
-        ctrl_a.sendall(b"MYCALL NT7S\rBW2750\rCONNECT NT7S W7AW\r")
+        # Exercise full real-Pat startup command sequence (including BW500 -> N1..N3 check, then BW2750)
+        ctrl_a.sendall(b"VERSION\rMYCALL NT7S\rPUBLIC ON\rCOMPRESSION FILES\rCHAT OFF\rP2P SESSION\rBW500\r")
+        init_log = b""
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and init_log.count(b"\r") < 7:
+            init_log += ctrl_a.recv(1024)
+        assert b"VERSION VARA HF" in init_log and b"WRONG" not in init_log, f"Pat startup failed: {init_log!r}"
+        assert eng_a.narrow_only is True and eng_a.acm.current_gear.gear_id == "N1"
+
+        ctrl_a.sendall(b"BW2750\rLISTEN ON\rCONNECT NT7S W7AW\r")
         ctrl_log = b""
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline and b"CONNECTED NT7S W7AW 2750" not in ctrl_log:
             ctrl_log += ctrl_a.recv(1024)
-        assert b"REGISTERED NT7S" in ctrl_log and b"CONNECTED NT7S W7AW 2750" in ctrl_log
+        assert b"OK\r" in ctrl_log and b"CONNECTED NT7S W7AW 2750" in ctrl_log
+        assert b"PTT ON" in ctrl_log and b"PTT OFF" in ctrl_log
 
-        # Send realistic Winlink B2F cleartext message over raw TNC Data port!
+        # Verify inbound station B ALSO gets VARA/Pat caller-first order: CONNECTED NT7S W7AW <bw>
+        ctrl_b_log = b""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and b"CONNECTED NT7S W7AW 2750" not in ctrl_b_log:
+            ctrl_b_log += ctrl_b.recv(1024)
+        assert b"CONNECTED NT7S W7AW 2750" in ctrl_b_log, f"Inbound CONNECTED order wrong: {ctrl_b_log!r}"
+
+        # Send realistic Winlink B2F cleartext message over raw TNC Data port and confirm BUFFER drops to 0 AFTER ACK!
         b2f_msg = b"[Pat-0.16-B2FHM$]\rFF\rFC EM 123456 512 480 0\rF> A1\r"
         data_a.sendall(b2f_msg)
         rx_b2f = b""
@@ -341,6 +360,12 @@ def test_l2_api_and_winlink_tnc_shim() -> None:
             rx_b2f += data_b.recv(1024)
         assert rx_b2f == b2f_msg, f"Winlink B2F payload mismatch: {rx_b2f!r}"
 
+        buf_log = b""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and b"BUFFER 0\r" not in buf_log:
+            buf_log += ctrl_a.recv(1024)
+        assert f"BUFFER {len(b2f_msg)}\r".encode("ascii") in buf_log and b"BUFFER 0\r" in buf_log
+
         # Verify L2 API client also observed live status telemetry & Winlink capability discovery on Stream #5
         st1 = cli_a.get_status()
         assert st1["state"] == "CONNECTED" and st1["peer"] == "W7AW"
@@ -348,13 +373,19 @@ def test_l2_api_and_winlink_tnc_shim() -> None:
         assert tnc_a.STREAM_ID == 5 and tnc_b.STREAM_ID == 5
 
         ctrl_a.sendall(b"DISCONNECT\r")
-        assert _wait_until(lambda: eng_a.state == "IDLE", timeout_sec=8.0)
+        assert _wait_until(lambda: eng_a.state == "IDLE" and eng_b.state == "IDLE", timeout_sec=8.0)
+
+        # Verify LISTEN OFF blocks inbound connects
+        ctrl_b.sendall(b"LISTEN OFF\r")
+        time.sleep(0.1)
+        assert eng_b.accept_inbound_connects is False
 
         ctrl_a.close()
+        ctrl_b.close()
         data_a.close()
         data_b.close()
         cli_a.close()
-        print(f"[PASS] test_l2_api_and_winlink_tnc_shim (B2F {len(b2f_msg)}B bit-exact via TCP TNC ports)")
+        print(f"[PASS] test_l2_api_and_winlink_tnc_shim (Pat P2P cmds, BW500->N1..N3, caller-first CONNECTED, BUFFER 0, B2F {len(b2f_msg)}B)")
     finally:
         eng_a.stop()
         eng_b.stop()
