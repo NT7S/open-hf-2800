@@ -292,7 +292,12 @@ def build_qso_parser() -> argparse.ArgumentParser:
     p.add_argument("--my-grid", default="", help="4- or 6-char Maidenhead grid (e.g. CN85kc)")
     p.add_argument("--pwr-dbm", type=int, default=37, help="TX power in dBm for beacons (37=5W, 40=10W, 50=100W)")
     p.add_argument("--gear", default="N2", help="Default QSO gear (500 Hz N1/N2/N3 or Wide G2/G3/G4, default N2)")
-    p.add_argument("--carrier-hz", type=float, default=1500.0, help="TX audio center Hz (e.g. 600, 1150, 1500, 1700, 2250)")
+    p.add_argument(
+        "--carrier-hz",
+        type=float,
+        default=None,
+        help="TX audio center Hz (default: auto-pick active daemon slot, or 1500 Hz in single-slot mode)",
+    )
     p.add_argument("--mode", choices=["raw", "structured"], default="raw", help="raw=Stream 0 UTF-8, structured=Stream 10 CBOR")
     p.add_argument("--adif", default="./ohf_qso_log.adi", help="ADIF log output path")
     p.add_argument("--backoff-ms", type=float, default=0.0, help="Optional pileup contention jitter (ms)")
@@ -304,7 +309,18 @@ def cli_qso(argv: list[str] | None = None) -> int:
     cli = L2ApiClient(args.host, args.port)
     st_snap = cli.get_status()
     my_call = str(st_snap.get("callsign", "NT7S"))
+    active_slots: list[float] = [float(x) for x in (st_snap.get("narrow_slots_hz") or [])]
     cli.set_monitor(True)
+
+    gear_up = args.gear.strip().upper()
+    is_narrow_gear = gear_up.startswith("N") or gear_up == "G0"
+    if args.carrier_hz is not None:
+        init_carrier = float(args.carrier_hz)
+    elif is_narrow_gear and active_slots:
+        # Auto-pick the active 500 Hz slot closest to 1500 Hz (e.g. 1150 or 1700 Hz, right in the flat passband!)
+        init_carrier = min(active_slots, key=lambda f: abs(f - 1500.0))
+    else:
+        init_carrier = 1500.0
 
     sess = QsoSessionState(
         my_call=my_call,
@@ -313,8 +329,8 @@ def cli_qso(argv: list[str] | None = None) -> int:
         my_exch=args.my_exch,
         my_grid=args.my_grid,
         pwr_dbm=args.pwr_dbm,
-        gear=args.gear,
-        carrier_hz=args.carrier_hz,
+        gear=gear_up,
+        carrier_hz=init_carrier,
         structured=(args.mode == "structured"),
         adif_path=args.adif,
         backoff_ms=args.backoff_ms,
@@ -402,9 +418,10 @@ def cli_qso(argv: list[str] | None = None) -> int:
     t.start()
 
     mode_lbl = "Stream 10 (Structured CBOR)" if sess.structured else "Stream 0 (Raw UTF-8)"
+    slots_s = "/".join(f"{f:.0f}" for f in active_slots) + "Hz" if active_slots else "1500Hz (single-slot)"
     print(
         f"[ohf-qso] {my_call} | Profile={sess.profile.upper()} Ref={sess.my_ref or '-'} Exch='{sess.my_exch}' | "
-        f"Gear={sess.gear} (1-CW={gear_1cw_user_bytes(sess.gear)}B) @{sess.carrier_hz:.0f}Hz | {mode_lbl}"
+        f"Gear={sess.gear} (1-CW={gear_1cw_user_bytes(sess.gear)}B) @{sess.carrier_hz:.0f}Hz | RX Slots={slots_s} | {mode_lbl}"
     )
     print(
         "Keys: c=CQ | w <CALL>=Answer CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | "
@@ -522,9 +539,14 @@ def cli_qso(argv: list[str] | None = None) -> int:
                 sess.gear = s.split()[1].upper()
                 print(f"[QSO] TX Gear={sess.gear} (1-CW user budget = {gear_1cw_user_bytes(sess.gear)} B)")
             elif low.startswith("s "):
-                hz = float(s.split()[1])
-                if hz < 450.0 or hz > 2550.0:
-                    print(f"[QSO] Slot {hz:.0f} Hz is outside safe 450..2550 Hz SSB passband! Use 600, 1150, 1500, 1700, or 2250.")
+                arg_s = s.split()[1]
+                hz = float(arg_s)
+                # Shorthand: `s 1`..`s 4` selects active RX slot #1..#4 when multi-slot RX is enabled!
+                if active_slots and arg_s.isdigit() and 1 <= int(arg_s) <= len(active_slots):
+                    hz = active_slots[int(arg_s) - 1]
+                elif hz < 450.0 or hz > 2550.0:
+                    valid_s = ", ".join(f"{f:.0f}" for f in active_slots) if active_slots else "600, 1150, 1500, 1700, 2250"
+                    print(f"[QSO] Slot {hz:.0f} Hz is outside safe 450..2550 Hz SSB passband! Use {valid_s}" + (f" (or s 1..{len(active_slots)})." if active_slots else "."))
                     continue
                 sess.carrier_hz = hz
                 print(f"[QSO] TX Carrier Slot = {sess.carrier_hz:.0f} Hz")

@@ -584,6 +584,7 @@ class OpenHFLinkEngine:
                 "tx_gear": g.gear_id,
                 "tx_bps": g.net_bps,
                 "narrow_only": self.narrow_only,
+                "narrow_slots_hz": self.backend.get_narrow_slots_hz(),
                 "monitor_dgrams": self.monitor_dgrams,
                 "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
                 "rx_snr_db": round(self.last_rx_snr_db, 2) if self.last_rx_snr_db is not None else None,

@@ -100,6 +100,10 @@ class BaseRigBackend:
         """Return transceiver dial frequency in Hz (from CAT if available, else manual fallback)."""
         return self._manual_freq_hz
 
+    def get_narrow_slots_hz(self) -> list[float]:
+        """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
+        return []
+
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         """Sample live RX audio for `duration_sec` and return (peak, rms), or None if not a live audio backend."""
         return None
@@ -1125,6 +1129,11 @@ class SoundDeviceBackend(BaseRigBackend):
     def is_rx_active(self) -> bool:
         return bool(self._detector._active)
 
+    def get_narrow_slots_hz(self) -> list[float]:
+        if isinstance(self._detector, MultiSlotBurstDetector):
+            return list(self._detector.narrow_slots_hz)
+        return []
+
     def get_dial_freq_hz(self) -> float | None:
         now = time.monotonic()
         if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
@@ -1323,6 +1332,11 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def is_rx_active(self) -> bool:
         return bool(self._detector._active)
+
+    def get_narrow_slots_hz(self) -> list[float]:
+        if isinstance(self._detector, MultiSlotBurstDetector):
+            return list(self._detector.narrow_slots_hz)
+        return []
 
     def get_dial_freq_hz(self) -> float | None:
         now = time.monotonic()
