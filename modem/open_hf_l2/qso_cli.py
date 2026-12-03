@@ -425,7 +425,7 @@ def cli_qso(argv: list[str] | None = None) -> int:
     )
     print(
         "Keys: c=CQ | w <CALL>=Answer CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | "
-        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s <HZ> | m=Raw/Struct | >text | /quit"
+        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s 1..4|<HZ> | m=Raw/Struct | >text | /quit"
     )
     try:
         while True:

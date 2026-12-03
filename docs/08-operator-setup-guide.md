@@ -232,15 +232,17 @@ ohf-daemon --callsign NT7S --backend sounddevice \
 ohf-qso --port 7350 --profile pota --my-ref US-1234 --my-exch "599 OR" --my-grid CN85kc --gear N2
 ```
 
-Inside `ohf-qso`:
-- **`c`** — transmit CQ (`CQ POTA US-1234`) immediately (LBT-safe, zero time slots)
+Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]> `, auto-selecting an active slot when `--narrow-slots` is enabled on `ohf-daemon`):
+- **`c`** — transmit CQ (`CQ POTA US-1234`) immediately on your current slot (LBT-safe, zero time slots)
+- **`w <CALL> [exch]`** — answer a heard CQ (automatically replies on the exact 500 Hz slot and stream mode you just heard `<CALL>` transmit on!)
 - **`1`–`9`** — pick caller #N from the live **"Calling You"** queue and send your canned report on their 500 Hz slot
 - **`t [73 🌲]`** — send `TU` and auto-log the QSO to **ADIF 3.1.4** (`MY_SIG=POTA`, `MY_SIG_INFO=US-1234`, `SUBMODE=OHF500`/`OHF2800`, CAT dial frequency & band)
 - **`n`** — single-burst **`TU <prev> / NOW <next>`** pipelining (logs previous QSO and answers the next caller in one burst)
 - **`r`** — repeat your last transmission with **Connectionless Chase HARQ (`rv=3`)** for an automatic **+3 dB** soft-combine boost
 - **`x`** — instant `DGRAM_CANCEL` abort if the Run station picks someone else
-- **`b`** — transmit a 2.66 s L1 Header-Only Micro-Beacon (`CN85kc`, dBm, role caps)
-- **`m`** — toggle between **Stream 0 (raw UTF-8/emoji)** and **Stream 10 (structured CBOR QSO)**; **`g <GEAR>`** switches gears (`N1`–`N3` / `G2`–`G4`) and shows the exact 1-codeword UTF-8 byte budget.
+- **`b`** — transmit a 2.66 s L1 Header-Only Micro-Beacon (`CN85kc`, dBm, role caps) on your current slot
+- **`s 1`–`s 4` (or `s <HZ>`)** — switch TX audio slot by slot number (`1=600`, `2=1150`, `3=1700`, `4=2250 Hz` under `--narrow-slots default`) or explicit frequency (`450–2550 Hz`)
+- **`g <GEAR>` / `m`** — switch gears (`N1`–`N3` / `G2`–`G4`, showing exact 1-codeword UTF-8 byte budget) or toggle **Stream 0 (raw UTF-8/emoji)** vs. **Stream 10 (structured CBOR QSO)**; **`>text`** sends custom UTF-8/emoji text.
 
 ### F. Propagation Micro-Beacons & HF APRS / Telemetry iGates
 - **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-daemon` to transmit LBT-gated 2.66 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
