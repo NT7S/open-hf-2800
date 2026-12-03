@@ -365,6 +365,9 @@ def cli_qso(argv: list[str] | None = None) -> int:
 
     stop = threading.Event()
 
+    def _prompt() -> str:
+        return f"qso [{sess.gear} @{sess.carrier_hz:.0f}Hz]> "
+
     def _rx_printer() -> None:
         while not stop.is_set():
             ev = cli.next_event(timeout=0.25)
@@ -376,18 +379,18 @@ def cli_qso(argv: list[str] | None = None) -> int:
                 print(f"\r{line}", flush=True)
                 if queued:
                     _print_queue()
-                print("qso> ", end="", flush=True)
+                print(_prompt(), end="", flush=True)
             elif et == "BEACON_RX":
                 print(
                     f"\r[BEACON] {ev.get('src')} ({ev.get('gear')} @{ev.get('carrier_hz')}Hz) "
                     f"grid={ev.get('tx_grid') or '-'} pwr={ev.get('tx_pwr_dbm')}dBm "
-                    f"SNR={ev.get('snr_db')}dB tau={ev.get('delay_spread_ms')}ms coh={ev.get('coherence')}\nqso> ",
+                    f"SNR={ev.get('snr_db')}dB tau={ev.get('delay_spread_ms')}ms coh={ev.get('coherence')}\n{_prompt()}",
                     end="",
                     flush=True,
                 )
             elif et == "DGRAM_ACK":
                 print(
-                    f"\r[DGRAM ACK] {ev.get('src')} ack_seq={ev.get('ack_seq')} SNR={ev.get('snr_db')}dB rec={ev.get('rec_gear')}\nqso> ",
+                    f"\r[DGRAM ACK] {ev.get('src')} ack_seq={ev.get('ack_seq')} SNR={ev.get('snr_db')}dB rec={ev.get('rec_gear')}\n{_prompt()}",
                     end="",
                     flush=True,
                 )
@@ -410,7 +413,7 @@ def cli_qso(argv: list[str] | None = None) -> int:
     try:
         while True:
             try:
-                line = input("qso> ")
+                line = input(_prompt())
             except EOFError:
                 break
             s = line.strip()

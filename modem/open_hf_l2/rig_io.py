@@ -75,6 +75,7 @@ class RxBurstPacket:
     timestamp: float
     carrier_hz: float = USB_CARRIER_HZ
     mode_hint: str = "auto"  # 'auto', 'wide', or 'narrow'
+    header_precheck_ok: bool = True
 
 
 class BaseRigBackend:
@@ -156,6 +157,7 @@ class StreamingBurstDetector:
         self._active_narrow: bool = False
         self._active_cfo: float = 0.0
         self._header_parsed: bool = False
+        self._header_ok: bool = False
         self._target_end_abs: int = 0
         self._ignore_before_abs: int = 0
 
@@ -222,7 +224,8 @@ class StreamingBurstDetector:
                 )
                 hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
         self._header_parsed = True
-        if ok and hdr is not None:
+        self._header_ok = bool(ok and hdr is not None)
+        if self._header_ok and hdr is not None:
             n_tot_blk = hdr_blk + hdr.n_payload_blocks
             total_dur_sec = (n_uw + n_tot_blk * n_block + 36) / baud + 0.08
             self._target_end_abs = self._payload_start_abs + int(math.ceil(total_dur_sec * self.fs_audio))
@@ -273,6 +276,7 @@ class StreamingBurstDetector:
                         timestamp=time.monotonic(),
                         carrier_hz=self.carrier_hz,
                         mode_hint="narrow" if self._active_narrow else "wide",
+                        header_precheck_ok=self._header_ok,
                     )
                 )
                 # Advance past this burst so the same preamble is never double-triggered!
@@ -460,6 +464,14 @@ class MultiSlotBurstDetector:
                     shared_carrier_hz=self.wide_carrier_hz,
                 )
             )
+        # In multi-slot mode, suppress harmless Wide-on-Narrow Hdr=FAIL crosstalk whenever a Narrow slot is
+        # actively decoding (or just emitted a valid burst), while preserving genuine standalone failed headers.
+        if self.narrow_slots_hz and out:
+            narrow_busy = any(
+                d._active and d.enable_narrow and not d.enable_wide for d in self._detectors
+            ) or any(p.mode_hint == "narrow" and p.header_precheck_ok for p in out)
+            if narrow_busy:
+                out = [p for p in out if not (p.mode_hint == "wide" and not p.header_precheck_ok)]
         return out
 
 
