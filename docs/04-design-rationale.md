@@ -184,3 +184,17 @@ We considered two simpler single-target strategies and rejected both:
 | **Synchronization** | **Async ZC/Chirp Preamble** | FT8/WSPR UTC wall-clock sync | Works off-grid (no GPS/NTP) with sub-second interactive ARQ turnaround |
 | **Hardware Scope** | **Tier 1 SSB + Tier 2 SDR** | SDR-only; Soundcard-only | Universal adoption today + clean upgrade path to DPD, QSK, & 2×2 MIMO |
 | **Compression** | **Optional open `zstd`** | Proprietary compression; mandatory compression | 2×–4× text boost while remaining transparent & § 97.309(a)(4) compliant |
+
+---
+
+## 10. L1 Wire Freeze v2 Specification (§ 97.309(a)(4) Public Determinism)
+
+To guarantee bit-identical interoperability across Python/NumPy versions and independent C/Rust implementations under **47 CFR § 97.309(a)(4)** (and reliable narrowband performance under 1–3 Hz HF Watterson fading), L1 Wire v2 (`PROTOCOL_VERSION = 2`) freezes every wire-format primitive with **zero PRNG dependence** in [`sim/open_hf_sim/l1_tables.py`](../sim/open_hf_sim/l1_tables.py):
+
+- **Static QC-LDPC & IR-HARQ Tables:** All 6 girth $\ge 6$ (`0` four-cycles, $Z=24, N=576$) base matrices $H_d$ ($R \in \{1/4, 1/3, 1/2, 2/3, 3/4, 5/6\}$) and all 10 Type-II IR-HARQ extension matrices ($H_{\text{ext1}}, H_{\text{ext2}}$, 288 bits each) are committed verbatim as static integer tuples.
+- **Closed-Form Coprime Affine Interleaver:** For length $N$ and tag $t \in \{0=\text{header}, 1..4=\text{RV0..RV3}\}$, choose the smallest integer stride $S \ge \max(1, \lfloor N \cdot M_t / 1000 \rfloor)$ coprime to $N$ with $M = (383, 383, 293, 417, 239)$, offset $B = \lfloor 73 \cdot N \cdot t / 256 \rfloor$, and $\pi(i) = (S \cdot i + B) \bmod N$.
+- **Closed-Form LFSR Padding Filler:** Degree-15 ITU-T O.150 / DVB-S2 Fibonacci LFSR ($x^{15} + x^{14} + 1$), initial state `0x4A80 ^ ((rv & 3) * 0x1357)`.
+- **Thumbtack $\pi/2$-BPSK LFSR Preambles (256 symbols):** Replaces dual-chirp ZC preambles (which suffered single-half $\pm 22\text{ Hz}$ delay-Doppler ambiguity ridges when one half faded under 3 Hz NVIS) with degree-8 primitive m-sequences (`0x11D` / `0xA5` Wide; `0x171` / `0x5A` Narrow) plus automatic 4-segment non-coherent fallback in narrow mode.
+- **Rugged 18-Byte $R=1/4$ Header (`BurstHeader`):** 144 info bits (`magic_ver=0x42`, `gear_flags`, 8 B callsign = 58-bit base-38 of up to 11 characters + 4-bit SSID + 2 spare bits, then `n_blocks`, 2 B `payload_len`, 2 B `seq_num`, 3 B CRC-24Q `0x1864CFB`; micro-beacons reuse the fields they don't need for their 48-bit beacon data, see `framing.py`) encoded into 576 coded bits ($R=1/4$, strictly stronger than `G0` $R=1/3$).
+- **Narrow Mode Block Geometry & Adaptive TV-MMSE Equalizer:** 400 Bd narrow mode uses `n_data=24, n_uw=16` (`100 ms/block`, `hdr_blocks=24`, `l_pre=2, l_post=3`), paired with UW earliest-path re-centering and Catmull-Rom time-varying banded LMMSE + Wang-Poor Turbo-MMSE Soft-IC.
+- **Golden Test Vectors:** Machine-verifiable bit- and symbol-level vectors are committed in [`bench/tests/golden_l1_v2_vectors.json`](../bench/tests/golden_l1_v2_vectors.json) and verified by [`bench/tests/test_wave3_l1_v2.py`](../bench/tests/test_wave3_l1_v2.py).

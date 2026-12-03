@@ -1,4 +1,4 @@
-"""Wire framing for open-hf-2800 bursts: robust 192-bit header + CRC-32 payload + § 97.119 ID + L1 Micro-Beacons."""
+"""Wire framing for open-hf-2800 bursts: rugged 144-bit (R=1/4) v2 header + CRC-32 payload + § 97.119 ID + Micro-Beacons."""
 
 from __future__ import annotations
 
@@ -9,27 +9,30 @@ import zlib
 import numpy as np
 
 
-HEADER_MAGIC = 0x4F48  # 'OH' (open-hf-2800)
-PROTOCOL_VERSION = 1
-HEADER_BYTES = 24  # Exact 192 bits == K of N=576 R=1/3 QC-LDPC codeword!
-# Struct layout (big-endian, 24 bytes total):
-#   magic (H, 2B) | version (B, 1B) | gear_idx (B, 1B) | flags (B, 1B) | n_blocks (B, 1B) |
-#   payload_len (H, 2B) | seq_num (H, 2B) | callsign (10s, 10B) | reserved (H, 2B) | crc16 (H, 2B)
-# When flags bit 3 (HDR_FLAG_BEACON) is set and n_blocks == 0:
-#   payload_len (2B) | seq_num (2B) | reserved (2B) carry a compact 48-bit Micro-Beacon payload:
-#     bits  0..24 (25b): 6-char Maidenhead grid code (0..18,662,399; 0x1FFFFFF = none)
-#     bit      25 ( 1b): grid_6char precision flag (1=6-char, 0=4-char)
-#     bits 26..31 ( 6b): TX power in dBm (0..63 dBm, 1 mW .. 2 kW)
-#     bits 32..39 ( 8b): BeaconCaps station capability bitmask
-#     bits 40..47 ( 8b): rolling beacon_seq (0..255)
-_HDR_FMT_NOCRC = ">HBBBBHH10sH"
-_HDR_FMT = ">HBBBBHH10sHH"
-assert struct.calcsize(_HDR_FMT) == HEADER_BYTES
+HEADER_MAGIC_NIBBLE = 0x40  # Upper nibble 'OH' marker (0x4x)
+PROTOCOL_VERSION = 2        # L1 Wire Freeze v2 (Wave 3: fixed tables, 18B R=1/4 header, 24/16 narrow blocks)
+HEADER_MAGIC_VER = HEADER_MAGIC_NIBBLE | (PROTOCOL_VERSION & 0x0F)  # 0x42
+HEADER_BYTES = 18           # Exact 144 bits == K of N=576 R=1/4 QC-LDPC codeword!
+# L1 v2 Struct layout (big-endian, 18 bytes = 144 bits total):
+#   magic_ver (B, 1B: 0x42) | gear_flags (B, 1B: bits0..3=gear_idx, bits4..5=rv, bit6=narrow, bit7=beacon) |
+#   callsign (8s, 8B: 58-bit base-38 11-char call + 4-bit SSID + 2 spare bits) |
+#   n_blocks (B, 1B) | payload_len (H, 2B) | seq_num (H, 2B) | crc24 (3s, 3B: CRC-24Q)
+# Micro-beacons have no payload, so they carry their 48-bit BeaconInfo in the fields they don't need: the low 40 bits
+# in the last 5 body bytes, and beacon_seq in gear_flags bits0..5 (low 6 bits) and the 2 spare callsign bits (high 2).
+_HDR_FMT_NOCRC = ">BB8sBHH"
+assert struct.calcsize(_HDR_FMT_NOCRC) == HEADER_BYTES - 3
 
-HDR_FLAG_NARROW = 0x01
-HDR_FLAG_RV_SHIFT = 1
-HDR_FLAG_RV_MASK = 0x03
-HDR_FLAG_BEACON = 0x08
+HDR_GEAR_MASK = 0x0F
+HDR_RV_SHIFT = 4
+HDR_RV_MASK = 0x03
+HDR_FLAG_NARROW = 0x40
+HDR_FLAG_BEACON = 0x80
+
+# Base-38 callsign packing alphabet (same as modem/open_hf_l2/callsign.py): 38^11 < 2^58, + 4b SSID + 2b spare = 64b
+_CALL_ALPHABET = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/"
+_CALL_BASE = len(_CALL_ALPHABET)
+HDR_CALL_CHARS = 11
+_CALL_CHAR_TO_VAL = {ch: i for i, ch in enumerate(_CALL_ALPHABET)}
 
 # Wire gear_idx <-> gear_id table:
 #   0..7  : Main ladder G0 (500 Hz BPSK 100 bps) + G1..G7 (Wide 2.76 kHz 600..10,500 bps)
@@ -154,7 +157,7 @@ def unpack_beacon_48b(word_hi: int, word_mid: int, word_lo: int) -> BeaconInfo:
 
 @dataclass(frozen=True)
 class BurstHeader:
-    """Self-describing burst header (always sent in rugged pi/2-BPSK R=1/3)."""
+    """Self-describing burst header (always sent in rugged pi/2-BPSK R=1/4)."""
 
     gear_id: str  # 'G0'..'G7' or 'N1'..'N3'
     narrow_mode: bool
@@ -181,6 +184,49 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
+def crc24q(data: bytes) -> int:
+    """Standard CRC-24Q (RTCM/Galileo poly 0x1864CFB, init 0xB704CE) for L1 v2 BurstHeader."""
+    crc = 0xB704CE
+    for b in data:
+        crc ^= b << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= 0x1864CFB
+    return crc & 0xFFFFFF
+
+
+def _pack_hdr_callsign(callsign: str, spare: int = 0) -> bytes:
+    """Pack an up to 11-char callsign + optional '-SSID' (0..15) + 2 spare bits into 8 bytes."""
+    s = callsign.strip().upper()
+    ssid = 0
+    if "-" in s:
+        base_s, ssid_s = s.rsplit("-", 1)
+        if ssid_s.isdigit() and 0 <= int(ssid_s) <= 15:
+            s, ssid = base_s.strip(), int(ssid_s)
+    clean = "".join(ch for ch in s if ch in _CALL_CHAR_TO_VAL and ch != " ")
+    if len(clean) > HDR_CALL_CHARS:
+        # Never shorten a callsign: the burst would identify a different station (§ 97.119)
+        raise ValueError(f"Callsign {callsign!r} is longer than {HDR_CALL_CHARS} characters")
+    val = 0
+    for ch in clean.ljust(HDR_CALL_CHARS, " "):
+        val = val * _CALL_BASE + _CALL_CHAR_TO_VAL[ch]
+    return ((val << 6) | (ssid << 2) | (spare & 0x03)).to_bytes(8, "big")
+
+
+def _unpack_hdr_callsign(raw: bytes) -> tuple[str, int]:
+    """Unpack the 8-byte header callsign field into (callsign[-SSID], 2 spare bits)."""
+    word = int.from_bytes(raw, "big")
+    ssid = (word >> 2) & 0x0F
+    val = word >> 6
+    chars = []
+    for _ in range(HDR_CALL_CHARS):
+        val, rem = divmod(val, _CALL_BASE)
+        chars.append(_CALL_ALPHABET[rem])
+    call = "".join(reversed(chars)).strip()
+    return (f"{call}-{ssid}" if (call and ssid) else call), word & 0x03
+
+
 def bytes_to_bits(data: bytes) -> np.ndarray:
     """Convert bytes -> MSB-first uint8 bit array."""
     arr = np.frombuffer(data, dtype=np.uint8)
@@ -197,58 +243,53 @@ def bits_to_bytes(bits: np.ndarray) -> bytes:
 
 
 def pack_header(hdr: BurstHeader) -> bytes:
-    """Serialize BurstHeader into exact 24 bytes (192 bits) with CRC-16."""
+    """Serialize BurstHeader into exact 18 bytes (144 bits) with CRC-24Q for L1 Wire v2 (R=1/4 LDPC)."""
     gid = hdr.gear_id.upper()
     if gid not in GEAR_ID_TO_IDX:
         raise ValueError(f"Unsupported gear_id: {hdr.gear_id!r}")
-    gear_idx = GEAR_ID_TO_IDX[gid]
-    flags = (
-        (HDR_FLAG_NARROW if hdr.narrow_mode else 0x00)
-        | ((hdr.rv & HDR_FLAG_RV_MASK) << HDR_FLAG_RV_SHIFT)
-        | (HDR_FLAG_BEACON if hdr.is_beacon else 0x00)
-    )
-    call_bytes = hdr.callsign.upper().encode("ascii", errors="ignore")[:10].ljust(10, b" ")
+    magic_ver = HEADER_MAGIC_NIBBLE | (hdr.version & 0x0F)
+    narrow_flag = HDR_FLAG_NARROW if hdr.narrow_mode else 0x00
     if hdr.is_beacon:
-        binfo = hdr.beacon or BeaconInfo(beacon_seq=hdr.seq_num & 0xFF)
-        w_hi, w_mid, w_lo = pack_beacon_48b(binfo)
-        n_blk = 0
-        plen_field, seq_field, res_field = w_hi, w_mid, w_lo
+        w_hi, w_mid, w_lo = pack_beacon_48b(hdr.beacon or BeaconInfo(beacon_seq=hdr.seq_num & 0xFF))
+        bseq, caps = w_hi >> 8, w_hi & 0xFF
+        gear_flags = HDR_FLAG_BEACON | narrow_flag | (bseq & 0x3F)
+        call = _pack_hdr_callsign(hdr.callsign, spare=bseq >> 6)
+        body = struct.pack(_HDR_FMT_NOCRC, magic_ver, gear_flags, call, caps, w_mid, w_lo)
     else:
-        n_blk = hdr.n_payload_blocks
-        plen_field = hdr.payload_len
-        seq_field = hdr.seq_num & 0xFFFF
-        res_field = 0
-    body = struct.pack(
-        _HDR_FMT_NOCRC,
-        HEADER_MAGIC,
-        hdr.version,
-        gear_idx,
-        flags,
-        n_blk,
-        plen_field,
-        seq_field,
-        call_bytes,
-        res_field,
-    )
-    crc = crc16_ccitt(body)
-    return body + struct.pack(">H", crc)
+        gear_flags = (GEAR_ID_TO_IDX[gid] & HDR_GEAR_MASK) | ((hdr.rv & HDR_RV_MASK) << HDR_RV_SHIFT) | narrow_flag
+        body = struct.pack(
+            _HDR_FMT_NOCRC,
+            magic_ver,
+            gear_flags,
+            _pack_hdr_callsign(hdr.callsign),
+            hdr.n_payload_blocks,
+            hdr.payload_len,
+            hdr.seq_num & 0xFFFF,
+        )
+    crc = crc24q(body)
+    return body + crc.to_bytes(3, "big")
 
 
 def unpack_header(raw: bytes) -> tuple[BurstHeader | None, bool]:
-    """Parse 24-byte BurstHeader and verify magic + CRC-16. Returns (header_or_None, crc_ok)."""
+    """Parse 18-byte L1 v2 BurstHeader and verify magic/version + CRC-24Q. Returns (header_or_None, crc_ok)."""
     if len(raw) != HEADER_BYTES:
         return None, False
-    magic, ver, gear_idx, flags, n_blk, plen_field, seq_field, call_b, res_field, rx_crc = struct.unpack(_HDR_FMT, raw)
-    calc_crc = crc16_ccitt(raw[:-2])
-    if rx_crc != calc_crc or magic != HEADER_MAGIC or ver != PROTOCOL_VERSION or gear_idx not in GEAR_IDX_TO_ID:
+    body = raw[:-3]
+    rx_crc = int.from_bytes(raw[-3:], "big")
+    if rx_crc != crc24q(body):
         return None, False
-    callsign = call_b.decode("ascii", errors="replace").strip()
-    is_beacon = bool(flags & HDR_FLAG_BEACON) and (n_blk == 0)
-    if is_beacon:
-        binfo = unpack_beacon_48b(plen_field, seq_field, res_field)
+    magic_ver, gear_flags, call_b, n_blk, plen_field, seq_field = struct.unpack(_HDR_FMT_NOCRC, body)
+    ver = magic_ver & 0x0F
+    if (magic_ver & 0xF0) != HEADER_MAGIC_NIBBLE or ver != PROTOCOL_VERSION:
+        return None, False
+    callsign, spare = _unpack_hdr_callsign(call_b)
+    narrow = bool(gear_flags & HDR_FLAG_NARROW)
+    if gear_flags & HDR_FLAG_BEACON:
+        bseq = (spare << 6) | (gear_flags & 0x3F)
+        binfo = unpack_beacon_48b((bseq << 8) | n_blk, plen_field, seq_field)
         hdr = BurstHeader(
-            gear_id=GEAR_IDX_TO_ID[gear_idx],
-            narrow_mode=bool(flags & HDR_FLAG_NARROW),
+            gear_id="G0" if narrow else "G1",
+            narrow_mode=narrow,
             n_payload_blocks=0,
             payload_len=0,
             callsign=callsign,
@@ -259,15 +300,18 @@ def unpack_header(raw: bytes) -> tuple[BurstHeader | None, bool]:
             beacon=binfo,
         )
     else:
+        gear_idx = gear_flags & HDR_GEAR_MASK
+        if gear_idx not in GEAR_IDX_TO_ID:
+            return None, False
         hdr = BurstHeader(
             gear_id=GEAR_IDX_TO_ID[gear_idx],
-            narrow_mode=bool(flags & HDR_FLAG_NARROW),
+            narrow_mode=narrow,
             n_payload_blocks=n_blk,
             payload_len=plen_field,
             callsign=callsign,
             seq_num=seq_field,
             version=ver,
-            rv=(flags >> HDR_FLAG_RV_SHIFT) & HDR_FLAG_RV_MASK,
+            rv=(gear_flags >> HDR_RV_SHIFT) & HDR_RV_MASK,
             is_beacon=False,
             beacon=None,
         )

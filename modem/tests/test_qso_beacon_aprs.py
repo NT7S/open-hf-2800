@@ -107,9 +107,9 @@ def test_header_only_micro_beacon_and_channel_metrics() -> None:
         assert hdr2.beacon.caps == caps
         assert hdr2.beacon.beacon_seq == 19
 
-    # 2. Full modulated 500 Hz G0 micro-beacon (~2.6 s) + Wide micro-beacon (~0.44 s)
+    # 2. Full modulated 500 Hz G0 micro-beacon (~3.1 s in L1 v2) + Wide micro-beacon (~0.44 s)
     tx_n = phy.encode_beacon(callsign="NT7S", grid="CN85kc", pwr_dbm=37, caps=caps, seq_num=7, narrow_mode=True)
-    assert 2.4 <= tx_n.duration_sec <= 2.9, f"Unexpected Narrow beacon duration: {tx_n.duration_sec:.2f}s"
+    assert 2.8 <= tx_n.duration_sec <= 3.4, f"Unexpected Narrow beacon duration: {tx_n.duration_sec:.2f}s"
     assert tx_n.spectrum.obw_99_hz < 500.0
 
     pad_bb = np.zeros(2400, dtype=np.complex128)
@@ -126,16 +126,21 @@ def test_header_only_micro_beacon_and_channel_metrics() -> None:
     assert 0.35 <= tx_w.duration_sec <= 0.55, f"Unexpected Wide beacon duration: {tx_w.duration_sec:.2f}s"
     sig_w = np.concatenate([pad_bb, tx_w.baseband_iq, pad_bb])
     rx_w_awgn = phy.decode_harq_baseband(sig_w, mode="wide")
-    rng = np.random.default_rng(1234)
-    sig_mp = apply_watterson_channel(sig_w, BASEBAND_FS_HZ, CHANNEL_PRESETS["moderate"], rng).y
-    rx_w_mp = phy.decode_harq_baseband(sig_mp, mode="wide")
-    assert rx_w_awgn.payload_ok and rx_w_mp.payload_ok
-    assert rx_w_mp.delay_spread_ms > rx_w_awgn.delay_spread_ms + 0.15, (
-        f"Expected higher multipath delay spread: mp={rx_w_mp.delay_spread_ms:.3f}ms vs awgn={rx_w_awgn.delay_spread_ms:.3f}ms"
+    # Median of several fades: in any single one, the second path may be too weak to count
+    spreads_mp = []
+    for seed in range(9):
+        sig_mp = apply_watterson_channel(sig_w, BASEBAND_FS_HZ, CHANNEL_PRESETS["moderate"], np.random.default_rng(seed)).y
+        rx_w_mp = phy.decode_harq_baseband(sig_mp, mode="wide")
+        assert rx_w_mp.payload_ok
+        spreads_mp.append(rx_w_mp.delay_spread_ms)
+    spread_mp = float(np.median(spreads_mp))
+    assert rx_w_awgn.payload_ok
+    assert spread_mp > rx_w_awgn.delay_spread_ms + 0.15, (
+        f"Expected higher multipath delay spread: mp={spread_mp:.3f}ms vs awgn={rx_w_awgn.delay_spread_ms:.3f}ms"
     )
     print(
         f"  [PASS] Header-Only Micro-Beacons (Narrow={tx_n.duration_sec:.2f}s, Wide={tx_w.duration_sec:.2f}s) "
-        f"& UW delay spread (AWGN={rx_w_awgn.delay_spread_ms:.2f}ms vs MP={rx_w_mp.delay_spread_ms:.2f}ms)"
+        f"& UW delay spread (AWGN={rx_w_awgn.delay_spread_ms:.2f}ms vs MP={spread_mp:.2f}ms)"
     )
 
 

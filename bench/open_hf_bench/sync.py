@@ -24,14 +24,13 @@ if str(_SIM_DIR) not in sys.path:
     sys.path.insert(0, str(_SIM_DIR))
 
 from open_hf_sim.filters import design_rrc_taps, rrc_upsample_filter
-from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence
+from open_hf_sim.l1_tables import (
+    NARROW_PREAMBLE_LEN,
+    WIDE_PREAMBLE_LEN,
+    lfsr_preamble_symbols,
+)
+from open_hf_sim.waveforms.uw_sc_fde import _uw_toeplitz_matrix, zadoff_chu_sequence
 from .audio_io import BASEBAND_FS_HZ, _kaiser_lpf, resample_fractional_sro
-
-
-WIDE_PREAMBLE_LEN = 256  # 106.7 ms at 2400 baud (+24.1 dB coherent gain)
-NARROW_PREAMBLE_LEN = 256  # 640.0 ms at 400 baud (+24.1 dB gain + 7.9 dB narrowband gain)
-WIDE_PREAMBLE_ROOT = 11
-NARROW_PREAMBLE_ROOT = 7
 
 
 @dataclass(frozen=True)
@@ -57,22 +56,18 @@ class TrackingEstimate:
     sro_ppm: float
     uw_snr_db: float
     uw_peaks_offset_sym: np.ndarray
+    uw_coherence: float = 1.0
 
 
 @lru_cache(maxsize=4)
 def get_preamble_symbols(narrow_mode: bool = False) -> np.ndarray:
-    """Return constant-amplitude dual-chirp CAZAC preamble [ZC(N/2, +r), ZC(N/2, -r)].
+    """Return 256-symbol constant-modulus pi/2-BPSK LFSR m-sequence thumbtack preamble (L1 v2).
 
-    Pairing opposite-slope Zadoff-Chu halves preserves 0 dB PAPR and full +24.1 dB coherent gain
-    while turning the ZC delay-Doppler ambiguity ridge into a unique thumbtack peak at (t=0, f=0).
+    Distinct primitive degree-8 LFSR polynomials for wide (0x11D) and narrow (0x171) give full
+    +24.1 dB coherent gain on AWGN and eliminate Zadoff-Chu delay-Doppler ambiguity ridges under
+    fast 3 Hz NVIS fading (#10), with zero NumPy RNG dependence (#9).
     """
-    if narrow_mode:
-        half = NARROW_PREAMBLE_LEN // 2
-        z_up = zadoff_chu_sequence(half, root=NARROW_PREAMBLE_ROOT)
-        return np.concatenate([z_up, np.conj(z_up)])
-    half = WIDE_PREAMBLE_LEN // 2
-    z_up = zadoff_chu_sequence(half, root=WIDE_PREAMBLE_ROOT)
-    return np.concatenate([z_up, np.conj(z_up)])
+    return lfsr_preamble_symbols(narrow_mode)
 
 
 def _parabolic_peak_offset(y_m1: float, y_0: float, y_p1: float) -> float:
@@ -141,10 +136,10 @@ def acquire_preamble(
     if n_2x < L_2x + 4:
         return SyncAcquisition(False, 0.0, threshold_z, 0.0, 0.0, 0.0, narrow_mode, np.zeros(1), np.zeros(1))
 
-    # Anti-aliasing & adjacent-slot rejection via linear-phase Kaiser FIR (>85-90 dB stopband)
-    # Prevents rectangular-FFT spectral leakage from loud adjacent 500 Hz slots false-triggering empty slots!
-    bw_keep = min(0.45 * fs_2x, (0.55 if narrow_mode else 0.60) * baud + max_cfo_hz + (0.0 if narrow_mode else 150.0))
-    n_taps_lp = 257 if narrow_mode else 65
+    # Anti-aliasing & adjacent-slot rejection via linear-phase Kaiser FIR (>90 dB stopband before fs_2x/2)
+    # Prevents loud adjacent 500 Hz slots (e.g. 1500 Hz aliasing at 750 Hz into 2250 Hz's 800 Hz fs_2x) from ghost-triggering!
+    bw_keep = min((0.41 if narrow_mode else 0.45) * fs_2x, (0.55 if narrow_mode else 0.60) * baud + max_cfo_hz + (0.0 if narrow_mode else 150.0))
+    n_taps_lp = 513 if narrow_mode else 65
     beta_lp = 9.0 if narrow_mode else 8.0
     h_lp = _cached_decim_lpf(round(bw_keep / fs_hz, 6), n_taps_lp, beta_lp)
     out_len = n_in + n_taps_lp - 1
@@ -159,7 +154,10 @@ def acquire_preamble(
     pwr_2x = rx_2x.real ** 2 + rx_2x.imag ** 2
     csum = np.concatenate([[0.0], np.cumsum(pwr_2x)])
     valid_len = n_2x - L_2x + 1
-    e_floor = max(1e-12, 1e-6 * float(np.mean(pwr_2x)) * float(L_2x))
+    in_pwr = float(np.mean(sig.real ** 2 + sig.imag ** 2)) if n_in > 0 else 0.0
+    # Floor against -40 dB of total baseband power so -65 dB RRC sidelobe skirts of an adjacent slot
+    # never ghost-trigger on noiseless audio (real weak AWGN/signals sit >= -30 dB of passband power)
+    e_floor = max(1e-12, 1e-6 * float(np.mean(pwr_2x)) * float(L_2x), 1e-4 * in_pwr * float(L_2x))
     win_energy = np.maximum(csum[L_2x : L_2x + valid_len] - csum[:valid_len], e_floor)
 
     # Effective independent complex degrees of freedom in L_2x samples after anti-aliasing LPF:
@@ -176,7 +174,9 @@ def acquire_preamble(
     # while template p[k] lies ENTIRELY inside +-bw_keep, so E[|sum w_lp[k] p*[k]|^2] is STILL N0 * fs_2x * e_pre!
     # Therefore E[|c|^2] / (E_r * e_pre) = (N0 * fs_2x * e_pre) / (L_2x * N0 * 2 * bw_keep * e_pre) = fs_2x / (2 * bw_keep * L_2x)!
     # So Z = (2 * bw_keep / fs_2x) * L_2x * |c|^2 / (E_r * e_pre) has EXACT mean 1.0 under H0!
-    norm_factor = (2.0 * bw_keep / fs_2x) * float(L_2x) / max(e_pre, 1e-18)
+    # Exact equivalent noise bandwidth of the Kaiser anti-aliasing FIR (so E[Z] == 1.000 under H0)
+    enbw_hz = fs_hz * float(np.sum(h_lp ** 2)) / max(float(np.sum(h_lp)) ** 2, 1e-18)
+    norm_factor = (enbw_hz / fs_2x) * float(L_2x) / max(e_pre, 1e-18)
 
     # 2D FFT delay-frequency bank
     n_fft = 1 << int(math.ceil(math.log2(n_2x + L_2x)))
@@ -208,6 +208,53 @@ def acquire_preamble(
             best_cfo_coarse = float(b_sh) * df_fft
             best_profile = z_curve
 
+    use_segmented = False
+    n_segs = 4
+    seg_len = L_2x // n_segs
+    seg_threshold_z = threshold_z + 20.5  # Gamma(4, 1) CFAR threshold (~40.0 -> zero Pfa in bandlimited noise)
+
+    if best_z < threshold_z and narrow_mode and seg_len >= 16:
+        # Pass 2 (Narrow fading fallback, #10): 4x64-symbol (160 ms) non-coherent segment combining
+        # rescues fast 3-6 Hz NVIS/auroral fading where coherent 640 ms correlation cancels across flips!
+        t_seg = (seg_len / 2.0) / baud
+        step_hz_s = max(df_fft, min(3.5, 0.35 / t_seg))
+        step_bins_s = max(1, int(round(step_hz_s / df_fft)))
+        bin_shifts_s = np.arange(-max_bins, max_bins + 1, step_bins_s, dtype=np.int32)
+        seg_F = [np.fft.fft(pre_2x[s * seg_len : (s + 1) * seg_len], n=n_fft) for s in range(n_segs)]
+        seg_e = [
+            max(float(np.sum(pre_2x[s * seg_len : (s + 1) * seg_len].real ** 2 + pre_2x[s * seg_len : (s + 1) * seg_len].imag ** 2)), 1e-18)
+            for s in range(n_segs)
+        ]
+        norm_s = (enbw_hz / fs_2x) * float(seg_len)
+        best_zs = -1.0
+        best_idx_s = 0
+        best_cfo_s = 0.0
+        best_prof_s = best_profile
+        for b_sh in bin_shifts_s:
+            z_sum = np.zeros(valid_len, dtype=np.float64)
+            for s in range(n_segs):
+                c_s = np.fft.ifft(RX_F * np.conj(np.roll(seg_F[s], int(b_sh))))[s * seg_len : s * seg_len + valid_len]
+                e_s = np.maximum(
+                    csum[(s + 1) * seg_len : (s + 1) * seg_len + valid_len]
+                    - csum[s * seg_len : s * seg_len + valid_len],
+                    e_floor / float(n_segs),
+                )
+                z_sum += norm_s * (c_s.real ** 2 + c_s.imag ** 2) / (e_s * seg_e[s])
+            idx_max = int(np.argmax(z_sum))
+            val_max = float(z_sum[idx_max])
+            if val_max > best_zs:
+                best_zs = val_max
+                best_idx_s = idx_max
+                best_cfo_s = float(b_sh) * df_fft
+                best_prof_s = z_sum
+        if best_zs >= seg_threshold_z:
+            best_z = best_zs
+            best_idx_2x = best_idx_s
+            best_cfo_coarse = best_cfo_s
+            best_profile = best_prof_s
+            step_hz = step_hz_s
+            use_segmented = True
+
     # Diagnostic profile window (+-120 ms around peak)
     win_half = min(valid_len // 2, int(round(0.12 * fs_2x)))
     p_lo = max(0, best_idx_2x - win_half)
@@ -215,7 +262,7 @@ def acquire_preamble(
     prof_slice = best_profile[p_lo:p_hi]
     prof_ms = (np.arange(p_lo, p_hi, dtype=np.float64) - best_idx_2x) * (1000.0 / fs_2x)
 
-    if best_z < threshold_z:
+    if not use_segmented and best_z < threshold_z:
         return SyncAcquisition(
             detected=False,
             metric_z=best_z,
@@ -228,15 +275,21 @@ def acquire_preamble(
             corr_time_ms=prof_ms,
         )
 
-    # --- Stage 2: Fine CFO refinement around best_cfo_coarse (+- step_hz in 15 steps) ---
+    # --- Stage 2: Fine CFO refinement around best_cfo_coarse (+- 1.5*step_hz in 17 steps) ---
     seg_2x = rx_2x[best_idx_2x : best_idx_2x + L_2x]
-    t_seg = np.arange(L_2x, dtype=np.float64) / fs_2x
+    t_seg_arr = np.arange(L_2x, dtype=np.float64) / fs_2x
     fine_grid = np.linspace(best_cfo_coarse - 1.5 * step_hz, best_cfo_coarse + 1.5 * step_hz, 17)
     fine_scores = np.empty(len(fine_grid), dtype=np.float64)
     for idx_f, f_cand in enumerate(fine_grid):
-        derot = seg_2x * np.exp(-2j * np.pi * f_cand * t_seg)
-        c_val = np.vdot(pre_2x, derot)
-        fine_scores[idx_f] = float(abs(c_val) ** 2)
+        derot = seg_2x * np.exp(-2j * np.pi * f_cand * t_seg_arr)
+        if use_segmented:
+            fine_scores[idx_f] = sum(
+                float(abs(np.vdot(pre_2x[s * seg_len : (s + 1) * seg_len], derot[s * seg_len : (s + 1) * seg_len])) ** 2)
+                for s in range(n_segs)
+            )
+        else:
+            c_val = np.vdot(pre_2x, derot)
+            fine_scores[idx_f] = float(abs(c_val) ** 2)
     f_best_i = int(np.argmax(fine_scores))
     cfo_refined = float(fine_grid[f_best_i])
     if 0 < f_best_i < len(fine_grid) - 1:
@@ -246,7 +299,6 @@ def acquire_preamble(
         ) * df_fine
 
     # --- Stage 3: Full-rate (19.2 kHz) fractional sample timing & earliest multipath lock ---
-    # Strip refined coarse CFO from a local window around best_idx_2x * decim
     coarse_samp = best_idx_2x * decim
     search_rad = max(24, 14 * sps)  # +-14 symbols covers > 5 ms multipath + edge margin
     win_lo = max(0, coarse_samp - search_rad)
@@ -255,27 +307,36 @@ def acquire_preamble(
     t_loc = np.arange(len(local_bb), dtype=np.float64) / fs_hz
     local_derot = local_bb * np.exp(-2j * np.pi * cfo_refined * t_loc)
 
-    # Full-rate matched RRC filter -> correlate at every sample offset against symbol-spaced pre_syms
     mf_loc = _fast_matched_filter_bb(local_derot, sps=sps, alpha=alpha, span_symbols=24)
-    # Build sparse upsampled template of pre_syms (nonzero every `sps` samples)
-    tmpl_len = (n_pre - 1) * sps + 1
-    tmpl = np.zeros(tmpl_len, dtype=np.complex128)
-    tmpl[::sps] = pre_syms
-
-    n_valid_loc = len(mf_loc) - tmpl_len + 1
+    n_valid_loc = len(mf_loc) - (n_pre - 1) * sps
     if n_valid_loc <= 4:
         start_exact = float(coarse_samp)
     else:
-        n_fft_loc = 1 << int(math.ceil(math.log2(len(mf_loc) + tmpl_len)))
-        c_loc = np.fft.ifft(np.fft.fft(mf_loc, n=n_fft_loc) * np.conj(np.fft.fft(tmpl, n=n_fft_loc)))[:n_valid_loc]
-        mag2 = c_loc.real ** 2 + c_loc.imag ** 2
+        if use_segmented:
+            seg_syms = n_pre // n_segs
+            tmpl_len = (seg_syms - 1) * sps + 1
+            n_fft_loc = 1 << int(math.ceil(math.log2(len(mf_loc) + tmpl_len)))
+            MF_F = np.fft.fft(mf_loc, n=n_fft_loc)
+            mag2 = np.zeros(n_valid_loc, dtype=np.float64)
+            for s in range(n_segs):
+                tmpl = np.zeros(tmpl_len, dtype=np.complex128)
+                tmpl[::sps] = pre_syms[s * seg_syms : (s + 1) * seg_syms]
+                c_s = np.fft.ifft(MF_F * np.conj(np.fft.fft(tmpl, n=n_fft_loc)))[
+                    s * seg_syms * sps : s * seg_syms * sps + n_valid_loc
+                ]
+                mag2 += c_s.real ** 2 + c_s.imag ** 2
+        else:
+            tmpl_len = (n_pre - 1) * sps + 1
+            tmpl = np.zeros(tmpl_len, dtype=np.complex128)
+            tmpl[::sps] = pre_syms
+            n_fft_loc = 1 << int(math.ceil(math.log2(len(mf_loc) + tmpl_len)))
+            c_loc = np.fft.ifft(np.fft.fft(mf_loc, n=n_fft_loc) * np.conj(np.fft.fft(tmpl, n=n_fft_loc)))[:n_valid_loc]
+            mag2 = c_loc.real ** 2 + c_loc.imag ** 2
         pk_max = int(np.argmax(mag2))
         val_max = float(mag2[pk_max])
 
-        # Earliest-path selection for multipath channels (so delayed 2nd path never tricks us into
-        # locking onto lag +10 instead of lag 0!): find local peaks within [pk_max - 12*sps .. pk_max]
-        # that exceed 22% of val_max (i.e. within -6.5 dB of strongest path, since Watterson paths are equal power)
-        earl_lo = max(1, pk_max - 12 * sps)
+        earl_rad = (4 if narrow_mode else 12) * sps
+        earl_lo = max(1, pk_max - earl_rad)
         chosen = pk_max
         for idx_c in range(earl_lo, pk_max + 1):
             if mag2[idx_c] >= 0.22 * val_max and mag2[idx_c] >= mag2[idx_c - 1] and mag2[idx_c] >= mag2[min(idx_c + 1, n_valid_loc - 1)]:
@@ -301,6 +362,86 @@ def acquire_preamble(
         corr_profile=prof_slice,
         corr_time_ms=prof_ms,
     )
+
+
+def _uw_fit_residual(
+    mf_bb: np.ndarray,
+    start_sample: float,
+    n_blocks: int,
+    n_data: int,
+    n_uw: int,
+    sps: int,
+    l_pre: int,
+    l_post: int,
+    zc_root: int,
+) -> float:
+    """Energy in the ISI-free UW samples that no channel within [-l_pre, +l_post] can explain at this timing."""
+    U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=zc_root)
+    q, _ = np.linalg.qr(U)
+    starts = int(round(start_sample)) + (np.arange(n_blocks + 1) * (n_data + n_uw) + n_start) * sps
+    idx = starts[:, None] + np.arange(U.shape[0]) * sps
+    y = mf_bb[np.clip(idx, 0, len(mf_bb) - 1)]
+    return float(np.sum(np.abs(y) ** 2) - np.sum(np.abs(y @ q.conj()) ** 2))
+
+
+def refine_earliest_path_from_uws(
+    mf_bb: np.ndarray,
+    payload_start_sample: float,
+    n_blocks: int,
+    n_data: int,
+    n_uw: int,
+    sps: int,
+    l_pre: int,
+    l_post: int,
+    zc_root: int = 5,
+) -> float:
+    """Measure averaged UW multipath delay profile across all UWs and re-center onto earliest path (#10).
+
+    Prevents CIR tap clipping when path 1 was faded during preamble acquisition so sync locked onto
+    a delayed path (e.g. +4 ms), which later puts path 1 outside [-l_pre, +l_post] when it returns.
+    """
+    n_block = n_data + n_uw
+    n_uws = n_blocks + 1
+    if n_uws < 2:
+        return payload_start_sample
+    uw = zadoff_chu_sequence(n_uw, root=zc_root)
+    max_shift_sym = max(3, min(12, l_post))
+    shifts = np.arange(-max_shift_sym, 3, dtype=np.int64)
+    pdp = np.zeros(len(shifts), dtype=np.float64)
+    offsets = np.arange(n_uw, dtype=np.int64) * sps
+    for i_s, sh_sym in enumerate(shifts):
+        acc = 0.0
+        count = 0
+        for k in range(n_uws):
+            base = int(round(payload_start_sample + (k * n_block + int(sh_sym)) * sps))
+            idx = base + offsets
+            if idx[0] < 0 or idx[-1] >= len(mf_bb):
+                continue
+            c = complex(np.vdot(uw, mf_bb[idx]))
+            acc += c.real * c.real + c.imag * c.imag
+            count += 1
+        pdp[i_s] = acc / float(max(count, 1))
+
+    pk_val = float(np.max(pdp))
+    if pk_val <= 1e-12:
+        return payload_start_sample
+    floor_val = float(np.median(pdp))
+    thresh = max(0.15 * pk_val, 6.0 * floor_val)
+    chosen_sym = 0
+    for i_s, sh_sym in enumerate(shifts):
+        if pdp[i_s] >= thresh:
+            left_ok = (i_s == 0) or (pdp[i_s] >= pdp[i_s - 1])
+            right_ok = (i_s == len(shifts) - 1) or (pdp[i_s] >= pdp[i_s + 1])
+            if left_ok and right_ok:
+                chosen_sym = int(sh_sym)
+                break
+    if chosen_sym < -(l_pre - 1) or chosen_sym > 1:
+        # Data next to the UWs can correlate like an early path, so only move if the UWs really fit better there.
+        shifted = payload_start_sample + float(chosen_sym * sps)
+        geom = (n_blocks, n_data, n_uw, sps, l_pre, l_post, zc_root)
+        if _uw_fit_residual(mf_bb, shifted, *geom) < _uw_fit_residual(mf_bb, payload_start_sample, *geom):
+            return shifted
+    return payload_start_sample
 
 
 def track_fine_cfo_and_sro_from_uws(
@@ -356,9 +497,11 @@ def track_fine_cfo_and_sro_from_uws(
         uw_corrs[k] = best_c
         uw_weights[k] = max(best_m2, 1e-12)
 
-    # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block) = +-9.4 Hz)
+    # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block))
     adj = np.conj(uw_corrs[:-1]) * uw_corrs[1:]
     mean_adj = complex(np.sum(adj))
+    adj_den = max(float(np.sum(np.abs(uw_corrs[:-1]) * np.abs(uw_corrs[1:]))), 1e-12)
+    uw_coh = float(np.clip(abs(mean_adj) / adj_den, 0.0, 1.0))
     dt_block = float(n_block) / baud
     fine_cfo = math.atan2(mean_adj.imag, mean_adj.real) / (2.0 * math.pi * dt_block)
 
@@ -389,4 +532,5 @@ def track_fine_cfo_and_sro_from_uws(
         sro_ppm=sro_ppm,
         uw_snr_db=uw_snr_db,
         uw_peaks_offset_sym=uw_peaks_samp / float(sps),
+        uw_coherence=uw_coh,
     )

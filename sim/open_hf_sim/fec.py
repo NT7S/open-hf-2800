@@ -1,8 +1,8 @@
 """Vectorized Quasi-Cyclic LDPC (IRA dual-diagonal) encoder and Normalized Min-Sum decoder.
 
-Supports N = 576 coded bits (Z = 24, Nb = 24) across rates R in {1/3, 1/2, 2/3, 3/4, 5/6}
-with exact O(N) encoding, girth >= 6 shift construction, and batched NumPy NMS decoding
-producing both posterior LLRs and extrinsic LLRs for Iterative Turbo-FDE.
+Supports N = 576 coded bits (Z = 24, Nb = 24) across rates R in {1/4, 1/3, 1/2, 2/3, 3/4, 5/6}
+with exact O(N) encoding, frozen girth >= 6 static shift tables (Issue #9, zero RNG dependence),
+and batched NumPy NMS decoding producing both posterior and extrinsic LLRs for Iterative Turbo-FDE.
 """
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import numpy as np
+
+from .l1_tables import QC_LDPC_BASE_HD, QC_LDPC_Z
 
 
 @dataclass
@@ -196,118 +198,29 @@ class QCLDPCCode:
         )
 
 
-def _has_4cycle_with_col(base_h: np.ndarray, col: int, z: int) -> bool:
-    """Check whether column `col` introduces any 4-cycle with columns 0..col-1 in lifted H."""
-    m_b = base_h.shape[0]
-    rows_c = np.where(base_h[:, col] >= 0)[0]
-    if len(rows_c) < 2:
-        return False
-    for prev in range(col):
-        # Rows where both col and prev are non-negative
-        common = [r for r in rows_c if base_h[r, prev] >= 0]
-        if len(common) < 2:
-            continue
-        # Any pair (r1, r2) gives a 4-cycle iff (s[r1,col] - s[r2,col] - s[r1,prev] + s[r2,prev]) % z == 0
-        for i in range(len(common)):
-            r1 = common[i]
-            for j in range(i + 1, len(common)):
-                r2 = common[j]
-                diff = (
-                    int(base_h[r1, col])
-                    - int(base_h[r2, col])
-                    - int(base_h[r1, prev])
-                    + int(base_h[r2, prev])
-                ) % z
-                if diff == 0:
-                    return True
-    return False
-
-
-def _build_base_matrix(k_b: int, m_b: int, z: int, seed: int) -> tuple[np.ndarray, int]:
-    """Construct a deterministic girth >= 6 QC-LDPC base matrix [H_d | H_p]."""
-    rng = np.random.default_rng(seed)
+def _build_full_base_matrix(rate_label: str) -> tuple[np.ndarray, int, int, int]:
+    """Assemble full frozen girth >= 6 QC-LDPC base matrix [H_d | H_p] from static spec tables (zero RNG)."""
+    hd_rows = QC_LDPC_BASE_HD[rate_label]
+    hd = np.asarray(hd_rows, dtype=np.int32)
+    m_b, k_b = hd.shape
     r_mid = m_b // 2
     n_b = k_b + m_b
     full_h = np.full((m_b, n_b), -1, dtype=np.int32)
+    full_h[:, :k_b] = hd
 
-    # Populate H_p first (dual-diagonal IRA structure)
+    # Fixed dual-diagonal IRA parity submatrix H_p
     full_h[0, k_b] = 1
     full_h[r_mid, k_b] = 0
     full_h[m_b - 1, k_b] = 1
     for j in range(1, m_b):
         full_h[j - 1, k_b + j] = 0
         full_h[j, k_b + j] = 0
-
-    # Target column weights for H_d (irregular mix for sharp waterfall & low error floor)
-    if m_b >= 12:
-        # R=1/3 or R=1/2: mix of weight 3 and weight 4 (and a few weight 5 for R=1/3)
-        weights = [4 if c < k_b // 2 else 3 for c in range(k_b)]
-        if m_b == 16:
-            weights = [5 if c < 3 else 4 if c < 6 else 3 for c in range(k_b)]
-    elif m_b >= 6:
-        # R=2/3 or R=3/4: mostly weight 3, some weight 4
-        weights = [4 if c < k_b // 4 else 3 for c in range(k_b)]
-    else:
-        # R=5/6 (m_b=4): weight 3 for all data columns (gives check degree ~17)
-        weights = [3] * k_b
-
-    # Build H_d column by column, balancing row degrees and enforcing girth >= 6 against ALL placed cols
-    row_deg = np.sum(full_h >= 0, axis=1).astype(np.int32)
-    # Place H_p columns conceptually first by checking against [0..c-1] AND [k_b..n_b-1]
-    placed_cols = list(range(k_b, n_b))
-
-    for c in range(k_b):
-        w = min(weights[c], m_b)
-        found = False
-        for attempt in range(400):
-            # Prefer rows with lowest current degree (PEG-like row balancing)
-            noise = rng.uniform(0.0, 0.35 + 0.01 * attempt, size=m_b)
-            cand_rows = np.argsort(row_deg + noise)[:w]
-            shifts = rng.integers(0, z, size=w, dtype=np.int32)
-
-            full_h[:, c] = -1
-            full_h[cand_rows, c] = shifts
-
-            # Check 4-cycles against all already placed columns (previous data + parity)
-            bad = False
-            for other in placed_cols:
-                common = [r for r in cand_rows if full_h[r, other] >= 0]
-                if len(common) < 2:
-                    continue
-                for i in range(len(common)):
-                    r1 = int(common[i])
-                    for j in range(i + 1, len(common)):
-                        r2 = int(common[j])
-                        diff = (
-                            int(full_h[r1, c])
-                            - int(full_h[r2, c])
-                            - int(full_h[r1, other])
-                            + int(full_h[r2, other])
-                        ) % z
-                        if diff == 0:
-                            bad = True
-                            break
-                    if bad:
-                        break
-                if bad:
-                    break
-
-            if not bad:
-                row_deg[cand_rows] += 1
-                placed_cols.append(c)
-                found = True
-                break
-
-        if not found:
-            # Fallback: accept lowest 4-cycle count (should not trigger for Z=24)
-            row_deg[cand_rows] += 1
-            placed_cols.append(c)
-
-    return full_h, r_mid
+    return full_h, k_b, m_b, r_mid
 
 
-def _compile_code(rate_label: str, k_b: int, m_b: int, z: int, seed: int) -> QCLDPCCode:
-    full_h, r_mid = _build_base_matrix(k_b, m_b, z, seed)
+def _compile_code(rate_label: str) -> QCLDPCCode:
+    full_h, k_b, m_b, r_mid = _build_full_base_matrix(rate_label)
+    z = QC_LDPC_Z
     n_b = k_b + m_b
     M = m_b * z
     N = n_b * z
@@ -378,27 +291,26 @@ def _compile_code(rate_label: str, k_b: int, m_b: int, z: int, seed: int) -> QCL
     )
 
 
-_RATE_SPECS: dict[str, tuple[int, int, int, int]] = {
-    # label: (k_b, m_b, z, seed) -> all N = 576
-    "1/3": (8, 16, 24, 1013),
-    "1/2": (12, 12, 24, 1012),
-    "2/3": (16, 8, 24, 1023),
-    "3/4": (18, 6, 24, 1034),
-    "5/6": (20, 4, 24, 1056),
+_RATE_VALUES: dict[str, float] = {
+    "1/4": 1.0 / 4.0,
+    "1/3": 1.0 / 3.0,
+    "1/2": 1.0 / 2.0,
+    "2/3": 2.0 / 3.0,
+    "3/4": 3.0 / 4.0,
+    "5/6": 5.0 / 6.0,
 }
 
 
 def canonical_rate_label(rate: float) -> str:
     """Map float code rate to nearest supported canonical QC-LDPC rate string."""
-    best_lbl = min(_RATE_SPECS.keys(), key=lambda lbl: abs(eval(lbl) - rate))
-    if abs(eval(best_lbl) - rate) > 0.03:
-        raise ValueError(f"Unsupported code rate {rate:.3f}; supported: {list(_RATE_SPECS)}")
+    best_lbl = min(_RATE_VALUES.keys(), key=lambda lbl: abs(_RATE_VALUES[lbl] - rate))
+    if abs(_RATE_VALUES[best_lbl] - rate) > 0.03:
+        raise ValueError(f"Unsupported code rate {rate:.3f}; supported: {list(_RATE_VALUES)}")
     return best_lbl
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=12)
 def get_ldpc_code(rate: float | str) -> QCLDPCCode:
-    """Return cached N=576 QC-LDPC code for the given rate."""
+    """Return cached N=576 frozen QC-LDPC code for the given rate."""
     lbl = rate if isinstance(rate, str) else canonical_rate_label(rate)
-    k_b, m_b, z, seed = _RATE_SPECS[lbl]
-    return _compile_code(lbl, k_b, m_b, z, seed)
+    return _compile_code(lbl)

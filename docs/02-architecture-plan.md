@@ -46,21 +46,21 @@ Four practical constraints dominate real amateur HF links:
 | Good HF path | +10 to +18 dB | `G4`/`G5` 16/32-APSK (R3/4) | ~5,400–7,500 bps |
 | Noisy / fading | +2 to +9 dB | `G2`/`G3` QPSK / 8-PSK (R1/2–R2/3) | ~1,800–3,600 bps |
 | At noise floor | −4 to +1 dB | `G1` $\pi/2$-BPSK (R1/3) | ~600 bps |
-| Buried in noise | −12 to −5 dB | `G0` 500 Hz Narrow BPSK (R1/3) | ~100 bps |
+| Buried in noise | −12 to −5 dB | `G0` 500 Hz Narrow BPSK (R1/3) | ~80 bps |
 
 #### High-SNR 500 Hz Narrowband Sub-Ladder (`N1`–`N3`, 472 Hz OBW)
-For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (`472 Hz` OBW) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband:
+For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (`472 Hz` OBW) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband. L1 Wire v2 uses **100 ms blocks (`n_data=24, n_uw=16`, 60% payload efficiency)** paired with time-varying cubic/linear banded MMSE equalization and thumbtack m-sequence preambles so narrow gears stay reliable even under 3 Hz NVIS fading:
 
 | Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Burst PHY Rate | 1-CW User Payload (`DGRAM`) |
 | :---: | :--- | :---: | :---: | :---: |
-| **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 100 bps | 2 B *(2 CW = 26 B)* |
-| **`N1`** | QPSK $R=1/2$ | −2 dB | **300 bps** | **14 B** (~3.56 s burst) |
-| **`N2`** | 8-PSK $R=2/3$ | +3 dB | **600 bps** | **26 B** (~3.24 s burst) |
-| **`N3`** | 16-APSK $R=3/4$ | +8 dB | **900 bps** | **32 B** (~3.08 s burst) |
+| **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 80 bps | 2 B *(2 CW = 26 B)* |
+| **`N1`** | QPSK $R=1/2$ | −2 dB | **240 bps** | **14 B** (~4.34 s burst) |
+| **`N2`** | 8-PSK $R=2/3$ | +3 dB | **480 bps** | **26 B** (~3.94 s burst) |
+| **`N3`** | 16-APSK $R=3/4$ | +8 dB | **720 bps** | **32 B** (~3.74 s burst) |
 
-- **L1 Header-Only Micro-Beacons (`n_payload_blocks = 0`):** Setting `HDR_FLAG_BEACON` inside the 24-byte rugged `BurstHeader` packs a **6-char Maidenhead grid** (25 b) + precision flag (1 b) + **TX power (0–63 dBm)** (6 b) + **8-bit station capability mask** (`QRP`, `POTA`, `SOTA`, `IGATE`, `BBS`, `WINLINK`, `WIDE`, `SPOTTER`) + **8-bit beacon sequence** directly into the header with zero payload blocks — **2.66 s** in 500 Hz `G0` (−10 to −12 dB SNR) or **0.45 s** in Wide mode.
+- **L1 Header-Only Micro-Beacons (`n_payload_blocks = 0`):** Setting `HDR_FLAG_BEACON` inside the 18-byte rugged `R=1/4` + CRC-24Q `BurstHeader` packs a **6-char Maidenhead grid** (25 b) + precision flag (1 b) + **TX power (0–63 dBm)** (6 b) + **8-bit station capability mask** (`QRP`, `POTA`, `SOTA`, `IGATE`, `BBS`, `WINLINK`, `WIDE`, `SPOTTER`) + **8-bit beacon sequence** directly into the header with zero payload blocks — **3.14 s** in 500 Hz Narrow (−10 to −12 dB SNR) or **0.45 s** in Wide mode.
 - **Channel-Quality Telemetry:** Every decoded burst exports blind UW-measured **SNR**, **post-EQ EVM**, **RMS multipath delay spread ($\tau_{\text{rms}}$ in ms)**, and **Doppler temporal coherence** for propagation spotting.
-- **FEC & ARQ:** Rate-compatible **QC-LDPC** data blocks + compact 25-byte binary **SACK** bursts (`FLAG_NARROW` supports closed-loop `G0 → N1 → N2 → N3` ACDS ACM too) with **Type-II Incremental Redundancy HARQ** (`RV0`..`RV3`, including connectionless Chase `RV3` repeats on `DGRAM`s).
+- **FEC & ARQ:** Frozen static-table **QC-LDPC** (`sim/open_hf_sim/l1_tables.py`, zero RNG dependence) + compact 25-byte binary **SACK** bursts (`FLAG_NARROW` supports closed-loop `G0 → N1 → N2 → N3` ACDS ACM too) with **Type-II Incremental Redundancy HARQ** (`RV0`..`RV3`, including connectionless Chase `RV3` repeats on `DGRAM`s).
 - **8-Bit Clean UTF-8 & Compression:** All payloads are 8-bit clean (full Unicode/emoji UTF-8 support), with optional open `zstd`/`zlib` stream compression.
 
 ---
@@ -71,7 +71,7 @@ For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **
 - Runs on a PC / Raspberry Pi / ARM DSP board via standard USB audio interface (~300–2700 Hz baseband).
 - Zero-ALC drive (**~18–22 W avg clean output** at −43 dBc ACPR per Phase 1 Rapp-PA simulation; pending wideband RF verification), AGC-Slow, multi-second adaptive bursts to amortize 100–250 ms mechanical relay T/R turnaround.
 - RX FDE automatically compensates analog/DSP SSB filter group delay.
-- **Expected Tier 1 ↔ Tier 1 PHY burst ceiling:** ~100 bps up to **~9–10.5 kbps PHY burst rate** (sustained ARQ throughput depends on burst aggregation & T/R turnaround).
+- **Expected Tier 1 ↔ Tier 1 PHY burst ceiling:** ~80 bps up to **~9–10.5 kbps PHY burst rate** (sustained ARQ throughput depends on burst aggregation & T/R turnaround).
 
 ### Tier 2 — Purpose-Tuned Direct-Sampling SDR Transceiver
 Fully interoperable with Tier 1, while unlocking six hardware gains:

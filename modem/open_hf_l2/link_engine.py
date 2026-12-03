@@ -1482,7 +1482,7 @@ class OpenHFLinkEngine:
 
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:
         if pkt.is_baseband:
-            rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint)
+            rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint, carrier_hz=pkt.carrier_hz)
             rx.carrier_hz = float(pkt.carrier_hz)
             rx_peak = float(np.max(np.abs(pkt.samples))) if len(pkt.samples) else 0.0
             rx_rms = float(np.sqrt(np.mean(np.abs(pkt.samples) ** 2))) if len(pkt.samples) else 0.0

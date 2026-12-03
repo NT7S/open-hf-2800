@@ -24,7 +24,7 @@ class GearProfile:
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
 GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,  100,   -10.0, -99.0,   48),
+    GearProfile("G0", True,   80,   -10.0, -99.0,   48),
     GearProfile("G1", False, 600,    -2.0,   0.0,  128),
     GearProfile("G2", False, 1800,    4.5,   6.5,  256),
     GearProfile("G3", False, 3600,   10.0,  12.0,  448),
@@ -36,12 +36,12 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
 # 500 Hz Narrowband ACM ladder (472 Hz OBW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
-# 500 Hz enjoys a +7 dB noise-bandwidth advantage relative to the 2.5 kHz SNR reference!
+# L1 v2 (#10): 24 data + 16 UW (100 ms blocks, 60% efficiency) -> 80 / 240 / 480 / 720 bps PHY burst rate.
 NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True, 100, -10.0, -99.0,  48),
-    GearProfile("N1", True, 300,  -2.0,   0.0,  96),
-    GearProfile("N2", True, 600,   3.0,   5.0, 160),
-    GearProfile("N3", True, 900,   8.0,  10.0, 224),
+    GearProfile("G0", True,  80, -10.0, -99.0,  48),
+    GearProfile("N1", True, 240,  -2.0,   0.0,  96),
+    GearProfile("N2", True, 480,   3.0,   5.0, 160),
+    GearProfile("N3", True, 720,   8.0,  10.0, 224),
 )
 NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
 ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}

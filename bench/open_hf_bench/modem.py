@@ -18,6 +18,7 @@ from open_hf_sim.config import BlankerConfig, GearSpec, SimConfig
 from open_hf_sim.constellations import demap_hard, demap_llr, get_constellation, map_bits, soft_symbols_from_llrs
 from open_hf_sim.fec import get_ldpc_code
 from open_hf_sim.filters import SpectralMetrics, measure_spectrum_and_acpr, rrc_upsample_filter
+from open_hf_sim.l1_tables import INTERLEAVER_TAG_HEADER, closed_form_interleaver, lfsr_filler_bits
 from open_hf_sim.pa import measure_papr
 from open_hf_sim.waveforms.uw_sc_fde import UWSCFDEWaveform, _uw_toeplitz_matrix, zadoff_chu_sequence
 
@@ -45,6 +46,7 @@ from .sync import (
     _fast_matched_filter_bb,
     acquire_preamble,
     get_preamble_symbols,
+    refine_earliest_path_from_uws,
     track_fine_cfo_and_sro_from_uws,
 )
 
@@ -87,12 +89,9 @@ class RxResult:
     hum_gain_db: float = 0.0  # UW residual reduction (dB) from blind multiplicative hum cancellation
 
 
-def _deterministic_interleaver(n_bits: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n_bits)
-    inv = np.empty_like(perm)
-    inv[perm] = np.arange(n_bits)
-    return perm, inv
+def _deterministic_interleaver(n_bits: int, tag: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Closed-form integer coprime affine interleaver (L1 Wire v2, Issue #9: zero RNG)."""
+    return closed_form_interleaver(n_bits, tag=tag)
 
 
 def _sample_symbols_fractional(
@@ -141,12 +140,13 @@ class BenchModem:
     def _mode_geom(self, narrow_mode: bool) -> tuple[float, float, int, int, int, int, int, int]:
         """Return (baud, alpha, sps, n_data, n_uw, hdr_blocks, l_pre, l_post).
 
-        Wide mode uses l_pre=3, l_post=11 (15 taps, 18 ISI-free UW obs) so the CIR captures
-        both symmetric pre-cursor ringing of linear-phase DSP SSB filters (e.g. IC-7300/IC-705)
-        AND up to 4.58 ms of post-cursor HF multipath.
+        - Narrow mode (L1 v2, #10): 400 Bd, n_data=24, n_uw=16 (100 ms/block, hdr_blocks=24),
+          l_pre=2, l_post=3 (6 taps = -5.0..+7.5 ms, 5 DOF in UW noise estimation).
+        - Wide mode: 2400 Bd, n_data=96, n_uw=32 (53.3 ms/block, hdr_blocks=6),
+          l_pre=3, l_post=11 (15 taps, 18 ISI-free UW obs for DSP SSB pre-ringing + 4.58 ms multipath).
         """
         if narrow_mode:
-            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 400.0, 0.18, 48, 16, 12, 2, 4
+            baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 400.0, 0.18, 24, 16, 24, 2, 3
         else:
             baud, alpha, n_data, n_uw, hdr_blk, l_pre, l_post = 2400.0, 0.15, 96, 32, 6, 3, 11
         sps = int(round(self.sim_cfg.fs_hz / baud))
@@ -161,12 +161,12 @@ class BenchModem:
         carrier_hz: float = USB_CARRIER_HZ,
         peak_dbfs: float = -1.5,
     ) -> TxResult:
-        """Encode arbitrary payload bytes into a complete self-syncing UW-SC-FDE burst."""
+        """Encode arbitrary payload bytes into a complete self-syncing UW-SC-FDE burst (L1 Wire v2)."""
         gear = self.gears[gear_id.upper()]
         narrow = gear.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self._mode_geom(narrow)
         const_hdr = get_constellation("pi2_bpsk")
-        ldpc_hdr = get_ldpc_code("1/3")
+        ldpc_hdr = get_ldpc_code("1/4")
         const_pay = get_constellation(gear.modulation)
         ldpc_pay = get_ldpc_code(gear.code_rate)
 
@@ -190,17 +190,16 @@ class BenchModem:
             )
         slot_bits = n_pay_blocks * n_data * m_pay
 
-        perm_pay, _ = _deterministic_interleaver(total_coded_bits, seed=0x2801 + total_coded_bits)
+        perm_pay, _ = _deterministic_interleaver(total_coded_bits, tag=1)  # RV0 tag = 1
         pay_interleaved = pay_coded[perm_pay]
         if slot_bits > total_coded_bits:
-            pad_rng = np.random.default_rng(0x97307)
-            filler = pad_rng.integers(0, 2, size=slot_bits - total_coded_bits, dtype=np.uint8)
+            filler = lfsr_filler_bits(slot_bits - total_coded_bits, rv=0)
             pay_tx_bits = np.concatenate([pay_interleaved, filler])
         else:
             pay_tx_bits = pay_interleaved
         pay_syms = map_bits(pay_tx_bits, const_pay)
 
-        # 2. Pack 24-byte (192-bit) self-describing header with § 97.119 callsign + CRC-16
+        # 2. Pack rugged 18-byte (144-bit) L1 v2 header (R=1/4 QC-LDPC + CRC-24Q + § 97.119 callsign)
         hdr = BurstHeader(
             gear_id=gear.gear_id,
             narrow_mode=narrow,
@@ -210,9 +209,9 @@ class BenchModem:
             seq_num=seq_num,
         )
         hdr_bits = bytes_to_bits(pack_header(hdr))
-        assert len(hdr_bits) == ldpc_hdr.k_bits == 192
+        assert len(hdr_bits) == ldpc_hdr.k_bits == 144
         hdr_coded = ldpc_hdr.encode(hdr_bits)  # 576 bits
-        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), seed=0x2800)
+        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), tag=INTERLEAVER_TAG_HEADER)
         hdr_syms = map_bits(hdr_coded[perm_hdr], const_hdr)
         assert len(hdr_syms) == hdr_blk * n_data
 
@@ -267,10 +266,10 @@ class BenchModem:
         carrier_hz: float = USB_CARRIER_HZ,
         peak_dbfs: float = -1.5,
     ) -> TxResult:
-        """Encode a Header-Only Micro-Beacon (n_payload_blocks=0: 2.60 s Narrow G0 / 0.44 s Wide)."""
+        """Encode a Header-Only Micro-Beacon (n_payload_blocks=0: 3.04 s Narrow R=1/4 / 0.44 s Wide)."""
         baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self._mode_geom(narrow_mode)
         const_hdr = get_constellation("pi2_bpsk")
-        ldpc_hdr = get_ldpc_code("1/3")
+        ldpc_hdr = get_ldpc_code("1/4")
 
         binfo = BeaconInfo(grid=grid, pwr_dbm=pwr_dbm, caps=caps, beacon_seq=seq_num & 0xFF)
         hdr = BurstHeader(
@@ -286,7 +285,7 @@ class BenchModem:
         )
         hdr_bits = bytes_to_bits(pack_header(hdr))
         hdr_coded = ldpc_hdr.encode(hdr_bits)
-        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), seed=0x2800)
+        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), tag=INTERLEAVER_TAG_HEADER)
         hdr_syms = map_bits(hdr_coded[perm_hdr], const_hdr)
 
         pre = get_preamble_symbols(narrow_mode)
@@ -475,7 +474,7 @@ class BenchModem:
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
 
-    def _equalize_and_decode_blocks(
+    def _estimate_uw_cirs(
         self,
         rx_syms: np.ndarray,
         n_blocks: int,
@@ -483,36 +482,20 @@ class BenchModem:
         n_uw: int,
         l_pre: int,
         l_post: int,
-        const_name: str,
-        code_rate: float | str,
-        n_cw: int,
-        interleaver_seed: int,
-        turbo_passes: int = 3,
-        llr_clip: float = 20.0,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
-        """Blind UW-based LMMSE CIR estimation + Iterative Turbo-FDE + QC-LDPC decode on a contiguous block run.
-
-        rx_syms starts at the leading UW of the block run (length >= n_uw + n_blocks * (n_data + n_uw)).
-        Returns (info_bits_hat, eq_data_syms, H_blocks, converged_flags, est_snr_db, evm_db).
-        """
+    ) -> tuple[np.ndarray, np.ndarray, float, float, float, int, int]:
+        """Blind 2-pass LMMSE CIR estimation at each UW + coherence and noise-variance measurement."""
         n_block = n_data + n_uw
-        const = get_constellation(const_name)
-        ldpc = get_ldpc_code(code_rate)
-        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
         U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=self.ZC_ROOT)
         n_obs, n_taps = U.shape
         Uh = U.conj().T
 
-        # First-pass LS CIR estimate at each UW to estimate signal & noise power blindly from UW residuals!
         pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
-        h_ls = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
         resid_pwrs: list[float] = []
         sig_pwrs: list[float] = []
         for k in range(n_blocks + 1):
             off = k * n_block
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             hk = pinv_ls @ y_obs
-            h_ls[k] = hk
             res = y_obs - U @ hk
             dof = max(n_obs - n_taps, 1)
             resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
@@ -522,7 +505,6 @@ class BenchModem:
         est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-7)
         est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
 
-        # Second-pass LMMSE-regularized CIR estimation using blind estimated SNR
         tap_prior = max(est_sig_pwr / float(n_taps), 1e-6)
         reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
         pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
@@ -533,8 +515,6 @@ class BenchModem:
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             h_uws[k] = pinv_lmmse @ y_obs
 
-        # Measure UW-to-UW channel coherence: on quiet/static/bench channels (coh > 0.96), smooth
-        # across 6 neighboring UWs (~7.8 dB cleaner CIR); on fast fading paths, use local 2-UW interp.
         if n_blocks >= 2:
             num_c = float(np.abs(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
             den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
@@ -556,62 +536,258 @@ class BenchModem:
                 h_circ[lag % n_block] = h_mid[i_t]
             H_blocks[k] = np.fft.fft(h_circ)
 
-        rx_blocks = rx_syms[n_uw : n_uw + n_blocks * n_block].reshape(n_blocks, n_block)
-        Y_blocks = np.fft.fft(rx_blocks, axis=1)
+        return h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs
 
-        total_coded_bits = n_cw * ldpc.n_bits
-        perm, inv_perm = _deterministic_interleaver(total_coded_bits, seed=interleaver_seed)
-        slot_bits = n_blocks * n_data * const.bits_per_symbol
+    def _build_tv_mmse_blocks(
+        self,
+        rx_syms: np.ndarray,
+        h_uws: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        coh: float,
+        n_start: int,
+        n_obs: int,
+        est_snr_db: float = 20.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build per-block time-varying banded channel matrices H_tv and UW-subtracted observations (#10)."""
+        n_block = n_data + n_uw
+        n_taps = h_uws.shape[1]
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        uw_center = n_start + 0.5 * (n_obs - 1)
+        y_rel_lo = n_uw - l_pre
+        y_rel_hi = n_uw + n_data + l_post
+        n_y = y_rel_hi - y_rel_lo
+        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        t_pos = (y_rel_lo + np.arange(n_y, dtype=np.float64) - uw_center) / float(n_block)
 
-        soft_mean = np.zeros((n_blocks, n_block), dtype=np.complex128)
-        soft_mean[:, n_data:] = uw[None, :]
-        soft_var = np.ones((n_blocks, n_block), dtype=np.float64)
-        soft_var[:, n_data:] = 0.0
-
-        eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
-        info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
-        converged = np.zeros(n_cw, dtype=bool)
-        H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
-
-        for p_idx in range(max(1, turbo_passes)):
-            if p_idx == 0:
-                W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
-                alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
-                x_hat = np.fft.ifft(W * Y_blocks, axis=1) / alpha_eq
-                post_var = np.maximum((1.0 - alpha_eq) / alpha_eq, 1e-6)
+        H_list = np.empty((n_blocks, n_y, n_data), dtype=np.complex128)
+        y_clean_list = np.empty((n_blocks, n_y), dtype=np.complex128)
+        for k in range(n_blocks):
+            if coh > 0.985 and n_blocks >= 4:
+                lo = max(0, k - 2)
+                hi = min(n_blocks + 1, k + 4)
+                h_row = np.broadcast_to(np.mean(h_uws[lo:hi], axis=0)[None, :], (n_y, n_taps))
+            elif n_blocks >= 3 and est_snr_db >= 10.0:
+                km1 = max(0, k - 1)
+                kp2 = min(n_blocks, k + 2)
+                p0, p1, p2, p3 = h_uws[km1], h_uws[k], h_uws[k + 1], h_uws[kp2]
+                t = t_pos[:, None]
+                t2 = t * t
+                t3 = t2 * t
+                h_row = 0.5 * (
+                    (2.0 * p1[None, :])
+                    + (-p0 + p2)[None, :] * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3)[None, :] * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3)[None, :] * t3
+                )
             else:
-                v_bar = np.maximum(np.mean(soft_var, axis=1, keepdims=True), 1e-4)
-                W_ic = np.conj(H_blocks) / (v_bar * H_abs2 + est_noise_var)
-                beta = np.maximum(np.mean(np.real(W_ic * H_blocks), axis=1, keepdims=True), 1e-6)
-                S_bar = np.fft.fft(soft_mean, axis=1)
-                resid_f = Y_blocks - H_blocks * S_bar
-                x_hat = (np.fft.ifft(W_ic * resid_f, axis=1) / beta) + soft_mean
-                post_var = np.maximum((1.0 / beta) - v_bar, 1e-5)
+                t = t_pos[:, None]
+                h_row = (1.0 - t) * h_uws[k][None, :] + t * h_uws[k + 1][None, :]
 
+            H_mat = np.zeros((n_y, n_data), dtype=np.complex128)
+            uw_contrib = np.zeros(n_y, dtype=np.complex128)
+            for row_i in range(n_y):
+                r = y_rel_lo + row_i
+                for i_t, lag in enumerate(lags):
+                    src = r - int(lag)
+                    hv = h_row[row_i, i_t]
+                    if 0 <= src < n_uw:
+                        uw_contrib[row_i] += hv * uw[src]
+                    elif n_uw <= src < n_uw + n_data:
+                        H_mat[row_i, src - n_uw] += hv
+                    elif n_uw + n_data <= src < n_uw + n_data + n_uw:
+                        uw_contrib[row_i] += hv * uw[src - (n_uw + n_data)]
+            base_off = k * n_block
+            y_clean_list[k] = rx_syms[base_off + y_rel_lo : base_off + y_rel_hi] - uw_contrib
+            H_list[k] = H_mat
+        return H_list, y_clean_list
+
+    def equalize_blocks_to_llrs(
+        self,
+        rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        const_name: str,
+        llr_clip: float = 20.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+        """1-pass adaptive equalizer (TV-MMSE on narrow/fading channels, FFT-FDE on static wide) -> bit LLRs."""
+        n_block = n_data + n_uw
+        const = get_constellation(const_name)
+        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+        )
+        use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
+        if use_tv:
+            H_list, y_clean_list = self._build_tv_mmse_blocks(
+                rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
+            )
+            eq_data_2d = np.empty((n_blocks, n_data), dtype=np.complex128)
+            eq_var_2d = np.empty((n_blocks, n_data), dtype=np.float64)
+            I_d = np.eye(n_data, dtype=np.complex128)
+            for k in range(n_blocks):
+                H = H_list[k]
+                Hh = H.conj().T
+                A_inv = np.linalg.inv(Hh @ H + est_noise_var * I_d)
+                x_mmse = A_inv @ (Hh @ y_clean_list[k])
+                diag_inv = np.maximum(np.real(np.diag(A_inv)), 1e-12)
+                bias = np.clip(1.0 - est_noise_var * diag_inv, 1e-6, 1.0 - 1e-9)
+                eq_data_2d[k] = x_mmse / bias
+                eq_var_2d[k] = np.maximum((1.0 - bias) / bias, 1e-6)
+            eq_data = eq_data_2d.reshape(-1)
+            eq_var = eq_var_2d.reshape(-1)
+        else:
+            rx_blocks = rx_syms[n_uw : n_uw + n_blocks * n_block].reshape(n_blocks, n_block)
+            Y_blocks = np.fft.fft(rx_blocks, axis=1)
+            H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
+            W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
+            alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
+            x_hat = np.fft.ifft(W * Y_blocks, axis=1) / alpha_eq
+            post_var = np.maximum((1.0 - alpha_eq) / alpha_eq, 1e-6)
             eq_data = x_hat[:, :n_data].reshape(-1)
             eq_var = np.broadcast_to(post_var, (n_blocks, n_data)).reshape(-1)
 
-            llrs_all = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
-            llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
-            info_hat, _, ext_cw, converged = ldpc.decode(
-                llrs_cw,
-                max_iter=self.sim_cfg.ldpc_max_iter,
-                llr_clip=llr_clip,
+        llrs = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
+        hard_b = demap_hard(eq_data, const)
+        ideal_s = map_bits(hard_b, const)
+        evm_db = 10.0 * math.log10(max(float(np.mean(np.abs(eq_data - ideal_s) ** 2)), 1e-12))
+        return llrs, eq_data, H_blocks, est_noise_var, est_snr_db, evm_db
+
+    def _equalize_and_decode_blocks(
+        self,
+        rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        const_name: str,
+        code_rate: float | str,
+        n_cw: int,
+        interleaver_tag: int,
+        turbo_passes: int = 3,
+        llr_clip: float = 20.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+        """Blind UW-based LMMSE CIR estimation + Iterative Turbo TV-MMSE/FDE + QC-LDPC decode (#10).
+
+        Uses exact time-varying cubic/linear banded MMSE + Wang-Poor Turbo-MMSE Soft-IC on narrow
+        or fading channels (coh <= 0.96), and fast FFT Turbo-FDE on static wide channels (coh > 0.96).
+        """
+        n_block = n_data + n_uw
+        const = get_constellation(const_name)
+        ldpc = get_ldpc_code(code_rate)
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+        )
+
+        total_coded_bits = n_cw * ldpc.n_bits
+        perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)
+        slot_bits = n_blocks * n_data * const.bits_per_symbol
+
+        use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
+        eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
+        info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
+        converged = np.zeros(n_cw, dtype=bool)
+        ldpc_iters = max(25, self.sim_cfg.ldpc_max_iter)
+
+        if use_tv:
+            H_list, y_clean_list = self._build_tv_mmse_blocks(
+                rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
             )
+            n_y = H_list.shape[1]
+            soft_mean_tv = np.zeros((n_blocks, n_data), dtype=np.complex128)
+            soft_var_tv = np.ones((n_blocks, n_data), dtype=np.float64)
+            eq_data_2d = np.zeros((n_blocks, n_data), dtype=np.complex128)
+            eq_var_2d = np.ones((n_blocks, n_data), dtype=np.float64)
+            I_d = np.eye(n_data, dtype=np.complex128)
+            I_y = np.eye(n_y, dtype=np.complex128)
 
-            if np.all(converged) or p_idx == turbo_passes - 1:
-                break
+            for p_idx in range(max(1, turbo_passes)):
+                for k in range(n_blocks):
+                    H = H_list[k]
+                    Hh = H.conj().T
+                    yc = y_clean_list[k]
+                    if p_idx == 0:
+                        A_inv = np.linalg.inv(Hh @ H + est_noise_var * I_d)
+                        x_mmse = A_inv @ (Hh @ yc)
+                        diag_inv = np.maximum(np.real(np.diag(A_inv)), 1e-12)
+                        bias = np.clip(1.0 - est_noise_var * diag_inv, 1e-6, 1.0 - 1e-9)
+                        eq_data_2d[k] = x_mmse / bias
+                        eq_var_2d[k] = np.maximum((1.0 - bias) / bias, 1e-6)
+                    else:
+                        v = np.maximum(soft_var_tv[k], 1e-5)
+                        sbar = soft_mean_tv[k]
+                        resid = yc - H @ sbar
+                        C_y = (H * v[None, :]) @ Hh + est_noise_var * I_y
+                        C_inv_H = np.linalg.solve(C_y, H)
+                        C_inv_r = np.linalg.solve(C_y, resid)
+                        beta = np.maximum(np.real(np.sum(np.conj(H) * C_inv_H, axis=0)), 1e-6)
+                        num = np.sum(np.conj(H) * C_inv_r[:, None], axis=0)
+                        eq_data_2d[k] = sbar + num / beta
+                        eq_var_2d[k] = np.maximum((1.0 / beta) - v, 1e-5)
 
-            ext_interleaved = ext_cw.reshape(-1)[perm]
-            if slot_bits > total_coded_bits:
-                ext_full = np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
-            else:
-                ext_full = ext_interleaved
-            s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
-            soft_mean[:, :n_data] = s_m.reshape(n_blocks, n_data)
-            soft_var[:, :n_data] = s_v.reshape(n_blocks, n_data)
+                eq_data = eq_data_2d.reshape(-1)
+                llrs_all = demap_llr(eq_data, noise_var=eq_var_2d.reshape(-1), const=const, method="max_log", llr_clip=llr_clip)
+                llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
+                info_hat, _, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
+                if np.all(converged) or p_idx == turbo_passes - 1:
+                    break
+                ext_interleaved = ext_cw.reshape(-1)[perm]
+                ext_full = (
+                    np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
+                    if slot_bits > total_coded_bits
+                    else ext_interleaved
+                )
+                s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
+                soft_mean_tv = s_m.reshape(n_blocks, n_data)
+                soft_var_tv = s_v.reshape(n_blocks, n_data)
+        else:
+            rx_blocks = rx_syms[n_uw : n_uw + n_blocks * n_block].reshape(n_blocks, n_block)
+            Y_blocks = np.fft.fft(rx_blocks, axis=1)
+            soft_mean = np.zeros((n_blocks, n_block), dtype=np.complex128)
+            soft_mean[:, n_data:] = uw[None, :]
+            soft_var = np.ones((n_blocks, n_block), dtype=np.float64)
+            soft_var[:, n_data:] = 0.0
+            H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
 
-        # Decision-directed EVM of equalized payload symbols
+            for p_idx in range(max(1, turbo_passes)):
+                if p_idx == 0:
+                    W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
+                    alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
+                    x_hat = np.fft.ifft(W * Y_blocks, axis=1) / alpha_eq
+                    post_var = np.maximum((1.0 - alpha_eq) / alpha_eq, 1e-6)
+                else:
+                    v_bar = np.maximum(np.mean(soft_var, axis=1, keepdims=True), 1e-4)
+                    W_ic = np.conj(H_blocks) / (v_bar * H_abs2 + est_noise_var)
+                    beta = np.maximum(np.mean(np.real(W_ic * H_blocks), axis=1, keepdims=True), 1e-6)
+                    S_bar = np.fft.fft(soft_mean, axis=1)
+                    resid_f = Y_blocks - H_blocks * S_bar
+                    x_hat = (np.fft.ifft(W_ic * resid_f, axis=1) / beta) + soft_mean
+                    post_var = np.maximum((1.0 / beta) - v_bar, 1e-5)
+
+                eq_data = x_hat[:, :n_data].reshape(-1)
+                eq_var = np.broadcast_to(post_var, (n_blocks, n_data)).reshape(-1)
+                llrs_all = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
+                llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
+                info_hat, _, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
+                if np.all(converged) or p_idx == turbo_passes - 1:
+                    break
+                ext_interleaved = ext_cw.reshape(-1)[perm]
+                ext_full = (
+                    np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
+                    if slot_bits > total_coded_bits
+                    else ext_interleaved
+                )
+                s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
+                soft_mean[:, :n_data] = s_m.reshape(n_blocks, n_data)
+                soft_var[:, :n_data] = s_v.reshape(n_blocks, n_data)
+
         hard_b = demap_hard(eq_data, const)
         ideal_s = map_bits(hard_b, const)
         err_pwr = float(np.mean(np.abs(eq_data - ideal_s) ** 2))
@@ -683,14 +859,18 @@ class BenchModem:
         if hdr_hi > hdr_lo + 64:
             sig_clean[hdr_lo:hdr_hi], blanked_frac = apply_qrn_blanker(sig[hdr_lo:hdr_hi], blk_cfg)
 
-        # 3. Strip coarse CFO from baseband capture
+        # 3. Strip coarse CFO from baseband capture & re-center onto earliest UW multipath arrival (#10)
         t_all = np.arange(len(sig_clean), dtype=np.float64) / self.sim_cfg.fs_hz
         bb_c1 = sig_clean * np.exp(-2j * np.pi * sync.cfo_hz * t_all)
+        mf_c1 = _fast_matched_filter_bb(bb_c1, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+        hdr_start_bb = refine_earliest_path_from_uws(
+            mf_c1, sync.payload_start_sample_bb, hdr_blk, n_data, n_uw, sps, l_pre, l_post, self.ZC_ROOT
+        )
 
-        # 4. Header-stage fine CFO tracking across the header UWs
+        # 4. Header-stage fine CFO tracking across the header UWs (coherence-gated against NVIS Doppler)
         trk_hdr = track_fine_cfo_and_sro_from_uws(
             rx_bb_derot=bb_c1,
-            payload_start_sample=sync.payload_start_sample_bb,
+            payload_start_sample=hdr_start_bb,
             n_total_blocks=hdr_blk,
             n_data=n_data,
             n_uw=n_uw,
@@ -699,13 +879,14 @@ class BenchModem:
             fs_hz=self.sim_cfg.fs_hz,
             zc_root=self.ZC_ROOT,
         )
-        cfo_so_far = sync.cfo_hz + trk_hdr.fine_cfo_hz
+        hdr_fine_cfo = trk_hdr.fine_cfo_hz if (trk_hdr.uw_coherence >= 0.70 or abs(trk_hdr.fine_cfo_hz) < 1.2) else 0.0
+        cfo_so_far = sync.cfo_hz + hdr_fine_cfo
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
 
-        # 5. Decode rugged Header Block (pi/2-BPSK R=1/3, 192 bits)
+        # 5. Decode rugged L1 v2 Header Block (pi/2-BPSK R=1/4, 144 bits + CRC-24Q)
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
         n_hdr_syms = n_uw + hdr_blk * n_block
-        hdr_rx_syms = _sample_symbols_fractional(mf_hdr, sync.payload_start_sample_bb, n_hdr_syms, sps)
+        hdr_rx_syms = _sample_symbols_fractional(mf_hdr, hdr_start_bb, n_hdr_syms, sps)
 
         hdr_info_bits, eq_hdr, H_hdr, _, est_snr_hdr, evm_hdr = self._equalize_and_decode_blocks(
             rx_syms=hdr_rx_syms,
@@ -715,9 +896,9 @@ class BenchModem:
             l_pre=l_pre,
             l_post=l_post,
             const_name="pi2_bpsk",
-            code_rate="1/3",
+            code_rate="1/4",
             n_cw=1,
-            interleaver_seed=0x2800,
+            interleaver_tag=INTERLEAVER_TAG_HEADER,
             turbo_passes=2,
             llr_clip=blk_cfg.llr_clip,
         )
@@ -769,16 +950,20 @@ class BenchModem:
         # 6. Now that we know the exact active burst length, apply kurtosis-gated QRN blanking
         # strictly across the active burst samples (zero silence dilution!) and run full-burst CFO/SRO tracking.
         n_total_blocks = hdr_blk + hdr.n_payload_blocks
-        burst_lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 4 * sps)
-        burst_hi = min(len(sig), int(math.ceil(sync.payload_start_sample_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
+        burst_lo = max(0, int(math.floor(hdr_start_bb)) - 4 * sps)
+        burst_hi = min(len(sig), int(math.ceil(hdr_start_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
         sig_clean = sig.copy()
         if burst_hi > burst_lo + 64:
             sig_clean[burst_lo:burst_hi], blanked_frac = apply_qrn_blanker(sig[burst_lo:burst_hi], blk_cfg)
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
+        mf_full_pre = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
+        pay_origin = refine_earliest_path_from_uws(
+            mf_full_pre, hdr_start_bb, n_total_blocks, n_data, n_uw, sps, l_pre, l_post, self.ZC_ROOT
+        )
 
         trk_full = track_fine_cfo_and_sro_from_uws(
             rx_bb_derot=bb_c2,
-            payload_start_sample=sync.payload_start_sample_bb,
+            payload_start_sample=pay_origin,
             n_total_blocks=n_total_blocks,
             n_data=n_data,
             n_uw=n_uw,
@@ -787,17 +972,17 @@ class BenchModem:
             fs_hz=self.sim_cfg.fs_hz,
             zc_root=self.ZC_ROOT,
         )
-        total_cfo = cfo_so_far + trk_full.fine_cfo_hz
+        full_fine_cfo = trk_full.fine_cfo_hz if (trk_full.uw_coherence >= 0.70 or abs(trk_full.fine_cfo_hz) < 1.0) else 0.0
+        total_cfo = cfo_so_far + full_fine_cfo
         sro_ppm = trk_full.sro_ppm
 
         # Re-derotate full capture with exact total CFO
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
         # Compensate soundcard SRO only when total burst timing drift exceeds ~0.04 symbols
-        # (prevents unnecessary fractional resampling from tiny measurement noise on short bursts)
+        # and channel coherence is high enough that peak shifts reflect true clock SRO (not multipath fading)
         burst_syms = n_total_blocks * n_block
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
-        pay_origin = sync.payload_start_sample_bb
-        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0:
+        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
@@ -857,7 +1042,7 @@ class BenchModem:
             const_name=gear.modulation,
             code_rate=gear.code_rate,
             n_cw=n_cw_pay,
-            interleaver_seed=0x2801 + total_coded_bits,
+            interleaver_tag=1,
             turbo_passes=turbo_passes,
             llr_clip=blk_cfg.llr_clip,
         )

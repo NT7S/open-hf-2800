@@ -62,12 +62,13 @@ class UWSCFDEWaveform(WaveformBase):
     WIDE_BLOCKS_PER_BURST = 6  # 6 * 96 = 576 data symbols -> exact m LDPC codewords per burst (320 ms)
 
     # Narrow / ACDS mode: 400 baud, RRC alpha=0.18 -> 472 Hz OBW (< 500 Hz, § 97.221(c)(2))
+    # Wave 3 (#10): 100 ms blocks (24 data + 16 UW) cut Doppler phase error 1.6x vs v1 160 ms blocks
     NARROW_BAUD = 400.0
     NARROW_ALPHA = 0.18
-    NARROW_N_DATA = 48
+    NARROW_N_DATA = 24
     NARROW_N_UW = 16
-    NARROW_N_BLOCK = 64
-    NARROW_BLOCKS_PER_BURST = 12  # 12 * 48 = 576 data symbols -> exact 1 LDPC codeword
+    NARROW_N_BLOCK = 40
+    NARROW_BLOCKS_PER_BURST = 24  # 24 * 24 = 576 data symbols -> exact 1 LDPC codeword (2.4 s)
 
     RRC_SPAN_SYM = 24
     ZC_ROOT = 5
@@ -104,7 +105,7 @@ class UWSCFDEWaveform(WaveformBase):
             n_data = self.NARROW_N_DATA
             n_uw = gear.uw_len_override or self.NARROW_N_UW
             n_blocks = self.NARROW_BLOCKS_PER_BURST
-            l_pre, l_post = 1, 3  # Covers up to 7.5 ms at 400 baud
+            l_pre, l_post = 2, 3  # Covers -5.0..+7.5 ms at 400 baud (6 taps, 5 DOF with n_uw=16)
         else:
             baud = self.WIDE_BAUD
             alpha = self.WIDE_ALPHA

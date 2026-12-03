@@ -43,10 +43,10 @@ from open_hf_sim.pa import calibrate_pa_backoff, rapp_sspa
 def test_framing_and_crc() -> None:
     hdr = BurstHeader(gear_id="G4", narrow_mode=False, n_payload_blocks=6, payload_len=142, callsign="NT7S", seq_num=7)
     raw = pack_header(hdr)
-    assert len(raw) == 24
+    assert len(raw) == 18
     hdr2, ok = unpack_header(raw)
     assert ok and hdr2 == hdr
-    # Single bit flip must fail CRC-16
+    # Single bit flip must fail CRC-24Q
     bad = bytearray(raw)
     bad[5] ^= 0x04
     _, ok_bad = unpack_header(bytes(bad))

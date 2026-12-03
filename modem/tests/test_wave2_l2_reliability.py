@@ -390,50 +390,50 @@ def test_issue6_narrow_slots_hears_1500hz_and_slot_connects() -> None:
     ra = _MultiSlotAudioBackend("W1AAA", narrow_slots_hz=None, enable_wide=False)
     rb = _MultiSlotAudioBackend("W2BBB", narrow_slots_hz=DEFAULT_NARROW_SLOTS_HZ, enable_wide=False)
     ra.peer, rb.peer = rb, ra
-    ea = OpenHFLinkEngine("W1AAA", ra, narrow_only=True, ack_timeout_sec=6.0)
-    eb = OpenHFLinkEngine("W2BBB", rb, narrow_only=True, ack_timeout_sec=6.0)
+    ea = OpenHFLinkEngine("W1AAA", ra, narrow_only=True, ack_timeout_sec=10.0)
+    eb = OpenHFLinkEngine("W2BBB", rb, narrow_only=True, ack_timeout_sec=10.0)
     rx_b = bytearray()
     eb.on_stream_data = lambda sid, off, data, fin: rx_b.extend(data)
     ea.start()
     eb.start()
     try:
         ea.connect("W2BBB")  # default 1500 Hz narrow CONNECT
-        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 15.0), (
+        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 20.0), (
             f"1500 Hz narrow CONNECT failed under --narrow-slots default! a={ea.state}, b={eb.state}"
         )
         assert round(eb.session_carrier_hz) == 1500
         ea.send_stream_data(1, b"narrow 1500Hz session ok")
-        assert _wait_until(lambda: bytes(rx_b) == b"narrow 1500Hz session ok", 15.0)
+        assert _wait_until(lambda: bytes(rx_b) == b"narrow 1500Hz session ok", 20.0)
         ea.disconnect()
-        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 10.0)
+        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 15.0)
 
         # 3. Slot-bound narrow CONNECT at 1700 Hz -> session runs cleanly on 1700 Hz!
         rx_b.clear()
         ra2 = _MultiSlotAudioBackend("W1AAA", narrow_slots_hz=DEFAULT_NARROW_SLOTS_HZ, enable_wide=False)
         ra2.peer, rb.peer = rb, ra2
         ea.stop()
-        ea = OpenHFLinkEngine("W1AAA", ra2, narrow_only=True, ack_timeout_sec=6.0)
+        ea = OpenHFLinkEngine("W1AAA", ra2, narrow_only=True, ack_timeout_sec=10.0)
         ea.start()
         ea.connect("W2BBB", carrier_hz=1700.0)
-        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 15.0), (
+        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 20.0), (
             f"1700 Hz slot-bound narrow CONNECT failed! a={ea.state}, b={eb.state}"
         )
         assert round(eb.session_carrier_hz) == 1700, f"Expected session bound to 1700 Hz, got {eb.session_carrier_hz}"
         ea.send_stream_data(1, b"narrow 1700Hz slot session ok")
-        assert _wait_until(lambda: bytes(rx_b) == b"narrow 1700Hz slot session ok", 15.0)
+        assert _wait_until(lambda: bytes(rx_b) == b"narrow 1700Hz slot session ok", 20.0)
         ea.disconnect()
-        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 10.0)
+        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 15.0)
 
         # 4. Wide-capable caller connects to off-center 1700 Hz slot -> auto-forces 500 Hz narrow for that session!
         rx_b.clear()
         ea.stop()
-        ea = OpenHFLinkEngine("W1AAA", ra2, narrow_only=False, ack_timeout_sec=6.0)
+        ea = OpenHFLinkEngine("W1AAA", ra2, narrow_only=False, ack_timeout_sec=10.0)
         ea.start()
         ea.connect("W2BBB", carrier_hz=1700.0)
         assert ea.narrow_only is True and round(ea.session_carrier_hz) == 1700
-        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 15.0)
+        assert _wait_until(lambda: ea.state == "CONNECTED" and eb.state == "CONNECTED", 20.0)
         ea.disconnect()
-        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 10.0)
+        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 15.0)
         assert ea.narrow_only is False, "Temporary slot-forced narrow mode should restore to wide after disconnect!"
     finally:
         ea.stop()

@@ -26,10 +26,7 @@ if str(_SIM_DIR) not in sys.path:
     sys.path.insert(0, str(_SIM_DIR))
 
 from open_hf_sim.fec import QCLDPCCode, get_ldpc_code  # noqa: E402
-
-
-IR_EXT_MB = 12  # 12 * Z(24) = 288 incremental parity bits per IR repair burst (RV1, RV2)
-IR_EXT_BITS = IR_EXT_MB * 24  # 288 bits
+from open_hf_sim.l1_tables import HARQ_EXT_MATRICES, IR_EXT_BITS, IR_EXT_MB  # noqa: E402
 
 
 def _compile_extended_graph(base: QCLDPCCode, ext_blocks: list[np.ndarray]) -> QCLDPCCode:
@@ -114,30 +111,10 @@ def _compile_extended_graph(base: QCLDPCCode, ext_blocks: list[np.ndarray]) -> Q
     )
 
 
-def _build_ext_parity_matrix(base: QCLDPCCode, ext_idx: int) -> np.ndarray:
-    """Build deterministic low-density quasi-cyclic extension matrix H_ext (12 x k_b) for RV1/RV2.
-
-    Every row has check weight 4-6 over systematic blocks (balanced across all k_b data columns)
-    with distinct cyclic shifts so Tanner graph cycles remain long and belief propagation converges fast.
-    """
-    seed = 0x51A00 + int(round(base.rate * 1000)) * 31 + ext_idx * 997
-    rng = np.random.default_rng(seed)
-    k_b = base.k_b
-    z = base.z
-    h_ext = np.full((IR_EXT_MB, k_b), -1, dtype=np.int32)
-
-    # Target row weight: ~4-6 systematic blocks per incremental check (optimal for Raptor-like LDPC extension)
-    row_w = min(k_b, max(3, min(6, int(round(k_b / 3.0)))))
-    col_deg = np.zeros(k_b, dtype=np.int32)
-
-    for r in range(IR_EXT_MB):
-        # Pick row_w least-used systematic columns for uniform column degree
-        noise = rng.uniform(0.0, 0.25, size=k_b)
-        cols = np.argsort(col_deg + noise)[:row_w]
-        shifts = rng.integers(0, z, size=row_w, dtype=np.int32)
-        h_ext[r, cols] = shifts
-        col_deg[cols] += 1
-    return h_ext
+def _load_ext_parity_matrices(base: QCLDPCCode) -> tuple[np.ndarray, np.ndarray]:
+    """Load frozen static Type-II IR-HARQ extension matrices (H_ext1, H_ext2) from l1_tables (Issue #9)."""
+    h1_rows, h2_rows = HARQ_EXT_MATRICES[base.rate_label]
+    return np.asarray(h1_rows, dtype=np.int32), np.asarray(h2_rows, dtype=np.int32)
 
 
 def _encode_ext_parity(u_bits: np.ndarray, h_ext: np.ndarray, z: int) -> np.ndarray:
@@ -197,8 +174,7 @@ class IRHARQCodec:
 def get_ir_harq_codec(code_rate: float | str) -> IRHARQCodec:
     """Return cached Type-II IR-HARQ codec for any open-hf-2800 rate ('1/3'..'5/6')."""
     base = get_ldpc_code(code_rate)
-    h_ext1 = _build_ext_parity_matrix(base, ext_idx=1)
-    h_ext2 = _build_ext_parity_matrix(base, ext_idx=2)
+    h_ext1, h_ext2 = _load_ext_parity_matrices(base)
     joint1 = _compile_extended_graph(base, [h_ext1])
     joint2 = _compile_extended_graph(base, [h_ext1, h_ext2])
     return IRHARQCodec(base=base, h_ext1=h_ext1, h_ext2=h_ext2, joint1=joint1, joint2=joint2)

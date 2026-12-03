@@ -58,6 +58,7 @@ from open_hf_bench.modem import BenchModem, _sample_symbols_fractional  # noqa: 
 from open_hf_bench.sync import (  # noqa: E402
     _fast_matched_filter_bb,
     acquire_preamble,
+    refine_earliest_path_from_uws,
     track_fine_cfo_and_sro_from_uws,
 )
 
@@ -575,17 +576,27 @@ class StreamingBurstDetector:
         pay_rel_audio = (self._payload_start_abs - (self._buf_start_abs + seg_start)) + pad_n
         pay_rel_bb = pay_rel_audio * (BASEBAND_FS_HZ / self.fs_audio)
         t_all = np.arange(len(bb), dtype=np.float64) / BASEBAND_FS_HZ
-        bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
-        trk = track_fine_cfo_and_sro_from_uws(
-            bb_c1, pay_rel_bb, hdr_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
-        )
-        cfo = self._active_cfo + trk.fine_cfo_hz
-        mf = _fast_matched_filter_bb(bb * np.exp(-2j * np.pi * cfo * t_all), sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
-        hdr_syms = _sample_symbols_fractional(mf, pay_rel_bb, n_uw + hdr_blk * n_block, sps)
-        hdr_bits, _, _, _, _, _ = self._bench._equalize_and_decode_blocks(
-            hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=20.0
-        )
-        hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
+
+        def decode_header(pay_start_bb: float, coarse_cfo: float):
+            # Same steps as HARQPhyModem.decode_harq_baseband: a header missed here cuts the burst off before its payload
+            bb_c1 = bb * np.exp(-2j * np.pi * coarse_cfo * t_all)
+            mf = _fast_matched_filter_bb(bb_c1, sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+            start_bb = refine_earliest_path_from_uws(
+                mf, pay_start_bb, hdr_blk, n_data, n_uw, sps, l_pre, l_post, self._bench.ZC_ROOT
+            )
+            trk = track_fine_cfo_and_sro_from_uws(
+                bb_c1, start_bb, hdr_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
+            )
+            if trk.uw_coherence >= 0.70 or abs(trk.fine_cfo_hz) < 1.2:
+                bb_c2 = bb_c1 * np.exp(-2j * np.pi * trk.fine_cfo_hz * t_all)
+                mf = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+            hdr_syms = _sample_symbols_fractional(mf, start_bb, n_uw + hdr_blk * n_block, sps)
+            hdr_bits, _, _, _, _, _ = self._bench._equalize_and_decode_blocks(
+                hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/4", 1, 0, turbo_passes=2, llr_clip=20.0
+            )
+            return unpack_header(bits_to_bytes(hdr_bits))
+
+        hdr, ok = decode_header(pay_rel_bb, self._active_cfo)
         if not ok:
             # Fallback: re-acquire preamble on the complete padded header capture to recover from any coarse
             # timing/CFO offset before deciding whether this was a true false trigger!
@@ -594,17 +605,7 @@ class StreamingBurstDetector:
                 pay_rel_bb = resync.payload_start_sample_bb
                 self._payload_start_abs = (self._buf_start_abs + seg_start) + int(round(pay_rel_bb * (self.fs_audio / BASEBAND_FS_HZ))) - pad_n
                 self._active_cfo = resync.cfo_hz
-                bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
-                trk = track_fine_cfo_and_sro_from_uws(
-                    bb_c1, pay_rel_bb, hdr_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
-                )
-                cfo = self._active_cfo + trk.fine_cfo_hz
-                mf = _fast_matched_filter_bb(bb * np.exp(-2j * np.pi * cfo * t_all), sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
-                hdr_syms = _sample_symbols_fractional(mf, pay_rel_bb, n_uw + hdr_blk * n_block, sps)
-                hdr_bits, _, _, _, _, _ = self._bench._equalize_and_decode_blocks(
-                    hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=20.0
-                )
-                hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
+                hdr, ok = decode_header(pay_rel_bb, self._active_cfo)
         self._header_parsed = True
         self._header_ok = bool(ok and hdr is not None)
         if self._header_ok and hdr is not None:

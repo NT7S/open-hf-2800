@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import sys
+import time
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,10 +23,12 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench"):
 
 from open_hf_sim.blanker import apply_qrn_blanker  # noqa: E402
 from open_hf_sim.config import BlankerConfig, SimConfig  # noqa: E402
-from open_hf_sim.constellations import demap_hard, demap_llr, get_constellation, map_bits, soft_symbols_from_llrs  # noqa: E402
+from open_hf_sim.constellations import get_constellation, map_bits  # noqa: E402
+from open_hf_sim.fec import get_ldpc_code  # noqa: E402
 from open_hf_sim.filters import measure_spectrum_and_acpr, rrc_upsample_filter  # noqa: E402
+from open_hf_sim.l1_tables import INTERLEAVER_TAG_HEADER, closed_form_interleaver, lfsr_filler_bits  # noqa: E402
 from open_hf_sim.pa import measure_papr  # noqa: E402
-from open_hf_sim.waveforms.uw_sc_fde import _uw_toeplitz_matrix, zadoff_chu_sequence  # noqa: E402
+from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence  # noqa: E402
 
 from open_hf_bench.audio_io import (  # noqa: E402
     AUDIO_FS_HZ,
@@ -44,13 +47,14 @@ from open_hf_bench.framing import (  # noqa: E402
     unpack_header,
     unpack_payload_with_crc32,
 )
-from open_hf_bench.modem import BenchModem, TxResult, _deterministic_interleaver, _sample_symbols_fractional  # noqa: E402
+from open_hf_bench.modem import BenchModem, TxResult, _sample_symbols_fractional  # noqa: E402
 from open_hf_bench.sync import (  # noqa: E402
     SyncAcquisition,
     TrackingEstimate,
     _fast_matched_filter_bb,
     acquire_preamble,
     get_preamble_symbols,
+    refine_earliest_path_from_uws,
     track_fine_cfo_and_sro_from_uws,
 )
 
@@ -83,15 +87,15 @@ class HARQRxResult:
     tracking: TrackingEstimate | None = None
 
 
-def _interleaver_seed_for_rv(total_coded_bits: int, rv: int) -> int:
-    """RV0 keeps exact Phase 2 seed `0x2801 + total_coded_bits`; RV1..RV3 get distinct permutations."""
-    if rv == 0:
-        return 0x2801 + total_coded_bits
-    return 0x2801 + total_coded_bits + rv * 0x1337
+def _interleaver_tag_for_rv(rv: int) -> int:
+    """Closed-form L1 v2 interleaver tag: 0 = header, 1..4 = RV0..RV3 (zero RNG, #9)."""
+    return (int(rv) & 0x03) + 1
 
 
 class HARQPhyModem:
-    """Phase 3 IR-HARQ-capable UW-SC-FDE physical-layer modem built on BenchModem."""
+    """Phase 3 IR-HARQ-capable UW-SC-FDE physical-layer modem built on BenchModem (L1 Wire v2)."""
+
+    HEADER_COMBINE_TTL_SEC = 25.0
 
     def __init__(self, sim_cfg: SimConfig | None = None, max_harq_entries: int = 16) -> None:
         self.bench = BenchModem(sim_cfg)
@@ -100,6 +104,8 @@ class HARQPhyModem:
         self.max_harq_entries = int(max_harq_entries)
         # Soft LLR buffer keyed by (callsign, seq_num, gear_id, payload_len)
         self._soft_buf: dict[tuple[str, int, str, int], HARQSoftEntry] = {}
+        # Recent failed-header soft LLR ring keyed by (narrow_mode, carrier_bin_50hz) for Chase header combining (#10)
+        self._hdr_soft_buf: dict[tuple[bool, int], list[tuple[float, np.ndarray]]] = {}
 
     def clear_harq_entry(self, callsign: str, seq_num: int) -> None:
         keys = [k for k in self._soft_buf if k[0] == callsign and k[1] == seq_num]
@@ -111,6 +117,9 @@ class HARQPhyModem:
         keys = [k for k in self._soft_buf if k[0].strip().upper() == cs]
         for k in keys:
             del self._soft_buf[k]
+
+    def clear_header_soft_buffer(self) -> None:
+        self._hdr_soft_buf.clear()
 
     def encode_beacon(
         self,
@@ -161,7 +170,7 @@ class HARQPhyModem:
         narrow = gear.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self.bench._mode_geom(narrow)
         const_hdr = get_constellation("pi2_bpsk")
-        ldpc_hdr = get_ir_harq_codec("1/3").base
+        ldpc_hdr = get_ldpc_code("1/4")
         const_pay = get_constellation(gear.modulation)
         harq_codec = get_ir_harq_codec(gear.code_rate)
 
@@ -185,17 +194,16 @@ class HARQPhyModem:
             )
         slot_bits = n_pay_blocks * n_data * m_pay
 
-        perm_pay, _ = _deterministic_interleaver(total_coded_bits, seed=_interleaver_seed_for_rv(total_coded_bits, rv))
+        perm_pay, _ = closed_form_interleaver(total_coded_bits, tag=_interleaver_tag_for_rv(rv))
         pay_interleaved = rv_coded[perm_pay]
         if slot_bits > total_coded_bits:
-            pad_rng = np.random.default_rng(0x97307 + rv)
-            filler = pad_rng.integers(0, 2, size=slot_bits - total_coded_bits, dtype=np.uint8)
+            filler = lfsr_filler_bits(slot_bits - total_coded_bits, rv=rv)
             pay_tx_bits = np.concatenate([pay_interleaved, filler])
         else:
             pay_tx_bits = pay_interleaved
         pay_syms = map_bits(pay_tx_bits, const_pay)
 
-        # 2. Pack rugged 24-byte BurstHeader carrying rv in flags bits 1..2
+        # 2. Pack rugged 18-byte (144-bit) L1 v2 BurstHeader carrying rv in gear_flags
         hdr = BurstHeader(
             gear_id=gear.gear_id,
             narrow_mode=narrow,
@@ -207,7 +215,7 @@ class HARQPhyModem:
         )
         hdr_bits = bytes_to_bits(pack_header(hdr))
         hdr_coded = ldpc_hdr.encode(hdr_bits)
-        perm_hdr, _ = _deterministic_interleaver(len(hdr_coded), seed=0x2800)
+        perm_hdr, _ = closed_form_interleaver(len(hdr_coded), tag=INTERLEAVER_TAG_HEADER)
         hdr_syms = map_bits(hdr_coded[perm_hdr], const_hdr)
 
         # 3. Assemble symbol stream + RRC pulse-shaping
@@ -258,76 +266,62 @@ class HARQPhyModem:
         const_name: str,
         llr_clip: float = 20.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
-        """UW LMMSE CIR estimation + 1-pass LMMSE FDE -> soft bit LLRs + channel metadata."""
-        n_block = n_data + n_uw
-        const = get_constellation(const_name)
-        U, n_start = _uw_toeplitz_matrix(n_uw, l_pre, l_post, root=self.bench.ZC_ROOT)
-        n_obs, n_taps = U.shape
-        Uh = U.conj().T
+        """UW LMMSE CIR estimation + adaptive TV-MMSE/FDE -> soft bit LLRs + channel metadata."""
+        return self.bench.equalize_blocks_to_llrs(
+            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, const_name, llr_clip=llr_clip
+        )
 
-        pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
-        resid_pwrs: list[float] = []
-        sig_pwrs: list[float] = []
-        for k in range(n_blocks + 1):
-            off = k * n_block
-            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
-            hk = pinv_ls @ y_obs
-            res = y_obs - U @ hk
-            dof = max(n_obs - n_taps, 1)
-            resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
-            sig_pwrs.append(float(np.sum(hk.real ** 2 + hk.imag ** 2)))
+    def _decode_header_with_combining(
+        self,
+        hdr_rx_syms: np.ndarray,
+        hdr_blk: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        narrow: bool,
+        carrier_hz: float,
+        llr_clip: float,
+    ) -> tuple[BurstHeader | None, bool, float, float]:
+        """Decode R=1/4 BurstHeader with automatic Chase LLR soft-combining across retries (#10)."""
+        hdr_info_bits, _, _, _, est_snr_hdr, evm_hdr = self.bench._equalize_and_decode_blocks(
+            hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/4", 1,
+            INTERLEAVER_TAG_HEADER, turbo_passes=2, llr_clip=llr_clip,
+        )
+        hdr, hdr_ok = unpack_header(bits_to_bytes(hdr_info_bits))
+        slot_key = (bool(narrow), int(round(float(carrier_hz) / 50.0)))
+        if hdr_ok and hdr is not None:
+            self._hdr_soft_buf.pop(slot_key, None)
+            return hdr, True, est_snr_hdr, evm_hdr
 
-        est_noise_var = max(float(np.median(resid_pwrs)), 1e-7)
-        est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-7)
-        est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
+        # Fresh single-burst header failed CRC-24Q: extract soft LLRs & try Chase-combining with recent failures!
+        llrs_hdr_raw, _, _, _, est_snr_hdr, evm_hdr = self._equalize_to_llrs(
+            hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", llr_clip=llr_clip
+        )
+        ldpc_hdr = get_ldpc_code("1/4")
+        _, inv_perm_hdr = closed_form_interleaver(ldpc_hdr.n_bits, tag=INTERLEAVER_TAG_HEADER)
+        llrs_cur = llrs_hdr_raw[: ldpc_hdr.n_bits][inv_perm_hdr]
 
-        tap_prior = max(est_sig_pwr / float(n_taps), 1e-6)
-        reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
-        pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
+        now = time.monotonic()
+        hist = [
+            (ts, arr)
+            for ts, arr in self._hdr_soft_buf.get(slot_key, [])
+            if (now - ts) <= self.HEADER_COMBINE_TTL_SEC
+        ]
 
-        h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
-        for k in range(n_blocks + 1):
-            off = k * n_block
-            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
-            h_uws[k] = pinv_lmmse @ y_obs
+        # Try combining with the most recent failed header, then cumulative sum over up to 3 recent headers
+        acc = llrs_cur.copy()
+        for _, prev_llrs in reversed(hist[-3:]):
+            acc = acc + prev_llrs
+            info_c, _, _, _ = ldpc_hdr.decode(acc[None, :], max_iter=35, llr_clip=llr_clip)
+            hdr_c, ok_c = unpack_header(bits_to_bytes(info_c.reshape(-1)))
+            if ok_c and hdr_c is not None:
+                self._hdr_soft_buf.pop(slot_key, None)
+                return hdr_c, True, est_snr_hdr, evm_hdr
 
-        if n_blocks >= 2:
-            num_c = float(np.abs(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
-            den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
-            coh = num_c / den_c
-        else:
-            coh = 0.0
-
-        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
-        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
-        for k in range(n_blocks):
-            if coh > 0.96:
-                lo = max(0, k - 2)
-                hi = min(n_blocks + 1, k + 4)
-                h_mid = np.mean(h_uws[lo:hi], axis=0)
-            else:
-                h_mid = 0.5 * (h_uws[k] + h_uws[k + 1])
-            h_circ = np.zeros(n_block, dtype=np.complex128)
-            for i_t, lag in enumerate(lags):
-                h_circ[lag % n_block] = h_mid[i_t]
-            H_blocks[k] = np.fft.fft(h_circ)
-
-        rx_blocks = rx_syms[n_uw : n_uw + n_blocks * n_block].reshape(n_blocks, n_block)
-        Y_blocks = np.fft.fft(rx_blocks, axis=1)
-        H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
-        W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
-        alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
-        x_hat = np.fft.ifft(W * Y_blocks, axis=1) / alpha_eq
-        post_var = np.maximum((1.0 - alpha_eq) / alpha_eq, 1e-6)
-
-        eq_data = x_hat[:, :n_data].reshape(-1)
-        eq_var = np.broadcast_to(post_var, (n_blocks, n_data)).reshape(-1)
-        llrs = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
-
-        hard_b = demap_hard(eq_data, const)
-        ideal_s = map_bits(hard_b, const)
-        evm_db = 10.0 * math.log10(max(float(np.mean(np.abs(eq_data - ideal_s) ** 2)), 1e-12))
-        return llrs, eq_data, H_blocks, est_noise_var, est_snr_db, evm_db
+        hist.append((now, llrs_cur))
+        self._hdr_soft_buf[slot_key] = hist[-4:]
+        return None, False, est_snr_hdr, evm_hdr
 
     def decode_harq_baseband(
         self,
@@ -336,12 +330,13 @@ class HARQPhyModem:
         max_cfo_hz: float = 250.0,
         blanker: BlankerConfig | None = None,
         turbo_passes: int = 3,
+        carrier_hz: float = USB_CARRIER_HZ,
     ) -> HARQRxResult:
         """Blindly acquire, equalize, soft-combine across HARQ RVs, and decode a baseband capture."""
         sig = np.asarray(rx_bb, dtype=np.complex128)
         blk_cfg = blanker if blanker is not None else BlankerConfig(enabled=True, stage="pre_filter", adaptive_kurtosis=True)
 
-        # 1. Async ZC preamble acquisition
+        # 1. Async m-sequence preamble acquisition (with 4-segment fading fallback in narrow mode)
         if mode == "wide":
             sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
         elif mode == "narrow":
@@ -362,14 +357,15 @@ class HARQPhyModem:
             return HARQRxResult(
                 detected=False, header_ok=False, payload_ok=False, header=None, payload=b"",
                 rv=0, harq_combined=False, harq_rv_count=0, next_rv_needed=0,
-                total_cfo_hz=sync.cfo_hz, sro_ppm=0.0, est_snr_db=-30.0, evm_db=0.0, sync=sync,
+                total_cfo_hz=sync.cfo_hz, sro_ppm=0.0, est_snr_db=-30.0, evm_db=0.0,
+                carrier_hz=float(carrier_hz), sync=sync,
             )
 
         narrow = sync.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self.bench._mode_geom(narrow)
         n_block = n_data + n_uw
 
-        # 2. Header-window blanking + fine CFO + rugged header decode
+        # 2. Header-window blanking + earliest-path UW re-centering + fine CFO + rugged R=1/4 header decode
         sig_clean = sig.copy()
         hdr_lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 2 * sps)
         hdr_hi = min(len(sig_clean), int(math.ceil(sync.payload_start_sample_bb + (n_uw + hdr_blk * n_block + 4) * sps)))
@@ -378,23 +374,27 @@ class HARQPhyModem:
 
         t_all = np.arange(len(sig_clean), dtype=np.float64) / self.sim_cfg.fs_hz
         bb_c1 = sig_clean * np.exp(-2j * np.pi * sync.cfo_hz * t_all)
-        trk_hdr = track_fine_cfo_and_sro_from_uws(
-            bb_c1, sync.payload_start_sample_bb, hdr_blk, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+        mf_c1 = _fast_matched_filter_bb(bb_c1, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
+        hdr_start_bb = refine_earliest_path_from_uws(
+            mf_c1, sync.payload_start_sample_bb, hdr_blk, n_data, n_uw, sps, l_pre, l_post, self.bench.ZC_ROOT
         )
-        cfo_so_far = sync.cfo_hz + trk_hdr.fine_cfo_hz
+        trk_hdr = track_fine_cfo_and_sro_from_uws(
+            bb_c1, hdr_start_bb, hdr_blk, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+        )
+        hdr_fine_cfo = trk_hdr.fine_cfo_hz if (trk_hdr.uw_coherence >= 0.70 or abs(trk_hdr.fine_cfo_hz) < 1.2) else 0.0
+        cfo_so_far = sync.cfo_hz + hdr_fine_cfo
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
-        hdr_rx_syms = _sample_symbols_fractional(mf_hdr, sync.payload_start_sample_bb, n_uw + hdr_blk * n_block, sps)
-        hdr_info_bits, _, _, _, est_snr_hdr, evm_hdr = self.bench._equalize_and_decode_blocks(
-            hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=blk_cfg.llr_clip
+        hdr_rx_syms = _sample_symbols_fractional(mf_hdr, hdr_start_bb, n_uw + hdr_blk * n_block, sps)
+        hdr, hdr_ok, est_snr_hdr, evm_hdr = self._decode_header_with_combining(
+            hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, narrow, carrier_hz, blk_cfg.llr_clip
         )
-        hdr, hdr_ok = unpack_header(bits_to_bytes(hdr_info_bits))
         if not hdr_ok or hdr is None:
             return HARQRxResult(
                 detected=True, header_ok=False, payload_ok=False, header=None, payload=b"",
                 rv=0, harq_combined=False, harq_rv_count=0, next_rv_needed=0,
                 total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=0.0,
-                sync=sync, tracking=trk_hdr,
+                carrier_hz=float(carrier_hz), sync=sync, tracking=trk_hdr,
             )
 
         # Header-Only Micro-Beacon (n_payload_blocks == 0): return immediately with UW channel quality metrics!
@@ -407,28 +407,32 @@ class HARQPhyModem:
                 rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
                 total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=evm_hdr,
                 delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
-                sync=sync, tracking=trk_hdr,
+                carrier_hz=float(carrier_hz), sync=sync, tracking=trk_hdr,
             )
 
-        # 3. Full active-burst blanking + CFO/SRO tracking + blind UW mains-hum cancellation
+        # 3. Full active-burst blanking + earliest-path alignment + CFO/SRO tracking + blind UW mains-hum cancellation
         n_total_blocks = hdr_blk + hdr.n_payload_blocks
-        burst_lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 4 * sps)
-        burst_hi = min(len(sig), int(math.ceil(sync.payload_start_sample_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
+        burst_lo = max(0, int(math.floor(hdr_start_bb)) - 4 * sps)
+        burst_hi = min(len(sig), int(math.ceil(hdr_start_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
         sig_clean = sig.copy()
         if burst_hi > burst_lo + 64:
             sig_clean[burst_lo:burst_hi], _ = apply_qrn_blanker(sig[burst_lo:burst_hi], blk_cfg)
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
+        mf_full_pre = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
+        pay_origin = refine_earliest_path_from_uws(
+            mf_full_pre, hdr_start_bb, n_total_blocks, n_data, n_uw, sps, l_pre, l_post, self.bench.ZC_ROOT
+        )
 
         trk_full = track_fine_cfo_and_sro_from_uws(
-            bb_c2, sync.payload_start_sample_bb, n_total_blocks, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+            bb_c2, pay_origin, n_total_blocks, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
         )
-        total_cfo = cfo_so_far + trk_full.fine_cfo_hz
+        full_fine_cfo = trk_full.fine_cfo_hz if (trk_full.uw_coherence >= 0.70 or abs(trk_full.fine_cfo_hz) < 1.0) else 0.0
+        total_cfo = cfo_so_far + full_fine_cfo
         sro_ppm = trk_full.sro_ppm
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
 
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(n_total_blocks * n_block)
-        pay_origin = sync.payload_start_sample_bb
-        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0:
+        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
             rate_ratio = 1.0 + sro_ppm * 1e-6
@@ -462,16 +466,17 @@ class HARQPhyModem:
         rv = hdr.rv
         bits_per_cw = harq_codec.rv_bit_length(rv)
         total_coded_bits = n_cw * bits_per_cw
-        _, inv_perm = _deterministic_interleaver(total_coded_bits, seed=_interleaver_seed_for_rv(total_coded_bits, rv))
+        rv_tag = _interleaver_tag_for_rv(rv)
+        _, inv_perm = closed_form_interleaver(total_coded_bits, tag=rv_tag)
 
         key = (hdr.callsign, hdr.seq_num, hdr.gear_id, hdr.payload_len)
         existing = self._soft_buf.get(key)
 
-        # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo-FDE first!
+        # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo TV-MMSE/FDE first!
         if rv in (0, 3) and existing is None:
             info_bits, _, _, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
                 pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
-                gear.modulation, gear.code_rate, n_cw, _interleaver_seed_for_rv(total_coded_bits, rv),
+                gear.modulation, gear.code_rate, n_cw, rv_tag,
                 turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
             )
             payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
@@ -482,7 +487,7 @@ class HARQPhyModem:
                     total_cfo_hz=total_cfo, sro_ppm=sro_ppm, est_snr_db=est_snr_db, evm_db=evm_db,
                     hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db,
                     delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
-                    sync=sync, tracking=trk_full,
+                    carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
                 )
 
         # Extract 1-pass soft LLRs for HARQ soft-buffer combining (RV0 fail, or RV1/RV2/RV3 repair!)
@@ -493,7 +498,6 @@ class HARQPhyModem:
 
         if existing is None:
             if len(self._soft_buf) >= self.max_harq_entries:
-                # Evict oldest buffered frame
                 oldest_key = next(iter(self._soft_buf))
                 del self._soft_buf[oldest_key]
             existing = HARQSoftEntry(
@@ -509,7 +513,6 @@ class HARQPhyModem:
         rv_count = existing.rv_count
         next_rv = existing.next_requested_rv()
         if pay_ok:
-            # Free soft buffer on successful CRC-32 convergence!
             self._soft_buf.pop(key, None)
 
         return HARQRxResult(
@@ -530,6 +533,7 @@ class HARQPhyModem:
             hum_gain_db=hum_gain_db,
             delay_spread_ms=tau_rms_ms,
             doppler_coherence=dop_coh,
+            carrier_hz=float(carrier_hz),
             sync=sync,
             tracking=trk_full,
         )
@@ -545,6 +549,8 @@ class HARQPhyModem:
         turbo_passes: int = 3,
     ) -> HARQRxResult:
         bb = usb_audio_to_baseband(audio, fs_audio=fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=carrier_hz)
-        res = self.decode_harq_baseband(bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes)
+        res = self.decode_harq_baseband(
+            bb, mode=mode, max_cfo_hz=max_cfo_hz, blanker=blanker, turbo_passes=turbo_passes, carrier_hz=carrier_hz
+        )
         res.carrier_hz = float(carrier_hz)
         return res
