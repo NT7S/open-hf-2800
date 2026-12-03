@@ -182,10 +182,13 @@ class StreamingBurstDetector:
         seg_start = max(0, self._burst_start_abs - self._buf_start_abs)
         seg_end = min(len(self._buf), hdr_end_abs - self._buf_start_abs)
         seg = self._buf[seg_start:seg_end]
-        bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
+        # Re-anchor payload start inside bb (pad 50 ms on edges so FFT Hilbert has zero step transient!)
+        pad_n = int(0.05 * self.fs_audio)
+        seg_pad = np.concatenate([np.zeros(pad_n, dtype=np.float64), seg, np.zeros(pad_n, dtype=np.float64)])
+        bb = usb_audio_to_baseband(seg_pad, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
 
-        # Re-anchor payload start inside bb
-        pay_rel_audio = self._payload_start_abs - (self._buf_start_abs + seg_start)
+        # Re-anchor payload start inside padded bb
+        pay_rel_audio = (self._payload_start_abs - (self._buf_start_abs + seg_start)) + pad_n
         pay_rel_bb = pay_rel_audio * (BASEBAND_FS_HZ / self.fs_audio)
         t_all = np.arange(len(bb), dtype=np.float64) / BASEBAND_FS_HZ
         bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
@@ -199,6 +202,25 @@ class StreamingBurstDetector:
             hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=20.0
         )
         hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
+        if not ok:
+            # Fallback: re-acquire preamble on the complete padded header capture to recover from any coarse
+            # timing/CFO offset before deciding whether this was a true false trigger!
+            resync = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=self._active_narrow, max_cfo_hz=self.max_cfo_hz, threshold_z=24.0)
+            if resync.detected:
+                pay_rel_bb = resync.payload_start_sample_bb
+                self._payload_start_abs = (self._buf_start_abs + seg_start) + int(round(pay_rel_bb * (self.fs_audio / BASEBAND_FS_HZ))) - pad_n
+                self._active_cfo = resync.cfo_hz
+                bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
+                trk = track_fine_cfo_and_sro_from_uws(
+                    bb_c1, pay_rel_bb, hdr_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
+                )
+                cfo = self._active_cfo + trk.fine_cfo_hz
+                mf = _fast_matched_filter_bb(bb * np.exp(-2j * np.pi * cfo * t_all), sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+                hdr_syms = _sample_symbols_fractional(mf, pay_rel_bb, n_uw + hdr_blk * n_block, sps)
+                hdr_bits, _, _, _, _, _ = self._bench._equalize_and_decode_blocks(
+                    hdr_syms, hdr_blk, n_data, n_uw, l_pre, l_post, "pi2_bpsk", "1/3", 1, 0x2800, turbo_passes=2, llr_clip=20.0
+                )
+                hdr, ok = unpack_header(bits_to_bytes(hdr_bits))
         self._header_parsed = True
         if ok and hdr is not None:
             n_tot_blk = hdr_blk + hdr.n_payload_blocks
@@ -305,6 +327,12 @@ class StreamingBurstDetector:
             pre_start_bb = sync.payload_start_sample_bb - 256.0 * sps_mode
             pre_start_abs = scan_start_abs + int(round(pre_start_bb * scale))
             pay_start_abs = scan_start_abs + int(round(sync.payload_start_sample_bb * scale))
+            cur_end_abs = self._buf_start_abs + len(self._buf)
+            # Edge guard: wait one more scan tick if the ZC chirp preamble has not fully entered the buffer yet!
+            # (A partial ZC chirp triggers early with a false time/CFO slope offset!)
+            edge_margin = int((0.08 if sync.narrow_mode else 0.03) * self.fs_audio)
+            if pay_start_abs > cur_end_abs - edge_margin:
+                return emitted
             if pre_start_abs >= self._ignore_before_abs:
                 self._active = True
                 self._header_parsed = False
