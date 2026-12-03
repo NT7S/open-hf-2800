@@ -9,12 +9,20 @@ This document captures the US Amateur Radio Service (47 CFR Part 97) rules gover
 - **Current cap:** **2.8 kHz maximum authorized bandwidth** for RTTY and data emissions.
 - **Architectural impact:** Amateur HF waveforms no longer need multi-carrier OFDM solely to stay under 300 baud per carrier. Single-carrier high-symbol-rate waveforms (~2,000–2,400 baud with tight pulse shaping) are now fully legal on US HF bands.
 
-## 2. Automatically Controlled Digital Stations (ACDS)
+## 2. Automatically Controlled Digital Stations (ACDS) & Unattended Beacons
 
-- **Rule:** **47 CFR § 97.221**.
-- **Inside § 97.221(b) subbands:** Unattended/automated stations may use the full **2.8 kHz** data bandwidth.
-- **Outside § 97.221(b) subbands (§ 97.221(c)(2)):** Automated stations may transmit only when responding to interrogation and are capped at **500 Hz bandwidth**.
-- **Design response:** `open-hf-2800` includes an integrated **~480 Hz narrow fallback profile** that both satisfies § 97.221(c)(2) and provides deep below-noise weak-signal resilience.
+- **ACDS Rule:** **47 CFR § 97.221**.
+  - **Inside § 97.221(b) subbands** (`3.585–3.600`, `7.100–7.105`, `10.140–10.150`, `14.095–14.0995`, `14.1005–14.112`, `18.105–18.110`, `21.090–21.100`, `24.925–24.930`, `28.120–28.189 MHz`): Automatically controlled stations may use up to **2.8 kHz** data bandwidth.
+  - **Outside § 97.221(b) subbands (§ 97.221(c)(2)):** Automatically controlled stations may transmit **only when responding to interrogation** and are capped at **500 Hz bandwidth**.
+- **Unattended HF Beacons Rule:** **47 CFR § 97.203(d)**.
+  - Automatically controlled HF beacons are authorized **only in `28.200–28.300 MHz`** (10m, ≤ 100 W PEP under § 97.203(c)). On all other HF bands, periodic beaconing must operate under local control.
+- **Design response:** `open-hf-2800` includes an integrated **472 Hz narrow ladder (`G0`, `N1`–`N3`)**, a hard-locked `--narrow-only` ceiling that clients cannot override, and an explicit `--unattended` enforcement mode that checks live CAT dial frequency, blocks unknown-frequency transmissions, enforces § 97.221(b)/(c)(2) and § 97.203(d), and gates transmission on a mode-independent channel-busy detector (§ 97.101(d)).
+
+## 2a. Emission-Type Subband Separation (Data vs. Phone vs. Image)
+
+- **Rules:** **47 CFR § 97.305(c)**, **§ 97.3(c)(2)** (Data), **§ 97.3(c)(3)** (Image), and **§ 97.3(c)(5)** (Phone).
+- **Digital Voice (`StreamID.VOICE`):** Encoded speech (e.g., Codec2 / FreeDV) is a **phone** emission. Outside 160m, 60m channels (§ 97.303(h)), and regional exceptions, § 97.305(c) does **not** authorize phone emissions in the HF RTTY/data segments where `open-hf-2800` normally operates (and 30m has no phone allocation at all). `StreamID.VOICE` is blocked on HF data segments by the L2 regulatory guard.
+- **Images (`StreamID.IMAGE`):** Under § 97.3(c)(2), image emissions below 30 MHz qualify as data only at **≤ 500 Hz** bandwidth; wider SSTV/image emissions belong in phone/image subbands. Transferring an ordinary image file (PNG/JPEG/WebP) as a binary data file over `StreamID.FILE` is standard data traffic, whereas any dedicated Digital SSTV mode must respect phone/image subbands or stay ≤ 500 Hz in data segments.
 
 ## 3. Public Documentation & No Obscurity
 

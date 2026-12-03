@@ -138,7 +138,7 @@ class WinlinkTncShim:
     def _busy_watch_loop(self) -> None:
         while self._running:
             time.sleep(0.10)
-            busy = bool(self.engine.backend.is_rx_active())
+            busy = bool(self.engine.is_tx_held())
             if busy != self._last_busy:
                 self._last_busy = busy
                 self._send_ctrl_line("BUSY ON" if busy else "BUSY OFF")
@@ -273,8 +273,10 @@ class WinlinkTncShim:
             self.engine.set_narrow_only(True)
             return "OK"
         if cmd in ("BW2300", "BW2750"):
+            if not self.engine.set_narrow_only(False):
+                self.bw_mode = 500
+                return "WRONG"
             self.bw_mode = 2300 if cmd == "BW2300" else 2750
-            self.engine.set_narrow_only(False)
             return "OK"
         if cmd == "CONNECT":
             # Accepts either `CONNECT <SRC> <DST>` (VARA/Pat style) or `CONNECT <DST>`

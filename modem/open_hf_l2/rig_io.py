@@ -90,7 +90,23 @@ class BaseRigBackend:
         raise NotImplementedError
 
     def is_rx_active(self) -> bool:
-        """True if an incoming RF burst is currently being received (prevents timeout self-collisions)."""
+        """True if an incoming RF burst OR non-protocol HF channel activity is detected (LBT & BUSY)."""
+        return self.is_channel_busy()
+
+    def is_burst_active(self) -> bool:
+        """True only while a burst of this protocol is arriving (still honored when the operator overrides BUSY)."""
+        return False
+
+    def is_channel_busy(self) -> bool:
+        """True if mode-independent RF channel energy/tonal activity is detected in the SSB passband."""
+        return False
+
+    def notify_peer_frame_decoded(self) -> None:
+        """Clear busy hang timer after decoding a frame from the active session peer (avoids ARQ turnaround lag)."""
+        pass
+
+    def has_live_cat_freq(self) -> bool:
+        """True if dial frequency comes from live transceiver CAT (required by --unattended mode)."""
         return False
 
     def set_manual_freq_hz(self, freq_hz: float | None) -> None:
@@ -110,6 +126,350 @@ class BaseRigBackend:
 
     def close(self) -> None:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Mode-Independent HF Channel-Busy Detector (CW / FT8 / SSB / Wideband LBT)
+# ---------------------------------------------------------------------------
+
+
+class ChannelBusyDetector:
+    """Mode-independent SSB passband channel-busy detector for LBT & Winlink BUSY.
+
+    Detects non-protocol HF activity (CW, FT8/WSJT, RTTY, PSK, SSB voice, VARA, wideband data)
+    across any receiver filter width (500 Hz narrow through 2.8 kHz wide) using an adaptive
+    per-subband rolling percentile baseline:
+      1. Automatic active-passband discovery from the per-subband floor (`>= peak - 15 dB`) so a
+         500 Hz or tilted SSB RX filter never reads as permanently busy on band noise.
+      2. Narrowband signals (CW/FT8/RTTY/PSK/PACTOR/SSB) are caught two ways: a sub-band rising +9 dB above
+         its own learned floor, or standing +8 dB above the passband median right now (0.2 s mean). The second
+         check catches signals already on frequency at startup and keeps long overs from being forgotten.
+         Steady single tones are notched after ~15-30 s (longer than a 12.6 s FT8 transmission), and any other
+         peak present more than 90% of the time for 4 minutes is treated as local noise.
+      3. Wideband in-band power rise (`+6.0 dB`) above a 35 s rolling 30th-percentile floor ignores
+         small noise steps (+3 dB) and slow drift (4 dB p-p), detects real wideband transmissions
+         for ~10–25 s (then treats them as noise: level alone cannot tell the two apart), and adapts cleanly to +6/+10 dB band/preamp changes within ~30 s.
+      4. Ignores digital silence / codec mutes (`< -95 dBFS`) and freezes floor updates for 2.5 s
+         after strong bursts or falling edges so slow AGC (1–2 s release) never jams BUSY.
+      5. 5-of-7 hop persistence rejects <20 ms QRN impulses, 0.5 s hang bridges CW/SSB gaps, and
+         `clear_busy_hang()` releases immediately after a decoded frame from the active session peer.
+    """
+
+    def __init__(
+        self,
+        fs_audio: float = AUDIO_FS_HZ,
+        n_fft: int = 2048,
+        f_lo_hz: float = 300.0,
+        f_hi_hz: float = 2700.0,
+        subband_bins: int = 3,
+        wideband_thresh_db: float = 6.0,
+        tonal_thresh_db: float = 9.0,
+        startup_tonal_thresh_db: float = 10.5,
+        peak_thresh_db: float = 8.0,
+        min_signal_db: float = -95.0,
+        hang_sec: float = 0.50,
+        floor_window_sec: float = 35.0,
+        birdie_adapt_sec: float = 15.0,
+        stopband_db: float = 25.0,
+        background_sec: float = 240.0,
+        agc_settle_sec: float = 2.50,
+    ) -> None:
+        self.fs_audio = float(fs_audio)
+        self.n_fft = int(n_fft)
+        self.hop = max(256, self.n_fft // 2)
+        self.hop_sec = self.hop / self.fs_audio
+        self.wideband_thresh_db = float(wideband_thresh_db)
+        self.tonal_thresh_db = float(tonal_thresh_db)
+        self.startup_tonal_thresh_db = float(startup_tonal_thresh_db)
+        self.peak_thresh_db = float(peak_thresh_db)
+        self.min_signal_db = float(min_signal_db)
+        self.hang_sec = float(hang_sec)
+        self.stopband_db = float(stopband_db)
+        self.background_len = max(10, int(round(background_sec)))
+        self._hops_per_sec = max(1, int(round(1.0 / self.hop_sec)))
+        self.max_floor_hops = max(64, int(round(floor_window_sec / self.hop_sec)))
+        self.birdie_hops = max(20, int(round(birdie_adapt_sec / self.hop_sec)))
+        self.agc_settle_sec = float(agc_settle_sec)
+
+        self._window = np.hanning(self.n_fft).astype(np.float64)
+        self._win_norm = float(np.sum(self._window ** 2)) * float(self.n_fft)
+        freqs = np.fft.rfftfreq(self.n_fft, d=1.0 / self.fs_audio)
+        mask = (freqs >= f_lo_hz) & (freqs <= f_hi_hz)
+        idxs = np.where(mask)[0]
+        self._subband_bins = max(1, int(subband_bins))
+        usable = (len(idxs) // self._subband_bins) * self._subband_bins
+        self._band_idxs = idxs[:usable]
+        self._n_subbands = usable // self._subband_bins
+
+        self._buf = np.zeros(0, dtype=np.float64)
+        self._samples_seen: int = 0
+        self._hop_count: int = 0
+        # Circular ring buffer of per-subband linear powers (max_floor_hops x n_subbands)
+        self._sub_hist = np.empty((self.max_floor_hops, self._n_subbands), dtype=np.float32)
+        self._hist_len: int = 0
+        self._hist_pos: int = 0
+        self._sub_floor_db: np.ndarray | None = None
+        self._active_mask: np.ndarray = np.ones(self._n_subbands, dtype=bool)
+        self._noise_floor_db: float | None = None
+        self._prev_raw_total_db: float | None = None
+        self._agc_settle_until: float = 0.0
+        self._was_strong_until: float = 0.0
+        self._sub_ema_db = np.full(self._n_subbands, -120.0, dtype=np.float64)
+        self._sub_ema_init = False
+        self._sub_const_hops = np.zeros(self._n_subbands, dtype=np.int32)
+        # Slow background shape: one per-second mean of (sub-band dB - passband median dB) per row
+        self._shape_acc = np.zeros(self._n_subbands, dtype=np.float64)
+        self._shape_acc_n: int = 0
+        self._shape_hist: list[np.ndarray] = []
+        self._background_db = np.zeros(self._n_subbands, dtype=np.float64)
+        self._birdie = np.zeros(self._n_subbands, dtype=bool)
+        self._recent_pwr: list[np.ndarray] = []
+        self._votes: list[bool] = []
+        self._last_busy_sec: float = -1e9
+        self._busy: bool = False
+        self.last_total_db: float = -120.0
+        self.last_tonal_db: float = 0.0
+
+    @property
+    def is_busy(self) -> bool:
+        return bool(self._busy)
+
+    @property
+    def noise_floor_db(self) -> float | None:
+        return self._noise_floor_db
+
+    def clear_busy_hang(self) -> None:
+        """Immediately release busy hang timer (e.g. after decoding a frame from our session peer)."""
+        now_s = self._samples_seen / self.fs_audio
+        self._recent_pwr.clear()
+        self._votes.clear()
+        self._busy = False
+        self._last_busy_sec = -1e9
+        self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
+
+    def reset_transient(self) -> None:
+        """Clear transient audio buffer/votes across our own TX without losing tracked noise floor."""
+        now_s = self._samples_seen / self.fs_audio
+        self._buf = np.zeros(0, dtype=np.float64)
+        self._recent_pwr.clear()
+        self._votes.clear()
+        self._busy = False
+        self._last_busy_sec = -1e9
+        self._prev_raw_total_db = None
+        self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
+
+    def reset(self) -> None:
+        """Full reset including tracked noise floor and birdie tracker."""
+        self.reset_transient()
+        self._samples_seen = 0
+        self._hop_count = 0
+        self._hist_len = 0
+        self._hist_pos = 0
+        self._sub_floor_db = None
+        self._active_mask = np.ones(self._n_subbands, dtype=bool)
+        self._noise_floor_db = None
+        self._agc_settle_until = 0.0
+        self._was_strong_until = 0.0
+        self._sub_ema_db.fill(-120.0)
+        self._sub_ema_init = False
+        self._sub_const_hops.fill(0)
+        self._birdie.fill(False)
+        self._shape_acc.fill(0.0)
+        self._shape_acc_n = 0
+        self._shape_hist.clear()
+        self._background_db.fill(0.0)
+
+    def push(self, chunk: np.ndarray) -> bool:
+        """Feed 48 kHz mono float64 samples; returns current channel-busy state."""
+        c = np.asarray(chunk, dtype=np.float64)
+        if len(c) == 0:
+            return self._busy
+        self._buf = np.concatenate([self._buf, c]) if len(self._buf) else c.copy()
+
+        while len(self._buf) >= self.n_fft:
+            frame = self._buf[: self.n_fft]
+            self._buf = self._buf[self.hop :]
+            self._samples_seen += self.hop
+            self._hop_count += 1
+            now_s = self._samples_seen / self.fs_audio
+            self._process_frame(frame, now_s)
+
+        return self._busy
+
+    def _recompute_floor(self) -> None:
+        """Recompute per-subband 50th-percentile shape baseline, active RX passband, and unbiased wideband 30th-pct floor."""
+        view = self._sub_hist[: self._hist_len]
+        # Per-subband median (50th pct) accurately tracks passband shape & steady birdies without chi-sq bias
+        sf_lin = np.percentile(view, 50.0, axis=0).astype(np.float64)
+        sf = 10.0 * np.log10(sf_lin + 1e-18)
+        self._sub_floor_db = sf
+        # Active RX passband: exclude stopband sub-bands of narrow (e.g. 500 Hz) filters.
+        # Reference the 4th-strongest sub-band so a single strong birdie cannot hide the real passband!
+        sorted_sf = np.sort(sf)
+        ref_idx = max(0, len(sorted_sf) - 4)
+        passband_ref_db = float(sorted_sf[ref_idx])
+        active = sf >= (passband_ref_db - self.stopband_db)
+        if not np.any(active):
+            active = np.ones(self._n_subbands, dtype=bool)
+        self._active_mask = active
+        # Unbiased wideband floor: 30th percentile of summed linear power across active passband
+        active_totals = np.sum(view[:, active], axis=1, dtype=np.float64)
+        self._noise_floor_db = 10.0 * math.log10(float(np.percentile(active_totals, 30.0)) + 1e-18)
+
+    def _update_background(self, shape_db: np.ndarray) -> None:
+        """Learn spectral peaks that never go away (e.g. power-supply hash), so they cannot block TX forever.
+
+        Uses the 10th percentile of per-second means over a full `background_sec`, so a peak must be there
+        more than 90% of the time. Overs, and FT8's 2.4 s gaps, keep real traffic from being learned.
+        """
+        self._shape_acc += shape_db
+        self._shape_acc_n += 1
+        if self._shape_acc_n < self._hops_per_sec:
+            return
+        self._shape_hist.append(self._shape_acc / self._shape_acc_n)
+        self._shape_acc = np.zeros(self._n_subbands, dtype=np.float64)
+        self._shape_acc_n = 0
+        if len(self._shape_hist) > self.background_len:
+            self._shape_hist.pop(0)
+        if len(self._shape_hist) >= self.background_len:
+            self._background_db = np.maximum(0.0, np.percentile(self._shape_hist, 10.0, axis=0))
+
+    def _process_frame(self, frame: np.ndarray, now_s: float) -> None:
+        spec = np.fft.rfft(frame * self._window)
+        pwr = (spec.real ** 2 + spec.imag ** 2) / max(self._win_norm, 1e-18)
+        band_pwr = pwr[self._band_idxs]
+        raw_total_pwr = float(np.sum(band_pwr))
+        raw_total_db = 10.0 * math.log10(raw_total_pwr + 1e-18)
+        self.last_total_db = raw_total_db
+
+        # 1. Pure digital silence / post-TX codec mute: NEVER drag the noise floor down!
+        if raw_total_db < self.min_signal_db:
+            self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
+            self._prev_raw_total_db = None
+            self._votes.append(False)
+            if len(self._votes) > 7:
+                self._votes.pop(0)
+            if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
+                self._busy = False
+            return
+
+        # Falling-edge burst detector: a sudden >6 dB drop signals the end of a strong signal
+        # whose slow AGC (1–2 s release) will temporarily duck band noise — freeze floor updates!
+        if self._prev_raw_total_db is not None and (self._prev_raw_total_db - raw_total_db) >= 6.0:
+            self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
+        self._prev_raw_total_db = raw_total_db
+
+        # 2. Sub-band spectrum (~70 Hz resolution) & stationary narrow-spur (birdie) tracking
+        sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
+        sub_db = 10.0 * np.log10(sub_pwr + 1e-18)
+
+        # Reference passband floor for birdie check: 5th-strongest sub-band inside active mask (works on 500 Hz filters too!)
+        act_sub_db = sub_db[self._active_mask]
+        act_med_db = float(np.median(act_sub_db))
+
+        if not self._sub_ema_init:
+            self._sub_ema_db[:] = sub_db
+            self._sub_ema_init = True
+        else:
+            elevated = sub_db >= (act_med_db + 6.0)
+            stable = np.abs(sub_db - self._sub_ema_db) <= 3.0
+            stay_const = elevated & stable
+            # Leaky count: noise makes even a steady tone wobble past 3 dB now and then, but keyed or
+            # modulated signals do it far too often to ever accumulate a full birdie_adapt_sec.
+            # More than a few steady sub-bands at once is a wideband signal, not a birdie.
+            if int(np.sum(stay_const)) > 6:
+                stay_const = np.zeros(self._n_subbands, dtype=bool)
+            self._sub_const_hops = np.clip(
+                self._sub_const_hops + np.where(stay_const, 1, -8), 0, self.birdie_hops + self.birdie_hops // 4
+            )
+            self._sub_ema_db = np.where(
+                stable,
+                0.95 * self._sub_ema_db + 0.05 * sub_db,
+                sub_db,
+            )
+
+        # Hysteresis: once recognised, a birdie stays notched until it has clearly changed
+        self._birdie = (self._sub_const_hops >= self.birdie_hops) | (
+            self._birdie & (self._sub_const_hops >= self.birdie_hops // 3)
+        )
+        # A tone also leaks into the sub-band on either side, and a very strong one into the next pair
+        birdie_mask = self._birdie.copy()
+        very_strong = self._birdie & (sub_db >= act_med_db + 25.0)
+        for dist, src in ((1, self._birdie), (2, very_strong)):
+            birdie_mask[dist:] |= src[:-dist]
+            birdie_mask[:-dist] |= src[dist:]
+
+        # 3. Tonal / narrowband detection (passband-aware so 500 Hz RX filters stay clear on noise!)
+        if self._sub_floor_db is None:
+            # Startup (first ~0.1 s before floor initializes): compare peak vs 5th-highest subband
+            # (500 Hz filter has >=6 flat passband subbands so peak - 5th stays <5 dB; CW/FT8 jumps >10 dB!)
+            sorted_sub = np.sort(sub_db)
+            tonal_db = float(sorted_sub[-1] - sorted_sub[max(0, len(sorted_sub) - 5)])
+            tonal_busy = tonal_db >= self.startup_tonal_thresh_db
+            wide_busy = False
+        else:
+            # Compare each active non-birdie subband against its own learned median baseline,
+            # subtracting the common wideband shift so flat +3/+6 dB noise steps never fake a tonal peak!
+            non_birdie_active = self._active_mask & (~birdie_mask)
+            if not np.any(non_birdie_active):
+                non_birdie_active = self._active_mask
+            delta_sub = sub_db[non_birdie_active] - self._sub_floor_db[non_birdie_active]
+            rel_delta_sub = delta_sub - float(np.median(delta_sub))
+            # Also compare against the passband median right now: the learned baseline absorbs any signal that
+            # was already on frequency at startup, or that stays on for longer than about half the floor window.
+            self._recent_pwr.append(sub_pwr)
+            if len(self._recent_pwr) > 8:
+                self._recent_pwr.pop(0)
+            avg_db = 10.0 * np.log10(np.mean(self._recent_pwr, axis=0) + 1e-18)  # ~0.2 s mean, steadier than one frame
+            shape_db = avg_db - float(np.median(avg_db[non_birdie_active]))
+            peak_db = float(np.max((shape_db - self._background_db)[non_birdie_active]))
+            self._update_background(shape_db)
+            tonal_db = float(np.max(rel_delta_sub))
+            tonal_busy = tonal_db >= self.tonal_thresh_db or peak_db >= self.peak_thresh_db
+
+            # Wideband total power ONLY inside active non-birdie RX passband vs unbiased wideband 30th-pct floor
+            eff_pwr_active = sub_pwr[non_birdie_active]
+            eff_total_db = 10.0 * math.log10(float(np.sum(eff_pwr_active)) + 1e-18)
+            if np.any(birdie_mask & self._active_mask):
+                view = self._sub_hist[: self._hist_len]
+                nb_totals = np.sum(view[:, non_birdie_active], axis=1, dtype=np.float64)
+                eff_floor_db = 10.0 * math.log10(float(np.percentile(nb_totals, 30.0)) + 1e-18)
+            else:
+                assert self._noise_floor_db is not None
+                eff_floor_db = self._noise_floor_db
+            wide_busy = eff_total_db >= (eff_floor_db + self.wideband_thresh_db)
+            # Arm AGC-ducking guard whenever signal is strong, WITHOUT blocking upward floor adaptation
+            # on permanent +6/+10 dB noise steps (only ducked frames below floor+1 dB are excluded!)
+            if eff_total_db >= (eff_floor_db + 8.0):
+                self._was_strong_until = max(self._was_strong_until, now_s + self.agc_settle_sec)
+            agc_ducked = (now_s < self._was_strong_until) and (eff_total_db < (eff_floor_db + 1.0))
+
+        self.last_tonal_db = tonal_db
+        frame_busy = bool(tonal_busy or wide_busy)
+
+        # 4. Update 35 s rolling per-subband floor history (skip post-TX/post-burst AGC ducking!)
+        if self._sub_floor_db is None:
+            agc_ducked = False
+        if now_s >= self._agc_settle_until and not agc_ducked:
+            self._sub_hist[self._hist_pos] = sub_pwr.astype(np.float32)
+            self._hist_pos = (self._hist_pos + 1) % self.max_floor_hops
+            if self._hist_len < self.max_floor_hops:
+                self._hist_len += 1
+            if self._hist_len >= 4 and (
+                self._sub_floor_db is None or self._hist_len <= 24 or (self._hop_count % 12 == 0)
+            ):
+                self._recompute_floor()
+
+        # 5. Multi-hop persistence (5-of-7 ≈ 107 ms rejects <=20 ms +35 dB QRN spikes at any phase) + hang timer
+        self._votes.append(frame_busy)
+        if len(self._votes) > 7:
+            self._votes.pop(0)
+
+        if sum(self._votes) >= 5:
+            self._last_busy_sec = now_s
+            self._busy = True
+        elif self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
+            self._busy = False
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +498,7 @@ class StreamingBurstDetector:
         check_narrow_every: int = 2,
         enable_wide: bool = True,
         enable_narrow: bool = True,
+        enable_busy_detector: bool = True,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.carrier_hz = float(carrier_hz)
@@ -147,6 +508,9 @@ class StreamingBurstDetector:
         self.enable_wide = bool(enable_wide)
         self.enable_narrow = bool(enable_narrow)
         self._bench = BenchModem()
+        self.busy_detector: ChannelBusyDetector | None = (
+            ChannelBusyDetector(fs_audio=fs_audio) if enable_busy_detector else None
+        )
 
         # Rolling buffer state (all indices relative to self._buf_start_abs)
         self._buf = np.zeros(0, dtype=np.float64)
@@ -165,6 +529,18 @@ class StreamingBurstDetector:
         self._target_end_abs: int = 0
         self._ignore_before_abs: int = 0
 
+    @property
+    def is_channel_busy(self) -> bool:
+        return bool(self.busy_detector is not None and self.busy_detector.is_busy)
+
+    @property
+    def is_busy(self) -> bool:
+        return bool(self._active or self.is_channel_busy)
+
+    def clear_busy_hang(self) -> None:
+        if self.busy_detector is not None:
+            self.busy_detector.clear_busy_hang()
+
     def reset(self) -> None:
         """Clear rolling buffer (call when TX starts/stops so monitor audio never triggers RX)."""
         self._buf = np.zeros(0, dtype=np.float64)
@@ -173,6 +549,8 @@ class StreamingBurstDetector:
         self._samples_since_scan = 0
         self._active = False
         self._header_parsed = False
+        if self.busy_detector is not None:
+            self.busy_detector.reset_transient()
 
     def _try_parse_header_end(self) -> None:
         """Once header samples have arrived, decode BurstHeader to find the exact burst end sample."""
@@ -249,6 +627,8 @@ class StreamingBurstDetector:
         c = np.asarray(chunk, dtype=np.float64)
         if len(c) == 0:
             return []
+        if self.busy_detector is not None:
+            self.busy_detector.push(c)
         self._buf = np.concatenate([self._buf, c]) if len(self._buf) else c.copy()
         self._samples_since_scan += len(c)
         emitted: list[RxBurstPacket] = []
@@ -381,6 +761,7 @@ class MultiSlotBurstDetector:
         self._shared_buf = np.zeros(0, dtype=np.float64)
         self._shared_start_abs: int = 0
         self._samples_since_scan: int = 0
+        self.busy_detector = ChannelBusyDetector(fs_audio=fs_audio)
         self._detectors: list[StreamingBurstDetector] = []
         if not slots:
             # Classic single-carrier Wide + Narrow detector at 1500 Hz
@@ -392,6 +773,7 @@ class MultiSlotBurstDetector:
                     scan_interval_sec=scan_interval_sec,
                     enable_wide=enable_wide,
                     enable_narrow=True,
+                    enable_busy_detector=False,
                 )
             )
         else:
@@ -404,6 +786,7 @@ class MultiSlotBurstDetector:
                         scan_interval_sec=scan_interval_sec,
                         enable_wide=True,
                         enable_narrow=False,
+                        enable_busy_detector=False,
                     )
                 )
             for slot_hz in slots:
@@ -416,6 +799,7 @@ class MultiSlotBurstDetector:
                         check_narrow_every=1,
                         enable_wide=False,
                         enable_narrow=True,
+                        enable_busy_detector=False,
                     )
                 )
 
@@ -423,10 +807,23 @@ class MultiSlotBurstDetector:
     def _active(self) -> bool:
         return any(d._active for d in self._detectors)
 
+    @property
+    def is_channel_busy(self) -> bool:
+        return self.busy_detector.is_busy
+
+    @property
+    def is_busy(self) -> bool:
+        return bool(self._active or self.is_channel_busy)
+
+    def clear_busy_hang(self) -> None:
+        if self.busy_detector is not None:
+            self.busy_detector.clear_busy_hang()
+
     def reset(self) -> None:
         self._shared_buf = np.zeros(0, dtype=np.float64)
         self._shared_start_abs = 0
         self._samples_since_scan = 0
+        self.busy_detector.reset_transient()
         for d in self._detectors:
             d.reset()
             d._buf_start_abs = 0
@@ -436,6 +833,7 @@ class MultiSlotBurstDetector:
         c = np.asarray(chunk, dtype=np.float64)
         if len(c) == 0:
             return []
+        self.busy_detector.push(c)
         self._shared_buf = np.concatenate([self._shared_buf, c]) if len(self._shared_buf) else c.copy()
         max_keep = int(1.8 * self.fs_audio)
         if len(self._shared_buf) > max_keep:
@@ -567,9 +965,21 @@ class SimRigBackend(BaseRigBackend):
         self.callsign = callsign
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
         self.forced_rx_active: bool = False
+        self.simulated_cat_freq_hz: float | None = None
+
+    def is_channel_busy(self) -> bool:
+        return bool(self.forced_rx_active)
 
     def is_rx_active(self) -> bool:
         return bool(self.forced_rx_active)
+
+    def has_live_cat_freq(self) -> bool:
+        return self.simulated_cat_freq_hz is not None and self.simulated_cat_freq_hz > 0
+
+    def get_dial_freq_hz(self) -> float | None:
+        if self.simulated_cat_freq_hz is not None and self.simulated_cat_freq_hz > 0:
+            return self.simulated_cat_freq_hz
+        return self._manual_freq_hz
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self.hub.broadcast(self.callsign, baseband_iq)
@@ -1052,6 +1462,7 @@ class SoundDeviceBackend(BaseRigBackend):
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
         self._cached_cat_freq_hz: float | None = None
         self._cached_cat_freq_ts: float = 0.0
+        self._cached_cat_freq_ok_ts: float = 0.0
 
         self._tx_active = threading.Event()
         self._closed = False
@@ -1131,22 +1542,42 @@ class SoundDeviceBackend(BaseRigBackend):
                 print(f"[ohf-rx] Detector error (recovered): {exc}", flush=True)
                 self._detector.reset()
 
-    def is_rx_active(self) -> bool:
+    def is_channel_busy(self) -> bool:
+        return bool(self._detector.is_channel_busy)
+
+    def notify_peer_frame_decoded(self) -> None:
+        self._detector.clear_busy_hang()
+
+    def is_burst_active(self) -> bool:
         return bool(self._detector._active)
+
+    def is_rx_active(self) -> bool:
+        return bool(self._detector._active or self._detector.is_channel_busy)
 
     def get_narrow_slots_hz(self) -> list[float]:
         if isinstance(self._detector, MultiSlotBurstDetector):
             return list(self._detector.narrow_slots_hz)
         return []
 
-    def get_dial_freq_hz(self) -> float | None:
+    def _refresh_cat_freq(self) -> float | None:
         now = time.monotonic()
         if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
             self._cached_cat_freq_ts = now
             cat_f = self.ptt.get_dial_freq_hz()
             if cat_f is not None and cat_f > 0:
                 self._cached_cat_freq_hz = cat_f
-        return self._cached_cat_freq_hz if self._cached_cat_freq_hz is not None else self._manual_freq_hz
+                self._cached_cat_freq_ok_ts = now
+            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
+                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
+                self._cached_cat_freq_hz = None
+        return self._cached_cat_freq_hz
+
+    def has_live_cat_freq(self) -> bool:
+        return self._refresh_cat_freq() is not None
+
+    def get_dial_freq_hz(self) -> float | None:
+        cat_f = self._refresh_cat_freq()
+        return cat_f if cat_f is not None else self._manual_freq_hz
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
@@ -1231,6 +1662,7 @@ class PipeWireCivBackend(BaseRigBackend):
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
         self._cached_cat_freq_hz: float | None = None
         self._cached_cat_freq_ts: float = 0.0
+        self._cached_cat_freq_ok_ts: float = 0.0
 
         self._tx_active = threading.Event()
         self._closed = False
@@ -1335,22 +1767,42 @@ class PipeWireCivBackend(BaseRigBackend):
                 print(f"[ohf-rx] PipeWire detector error (recovered): {exc}", flush=True)
                 self._detector.reset()
 
-    def is_rx_active(self) -> bool:
+    def is_channel_busy(self) -> bool:
+        return bool(self._detector.is_channel_busy)
+
+    def notify_peer_frame_decoded(self) -> None:
+        self._detector.clear_busy_hang()
+
+    def is_burst_active(self) -> bool:
         return bool(self._detector._active)
+
+    def is_rx_active(self) -> bool:
+        return bool(self._detector._active or self._detector.is_channel_busy)
 
     def get_narrow_slots_hz(self) -> list[float]:
         if isinstance(self._detector, MultiSlotBurstDetector):
             return list(self._detector.narrow_slots_hz)
         return []
 
-    def get_dial_freq_hz(self) -> float | None:
+    def _refresh_cat_freq(self) -> float | None:
         now = time.monotonic()
         if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
             self._cached_cat_freq_ts = now
             cat_f = self.ptt.get_dial_freq_hz()
             if cat_f is not None and cat_f > 0:
                 self._cached_cat_freq_hz = cat_f
-        return self._cached_cat_freq_hz if self._cached_cat_freq_hz is not None else self._manual_freq_hz
+                self._cached_cat_freq_ok_ts = now
+            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
+                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
+                self._cached_cat_freq_hz = None
+        return self._cached_cat_freq_hz
+
+    def has_live_cat_freq(self) -> bool:
+        return self._refresh_cat_freq() is not None
+
+    def get_dial_freq_hz(self) -> float | None:
+        cat_f = self._refresh_cat_freq()
+        return cat_f if cat_f is not None else self._manual_freq_hz
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:

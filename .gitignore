@@ -9,6 +9,7 @@ venv/
 
 # Simulation / Audio / IQ outputs
 *.wav
+!modem/tests/data/hf_offair/*.wav
 *.iq
 *.raw
 *.cf32

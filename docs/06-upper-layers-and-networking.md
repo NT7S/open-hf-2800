@@ -87,9 +87,9 @@ Every Layer 2 frame carries a **1-byte `stream_id`** (`0..255`), functioning lik
 | `1` | `CHAT` | Interactive 1-to-1 DM (`URGENT` `DATA`) or Group/IRC talkgroup (`DGRAM`) | Urgent Reliable / Broadcast |
 | `2` | `FILE` | Resumable chunked file transfer (CBOR header + SHA-256) | Bulk Reliable |
 | `3` | `BBS` | Remote BBS / file-request RPC (`LIST`, `GET`, `MAILBOX`) | Reliable CBOR |
-| `4` | `IMAGE` | Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV) | Bulk Reliable / Broadcast |
+| `4` | `IMAGE` | Adaptive progressive images (binary file transfer as data, or Digital SSTV *only* in phone/image subbands or ≤ 500 Hz per § 97.3(c)(2)-(3)) | Bulk Reliable / Broadcast |
 | `5` | `WINLINK` | Pat / Winlink B2F TNC compatibility bridge (`WinlinkTncShim`) | Bulk Reliable |
-| `6` | `VOICE` | Low-latency Digital Voice frames (Codec2 / FreeDV) | Low-Latency `DGRAM` |
+| `6` | `VOICE` | Reserved: Digital Voice frames (Codec2 / FreeDV — **phone emission**, blocked on HF RTTY/data segments per § 97.305(c)) | Low-Latency `DGRAM` |
 | `7` | `TELEMETRY` | Compact CBOR heartbeats, sensor telemetry, Maidenhead grid & SNR beacons | Broadcast `DGRAM` |
 | `8` | `IP_GATEWAY` | Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (`ohf-ipd`) | Reliable / `DGRAM` |
 | `9` | `DTN` | Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward bundles) | Bulk Reliable |
@@ -171,7 +171,7 @@ Instead of letting raw TCP/IP collide with the HF channel, the IP profile runs a
 
 | Profile | Air Efficiency | Works at 50–300 bps? | Works at 10+ kbps? | Part 97 Compliance Notes | Target Phase |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **L2 Link API** (Streams + Datagrams + Telemetry) | Baseline (100%) | Yes | Yes | Enforces § 97.119 ID & § 97.221 bandwidth rules centrally | **Phase 2 / 3** |
+| **L2 Link API** (Streams + Datagrams + Telemetry) | Baseline *(stop-and-wait currently ~20–26% of PHY burst rate; multi-frame aggregation planned)* | Yes | Yes | Enforces § 97.119 ID centrally; enforces § 97.221 / § 97.203 / § 97.305(c) in `--unattended` / CAT-aware mode and hard-locks `--narrow-only` | **Phase 2 / 3** |
 | **Profile 1: Native Streams & Pat/Winlink Shim** | **~95–98%** | Excellent | Excellent | Open CBOR + optional public `zstd` (§ 97.309(a)(4)) | **Phase 3 (Day 1 On-Air)** |
 | **Profile 2: Split-TCP PEP + ROHC/SCHC IP (`tun0`)** | **~90–95%** | Good (with PEP & firewall) | Excellent | Must block TLS/SSH/QUIC/OS chatter (§ 97.113(a)(4)) | **Phase 3 / 4** |
 | **Profile 3: Cleartext Amateur DTN (BPv7)** | **~92–96%** | Excellent (async) | Excellent | Cleartext payload + optional signatures only (no encryption) | **Phase 4** |

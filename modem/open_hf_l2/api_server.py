@@ -276,6 +276,12 @@ class L2ApiServer:
                 enabled = bool(req.get("enabled", True))
                 self.engine.set_monitor_dgrams(enabled)
                 return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
+            if cmd == "SET_IGNORE_BUSY":
+                ok = self.engine.set_ignore_busy(bool(req.get("enabled", True)))
+                resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}
+                if not ok:
+                    resp["error"] = "Busy override is not available in --unattended mode"
+                return resp
             if cmd == "GET_HEARD":
                 max_age = float(req["max_age_sec"]) if req.get("max_age_sec") is not None else None
                 return {"ok": True, "cmd": cmd, "heard": self.engine.get_heard(max_age_sec=max_age)}
@@ -426,6 +432,9 @@ class L2ApiClient:
 
     def set_monitor(self, enabled: bool = True) -> dict[str, Any]:
         return self.send_cmd({"cmd": "SET_MONITOR", "enabled": bool(enabled)})
+
+    def set_ignore_busy(self, enabled: bool = True) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "SET_IGNORE_BUSY", "enabled": bool(enabled)})
 
     def get_heard(self, max_age_sec: float | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"cmd": "GET_HEARD"}

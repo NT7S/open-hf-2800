@@ -66,9 +66,9 @@ class StreamID(IntEnum):
     CHAT = 1          # Interactive 1-to-1 DM (URGENT DATA) or Group/IRC talkgroup (DGRAM)
     FILE = 2          # Resumable chunked file transfer (CBOR header + SHA-256)
     BBS = 3           # Remote BBS / file-request RPC (LIST, GET, MAILBOX)
-    IMAGE = 4         # Adaptive progressive images (1-to-1 reliable or broadcast Digital SSTV)
+    IMAGE = 4         # Adaptive progressive images (data file transfer; wide Digital SSTV only in phone/image segments per §97.3(c)(2)-(3))
     WINLINK = 5       # Pat / Winlink B2F TNC bridge (WinlinkTncShim)
-    VOICE = 6         # Low-latency Digital Voice frames (Codec2 / FreeDV over DGRAM)
+    VOICE = 6         # Reserved: Digital Voice (Codec2/FreeDV — phone emission, blocked on HF data segments per §97.305(c))
     TELEMETRY = 7     # Compact CBOR heartbeats, sensor telemetry, Maidenhead grid & SNR beacons
     IP_GATEWAY = 8    # Profile 2 Split-TCP PEP + ROHC/SCHC IP gateway (ohf-ipd)
     DTN = 9           # Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward)

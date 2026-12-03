@@ -6,7 +6,7 @@ In a usable passband of $B = 2400\text{ Hz}$, the AWGN Shannon bound ($C = B \lo
 
 Four practical constraints dominate real amateur HF links:
 
-1. **PA Linearity & PAPR:** Typical 100 W PEP Class AB SSB rigs hit ~−30 dBc IMD3 near peak drive. Multi-carrier OFDM (PAPR 7–11 dB) forces heavy backoff (~20–30 W average), whereas low-PAPR single-carrier APSK (~3.5–5.5 dB PAPR) delivers **40–60 W clean average power** from the same 100 W PEP rig — a 3–5 dB real link-budget advantage.
+1. **PA Linearity & PAPR:** Typical 100 W PEP Class AB SSB rigs hit ~−30 dBc IMD3 near peak drive. In Phase 1 calibrated Rapp-PA simulations targeting strict **−43 dBc ACPR**, multi-carrier OFDM (PAPR 8.1–8.5 dB) must back off to **~11–12 W average**, whereas low-PAPR single-carrier APSK (PAPR 4.8–5.6 dB) delivers **~18–22 W clean average power** from the same 100 W PEP Class AB rig (and **~35–44 W** with Tier 2 SDR Digital Pre-Distortion) — a **+2.2 to +3.0 dB** (~1.8×–2.0×) real TX power advantage.
 2. **Doubly-Selective Ionospheric Fading:** Under ITU-R F.1487 Watterson channels, multipath delay spreads (0.5–5 ms) carve deep moving notches across the 2.8 kHz channel, while Doppler spread (0.1–5+ Hz) causes rapid phase/amplitude variation.
 3. **Impulsive Atmospheric Noise (QRN):** Real HF noise is Middleton Class A (lightning impulses + Gaussian background). Unmitigated spikes degrade standard Gaussian demappers by several dB.
 4. **Half-Duplex T/R Turnaround:** Mechanical T/R relays, CAT PTT, and USB soundcard buffering add 100–250 ms per turnaround on stock rigs.
@@ -38,9 +38,11 @@ Four practical constraints dominate real amateur HF links:
 
 ### Graceful Fallback Gearbox (ACM + IR-HARQ)
 
-| Band Condition | Typical SNR (2.5 kHz) | Gear | Approx. Net Goodput (1×1) |
+> **PHY Burst Rate vs. Sustained L2 Throughput:** The figures below are **in-burst PHY net coded bitrates** (excluding half-duplex T/R turnaround and ARQ SACK overs). Under the current stop-and-wait single-frame L2 implementation, sustained throughput is roughly **20–26% of the PHY burst rate** (e.g., ~2.5 kbps in `G7`, ~1.4 kbps in `G4`, ~21 bps in `G0`) until multi-frame burst aggregation + SACK bitmaps land in L2 Wire v2.
+
+| Band Condition | Typical SNR (2.5 kHz) | Gear | Burst PHY Rate (1×1) |
 | :--- | :--- | :--- | :--- |
-| Loud & clean | +20 to +28 dB | `G6`/`G7` 64/128-APSK (R5/6) | ~9,000–10,500+ bps |
+| Loud & clean | +20 to +28 dB | `G6`/`G7` 64/128-APSK (R5/6) | ~9,000–10,500 bps |
 | Good HF path | +10 to +18 dB | `G4`/`G5` 16/32-APSK (R3/4) | ~5,400–7,500 bps |
 | Noisy / fading | +2 to +9 dB | `G2`/`G3` QPSK / 8-PSK (R1/2–R2/3) | ~1,800–3,600 bps |
 | At noise floor | −4 to +1 dB | `G1` $\pi/2$-BPSK (R1/3) | ~600 bps |
@@ -49,7 +51,7 @@ Four practical constraints dominate real amateur HF links:
 #### High-SNR 500 Hz Narrowband Sub-Ladder (`N1`–`N3`, 472 Hz OBW)
 For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (`472 Hz` OBW) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband:
 
-| Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Net Goodput | 1-CW User Payload (`DGRAM`) |
+| Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Burst PHY Rate | 1-CW User Payload (`DGRAM`) |
 | :---: | :--- | :---: | :---: | :---: |
 | **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 100 bps | 2 B *(2 CW = 26 B)* |
 | **`N1`** | QPSK $R=1/2$ | −2 dB | **300 bps** | **14 B** (~3.56 s burst) |
@@ -67,9 +69,9 @@ For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **
 
 ### Tier 1 — Standard 100 W Amateur SSB Transceiver (`USB-DATA` Audio)
 - Runs on a PC / Raspberry Pi / ARM DSP board via standard USB audio interface (~300–2700 Hz baseband).
-- Zero-ALC drive (~40–60 W avg clean output), AGC-Slow, 1–4 s adaptive bursts to amortize 100–250 ms mechanical relay T/R turnaround.
+- Zero-ALC drive (**~18–22 W avg clean output** at −43 dBc ACPR per Phase 1 Rapp-PA simulation; pending wideband RF verification), AGC-Slow, multi-second adaptive bursts to amortize 100–250 ms mechanical relay T/R turnaround.
 - RX FDE automatically compensates analog/DSP SSB filter group delay.
-- **Expected Tier 1 ↔ Tier 1:** ~50 bps up to **~8–10 kbps uncompressed**.
+- **Expected Tier 1 ↔ Tier 1 PHY burst ceiling:** ~100 bps up to **~9–10.5 kbps PHY burst rate** (sustained ARQ throughput depends on burst aggregation & T/R turnaround).
 
 ### Tier 2 — Purpose-Tuned Direct-Sampling SDR Transceiver
 Fully interoperable with Tier 1, while unlocking six hardware gains:

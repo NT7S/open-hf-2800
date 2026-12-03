@@ -10,11 +10,13 @@ This guide is written for motivated, experienced amateur HF digital-mode operato
 
 `open-hf-2800` operates at **48 kHz mono USB audio centered at 1,500 Hz** (`250 – 2,750 Hz` occupied passband) and works with virtually any **linear HF SSB or direct-sampling SDR transceiver**:
 
-| Tier | Example Transceivers | Expected Real-World Peak Gear | Notes |
+| Tier | Example Transceivers | Expected Peak PHY Burst Gear | Notes |
 | :--- | :--- | :---: | :--- |
-| **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps clean) | Verified bit-exact through **`G7` (10,500 bps)** on IC-7300 → IC-705! Keep ALC at **0–1 bar**. |
-| **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps effortless; higher average clean Watts) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
+| **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps PHY burst rate) | Verified bit-exact through **`G7` (10,500 bps PHY)** on IC-7300 → IC-705! Keep ALC at **0–1 bar** (~15–22 W avg on a 100 W Class AB rig). |
+| **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps PHY burst rate; ~35–44 W avg clean) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
 | **Not Supported for Wide APSK** | Constant-envelope / Class E polar rigs (**QMX, QDX, uSDX/truSDX**) | *(Not recommended)* | APSK relies on linear amplitude modulation across concentric rings. |
+
+> **Note on PHY Burst Rate vs. Sustained L2 Throughput:** Gear bitrates (`G0 = 100 bps` through `G7 = 10,500 bps`) are **in-burst PHY rates**. Because the current Layer 2 engine uses stop-and-wait single-frame ARQ (~0.73 s per-over PTT/audio turnaround padding), sustained file/email throughput is currently roughly **20–26% of the PHY burst rate** (~2.5 kbps in `G7`, ~1.4 kbps in `G4`, ~21 bps in `G0`) until multi-frame burst aggregation lands in L2 Wire v2.
 
 ---
 
@@ -64,7 +66,7 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
    - **TX Equalizer:** **Flat (0 dB)**
 4. **RX AGC:** **`AGC-SLOW`** (or `AGC-MID`). Avoid `AGC-FAST` — fast pumping between symbol peaks degrades 64/128-APSK EVM.
 5. **RF Power & Drive (Crucial!):**
-   - Start at **25–50 W** on a 100 W Class AB rig (or 5–10 W into a dummy load during initial calibration).
+   - Start at **15–22 W average** on a 100 W Class AB rig (or 5–10 W into a dummy load during initial calibration), and up to **~35–44 W average** on a 100 W SDR with active PureSignal / DPD. Phase 1 calibrated Rapp-PA simulations show ~18–22 W average is the clean **−43 dBc ACPR** ceiling for typical Class AB PAs due to APSK's ~5.2 dB PAPR (pending empirical wideband RF skirt measurements on real rigs).
    - **Adjust audio drive for 0 to barely-flickering 1 bar of ALC.** On real IC-7300 bench tests, pushing audio drive into ALC compression degraded `G7` from **18/18 LDPC PASS** (`−23.0 dB` EVM) to `0/18` (`−20.8 dB` EVM) even though output power looked higher!
    - **Power Supply Note:** High-order `G7` (128-APSK) is sensitive to 120 Hz/100 Hz ripple on older linear 13.8 V supplies. `open-hf-2800` includes an automatic **blind UW-only 50/60 Hz mains-hum canceller**, so it handles moderate linear-PSU hum automatically, but a clean switching supply or LiFePO4 battery gives maximum headroom.
 6. **TX Time-Out Timer (TOT — Belt-and-Suspenders Safety):**
@@ -243,11 +245,12 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
 - **`b`** — transmit a 2.66 s L1 Header-Only Micro-Beacon (`CN85kc`, dBm, role caps) on your current slot
 - **`s 1`–`s 4` (or `s <HZ>`)** — switch TX audio slot by slot number (`1=600`, `2=1150`, `3=1700`, `4=2250 Hz` under `--narrow-slots default`) or explicit frequency (`450–2550 Hz`)
 - **`g <GEAR>` / `m`** — switch gears (`N1`–`N3` / `G2`–`G4`, showing exact 1-codeword UTF-8 byte budget) or toggle **Stream 0 (raw UTF-8/emoji)** vs. **Stream 10 (structured CBOR QSO)**; **`>text`** sends custom UTF-8/emoji text.
+- **`o`** — override the busy detector, for when local noise keeps the channel reading busy. **Listen first.** It turns off when you quit `ohf-qso`; start `ohf-daemon` with `--ignore-busy` to keep it on. It is refused with `--unattended`, and scheduled beacons still wait for a clear channel.
 
-### F. Propagation Micro-Beacons & HF APRS / Telemetry iGates
+### F. Propagation Micro-Beacons, Unattended ACDS (`--unattended`) & HF APRS iGates
 - **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-daemon` to transmit LBT-gated 2.66 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
-  - **FCC Part 97 Note:** Under **47 CFR § 97.203**, *unattended* automatically controlled HF beacons are restricted to **28.200–28.300 MHz**; on all other HF bands, periodic beaconing must be under local control (operator at the control point).
-- **HF APRS / Telemetry iGate Mode:** Start `ohf-daemon` with `--narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER`. Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 25-byte `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit.
+  - **FCC Part 97 Enforcement (`--unattended`):** Under **47 CFR § 97.203(d)**, *unattended* automatically controlled HF beacons are restricted to **28.200–28.300 MHz**. Always pass **`--unattended`** whenever running an unattended gateway, RMS, iGate, or beacon: it requires a live CAT dial frequency (refusing all TX if CAT frequency is unknown or stale), restricts periodic beacons to `28.200–28.300 MHz`, enforces **§ 97.221(b)** vs. 500 Hz interrogation-only **§ 97.221(c)(2)** subbands, gates TX on a mode-independent channel-busy detector (§ 97.101(d)), and blocks phone (`StreamID.VOICE`) transmissions. Passing **`--narrow-only`** also sets a hard 500 Hz ceiling that Winlink TNC (`BW2300`/`BW2750`) and L2 API clients cannot override.
+- **HF APRS / Telemetry iGate Mode:** Start `ohf-daemon` with `--unattended --narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER` (using a live CAT PTT driver such as `--ptt flrig`, `rigctld`, or `civ`). Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 25-byte `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit.
 
 ---
 

@@ -28,6 +28,7 @@ from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .qso_cli import cli_qso
+from .regulatory import evaluate_tx_policy
 from .telemetry import FieldTrialLogger
 from .rig_io import (
     BasePttDriver,
@@ -150,7 +151,18 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--narrow-only",
         action="store_true",
-        help="Lock ACM to 500 Hz Narrowband ladder (G0, N1..N3; 100..900 bps, § 97.221(c)(2) ACDS & crowded bands)",
+        help="Hard-lock ACM to 500 Hz Narrowband ladder (G0, N1..N3; <=500 Hz OBW; clients cannot widen)",
+    )
+    p.add_argument(
+        "--unattended",
+        action="store_true",
+        help="Enforce FCC § 97.221 ACDS & § 97.203(d) beacon limits using live CAT frequency (refuses TX if CAT freq unknown)",
+    )
+    p.add_argument(
+        "--ignore-busy",
+        action="store_true",
+        help="Operator override: transmit even if the busy detector reports activity, e.g. in heavy local noise. "
+        "Listen first! Not allowed with --unattended",
     )
     p.add_argument(
         "--narrow-slots",
@@ -191,6 +203,9 @@ def build_daemon_parser() -> argparse.ArgumentParser:
 
 def cli_daemon(argv: list[str] | None = None) -> int:
     args = build_daemon_parser().parse_args(argv)
+    if args.ignore_busy and args.unattended:
+        print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)
+        return 2
 
     if args.list_audio:
         devs = list_sounddevice_devices()
@@ -247,11 +262,33 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     if args.calibrate_tx:
         try:
+            if args.unattended:
+                print(
+                    "[ohf-daemon] REFUSED: --calibrate-tx is a manual attended dummy-load procedure "
+                    "and cannot run with --unattended.",
+                    flush=True,
+                )
+                return 2
+            cal_gear = "N1" if args.narrow_only else "G4"
+            dec = evaluate_tx_policy(
+                unattended=False,
+                narrow_locked=args.narrow_only,
+                dial_hz=backend.get_dial_freq_hz(),
+                has_live_cat=backend.has_live_cat_freq(),
+                gear_id=cal_gear,
+                carrier_hz=1500.0,
+                tx_kind="dgram",
+                is_interrogation_reply=False,
+            )
+            if not dec.allowed:
+                print(f"[ohf-daemon] REFUSED --calibrate-tx: {dec.reason}", flush=True)
+                return 2
             phy = HARQPhyModem()
-            msg = (f"DE {args.callsign.upper()} OPEN-HF-2800 TX ALC CALIBRATION BURST (SET 0-1 BAR ALC) 73! " * 14).encode("ascii")[:900]
-            tx = phy.encode_harq_burst(msg, gear_id="G4", callsign=args.callsign.upper(), seq_num=1, rv=0)
+            msg_len = 96 if args.narrow_only else 900
+            msg = (f"DE {args.callsign.upper()} OPEN-HF-2800 TX ALC CALIBRATION BURST (SET 0-1 BAR ALC) 73! " * 14).encode("ascii")[:msg_len]
+            tx = phy.encode_harq_burst(msg, gear_id=cal_gear, callsign=args.callsign.upper(), seq_num=1, rv=0)
             print(
-                f"[ohf-daemon] Sending {tx.duration_sec:.2f}s G4 calibration burst (tx_gain={args.tx_gain:.2f}, "
+                f"[ohf-daemon] Sending {tx.duration_sec:.2f}s {cal_gear} calibration burst (tx_gain={args.tx_gain:.2f}, "
                 f"OBW99={tx.spectrum.obw_99_hz:.0f} Hz, PAPR={tx.papr_999_db:.2f} dB)..."
             )
             backend.transmit(tx.baseband_iq, tx.usb_audio)
@@ -317,9 +354,29 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         max_link_timeouts=args.max_link_timeouts,
         logger=logger,
         narrow_only=args.narrow_only,
+        narrow_locked=args.narrow_only,
+        unattended=args.unattended,
         monitor_dgrams=args.monitor,
+        ignore_busy=args.ignore_busy,
         auto_ack_anycast_dgrams=args.auto_ack_anycast,
     )
+    if args.ignore_busy:
+        print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
+    if args.unattended:
+        cat_ok = backend.has_live_cat_freq()
+        dial_f = backend.get_dial_freq_hz()
+        if not cat_ok or dial_f is None:
+            print(
+                "[ohf-daemon] --unattended ACTIVE: live CAT dial frequency is currently UNKNOWN — "
+                "all RF transmissions will be BLOCKED until CAT reports an authorized frequency (§ 97.221 / § 97.203).",
+                flush=True,
+            )
+        else:
+            print(
+                f"[ohf-daemon] --unattended ACTIVE: live CAT dial={dial_f / 1e6:.4f} MHz "
+                "(enforcing § 97.221(b)/(c)(2), § 97.203(d), and § 97.305(c) centrally).",
+                flush=True,
+            )
     bcn_caps = 0
     if args.beacon_caps.strip():
         for tok in args.beacon_caps.split(","):

@@ -60,8 +60,8 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [x] **Bench Hardware Verification — Real RF Loopback (IC-7300 → Dummy Load → IC-705 8 kHz SD WAV, 14.100 MHz `USB-D`):**
   - Transmitted `G0` (100 bps Narrow), `G2` (1,800 bps QPSK), `G4` (5,400 bps 16-APSK), `G6` (9,000 bps 64-APSK), and **`G7` (10,500 bps uncompressed 128-APSK $R=5/6$)** via CI-V (`bench/ic7300_tx.py`) at 40% PipeWire drive (zero ALC).
   - Uncovered and solved real shack **120 Hz linear-PSU hum (`4.7°` PM + `1.1%` AM at −27 dBc)** via an F-test-gated blind UW-only harmonic canceller (`modem.py`), unlocking **`G7` 18/18 LDPC / 1,050 B bit-exact (`CRC-32 PASS`, −23.0 dB EVM, +26.3 dB EstSNR)**.
-- [ ] **Wideband RF IMD3 / ACPR Skirt Verification (Optional, Pending Hermes-Lite 2 / Wide SDR Capture):**
-  - Measure real out-of-band IMD3 / ACPR skirts outside 2.8 kHz on a dummy-load tap at 100 W PEP Class AB vs. Hermes-Lite 2 DPD, and log mechanical relay T/R turnaround latency.
+- [ ] **Wideband RF IMD3 / ACPR Skirt Verification (Required Pre-Beta Gate — Before Wider On-Air Use):**
+  - Measure real out-of-band IMD3 / ACPR skirts outside 2.8 kHz (out to ±10 kHz) on a dummy-load tap across 15–35 W average on a 100 W Class AB rig vs. Hermes-Lite 2 DPD to empirically validate the −43 dBc clean-power limit (~18–22 W Class AB / ~35–44 W DPD in Phase 1 models), and log mechanical relay T/R turnaround latency.
 
 ---
 

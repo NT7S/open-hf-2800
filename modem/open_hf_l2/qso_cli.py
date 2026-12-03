@@ -425,8 +425,11 @@ def cli_qso(argv: list[str] | None = None) -> int:
     )
     print(
         "Keys: c=CQ | w <CALL>=Answer CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | "
-        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s 1..4|<HZ> | m=Raw/Struct | >text | /quit"
+        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s 1..4|<HZ> | m=Raw/Struct | o=Override busy | >text | /quit"
     )
+    # Start from the daemon's state, and on exit only undo an override that was switched on here
+    override_at_start = bool(st_snap.get("ignore_busy", False))
+    override_busy = override_at_start
     try:
         while True:
             try:
@@ -553,6 +556,13 @@ def cli_qso(argv: list[str] | None = None) -> int:
             elif low == "m":
                 sess.structured = not sess.structured
                 print(f"[QSO] Mode = {'Stream 10 (Structured CBOR)' if sess.structured else 'Stream 0 (Raw UTF-8)'}")
+            elif low == "o":
+                res = cli.set_ignore_busy(not override_busy)
+                override_busy = bool(res.get("ignore_busy", False))
+                if not res.get("ok"):
+                    print(f"[QSO] {res.get('error', 'Busy override refused')}")
+                else:
+                    print(f"[QSO] Busy override {'ON - listen before transmitting! (o = off)' if override_busy else 'OFF'}")
             elif low.startswith("f "):
                 mhz = float(s.split()[1])
                 hz = mhz * 1e6 if mhz < 1000.0 else mhz
@@ -565,10 +575,15 @@ def cli_qso(argv: list[str] | None = None) -> int:
                 c_hz = sess.active_caller.carrier_hz if sess.active_caller else sess.carrier_hz
                 _send_and_record(dst, int(StreamID.RAW_CQ), txt.encode("utf-8"), txt, carrier_hz=c_hz)
             else:
-                print("Unknown command. Try: c, 1..9, t, n, r, x, b, q, g <GEAR>, s <HZ>, m, f <MHZ>, >text, /quit")
+                print("Unknown command. Try: c, 1..9, t, n, r, x, b, q, g <GEAR>, s <HZ>, m, o, f <MHZ>, >text, /quit")
     except KeyboardInterrupt:
         pass
     finally:
+        if override_busy and not override_at_start:
+            try:
+                cli.set_ignore_busy(False)
+            except Exception:
+                pass
         stop.set()
         cli.close()
     return 0

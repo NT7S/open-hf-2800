@@ -1,6 +1,8 @@
 # `open-hf-2800` Phase 3 — Live Layer 2 Modem Daemon, IR-HARQ, ACM & Profile 1 Clients
 
-Phase 3 turns the RF-verified Phase 2 `UW-SC-FDE` physical layer (`G0`–`G7`, 100 bps to 10,500 bps uncompressed) into a complete, zero-dependency, live **Layer 2 ARQ/IR-HARQ/ACM modem daemon** with **Profile 1** native HF clients (interactive chat, resumable file transfer, and a Pat/Winlink B2F TCP TNC shim).
+Phase 3 turns the RF-verified Phase 2 `UW-SC-FDE` physical layer (`G0`–`G7`, 100 bps to 10,500 bps uncompressed **PHY burst rate**) into a complete, zero-dependency, live **Layer 2 ARQ/IR-HARQ/ACM modem daemon** with **Profile 1** native HF clients (interactive chat, resumable file transfer, and a Pat/Winlink B2F TCP TNC shim).
+
+> **Throughput note:** Because the current L2 prototype uses stop-and-wait single-frame ARQ (~0.73 s per-over PTT/audio turnaround padding), sustained L2 throughput is currently ~20–26% of the burst PHY rate (~2.5 kbps at `G7`, ~1.4 kbps at `G4`, ~21 bps at `G0`) until multi-frame burst aggregation + SACK bitmaps land in L2 Wire v2.
 
 ---
 
@@ -29,6 +31,7 @@ modem/
 │   ├── cli.py                     # Packaged `ohf-daemon`, `ohf-chat` (incremental UTF-8), and `ohf-file`
 │   └── winlink_shim.py            # Pat / Winlink P2P VARA-compatible TCP TNC shim (ports 8300 / 8301; see docs/08 for Pat setup)
 └── tests/
+    ├── test_busy_detector_recordings.py  # Busy detector vs. real off-air HF clips (data/hf_offair/)
     ├── test_phase3.py             # Full end-to-end Phase 3 ARQ/IR-HARQ/ACM/Winlink verification suite
     └── test_qso_beacon_aprs.py    # N1-N3 Narrow, Multi-Slot 500 Hz RX, Micro-Beacons, Chase DGRAM, QSO/APRS & UTF-8 tests
 ```
