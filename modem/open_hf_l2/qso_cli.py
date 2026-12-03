@@ -400,8 +400,8 @@ def cli_qso(argv: list[str] | None = None) -> int:
         f"Gear={sess.gear} (1-CW={gear_1cw_user_bytes(sess.gear)}B) @{sess.carrier_hz:.0f}Hz | {mode_lbl}"
     )
     print(
-        "Keys: c=CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | r=Chase rv=3 repeat | "
-        "x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s <HZ> | m=Toggle Raw/Struct | >text | /quit"
+        "Keys: c=CQ | w <CALL>=Answer CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | "
+        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s <HZ> | m=Raw/Struct | >text | /quit"
     )
     try:
         while True:
@@ -500,7 +500,11 @@ def cli_qso(argv: list[str] | None = None) -> int:
                 sess.gear = s.split()[1].upper()
                 print(f"[QSO] TX Gear={sess.gear} (1-CW user budget = {gear_1cw_user_bytes(sess.gear)} B)")
             elif low.startswith("s "):
-                sess.carrier_hz = float(s.split()[1])
+                hz = float(s.split()[1])
+                if hz < 450.0 or hz > 2550.0:
+                    print(f"[QSO] Slot {hz:.0f} Hz is outside safe 450..2550 Hz SSB passband! Use 600, 1150, 1500, 1700, or 2250.")
+                    continue
+                sess.carrier_hz = hz
                 print(f"[QSO] TX Carrier Slot = {sess.carrier_hz:.0f} Hz")
             elif low == "m":
                 sess.structured = not sess.structured

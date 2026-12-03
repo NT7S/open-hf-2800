@@ -169,7 +169,24 @@ def test_multi_slot_500hz_simultaneous_rx() -> None:
 
     assert decoded.get(600.0) == ("W7AW", msg_a), f"Slot 600 Hz missing/mismatch: {decoded}"
     assert decoded.get(1700.0) == ("K6XYZ", msg_b), f"Slot 1700 Hz missing/mismatch: {decoded}"
-    print("  [PASS] Multi-Slot 500 Hz Simultaneous RX: decoded W7AW @600Hz & K6XYZ @1700Hz concurrently!")
+
+    # Also verify rapid sequential slot-hopping across all 4 slots (600->1150->2250->1700->600 Hz)
+    # with ZERO adjacent-slot false triggers or 5.5s detector lockups!
+    det_hop = MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=(600.0, 1150.0, 1700.0, 2250.0), enable_wide=True)
+    rng = np.random.default_rng(77)
+    for seq_i, slot_hz in enumerate((600.0, 1150.0, 2250.0, 1700.0, 600.0), 1):
+        tx_bcn = phy.encode_beacon(callsign="NT7S", grid="CN85kc", pwr_dbm=37, caps=3, seq_num=seq_i, narrow_mode=True, carrier_hz=slot_hz)
+        pad_s = np.zeros(int(0.45 * AUDIO_FS_HZ), dtype=np.float64)
+        seg_a = np.concatenate([pad_s, tx_bcn.usb_audio, pad_s]) + rng.normal(0.0, 0.01, len(tx_bcn.usb_audio) + 2 * int(0.45 * AUDIO_FS_HZ))
+        hop_pkts = []
+        for off in range(0, len(seg_a), step):
+            hop_pkts.extend(det_hop.push(seg_a[off : off + step]))
+        assert len(hop_pkts) == 1, f"Slot hop @{slot_hz:.0f}Hz expected 1 pkt (0 false triggers), got {len(hop_pkts)}"
+        rx_b = phy.decode_harq_usb_audio(hop_pkts[0].samples, fs_audio=hop_pkts[0].fs_hz, carrier_hz=hop_pkts[0].carrier_hz, mode=hop_pkts[0].mode_hint)
+        assert rx_b.header_ok and rx_b.payload_ok and rx_b.header is not None and rx_b.header.beacon is not None
+        assert rx_b.header.beacon.beacon_seq == seq_i and round(hop_pkts[0].carrier_hz, 0) == slot_hz
+
+    print("  [PASS] Multi-Slot 500 Hz Simultaneous RX + 5-Hop Zero-Leakage Slot-Hopping!")
 
 
 def test_connectionless_chase_harq_repeat() -> None:

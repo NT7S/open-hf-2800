@@ -25,7 +25,7 @@ if str(_SIM_DIR) not in sys.path:
 
 from open_hf_sim.filters import design_rrc_taps, rrc_upsample_filter
 from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence
-from .audio_io import BASEBAND_FS_HZ, resample_fractional_sro
+from .audio_io import BASEBAND_FS_HZ, _kaiser_lpf, resample_fractional_sro
 
 
 WIDE_PREAMBLE_LEN = 256  # 106.7 ms at 2400 baud (+24.1 dB coherent gain)
@@ -96,6 +96,12 @@ def _fast_matched_filter_bb(rx_bb: np.ndarray, sps: int, alpha: float, span_symb
     return mf[half : half + nx] / math.sqrt(float(sps))
 
 
+@lru_cache(maxsize=16)
+def _cached_decim_lpf(cutoff_norm: float, n_taps: int, beta: float) -> np.ndarray:
+    """Cached linear-phase Kaiser FIR anti-aliasing / adjacent-slot channel filter (>85 dB stopband)."""
+    return _kaiser_lpf(cutoff_norm, n_taps=n_taps, beta=beta)
+
+
 def acquire_preamble(
     rx_bb: np.ndarray,
     fs_hz: float = BASEBAND_FS_HZ,
@@ -135,14 +141,17 @@ def acquire_preamble(
     if n_2x < L_2x + 4:
         return SyncAcquisition(False, 0.0, threshold_z, 0.0, 0.0, 0.0, narrow_mode, np.zeros(1), np.zeros(1))
 
-    # Anti-aliasing decimation by `decim` (exact FFT lowpass + downsample)
-    n_fft_in = 1 << int(math.ceil(math.log2(n_in)))
-    X_in = np.fft.fft(sig, n=n_fft_in)
-    freqs_in = np.fft.fftfreq(n_fft_in, d=1.0 / fs_hz)
-    # Keep passband wide enough for signal + max_cfo_hz
-    bw_keep = min(0.47 * fs_2x, 0.6 * baud + max_cfo_hz + 150.0)
-    X_in[np.abs(freqs_in) > bw_keep] = 0.0
-    sig_lp = np.fft.ifft(X_in)[:n_in]
+    # Anti-aliasing & adjacent-slot rejection via linear-phase Kaiser FIR (>85-90 dB stopband)
+    # Prevents rectangular-FFT spectral leakage from loud adjacent 500 Hz slots false-triggering empty slots!
+    bw_keep = min(0.45 * fs_2x, (0.55 if narrow_mode else 0.60) * baud + max_cfo_hz + (0.0 if narrow_mode else 150.0))
+    n_taps_lp = 257 if narrow_mode else 65
+    beta_lp = 9.0 if narrow_mode else 8.0
+    h_lp = _cached_decim_lpf(round(bw_keep / fs_hz, 6), n_taps_lp, beta_lp)
+    out_len = n_in + n_taps_lp - 1
+    n_fft_in = 1 << (out_len - 1).bit_length()
+    sig_lp = np.fft.ifft(np.fft.fft(sig, n=n_fft_in) * np.fft.fft(h_lp, n=n_fft_in))[:out_len]
+    half_lp = (n_taps_lp - 1) // 2
+    sig_lp = sig_lp[half_lp : half_lp + n_in]
     rx_2x = sig_lp[::decim][:n_2x]
 
     # Sliding signal energy over window L_2x for exact CFAR normalization.
