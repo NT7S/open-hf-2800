@@ -802,6 +802,21 @@ class MultiSlotBurstDetector:
                         enable_busy_detector=False,
                     )
                 )
+            # Issue #6: Always keep a narrow detector at 1500 Hz (wide_carrier_hz) unless a slot already covers it,
+            # so default 1500 Hz narrow CONNECTs and wide-mode G0 fade fallbacks never go deaf under --narrow-slots!
+            if not any(abs(s - wide_carrier_hz) <= 50.0 for s in slots):
+                self._detectors.append(
+                    StreamingBurstDetector(
+                        fs_audio=fs_audio,
+                        carrier_hz=wide_carrier_hz,
+                        max_cfo_hz=120.0,
+                        scan_interval_sec=scan_interval_sec,
+                        check_narrow_every=1,
+                        enable_wide=False,
+                        enable_narrow=True,
+                        enable_busy_detector=False,
+                    )
+                )
 
     @property
     def _active(self) -> bool:
@@ -871,14 +886,32 @@ class MultiSlotBurstDetector:
                     shared_carrier_hz=self.wide_carrier_hz,
                 )
             )
-        # In multi-slot mode, suppress harmless Wide-on-Narrow Hdr=FAIL crosstalk whenever a Narrow slot is
-        # actively decoding (or just emitted a valid burst), while preserving genuine standalone failed headers.
+        # In multi-slot mode, suppress harmless Wide-on-Narrow and adjacent-slot Narrow-on-Narrow Hdr=FAIL
+        # crosstalk whenever a valid narrow slot is actively decoding (or just emitted a valid burst).
         if self.narrow_slots_hz and out:
-            narrow_busy = any(
+            active_narrow_freqs = [
+                d.carrier_hz
+                for d in self._detectors
+                if d._active and d.enable_narrow and not d.enable_wide and (not d._header_parsed or d._header_ok)
+            ]
+            valid_narrow_freqs = [
+                p.carrier_hz for p in out if p.mode_hint == "narrow" and p.header_precheck_ok
+            ] + active_narrow_freqs
+            narrow_busy = bool(valid_narrow_freqs) or any(
                 d._active and d.enable_narrow and not d.enable_wide for d in self._detectors
-            ) or any(p.mode_hint == "narrow" and p.header_precheck_ok for p in out)
-            if narrow_busy:
-                out = [p for p in out if not (p.mode_hint == "wide" and not p.header_precheck_ok)]
+            )
+            filtered: list[RxBurstPacket] = []
+            for p in out:
+                if narrow_busy and p.mode_hint == "wide" and not p.header_precheck_ok:
+                    continue
+                if (
+                    p.mode_hint == "narrow"
+                    and not p.header_precheck_ok
+                    and any(abs(f - p.carrier_hz) > 1.0 for f in valid_narrow_freqs)
+                ):
+                    continue
+                filtered.append(p)
+            out = filtered
         return out
 
 

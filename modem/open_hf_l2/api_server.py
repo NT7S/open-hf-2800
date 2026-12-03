@@ -125,7 +125,8 @@ class L2ApiServer:
             }
         )
         if stream_id == FILE_STREAM_ID and self.file_receiver is not None:
-            self.file_receiver.feed_chunk(offset, data, fin, snr_db=self.engine.last_rx_snr_db)
+            peer_s = self.engine.peer_addr.format() if self.engine.peer_addr is not None else None
+            self.file_receiver.feed_chunk(offset, data, fin, snr_db=self.engine.last_rx_snr_db, peer=peer_s)
         if self._prev_on_stream_data is not None:
             self._prev_on_stream_data(stream_id, offset, data, fin)
 
@@ -155,8 +156,12 @@ class L2ApiServer:
 
     def _on_state_change(self, state: str, peer: str | None) -> None:
         self._broadcast({"event": "STATE", "state": state, "peer": peer})
-        # If auto-receive inbox has a partial file on disk when peer reconnects, request automatic STREAM_RESUME!
-        if state == "CONNECTED" and self.file_receiver is not None and self.file_receiver.partial_bytes > 0:
+        # If auto-receive inbox has a partial file on disk from THIS SAME peer when reconnecting, request STREAM_RESUME!
+        if (
+            state == "CONNECTED"
+            and self.file_receiver is not None
+            and self.file_receiver.can_resume_from(peer)
+        ):
             self.engine.request_stream_resume(FILE_STREAM_ID, self.file_receiver.partial_bytes)
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
@@ -228,7 +233,8 @@ class L2ApiServer:
             if cmd == "STATUS":
                 return {"ok": True, "event": "LINK_STATUS", **self.engine.get_status()}
             if cmd == "CONNECT":
-                self.engine.connect(str(req["peer"]), initial_gear=req.get("gear"))
+                c_hz = float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None
+                self.engine.connect(str(req["peer"]), initial_gear=req.get("gear"), carrier_hz=c_hz)
                 return {"ok": True, "cmd": cmd}
             if cmd == "DISCONNECT":
                 self.engine.disconnect()

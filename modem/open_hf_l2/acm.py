@@ -132,9 +132,17 @@ class ACMController:
         if not acked:
             self.consecutive_rv0_acks = 0
             self.consecutive_failures += 1
-            # Fast downshift on complete HARQ timeout / link drop
-            step = 2 if self.consecutive_failures >= 2 else 1
-            self.current_idx = max(self.min_idx, self.current_idx - step)
+            # Aggressive fade downshift so sudden deep fades (e.g. G7 -> -5 dB) reach rugged G1/G0
+            # survival gears before the dead-peer watchdog fires!
+            if self.consecutive_failures == 1:
+                step = 2 if (self.current_idx - self.min_idx) >= 3 else 1
+                self.current_idx = max(self.min_idx, self.current_idx - step)
+            elif self.consecutive_failures == 2 and (self.current_idx - self.min_idx) > 1:
+                # Jump straight to survival wide gear (G1 = min_idx + 1 in wide ladder) or min_idx
+                self.current_idx = min(self.current_idx - 1, self.min_idx + 1)
+            else:
+                # 3rd consecutive failure: drop all the way to the most robust gear (G0 / min_idx)
+                self.current_idx = self.min_idx
             return self.current_gear.gear_id
 
         self.consecutive_failures = 0

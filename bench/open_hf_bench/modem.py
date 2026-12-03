@@ -183,6 +183,11 @@ class BenchModem:
         m_pay = const_pay.bits_per_symbol
         syms_needed = int(math.ceil(total_coded_bits / float(m_pay)))
         n_pay_blocks = max(1, int(math.ceil(syms_needed / float(n_data))))
+        if n_pay_blocks > 255:
+            raise ValueError(
+                f"Payload ({len(payload)} B) requires {n_pay_blocks} blocks in {gear.gear_id} (header max is 255); "
+                "split chunk to fit gear.max_chunk_bytes."
+            )
         slot_bits = n_pay_blocks * n_data * m_pay
 
         perm_pay, _ = _deterministic_interleaver(total_coded_bits, seed=0x2801 + total_coded_bits)

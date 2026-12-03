@@ -106,6 +106,12 @@ class HARQPhyModem:
         for k in keys:
             del self._soft_buf[k]
 
+    def clear_peer_entries(self, callsign: str) -> None:
+        cs = callsign.strip().upper()
+        keys = [k for k in self._soft_buf if k[0].strip().upper() == cs]
+        for k in keys:
+            del self._soft_buf[k]
+
     def encode_beacon(
         self,
         callsign: str = "NT7S",
@@ -172,6 +178,11 @@ class HARQPhyModem:
         m_pay = const_pay.bits_per_symbol
         syms_needed = int(math.ceil(total_coded_bits / float(m_pay)))
         n_pay_blocks = max(1, int(math.ceil(syms_needed / float(n_data))))
+        if n_pay_blocks > 255:
+            raise ValueError(
+                f"Payload ({len(payload)} B) requires {n_pay_blocks} blocks in {gear.gear_id} (header max is 255); "
+                "split chunk to fit gear.max_chunk_bytes."
+            )
         slot_bits = n_pay_blocks * n_data * m_pay
 
         perm_pay, _ = _deterministic_interleaver(total_coded_bits, seed=_interleaver_seed_for_rv(total_coded_bits, rv))
@@ -456,18 +467,18 @@ class HARQPhyModem:
         key = (hdr.callsign, hdr.seq_num, hdr.gear_id, hdr.payload_len)
         existing = self._soft_buf.get(key)
 
-        # Fast path: fresh RV0 without prior buffer tries full 3-pass Turbo-FDE first!
-        if rv == 0 and existing is None:
+        # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo-FDE first!
+        if rv in (0, 3) and existing is None:
             info_bits, _, _, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
                 pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
-                gear.modulation, gear.code_rate, n_cw, _interleaver_seed_for_rv(total_coded_bits, 0),
+                gear.modulation, gear.code_rate, n_cw, _interleaver_seed_for_rv(total_coded_bits, rv),
                 turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
             )
             payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
             if pay_ok:
                 return HARQRxResult(
                     detected=True, header_ok=True, payload_ok=True, header=hdr, payload=payload,
-                    rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
+                    rv=rv, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
                     total_cfo_hz=total_cfo, sro_ppm=sro_ppm, est_snr_db=est_snr_db, evm_db=evm_db,
                     hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db,
                     delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,

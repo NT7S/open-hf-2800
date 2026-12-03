@@ -70,6 +70,7 @@ class AutoFileReceiver:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.part_path = self.out_dir / ".ohf_incoming.part"
+        self.part_peer_path = self.out_dir / ".ohf_incoming.peer"  # who sent it, so a restart cannot resume from someone else
         self.on_event = on_event
 
         self._buf = bytearray(self.part_path.read_bytes()) if self.part_path.exists() else bytearray()
@@ -79,23 +80,49 @@ class AutoFileReceiver:
             self._buf.clear()
             self.part_path.unlink(missing_ok=True)
         self._announced_start: bool = False
+        self.partial_peer: str | None = None
+        if self._buf and self.part_peer_path.exists():
+            self.partial_peer = self.part_peer_path.read_text(encoding="utf-8").strip() or None
         self.completed_files: list[dict[str, Any]] = []
 
     @property
     def partial_bytes(self) -> int:
         return len(self._buf)
 
+    def can_resume_from(self, peer: str | None) -> bool:
+        """True if the partial file on disk came from `peer`. An unknown sender is never resumed."""
+        return self.partial_bytes > 0 and peer is not None and self.partial_peer == peer
+
+    def _set_partial_peer(self, peer: str | None) -> None:
+        if peer == self.partial_peer:
+            return
+        self.partial_peer = peer
+        if peer:
+            self.part_peer_path.write_text(peer, encoding="utf-8")
+        else:
+            self.part_peer_path.unlink(missing_ok=True)
+
     def _emit(self, ev: dict[str, Any]) -> None:
         if self.on_event is not None:
             self.on_event(ev)
 
-    def feed_chunk(self, offset: int, chunk: bytes, fin: bool, snr_db: float | None = None) -> dict[str, Any] | None:
+    def feed_chunk(
+        self,
+        offset: int,
+        chunk: bytes,
+        fin: bool,
+        snr_db: float | None = None,
+        peer: str | None = None,
+    ) -> dict[str, Any] | None:
         """Feed an in-order Stream #2 chunk; returns completion record when `fin=True`."""
         # If a brand-new transfer starts at offset 0 while stale partial bytes existed, start fresh cleanly
         if offset == 0 and len(self._buf) > 0:
             self._buf.clear()
             self._hdr = None
             self._announced_start = False
+            self._set_partial_peer(None)
+        if peer:
+            self._set_partial_peer(peer)
 
         if offset == len(self._buf):
             self._buf.extend(chunk)
@@ -178,3 +205,4 @@ class AutoFileReceiver:
             self._buf.clear()
             self._hdr = None
             self._announced_start = False
+            self._set_partial_peer(None)

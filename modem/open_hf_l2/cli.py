@@ -700,9 +700,13 @@ def _file_recv(args: argparse.Namespace) -> int:
     cli = L2ApiClient(args.host, args.port)
     last_snr: float | None = None
     try:
-        cli.open_stream(FILE_STREAM_ID, name="recv", resume_offset=receiver.partial_bytes)
-        if receiver.partial_bytes > 0:
-            print(f"[RECV] Existing partial transfer found ({receiver.partial_bytes:,} B); will send STREAM_RESUME on connect.")
+        peer: str | None = cli.get_status().get("peer")
+        cli.open_stream(FILE_STREAM_ID, name="recv", resume_offset=receiver.partial_bytes if receiver.can_resume_from(peer) else 0)
+        if receiver.partial_peer:
+            print(
+                f"[RECV] Existing partial transfer found ({receiver.partial_bytes:,} B); "
+                f"will send STREAM_RESUME when {receiver.partial_peer} connects."
+            )
         mode_s = "watch mode (multi-file)" if args.watch else "single-file mode"
         print(f"[RECV] Listening for Stream #{FILE_STREAM_ID} on {args.host}:{args.port} ({mode_s}) -> {out_dir}", flush=True)
         while True:
@@ -712,12 +716,14 @@ def _file_recv(args: argparse.Namespace) -> int:
             et = ev.get("event")
             if et == "LINK_STATUS":
                 last_snr = ev.get("rx_snr_db")
-            elif et == "STATE" and ev.get("state") == "CONNECTED" and receiver.partial_bytes > 0:
-                cli.send_cmd({"cmd": "STREAM_RESUME", "stream_id": FILE_STREAM_ID, "rx_offset": receiver.partial_bytes})
+            elif et == "STATE":
+                peer = ev.get("peer")
+                if ev.get("state") == "CONNECTED" and receiver.can_resume_from(peer):
+                    cli.send_cmd({"cmd": "STREAM_RESUME", "stream_id": FILE_STREAM_ID, "rx_offset": receiver.partial_bytes})
             elif et == "STREAM_DATA" and ev.get("stream_id") == FILE_STREAM_ID:
                 off = int(ev["offset"])
                 chunk = base64.b64decode(ev["data_b64"])
-                rec = receiver.feed_chunk(off, chunk, bool(ev.get("fin")), snr_db=last_snr)
+                rec = receiver.feed_chunk(off, chunk, bool(ev.get("fin")), snr_db=last_snr, peer=peer)
                 if rec is not None and not args.watch:
                     return 0 if rec.get("sha_ok") else 1
     except KeyboardInterrupt:
