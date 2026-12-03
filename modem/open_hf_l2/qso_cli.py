@@ -95,6 +95,7 @@ class QsoSessionState:
 
         self.lock = threading.Lock()
         self.callers: list[CallerEntry] = []
+        self.heard_slots: dict[str, tuple[float, int, float]] = {}  # callsign -> (carrier_hz, stream_id, snr_db)
         self.active_caller: CallerEntry | None = None
         self.last_tx: LastTxRecord | None = None
         self.logged_calls: list[str] = []
@@ -133,6 +134,9 @@ class QsoSessionState:
                 text = raw.decode("utf-8", errors="replace")
         else:
             text = raw.decode("utf-8", errors="replace")
+
+        with self.lock:
+            self.heard_slots[src] = (carrier, sid, snr)
 
         queued = False
         if addressed and sid in (int(StreamID.RAW_CQ), int(StreamID.QSO)):
@@ -433,11 +437,26 @@ def cli_qso(argv: list[str] | None = None) -> int:
                 parts = s.split(maxsplit=2)
                 call = parts[1].upper()
                 ex = parts[2] if len(parts) > 2 else ""
-                caller = CallerEntry(callsign=call, snr_db=0.0, carrier_hz=sess.carrier_hz, gear=sess.gear, stream_id=int(StreamID.QSO if sess.structured else StreamID.RAW_CQ), last_text="")
+                with sess.lock:
+                    heard_info = sess.heard_slots.get(call)
+                if heard_info is not None:
+                    reply_hz, reply_sid, reply_snr = heard_info
+                else:
+                    reply_hz = sess.carrier_hz
+                    reply_sid = int(StreamID.QSO if sess.structured else StreamID.RAW_CQ)
+                    reply_snr = 0.0
+                caller = CallerEntry(
+                    callsign=call,
+                    snr_db=reply_snr,
+                    carrier_hz=reply_hz,
+                    gear=sess.gear,
+                    stream_id=reply_sid,
+                    last_text="",
+                )
                 with sess.lock:
                     sess.active_caller = caller
                 sid, raw, txt = sess.build_reply_payload(caller, custom_exch=ex)
-                _send_and_record(call, sid, raw, txt)
+                _send_and_record(call, sid, raw, txt, carrier_hz=reply_hz)
             elif low == "t" or low.startswith("t "):
                 note = s[2:].strip() if low.startswith("t ") else "73"
                 with sess.lock:
