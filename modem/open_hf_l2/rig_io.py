@@ -308,8 +308,10 @@ class StreamingBurstDetector:
             else:
                 t_bb = np.arange(len(shared_bb_1500), dtype=np.float64) / BASEBAND_FS_HZ
                 bb = shared_bb_1500 * np.exp(-2j * np.pi * shift_hz * t_bb)
-            scan_start_abs = int(shared_bb_start_abs)
+            # Always anchor shared_bb to the tail of THIS detector's own buffer coordinate frame so
+            # post-TX reset() or per-slot buffer trims can NEVER desynchronize sample offsets!
             seg_len_audio = int(round(len(bb) * (self.fs_audio / BASEBAND_FS_HZ)))
+            scan_start_abs = (self._buf_start_abs + len(self._buf)) - seg_len_audio
         else:
             scan_len = min(len(self._buf), int(1.5 * self.fs_audio))
             scan_offset = len(self._buf) - scan_len
@@ -423,9 +425,12 @@ class MultiSlotBurstDetector:
 
     def reset(self) -> None:
         self._shared_buf = np.zeros(0, dtype=np.float64)
+        self._shared_start_abs = 0
         self._samples_since_scan = 0
         for d in self._detectors:
             d.reset()
+            d._buf_start_abs = 0
+            d._ignore_before_abs = 0
 
     def push(self, chunk: np.ndarray) -> list[RxBurstPacket]:
         c = np.asarray(chunk, dtype=np.float64)

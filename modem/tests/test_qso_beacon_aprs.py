@@ -186,7 +186,19 @@ def test_multi_slot_500hz_simultaneous_rx() -> None:
         assert rx_b.header_ok and rx_b.payload_ok and rx_b.header is not None and rx_b.header.beacon is not None
         assert rx_b.header.beacon.beacon_seq == seq_i and round(hop_pkts[0].carrier_hz, 0) == slot_hz
 
-    print("  [PASS] Multi-Slot 500 Hz Simultaneous RX + 5-Hop Zero-Leakage Slot-Hopping!")
+    # Regression: RX beacon @2250Hz -> TX reset() -> RX N2 DGRAM @2250Hz must stay 100% coordinate-synced!
+    det_hop.reset()
+    tx_post = phy.encode_harq_burst(b"testing", gear_id="N2", callsign="NT7S", seq_num=9, rv=0, carrier_hz=2250.0 - 11.1)
+    pad_s = np.zeros(int(0.50 * AUDIO_FS_HZ), dtype=np.float64)
+    seg_post = np.concatenate([pad_s, tx_post.usb_audio, pad_s]) + rng.normal(0.0, 0.01, len(tx_post.usb_audio) + 2 * int(0.50 * AUDIO_FS_HZ))
+    post_pkts = []
+    for off in range(0, len(seg_post), step):
+        post_pkts.extend(det_hop.push(seg_post[off : off + step]))
+    assert len(post_pkts) == 1, f"Post-reset @2250Hz expected 1 pkt, got {len(post_pkts)}"
+    rx_post = phy.decode_harq_usb_audio(post_pkts[0].samples, fs_audio=post_pkts[0].fs_hz, carrier_hz=post_pkts[0].carrier_hz, mode=post_pkts[0].mode_hint)
+    assert rx_post.header_ok and rx_post.payload_ok and rx_post.payload == b"testing"
+
+    print("  [PASS] Multi-Slot 500 Hz Simultaneous RX + 5-Hop + Post-TX-Reset Zero-Leakage Slot-Hopping!")
 
 
 def test_connectionless_chase_harq_repeat() -> None:
