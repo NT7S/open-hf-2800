@@ -3,7 +3,7 @@
 Designed for POTA/SOTA activations, HF contesting, and APRS/telemetry iGates:
   - StreamID.RAW_CQ (0): Raw free-form UTF-8 text (e.g. 'CQ POTA US-1234', '599 OR', 'TU 73 🌲')
   - StreamID.QSO   (10): Compact CBOR structured QSO exchanges that stay within a single LDPC
-    codeword (14..32 bytes at N1..N3 / G2..G4) and support single-burst 'TU <prev> / NOW <next>'
+    codeword (10..28 bytes at N1..N3 / G2..G4) and support single-burst 'TU <prev> / NOW <next>'
     pipelining plus deterministic ADIF logging.
   - StreamID.APRS  (11): Verbatim APRS TNC2 info payloads with zero CBOR wrapper tax for HF iGates.
 """
@@ -31,31 +31,31 @@ STAGE_NAME_TO_ID: dict[str, int] = {
 }
 STAGE_ID_TO_NAME: dict[int, str] = {v: k for k, v in STAGE_NAME_TO_ID.items()}
 
-# Single-codeword L2 DGRAM user payload capacity (after 18B L2 header + 4B CRC-32 = 22B overhead):
-#   k_bits / 8 - 22 bytes:
-#     R=1/3 (k=192 -> 24B):  2 B (G0, G1)
-#     R=1/2 (k=288 -> 36B): 14 B (N1, G2)
-#     R=2/3 (k=384 -> 48B): 26 B (N2, G3)
-#     R=3/4 (k=432 -> 54B): 32 B (N3, G4, G5)
-#     R=5/6 (k=480 -> 60B): 38 B (G6, G7)
+# Single-codeword L2 v2 (`0x32`) DGRAM user payload capacity (after 22B DGRAM header + 4B CRC-32 = 26B overhead):
+#   max(0, k_bits // 8 - 26) bytes:
+#     R=1/3 (k=192 -> 24B):  0 B (G0, G1 -> 2 CW fits 22 B)
+#     R=1/2 (k=288 -> 36B): 10 B (N1, G2)
+#     R=2/3 (k=384 -> 48B): 22 B (N2, G3)
+#     R=3/4 (k=432 -> 54B): 28 B (N3, G4, G5)
+#     R=5/6 (k=480 -> 60B): 34 B (G6, G7)
 _GEAR_1CW_BYTES: dict[str, int] = {
-    "G0": 2,
-    "G1": 2,
-    "N1": 14,
-    "G2": 14,
-    "N2": 26,
-    "G3": 26,
-    "N3": 32,
-    "G4": 32,
-    "G5": 32,
-    "G6": 38,
-    "G7": 38,
+    "G0": 0,
+    "G1": 0,
+    "N1": 10,
+    "G2": 10,
+    "N2": 22,
+    "G3": 22,
+    "N3": 28,
+    "G4": 28,
+    "G5": 28,
+    "G6": 34,
+    "G7": 34,
 }
 
 
 def gear_1cw_user_bytes(gear_id: str) -> int:
     """Return max UTF-8 / binary user payload bytes fitting inside a single LDPC codeword for a DGRAM."""
-    return _GEAR_1CW_BYTES.get(gear_id.upper(), 14)
+    return _GEAR_1CW_BYTES.get(gear_id.upper(), 10)
 
 
 @dataclass(frozen=True)

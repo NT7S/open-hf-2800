@@ -485,18 +485,29 @@ def test_auto_inbox_back_to_back_files_and_events() -> None:
 
 
 def test_ptt_watchdog_dead_peer_and_compact_sack() -> None:
-    """Verify independent PttWatchdog forces PTT OFF, dead-peer auto-disconnects to IDLE, and compact SACK is 25 B."""
-    # 1. Compact binary SACK size & duration check
+    """Verify independent PttWatchdog forces PTT OFF, dead-peer auto-disconnects to IDLE, and compact SACK is 32 B (1 CW)."""
+    # 1. Compact binary SACK size & duration check (L2 Wire v2: 24B hdr + 8B SACK body = exact 32 B = 1 G2/N1 codeword!)
     f_sack = L2Frame(
         ftype=FrameType.SACK,
         src=CallsignAddress.parse("NT7S-2"),
         dst=CallsignAddress.parse("NT7S-1"),
         seq=5,
-        meta={"ack_seq": 42, "ok": True, "next_rv": 0, "snr": 23.45, "evm": -22.10, "rec_gear": "G6"},
+        session_id=0x1A2B,
+        meta={
+            "ack_seq": 42,
+            "ack_bitmap": 0x000F,
+            "sub_count": 4,
+            "ok": True,
+            "next_rv": 0,
+            "snr": 23.5,
+            "evm": -22.0,
+            "rec_gear": "G6",
+        },
     )
     wire_sack = pack_l2_frame(f_sack)
-    assert len(wire_sack) == 25, f"Expected 25-byte compact SACK, got {len(wire_sack)}"
+    assert len(wire_sack) == 32, f"Expected 32-byte compact SACK (1 G2/N1 CW), got {len(wire_sack)}"
     dec_sack = unpack_l2_frame(wire_sack)
+    assert dec_sack.session_id == 0x1A2B
     assert dec_sack.meta == f_sack.meta, f"Compact SACK mismatch: {dec_sack.meta}"
     phy = HARQPhyModem()
     tx_sack_g2 = phy.encode_harq_burst(wire_sack, gear_id="G2", callsign="NT7S", seq_num=5, rv=0)

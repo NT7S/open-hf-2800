@@ -74,8 +74,11 @@ Rather than hard-wiring `open-hf-2800` to one upper-layer protocol (either IP-on
    - Pushes real-time **current gear, measured SNR/EVM, estimated net bps, TX buffer occupancy, and active T/R burst budget** to upper-layer clients.
    - Upper layers adapt immediately (e.g., deferring bulk file transfers during a 100 bps fade while letting interactive keyboard text or ACKs fly immediately) without guessing link state from timeouts.
 
-### Built-In Amateur Addressing & § 97.119 Identification
-- Layer 2 headers carry compact **compressed callsign + SSID addressing** (similar to AX.25/APRS/FT8 packing, ~6–8 bytes instead of 32-byte IPv6 addresses).
+### Built-In Amateur Addressing, Session Isolation & § 97.119 Identification
+- **L2 Wire v2 (`0x32`) 24-byte fixed header:** `ver (1B = 0x32) | ftype (1B) | flags (1B) | stream_id (1B) | seq (2B) | session_id (2B) | src (8B) | dst (8B)`. `DGRAM` frames leave out `session_id` (22 bytes).
+- Layer 2 headers carry compact **8-byte compressed callsign + SSID addressing** (58-bit base-38 encoding up to **11 characters** such as `VP2E/W1AB/P-15` + 4-bit SSID + 2 flag bits, matching the L1 v2 `BurstHeader`).
+- **16-bit `session_id` & `CONN_BUSY` (`0x09`):** Every connected session negotiates a non-zero 16-bit `session_id` that isolates `DATA`, `DATA_BURST`, `SACK`, `STREAM_RESUME`, and `DISCONNECT` from stale or same-callsign remnants; third-station calls to a busy station receive a rate-limited explicit `CONN_BUSY` (after checking silent-peer liveness) so callers return to `IDLE` immediately.
+- **Multi-Subframe `DATA_BURST` (`0x0A`) & 32-Byte Selective-Bitmap `SACK`:** Bulk reliable transfers aggregate 2–6 independently CRC-32-checked subframes (protected by a CRC-16 directory) per ~3.5–5.5 s over while `URGENT` chat preempts immediately as single `DATA` frames. Even if a mid-burst QSB notch fails outer PHY CRC-32, intact subframes are salvaged immediately and acknowledged via a **16-bit selective ACK bitmap** inside the **32-byte** binary `SACK` (exact 1 single `G2`/`N1` codeword), lifting sustained bulk goodput to ~60–75% of PHY burst rate. A 1-bit `FLAG_TX_EPOCH` toggle on `DATA`/subframes distinguishes re-chunked lost-SACK retries from back-to-back transfers on the same `stream_id`.
 - **§ 97.119 Station ID** is enforced centrally at Layer 2 (periodic cleartext ASCII/CW ID frame every ≤10 minutes and at end of transmission), guaranteeing regulatory compliance regardless of which upper-layer profile is running.
 
 ### Canonical 1-Byte `stream_id` Well-Known Application Registry (`0..255`)
@@ -111,8 +114,8 @@ Beyond 1-to-1 connected sessions, Layer 2 exposes five zero-bloat primitives tai
    - Because `HARQPhyModem._soft_buf` keys on `(callsign, seq_num, gear_id, payload_len)` independently of L2 connection state, repeating a `DGRAM` with the same `seq` and **`rv=3` (self-decodable Chase refresh)** gives any receiver that caught a noisy first burst an automatic **+3 dB soft-combining boost** while remaining 100% decodable by fresh listeners.
    - Every decoded burst updates a passive **Heard List** (`snr_db`, `evm_db`, recommended Wide & 500 Hz Narrow gear, `carrier_hz`, `delay_spread_ms`, `grid`).
 4. **Stateless 1-Shot Datagram ACK (`FLAG_ACK_REQ`), Named Anycast & Dedup:**
-   - Named broadcast/anycast targets (`CQ`, `APRS`, `IGATE`, `BEACON`, `ALL`, `#TALKGROUP`) reuse the existing `broadcast` bit in the 6-byte `CallsignAddress`.
-   - Setting `FLAG_ACK_REQ` (`0x04`) on a `DGRAM` (e.g., an APRS `:SOTA` or `:SMSGTE` message addressed to `IGATE`) requests a single compact **25-byte `SACK`** (`DGRAM_ACK` event) without establishing an L2 session; a 120 s `(src, seq)` deduplication cache prevents duplicate APRS-IS gating on Chase retries.
+   - Named broadcast/anycast targets (`CQ`, `APRS`, `IGATE`, `BEACON`, `ALL`, `#TALKGROUP`) reuse the existing `broadcast` bit in the 8-byte `CallsignAddress`.
+   - Setting `FLAG_ACK_REQ` (`0x04`) on a `DGRAM` (e.g., an APRS `:SOTA` or `:SMSGTE` message addressed to `IGATE`) requests a single compact **32-byte `SACK`** (exact 1 `G2`/`N1` codeword, `DGRAM_ACK` event) without establishing an L2 session; a 120 s `(src, seq)` deduplication cache prevents duplicate APRS-IS gating on Chase retries.
 5. **Unified Propagation Spotting (`SPOT_RX`) & Header-Only Micro-Beacons (`BEACON_TX` / `BEACON_RX`):**
    - Every decoded burst (beacons, CQs, QSOs, APRS, DATA) emits a UTC `SPOT_RX` event containing CAT/configured `rf_freq_hz`, `snr_db`, `evm_db`, UW `delay_spread_ms`, `coherence`, and optional `tx_grid`/`tx_pwr_dbm`, cleanly feeding external PSKReporter IPFIX or self-hosted propagation maps without embedding internet dependencies in the modem core.
    - All text payloads (`StreamID.RAW_CQ`, `CHAT`, `QSO`, `APRS`) are **8-bit clean UTF-8** (full international Unicode & emoji support; stream clients use incremental UTF-8 decoding across chunk boundaries).
@@ -171,7 +174,7 @@ Instead of letting raw TCP/IP collide with the HF channel, the IP profile runs a
 
 | Profile | Air Efficiency | Works at 50–300 bps? | Works at 10+ kbps? | Part 97 Compliance Notes | Target Phase |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **L2 Link API** (Streams + Datagrams + Telemetry) | Baseline *(stop-and-wait currently ~20–26% of PHY burst rate; multi-frame aggregation planned)* | Yes | Yes | Enforces § 97.119 ID centrally; enforces § 97.221 / § 97.203 / § 97.305(c) in `--unattended` / CAT-aware mode and hard-locks `--narrow-only` | **Phase 2 / 3** |
+| **L2 Link API** (Streams + Datagrams + Telemetry) | **~60–75% of PHY burst rate** *(L2 Wire v2 `DATA_BURST` multi-subframe aggregation + 32B bitmap SACK)* | Yes | Yes | Enforces § 97.119 ID centrally; enforces § 97.221 / § 97.203 / § 97.305(c) in `--unattended` / CAT-aware mode and hard-locks `--narrow-only` | **Phase 2 / 3** |
 | **Profile 1: Native Streams & Pat/Winlink Shim** | **~95–98%** | Excellent | Excellent | Open CBOR + optional public `zstd` (§ 97.309(a)(4)) | **Phase 3 (Day 1 On-Air)** |
 | **Profile 2: Split-TCP PEP + ROHC/SCHC IP (`tun0`)** | **~90–95%** | Good (with PEP & firewall) | Excellent | Must block TLS/SSH/QUIC/OS chatter (§ 97.113(a)(4)) | **Phase 3 / 4** |
 | **Profile 3: Cleartext Amateur DTN (BPv7)** | **~92–96%** | Excellent (async) | Excellent | Cleartext payload + optional signatures only (no encryption) | **Phase 4** |

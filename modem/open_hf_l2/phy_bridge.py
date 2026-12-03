@@ -85,6 +85,7 @@ class HARQRxResult:
     carrier_hz: float = USB_CARRIER_HZ
     sync: SyncAcquisition | None = None
     tracking: TrackingEstimate | None = None
+    raw_decoded_bytes: bytes = b""  # Exposed on outer CRC-32 failure so DATA_BURST can salvage intact subframes (#11)
 
 
 def _interleaver_tag_for_rv(rv: int) -> int:
@@ -508,6 +509,7 @@ class HARQPhyModem:
 
         existing.add_llrs(rv, llrs_cw)
         info_hat, _, _ = existing.decode_combined(max_iter=max(35, self.sim_cfg.ldpc_max_iter), llr_clip=blk_cfg.llr_clip)
+        raw_dec_bytes = bits_to_bytes(info_hat.reshape(-1))[: hdr.payload_len]
         payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_hat.reshape(-1)), hdr.payload_len)
 
         rv_count = existing.rv_count
@@ -536,6 +538,7 @@ class HARQPhyModem:
             carrier_hz=float(carrier_hz),
             sync=sync,
             tracking=trk_full,
+            raw_decoded_bytes=b"" if pay_ok else raw_dec_bytes,
         )
 
     def decode_harq_usb_audio(

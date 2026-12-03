@@ -405,7 +405,7 @@ def test_issue6_narrow_slots_hears_1500hz_and_slot_connects() -> None:
         ea.send_stream_data(1, b"narrow 1500Hz session ok")
         assert _wait_until(lambda: bytes(rx_b) == b"narrow 1500Hz session ok", 20.0)
         ea.disconnect()
-        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 15.0)
+        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE" and eb.is_tx_idle(), 15.0)
 
         # 3. Slot-bound narrow CONNECT at 1700 Hz -> session runs cleanly on 1700 Hz!
         rx_b.clear()
@@ -422,7 +422,7 @@ def test_issue6_narrow_slots_hears_1500hz_and_slot_connects() -> None:
         ea.send_stream_data(1, b"narrow 1700Hz slot session ok")
         assert _wait_until(lambda: bytes(rx_b) == b"narrow 1700Hz slot session ok", 20.0)
         ea.disconnect()
-        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE", 15.0)
+        assert _wait_until(lambda: ea.state == "IDLE" and eb.state == "IDLE" and eb.is_tx_idle(), 15.0)
 
         # 4. Wide-capable caller connects to off-center 1700 Hz slot -> auto-forces 500 Hz narrow for that session!
         rx_b.clear()

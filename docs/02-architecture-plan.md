@@ -38,7 +38,7 @@ Four practical constraints dominate real amateur HF links:
 
 ### Graceful Fallback Gearbox (ACM + IR-HARQ)
 
-> **PHY Burst Rate vs. Sustained L2 Throughput:** The figures below are **in-burst PHY net coded bitrates** (excluding half-duplex T/R turnaround and ARQ SACK overs). Under the current stop-and-wait single-frame L2 implementation, sustained throughput is roughly **20–26% of the PHY burst rate** (e.g., ~2.5 kbps in `G7`, ~1.4 kbps in `G4`, ~21 bps in `G0`) until multi-frame burst aggregation + SACK bitmaps land in L2 Wire v2.
+> **PHY Burst Rate vs. Sustained L2 Throughput:** The figures below are **in-burst PHY net coded bitrates** (excluding half-duplex T/R turnaround and ARQ SACK overs). Under **L2 Wire v2 (`0x32`)** multi-subframe burst aggregation (`FrameType.DATA_BURST`, 1–6 subframes per ~3.5–5.5 s over + 32-byte 1-codeword selective-bitmap `SACK`), sustained bulk file throughput reaches roughly **60–75% of the PHY burst rate** (e.g., ~6.5–7.5 kbps in `G7`, ~3.5–4.1 kbps in `G4`, with interactive `URGENT` chat preempting bulk bursts immediately as single `DATA` frames).
 
 | Band Condition | Typical SNR (2.5 kHz) | Gear | Burst PHY Rate (1×1) |
 | :--- | :--- | :--- | :--- |
@@ -53,14 +53,14 @@ For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **
 
 | Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Burst PHY Rate | 1-CW User Payload (`DGRAM`) |
 | :---: | :--- | :---: | :---: | :---: |
-| **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 80 bps | 2 B *(2 CW = 26 B)* |
-| **`N1`** | QPSK $R=1/2$ | −2 dB | **240 bps** | **14 B** (~4.34 s burst) |
-| **`N2`** | 8-PSK $R=2/3$ | +3 dB | **480 bps** | **26 B** (~3.94 s burst) |
-| **`N3`** | 16-APSK $R=3/4$ | +8 dB | **720 bps** | **32 B** (~3.74 s burst) |
+| **`G0`** | $\pi/2$-BPSK $R=1/3$ | −10 dB | 80 bps | 0 B *(2 CW = 22 B)* |
+| **`N1`** | QPSK $R=1/2$ | −2 dB | **240 bps** | **10 B** (~4.34 s burst) |
+| **`N2`** | 8-PSK $R=2/3$ | +3 dB | **480 bps** | **22 B** (~3.94 s burst) |
+| **`N3`** | 16-APSK $R=3/4$ | +8 dB | **720 bps** | **28 B** (~3.74 s burst) |
 
 - **L1 Header-Only Micro-Beacons (`n_payload_blocks = 0`):** Setting `HDR_FLAG_BEACON` inside the 18-byte rugged `R=1/4` + CRC-24Q `BurstHeader` packs a **6-char Maidenhead grid** (25 b) + precision flag (1 b) + **TX power (0–63 dBm)** (6 b) + **8-bit station capability mask** (`QRP`, `POTA`, `SOTA`, `IGATE`, `BBS`, `WINLINK`, `WIDE`, `SPOTTER`) + **8-bit beacon sequence** directly into the header with zero payload blocks — **3.14 s** in 500 Hz Narrow (−10 to −12 dB SNR) or **0.45 s** in Wide mode.
 - **Channel-Quality Telemetry:** Every decoded burst exports blind UW-measured **SNR**, **post-EQ EVM**, **RMS multipath delay spread ($\tau_{\text{rms}}$ in ms)**, and **Doppler temporal coherence** for propagation spotting.
-- **FEC & ARQ:** Frozen static-table **QC-LDPC** (`sim/open_hf_sim/l1_tables.py`, zero RNG dependence) + compact 25-byte binary **SACK** bursts (`FLAG_NARROW` supports closed-loop `G0 → N1 → N2 → N3` ACDS ACM too) with **Type-II Incremental Redundancy HARQ** (`RV0`..`RV3`, including connectionless Chase `RV3` repeats on `DGRAM`s).
+- **FEC & ARQ (L1 v2 + L2 Wire v2 `0x32`):** Frozen static-table **QC-LDPC** (`sim/open_hf_sim/l1_tables.py`, zero RNG dependence) + 24-byte L2 v2 headers (22 bytes for `DGRAM`, which has no `session_id`) carrying **16-bit `session_id`**, **8-byte 11-character callsign + SSID** addresses, and explicit **`CONN_BUSY`** rejection + multi-subframe **`DATA_BURST`** aggregation (1..16 independently CRC-32-checked subframes + CRC-16 directory) + compact **32-byte** 1-codeword binary **SACK** bursts (16-bit selective ACK bitmap + `FLAG_NARROW` for closed-loop `G0 → N1 → N2 → N3` ACDS ACM) with **Type-II Incremental Redundancy HARQ** (`RV0`..`RV3`, including connectionless Chase `RV3` repeats on `DGRAM`s).
 - **8-Bit Clean UTF-8 & Compression:** All payloads are 8-bit clean (full Unicode/emoji UTF-8 support), with optional open `zstd`/`zlib` stream compression.
 
 ---

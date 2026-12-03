@@ -1,11 +1,11 @@
-"""Compact 6-byte amateur callsign+SSID addressing & 47 CFR § 97.119 Station ID enforcement.
+"""Compact 8-byte amateur callsign+SSID addressing & 47 CFR § 97.119 Station ID enforcement.
 
-Packing scheme (48 bits = 6 bytes):
-  - 8 characters in base-38 alphabet (' ', '0'-'9', 'A'-'Z', '/') -> 38^8 < 2^42 (fits in 42 bits!)
+L2 Wire v2 packing scheme (64 bits = 8 bytes, matching the L1 v2 BurstHeader):
+  - 11 characters in base-38 alphabet (' ', '0'-'9', 'A'-'Z', '/') -> 38^11 < 2^58 (fits in 58 bits!)
   - 4-bit SSID (0..15)
-  - 2 reserved/flag bits (e.g., broadcast/CQ flag)
-  Total: 42 + 4 + 2 = 48 bits = exactly 6 bytes per station address!
-  Supports full portable/prefix callsigns up to 8 chars (e.g. 'NT7S', 'W7AW', 'K7/NT7S', 'VE7ABC/P') + SSID 0-15.
+  - 2 reserved/flag bits (bit 0 = broadcast/CQ/anycast flag)
+  Total: 58 + 4 + 2 = 64 bits = exactly 8 bytes per station address.
+  Supports full portable/visiting callsigns up to 11 chars (e.g. 'KH6/W1ABC', 'HB9/NT7S/P', 'VP2E/W1AB/P-15').
 """
 
 from __future__ import annotations
@@ -16,16 +16,18 @@ import time
 
 _ALPHABET = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/"
 _BASE = len(_ALPHABET)  # 38
+CALLSIGN_MAX_CHARS = 11
 assert _BASE ** 8 < (1 << 42)
+assert _BASE ** CALLSIGN_MAX_CHARS < (1 << 58)
 _CHAR_TO_VAL = {ch: i for i, ch in enumerate(_ALPHABET)}
 
-# Well-known connectionless broadcast / anycast destinations (carried with broadcast=True in 6B address)
+# Well-known connectionless broadcast / anycast destinations (carried with broadcast=True in address)
 ANYCAST_DESTINATIONS: frozenset[str] = frozenset({"CQ", "APRS", "IGATE", "BEACON", "ALL", "QST"})
 
 
 @dataclass(frozen=True)
 class CallsignAddress:
-    """Compact amateur callsign + SSID address."""
+    """Compact amateur callsign + SSID address (up to 11 base-38 chars + SSID 0..15)."""
 
     callsign: str
     ssid: int = 0
@@ -33,8 +35,8 @@ class CallsignAddress:
 
     def __post_init__(self) -> None:
         c = self.callsign.strip().upper()
-        if not c or len(c) > 8:
-            raise ValueError(f"Callsign must be 1..8 chars in [0-9A-Z/], got {self.callsign!r}")
+        if not c or len(c) > CALLSIGN_MAX_CHARS:
+            raise ValueError(f"Callsign must be 1..{CALLSIGN_MAX_CHARS} chars in [0-9A-Z/], got {self.callsign!r}")
         for ch in c:
             if ch not in _CHAR_TO_VAL or ch == " ":
                 raise ValueError(f"Unsupported callsign character {ch!r} in {self.callsign!r}")
@@ -44,10 +46,9 @@ class CallsignAddress:
 
     @classmethod
     def parse(cls, text: str) -> "CallsignAddress":
-        """Parse 'NT7S', 'NT7S-7', 'CQ', 'APRS', 'IGATE', or '#TALKGROUP' into CallsignAddress."""
+        """Parse 'NT7S', 'NT7S-7', 'VP2E/W1AB/P-15', 'CQ', 'APRS', 'IGATE', or '#TALKGROUP'."""
         s = text.strip().upper()
         if s.startswith("#"):
-            # Named broadcast talkgroup / net (e.g. '#PNWNET' -> callsign='PNWNET', broadcast=True)
             grp = s[1:].strip()
             return cls(grp, ssid=0, broadcast=True)
         if s in ANYCAST_DESTINATIONS or (s.endswith("-0") and s[:-2] in ANYCAST_DESTINATIONS):
@@ -66,9 +67,41 @@ class CallsignAddress:
         return f"{self.callsign}-{self.ssid}" if self.ssid else self.callsign
 
 
-def pack_callsign_6b(addr: CallsignAddress | str) -> bytes:
-    """Pack CallsignAddress (or 'NT7S-1' string) into exact 6 bytes (big-endian)."""
+def pack_callsign_8b(addr: CallsignAddress | str) -> bytes:
+    """Pack CallsignAddress (up to 11 chars + SSID 0..15 + broadcast flag) into exact 8 bytes (big-endian)."""
     a = addr if isinstance(addr, CallsignAddress) else CallsignAddress.parse(addr)
+    padded = a.callsign.ljust(CALLSIGN_MAX_CHARS, " ")
+    val = 0
+    for ch in padded:
+        val = val * _BASE + _CHAR_TO_VAL[ch]
+    flags = 0x01 if a.broadcast else 0x00
+    word = (val << 6) | ((a.ssid & 0x0F) << 2) | (flags & 0x03)
+    return word.to_bytes(8, "big")
+
+
+def unpack_callsign_8b(raw: bytes) -> CallsignAddress:
+    """Unpack 8-byte big-endian L2 v2 callsign+SSID address."""
+    if len(raw) != 8:
+        raise ValueError(f"Expected 8 bytes, got {len(raw)}")
+    word = int.from_bytes(raw, "big")
+    flags = word & 0x03
+    ssid = (word >> 2) & 0x0F
+    val = word >> 6
+    chars = []
+    for _ in range(CALLSIGN_MAX_CHARS):
+        val, rem = divmod(val, _BASE)
+        chars.append(_ALPHABET[rem])
+    call = "".join(reversed(chars)).strip()
+    if not call:
+        call = "CQ"
+    return CallsignAddress(callsign=call, ssid=ssid, broadcast=bool(flags & 0x01))
+
+
+def pack_callsign_6b(addr: CallsignAddress | str) -> bytes:
+    """Legacy 6-byte packer (up to 8 chars + SSID 0..15). Retained for API compatibility."""
+    a = addr if isinstance(addr, CallsignAddress) else CallsignAddress.parse(addr)
+    if len(a.callsign) > 8:
+        raise ValueError(f"Callsign {a.callsign!r} exceeds 8-char legacy 6B limit; use pack_callsign_8b")
     padded = a.callsign.ljust(8, " ")
     val = 0
     for ch in padded:
@@ -79,7 +112,7 @@ def pack_callsign_6b(addr: CallsignAddress | str) -> bytes:
 
 
 def unpack_callsign_6b(raw: bytes) -> CallsignAddress:
-    """Unpack 6-byte big-endian callsign+SSID address."""
+    """Legacy 6-byte unpacker. Retained for API compatibility."""
     if len(raw) != 6:
         raise ValueError(f"Expected 6 bytes, got {len(raw)}")
     word = int.from_bytes(raw, "big")

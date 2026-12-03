@@ -27,7 +27,17 @@ from open_hf_bench.framing import BeaconCaps, BeaconInfo
 from .acm import ACMController, GEAR_LADDER, recommend_narrow_gear_for_snr
 from .callsign import CallsignAddress, StationIDTracker
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
-from .frames import FrameType, L2Frame, StreamID, make_flags, pack_l2_frame, unpack_l2_frame
+from .frames import (
+    MAX_BURST_SUBFRAMES,
+    FrameType,
+    L2Frame,
+    StreamID,
+    SubFrame,
+    make_flags,
+    pack_l2_frame,
+    unpack_l2_frame,
+    unpack_partial_data_burst,
+)
 from .phy_bridge import HARQPhyModem, HARQRxResult
 from .regulatory import (
     TxPolicyDecision,
@@ -120,6 +130,10 @@ NARROW_EST_SNR_FOR_N1_DB = 6.0  # below this reading on a narrow burst, the peer
 # Another station calling while our session peer has been silent this long triggers a liveness probe (#3)
 PEER_SILENT_PROBE_SEC = 30.0
 PEER_PROBE_ATTEMPTS = 3
+# Rate-limit explicit CONN_BUSY rejections per caller to avoid reply storms (#3)
+CONN_BUSY_COOLDOWN_SEC = 4.0
+# The TX policy checks one stream per burst, so streams with their own emission rules never share one (§ 97.305(c))
+_SOLO_STREAMS = frozenset({int(StreamID.VOICE), int(StreamID.IMAGE)})
 
 
 @dataclass
@@ -136,8 +150,20 @@ class PendingStreamChunk:
 
 
 @dataclass
+class SubframeState:
+    """One unacked stream chunk carried inside a DATA or DATA_BURST frame (or queued for selective retry, #11)."""
+
+    stream_id: int
+    stream_offset: int
+    raw_data: bytes
+    was_fin: bool = False
+    urgent: bool = False
+    epoch: int = 0
+
+
+@dataclass
 class InFlightFrame:
-    """Active stop-and-wait ARQ frame supporting RV0..RV3 IR-HARQ repair bursts."""
+    """Active stop-and-wait ARQ frame supporting RV0..RV3 IR-HARQ repair bursts and multi-subframe DATA_BURST (#11)."""
 
     seq: int
     frame: L2Frame
@@ -149,6 +175,7 @@ class InFlightFrame:
     raw_payload_len: int = 0
     raw_data: bytes = b""
     was_fin: bool = False
+    subframes: list[SubframeState] = field(default_factory=list)
     nack_ready: bool = False
     peer_has_rv0: bool = False
     had_harq_nack: bool = False
@@ -170,7 +197,10 @@ class StreamState:
     tx_acked_offset: int = 0
     rx_offset: int = 0
     rx_closed: bool = False
+    rx_fin_offset: int | None = None
+    rx_epoch: int = 0
     tx_closed: bool = False
+    tx_epoch: int = 0
     tx_buf: bytearray = field(default_factory=bytearray)
     # Out-of-order RX buffer (offset -> raw_bytes)
     rx_ooo: dict[int, bytes] = field(default_factory=dict)
@@ -243,6 +273,8 @@ class OpenHFLinkEngine:
         self._lock = threading.RLock()
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
+        self.session_id: int = 0  # 16-bit per-session nonce (1..65535 when active; #3)
+        self.last_disconnect_reason: str = ""  # e.g. 'busy', 'timeout', 'peer_disconnect'
         self.connect_originator: str = ""  # 'local' or 'remote'
         self.session_carrier_hz: float = USB_CARRIER_HZ
         self._last_connect_seq: int | None = None
@@ -252,9 +284,11 @@ class OpenHFLinkEngine:
         self._next_seq: int = random.randint(1, 0xFFFF)
         self._beacon_seq: int = 0
         self._in_flight: InFlightFrame | None = None
+        self._retry_subframes: list[SubframeState] = []  # Selective-retry / downshift-split subframes (#11)
+        self._busy_reply_sent: dict[str, float] = {}  # caller -> last CONN_BUSY mono timestamp (#3)
         self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
-        self._rx_delivered_seqs: set[int] = set()
+        self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
         self._pending_control_tx: list[tuple[L2Frame, str, float]] = []
         self._pending_dgrams_tx: list[PendingDatagram] = []
         self._pending_beacons_tx: list[PendingBeacon] = []
@@ -327,16 +361,18 @@ class OpenHFLinkEngine:
     # ------------------------------------------------------------------
 
     def _reset_session_state(self, *, keep_queued: bool = False) -> None:
-        """Reset per-session ARQ, dedup, HARQ soft buffers, and stream offsets (#2).
+        """Reset per-session ARQ, dedup, HARQ soft buffers, and stream offsets (#2, #3, #11).
 
         Stream settings (name, priority, compression) belong to the local application and always survive.
         `keep_queued` also keeps bytes the application queued before calling `connect()`.
         """
         old_peer = self.peer_addr
         self._in_flight = None
+        self._retry_subframes.clear()
         self._rx_delivered_seqs.clear()
         self._consecutive_link_timeouts = 0
         self._busy_tx_wait_since = 0.0
+        self.session_id = 0
         self.peer_capabilities = []
         self.peer_supports_zstd = False
         self._last_connect_seq = None
@@ -347,6 +383,9 @@ class OpenHFLinkEngine:
             st.tx_acked_offset = 0
             st.rx_offset = 0
             st.rx_closed = False
+            st.rx_fin_offset = None
+            st.rx_epoch = 0
+            st.tx_epoch = 0
             st.rx_ooo.clear()
             if not keep_queued:
                 st.tx_buf.clear()
@@ -359,6 +398,8 @@ class OpenHFLinkEngine:
             # Data queued while IDLE is meant for this peer; data left from another session is not
             self._reset_session_state(keep_queued=self.peer_addr is None)
             self.peer_addr = CallsignAddress.parse(peer_callsign)
+            self.session_id = self._alloc_session_id()
+            self.last_disconnect_reason = ""
             self.connect_originator = "local"
             self.session_carrier_hz = float(carrier_hz) if carrier_hz is not None else USB_CARRIER_HZ
             # If explicitly connecting on an off-center 500 Hz slot, force 500 Hz narrow mode for this session (#6)
@@ -382,10 +423,11 @@ class OpenHFLinkEngine:
                 src=self.local_addr,
                 dst=self.peer_addr,
                 seq=seq,
+                session_id=self.session_id,
                 flags=make_flags(eot_id=True, narrow=self.narrow_only),
                 meta={
                     "gear": self.acm.current_gear.gear_id,
-                    "proto": "ohf2800-l2-v3",
+                    "proto": "ohf2800-l2-v3.2",
                     "comp": supported_comp_names(),
                     "caps": list(self.capabilities),
                 },
@@ -454,18 +496,18 @@ class OpenHFLinkEngine:
             )
 
     def stream_tx_unacked_bytes(self, stream_id: int) -> int:
-        """Return total untransmitted + currently in-flight un-ACKed app bytes on a stream."""
+        """Return total untransmitted + selective-retry + currently in-flight un-ACKed app bytes on a stream."""
         with self._lock:
             st = self._streams.get(stream_id)
             queued = len(st.tx_buf) if st is not None else 0
+            retry_b = sum(len(sf.raw_data) for sf in self._retry_subframes if sf.stream_id == stream_id)
             inflight = 0
-            if (
-                self._in_flight is not None
-                and self._in_flight.frame.ftype == FrameType.DATA
-                and self._in_flight.frame.stream_id == stream_id
-            ):
-                inflight = self._in_flight.raw_payload_len
-            return queued + inflight
+            if self._in_flight is not None:
+                if self._in_flight.subframes:
+                    inflight = sum(len(sf.raw_data) for sf in self._in_flight.subframes if sf.stream_id == stream_id)
+                elif self._in_flight.frame.ftype == FrameType.DATA and self._in_flight.frame.stream_id == stream_id:
+                    inflight = self._in_flight.raw_payload_len
+            return queued + retry_b + inflight
 
     def disconnect(self) -> None:
         with self._lock:
@@ -479,6 +521,7 @@ class OpenHFLinkEngine:
                 src=self.local_addr,
                 dst=self.peer_addr,
                 seq=seq,
+                session_id=self.session_id,
                 flags=make_flags(eot_id=True),
                 meta={"id": f"DE {self.local_addr.format()} SK"},
             )
@@ -519,6 +562,7 @@ class OpenHFLinkEngine:
                     st.tx_offset = 0
                     st.tx_acked_offset = 0
                     st.tx_closed = False
+                    st.tx_epoch ^= 1
             return st
 
     def send_stream_data(
@@ -553,6 +597,12 @@ class OpenHFLinkEngine:
                     compressible=True if compressible is None else compressible,
                     urgent=False if urgent is None else urgent,
                 )
+            elif st.tx_closed and len(st.tx_buf) == 0 and self.stream_tx_unacked_bytes(stream_id) == 0:
+                # Fresh transfer sent directly via send_stream_data after previous transfer completed
+                st.tx_offset = 0
+                st.tx_acked_offset = 0
+                st.tx_closed = False
+                st.tx_epoch ^= 1
             if urgent is not None:
                 st.urgent = urgent
             if compressible is not None:
@@ -575,6 +625,7 @@ class OpenHFLinkEngine:
                 dst=self.peer_addr,
                 seq=self._alloc_seq(),
                 stream_id=stream_id,
+                session_id=self.session_id,
                 meta={"rx_offset": int(rx_offset)},
             )
             self._pending_control_tx.append((frame, self.control_gear, self.session_carrier_hz))
@@ -595,7 +646,7 @@ class OpenHFLinkEngine:
 
         Supports:
           - Connectionless Chase HARQ repeat: pass previous `seq` with `rv=3` (+3 dB soft combine)
-          - Stateless 1-shot ACK: set `ack_req=True` (peer/iGate replies with compact 25B SACK)
+          - Stateless 1-shot ACK: set `ack_req=True` (peer/iGate replies with compact 32B SACK)
           - Multi-slot 500 Hz TX: set `carrier_hz` (e.g. 600, 1150, 1700, 2250 Hz)
           - Pileup contention jitter: set `backoff_ms` > 0 (delays TX by `backoff_ms` ms)
         Returns the 16-bit sequence number assigned to the datagram.
@@ -737,6 +788,7 @@ class OpenHFLinkEngine:
                 src=self.local_addr,
                 dst=dst,
                 seq=self._alloc_seq(),
+                session_id=self.session_id if self.state == "CONNECTED" else 0,
                 flags=make_flags(eot_id=True),
                 meta={"id": text or f"DE {self.local_addr.format()} OPEN-HF-2800"},
             )
@@ -745,12 +797,16 @@ class OpenHFLinkEngine:
     def get_status(self) -> dict[str, Any]:
         dial_hz = self.backend.get_dial_freq_hz()
         with self._lock:
-            tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values())
+            tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values()) + sum(
+                len(sf.raw_data) for sf in self._retry_subframes
+            )
             g = self.acm.current_gear
             return {
                 "callsign": self.local_addr.format(),
                 "state": self.state,
                 "peer": self.peer_addr.format() if self.peer_addr else None,
+                "session_id": self.session_id,
+                "last_disconnect_reason": self.last_disconnect_reason,
                 "tx_gear": g.gear_id,
                 "tx_bps": g.net_bps,
                 "narrow_only": self.narrow_only,
@@ -798,6 +854,7 @@ class OpenHFLinkEngine:
         with self._lock:
             return (
                 self._in_flight is None
+                and not self._retry_subframes
                 and not self._pending_control_tx
                 and not self._pending_dgrams_tx
                 and not self._pending_beacons_tx
@@ -815,6 +872,10 @@ class OpenHFLinkEngine:
             self._next_seq = 1
         return s
 
+    @staticmethod
+    def _alloc_session_id() -> int:
+        return random.randint(1, 0xFFFF)
+
     def _set_in_flight(
         self,
         frame: L2Frame,
@@ -822,9 +883,34 @@ class OpenHFLinkEngine:
         raw_payload_len: int = 0,
         raw_data: bytes = b"",
         was_fin: bool = False,
+        subframes: list[SubframeState] | None = None,
     ) -> None:
         wire = pack_l2_frame(frame)
         now = time.monotonic()
+        if subframes is not None:
+            subs = list(subframes)
+            total_raw = sum(len(sf.raw_data) for sf in subs)
+            raw_d = subs[0].raw_data if len(subs) == 1 else b""
+            fin_f = subs[-1].was_fin if len(subs) == 1 else any(sf.was_fin for sf in subs)
+        elif frame.ftype == FrameType.DATA and raw_data:
+            subs = [
+                SubframeState(
+                    stream_id=frame.stream_id,
+                    stream_offset=frame.stream_offset,
+                    raw_data=raw_data,
+                    was_fin=was_fin,
+                    urgent=frame.is_urgent,
+                    epoch=frame.tx_epoch,
+                )
+            ]
+            total_raw = raw_payload_len or len(raw_data)
+            raw_d = raw_data
+            fin_f = was_fin
+        else:
+            subs = []
+            total_raw = raw_payload_len
+            raw_d = raw_data
+            fin_f = was_fin
         self._in_flight = InFlightFrame(
             seq=frame.seq,
             frame=frame,
@@ -833,9 +919,10 @@ class OpenHFLinkEngine:
             rv=0,
             attempts=0,
             last_tx_time=0.0,
-            raw_payload_len=raw_payload_len,
-            raw_data=raw_data,
-            was_fin=was_fin,
+            raw_payload_len=total_raw,
+            raw_data=raw_d,
+            was_fin=fin_f,
+            subframes=subs,
             created_time=now,
         )
 
@@ -897,9 +984,9 @@ class OpenHFLinkEngine:
     ) -> bool:
         lbl = label.upper()
         tx_kind = lbl.lower()
-        if lbl in ("CONN_ACK", "SACK"):
+        if lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
             is_reply = True
-        elif lbl in ("DATA", "DISCONNECT", "STREAM_RESUME"):
+        elif lbl in ("DATA", "DATA_BURST", "DISCONNECT", "STREAM_RESUME"):
             is_reply = self.connect_originator == "remote"
         elif lbl == "ID_FRAME":
             is_reply = (self.connect_originator == "remote") or ((time.monotonic() - self._last_interrogation_mono) <= 600.0)
@@ -907,7 +994,7 @@ class OpenHFLinkEngine:
             is_reply = False
         # Inspect L2 header stream_id if not explicitly passed
         eff_stream_id = stream_id
-        if eff_stream_id is None and len(wire_bytes) >= 4 and lbl in ("DATA", "DGRAM"):
+        if eff_stream_id is None and len(wire_bytes) >= 4 and lbl in ("DATA", "DATA_BURST", "DGRAM"):
             eff_stream_id = int(wire_bytes[3])
         dec = self._check_tx_allowed(
             tx_kind=tx_kind,
@@ -1004,81 +1091,263 @@ class OpenHFLinkEngine:
                 self.on_ptt_change(False)
         return True
 
-    def _pick_next_data_frame(self) -> tuple[L2Frame, str, bytes, bool] | None:
-        """Priority scheduler: URGENT interactive streams (e.g., chat) always preempt bulk streams."""
+    def _compress_subframe(self, sf: SubframeState) -> tuple[bytes, int]:
+        st = self._streams.get(sf.stream_id)
+        if st is None or st.compressible:
+            return compress_payload(sf.raw_data, prefer_zstd=(has_zstd() and self.peer_supports_zstd))
+        return sf.raw_data, COMP_NONE
+
+    @staticmethod
+    def _can_share_burst(chosen: list[SubframeState], stream_id: int, epoch: int) -> bool:
+        """Whether a chunk of `stream_id` may join the subframes already chosen for this burst."""
+        for sf in chosen:
+            if sf.stream_id == stream_id:
+                if sf.epoch != epoch:
+                    return False  # the receiver drops a new transfer's data until the previous one is complete
+            elif _SOLO_STREAMS & {sf.stream_id, stream_id}:
+                return False
+        return True
+
+    def _pick_next_data_frame(self) -> tuple[L2Frame, str, list[SubframeState]] | None:
+        """Priority scheduler with multi-subframe DATA_BURST aggregation (#11).
+
+        URGENT interactive streams (e.g., chat) always preempt bulk files and go out immediately as
+        single DATA frames for minimum turnaround latency. Bulk streams aggregate up to
+        `gear.max_subframes` independently CRC-32-checked subframes per burst (~3.5-5.5 s over) so
+        goodput reaches ~60-65%+ of PHY burst rate instead of 20-26% stop-and-wait.
+        """
         if self.state != "CONNECTED" or self.peer_addr is None:
             return None
-        candidates = [s for s in self._streams.values() if len(s.tx_buf) > 0]
-        if not candidates:
-            return None
-        # Strict priority: urgent first, then lowest stream_id
-        candidates.sort(key=lambda s: (0 if s.urgent else 1, s.stream_id))
-        st = candidates[0]
         gear = self.acm.current_gear
         max_raw = gear.max_chunk_bytes
-        raw_chunk = bytes(st.tx_buf[:max_raw])
-        del st.tx_buf[: len(raw_chunk)]
-        fin = st.tx_closed and len(st.tx_buf) == 0
+        max_subs = max(1, min(MAX_BURST_SUBFRAMES, gear.max_subframes))
 
-        if st.compressible:
-            comp_bytes, alg = compress_payload(raw_chunk, prefer_zstd=(has_zstd() and self.peer_supports_zstd))
-        else:
-            comp_bytes, alg = raw_chunk, COMP_NONE
+        # 1. Strict preemption: URGENT selective-retry subframe first
+        for idx, sf in enumerate(self._retry_subframes):
+            if sf.urgent:
+                self._retry_subframes.pop(idx)
+                if len(sf.raw_data) > max_raw:
+                    head = SubframeState(
+                        stream_id=sf.stream_id,
+                        stream_offset=sf.stream_offset,
+                        raw_data=sf.raw_data[:max_raw],
+                        was_fin=False,
+                        urgent=True,
+                        epoch=sf.epoch,
+                    )
+                    tail = SubframeState(
+                        stream_id=sf.stream_id,
+                        stream_offset=sf.stream_offset + max_raw,
+                        raw_data=sf.raw_data[max_raw:],
+                        was_fin=sf.was_fin,
+                        urgent=True,
+                        epoch=sf.epoch,
+                    )
+                    self._retry_subframes.insert(idx, tail)
+                    sf = head
+                comp_bytes, alg = self._compress_subframe(sf)
+                frame = L2Frame(
+                    ftype=FrameType.DATA,
+                    src=self.local_addr,
+                    dst=self.peer_addr,
+                    seq=self._alloc_seq(),
+                    stream_id=sf.stream_id,
+                    session_id=self.session_id,
+                    flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=True, tx_epoch=sf.epoch),
+                    stream_offset=sf.stream_offset,
+                    payload=comp_bytes,
+                )
+                return frame, gear.gear_id, [sf]
 
-        offset = st.tx_offset
-        st.tx_offset += len(raw_chunk)
-        self.bytes_tx_app += len(raw_chunk)
+        # 2. Strict preemption: URGENT live stream data (interactive chat) -> immediate single DATA
+        urgent_streams = sorted(
+            (s for s in self._streams.values() if s.urgent and len(s.tx_buf) > 0),
+            key=lambda s: s.stream_id,
+        )
+        if urgent_streams:
+            st = urgent_streams[0]
+            raw_chunk = bytes(st.tx_buf[:max_raw])
+            del st.tx_buf[: len(raw_chunk)]
+            fin = st.tx_closed and len(st.tx_buf) == 0
+            offset = st.tx_offset
+            st.tx_offset += len(raw_chunk)
+            self.bytes_tx_app += len(raw_chunk)
+            sf = SubframeState(
+                stream_id=st.stream_id,
+                stream_offset=offset,
+                raw_data=raw_chunk,
+                was_fin=fin,
+                urgent=True,
+                epoch=st.tx_epoch,
+            )
+            comp_bytes, alg = self._compress_subframe(sf)
+            frame = L2Frame(
+                ftype=FrameType.DATA,
+                src=self.local_addr,
+                dst=self.peer_addr,
+                seq=self._alloc_seq(),
+                stream_id=sf.stream_id,
+                session_id=self.session_id,
+                flags=make_flags(comp_alg=alg, fin=fin, urgent=True, tx_epoch=sf.epoch),
+                stream_offset=offset,
+                payload=comp_bytes,
+            )
+            return frame, gear.gear_id, [sf]
 
+        # 3. Bulk streams + selective retries: pack up to max_subs subframes into DATA or DATA_BURST
+        chosen: list[SubframeState] = []
+        while len(chosen) < max_subs:
+            if self._retry_subframes:
+                if not self._can_share_burst(chosen, self._retry_subframes[0].stream_id, self._retry_subframes[0].epoch):
+                    break
+                sf = self._retry_subframes.pop(0)
+                if len(sf.raw_data) > max_raw:
+                    head = SubframeState(
+                        stream_id=sf.stream_id,
+                        stream_offset=sf.stream_offset,
+                        raw_data=sf.raw_data[:max_raw],
+                        was_fin=False,
+                        urgent=sf.urgent,
+                        epoch=sf.epoch,
+                    )
+                    tail = SubframeState(
+                        stream_id=sf.stream_id,
+                        stream_offset=sf.stream_offset + max_raw,
+                        raw_data=sf.raw_data[max_raw:],
+                        was_fin=sf.was_fin,
+                        urgent=sf.urgent,
+                        epoch=sf.epoch,
+                    )
+                    self._retry_subframes.insert(0, tail)
+                    chosen.append(head)
+                else:
+                    chosen.append(sf)
+                continue
+
+            bulk_streams = sorted(
+                (
+                    s
+                    for s in self._streams.values()
+                    if not s.urgent and len(s.tx_buf) > 0 and self._can_share_burst(chosen, s.stream_id, s.tx_epoch)
+                ),
+                key=lambda s: s.stream_id,
+            )
+            if not bulk_streams:
+                break
+            st = bulk_streams[0]
+            raw_chunk = bytes(st.tx_buf[:max_raw])
+            del st.tx_buf[: len(raw_chunk)]
+            fin = st.tx_closed and len(st.tx_buf) == 0
+            offset = st.tx_offset
+            st.tx_offset += len(raw_chunk)
+            self.bytes_tx_app += len(raw_chunk)
+            chosen.append(
+                SubframeState(
+                    stream_id=st.stream_id,
+                    stream_offset=offset,
+                    raw_data=raw_chunk,
+                    was_fin=fin,
+                    urgent=False,
+                    epoch=st.tx_epoch,
+                )
+            )
+
+        if not chosen:
+            return None
+
+        if len(chosen) == 1:
+            sf = chosen[0]
+            comp_bytes, alg = self._compress_subframe(sf)
+            frame = L2Frame(
+                ftype=FrameType.DATA,
+                src=self.local_addr,
+                dst=self.peer_addr,
+                seq=self._alloc_seq(),
+                stream_id=sf.stream_id,
+                session_id=self.session_id,
+                flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=sf.urgent, tx_epoch=sf.epoch),
+                stream_offset=sf.stream_offset,
+                payload=comp_bytes,
+            )
+            return frame, gear.gear_id, chosen
+
+        wire_subs: list[SubFrame] = []
+        for sf in chosen:
+            comp_bytes, alg = self._compress_subframe(sf)
+            wire_subs.append(
+                SubFrame(
+                    stream_id=sf.stream_id,
+                    flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=sf.urgent, tx_epoch=sf.epoch),
+                    stream_offset=sf.stream_offset,
+                    payload=comp_bytes,
+                )
+            )
         frame = L2Frame(
-            ftype=FrameType.DATA,
+            ftype=FrameType.DATA_BURST,
             src=self.local_addr,
             dst=self.peer_addr,
             seq=self._alloc_seq(),
-            stream_id=st.stream_id,
-            flags=make_flags(comp_alg=alg, fin=fin, urgent=st.urgent),
-            stream_offset=offset,
-            payload=comp_bytes,
+            stream_id=chosen[0].stream_id,
+            session_id=self.session_id,
+            flags=make_flags(),
+            subframes=wire_subs,
         )
-        return frame, gear.gear_id, raw_chunk, fin
+        return frame, gear.gear_id, chosen
 
     def _rechunk_in_flight_for_current_gear(self, inf: InFlightFrame) -> InFlightFrame | None:
-        """Push unacked DATA bytes back to the stream head and re-chunk to fit the downshifted gear (#4)."""
-        st = self._streams.get(inf.frame.stream_id)
-        if st is None or not inf.raw_data:
+        """Queue all unacked subframes for exact-offset re-chunking to fit the downshifted gear (#4, #11)."""
+        subs = list(inf.subframes)
+        if not subs and inf.raw_data and inf.frame.ftype == FrameType.DATA:
+            subs = [
+                SubframeState(
+                    stream_id=inf.frame.stream_id,
+                    stream_offset=inf.frame.stream_offset,
+                    raw_data=inf.raw_data,
+                    was_fin=inf.was_fin,
+                    urgent=inf.frame.is_urgent,
+                    epoch=inf.frame.tx_epoch,
+                )
+            ]
+        if not subs:
             return None
-        st.tx_buf[0:0] = inf.raw_data
-        st.tx_offset = inf.frame.stream_offset
-        self.bytes_tx_app = max(0, self.bytes_tx_app - len(inf.raw_data))
-        if inf.was_fin:
-            st.tx_closed = True
+        # Prepend onto selective-retry queue; _pick_next_data_frame splits any chunk > new_gear.max_chunk_bytes
+        self._retry_subframes[0:0] = subs
         self._in_flight = None
         nxt = self._pick_next_data_frame()
         if nxt is None:
             return None
-        frm, g, raw_chunk, was_fin = nxt
-        self._set_in_flight(frm, gear_id=g, raw_payload_len=len(raw_chunk), raw_data=raw_chunk, was_fin=was_fin)
+        frm, g, chosen = nxt
+        self._set_in_flight(frm, gear_id=g, subframes=chosen)
         return self._in_flight
 
-    def _probe_silent_peer(self) -> None:
-        """Check a long-silent session peer with an empty DATA frame: a live peer SACKs it, a dead one frees us (#3)."""
-        if self.state != "CONNECTED" or self.peer_addr is None or self._in_flight is not None:
-            return  # an unanswered frame already in flight has the dead-peer watchdog running
+    def _probe_silent_peer(self) -> bool:
+        """Check a long-silent session peer with an empty DATA frame: a live peer SACKs it, a dead one frees us (#3).
+
+        Returns True when a liveness probe is active (just started or already running), so the caller
+        is not prematurely rejected with CONN_BUSY before we know whether the silent peer is dead.
+        """
+        if self.state != "CONNECTED" or self.peer_addr is None:
+            return False
+        if self._in_flight is not None:
+            return bool(self._in_flight.is_probe)  # active probe -> hold off CONN_BUSY; active data -> truly busy
         if (time.monotonic() - self._last_peer_rx_mono) < PEER_SILENT_PROBE_SEC:
-            return
-        if any(len(s.tx_buf) > 0 for s in self._streams.values()):
-            return  # queued data is about to test the link anyway
+            return False
+        if self._retry_subframes or any(len(s.tx_buf) > 0 for s in self._streams.values()):
+            return False  # queued data is about to test the link anyway
         frame = L2Frame(
             ftype=FrameType.DATA,
             src=self.local_addr,
             dst=self.peer_addr,
             seq=self._alloc_seq(),
             stream_id=int(StreamID.RAW_CQ),
+            session_id=self.session_id,
             flags=make_flags(),
         )
         self._set_in_flight(frame, gear_id=self.control_gear)
         assert self._in_flight is not None
         self._in_flight.is_probe = True
         self._trace(f"[L2] {self.peer_addr.format()} silent — probing before accepting other callers")
+        return True
 
     def _run_loop(self) -> None:
         while self._running:
@@ -1104,14 +1373,20 @@ class OpenHFLinkEngine:
                 ):
                     self.send_station_id()
 
-            # 3. Drain immediate control frames (SACK, CONN_ACK, STREAM_RESUME, ID_FRAME, DISCONNECT)
+            # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: tuple[L2Frame, str, float] | None = None
             with self._lock:
                 if self._pending_control_tx:
                     ctrl_item = self._pending_control_tx.pop(0)
             if ctrl_item is not None:
                 frm, g, c_hz = ctrl_item
-                is_id = frm.ftype in (FrameType.ID_FRAME, FrameType.DISCONNECT, FrameType.CONNECT, FrameType.CONN_ACK)
+                is_id = frm.ftype in (
+                    FrameType.ID_FRAME,
+                    FrameType.DISCONNECT,
+                    FrameType.CONNECT,
+                    FrameType.CONN_ACK,
+                    FrameType.CONN_BUSY,
+                )
                 sent_ctrl = self._transmit_wire(
                     pack_l2_frame(frm),
                     gear_id=g,
@@ -1143,6 +1418,7 @@ class OpenHFLinkEngine:
             with self._lock:
                 wants_tx = self.state in ("CONNECTING", "CONNECTED") and (
                     (self._in_flight is not None and not self._in_flight.is_probe)
+                    or bool(self._retry_subframes)
                     or any(len(s.tx_buf) > 0 for s in self._streams.values())
                 )
                 if wants_tx and self.is_tx_held():
@@ -1220,14 +1496,14 @@ class OpenHFLinkEngine:
                 self._transmit_beacon(beacon_item)
                 return
 
-            # 5. Schedule next reliable DATA frame or retransmit/timeout active in-flight frame
+            # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame
             to_tx: tuple[bytes, str, int, int, bool, str, float] | None = None
             with self._lock:
                 if self._in_flight is None:
                     nxt = self._pick_next_data_frame()
                     if nxt is not None:
-                        frm, g, raw_chunk, was_fin = nxt
-                        self._set_in_flight(frm, gear_id=g, raw_payload_len=len(raw_chunk), raw_data=raw_chunk, was_fin=was_fin)
+                        frm, g, chosen = nxt
+                        self._set_in_flight(frm, gear_id=g, subframes=chosen)
                 if self._in_flight is not None:
                     inf = self._in_flight
                     if inf.blocked_until > 0.0 and now < inf.blocked_until:
@@ -1235,10 +1511,11 @@ class OpenHFLinkEngine:
                     elif inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= self.ack_timeout_sec:
                         probe_limit = min(PEER_PROBE_ATTEMPTS, self.max_harq_attempts)
                         probe_failed = inf.is_probe and inf.attempts >= probe_limit
+                        is_data_like = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
                         if probe_failed or inf.attempts >= self.max_harq_attempts:
                             self._consecutive_link_timeouts += 1
                             min_gear_id = self.acm.ladder[self.acm.min_idx].gear_id
-                            at_survival_floor = (inf.frame.ftype != FrameType.DATA) or (inf.gear_id == min_gear_id)
+                            at_survival_floor = (not is_data_like) or (inf.gear_id == min_gear_id)
                             if probe_failed or (at_survival_floor and self._consecutive_link_timeouts >= self.max_link_timeouts):
                                 # Dead-peer watchdog: only give up after probing the most robust survival gear (#4)!
                                 peer_s = self.peer_addr.format() if self.peer_addr else "peer"
@@ -1253,6 +1530,7 @@ class OpenHFLinkEngine:
                                         last_gear=inf.gear_id,
                                     )
                                 self._reset_session_state()
+                                self.last_disconnect_reason = "timeout"
                                 self.state = "IDLE"
                                 self.peer_addr = None
                                 self.connect_originator = ""
@@ -1260,9 +1538,9 @@ class OpenHFLinkEngine:
                                 self._restore_base_narrow_mode()
                                 self._emit_state()
                                 return
-                            # Exhausted HARQ attempts: step down ACM, re-chunk DATA to fit new gear, and retry fresh RV0 (#4)
+                            # Exhausted HARQ attempts: step down ACM, re-chunk DATA/DATA_BURST to fit new gear, and retry fresh RV0 (#4, #11)
                             new_gear = self.acm.update_from_feedback(acked=False)
-                            if inf.frame.ftype == FrameType.DATA:
+                            if is_data_like:
                                 rechunked = self._rechunk_in_flight_for_current_gear(inf)
                                 if rechunked is not None:
                                     inf = rechunked
@@ -1290,7 +1568,7 @@ class OpenHFLinkEngine:
                         elif inf.nack_ready:
                             # Explicit HARQ NACK already set exact requested inf.rv (0..3, honoring next_rv=0 per #1)!
                             inf.nack_ready = False
-                        elif inf.attempts > 0 and inf.frame.ftype == FrameType.DATA:
+                        elif inf.attempts > 0 and is_data_like:
                             # Timeout without SACK (#1): if peer has not confirmed RV0 via NACK, send self-decodable
                             # RV3/RV0 instead of parity-only RV1 (fixes both lost RV0 and lost SACK in 1 retry!).
                             if not inf.peer_has_rv0:
@@ -1380,32 +1658,115 @@ class OpenHFLinkEngine:
         rx_res: HARQRxResult,
         reply_narrow: bool | None = None,
         carrier_hz: float = USB_CARRIER_HZ,
+        session_id: int = 0,
+        ack_bitmap: int | None = None,
+        sub_count: int = 0,
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
-        # A compact 25-byte SACK fits in a single G2 codeword (0.6 s) when a wide burst arrives at +8 dB or better
+        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide arrives at +8 dB+
         fast_ok = (
             rx_res.est_snr_db >= 8.0
             and self.acm.max_idx >= 2
             and not (rx_res.header is not None and rx_res.header.narrow_mode)
         )
         ack_gear, rec_gear = self._reply_and_rec_gear(rx_res, use_narrow, "G2" if fast_ok else self.control_gear)
+        meta: dict[str, Any] = {
+            "ack_seq": int(ack_seq),
+            "ok": bool(ok),
+            "next_rv": int(next_rv),
+            "sub_count": int(sub_count),
+            "snr": round(float(rx_res.est_snr_db), 1),
+            "evm": round(float(rx_res.evm_db), 1),
+            "rec_gear": rec_gear,
+        }
+        if ack_bitmap is not None:
+            meta["ack_bitmap"] = int(ack_bitmap) & 0xFFFF
         sack = L2Frame(
             ftype=FrameType.SACK,
             src=self.local_addr,
             dst=dst,
             seq=self._alloc_seq(),
+            session_id=int(session_id) & 0xFFFF,
             flags=make_flags(narrow=use_narrow),
-            meta={
-                "ack_seq": int(ack_seq),
-                "ok": bool(ok),
-                "next_rv": int(next_rv),
-                "snr": round(float(rx_res.est_snr_db), 2),
-                "evm": round(float(rx_res.evm_db), 2),
-                "rec_gear": rec_gear,
-            },
+            meta=meta,
         )
         with self._lock:
             self._pending_control_tx.append((sack, ack_gear, float(carrier_hz)))
+
+    def _deliver_stream_subframe_locked(
+        self,
+        *,
+        seq: int,
+        sub_idx: int,
+        stream_id: int,
+        stream_offset: int,
+        payload: bytes,
+        comp_alg: int,
+        is_fin: bool,
+        is_urgent: bool,
+        tx_epoch: int = 0,
+    ) -> list[tuple[int, int, bytes, bool]]:
+        """Decompress, deduplicate, reassemble, and return contiguous in-order deliveries. Must hold self._lock."""
+        dedup_key = (int(seq), int(sub_idx))
+        if dedup_key in self._rx_delivered_seqs:
+            return []
+        try:
+            raw_data = decompress_payload(payload, comp_alg)
+        except Exception:
+            return []
+        self._rx_delivered_seqs[dedup_key] = None
+        if len(self._rx_delivered_seqs) > 1024:
+            keep = list(self._rx_delivered_seqs.keys())[-512:]
+            self._rx_delivered_seqs = dict.fromkeys(keep)
+
+        # Never let an incoming frame overwrite the local application's stream settings
+        st = self._streams.get(stream_id) or self.open_stream(stream_id, urgent=is_urgent)
+        off = int(stream_offset)
+        ep = int(tx_epoch) & 1
+        if st.rx_closed:
+            if ep == st.rx_epoch:
+                # Re-chunked or duplicate retry of the JUST-COMPLETED transfer (our FIN SACK was lost):
+                # caller already SACKed this frame, so ignore without re-delivering!
+                return []
+            # Fresh transfer starting on a previously completed stream (tx_epoch flipped, e.g. second file on Stream #2)
+            st.rx_offset = 0
+            st.rx_closed = False
+            st.rx_fin_offset = None
+            st.rx_ooo.clear()
+            st.rx_epoch = ep
+
+        if is_fin:
+            fin_end = off + len(raw_data)
+            st.rx_fin_offset = fin_end if st.rx_fin_offset is None else max(st.rx_fin_offset, fin_end)
+
+        # A re-chunked retry (#4) can start inside data we already have: keep only its new part
+        # (or just its FIN, when every byte already arrived in an earlier frame without one).
+        skip = st.rx_offset - off
+        if 0 < skip < len(raw_data) or (skip == len(raw_data) > 0 and is_fin and not st.rx_closed):
+            raw_data = raw_data[skip:]
+            off = st.rx_offset
+        if off >= st.rx_offset and (raw_data or is_fin):  # empty frames without FIN are liveness probes
+            if off not in st.rx_ooo or len(raw_data) > len(st.rx_ooo[off]):
+                st.rx_ooo[off] = raw_data
+
+        delivered: list[tuple[int, int, bytes, bool]] = []
+        # Deliver contiguous in-order chunks starting at st.rx_offset
+        while st.rx_offset in st.rx_ooo:
+            chunk = st.rx_ooo.pop(st.rx_offset)
+            cur_off = st.rx_offset
+            st.rx_offset += len(chunk)
+            self.bytes_rx_app += len(chunk)
+            # Re-chunked retries can leave pieces that start inside the data just delivered: keep only their new part
+            for old_off in [o for o in st.rx_ooo if o < st.rx_offset]:
+                rest = st.rx_ooo.pop(old_off)[st.rx_offset - old_off :]
+                if len(rest) > len(st.rx_ooo.get(st.rx_offset, b"")):
+                    st.rx_ooo[st.rx_offset] = rest
+            chunk_fin = st.rx_fin_offset is not None and st.rx_offset >= st.rx_fin_offset
+            if chunk_fin:
+                st.rx_closed = True
+                st.rx_fin_offset = None
+            delivered.append((st.stream_id, cur_off, chunk, chunk_fin))
+        return delivered
 
     def _record_heard_and_spot(
         self,
@@ -1581,8 +1942,105 @@ class OpenHFLinkEngine:
                 self.on_status_update(self.get_status())
             return
 
-        # Case A: Header decoded cleanly, but Payload CRC-32 FAILED -> update Heard List + Type-II IR-HARQ NACK!
+        # Case A: Header decoded cleanly, but outer Payload CRC-32 FAILED!
+        # First check if this is a partially intact DATA_BURST (#11) whose directory CRC-16 and >=1
+        # subframe CRC-32s passed -> salvage good subframes immediately and SACK with selective bitmap!
         if not rx.payload_ok:
+            if rx.raw_decoded_bytes:
+                p_hdr, p_bm, p_sc, p_valid = unpack_partial_data_burst(rx.raw_decoded_bytes)
+                if p_hdr is not None and p_bm != 0 and p_sc > 0 and p_hdr.seq == rx.header.seq_num:
+                    p_to_us = (
+                        p_hdr.dst.callsign == self.local_addr.callsign
+                        and p_hdr.dst.ssid == self.local_addr.ssid
+                    )
+                    delivered_p: list[tuple[int, int, bytes, bool]] = []
+                    salvaged_ok = False
+                    reply_slot_p = USB_CARRIER_HZ
+                    sess_id_p = 0
+                    with self._lock:
+                        sess_ok_p = self.session_id == 0 or p_hdr.session_id == self.session_id
+                        if (
+                            p_to_us
+                            and self.state == "CONNECTED"
+                            and self.peer_addr is not None
+                            and p_hdr.src == self.peer_addr
+                            and sess_ok_p
+                        ):
+                            salvaged_ok = True
+                            self.frames_rx += 1
+                            self._consecutive_link_timeouts = 0
+                            self._last_peer_rx_mono = time.monotonic()
+                            self._busy_tx_wait_since = 0.0
+                            reply_slot_p = self.session_carrier_hz
+                            sess_id_p = self.session_id
+                            for sub_i, sf in p_valid:
+                                delivered_p.extend(
+                                    self._deliver_stream_subframe_locked(
+                                        seq=p_hdr.seq,
+                                        sub_idx=sub_i,
+                                        stream_id=sf.stream_id,
+                                        stream_offset=sf.stream_offset,
+                                        payload=sf.payload,
+                                        comp_alg=sf.comp_alg,
+                                        is_fin=sf.is_fin,
+                                        is_urgent=sf.is_urgent,
+                                        tx_epoch=sf.tx_epoch,
+                                    )
+                                )
+                    if salvaged_ok:
+                        self.backend.notify_peer_frame_decoded()
+                        # Clear PHY HARQ buffer entry: selective SACK moves sender to fresh seq for missing subframes
+                        self.phy.clear_harq_entry(rx.header.callsign, rx.header.seq_num)
+                        all_ok = len(p_valid) == p_sc
+                        self._record_heard_and_spot(
+                            src_call=p_hdr.src.format(),
+                            rx=rx,
+                            pkt=pkt,
+                            ftype_name="DATA_BURST",
+                            dst_str=p_hdr.dst.format(),
+                            stream_id=p_hdr.stream_id,
+                            emit_spot=True,
+                        )
+                        self._trace(
+                            f"[RX] DATA_BURST PARTIAL {p_hdr.src.format()}->{p_hdr.dst.format()} "
+                            f"({rx.header.gear_id} seq={p_hdr.seq}) salvaged {len(p_valid)}/{p_sc} "
+                            f"(bitmap=0x{p_bm:04x}) -> selective SACK"
+                        )
+                        if self.logger is not None:
+                            self.logger.log_event(
+                                "rx",
+                                detected=True,
+                                hdr_ok=True,
+                                pay_ok=all_ok,
+                                ftype="DATA_BURST_PARTIAL",
+                                src=p_hdr.src.format(),
+                                dst=p_hdr.dst.format(),
+                                gear=rx.header.gear_id,
+                                seq=p_hdr.seq,
+                                salvaged=len(p_valid),
+                                sub_count=p_sc,
+                                ack_bitmap=p_bm,
+                                snr_db=round(rx.est_snr_db, 2),
+                                evm_db=round(rx.evm_db, 2),
+                            )
+                        self._send_sack(
+                            p_hdr.src,
+                            ack_seq=p_hdr.seq,
+                            ok=all_ok,
+                            next_rv=0,
+                            rx_res=rx,
+                            carrier_hz=reply_slot_p,
+                            session_id=sess_id_p,
+                            ack_bitmap=p_bm,
+                            sub_count=p_sc,
+                        )
+                        for sid, off, chunk, fin in delivered_p:
+                            if self.on_stream_data is not None:
+                                self.on_stream_data(sid, off, chunk, fin)
+                        if self.on_status_update is not None:
+                            self.on_status_update(self.get_status())
+                        return
+
             self._record_heard_and_spot(
                 src_call=rx.header.callsign,
                 rx=rx,
@@ -1624,6 +2082,7 @@ class OpenHFLinkEngine:
             with self._lock:
                 peer = self.peer_addr if self.state == "CONNECTED" else None
                 reply_slot = self.session_carrier_hz
+                sess_id = self.session_id
             if peer is not None and rx.header.callsign == peer.callsign:
                 self._send_sack(
                     peer,
@@ -1632,6 +2091,9 @@ class OpenHFLinkEngine:
                     next_rv=rx.next_rv_needed,
                     rx_res=rx,
                     carrier_hz=reply_slot,
+                    session_id=sess_id,
+                    ack_bitmap=0,
+                    sub_count=0,
                 )
             return
 
@@ -1773,7 +2235,12 @@ class OpenHFLinkEngine:
 
         with self._lock:
             self.frames_rx += 1
-            is_from_peer = self.peer_addr is not None and frame.src == self.peer_addr
+            sess_matches = self.session_id == 0 or frame.session_id == self.session_id
+            is_from_peer = (
+                self.peer_addr is not None
+                and frame.src == self.peer_addr
+                and (frame.ftype == FrameType.CONNECT or sess_matches)
+            )
             if is_from_peer:
                 self._consecutive_link_timeouts = 0
                 self._last_peer_rx_mono = time.monotonic()
@@ -1793,22 +2260,64 @@ class OpenHFLinkEngine:
             with self._lock:
                 if not self.accept_inbound_connects:
                     return
+                rx_slot_hz = float(pkt.carrier_hz) if rx.header.narrow_mode else USB_CARRIER_HZ
                 # Issue #3: Never let a third station hijack an active CONNECTING / CONNECTED session!
+                # Send a rate-limited explicit CONN_BUSY so the caller returns to IDLE immediately
+                # instead of burning connect retries, AND probe our peer if silent >= 30 s.
                 if self.state in ("CONNECTED", "CONNECTING") and self.peer_addr is not None and frame.src != self.peer_addr:
+                    if self._probe_silent_peer():
+                        self._trace(
+                            f"[L2] Deferred CONNECT from {frame.src.format()}: probing silent peer {self.peer_addr.format()}"
+                        )
+                        return
                     self._trace(
-                        f"[L2] Ignored CONNECT from {frame.src.format()}: already {self.state} with {self.peer_addr.format()}"
+                        f"[L2] Busy ({self.state} with {self.peer_addr.format()}) — rejecting CONNECT from {frame.src.format()} with CONN_BUSY"
                     )
-                    # ...but a lost DISCONNECT or crashed peer must not lock everyone else out
-                    self._probe_silent_peer()
+                    caller_key = frame.src.format()
+                    now_b = time.monotonic()
+                    if (now_b - self._busy_reply_sent.get(caller_key, -1e9)) >= CONN_BUSY_COOLDOWN_SEC:
+                        self._busy_reply_sent[caller_key] = now_b
+                        if len(self._busy_reply_sent) > 64:
+                            cutoff = now_b - 60.0
+                            self._busy_reply_sent = {k: ts for k, ts in self._busy_reply_sent.items() if ts >= cutoff}
+                        force_n_busy = rx.header.narrow_mode or self.narrow_only or self.narrow_locked
+                        allow_busy_tx = True
+                        if self.unattended:
+                            dial_hz = self.backend.get_dial_freq_hz()
+                            if not self.backend.has_live_cat_freq() or dial_hz is None or dial_hz <= 0:
+                                allow_busy_tx = False
+                            elif not in_acds_wide_subband(dial_hz, rx_slot_hz, "G1"):
+                                force_n_busy = True
+                                if not in_acds_narrow_subband(dial_hz, rx_slot_hz, "N1"):
+                                    allow_busy_tx = False
+                        if allow_busy_tx:
+                            self._last_interrogation_mono = now_b
+                            busy_gear, _ = self._reply_and_rec_gear(rx, force_n_busy, self.control_gear)
+                            busy_frame = L2Frame(
+                                ftype=FrameType.CONN_BUSY,
+                                src=self.local_addr,
+                                dst=frame.src,
+                                seq=self._alloc_seq(),
+                                session_id=frame.session_id,
+                                flags=make_flags(eot_id=True, narrow=force_n_busy),
+                                meta={
+                                    "ack_seq": frame.seq,
+                                    "reason": "busy",
+                                    "peer": self.peer_addr.format(),
+                                },
+                            )
+                            self._pending_control_tx.append((busy_frame, busy_gear, rx_slot_hz))
                     return
 
                 # Bind connected narrow session to the slot where CONNECT arrived (#6); wide always uses 1500 Hz
-                rx_slot_hz = float(pkt.carrier_hz) if rx.header.narrow_mode else USB_CARRIER_HZ
                 is_dup_connect = (
                     self.state == "CONNECTED"
                     and self.peer_addr is not None
                     and frame.src == self.peer_addr
-                    and self._last_connect_seq == frame.seq
+                    and (
+                        (frame.session_id != 0 and frame.session_id == self.session_id)
+                        or (frame.session_id == 0 and self._last_connect_seq == frame.seq)
+                    )
                 )
 
                 # In --unattended mode, verify live CAT frequency and recalculate § 97.221(b) vs § 97.221(c)(2) on EVERY call
@@ -1852,7 +2361,13 @@ class OpenHFLinkEngine:
 
                 if not is_dup_connect:
                     # Issue #2: Reset all stream offsets/state cleanly at every new session start!
+                    crossed_id = self.session_id if self.state == "CONNECTING" and frame.src == self.peer_addr else 0
                     self._reset_session_state()
+                    self.session_id = frame.session_id if frame.session_id != 0 else self._alloc_session_id()
+                    if crossed_id:
+                        # We called each other at the same time: both ends settle on the lower ID
+                        self.session_id = min(self.session_id, crossed_id)
+                    self.last_disconnect_reason = ""
                 self.backend.notify_peer_frame_decoded()
                 self._last_interrogation_mono = time.monotonic()
                 self._last_peer_rx_mono = self._last_interrogation_mono
@@ -1872,11 +2387,12 @@ class OpenHFLinkEngine:
                     src=self.local_addr,
                     dst=frame.src,
                     seq=self._alloc_seq(),
+                    session_id=self.session_id,
                     flags=make_flags(eot_id=True, narrow=self.narrow_only),
                     meta={
                         "ack_seq": frame.seq,
-                        "snr": round(float(rx.est_snr_db), 2),
-                        "evm": round(float(rx.evm_db), 2),
+                        "snr": int(round(float(rx.est_snr_db))),
+                        "evm": int(round(float(rx.evm_db))),
                         "rec_gear": rec_gear,
                         "comp": supported_comp_names(),
                         "caps": list(self.capabilities),
@@ -1884,6 +2400,46 @@ class OpenHFLinkEngine:
                 )
                 self._pending_control_tx.append((reply, reply_gear, self.session_carrier_hz))
                 self._emit_state()
+            return
+
+        if frame.ftype == FrameType.CONN_BUSY:
+            if not addressed_to_us:
+                return
+            with self._lock:
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                seq_ok = (
+                    self._in_flight is None
+                    or frame.meta.get("ack_seq") == self._in_flight.seq
+                    or (self.session_id != 0 and frame.session_id == self.session_id)
+                )
+                if (
+                    self.state == "CONNECTING"
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and sess_ok
+                    and seq_ok
+                ):
+                    reason = str(frame.meta.get("reason", "busy"))
+                    busy_peer = str(frame.meta.get("peer", ""))
+                    self._trace(
+                        f"[L2] {frame.src.format()} rejected CONNECT ({reason}"
+                        f"{f' with {busy_peer}' if busy_peer else ''}) — returning to IDLE"
+                    )
+                    if self.logger is not None:
+                        self.logger.log_event(
+                            "conn_busy",
+                            dst=frame.src.format(),
+                            reason=reason,
+                            busy_peer=busy_peer,
+                        )
+                    self._reset_session_state()
+                    self.last_disconnect_reason = reason
+                    self.state = "IDLE"
+                    self.peer_addr = None
+                    self.connect_originator = ""
+                    self.session_carrier_hz = USB_CARRIER_HZ
+                    self._restore_base_narrow_mode()
+                    self._emit_state()
             return
 
         if frame.ftype == FrameType.CONN_ACK:
@@ -1895,8 +2451,10 @@ class OpenHFLinkEngine:
                     and self.peer_addr is not None
                     and frame.src == self.peer_addr
                     and self._in_flight is not None
-                    and frame.meta.get("ack_seq") == self._in_flight.seq
+                    and (frame.meta.get("ack_seq") == self._in_flight.seq or (self.session_id != 0 and frame.session_id == self.session_id))
                 ):
+                    if frame.session_id != 0:
+                        self.session_id = frame.session_id  # differs from ours if the peer was calling us too
                     self._in_flight = None
                     self.state = "CONNECTED"
                     if frame.is_narrow and not self.narrow_only:
@@ -1927,13 +2485,17 @@ class OpenHFLinkEngine:
             if not addressed_to_us:
                 return
             with self._lock:
-                # Issue #3: Ignore DISCONNECT from any third station (or while IDLE)
-                if self.state == "IDLE" or self.peer_addr is None or frame.src != self.peer_addr:
-                    self._trace(f"[L2] Ignored DISCONNECT from {frame.src.format()} (not active peer)")
+                # Issue #3: Ignore DISCONNECT from any third station, while IDLE, or from a stale session_id
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if self.state == "IDLE" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                    self._trace(
+                        f"[L2] Ignored DISCONNECT from {frame.src.format()} (sid=0x{frame.session_id:04x}, active=0x{self.session_id:04x})"
+                    )
                     return
                 if self.id_tracker.id_due_eot():
                     self.send_station_id(f"DE {self.local_addr.format()} 73")
                 self._reset_session_state()
+                self.last_disconnect_reason = "peer_disconnect"
                 self.state = "IDLE"
                 self.peer_addr = None
                 self.connect_originator = ""
@@ -1947,16 +2509,27 @@ class OpenHFLinkEngine:
                 return
             rx_off = int(frame.meta.get("rx_offset", 0))
             with self._lock:
-                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr:
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
                     return
                 st = self.open_stream(frame.stream_id)
                 st.tx_offset = rx_off
                 st.tx_acked_offset = rx_off
                 st.tx_buf.clear()
+                self._retry_subframes = [sf for sf in self._retry_subframes if sf.stream_id != frame.stream_id]
                 reply_slot = self.session_carrier_hz
+                sess_id = self.session_id
             if self.on_stream_resume_req is not None:
                 self.on_stream_resume_req(frame.stream_id, rx_off)
-            self._send_sack(frame.src, ack_seq=frame.seq, ok=True, next_rv=0, rx_res=rx, carrier_hz=reply_slot)
+            self._send_sack(
+                frame.src,
+                ack_seq=frame.seq,
+                ok=True,
+                next_rv=0,
+                rx_res=rx,
+                carrier_hz=reply_slot,
+                session_id=sess_id,
+            )
             return
 
         if frame.ftype == FrameType.SACK:
@@ -1965,18 +2538,32 @@ class OpenHFLinkEngine:
             ack_seq = int(frame.meta.get("ack_seq", -1))
             ok = bool(frame.meta.get("ok", False))
             next_rv = int(frame.meta.get("next_rv", 0))
+            ack_bitmap = int(frame.meta.get("ack_bitmap", 0))
+            sub_count = int(frame.meta.get("sub_count", 0))
             peer_snr = frame.meta.get("snr")
             peer_evm = frame.meta.get("evm")
             rec_gear = frame.meta.get("rec_gear")
             dgram_ack_evt: dict[str, Any] | None = None
             with self._lock:
                 inf = self._in_flight
-                if inf is not None and inf.seq == ack_seq and self.peer_addr is not None and frame.src == self.peer_addr:
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if (
+                    inf is not None
+                    and inf.seq == ack_seq
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and sess_ok
+                ):
                     if ok:
                         # If a single lost burst/SACK forced a self-decodable RV3 retry (with zero NACKs),
                         # treat as RV1-equivalent hold rather than falsely stepping down ACM at high SNR (#1).
                         rv_used = 1 if (inf.attempts > 1 and not inf.had_harq_nack and inf.rv == 3) else inf.rv
-                        if inf.frame.ftype == FrameType.DATA:
+                        if inf.subframes:
+                            for sf in inf.subframes:
+                                st = self._streams.get(sf.stream_id)
+                                if st is not None:
+                                    st.tx_acked_offset = max(st.tx_acked_offset, sf.stream_offset + len(sf.raw_data))
+                        elif inf.frame.ftype == FrameType.DATA:
                             st = self._streams.get(inf.frame.stream_id)
                             if st is not None:
                                 st.tx_acked_offset = max(st.tx_acked_offset, inf.frame.stream_offset + inf.raw_payload_len)
@@ -1987,6 +2574,36 @@ class OpenHFLinkEngine:
                             peer_recommended_gear=rec_gear,
                             acked=True,
                             rv_used=rv_used,
+                        )
+                    elif (
+                        inf.frame.ftype == FrameType.DATA_BURST
+                        and sub_count == len(inf.subframes)
+                        and ack_bitmap != 0
+                    ):
+                        # Selective SACK bitmap (#11): retain only un-ACKed subframes for immediate retry!
+                        missing: list[SubframeState] = []
+                        acked_n = 0
+                        for idx_sf, sf in enumerate(inf.subframes):
+                            if ack_bitmap & (1 << idx_sf):
+                                acked_n += 1
+                                st = self._streams.get(sf.stream_id)
+                                if st is not None:
+                                    st.tx_acked_offset = max(st.tx_acked_offset, sf.stream_offset + len(sf.raw_data))
+                            else:
+                                missing.append(sf)
+                        if missing:
+                            self._retry_subframes[0:0] = missing
+                        self._in_flight = None
+                        self._trace(
+                            f"[L2] Partial SACK seq={ack_seq}: {acked_n}/{sub_count} subframes ACKed, "
+                            f"retrying {len(missing)} selectively"
+                        )
+                        self.acm.update_from_feedback(
+                            rx_snr_db=peer_snr,
+                            rx_evm_db=peer_evm,
+                            peer_recommended_gear=rec_gear,
+                            acked=True,
+                            rv_used=1,
                         )
                     else:
                         # Type-II IR-HARQ repair requested! Honor exact requested RV0..RV3 (#1: do NOT clamp next_rv=0 to 1!)
@@ -2017,55 +2634,82 @@ class OpenHFLinkEngine:
             if not addressed_to_us:
                 return
             with self._lock:
-                # Issue #3: Ignore DATA from any station other than the active session peer
-                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr:
+                # Issue #3: Ignore DATA from any station other than the active session peer or wrong session_id
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
                     return
                 reply_slot = self.session_carrier_hz
+                sess_id = self.session_id
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
-            self._send_sack(frame.src, ack_seq=frame.seq, ok=True, next_rv=0, rx_res=rx, carrier_hz=reply_slot)
-            try:
-                raw_data = decompress_payload(frame.payload, frame.comp_alg)
-            except Exception:
-                return
-
-            delivered: list[tuple[int, int, bytes, bool]] = []
+            self._send_sack(
+                frame.src,
+                ack_seq=frame.seq,
+                ok=True,
+                next_rv=0,
+                rx_res=rx,
+                carrier_hz=reply_slot,
+                session_id=sess_id,
+            )
             with self._lock:
-                if frame.seq in self._rx_delivered_seqs:
-                    return
-                self._rx_delivered_seqs.add(frame.seq)
-                if len(self._rx_delivered_seqs) > 512:
-                    # Keep bounded sliding set
-                    self._rx_delivered_seqs = set(list(self._rx_delivered_seqs)[-256:])
-
-                # Never let an incoming frame overwrite the local application's stream settings
-                st = self._streams.get(frame.stream_id) or self.open_stream(frame.stream_id, urgent=frame.is_urgent)
-                off = frame.stream_offset
-                if st.rx_closed and off == 0:
-                    # Fresh transfer starting on a previously completed stream (e.g. second file on Stream #2)
-                    st.rx_offset = 0
-                    st.rx_closed = False
-                    st.rx_ooo.clear()
-                # A re-chunked retry (#4) can start inside data we already have: keep only its new part
-                # (or just its FIN, when every byte already arrived in an earlier frame without one).
-                skip = st.rx_offset - off
-                if 0 < skip < len(raw_data) or (skip == len(raw_data) > 0 and frame.is_fin and not st.rx_closed):
-                    raw_data = raw_data[skip:]
-                    off = st.rx_offset
-                if off >= st.rx_offset and (raw_data or frame.is_fin):  # empty frames without FIN are liveness probes
-                    st.rx_ooo[off] = raw_data
-                # Deliver contiguous in-order chunks starting at st.rx_offset
-                while st.rx_offset in st.rx_ooo:
-                    chunk = st.rx_ooo.pop(st.rx_offset)
-                    cur_off = st.rx_offset
-                    st.rx_offset += len(chunk)
-                    self.bytes_rx_app += len(chunk)
-                    is_fin = frame.is_fin and not st.rx_ooo
-                    if is_fin:
-                        st.rx_closed = True
-                    delivered.append((st.stream_id, cur_off, chunk, is_fin))
-
+                delivered = self._deliver_stream_subframe_locked(
+                    seq=frame.seq,
+                    sub_idx=-1,
+                    stream_id=frame.stream_id,
+                    stream_offset=frame.stream_offset,
+                    payload=frame.payload,
+                    comp_alg=frame.comp_alg,
+                    is_fin=frame.is_fin,
+                    is_urgent=frame.is_urgent,
+                    tx_epoch=frame.tx_epoch,
+                )
             for sid, off, chunk, fin in delivered:
                 if self.on_stream_data is not None:
                     self.on_stream_data(sid, off, chunk, fin)
             if self.on_status_update is not None:
                 self.on_status_update(self.get_status())
+            return
+
+        if frame.ftype == FrameType.DATA_BURST:
+            if not addressed_to_us:
+                return
+            with self._lock:
+                sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                    return
+                reply_slot = self.session_carrier_hz
+                sess_id = self.session_id
+            n_subs = len(frame.subframes)
+            full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
+            self._send_sack(
+                frame.src,
+                ack_seq=frame.seq,
+                ok=True,
+                next_rv=0,
+                rx_res=rx,
+                carrier_hz=reply_slot,
+                session_id=sess_id,
+                ack_bitmap=full_bm,
+                sub_count=n_subs,
+            )
+            delivered_b: list[tuple[int, int, bytes, bool]] = []
+            with self._lock:
+                for sub_i, sf in enumerate(frame.subframes):
+                    delivered_b.extend(
+                        self._deliver_stream_subframe_locked(
+                            seq=frame.seq,
+                            sub_idx=sub_i,
+                            stream_id=sf.stream_id,
+                            stream_offset=sf.stream_offset,
+                            payload=sf.payload,
+                            comp_alg=sf.comp_alg,
+                            is_fin=sf.is_fin,
+                            is_urgent=sf.is_urgent,
+                            tx_epoch=sf.tx_epoch,
+                        )
+                    )
+            for sid, off, chunk, fin in delivered_b:
+                if self.on_stream_data is not None:
+                    self.on_stream_data(sid, off, chunk, fin)
+            if self.on_status_update is not None:
+                self.on_status_update(self.get_status())
+            return

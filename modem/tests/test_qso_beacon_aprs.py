@@ -76,12 +76,12 @@ def test_n1_n2_n3_narrow_gears_and_narrow_acm() -> None:
         meta={"ack_seq": 5, "ok": True, "next_rv": 0, "snr": 9.5, "evm": -14.2, "rec_gear": "N2"},
     )
     raw = pack_l2_frame(sack)
-    assert len(raw) == 25  # Still exact 25-byte compact binary SACK!
+    assert len(raw) == 32  # Exact 32-byte L2 v2 compact binary SACK (1 single G2/N1 codeword!)
     dec = unpack_l2_frame(raw)
     assert dec.is_narrow is True
     assert dec.meta["rec_gear"] == "N2"
     assert dec.meta["ack_seq"] == 5
-    print("  [PASS] N1/N2/N3 500 Hz gears (<500 Hz OBW), narrow ACM, and 25B FLAG_NARROW SACK")
+    print("  [PASS] N1/N2/N3 500 Hz gears (<500 Hz OBW), narrow ACM, and 32B FLAG_NARROW SACK")
 
 
 def test_header_only_micro_beacon_and_channel_metrics() -> None:
@@ -357,10 +357,12 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
 
 
 def test_qso_codec_session_adif_and_split_utf8() -> None:
-    # 1. Structured StreamID.QSO CBOR fits in 1 codeword at N2/G3 (<=26 B)
+    # 1. Structured StreamID.QSO CBOR fits in 1 codeword at G6 (<=32 B) or 2 CW at N2; 2-field EXCH fits 1 CW at N2 (<=20 B)
+    m_exch = QsoMessage(stage="EXCH", exchange="599 OR", snr_db=12)
+    assert len(pack_qso_cbor(m_exch)) <= gear_1cw_user_bytes("N2")
     m_tunext = QsoMessage(stage="TUNEXT", tu_call="W1AW", exchange="599 OR", ref="US-1234", snr_db=12)
     raw = pack_qso_cbor(m_tunext)
-    assert len(raw) <= gear_1cw_user_bytes("N2") + 8
+    assert len(raw) <= gear_1cw_user_bytes("G6") + 4
     m_dec = unpack_qso_cbor(raw)
     assert m_dec == m_tunext
     assert "TU W1AW" in format_qso_human(m_dec, dst="K7XYZ")

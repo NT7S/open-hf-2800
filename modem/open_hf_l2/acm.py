@@ -12,36 +12,37 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class GearProfile:
-    """Operational ACM thresholds and PHY rates for each open-hf-2800 gear."""
+    """Operational ACM thresholds, PHY rates, and burst-aggregation limits for each open-hf-2800 gear."""
 
     gear_id: str
     narrow_mode: bool
     net_bps: int
     min_snr_db: float  # Target RV0 decode threshold on real HF/SSB channel
     upshift_snr_db: float  # Required EWMA SNR to step UP into this gear (+hysteresis)
-    max_chunk_bytes: int  # Target L2 DATA payload size per burst (~0.8-1.4s airtime)
+    max_chunk_bytes: int  # Target L2 single-subframe payload size (bytes)
+    max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11, ~3.5-5.5s target)
 
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
 GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,   80,   -10.0, -99.0,   48),
-    GearProfile("G1", False, 600,    -2.0,   0.0,  128),
-    GearProfile("G2", False, 1800,    4.5,   6.5,  256),
-    GearProfile("G3", False, 3600,   10.0,  12.0,  448),
-    GearProfile("G4", False, 5400,   14.5,  16.5,  640),
-    GearProfile("G5", False, 7500,   18.5,  20.5,  832),
-    GearProfile("G6", False, 9000,   21.5,  23.0,  960),
-    GearProfile("G7", False, 10500,  24.0,  25.5, 1080),
+    GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
+    GearProfile("G1", False, 600,    -2.0,   0.0,  128, 2),
+    GearProfile("G2", False, 1800,    4.5,   6.5,  256, 4),
+    GearProfile("G3", False, 3600,   10.0,  12.0,  448, 4),
+    GearProfile("G4", False, 5400,   14.5,  16.5,  640, 5),
+    GearProfile("G5", False, 7500,   18.5,  20.5,  832, 5),
+    GearProfile("G6", False, 9000,   21.5,  23.0,  960, 5),
+    GearProfile("G7", False, 10500,  24.0,  25.5, 1080, 6),
 )
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
 # 500 Hz Narrowband ACM ladder (472 Hz OBW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
 # L1 v2 (#10): 24 data + 16 UW (100 ms blocks, 60% efficiency) -> 80 / 240 / 480 / 720 bps PHY burst rate.
 NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,  80, -10.0, -99.0,  48),
-    GearProfile("N1", True, 240,  -2.0,   0.0,  96),
-    GearProfile("N2", True, 480,   3.0,   5.0, 160),
-    GearProfile("N3", True, 720,   8.0,  10.0, 224),
+    GearProfile("G0", True,  80, -10.0, -99.0,  48, 1),
+    GearProfile("N1", True, 240,  -2.0,   0.0,  96, 1),
+    GearProfile("N2", True, 480,   3.0,   5.0, 160, 2),
+    GearProfile("N3", True, 720,   8.0,  10.0, 224, 2),
 )
 NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
 ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}
