@@ -1545,6 +1545,13 @@
         : primaryRes.gear.name;
       document.getElementById('kpiGear').textContent =
         `${modeLabel}${state.zstd ? ' · zstd' : ''}${state.tier === 'mimo' && !primaryRes.gear.narrow ? ' · 2×2' : ''}`;
+      if (state.autoGear) {
+        const autoLabel = state.wave === 'compare'
+          ? `Auto (SC ${scRes.gear.short.split(' ')[0]} · OFDM ${ofRes.gear.short.split(' ')[0]})`
+          : `Auto (${primaryRes.gear.short})`;
+        document.getElementById('valManualGear').textContent = autoLabel;
+        document.getElementById('selGear').value = String(primaryRes.gear.id);
+      }
 
       const bwLimit = primaryRes.spec.limitHz || 2800;
       const obwPass = primaryRes.spec.obwHz <= bwLimit;
@@ -2240,7 +2247,10 @@
       });
       document.getElementById('selGear').disabled = state.autoGear;
       document.getElementById('selGear').style.opacity = state.autoGear ? '0.55' : '1';
-      document.getElementById('valManualGear').textContent = state.autoGear ? 'Auto (ACM)' : GEARS[state.manualGearIdx].short;
+      if (!state.autoGear) {
+        document.getElementById('selGear').value = String(state.manualGearIdx);
+        document.getElementById('valManualGear').textContent = GEARS[state.manualGearIdx].short;
+      }
       syncAudioUI();
     }
 
