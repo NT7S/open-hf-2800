@@ -323,13 +323,17 @@
               <span id="valManualGear" class="font-mono tabular-nums font-medium">Auto (ACM)</span>
             </div>
             <select id="selGear" class="w-full px-2 py-1 text-xs rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">
-              <option value="0">G0 · 500 Hz Narrow BPSK (R1/3)</option>
-              <option value="1">G1 · π/2-BPSK (R1/3)</option>
-              <option value="2">G2 · QPSK (R1/2)</option>
-              <option value="3">G3 · 8-PSK (R2/3)</option>
-              <option value="4" selected>G4 · 16-APSK / QAM (R3/4)</option>
-              <option value="5">G5 · 32-APSK / QAM (R4/5)</option>
-              <option value="6">G6 · 64-APSK / QAM (R5/6)</option>
+              <option value="0">G0 · 500 Hz Narrow BPSK (400 Bd, R1/3 · 80 bps)</option>
+              <option value="1">G1 · π/2-BPSK (R1/3 · 600 bps)</option>
+              <option value="2">G2 · QPSK (R1/2 · 1.8 kbps)</option>
+              <option value="3">G3 · 8-PSK (R2/3 · 3.6 kbps)</option>
+              <option value="4" selected>G4 · 16-APSK / QAM (R3/4 · 5.4 kbps)</option>
+              <option value="5">G5 · 32-APSK / QAM (R4/5 · 7.5 kbps)</option>
+              <option value="6">G6 · 64-APSK / QAM (R5/6 · 9.0 kbps)</option>
+              <option value="7">G7 · 128-APSK / QAM (R5/6 · 10.5 kbps)</option>
+              <option value="8">N1 · 500 Hz Narrow QPSK (400 Bd, R1/2 · 240 bps)</option>
+              <option value="9">N2 · 500 Hz Narrow 8-PSK (400 Bd, R2/3 · 480 bps)</option>
+              <option value="10">N3 · 500 Hz Narrow 16-APSK (400 Bd, R3/4 · 720 bps)</option>
             </select>
           </label>
         </div>
@@ -438,7 +442,7 @@
     }
 
     const RRC_WIDE = buildRRC(SPS, 12, ALPHA);
-    const RRC_NARROW = buildRRC(20, 8, 0.18); // 480 baud (~500 Hz ACDS narrow fallback)
+    const RRC_NARROW = buildRRC(24, 8, 0.18); // L1 v2: 400 baud (440 Hz 26 dB BW, <500 Hz ACDS narrow)
 
     // Box-Muller Gaussian PRNG
     let spareGauss = null;
@@ -495,27 +499,45 @@
       return normalizeConst(pts);
     }
 
+    function make128QAM() {
+      // Cross 128-QAM (12x12 minus 4 2x2 corners)
+      const pts = [];
+      for (let i = -11; i <= 11; i += 2) {
+        for (let q = -11; q <= 11; q += 2) {
+          if (Math.abs(i) >= 9 && Math.abs(q) >= 9) continue;
+          pts.push([i, q]);
+        }
+      }
+      return normalizeConst(pts);
+    }
+
     const CONSTELLATIONS = {
       bpsk: normalizeConst([[-1, 0], [1, 0]]),
       qpsk: makeRingConst([[4, 1, Math.PI / 4]]),
       psk8: makeRingConst([[8, 1, 0]]),
-      apsk16: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.6, Math.PI / 12]]),
-      apsk32: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.54, Math.PI / 12], [16, 4.33, 0]]),
+      apsk16: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.85, Math.PI / 12]]),
+      apsk32: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.72, Math.PI / 12], [16, 4.54, 0]]),
       apsk64: makeRingConst([[4, 1.0, Math.PI / 4], [12, 2.2, Math.PI / 12], [20, 3.6, 0], [28, 5.2, Math.PI / 28]]),
+      apsk128: makeRingConst([[8, 1.0, Math.PI / 8], [16, 2.15, Math.PI / 16], [24, 3.35, Math.PI / 24], [32, 4.65, Math.PI / 32], [48, 6.20, Math.PI / 48]]),
       qam16: makeSquareQAM(16),
       qam32: make32QAM(),
-      qam64: makeSquareQAM(64)
+      qam64: makeSquareQAM(64),
+      qam128: make128QAM()
     };
 
-    // Adaptive Gearbox Table (ordered from deepest fallback to highest speed)
+    // Adaptive Gearbox Table (L1 v2: G0-G7 wide+fallback ladder, plus manual 500 Hz N1-N3 gears)
     const GEARS = [
-      { id: 0, name: '500 Hz Narrow BPSK', short: 'N-BPSK', bits: 1, codeRate: 0.33, narrow: true,  scConst: 'bpsk',   ofdmConst: 'bpsk',  reqEvmDb: -7.5,  reqSnrDb: -11.5 },
-      { id: 1, name: 'π/2-BPSK · R1/3',    short: 'BPSK',   bits: 1, codeRate: 0.33, narrow: false, scConst: 'bpsk',   ofdmConst: 'bpsk',  reqEvmDb: -2.0,  reqSnrDb: -4.0  },
-      { id: 2, name: 'QPSK · R1/2',        short: 'QPSK',   bits: 2, codeRate: 0.50, narrow: false, scConst: 'qpsk',   ofdmConst: 'qpsk',  reqEvmDb: 4.0,   reqSnrDb: 2.0   },
-      { id: 3, name: '8-PSK · R2/3',       short: '8-PSK',  bits: 3, codeRate: 0.67, narrow: false, scConst: 'psk8',   ofdmConst: 'psk8',  reqEvmDb: 9.0,   reqSnrDb: 7.5   },
-      { id: 4, name: '16-APSK · R3/4',     short: '16-APSK',bits: 4, codeRate: 0.75, narrow: false, scConst: 'apsk16', ofdmConst: 'qam16', reqEvmDb: 13.0,  reqSnrDb: 11.5  },
-      { id: 5, name: '32-APSK · R4/5',     short: '32-APSK',bits: 5, codeRate: 0.80, narrow: false, scConst: 'apsk32', ofdmConst: 'qam32', reqEvmDb: 17.0,  reqSnrDb: 15.8  },
-      { id: 6, name: '64-APSK · R5/6',     short: '64-APSK',bits: 6, codeRate: 0.83, narrow: false, scConst: 'apsk64', ofdmConst: 'qam64', reqEvmDb: 20.5,  reqSnrDb: 19.5  }
+      { id: 0,  name: 'G0 · 500 Hz Narrow BPSK', short: 'G0 N-BPSK', bits: 1, codeRate: 1 / 3, narrow: true,  scConst: 'bpsk',    ofdmConst: 'bpsk',   reqEvmDb: -7.5,  reqSnrDb: -10.0 },
+      { id: 1,  name: 'G1 · π/2-BPSK · R1/3',    short: 'G1 BPSK',   bits: 1, codeRate: 1 / 3, narrow: false, scConst: 'bpsk',    ofdmConst: 'bpsk',   reqEvmDb: -2.0,  reqSnrDb: -2.0  },
+      { id: 2,  name: 'G2 · QPSK · R1/2',        short: 'G2 QPSK',   bits: 2, codeRate: 0.50,  narrow: false, scConst: 'qpsk',    ofdmConst: 'qpsk',   reqEvmDb: 4.5,   reqSnrDb: 4.5   },
+      { id: 3,  name: 'G3 · 8-PSK · R2/3',       short: 'G3 8-PSK',  bits: 3, codeRate: 2 / 3, narrow: false, scConst: 'psk8',    ofdmConst: 'psk8',   reqEvmDb: 10.0,  reqSnrDb: 10.0  },
+      { id: 4,  name: 'G4 · 16-APSK · R3/4',     short: 'G4 16-APSK',bits: 4, codeRate: 0.75,  narrow: false, scConst: 'apsk16',  ofdmConst: 'qam16',  reqEvmDb: 14.5,  reqSnrDb: 14.5  },
+      { id: 5,  name: 'G5 · 32-APSK · R4/5',     short: 'G5 32-APSK',bits: 5, codeRate: 5 / 6, narrow: false, scConst: 'apsk32',  ofdmConst: 'qam32',  reqEvmDb: 18.5,  reqSnrDb: 18.5  },
+      { id: 6,  name: 'G6 · 64-APSK · R5/6',     short: 'G6 64-APSK',bits: 6, codeRate: 5 / 6, narrow: false, scConst: 'apsk64',  ofdmConst: 'qam64',  reqEvmDb: 21.5,  reqSnrDb: 21.5  },
+      { id: 7,  name: 'G7 · 128-APSK · R5/6',    short: 'G7 128-APSK',bits: 7, codeRate: 5 / 6, narrow: false, scConst: 'apsk128', ofdmConst: 'qam128', reqEvmDb: 24.0,  reqSnrDb: 24.0  },
+      { id: 8,  name: 'N1 · 500 Hz Narrow QPSK', short: 'N1 QPSK',   bits: 2, codeRate: 0.50,  narrow: true,  manualOnly: true, scConst: 'qpsk',   ofdmConst: 'qpsk',  reqEvmDb: 5.0,  reqSnrDb: 5.0  },
+      { id: 9,  name: 'N2 · 500 Hz Narrow 8-PSK',short: 'N2 8-PSK',  bits: 3, codeRate: 2 / 3, narrow: true,  manualOnly: true, scConst: 'psk8',   ofdmConst: 'psk8',  reqEvmDb: 10.0, reqSnrDb: 10.0 },
+      { id: 10, name: 'N3 · 500 Hz Narrow 16-APSK', short: 'N3 16-APSK', bits: 4, codeRate: 0.75, narrow: true, manualOnly: true, scConst: 'apsk16', ofdmConst: 'qam16', reqEvmDb: 14.0, reqSnrDb: 14.0 }
     ];
 
     // Fixed Zadoff-Chu Unique Word (length 32)
@@ -574,8 +596,8 @@
       return { re: outRe, im: outIm, avgWatts, avgPwr, paprDb };
     }
 
-    // Welch PSD + 99% OBW + ACPR outside ±1.4 kHz (2.8 kHz legal window)
-    function computeSpectrumMetrics(re, im) {
+    // Welch PSD + FCC § 97.3(a)(8) 26 dB Bandwidth + adjacent-channel splatter
+    function computeSpectrumMetrics(re, im, isNarrow = false) {
       const nfft = 1024;
       const psd = new Float64Array(nfft);
       const step = 256;
@@ -615,38 +637,54 @@
       let maxP = 1e-12;
       let totalP = 0;
       let inBandP = 0;
-      let outBandP = 0;
+      let lowerAdjP = 0;
+      let upperAdjP = 0;
       const df = FS / nfft;
+      const limitHz = isNarrow ? 500 : 2800;
+      const half = limitHz / 2;
 
       for (let k = 0; k < nfft; k++) {
         psd[k] /= count;
         if (psd[k] > maxP) maxP = psd[k];
         totalP += psd[k];
         const f = (k - nfft / 2) * df;
-        if (Math.abs(f) <= 1400) inBandP += psd[k];
-        else outBandP += psd[k];
+        if (Math.abs(f) <= half) inBandP += psd[k];
+        else if (f >= -3 * half && f < -half) lowerAdjP += psd[k];
+        else if (f > half && f <= 3 * half) upperAdjP += psd[k];
       }
 
-      // 99% Occupied Bandwidth
-      let cum = 0, fLow = -1400, fHigh = 1400;
+      // FCC 47 CFR § 97.3(a)(8): 26 dB bandwidth (1/(1+10^2.6) = 0.25056% total outside, split equally)
+      const edgeFrac = (Math.pow(10, -2.6) / (1 + Math.pow(10, -2.6))) / 2;
+      let cum = 0, prevCum = 0, fLow = -half, fHigh = half;
       for (let k = 0; k < nfft; k++) {
+        prevCum = cum;
         cum += psd[k];
-        if (cum >= 0.005 * totalP) { fLow = (k - nfft / 2) * df; break; }
+        if (cum >= edgeFrac * totalP) {
+          const frac = psd[k] > 0 ? (edgeFrac * totalP - prevCum) / psd[k] : 0;
+          fLow = (k - 1 + frac - nfft / 2) * df;
+          break;
+        }
       }
-      cum = 0;
+      cum = 0; prevCum = 0;
       for (let k = nfft - 1; k >= 0; k--) {
+        prevCum = cum;
         cum += psd[k];
-        if (cum >= 0.005 * totalP) { fHigh = (k - nfft / 2) * df; break; }
+        if (cum >= edgeFrac * totalP) {
+          const frac = psd[k] > 0 ? (edgeFrac * totalP - prevCum) / psd[k] : 0;
+          fHigh = (k + 1 - frac - nfft / 2) * df;
+          break;
+        }
       }
       const obwHz = Math.max(0, fHigh - fLow);
-      const acprDb = 10 * Math.log10((outBandP + 1e-12) / (inBandP + 1e-12));
+      const worstAdjP = Math.max(lowerAdjP, upperAdjP);
+      const acprDb = 10 * Math.log10((worstAdjP + 1e-12) / (inBandP + 1e-12));
 
       // Convert to dB relative to peak
       const psdDb = new Float64Array(nfft);
       for (let k = 0; k < nfft; k++) {
         psdDb[k] = 10 * Math.log10((psd[k] + 1e-12) / maxP);
       }
-      return { psdDb, obwHz, acprDb };
+      return { psdDb, obwHz, acprDb, limitHz };
     }
 
     // Watterson 2-path multipath + SSB edge group delay + AWGN + Middleton Class A QRN
@@ -787,7 +825,7 @@
     // =========================================================================
     function runSCFDE(gear, channelState, cfg) {
       const isNarrow = gear.narrow;
-      const sps = isNarrow ? 20 : SPS;
+      const sps = isNarrow ? 24 : SPS;
       const rrc = isNarrow ? RRC_NARROW : RRC_WIDE;
       const pts = CONSTELLATIONS[gear.scConst];
       const NBLK = 128; // 96 data + 32 UW inside FFT block
@@ -838,7 +876,7 @@
 
       // Nonlinear PA
       const pa = applyPA(baseRe, baseIm, cfg.iboDb, cfg.tier !== 'ssb');
-      const spec = computeSpectrumMetrics(pa.re, pa.im);
+      const spec = computeSpectrumMetrics(pa.re, pa.im, isNarrow);
 
       // Ionospheric Channel
       const ch = applyIonosphereChannel(pa.re, pa.im, pa.avgPwr, channelState, cfg);
@@ -1039,7 +1077,7 @@
 
       // Nonlinear PA (exact same 100 W PEP ceiling & drive!)
       const pa = applyPA(baseRe, baseIm, cfg.iboDb, cfg.tier !== 'ssb');
-      const spec = computeSpectrumMetrics(pa.re, pa.im);
+      const spec = computeSpectrumMetrics(pa.re, pa.im, gear.narrow);
 
       // Exact same HF Ionosphere
       const ch = applyIonosphereChannel(pa.re, pa.im, pa.avgPwr, channelState, cfg);
@@ -1111,10 +1149,10 @@
     function evaluateGoodput(res, cfg) {
       const g = res.gear;
       const isOfdm = res.mode === 'OFDM';
-      // Effective baud/overhead
-      const baud = g.narrow ? 480 : (cfg.tier === 'ssb' ? 2200 : 2400);
-      const pilotOverhead = isOfdm ? 0.72 : 0.75; // CP/UW + pilots
-      const trEfficiency = cfg.tier === 'ssb' ? 0.86 : 0.96; // 150ms relay vs <10ms PIN QSK
+      // L1 v2 baud & UW overhead: Wide = 2400 Bd (96/128 = 0.75); Narrow = 400 Bd (24/40 = 0.60)
+      const baud = g.narrow ? 400 : 2400;
+      const pilotOverhead = g.narrow ? 0.60 : (isOfdm ? 0.72 : 0.75); // CP/UW + pilots
+      const trEfficiency = cfg.tier === 'ssb' ? 0.72 : 0.90; // L2 DATA_BURST turnaround vs <10ms PIN QSK
       const mimoMult = (cfg.tier === 'mimo' && !g.narrow) ? (res.eqSnrDb > 8 ? 1.78 : 1.35) : 1.0;
       const compMult = cfg.zstd ? 2.4 : 1.0;
 
@@ -1153,6 +1191,7 @@
     function pickBestGear(measuredEqSnrDb) {
       let chosen = GEARS[0];
       for (const g of GEARS) {
+        if (g.manualOnly) continue;
         if (measuredEqSnrDb >= g.reqEvmDb - 0.5) chosen = g;
       }
       return chosen;
@@ -1275,7 +1314,11 @@
       ctx.fillRect(xL, padT, xR - xL, ph);
       ctx.globalAlpha = 1.0;
 
-      // Dashed 2.8 kHz legal mask + -43 dBc spurious floor
+      // Dashed 2.8 kHz legal limit (+ illustrative -43 dBc design target; § 97.307(d) spurious begins at ±10 kHz)
+      const activeNarrow = (state.wave === 'ofdm' ? ofRes : scRes).gear.narrow;
+      const limHalf = activeNarrow ? 250 : 1400;
+      const xLimL = xOfFreq(-limHalf);
+      const xLimR = xOfFreq(limHalf);
       ctx.save();
       ctx.setLineDash([4, 3]);
       ctx.strokeStyle = col.success;
@@ -1283,19 +1326,19 @@
       const y43 = yOfDb(-43);
       ctx.beginPath();
       ctx.moveTo(padL, y43);
-      ctx.lineTo(xL, y43);
-      ctx.lineTo(xL, padT + 2);
-      ctx.lineTo(xR, padT + 2);
-      ctx.lineTo(xR, y43);
+      ctx.lineTo(xLimL, y43);
+      ctx.lineTo(xLimL, padT + 2);
+      ctx.lineTo(xLimR, padT + 2);
+      ctx.lineTo(xLimR, y43);
       ctx.lineTo(w - padR, y43);
       ctx.stroke();
       ctx.restore();
 
       ctx.fillStyle = col.success;
       ctx.textAlign = 'center';
-      ctx.fillText('2.8 kHz Part 97 Limit', (xL + xR) / 2, padT + 12);
+      ctx.fillText(activeNarrow ? '500 Hz (§ 97.221)' : '2.8 kHz Part 97 Limit', (xLimL + xLimR) / 2, padT + 12);
       ctx.textAlign = 'left';
-      ctx.fillText('−43 dBc', padL + 4, y43 - 4);
+      ctx.fillText('−43 dBc target', padL + 4, y43 - 4);
 
       // Ionospheric Channel Transfer Function H(f) overlay
       if (state.delayMs > 0.05) {
@@ -1503,12 +1546,16 @@
       document.getElementById('kpiGear').textContent =
         `${modeLabel}${state.zstd ? ' · zstd' : ''}${state.tier === 'mimo' && !primaryRes.gear.narrow ? ' · 2×2' : ''}`;
 
-      const obwPass = primaryRes.spec.obwHz <= 2800 && primaryRes.spec.acprDb <= -24;
+      const bwLimit = primaryRes.spec.limitHz || 2800;
+      const obwPass = primaryRes.spec.obwHz <= bwLimit;
       const maskEl = document.getElementById('kpiMaskStatus');
-      maskEl.textContent = obwPass ? 'LEGAL PASS' : 'SPLATTER!';
+      maskEl.textContent = obwPass ? 'LEGAL PASS' : 'OVER LIMIT!';
       maskEl.style.color = obwPass ? col.success : col.error;
+      const bwStr = bwLimit < 1000
+        ? `${Math.round(primaryRes.spec.obwHz)} Hz`
+        : `${(primaryRes.spec.obwHz / 1000).toFixed(2)} kHz`;
       document.getElementById('kpiMaskDetail').textContent =
-        `OBW ${(primaryRes.spec.obwHz / 1000).toFixed(2)} kHz · ACPR ${primaryRes.spec.acprDb.toFixed(1)} dBc`;
+        `26 dB BW ${bwStr} · Adj ${primaryRes.spec.acprDb.toFixed(1)} dBc`;
 
       document.getElementById('kpiPower').textContent = `${primaryRes.pa.avgWatts.toFixed(1)} W avg`;
       document.getElementById('kpiPapr').textContent = `PAPR ${primaryRes.pa.paprDb.toFixed(1)} dB (100W PEP)`;
@@ -1619,7 +1666,7 @@
     }
 
     const AUDIO_FS = FS * 2;          // 19.2 kHz audio synthesis rate (Nyquist 9.6 kHz)
-    const BASE_CHUNK = 1200;          // 125 ms @ 9.6 kHz (exact integer symbols for 2400 & 480 baud)
+    const BASE_CHUNK = 1200;          // 125 ms @ 9.6 kHz (exact integer symbols for 2400 & 400 baud)
     const AUDIO_CHUNK = BASE_CHUNK * 2;
     const AUDIO_FC = 1500;            // Standard ham USB-DATA audio center frequency (Hz)
 
@@ -1700,7 +1747,7 @@
 
       genSCFDEChunk(gear) {
         const isNarrow = gear.narrow;
-        const sps = isNarrow ? 20 : SPS;
+        const sps = isNarrow ? 24 : SPS;
         const rrc = isNarrow ? RRC_NARROW : RRC_WIDE;
         const pts = CONSTELLATIONS[gear.scConst];
         const upGain = Math.sqrt(sps);
