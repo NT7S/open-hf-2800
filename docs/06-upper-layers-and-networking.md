@@ -38,7 +38,7 @@ Rather than hard-wiring `open-hf-2800` to one upper-layer protocol (either IP-on
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                    Pluggable Upper-Layer Profiles                       │
 ├──────────────────────┬──────────────────────────┬───────────────────────┤
-│ Profile 1 (Day 1)    │ Profile 2 (Optional IP)  │ Profile 3 (Phase 3+)  │
+│ Profile 1 (Day 1)    │ Profile 2 (Optional IP)  │ Profile 3 (Phase 5)   │
 │ Native HF Streams &  │ HF-Tuned IP Gateway      │ Cleartext Amateur DTN │
 │ Ham TNC Shim         │ (tun0 + Split-TCP PEP +  │ (BPv7-style Store &   │
 │ (Pat/Winlink B2F,    │  ROHC/SCHC + Part 97     │  Forward / Multi-Hop  │
@@ -158,7 +158,7 @@ Instead of letting raw TCP/IP collide with the HF channel, the IP profile runs a
 
 ---
 
-### Profile 3 — Cleartext Amateur Delay-Tolerant Networking (DTN) *(Phase 3+ Off-Grid Mesh)*
+### Profile 3 — Cleartext Amateur Delay-Tolerant Networking (DTN) *(Phase 5 Off-Grid Mesh)*
 
 **Best for:** Multi-hop off-grid messaging, EmComm forms, cross-band routing (e.g., 20m afternoon skywave → 40m evening NVIS), and intermittent stations without simultaneous end-to-end connectivity.
 
@@ -176,8 +176,8 @@ Instead of letting raw TCP/IP collide with the HF channel, the IP profile runs a
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **L2 Link API** (Streams + Datagrams + Telemetry) | **~60–75% of PHY burst rate** *(L2 Wire v2 `DATA_BURST` multi-subframe aggregation + 32B bitmap SACK)* | Yes | Yes | Enforces § 97.119 ID centrally; enforces § 97.221 / § 97.203 / § 97.305(c) in `--unattended` / CAT-aware mode and hard-locks `--narrow-only` | **Phase 2 / 3** |
 | **Profile 1: Native Streams & Pat/Winlink Shim** | **~95–98%** | Excellent | Excellent | Open CBOR + optional public `zstd` (§ 97.309(a)(4)) | **Phase 3 (Day 1 On-Air)** |
-| **Profile 2: Split-TCP PEP + ROHC/SCHC IP (`tun0`)** | **~90–95%** | Good (with PEP & firewall) | Excellent | Must block TLS/SSH/QUIC/OS chatter (§ 97.113(a)(4)) | **Phase 3 / 4** |
-| **Profile 3: Cleartext Amateur DTN (BPv7)** | **~92–96%** | Excellent (async) | Excellent | Cleartext payload + optional signatures only (no encryption) | **Phase 4** |
+| **Profile 2: Split-TCP PEP + ROHC/SCHC IP (`tun0`)** | **~90–95%** | Good (with PEP & firewall) | Excellent | Must block TLS/SSH/QUIC/OS chatter (§ 97.113(a)(4)) | **Phase 5** |
+| **Profile 3: Cleartext Amateur DTN (BPv7)** | **~92–96%** | Excellent (async) | Excellent | Cleartext payload + optional signatures only (no encryption) | **Phase 5** |
 
 ### Key Design Takeaway
 

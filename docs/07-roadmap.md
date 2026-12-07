@@ -15,8 +15,8 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
 | **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
 | **Phase 3** | Live on-air prototype: cross-platform audio/PTT daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS), Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API, Profile 1 & Operator Guide | **Live Two-Rig RF Verified (IC-7300 ↔ IC-705 G6 9 kbps)** | `pyproject.toml`, `modem/`, `docs/08-operator-setup-guide.md` |
-| **Phase 4** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), on-air OTFS & 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
-| **Phase 5** | **Compiled Native Core, GUI/TUI Clients & Gateway Services:** Rust/C++20 SIMD core, native GUI + TUI operator clients, headless Winlink-style gateway services (`systemd`/Windows Service/`launchd`), and single-binary releases | **Planned** | Native `ohf-modem` service, GUI/TUI clients & C ABI |
+| **Phase 4** | **Compiled Native Core, GUI/TUI Clients & Gateway Services:** Rust/C++20 SIMD core, snappy full-featured native GUI + TUI operator clients, headless Winlink-style gateway services (`systemd`/Windows Service/`launchd`), and single-binary releases | **Planned** | Native `ohf-modem` service, GUI/TUI clients & C ABI |
+| **Phase 5** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), deep-SNR beacons & on-air OTFS / 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, SDR frontier modes |
 
 ---
 
@@ -83,17 +83,8 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 
 ---
 
-### Phase 4 — Open Spec Publication, IP Gateway, DTN & Frontier SDR Modes
-- [ ] **Public Open Specification (RFC):** Publish complete wire format, FEC parity matrices, framing, and public `zstd` dictionary for **§ 97.309(a)(4)** compliance and independent third-party decoders.
-- [ ] **Profile 2 (`ohf-ipd`):** User-space `tun0` IP gateway with Split-TCP PEP, ROHC/SCHC UDP/ICMP compression, and strict Part 97 outbound firewall (blocking OS chatter & encrypted transports under § 97.113(a)(4)).
-- [ ] **Profile 3 (Cleartext Amateur DTN):** Bundle Protocol v7 convergence layer with store-and-forward custody transfer and optional Ed25519 authentication signatures (100% cleartext payload).
-- [ ] **Deep-SNR WSPR-Class Propagation Mode & Spotter Bridges:** Optional ultra-low-rate coherent narrowband beacon mode targeting **−20 to −28 dB SNR** reach, plus turnkey `SPOT_RX` → PSKReporter IPFIX & `StreamID.APRS` → APRS-IS iGate bridge clients.
-- [ ] **Tier 2 SDR Frontier Modes On Air:** Real-time `OTFS` disturbed-channel fallback and coherent dual-channel SDR `2×2 Dual-Pol MIMO` trials.
-
----
-
-### Phase 5 — Compiled Native Binary Migration, GUI/TUI Clients & Gateway Services
-- [ ] **Native Core Rewrite (Rust or C++20):** Once the Phase 3/4 wire format and DSP algorithms stabilize on air, port the PHY (`UW-SC-FDE` + Turbo-FDE + QC-LDPC/IR-HARQ + OTFS) and Layer 2 engine off Python into a compiled native binary with **SIMD (AVX2 / ARM NEON)** LDPC & FFT kernels — cutting RX decode latency from ~50 ms to <2 ms and enabling Raspberry Pi / embedded field rigs.
+### Phase 4 — Compiled Native Core, GUI/TUI Clients & Gateway Services
+- [ ] **Native Core Rewrite (Rust or C++20):** Once the Phase 3 baseline wire format and DSP algorithms are confirmed working on air, port the core PHY (`UW-SC-FDE` + Turbo-FDE + QC-LDPC/IR-HARQ) and Layer 2 engine off Python into a compiled native binary with **SIMD (AVX2 / ARM NEON)** LDPC & FFT kernels — cutting RX decode latency from ~50 ms to <2 ms and enabling Raspberry Pi / embedded field rigs.
 - [ ] **Bit-Exact Golden Vector Parity:** Validate the compiled binary bit-for-bit against the Python reference implementation's golden test vectors (ensuring 100% over-the-air interoperability during transition).
 - [ ] **Multi-Persona Native GUI & TUI Operator Clients:**
   - **Modular Station Personae (Separate Tools or Switchable Modes):** Every persona talks to the same `ohf-daemon` Layer 2 API and advertises its active `caps` + `StreamID`s:
@@ -102,7 +93,16 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
     - **Adaptive Progressive Images / Digital SSTV** (`StreamID.IMAGE` auto-sizing quality/resolution from live `LINK_STATUS` bps, 1-to-1 or broadcast)
     - **Mail / Winlink Client & Gateway** (`StreamID.WINLINK`)
     - **Extensible User Apps** (`StreamID` `128–254` + `255` extended escape)
-  - **GUI client:** Cross-platform desktop UI with live waterfall/constellation/EVM/SNR HUD, one-click audio/CAT/ALC calibration, switchable personae, drag-and-drop resumable files/images, and inbox viewer.
+  - **GUI client:** Snappy, responsive cross-platform desktop UI with live waterfall/constellation/EVM/SNR HUD, one-click audio/CAT/ALC calibration, switchable personae, drag-and-drop resumable files/images, and inbox viewer.
   - **TUI client:** Lightweight keyboard-driven terminal UI (for SSH, headless field boxes, Raspberry Pi, and low-resource laptops) exposing the same personae and live link telemetry over the L2 API.
 - [ ] **Headless Gateway & Winlink-Style System Services:** Ship turnkey background service units (`systemd` on Linux, Windows Service, `launchd` on macOS) for unattended ACDS / Winlink-style RMS gateways (`ohf-modemd` + TNC/B2F bridge + busy-channel detect + § 97.119 / § 97.221 watchdog).
 - [ ] **Single-Binary Cross-Platform Releases:** Ship zero-runtime-dependency GitHub Releases (`.exe` / `.msi` for Windows, `.AppImage` / `.deb` / AUR for Linux, `.dmg` / Homebrew for macOS) plus a clean C ABI / shared library for direct embedding in Pat, FLDIGI, SDR++, and future amateur apps.
+
+---
+
+### Phase 5 — Open Spec Publication, IP Gateway, DTN & Frontier SDR Modes
+- [ ] **Public Open Specification (RFC):** Publish complete wire format, FEC parity matrices, framing, and public `zstd` dictionary for **§ 97.309(a)(4)** compliance and independent third-party decoders.
+- [ ] **Profile 2 (`ohf-ipd`):** User-space `tun0` IP gateway with Split-TCP PEP, ROHC/SCHC UDP/ICMP compression, and strict Part 97 outbound firewall (blocking OS chatter & encrypted transports under § 97.113(a)(4)).
+- [ ] **Profile 3 (Cleartext Amateur DTN):** Bundle Protocol v7 convergence layer with store-and-forward custody transfer and optional Ed25519 authentication signatures (100% cleartext payload).
+- [ ] **Deep-SNR WSPR-Class Propagation Mode & Spotter Bridges:** Optional ultra-low-rate coherent narrowband beacon mode targeting **−20 to −28 dB SNR** reach, plus turnkey `SPOT_RX` → PSKReporter IPFIX & `StreamID.APRS` → APRS-IS iGate bridge clients.
+- [ ] **Tier 2 SDR Frontier Modes On Air:** Real-time `OTFS` disturbed-channel fallback (added to the native core) and coherent dual-channel SDR `2×2 Dual-Pol MIMO` trials.
