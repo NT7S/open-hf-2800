@@ -1,0 +1,253 @@
+# `open-hf-2800` Desktop GUI Operator Guide (`ohf-gui`)
+
+`ohf-gui` is the native Rust (`egui` + `wgpu`) desktop client for `open-hf-2800`. It gives everyday ham operators a snappy, zero-terminal interface with a **30–144 Hz GPU-accelerated waterfall and spectrum scope**, live equalized **constellation**, **`tx_check` cleanliness HUD**, **Chat & Resumable Files**, **4-Slot Rapid QSO / POTA / SOTA** workflow, and a built-in **Winlink / Pat P2P** bridge.
+
+> **Hybrid Daemon Model:** By default, `ohf-gui` automatically launches and supervises `ohf-daemon` behind the scenes (with a fail-safe dead-man's switch so closing or crashing the GUI immediately unkeys PTT and exits the daemon cleanly). You can also switch to **Remote Daemon** mode to control a headless Raspberry Pi or shack server running `ohf-daemon` over your LAN or Tailscale.
+
+---
+
+## 1. Installing & Launching `ohf-gui`
+
+Right now (alpha/beta stage), `ohf-gui` pairs with the Python `ohf-daemon` backend so you get the permanent native desktop UI while on-air testing shakes out HF edge cases.
+
+### Step 1 — Install the Modem Daemon (`ohf-daemon`)
+Requires **Python 3.10+** (all dependencies ship prebuilt wheels — no C/C++ compiler required):
+
+```bash
+git clone https://github.com/NT7S/open-hf-2800.git
+cd open-hf-2800
+
+python -m venv .venv
+# Activate the virtualenv:
+#   Linux / macOS:         source .venv/bin/activate
+#   Windows (PowerShell):  .\.venv\Scripts\Activate.ps1
+
+pip install -e .
+```
+
+*(If you don't want a git clone, `pip install git+https://github.com/NT7S/open-hf-2800.git` inside a venv also installs `ohf-daemon` on your `PATH`.)*
+
+### Step 2 — Build (or Download) `ohf-gui`
+If a prebuilt binary is not yet attached to GitHub Releases for your OS, compile `ohf-gui` once with the standard [Rust toolchain](https://rustup.rs/) (`rustup` / `cargo` 1.78+):
+
+```bash
+cd native
+cargo build --release -p ohf-gui
+```
+
+The standalone executable is written to:
+- **Linux / macOS:** `native/target/release/ohf-gui`
+- **Windows:** `native\target\release\ohf-gui.exe`
+
+*(You can copy that single binary anywhere you like, or run it right from the repo.)*
+
+### Step 3 — Launch `ohf-gui`
+```bash
+# From the repository root (auto-discovers .venv/bin/ohf-daemon):
+./native/target/release/ohf-gui
+```
+
+- **Auto-discovery order:** `ohf-gui` automatically looks for (1) your configured **Daemon Binary Override**, (2) a sibling `ohf-modemd`, (3) repo-local `.venv/bin/ohf-daemon` or `ohf-venv/bin/ohf-daemon`, (4) `ohf-modemd` / `ohf-daemon` on your `PATH`, and (5) `modem/ohf_daemon.py`.
+- **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
+  ```bash
+  ./native/target/release/ohf-gui                   # Default profile (client.toml)
+  ./native/target/release/ohf-gui --profile ic705   # Named profile (client_ic705.toml, Winlink off by default)
+  ```
+
+---
+
+## 2. First-Run Setup & Calibration (`Setup & Calibration` Tab)
+
+Before transmitting, verify your transceiver settings using Section 3 of the [Operator Setup Guide](08-operator-setup-guide.md) (**`USB-DATA`**, `2.8–3.0 kHz` filter, **NB / NR / COMP / ANF OFF**, **`AGC-SLOW`**, OS playback volume near **100%** with output power set at the rig, and rig **TOT = 3 min** enabled).
+
+On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and immediately scans your local audio and serial devices. Work top-to-bottom:
+
+![Setup and Calibration tab annotated walkthrough](images/gui_04_setup.png)
+
+### Step 1 — Station Identity & Daemon Mode
+- **Callsign (with optional `-SSID`):** Enter your FCC/amateur callsign, e.g. `NT7S` or `NT7S-1` (SSIDs `-0`..`-15` supported; `-0` is omitted automatically). This callsign is embedded in every L1 burst header and automatic § 97.119 ID.
+- **Maidenhead Grid:** 4-char (`CN85`) or 6-char (`CN85kc`) locator used in micro-beacons, CQ macros, and ADIF logs.
+- **Daemon Connection Mode:**
+  - **Managed Local (Auto-Start):** Recommended for desktop use. `ohf-gui` spawns and stops `ohf-daemon` automatically on ephemeral ports.
+  - **Remote Daemon (LAN / Pi):** Connect to an already-running `ohf-daemon` on another machine (`host`, API port `7350`, OHFT telemetry port `7351`).
+- **Daemon Binary Override (optional):** Leave blank unless `ohf-daemon` lives outside `.venv` and `PATH`.
+- **Mode Options:**
+  - **500 Hz Narrow Only (30m / ACDS):** Hard-locks transmit gears to `G0` + `N1`–`N3` (≤ 500 Hz OBW).
+  - **4-Slot 500 Hz RX:** Simultaneously decodes all four 500 Hz slots (`600 / 1150 / 1700 / 2250 Hz`) inside your 2.8 kHz passband. Leave **checked** unless you are on a very low-CPU machine.
+  - **Monitor All QSOs:** Forwards overheard `DGRAM` exchanges into the Rapid QSO feed and Heard List so you can follow POTA/SOTA activations and tail-end cleanly.
+
+### Step 2 — USB-DATA Audio Interfaces
+- Click **Refresh Devices** if you plugged your rig in after opening the app.
+- Use **Pick input...** and **Pick output...** to select your rig's USB Audio CODEC (e.g., `[6] USB Audio CODEC`), or type a unique substring like `USB Audio`.
+- **Digital TX Gain:** Start at **`0.50`**. Keep your OS playback slider near **100%** and adjust transmitter drive at the radio (`USB MOD` / `RF POWER`) so you don't crush codec dynamic range.
+
+### Step 3 — CAT & PTT Control
+Choose your PTT driver:
+- **FLRIG (XML-RPC):** Easiest if you already run `flrig` (`127.0.0.1:12345`) — gives both PTT and live dial frequency.
+- **Hamlib `rigctld`:** Connects to `rigctld` (`127.0.0.1:4532`) for 250+ transceivers.
+- **Icom CI-V Serial:** Pick your radio from **Detected...** (e.g., `/dev/ttyUSB0` or `COM3`), baud **`19200`**, and hex CI-V address (**`0x94`** IC-7300, **`0xA4`** IC-705, **`0x98`** IC-7610). *Important:* Set your Icom's **USB SEND** and **USB Keying** to **OFF** so opening the serial port never keys TX.
+- **Serial RTS / DTR:** Hardware pin keying for Digirig, SCU-17, Yaesu/Kenwood interfaces.
+- **VOX / SignaLink:** Audio-triggered PTT (no CAT frequency readout; use the frequency box or preset buttons in the Top HUD).
+
+### Start the Modem & Run Step 4 — Hardware Verification & Zero-ALC Calibration
+1. Click **Save & Start / Restart Modem** right below Step 3.
+2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1150 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
+3. Put your rig into a **dummy load** (or confirm the frequency is clear) and click **Test PTT (0.5 s)**. The rig should key for half a second and unkey cleanly, and a green notice will confirm `PTT test OK`.
+4. Click **Send G4 Calibration Burst** while watching your rig's ALC meter. Adjust your rig's **USB MOD** / **RF POWER** so ALC stays at **0 to barely tickling 1 bar**.
+
+### Where Files Are Stored
+| Platform | Config (`client.toml`) | Inbox, JSONL Logs & ADIF (`ohf_qso_log.adi`) |
+| :--- | :--- | :--- |
+| **Linux** | `~/.config/open-hf-2800/` | `~/.local/share/open-hf-2800/` |
+| **Windows** | `%APPDATA%\open-hf-2800\open-hf-2800\config\` | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\` |
+| **macOS** | `~/Library/Application Support/org.open-hf-2800.open-hf-2800/` | `~/Library/Application Support/org.open-hf-2800.open-hf-2800/` |
+
+*(Named profiles `--profile foo` use `client_foo.toml`, `inbox_foo/`, and `logs_foo/`.)*
+
+---
+
+## 3. Tour of the GUI Elements
+
+![open-hf-2800 Main Window overview with Top HUD, Spectrum/Waterfall, Constellation, and Chat & Files](images/gui_01_overview_chat_files.png)
+
+### Top HUD (Two Compact Status Rows)
+- **Row 1 — Station, Daemon & Frequency:**
+  - **Callsign pill** (plus a purple `[profile]` pill if launched with `--profile`).
+  - **Daemon pill:** Green `LOCAL :<api>/:<ohft>` or `REMOTE :<api>`, yellow `STARTING...`, red `ERROR` (hover for details), or `OFFLINE`, paired with **Start / Stop**.
+  - **Dial Frequency:** Live yellow CAT readout (`14.1150 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
+  - **Quick Trial Presets (`40m`, `30m N`, `20m`, `10m`):** Sets the logged/manual frequency to the suggested trial channels (`7.088`, `10.133`, `14.115`, `28.110 MHz`). *(Does not QSY your rig's VFO automatically—tune your rig to match.)*
+  - **`Logs` toggle (far right):** Opens a resizable bottom drawer showing live `ohf-daemon` trace lines for troubleshooting.
+- **Row 2 — Live RF & Link Telemetry:**
+  - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
+  - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
+  - **Active Link pill:** Shows `IDLE · G2 (1800 bps)` when idle, or `<PEER> · G4 (5400 bps)` with live ACM gear and PHY burst rate when connected.
+  - **`ID XXs` button:** Counts down to the next automatic **FCC § 97.119** 10-minute station ID; click anytime to transmit an explicit ID frame on demand.
+  - **`TX CHECK` badge:** Live transmitter-cleanliness self-check from peer EVM reports (hover for full details):
+    - Grey **`TX CHECK: --`**: No wide-gear peer reports yet.
+    - Amber **`TX UNCONF (-21.0 dB)`**: Reports received, none yet ≤ −26 dB EVM (normal on noisy/fading paths).
+    - Green **`TX CLEAN (-27.5 dB)`**: Peer measured ≤ −26 dB EVM — proves your transmitter splatter is well inside the 2.8 kHz Part 97 limit with margin.
+    - Red **`CHECK ALC (-16.0 dB)`**: 10+ reports all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
+
+### RF Instrument Deck (Drag the Horizontal Bar Below It to Resize)
+- **Spectrum Scope (top-left):**
+  - **Cyan trace:** Live smoothed RX audio spectrum (`0 – 3,600 Hz`, showing both the 2.8 kHz SSB passband and adjacent filter skirt roll-off).
+  - **Amber trace:** Decaying peak-hold (toggle with **Peak**, clear with **Clr**).
+  - **Passband / Slot Overlays:** Shaded `200 – 2,800 Hz` wide passband plus the four 500 Hz narrow slots **`S1` (600 Hz)**, **`S2` (1150 Hz)**, **`S3` (1700 Hz)**, and **`S4` (2250 Hz)**.
+  - Hover anywhere for a live **Hz crosshair**.
+- **GPU Ring-Buffer Waterfall (bottom-left):**
+  - Smoothly scrolls newest spectrum rows downward at your selected refresh rate (**`30 / 60 / 90 / 120 / 144 Hz`**, with actual measured `(fps)` displayed right beside it).
+  - **Click anywhere on the spectrum or waterfall** to snap your active TX/RX slot to **`S1`–`S4`** (narrow) or **`1500 Hz`** (wide).
+  - **Floating Callsign Tags:** Decoded bursts and micro-beacons stamp a green pill (`NT7S-2 G2 +22dB`) directly onto the waterfall that scrolls down in lockstep with the signal.
+  - **Controls strip:** `FPS` selector, **`Ref` (dB)** ceiling, **`Span` (dB)** dynamic range, **`Colormap`** (`Classic SDR`, `Viridis`, `Inferno`, `Amber Mono`), **`Peak`** toggle, and **`Clr`**.
+- **Constellation Scope (top-right):**
+  - Plots the equalized I/Q symbol cloud from the most recent decoded burst along with Gear (`G0`–`G7` / `N1`–`N3`), **SNR**, **EVM**, and carrier frequency. Tight dots mean a clean linear link; smeared or compressed outer rings indicate noise, QSB, or transmitter overdrive.
+- **RX & TX Audio Level Meters (bottom-right):**
+  - Shows short-window RMS bar + amber Peak tick in dBFS. Keep idle RX band noise roughly between **−60 and −25 dBFS** so strong signals never hit `0 dBFS` (the **`RX`** label turns red if ADC clipping occurs).
+
+---
+
+## 4. Section-by-Section Guide
+
+### Tab 1 — `Chat & Files` (1-to-1 Reliable ARQ Sessions & General CQ)
+Built for full keyboard-to-keyboard conversations and resumable file transfers over a single connected L2 session:
+- **Top Session Bar:**
+  - **`IDLE` / `CONNECTED` pill** + **`Peer:`** field (automatically fills and locks when another station connects to you, and clears automatically when the link disconnects).
+  - **`Heard...` dropdown:** Quick-pick any recently heard callsign.
+  - **Initial Gear dropdown (`G0`–`G7`, `N1`–`N3`):** Starting gear for `CONNECT` or `Send CQ` (once connected, ACM automatically climbs up to `G7` or drops down to `G0` as SNR changes).
+  - **`Connect` / `Disconnect` button:** Opens a 1-RTT L2 link or gracefully closes the session (sending an automatic § 97.119 EOT ID).
+  - **`CQ` box + `Send CQ` button:** Transmits a single-shot FEC-protected `CQ` datagram on the active slot (`Stream #0`, zero ARQ turnaround).
+- **Left Pane — Interactive Chat (`URGENT` Stream `#1`):**
+  - Full 8-bit clean **UTF-8 & emoji** support.
+  - Press **Enter** or click **Send** to transmit. Because chat uses `URGENT` Stream `#1`, your typed messages immediately preempt any background file transfer mid-stream!
+- **Right Pane — Resumable Files & Inbox (`Stream #2`):**
+  - **`📁 Choose & Send File...`:** Opens your OS file picker without freezing the waterfall, packs the file with a CBOR metadata header + SHA-256 hash, and queues it over `DATA_BURST` reliable transfer.
+  - **Paste path / Drag-and-drop:** You can also paste a path (`file://` prefixes stripped automatically) or drop a file directly onto the window (on X11, Windows, and macOS; on Wayland/Hyprland use **Choose & Send File...**).
+  - **Always-On Auto-Inbox:** Incoming files save automatically without any action by the receiver, verify **`SHA-256 PASS`**, and automatically resume (`STREAM_RESUME`) if propagation drops and you reconnect.
+  - **Opening Received Files:** **Double-click** anywhere on a completed transfer card (or click its **`Open`** button) to open the file in your system default app, or click **`Open Inbox`** at the top right to browse your inbox folder.
+
+### Tab 2 — `Rapid QSO (4-Slot)` (Zero-Handshake POTA / SOTA / Contest & Beacons)
+Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-beacons without session overhead or FT8's 15-second clock grid:
+
+![Rapid QSO 4-Slot tab annotated walkthrough](images/gui_02_rapid_qso.png)
+
+- **Slot & Beacon Bar:** Click **`S1 (600 Hz)`**, **`S2 (1150 Hz)`**, **`S3 (1700 Hz)`**, **`S4 (2250 Hz)`**, or **`Wide (1500 Hz)`** (synced with clicks on the waterfall), or click **`Send Micro-Beacon`** to transmit an L1 header-only beacon carrying your callsign+SSID, 4/6-char grid, TX power, and capability flags (**0.45 s** in Wide `G1`, **3.14 s** in 500 Hz Narrow `G0`).
+- **QSO Macro & Logging Bar:**
+  - Fields: **`Work:`** (target callsign), **`Grid:`**, **`S:`** (sent SNR report), **`R:`** (received SNR report), **`Note:`** (e.g., `POTA US-1234`).
+  - One-click macros: **`CQ`** (`CQ POTA DE <YOU> <GRID>`), **`Reply`** (`<THEM> DE <YOU> <S> <GRID>`), **`RRR 73`**, plus a free-text **`Send QSO Burst`** box.
+  - **`Log ADIF`:** Appends a standard **ADIF 3.1.4** record (`MODE=DATA`, `SUBMODE=OHF2800` or `OHF500`, `FREQ`, `BAND`, `RST_SENT/RCVD`, `GRIDSQUARE`, `COMMENT`) to `ohf_qso_log.adi`.
+- **Heard Stations (left table):**
+  - Lists every station decoded from CQs, QSOs, micro-beacons, or data frames with Slot, Gear, SNR, Grid, and Age.
+  - **Single-click** highlights a row.
+  - **Double-click** any row to automatically populate **`Work:`**, **`Grid:`**, **`S:`**, snap the waterfall to that station's **Slot**, *and* pre-fill **`Peer:`** in the Chat & Files tab!
+- **Live 4-Slot Activity (right feed):**
+  - Real-time stream of all overheard QSOs and beacons across all four 500 Hz slots and Wide mode. **Double-click** any `SRC -> DST` callsign here to populate `Work:` and `Peer:` too.
+
+### Tab 3 — `Winlink / Pat` (VARA-HF Compatible P2P Bridge)
+
+![Winlink and Pat Bridge tab annotated walkthrough](images/gui_03_winlink.png)
+
+- Toggle **Enable VARA-HF compatible TCP TNC Shim** (applies on daemon restart; ports `127.0.0.1:8300` control / `8301` data).
+- Displays live Pat client connection state and in-flight B2F buffer bytes, plus a ready-to-copy `varahf` JSON snippet for `pat configure`.
+- While Pat transfers P2P email or EmComm forms, you can watch the entire session live on `ohf-gui`'s waterfall, constellation, and `TX CHECK` HUD!
+
+---
+
+## 5. How to Make QSOs (Step-by-Step Playbooks)
+
+### Playbook A — Calling CQ & Running a 1-to-1 Chat + File QSO (Wide 2.8 kHz)
+1. Tune your rig (`USB-DATA`, 2.8–3.0 kHz filter) to an open trial frequency (e.g., `14.115 MHz` or `7.088 MHz`). Confirm the RF pill reads **`RX`** (clear).
+2. In **`Chat & Files`**, check that the active slot is **Wide (`1500 Hz`)** and initial gear is **`G2`** (good balance of speed and sensitivity; use `G1` on noisy bands).
+3. Edit the CQ box if desired (e.g., `CQ CQ OPEN-HF-2800 CN85`) and click **`Send CQ`**.
+4. When another station answers with `CONNECT`, your window automatically switches to **`CONNECTED`**, populates and locks **`Peer:`** with their callsign, and prints `Link state -> CONNECTED`.
+5. Type in the chat box and press **Enter** to chat—ACM automatically climbs to `G4`/`G6`/`G7` if SNR supports it.
+6. To send a photo, weather chart, or text file during the QSO, click **`📁 Choose & Send File...`**. Keep chatting while it transfers—your chat lines preempt the file chunks automatically!
+7. When finished, click **`Disconnect`**. Both stations cleanly return to **`IDLE`**, clear `Peer:`, and satisfy § 97.119 EOT identification automatically.
+
+### Playbook B — Answering a CQ (Search & Pounce Connected QSO)
+1. Watch the waterfall for a floating green callsign tag or check **`Heard Stations`** in **`Rapid QSO`** (or the **`Heard...`** dropdown in **`Chat & Files`**).
+2. **Double-click** their callsign in **Heard Stations** (or pick them from **`Heard...`**) to fill **`Peer:`**.
+3. Switch to **`Chat & Files`** (if not already there) and click **`Connect`**.
+4. Once the badge turns green **`CONNECTED`**, type your greeting and press **Enter**.
+
+### Playbook C — Fast POTA / SOTA / Contest QSOs on the 4×500 Hz Slots (Zero Handshake)
+Four narrowband QSOs can share a single 2.8 kHz SSB passband simultaneously without interfering:
+1. Open the **`Rapid QSO (4-Slot)`** tab.
+2. **If activating / calling CQ:**
+   - Click an open 500 Hz slot (`S1 600`..`S4 2250 Hz`) either on the waterfall or the slot bar.
+   - Optionally click **`Send Micro-Beacon`** (3.14 s `G0` burst with your grid & power) so weak-signal hunters spot you.
+   - Click **`CQ`** to send a fast `N2` (480 bps) CQ burst on that slot.
+   - When a hunter replies, **double-click** their callsign in **Heard Stations** or the **Live 4-Slot Activity** feed → `Work:`, `Grid:`, `S:`, and their exact slot auto-fill.
+   - Click **`Reply`**, wait for their report, enter their received report in **`R:`**, click **`RRR 73`**, and click **`Log ADIF`**.
+3. **If hunting (S&P):**
+   - Leave your VFO parked on the calling frequency—all 4 slots (`S1`–`S4`) decode simultaneously!
+   - Spot an activator in **Heard Stations** or the activity feed and **double-click** them (your TX slot snaps to their exact 500 Hz channel automatically).
+   - Click **`Reply`** when their burst ends, finish with **`RRR 73`**, and click **`Log ADIF`**.
+
+### Playbook D — Peer-to-Peer Winlink Email with Pat
+1. In `ohf-gui`, open the **`Winlink / Pat`** tab and ensure the TNC Shim is enabled (`127.0.0.1:8300` / `:8301`).
+2. Configure Pat (`pat configure`) using the snippet shown in the tab (keep `"ptt_ctrl": false` so `ohf-daemon` owns PTT; use `"bandwidth": 2750` for Wide or `"bandwidth": 500` for 30 m / narrowband).
+3. On the listening station, run `pat http` (auto-arms `LISTEN ON`).
+4. On the sending station, compose a **P2P Only** message in Pat and connect via `VARA HF` → target callsign (`P2P`). Watch the live signal, constellation, and gear climb right inside `ohf-gui`!
+
+### Playbook E — Two-Rig Dummy-Load Bench Test on One PC
+You can test every feature end-to-end on your bench with two transceivers connected to the same computer:
+1. Put both rigs on **dummy loads**, low power, same `USB-DATA` frequency (e.g., `14.115 MHz`).
+2. Launch two independent GUI profiles:
+   ```bash
+   ./native/target/release/ohf-gui &                 # Window 1: e.g. NT7S-1 on IC-7300 (CI-V 0x94)
+   ./native/target/release/ohf-gui --profile ic705 & # Window 2: e.g. NT7S-2 on IC-705  (CI-V 0xA4)
+   ```
+3. Configure each window's callsign+SSID, USB audio codec, and CI-V port in **Setup & Calibration**, click **Save & Start / Restart Modem** in both, verify **Test PTT**, and run live RF chat, file transfers, micro-beacons, and 4-slot QSOs side-by-side!
+
+---
+
+## 6. Quick Troubleshooting
+
+| Symptom | Likely Cause & Fix |
+| :--- | :--- |
+| **Audio devices list is empty on first run** | Confirm `ohf-daemon` is installed in `.venv` (or on `PATH`) and `sounddevice` is installed, then click **Refresh Devices** in Setup. |
+| **Test PTT doesn't key the rig** | Click **Save & Start / Restart Modem** *above* Step 4 first so your CAT/PTT settings are active. For Icom CI-V, double-check baud (`19200`), hex address (`0x94` IC-7300 / `0xA4` IC-705), Linux serial permissions (`uucp`/`dialout` group), and `USB SEND = OFF`. |
+| **Transmit holds off with `BUSY` in local noise** | Enable **`Override BUSY`** in the Top HUD (attended mode only) after listening to confirm the frequency is clear. |
+| **Constellation looks smeared or `TX CHECK` warns `CHECK ALC`** | Check rig filter width (2.8–3.0 kHz), confirm NB/NR/COMP are **OFF**, set **AGC-SLOW**, keep OS playback near 100%, and reduce rig USB MOD / RF POWER until ALC is 0–1 bar. |
+| **Drag-and-drop doesn't work on Linux Wayland/Hyprland** | Upstream `winit 0.30` Wayland doesn't wire file drops yet—use **`📁 Choose & Send File...`** (uses native `xdg-desktop-portal`). |
+| **Need detailed diagnostics for a bug report** | Toggle **`Logs`** in the top-right corner, and attach your UTC `.jsonl` session log from `~/.local/share/open-hf-2800/logs/` (plus any `failed_bursts/*.wav` if captured). |

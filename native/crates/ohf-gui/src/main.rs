@@ -1,9 +1,11 @@
 //! `ohf-gui` — High-refresh-rate (60-144+ Hz) native `egui`/`wgpu` operator client for `open-hf-2800`.
 
+mod demo_seed;
 mod rf_deck;
 mod ui;
 mod waterfall_gpu;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -12,24 +14,39 @@ use ohf_app::{AppController, ClientConfig};
 use crate::ui::OhfGuiApp;
 use crate::waterfall_gpu::WaterfallGpuResources;
 
-fn parse_profile_arg() -> Option<String> {
+struct CliArgs {
+    profile: Option<String>,
+    capture_docs: Option<PathBuf>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut profile = None;
+    let mut capture_docs = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--profile" || arg == "-p" {
-            return args.next().filter(|s| !s.trim().is_empty());
-        }
-        if let Some(rest) = arg.strip_prefix("--profile=") {
+            profile = args.next().filter(|s| !s.trim().is_empty());
+        } else if let Some(rest) = arg.strip_prefix("--profile=") {
             if !rest.trim().is_empty() {
-                return Some(rest.trim().to_owned());
+                profile = Some(rest.trim().to_owned());
+            }
+        } else if arg == "--capture-docs" {
+            capture_docs = args.next().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--capture-docs=") {
+            if !rest.trim().is_empty() {
+                capture_docs = Some(PathBuf::from(rest.trim()));
             }
         }
     }
-    None
+    CliArgs {
+        profile,
+        capture_docs,
+    }
 }
 
 fn main() -> eframe::Result<()> {
-    let profile = parse_profile_arg();
-    let title = match &profile {
+    let cli = parse_cli_args();
+    let title = match &cli.profile {
         Some(p) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
         None => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
     };
@@ -62,9 +79,16 @@ fn main() -> eframe::Result<()> {
             let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 egui_ctx.request_repaint();
             });
-            let cfg = ClientConfig::load_profile(profile.as_deref());
-            let ctrl = Arc::new(AppController::with_profile(cfg, profile, wake_ui));
-            Ok(Box::new(OhfGuiApp::new(ctrl)))
+            let cfg = if cli.capture_docs.is_some() {
+                ClientConfig::default()
+            } else {
+                ClientConfig::load_profile(cli.profile.as_deref())
+            };
+            let ctrl = Arc::new(AppController::with_profile(cfg, cli.profile, wake_ui));
+            if cli.capture_docs.is_some() {
+                demo_seed::seed_demo_state(&mut ctrl.state.lock().unwrap());
+            }
+            Ok(Box::new(OhfGuiApp::new(ctrl, cli.capture_docs)))
         }),
     )
 }

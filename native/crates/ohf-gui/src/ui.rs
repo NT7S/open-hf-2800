@@ -23,6 +23,10 @@ pub enum ActiveTab {
 pub struct OhfGuiApp {
     ctrl: Arc<AppController>,
     tab: ActiveTab,
+    capture_dir: Option<PathBuf>,
+    capture_step: usize,
+    capture_wait_frames: usize,
+    capture_requested: bool,
     // Chat & Files form state
     connect_peer_input: String,
     was_connected: bool,
@@ -45,7 +49,8 @@ pub struct OhfGuiApp {
 }
 
 impl OhfGuiApp {
-    pub fn new(ctrl: Arc<AppController>) -> Self {
+    pub fn new(ctrl: Arc<AppController>, capture_dir: Option<PathBuf>) -> Self {
+        let is_capture = capture_dir.is_some();
         let (first_run, freq_mhz, grid) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -56,34 +61,40 @@ impl OhfGuiApp {
         };
         let app = Self {
             ctrl,
-            tab: if first_run {
+            tab: if first_run && !is_capture {
                 ActiveTab::Setup
             } else {
                 ActiveTab::ChatFiles
             },
-            connect_peer_input: String::new(),
-            was_connected: false,
+            capture_dir,
+            capture_step: 0,
+            capture_wait_frames: 4,
+            capture_requested: false,
+            connect_peer_input: if is_capture { "W7AW".into() } else { String::new() },
+            was_connected: is_capture,
             connect_gear: "G2".into(),
             chat_input: String::new(),
             cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
             file_path_input: String::new(),
-            qso_call: String::new(),
-            qso_grid: String::new(),
-            qso_rst_sent: "+10".into(),
-            qso_rst_rcvd: "+10".into(),
-            qso_comment: String::new(),
+            qso_call: if is_capture { "K7POTA".into() } else { String::new() },
+            qso_grid: if is_capture { "CN85".into() } else { String::new() },
+            qso_rst_sent: if is_capture { "+14".into() } else { "+10".into() },
+            qso_rst_rcvd: if is_capture { "+12".into() } else { "+10".into() },
+            qso_comment: if is_capture { "POTA US-3182".into() } else { String::new() },
             qso_custom_msg: String::new(),
-            selected_heard: None,
+            selected_heard: if is_capture { Some("K7POTA".into()) } else { None },
             freq_mhz_input: freq_mhz,
             show_logs_drawer: false,
             deck_height: 270.0,
         };
-        // Always populate local audio & serial device lists immediately on startup,
-        // and auto-start/connect if setup already completed.
-        app.ctrl.refresh_devices();
-        if !first_run {
-            let c = Arc::clone(&app.ctrl);
-            std::thread::spawn(move || c.start_or_connect());
+        if !is_capture {
+            // Always populate local audio & serial device lists immediately on startup,
+            // and auto-start/connect if setup already completed.
+            app.ctrl.refresh_devices();
+            if !first_run {
+                let c = Arc::clone(&app.ctrl);
+                std::thread::spawn(move || c.start_or_connect());
+            }
         }
         app
     }
@@ -1326,6 +1337,61 @@ impl OhfGuiApp {
 
 impl eframe::App for OhfGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Automated docs screenshot capture state machine (`--capture-docs <dir>`)
+        if let Some(dir) = self.capture_dir.clone() {
+            const STEPS: [(ActiveTab, &str); 4] = [
+                (ActiveTab::ChatFiles, "01_chat_files"),
+                (ActiveTab::RapidQso, "02_rapid_qso"),
+                (ActiveTab::Winlink, "03_winlink"),
+                (ActiveTab::Setup, "04_setup"),
+            ];
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|ev| {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        Some(Arc::clone(image))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(img) = shot {
+                if self.capture_step < STEPS.len() {
+                    let name = STEPS[self.capture_step].1;
+                    let _ = std::fs::create_dir_all(&dir);
+                    let w = img.width();
+                    let h = img.height();
+                    let mut rgb = Vec::with_capacity(w * h * 3);
+                    for px in &img.pixels {
+                        rgb.push(px.r());
+                        rgb.push(px.g());
+                        rgb.push(px.b());
+                    }
+                    let hdr = format!("P6\n{w} {h}\n255\n");
+                    let mut ppm = Vec::with_capacity(hdr.len() + rgb.len());
+                    ppm.extend_from_slice(hdr.as_bytes());
+                    ppm.extend_from_slice(&rgb);
+                    let _ = std::fs::write(dir.join(format!("{name}.ppm")), ppm);
+                    self.capture_step += 1;
+                    self.capture_requested = false;
+                    self.capture_wait_frames = 3;
+                }
+            }
+            if self.capture_step >= STEPS.len() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.tab = STEPS[self.capture_step].0;
+                if self.capture_wait_frames > 0 {
+                    self.capture_wait_frames -= 1;
+                } else if !self.capture_requested {
+                    self.capture_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                }
+                ctx.request_repaint();
+            }
+        }
+
         // Handle OS drag-and-drop files onto the window -> send via Stream #2!
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {

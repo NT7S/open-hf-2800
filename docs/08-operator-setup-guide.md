@@ -50,6 +50,29 @@ Verify the install by listing your audio devices:
 ohf-daemon --list-audio
 ```
 
+### Installing & Launching the Native Desktop GUI (`ohf-gui`) — Recommended for Most Operators
+
+If you prefer a full desktop interface with a live **30–144 Hz GPU waterfall**, spectrum scope, constellation, point-and-click audio/CAT setup wizard, Chat & Resumable Files, 4-Slot Rapid QSO, and Winlink bridge (no terminal flags needed), build and launch the native Rust GUI:
+
+```bash
+# Requires Rust / Cargo 1.78+ (https://rustup.rs/)
+git clone https://github.com/NT7S/open-hf-2800.git
+cd open-hf-2800
+python -m venv .venv
+# Activate venv, then:
+pip install -e .
+
+cd native && cargo build --release -p ohf-gui && cd ..
+
+# Launch GUI (auto-discovers .venv/bin/ohf-daemon and opens the Setup & Calibration wizard):
+./native/target/release/ohf-gui          # Windows: .\native\target\release\ohf-gui.exe
+
+# Optional independent second-rig profile:
+./native/target/release/ohf-gui --profile ic705
+```
+
+See the dedicated **[Desktop GUI Operator Guide](16-gui-operator-guide.md)** for full GUI configuration, UI tour, and step-by-step QSO playbooks. Sections 4–5 below cover manual CLI daemon flags and terminal clients (`ohf-chat`, `ohf-file`, `ohf-qso`) for headless / SSH / Raspberry Pi setups.
+
 ---
 
 ## 3. Transceiver Settings Checklist (Do This First!)
