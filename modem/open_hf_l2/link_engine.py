@@ -48,6 +48,7 @@ from .regulatory import (
 )
 from .rig_io import BaseRigBackend, RxBurstPacket
 from .telemetry import FieldTrialLogger
+from .tx_quality import TxQualityMonitor
 
 
 @dataclass
@@ -292,7 +293,8 @@ class OpenHFLinkEngine:
         self._pending_control_tx: list[tuple[L2Frame, str, float]] = []
         self._pending_dgrams_tx: list[PendingDatagram] = []
         self._pending_beacons_tx: list[PendingBeacon] = []
-        self._recent_ack_req_dgrams: dict[int, float] = {}  # seq -> tx_mono
+        self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
+        self.tx_quality = TxQualityMonitor()
         self._rx_dgram_dedup: dict[tuple[str, int], float] = {}  # (src, seq) -> rx_mono
         self._heard: dict[str, HeardStation] = {}
 
@@ -684,7 +686,7 @@ class OpenHFLinkEngine:
             ready_at = time.monotonic() + max(0.0, float(backoff_ms)) / 1000.0
             self._pending_dgrams_tx.append(PendingDatagram(frame=frame, gear_id=g, rv=use_rv, carrier_hz=c_hz, ready_at=ready_at))
             if ack_req:
-                self._recent_ack_req_dgrams[use_seq] = time.monotonic()
+                self._recent_ack_req_dgrams[use_seq] = (time.monotonic(), g)
             return use_seq
 
     def cancel_pending_dgrams(self) -> int:
@@ -794,6 +796,17 @@ class OpenHFLinkEngine:
             )
             self._pending_control_tx.append((frame, self.control_gear, self.session_carrier_hz))
 
+    def _record_tx_quality(self, peer_evm: float | None, gear_id: str, peer: str) -> None:
+        """Feed a peer's EVM report on our burst to the transmitter check; log and trace the first confirmation."""
+        if self.tx_quality.record(peer_evm, gear_id, peer):
+            st = self.tx_quality.status()
+            self._trace(
+                f"[TX-CHECK] Transmitter confirmed clean: {peer} measured {st['best_evm_db']} dB EVM on {gear_id} "
+                "(splatter about -31.5 dBc or better)"
+            )
+            if self.logger is not None:
+                self.logger.log_event("tx_check_confirmed", peer=peer, gear=gear_id, evm_db=st["best_evm_db"])
+
     def get_status(self) -> dict[str, Any]:
         dial_hz = self.backend.get_dial_freq_hz()
         with self._lock:
@@ -821,6 +834,7 @@ class OpenHFLinkEngine:
                 "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
                 "rx_snr_db": round(self.last_rx_snr_db, 2) if self.last_rx_snr_db is not None else None,
                 "rx_evm_db": round(self.last_rx_evm_db, 2) if self.last_rx_evm_db is not None else None,
+                "tx_check": self.tx_quality.status(),
                 "rx_cfo_hz": round(self.last_rx_cfo_hz, 2),
                 "hum_freq_hz": round(self.last_hum_freq_hz, 2),
                 "delay_spread_ms": round(self.last_delay_spread_ms, 3),
@@ -2544,6 +2558,7 @@ class OpenHFLinkEngine:
             peer_evm = frame.meta.get("evm")
             rec_gear = frame.meta.get("rec_gear")
             dgram_ack_evt: dict[str, Any] | None = None
+            tx_check_gear: str | None = None
             with self._lock:
                 inf = self._in_flight
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
@@ -2568,6 +2583,7 @@ class OpenHFLinkEngine:
                             if st is not None:
                                 st.tx_acked_offset = max(st.tx_acked_offset, inf.frame.stream_offset + inf.raw_payload_len)
                         self._in_flight = None
+                        tx_check_gear = inf.gear_id
                         self.acm.update_from_feedback(
                             rx_snr_db=peer_snr,
                             rx_evm_db=peer_evm,
@@ -2594,6 +2610,7 @@ class OpenHFLinkEngine:
                         if missing:
                             self._retry_subframes[0:0] = missing
                         self._in_flight = None
+                        tx_check_gear = inf.gear_id
                         self._trace(
                             f"[L2] Partial SACK seq={ack_seq}: {acked_n}/{sub_count} subframes ACKed, "
                             f"retrying {len(missing)} selectively"
@@ -2615,7 +2632,9 @@ class OpenHFLinkEngine:
                             self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=inf.rv)
                 elif ack_seq in self._recent_ack_req_dgrams:
                     # Stateless 1-shot DGRAM ACK (e.g. from an APRS iGate or QSO peer)!
-                    self._recent_ack_req_dgrams.pop(ack_seq, None)
+                    _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
+                    if ok:
+                        tx_check_gear = dgram_gear
                     dgram_ack_evt = {
                         "src": frame.src.format(),
                         "ack_seq": ack_seq,
@@ -2624,6 +2643,8 @@ class OpenHFLinkEngine:
                         "evm_db": peer_evm,
                         "rec_gear": rec_gear,
                     }
+            if tx_check_gear is not None:
+                self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
                 self.on_dgram_ack(dgram_ack_evt)
             if self.on_status_update is not None:

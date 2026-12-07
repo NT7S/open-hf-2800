@@ -16,7 +16,7 @@ This document captures the US Amateur Radio Service (47 CFR Part 97) rules gover
   - **Outside § 97.221(b) subbands (§ 97.221(c)(2)):** Automatically controlled stations may transmit **only when responding to interrogation** and are capped at **500 Hz bandwidth**.
 - **Unattended HF Beacons Rule:** **47 CFR § 97.203(d)**.
   - Automatically controlled HF beacons are authorized **only in `28.200–28.300 MHz`** (10m, ≤ 100 W PEP under § 97.203(c)). On all other HF bands, periodic beaconing must operate under local control.
-- **Design response:** `open-hf-2800` includes an integrated **472 Hz narrow ladder (`G0`, `N1`–`N3`)**, a hard-locked `--narrow-only` ceiling that clients cannot override, and an explicit `--unattended` enforcement mode that checks live CAT dial frequency, blocks unknown-frequency transmissions, enforces § 97.221(b)/(c)(2) and § 97.203(d), and gates transmission on a mode-independent channel-busy detector (§ 97.101(d)).
+- **Design response:** `open-hf-2800` includes an integrated **500 Hz narrow ladder (`G0`, `N1`–`N3`; measured 26 dB bandwidth about 440 Hz)**, a hard-locked `--narrow-only` ceiling that clients cannot override, and an explicit `--unattended` enforcement mode that checks live CAT dial frequency, blocks unknown-frequency transmissions, enforces § 97.221(b)/(c)(2) and § 97.203(d), and gates transmission on a mode-independent channel-busy detector (§ 97.101(d)).
 
 ## 2a. Emission-Type Subband Separation (Data vs. Phone vs. Image)
 
@@ -32,11 +32,12 @@ This document captures the US Amateur Radio Service (47 CFR Part 97) rules gover
 
 ## 4. Spectral Purity & Good Amateur Practice
 
-- **Rules:** **47 CFR § 97.307(a)** and **§ 97.307(d)**.
+- **Rules:** **47 CFR § 97.3(a)(8)**, **§ 97.307(a)**, **§ 97.307(b)** and **§ 97.307(d)**.
 - **Requirements:**
   - Occupy no more bandwidth than necessary for the information rate and emission type (§ 97.307(a)).
-  - Spurious emissions on HF (<30 MHz) must be at least **−43 dB** below mean fundamental power (§ 97.307(d)).
-- **Design response:** Tight Root-Raised-Cosine pulse shaping (α ≈ 0.15) paired with low-PAPR single-carrier APSK minimizes Class AB PA IMD3 spectral regrowth outside the 2.8 kHz mask, and the adaptive gearbox narrows bandwidth automatically under very weak SNR.
+  - Emissions just outside the necessary bandwidth (splatter) must not cause splatter or key-click interference (§ 97.307(b)), and the 26 dB bandwidth that § 97.3(a)(8) defines must stay within 2.8 kHz.
+  - Spurious emissions on HF (<30 MHz) must be at least **−43 dB** below mean fundamental power (§ 97.307(d)). Under 47 CFR 2.1(c) and ITU-R SM.1539, adjacent-channel splatter is *out-of-band* emission, not spurious; the spurious domain on HF starts about 10 kHz from the signal's centre.
+- **Design response:** Tight Root-Raised-Cosine pulse shaping (α ≈ 0.15) paired with low-PAPR single-carrier APSK minimizes Class AB PA IMD3 spectral regrowth outside the 2.8 kHz mask, and the adaptive gearbox narrows bandwidth automatically under very weak SNR. Because the transmitter's distortion, not the waveform, decides whether the 26 dB bandwidth stays under 2.8 kHz, the modem confirms each station's transmitter from the EVM its peers report. The full account (rules quoted, bench method and results, the self-check, and open items) is [14-part97-spectrum-compliance.md](14-part97-spectrum-compliance.md).
 
 ## 5. Station Identification
 

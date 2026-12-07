@@ -11,7 +11,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | Phase | Scope | Status | Primary Artifacts |
 | :--- | :--- | :---: | :--- |
 | **Phase 0** | Regulatory envelope, architecture, rationale, primers & interactive browser sandbox | **Done** | `docs/01`–`06`, `sandbox/hf_modulation_sandbox.html` |
-| **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration, Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
+| **Phase 1A** | Core Python/NumPy sim: `UW-SC-FDE` (APSK + Turbo-FDE) vs. `W-OFDM` (QAM), Rapp PA −43 dBc calibration (design target, stricter than the rule), Watterson + Middleton Class A QRN | **Done** | `sim/open_hf_sim/`, `sim/results/` |
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
 | **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
 | **Phase 3** | Live on-air prototype: cross-platform audio/PTT daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS), Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API, Profile 1 & Operator Guide | **Live Two-Rig RF Verified (IC-7300 ↔ IC-705 G6 9 kbps)** | `pyproject.toml`, `modem/`, `docs/08-operator-setup-guide.md` |
@@ -34,7 +34,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 
 #### Phase 1A — Baseline `UW-SC-FDE` vs. `W-OFDM` *(Done)*
 - [x] Modular pure-Python/NumPy package (`sim/open_hf_sim/`) with unit & physics test suite (`sim/tests/test_suite.py`).
-- [x] Exact Rapp SSPA backoff calibration (`pa.py`) enforcing $\le -43.2\text{ dBc}$ ACPR and $<2.8\text{ kHz}$ OBW ($<500\text{ Hz}$ for narrow `G0`) under 100 W PEP for Tier 1 Class AB vs. Tier 2 DPD.
+- [x] Exact Rapp SSPA backoff calibration (`pa.py`) enforcing a $\le -43.2\text{ dBc}$ ACPR design target and $<2.8\text{ kHz}$ OBW in simulation ($<500\text{ Hz}$ for narrow `G0`) under 100 W PEP for Tier 1 Class AB vs. Tier 2 DPD.
 - [x] ITU-R F.1487 Watterson channels (`awgn`, `quiet`, `moderate`, `disturbed`, `nvis`) + Middleton Class A QRN + pre-FFT blanking.
 - [x] Real $N=576$ dual-diagonal QC-LDPC ($R=1/3..5/6$) + blind UW LMMSE CIR estimation + 3-pass Iterative Turbo-FDE vs. Wiener-interpolated `W-OFDM`.
 - [x] Full 12-scenario sweep on `random` (`run_on_random.sh`) confirming:
@@ -47,7 +47,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [x] **Kurtosis-Gated Adaptive Pre-FFT Blanker (`blanker.py`):** Measures complex excess kurtosis ($\kappa_{\text{ex}} \ge 2.5$ gate) to engage impulse soft-clipping only when heavy-tailed QRN is present — preserving +10 to +14 dB QRN recovery while eliminating high-SNR peak clipping (`5,325` vs. `5,400 bps` at +30 dB).
 - [x] **Full `Zak-OTFS` Delay-Doppler Receiver (`waveforms/otfs.py`):** 2,400 baud RRC front-end, 64×9 Delay-Doppler grid (576 data symbols), 25 Hz Zadoff-Chu pilot strips with non-periodic Catmull-Rom cubic time-varying CIR interpolation, and full-frame matrix-free CG-LMMSE equalization.
 - [x] **High-Doppler Crossover Benchmark:** Added Severe Auroral (`auroral`: 4.0 ms, 6.0 Hz Doppler) alongside Disturbed NVIS (4.0 ms, 3.0 Hz) on `random` (2,193 cells, 125.3 s). Quantified the exact crossover: `UW-SC-FDE` dominates up to ~1–2 Hz Doppler (`6,712` vs. `4,300 bps` on Moderate Tier 2), `Zak-OTFS` overtakes at +26 dB on 3 Hz NVIS (`4,300` vs. `3,600 bps`), and `Zak-OTFS` delivers **2.3×** higher throughput on 6 Hz Severe Auroral (`4,133` vs. `1,800 bps` ceiling).
-- [x] **`2×2 Dual-Pol HF MIMO` (`waveforms/mimo_sc_fde.py`):** Tier 2 SDR dual-polarization (50 W + 50 W = 100 W total station PEP, orthogonal 40-sym ZC UWs, vectorized 2×2 MMSE/Turbo-FDE, Kronecker $\rho=0.25$) reaching **16,208 bps** on AWGN, **6,875 bps** on Quiet, and **7,936 bps** on Moderate inside the exact 2.8 kHz / −43 dBc mask.
+- [x] **`2×2 Dual-Pol HF MIMO` (`waveforms/mimo_sc_fde.py`):** Tier 2 SDR dual-polarization (50 W + 50 W = 100 W total station PEP, orthogonal 40-sym ZC UWs, vectorized 2×2 MMSE/Turbo-FDE, Kronecker $\rho=0.25$) reaching **16,208 bps** on AWGN, **6,875 bps** on Quiet, and **7,936 bps** on Moderate inside the simulated 2.8 kHz / −43 dBc design mask.
 - [x] **Exit criteria:** Full 14-scenario sweep completed on `random`, Figs 1–6 rendered and verified, all Phase 1A + 1B unit/physics tests passing.
 
 ---
@@ -61,7 +61,11 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
   - Transmitted `G0` (100 bps Narrow), `G2` (1,800 bps QPSK), `G4` (5,400 bps 16-APSK), `G6` (9,000 bps 64-APSK), and **`G7` (10,500 bps uncompressed 128-APSK $R=5/6$)** via CI-V (`bench/ic7300_tx.py`) at 40% PipeWire drive (zero ALC).
   - Uncovered and solved real shack **120 Hz linear-PSU hum (`4.7°` PM + `1.1%` AM at −27 dBc)** via an F-test-gated blind UW-only harmonic canceller (`modem.py`), unlocking **`G7` 18/18 LDPC / 1,050 B bit-exact (`CRC-32 PASS`, −23.0 dB EVM, +26.3 dB EstSNR)**.
 - [ ] **Wideband RF IMD3 / ACPR Skirt Verification (Required Pre-Beta Gate — Before Wider On-Air Use):**
-  - Measure real out-of-band IMD3 / ACPR skirts outside 2.8 kHz (out to ±10 kHz) on a dummy-load tap across 15–35 W average on a 100 W Class AB rig vs. Hermes-Lite 2 DPD to empirically validate the −43 dBc clean-power limit (~18–22 W Class AB / ~35–44 W DPD in Phase 1 models), and log mechanical relay T/R turnaround latency.
+  - [x] 26 dB bandwidth and adjacent-channel splatter of G4/G7/N3 on an IC-7300 into a dummy load, minimum power to 100 W and into ALC; harmonics ([13](13-spectrum-results.md), [14](14-part97-spectrum-compliance.md)).
+  - [x] Per-station self-check: peer-reported EVM confirms the transmitter (`tx_quality.py`), calibrated against the IC-7300 within ±0.4 dB.
+  - [ ] Far skirt and spurious domain from ±5 kHz to beyond ±10 kHz with an offset-tuned low-phase-noise receiver (the DSA815's own phase noise masks it).
+  - [ ] Calibrate the EVM-to-splatter offset on more radio models (Yaesu, Kenwood, Elecraft, an SDR with DPD), other bands, and the narrow gears.
+  - [ ] Log mechanical relay T/R turnaround latency.
 
 ---
 

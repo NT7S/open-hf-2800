@@ -50,9 +50,9 @@ Your HF transceiver is rated in **PEP (Peak Envelope Power)** — say, **100 wat
 - Key down on **CW**, and your signal is a smooth, steady tone. Your radio puts out a full **100 W average** cleanly.
 - Talk on **SSB voice**, and your voice has brief loud spikes with quiet valleys in between. The spikes hit 100 W, so your *average* power is only around **25–30 W**. Turn the mic gain up too far and your ALC slams, flat-topping your peaks and splattering crud onto your neighbors up and down the band.
 
-Multi-tone **OFDM** signals act like spiky voice: every now and then, dozens of tones line up in phase at the exact same microsecond and create a tall voltage spike. To keep adjacent-channel splatter below the legal −43 dBc limit on a 100 W Class AB rig, you have to back OFDM drive way down — roughly **11–12 W of clean average power** in our amplifier simulations.
+Multi-tone **OFDM** signals act like spiky voice: every now and then, dozens of tones line up in phase at the exact same microsecond and create a tall voltage spike. To keep adjacent-channel splatter below a strict −43 dBc design target on a 100 W Class AB rig (stricter than the rule itself; see [14](14-part97-spectrum-compliance.md)), you have to back OFDM drive way down — roughly **11–12 W of clean average power** in our amplifier simulations.
 
-`open-hf-2800` uses a smooth **single-carrier** waveform (and circular **APSK** patterns instead of spiky square grids). Your peaks stay much tamer, so **the exact same 100 W Class AB radio safely puts ~18–22 W of clean average power on the air** (and **~35–44 W** on a modern SDR with PureSignal DPD) at the same −43 dBc cleanliness. That's nearly **double the clean average power** (+2.2 to +3.0 dB) over OFDM from the exact same rig!
+`open-hf-2800` uses a smooth **single-carrier** waveform (and circular **APSK** patterns instead of spiky square grids). Your peaks stay much tamer, so **the exact same 100 W Class AB radio safely puts ~18–22 W of clean average power on the air** (and, in the model, **~35–44 W** on a modern SDR with PureSignal DPD) at the same −43 dBc cleanliness. That's nearly **double the clean average power** (+2.2 to +3.0 dB) over OFDM from the exact same rig!
 
 ### Gremlin #2: Skywave Echoes & "Watery" QSB (Multipath & Doppler)
 On HF, your signal doesn't travel in one neat straight line. Part of it bounces once off the ionosphere, and another part bounces twice — arriving **1 to 3 milliseconds later**. On SSB voice, that's the hollow, "talking inside a tin can" sound you hear on NVIS or polar paths. On fast data, those echoes smear symbols right into each other.
@@ -120,7 +120,7 @@ We built a live, real-time simulator you can open directly in Chrome, Firefox, o
 👉 Open **`sandbox/hf_modulation_sandbox.html`** in your browser!
 
 Here's a quick guided tour of what's on screen:
-- **Top-left graph (RF Spectrum):** Like a real panadapter! The dashed green box is the **2.8 kHz FCC Part 97 legal limit** and **−43 dBc splatter line**. The moving purple wave is the live **ionospheric QSB fade notch** carving across the band.
+- **Top-left graph (RF Spectrum):** Like a real panadapter! The dashed green box is the **2.8 kHz FCC Part 97 legal limit** and a **−43 dBc** reference line (a strict illustrative target). The moving purple wave is the live **ionospheric QSB fade notch** carving across the band.
 - **Top-right two squares (I/Q Constellations):** Think of these like a dartboard. **Raw RX** shows how scrambled the ionosphere and static make your signal look; **Equalized** shows the DSP snapping the fuzzy cloud right back onto the bullseyes!
 - **Audio Bar (`Listen (USB Audio)`):** Click this to hear what the signal *actually sounds like* coming out of an HF transceiver speaker tuned to USB (1.5 kHz center), complete with real S-meter, AGC, fading swooshes, and lightning static!
 
@@ -148,7 +148,7 @@ Here's a quick guided tour of what's on screen:
 ## 7. Quick Ham FAQ
 
 - **Is `open-hf-2800` legal on US HF bands?**
-  Yes! It is designed from day one around current FCC Part 97 rules: strictly under **2.8 kHz** (**§ 97.307(f)(3)**), **500 Hz** narrow mode for unattended ACDS (**§ 97.221(c)(2)**), **−43 dBc** spectral purity (**§ 97.307(d)**), station ID hooks (**§ 97.119**), and 100% publicly documented (**§ 97.309(a)(4)**).
+  It is designed from day one around current FCC Part 97 rules: a 26 dB bandwidth of about 2.6 kHz, under the **2.8 kHz** limit (**§ 97.307(f)(3)**), a **500 Hz** narrow mode for unattended ACDS (**§ 97.221(c)(2)**), station ID hooks (**§ 97.119**), and full public documentation (**§ 97.309(a)(4)**). Like any mode, your transmitter has to be run cleanly: overdriving it widens the signal. The modem checks this for you from what other stations measure, and [14-part97-spectrum-compliance.md](14-part97-spectrum-compliance.md) explains the rules, the bench tests and the check in detail.
 - **Is compression legal on amateur radio?**
   Yes — *lossless, publicly documented compression* (like open `zstd` with a published dictionary) is completely legal because anyone can decode it; it does **not** obscure meaning or encrypt traffic (**§ 97.113(a)(4)**).
 - **Does this replace FT8 or JS8Call?**

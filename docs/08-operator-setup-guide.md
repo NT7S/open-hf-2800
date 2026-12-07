@@ -13,7 +13,7 @@ This guide is written for motivated, experienced amateur HF digital-mode operato
 | Tier | Example Transceivers | Expected Peak PHY Burst Gear | Notes |
 | :--- | :--- | :---: | :--- |
 | **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps PHY burst rate) | Verified bit-exact through **`G7` (10,500 bps PHY)** on IC-7300 → IC-705! Keep ALC at **0–1 bar** (~15–22 W avg on a 100 W Class AB rig). |
-| **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps PHY burst rate; ~35–44 W avg clean) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
+| **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps PHY burst rate; ~35–44 W avg in models, not yet measured) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
 | **Not Supported for Wide APSK** | Constant-envelope / Class E polar rigs (**QMX, QDX, uSDX/truSDX**) | *(Not recommended)* | APSK relies on linear amplitude modulation across concentric rings. |
 
 > **Note on PHY Burst Rate vs. Sustained L2 Throughput:** Gear bitrates (`G0 = 80 bps` through `G7 = 10,500 bps`) are **in-burst PHY rates**. With **L2 Wire v2 (`0x32`)** multi-subframe `DATA_BURST` aggregation (packing up to 2–6 independently CRC-32-checked subframes per ~3.5–5.5 s over with a single 32-byte 1-codeword selective-bitmap `SACK`), sustained bulk file/email throughput reaches roughly **60–75% of the PHY burst rate** (~6.5–7.5 kbps in `G7`, ~3.5–4.1 kbps in `G4`), while interactive `URGENT` chat preempts bulk bursts immediately as single `DATA` frames.
@@ -66,12 +66,33 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
    - **TX Equalizer:** **Flat (0 dB)**
 4. **RX AGC:** **`AGC-SLOW`** (or `AGC-MID`). Avoid `AGC-FAST` — fast pumping between symbol peaks degrades 64/128-APSK EVM.
 5. **RF Power & Drive (Crucial!):**
-   - Start at **15–22 W average** on a 100 W Class AB rig (or 5–10 W into a dummy load during initial calibration), and up to **~35–44 W average** on a 100 W SDR with active PureSignal / DPD. Phase 1 calibrated Rapp-PA simulations show ~18–22 W average is the clean **−43 dBc ACPR** ceiling for typical Class AB PAs due to APSK's ~5.2 dB PAPR (pending empirical wideband RF skirt measurements on real rigs).
-   - **Adjust audio drive for 0 to barely-flickering 1 bar of ALC.** On real IC-7300 bench tests, pushing audio drive into ALC compression degraded `G7` from **18/18 LDPC PASS** (`−23.0 dB` EVM) to `0/18` (`−20.8 dB` EVM) even though output power looked higher!
+   - **Set power at the radio, not the PC.** Keep the PC's playback level for the radio's USB audio near 100% and set
+     power with the radio's **RF POWER** or **USB MOD level**. Many radios' USB codecs (PCM2901) turn the PC volume into
+     digital attenuation inside the chip, down to −64 dB and then mute, so a low PC level buries the signal in the
+     codec's own noise.
+   - **Drive:** keep ALC at zero or barely moving. On the IC-7300 bench tests, running into ALC didn't increase
+     splatter, but it gains nothing either.
+   - **Measured splatter** (power in the neighbouring 2.8 kHz channel, G4, see `docs/13-spectrum-results.md`):
+     IC-7300 −29.7 to −32.2 dBc, cleanest at full power (100 W peak, about 24 W average); IC-705 −33 to −38 dBc.
+     Both keep G4–G7 inside the 2,800 Hz limit, the IC-7300 with only about 100 Hz to spare. Other radios have not
+     been measured, so confirm yours with the transmitter check in item 7.
    - **Power Supply Note:** High-order `G7` (128-APSK) is sensitive to 120 Hz/100 Hz ripple on older linear 13.8 V supplies. `open-hf-2800` includes an automatic **blind UW-only 50/60 Hz mains-hum canceller**, so it handles moderate linear-PSU hum automatically, but a clean switching supply or LiFePO4 battery gives maximum headroom.
 6. **TX Time-Out Timer (TOT — Belt-and-Suspenders Safety):**
    - `ohf-daemon` runs an independent software **PTT Watchdog (`--tx-timeout 15` s default)** that forces `PTT OFF` + stops audio if a driver ever hangs mid-TX, plus a dead-peer watchdog (`--max-link-timeouts 3`) that stops retrying and drops cleanly to `IDLE` if the far station disappears.
    - As an independent hardware backstop against any OS/USB freeze, also enable your transceiver's built-in **Time-Out Timer (TOT = 3 min)** (e.g., IC-7300 / IC-705: `SET → Function → Time-Out Timer`).
+
+7. **Transmitter check (any radio):** the 2.8 kHz limit counts your radio's distortion as part of the signal, so a
+   radio that splatters too much can put G1–G7 over the limit. Every station you work measures your signal's EVM and
+   sends it back, and `/status` shows the best report as `tx_check`:
+   - **`confirmed`:** a peer measured −26 dB EVM or better on a G1–G7 burst. That proves splatter of about −31.5 dBc
+     or better on any radio, inside the limit with margin.
+   - **`not_confirmed`:** no report that good yet. That's normal on weak links, because noise also worsens EVM. To
+     confirm, work a strong local station, or transmit into a dummy load and receive yourself on a second receiver
+     running `ohf-daemon` (a few metres of coax or a pad, filter at least 3.0 kHz).
+   - If many reports have all been worse than −20 dB, `tx_check` adds a hint: if stations hear you strongly, lower
+     the drive and look for RF feedback.
+   - The IC-7300 reaches about −23 dB at best, so it shows `not_confirmed` even though its bandwidth measured inside
+     the limit. The −26 dB level assumes the least favourable kind of distortion.
 
 ---
 
@@ -119,6 +140,7 @@ Pick whichever PTT method matches your station:
     --ptt rts --serial-port COM4 --tx-gain 0.45
   ```
 - **Option 4 — Direct Icom CI-V (`--ptt civ`, IC-7300=`0x94`, IC-705=`0xA4`, IC-7610=`0x98`):**
+  Set the radio's **USB SEND** and **USB Keying** to **OFF** (IC-705: `MENU → SET → Connectors → USB SEND/Keying`). If USB SEND is set to DTR or RTS, opening the CI-V port keys the transmitter.
   ```bash
   # Windows: --civ-port COM3  |  Linux: --civ-port /dev/ttyUSB0
   ohf-daemon --callsign NT7S --backend sounddevice \
@@ -256,7 +278,7 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
 
 ## 6. Recommended US HF Operating Frequencies (FCC Part 97 Compliant)
 
-All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (audio center **1,500 Hz** → 99% RF occupancy `f_dial + 0.25 kHz` to `f_dial + 2.75 kHz`, strictly inside the **2.8 kHz** cap of 47 CFR § 97.307(f)(3)). Always listen for ~30 seconds before transmitting and QSY ±3 kHz if the slot is occupied.
+All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (audio center **1,500 Hz** → the ideal signal's 26 dB bandwidth runs from about `f_dial + 0.2 kHz` to `f_dial + 2.8 kHz`, 2,585–2,603 Hz wide, inside the **2.8 kHz** limit of 47 CFR § 97.307(f)(3); confirm your own transmitter with the transmitter check in section 3, item 7). Always listen for ~30 seconds before transmitting and QSY ±3 kHz if the slot is occupied.
 
 | Band | Suggested Dial (`USB-D`) | Occupied RF Footprint | US License Scope | Best Use & Neighbor Notes |
 | :---: | :---: | :---: | :---: | :--- |

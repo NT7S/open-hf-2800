@@ -1242,6 +1242,26 @@ class FlrigPtt(BasePttDriver):
             return None
 
 
+def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
+    """Open a pyserial port with DTR and RTS low from the start.
+
+    `serial.Serial(port=...)` opens at once and raises both lines until they are cleared afterwards, which keys any
+    radio set to transmit on them (Icom USB SEND = DTR/RTS, Digirig, SCU-17). Setting them on an unopened port makes
+    pyserial apply them as part of opening. On Linux the kernel still raises the lines for a moment at open; CivPtt
+    clears them immediately, and the operator guide says to set the radio's USB SEND to OFF when using CI-V PTT.
+    """
+    ser = serial_mod.Serial()
+    ser.port = port
+    ser.baudrate = baud
+    ser.timeout = timeout
+    ser.rtscts = False
+    ser.dsrdtr = False
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
+
+
 class SerialPtt(BasePttDriver):
     """Cross-platform hardware RTS or DTR serial-pin PTT via `pyserial` (Digirig, SCU-17, COMx)."""
 
@@ -1253,9 +1273,7 @@ class SerialPtt(BasePttDriver):
         self.line = line.lower()
         if self.line not in ("rts", "dtr"):
             raise ValueError(f"Serial PTT line must be 'rts' or 'dtr', got {line!r}")
-        self._ser = serial.Serial(port=port, baudrate=9600, rtscts=False, dsrdtr=False)
-        self._ser.rts = False
-        self._ser.dtr = False
+        self._ser = _open_serial_lines_low(serial, port, 9600)
 
     def set_ptt(self, on: bool) -> bool:
         if self.line == "rts":
@@ -1315,9 +1333,7 @@ class CivPtt(BasePttDriver):
                 import serial  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError("Icom CI-V on Windows/macOS requires `pyserial` (`pip install pyserial`).") from exc
-            self._ser = serial.Serial(port=port, baudrate=self.baud, timeout=0.05, rtscts=False, dsrdtr=False)
-            self._ser.dtr = False
-            self._ser.rts = False
+            self._ser = _open_serial_lines_low(serial, port, self.baud, timeout=0.05)
 
     def _send_civ_once(self, frame: bytes, ack: bytes, timeout_sec: float = 0.25) -> bool:
         if self._fd is not None and termios is not None:

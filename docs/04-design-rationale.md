@@ -10,7 +10,7 @@ When FCC 23-93 (effective January 8, 2024) eliminated the legacy 300-baud HF sym
 
 For decades, US amateur high-speed HF data protocols (WINMOR, ARDOP, VARA HF) were forced into multi-carrier OFDM or multi-tone FSK architectures primarily to keep each individual carrier below 300 baud. With that artificial constraint gone, we can design directly for the true figure of merit on amateur HF:
 
-> **Objective:** Maximize reliable net goodput (bps) per Watt of **rated transmitter PEP** (e.g., 100 W) while staying strictly inside the **2.8 kHz occupied bandwidth** and **−43 dBc spurious** mask (**§ 97.307(d)**) across real ionospheric channels — without requiring wall-clock synchronization or proprietary hardware.
+> **Objective:** Maximize reliable net goodput (bps) per Watt of **rated transmitter PEP** (e.g., 100 W) while keeping the 26 dB bandwidth (§ 97.3(a)(8)) inside **2.8 kHz** (§ 97.307(f)(3)), splatter low enough not to interfere (§ 97.307(b)), and spurious emissions at least **43 dB** down (§ 97.307(d)); see [14](14-part97-spectrum-compliance.md) across real ionospheric channels — without requiring wall-clock synchronization or proprietary hardware.
 
 Textbook AWGN Shannon capacity ($C = B \log_2(1 + \text{SNR})$) is a misleading north star on HF because four real-world bottlenecks dominate before you ever hit textbook AWGN limits:
 
@@ -30,7 +30,7 @@ Every architectural choice below is a direct consequence of optimizing against t
 `UW-SC-FDE` transmits a **single high-rate symbol stream** (up to 2,400 baud wide, 480 baud narrow) divided into short blocks (e.g., 96 data symbols) bounded by a deterministic **32-symbol Zadoff-Chu Unique Word (UW)**. At the receiver, each 128-symbol block is transformed into the frequency domain via a single radix-2 FFT, equalized with MMSE (or iterative Turbo-FDE), and returned to the time domain via IFFT.
 
 **Why it wins on amateur HF:**
-- **~2.2–3.0 dB (1.8×–2.0×) real TX power advantage over OFDM:** Because symbols are transmitted sequentially on one carrier rather than summed across 50+ independent subcarriers, the amplitude envelope stays dramatically smoother (~4.8–5.6 dB 99.9% PAPR vs. 8.1–8.5 dB for W-OFDM). In Phase 1 calibrated Rapp-PA simulations from the exact same 100 W PEP Class AB transceiver at the same legal −43 dBc adjacent-channel cleanliness, SC-FDE puts **~18–22 W average** on the air (and **~35–44 W** with Tier 2 SDR DPD) where W-OFDM is backed off to **~11–12 W average** (**~18–19 W** with DPD).
+- **~2.2–3.0 dB (1.8×–2.0×) real TX power advantage over OFDM:** Because symbols are transmitted sequentially on one carrier rather than summed across 50+ independent subcarriers, the amplitude envelope stays dramatically smoother (~4.8–5.6 dB 99.9% PAPR vs. 8.1–8.5 dB for W-OFDM). In Phase 1 calibrated Rapp-PA simulations from the exact same 100 W PEP Class AB transceiver at the same −43 dBc adjacent-channel design target (stricter than the rule; see [14](14-part97-spectrum-compliance.md)), SC-FDE puts **~18–22 W average** on the air (and, in the model, **~35–44 W** with Tier 2 SDR DPD) where W-OFDM is backed off to **~11–12 W average** (**~18–19 W** with DPD).
 - **OFDM-grade multipath immunity at $O(N \log N)$ complexity:** Multipath echoes up to the Unique Word duration (~13.3 ms at 2,400 baud — far exceeding ITU-R Disturbed HF's ~2–5 ms delay spread) are converted into clean circular convolution inside the FFT block and inverted in one step.
 - **Four-in-one Unique Word efficiency:** Unlike classic Cyclic-Prefix SC-FDE (which copies unknown random data into the guard interval), a fixed Zadoff-Chu sequence has **constant amplitude** (0 dB PAPR, zero PA stress) and **ideal periodic autocorrelation** (CAZAC). Every ~53 ms, the UW simultaneously provides:
   1. Cyclic guard absorbing multipath ISI between blocks,
@@ -74,7 +74,7 @@ Every architectural choice below is a direct consequence of optimizing against t
 
 ### Wide Mode: `2,200–2,400 baud` with Root-Raised-Cosine (`α = 0.15`)
 
-- **Bandwidth budget:** $B = R_s (1 + \alpha)$. At $R_s = 2400\text{ sym/s}$ and $\alpha = 0.15$, theoretical occupied bandwidth is **$2760\text{ Hz}$** (strictly under the 2.8 kHz FCC limit).
+- **Bandwidth budget:** $B = R_s (1 + \alpha)$. At $R_s = 2400\text{ sym/s}$ and $\alpha = 0.15$, the spectrum's outer edge is **$2760\text{ Hz}$** and the ideal signal's 26 dB bandwidth (§ 97.3(a)(8)) is 2,585–2,603 Hz, under the 2.8 kHz FCC limit. Transmitter distortion adds to this; the bench results and the per-station check are in [13](13-spectrum-results.md) and [14](14-part97-spectrum-compliance.md).
 - **Tier 1 SSB practical rate (`2,100–2,200 baud`):** Many analog/crystal SSB filters roll off below ~250–300 Hz and above ~2700–2800 Hz with steep group-delay ripple at the edges. Allowing Tier 1 stations to negotiate a slightly narrower 2,100–2,200 baud (~2.42–2.53 kHz) wide profile keeps symbols clear of filter-edge phase distortion while Tier 2 direct-sampling SDRs use the full 2,400 baud (~2.76 kHz).
 - **Why $\alpha = 0.15$ (instead of $\alpha = 0.05$ or $\alpha = 0.25$):**
   - *Too tight ($\alpha = 0.05$):* Buys ~8% more baud, but the sinc tails decay slowly, increasing inter-symbol overshoot (**+1–2 dB worse PAPR**), demanding very long FIR filters, and increasing timing-jitter sensitivity.

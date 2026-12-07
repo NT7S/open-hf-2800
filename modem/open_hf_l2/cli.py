@@ -590,6 +590,13 @@ def cli_chat(argv: list[str] | None = None) -> int:
                     f"EVM={st.get('rx_evm_db')} dB | HARQ TX/RX={st.get('harq_repairs_tx')}/{st.get('harq_repairs_rx')} | "
                     f"ID due in {st.get('id_due_in_sec')}s"
                 )
+                tc = st.get("tx_check") or {}
+                if tc.get("state") == "confirmed":
+                    print(f"[TX CHECK] Confirmed clean: {tc.get('best_peer')} measured {tc.get('best_evm_db')} dB EVM "
+                          f"on {tc.get('best_gear')} at {tc.get('best_utc')}")
+                elif tc.get("state") == "not_confirmed":
+                    print(f"[TX CHECK] Best peer report {tc.get('best_evm_db')} dB EVM ({tc.get('reports')} reports). "
+                          f"{tc.get('hint')}")
             else:
                 cli.send_stream_data(CHAT_STREAM_ID, (line + "\n").encode("utf-8"))
     except (EOFError, KeyboardInterrupt):

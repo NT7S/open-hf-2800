@@ -6,7 +6,7 @@ In a usable passband of $B = 2400\text{ Hz}$, the AWGN Shannon bound ($C = B \lo
 
 Four practical constraints dominate real amateur HF links:
 
-1. **PA Linearity & PAPR:** Typical 100 W PEP Class AB SSB rigs hit ~−30 dBc IMD3 near peak drive. In Phase 1 calibrated Rapp-PA simulations targeting strict **−43 dBc ACPR**, multi-carrier OFDM (PAPR 8.1–8.5 dB) must back off to **~11–12 W average**, whereas low-PAPR single-carrier APSK (PAPR 4.8–5.6 dB) delivers **~18–22 W clean average power** from the same 100 W PEP Class AB rig (and **~35–44 W** with Tier 2 SDR Digital Pre-Distortion) — a **+2.2 to +3.0 dB** (~1.8×–2.0×) real TX power advantage.
+1. **PA Linearity & PAPR:** Typical 100 W PEP Class AB SSB rigs hit ~−30 dBc IMD3 near peak drive. In Phase 1 calibrated Rapp-PA simulations targeting a deliberately strict **−43 dBc ACPR** (a design target, stricter than Part 97 requires for adjacent-channel splatter; see [14](14-part97-spectrum-compliance.md)), multi-carrier OFDM (PAPR 8.1–8.5 dB) must back off to **~11–12 W average**, whereas low-PAPR single-carrier APSK (PAPR 4.8–5.6 dB) delivers **~18–22 W clean average power** from the same 100 W PEP Class AB rig (and **~35–44 W** with Tier 2 SDR Digital Pre-Distortion, model only, not yet measured) — a **+2.2 to +3.0 dB** (~1.8×–2.0×) real TX power advantage.
 2. **Doubly-Selective Ionospheric Fading:** Under ITU-R F.1487 Watterson channels, multipath delay spreads (0.5–5 ms) carve deep moving notches across the 2.8 kHz channel, while Doppler spread (0.1–5+ Hz) causes rapid phase/amplitude variation.
 3. **Impulsive Atmospheric Noise (QRN):** Real HF noise is Middleton Class A (lightning impulses + Gaussian background). Unmitigated spikes degrade standard Gaussian demappers by several dB.
 4. **Half-Duplex T/R Turnaround:** Mechanical T/R relays, CAT PTT, and USB soundcard buffering add 100–250 ms per turnaround on stock rigs.
@@ -28,8 +28,8 @@ Four practical constraints dominate real amateur HF links:
 
 ### Physical Layer (PHY)
 - **Symbol Rate & Pulse Shaping:**
-  - **Wide Mode:** 2,200–2,400 sym/s with Root-Raised-Cosine ($\alpha = 0.15$) → ~2.55–2.76 kHz 99% OBW (strictly <2.8 kHz).
-  - **Narrow / ACDS Mode:** 400–480 sym/s ($\alpha = 0.18$) → <500 Hz OBW for § 97.221(c)(2) and deep below-noise fallback.
+  - **Wide Mode:** 2,200–2,400 sym/s with Root-Raised-Cosine ($\alpha = 0.15$) → 26 dB bandwidth (§ 97.3(a)(8)) of 2,585–2,603 Hz at 2,400 sym/s for the ideal signal; transmitter distortion adds to this (bench results in [13](13-spectrum-results.md) and [14](14-part97-spectrum-compliance.md)).
+  - **Narrow / ACDS Mode:** 400–480 sym/s ($\alpha = 0.18$) → about 440 Hz 26 dB bandwidth (measured) for § 97.221(c)(2) and deep below-noise fallback.
 - **Block Framing (Unique Word):** Data blocks (e.g., 96 symbols) interleaved with a fixed 24–32 symbol **Zadoff-Chu Unique Word** (~10–13 ms). The UW simultaneously serves as cyclic prefix (absorbing worst-case HF multipath), live CIR channel estimator, and fine timing/CFO tracker.
 - **Asynchronous Synchronization:** Zero UTC/GPS wall-clock sync required (unlike FT8/WSPR). Packet detection uses a self-synchronizing chirp/Zadoff-Chu preamble detectable down to ~−10 to −12 dB SNR.
 - **Receiver DSP Enhancements:**
@@ -48,8 +48,8 @@ Four practical constraints dominate real amateur HF links:
 | At noise floor | −4 to +1 dB | `G1` $\pi/2$-BPSK (R1/3) | ~600 bps |
 | Buried in noise | −12 to −5 dB | `G0` 500 Hz Narrow BPSK (R1/3) | ~80 bps |
 
-#### High-SNR 500 Hz Narrowband Sub-Ladder (`N1`–`N3`, 472 Hz OBW)
-For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (`472 Hz` OBW) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband. L1 Wire v2 uses **100 ms blocks (`n_data=24, n_uw=16`, 60% payload efficiency)** paired with time-varying cubic/linear banded MMSE equalization and thumbtack m-sequence preambles so narrow gears stay reliable even under 3 Hz NVIS fading:
+#### High-SNR 500 Hz Narrowband Sub-Ladder (`N1`–`N3`, ~440 Hz 26 dB bandwidth)
+For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **§ 97.221(c)(2) ACDS** links, `open-hf-2800` extends the 400-baud (~440 Hz 26 dB bandwidth) Narrow mode with three high-SNR gears (`gear_idx` 8–10) that fit **4 non-overlapping 500 Hz slots** (`600 / 1150 / 1700 / 2250 Hz`) inside a single 2.8 kHz SSB passband. L1 Wire v2 uses **100 ms blocks (`n_data=24, n_uw=16`, 60% payload efficiency)** paired with time-varying cubic/linear banded MMSE equalization and thumbtack m-sequence preambles so narrow gears stay reliable even under 3 Hz NVIS fading:
 
 | Gear | Modulation & Rate (400 Bd) | Approx. Min SNR (2.5 kHz ref) | Burst PHY Rate | 1-CW User Payload (`DGRAM`) |
 | :---: | :--- | :---: | :---: | :---: |
@@ -69,7 +69,7 @@ For crowded contest/POTA/SOTA bands, 30m narrowband etiquette, and unattended **
 
 ### Tier 1 — Standard 100 W Amateur SSB Transceiver (`USB-DATA` Audio)
 - Runs on a PC / Raspberry Pi / ARM DSP board via standard USB audio interface (~300–2700 Hz baseband).
-- Zero-ALC drive (**~18–22 W avg clean output** at −43 dBc ACPR per Phase 1 Rapp-PA simulation; pending wideband RF verification), AGC-Slow, multi-second adaptive bursts to amortize 100–250 ms mechanical relay T/R turnaround.
+- Zero-ALC drive (**~18–22 W avg** at the −43 dBc ACPR design target in the Phase 1 Rapp-PA simulation; on the bench an IC-7300 stayed inside 2.8 kHz up to 100 W, see [13](13-spectrum-results.md)), AGC-Slow, multi-second adaptive bursts to amortize 100–250 ms mechanical relay T/R turnaround.
 - RX FDE automatically compensates analog/DSP SSB filter group delay.
 - **Expected Tier 1 ↔ Tier 1 PHY burst ceiling:** ~80 bps up to **~9–10.5 kbps PHY burst rate** (sustained ARQ throughput depends on burst aggregation & T/R turnaround).
 
@@ -88,6 +88,6 @@ Fully interoperable with Tier 1, while unlocking six hardware gains:
 
 1. **Phase 0 — Interactive Exploration (Done):** Browser baseband DSP sandbox ([`sandbox/hf_modulation_sandbox.html`](../sandbox/hf_modulation_sandbox.html)).
 2. **Phase 1 — Quantitative Python/NumPy Simulation (`sim/`):** Head-to-head BER/FER/goodput sweeps of UW-SC-FDE vs. W-OFDM vs. OTFS over ITU-R F.1487 Watterson + Middleton Class A QRN + Rapp PA models (evaluating throughput vs. fixed PEP at −43 dBc ACPR).
-3. **Phase 2 — Bench RF Loopback:** Run simulated audio/IQ through a real amateur HF transceiver + dummy load + attenuator into a test receiver/SDR; verify 99% OBW < 2.8 kHz, real IMD3 skirts, SSB filter group delay, and T/R latency.
+3. **Phase 2 — Bench RF Loopback:** Run simulated audio/IQ through a real amateur HF transceiver + dummy load + attenuator into a test receiver/SDR; verify the 26 dB bandwidth < 2.8 kHz, real IMD3 skirts, SSB filter group delay, and T/R latency.
 4. **Phase 3 — Live On-Air Prototype:** Add real QC-LDPC + IR-HARQ + ACM + § 97.119 ID framing; benchmark NVIS (80m/40m) and skywave (20m/15m/10m) goodput on air.
 5. **Phase 4 — Open Spec Publication & Frontier Modes:** Publish full RFC + reference decoder, then explore OTFS high-Doppler mode and 2×2 dual-pol MIMO on coherent SDR hardware.
