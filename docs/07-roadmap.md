@@ -60,12 +60,11 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 - [x] **Bench Hardware Verification — Real RF Loopback (IC-7300 → Dummy Load → IC-705 8 kHz SD WAV, 14.100 MHz `USB-D`):**
   - Transmitted `G0` (100 bps Narrow), `G2` (1,800 bps QPSK), `G4` (5,400 bps 16-APSK), `G6` (9,000 bps 64-APSK), and **`G7` (10,500 bps uncompressed 128-APSK $R=5/6$)** via CI-V (`bench/ic7300_tx.py`) at 40% PipeWire drive (zero ALC).
   - Uncovered and solved real shack **120 Hz linear-PSU hum (`4.7°` PM + `1.1%` AM at −27 dBc)** via an F-test-gated blind UW-only harmonic canceller (`modem.py`), unlocking **`G7` 18/18 LDPC / 1,050 B bit-exact (`CRC-32 PASS`, −23.0 dB EVM, +26.3 dB EstSNR)**.
-- [ ] **Wideband RF IMD3 / ACPR Skirt Verification (Required Pre-Beta Gate — Before Wider On-Air Use):**
-  - [x] 26 dB bandwidth and adjacent-channel splatter of G4/G7/N3 on an IC-7300 into a dummy load, minimum power to 100 W and into ALC; harmonics ([13](13-spectrum-results.md), [14](14-part97-spectrum-compliance.md)).
-  - [x] Per-station self-check: peer-reported EVM confirms the transmitter (`tx_quality.py`), calibrated against the IC-7300 within ±0.4 dB.
-  - [ ] Far skirt and spurious domain from ±5 kHz to beyond ±10 kHz with an offset-tuned low-phase-noise receiver (the DSA815's own phase noise masks it).
-  - [ ] Calibrate the EVM-to-splatter offset on more radio models (Yaesu, Kenwood, Elecraft, an SDR with DPD), other bands, and the narrow gears.
-  - [ ] Log mechanical relay T/R turnaround latency.
+- [x] **Wideband RF IMD3 / ACPR Skirt Verification (Required Pre-Beta Gate — Before Wider On-Air Use):**
+  - [x] 26 dB bandwidth and adjacent-channel splatter of G4/G7/N3/G0 on an IC-7300 across **160 m, 80 m, 40 m, 20 m, and 10 m** (minimum power to 100 W and into ALC), plus harmonics on 80 m/20 m/10 m ([13](13-spectrum-results.md), [14](14-part97-spectrum-compliance.md)).
+  - [x] Per-station self-check: peer-reported EVM confirms the transmitter (`tx_quality.py`), calibrated against the IC-7300 within ±0.4 dB on wide G4 (−9.0 dB gap) and measured on narrow N3/G0 (−5.7 to −7.3 dB gap).
+  - [x] Far skirt and spurious domain from ±3 kHz to ±30 kHz with the IC-705 stepped direct-sampling receiver (`bench/ic705_far_skirt.py`): −101 to −107 dBc/Hz at ±10 kHz (worst discrete peak −78.7 dBc vs. −43 dBc limit), adding only +1–2 Hz to the 26 dB bandwidth (2,635 Hz at 100 W; 2,707 Hz at 45 W).
+  - [ ] Calibrate the EVM-to-splatter offset on additional radio models (Yaesu, Kenwood, Elecraft, an SDR with DPD) during multi-operator beta trials, and log mechanical relay T/R turnaround latency.
 
 ---
 

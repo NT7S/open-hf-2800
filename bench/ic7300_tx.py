@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 from pathlib import Path
 import select
+import struct
 import subprocess
 import sys
 import termios
@@ -54,6 +56,11 @@ class CIVPort:
         attrs[4] = b_const
         attrs[5] = b_const
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        try:
+            # Drop DTR/RTS immediately so radios with USB SEND enabled don't key on open
+            fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+        except OSError:
+            pass
         termios.tcflush(fd, termios.TCIOFLUSH)
         self.fd = fd
         return self
@@ -99,6 +106,49 @@ class CIVPort:
             hz += ((byte >> 4) & 0x0F) * mult
             mult *= 10
         return hz
+
+    def set_freq_hz(self, freq_hz: int) -> bool:
+        val = int(round(freq_hz))
+        if val < 0:
+            raise ValueError(f"Invalid frequency: {freq_hz}")
+        bcd = bytearray(5)
+        for i in range(5):
+            lo = val % 10
+            val //= 10
+            hi = val % 10
+            val //= 10
+            bcd[i] = (hi << 4) | lo
+        resp = self._xfer(bytes([0x05]) + bytes(bcd))
+        return bool(resp and len(resp) >= 6 and resp[4] == 0xFB)
+
+    def read_att_db(self) -> int | None:
+        """Read Icom attenuator setting in dB (0 = OFF, 20 = ON on IC-7300/IC-705)."""
+        resp = self._xfer(bytes([0x11]))
+        if not resp or len(resp) < 7 or resp[4] != 0x11:
+            return None
+        b = resp[5]
+        return ((b >> 4) & 0x0F) * 10 + (b & 0x0F)
+
+    def set_att_db(self, db: int) -> bool:
+        """Set Icom attenuator (0 = OFF, 20 = 20 dB ON on IC-7300/IC-705)."""
+        bcd = ((int(db) // 10) << 4) | (int(db) % 10)
+        resp = self._xfer(bytes([0x11, bcd]))
+        return bool(resp and len(resp) >= 6 and resp[4] == 0xFB)
+
+    def read_rfg(self) -> int | None:
+        """Read Icom RF/SQL gain (0..255)."""
+        resp = self._xfer(bytes([0x14, 0x02]))
+        if not resp or len(resp) < 9 or resp[4] != 0x14 or resp[5] != 0x02:
+            return None
+        b1, b2 = resp[6], resp[7]
+        return ((b1 >> 4) & 0x0F) * 1000 + (b1 & 0x0F) * 100 + ((b2 >> 4) & 0x0F) * 10 + (b2 & 0x0F)
+
+    def set_rfg(self, val: int) -> bool:
+        """Set Icom RF/SQL gain (0..255)."""
+        v = max(0, min(255, int(val)))
+        h, t, o = v // 100, (v % 100) // 10, v % 10
+        resp = self._xfer(bytes([0x14, 0x02, h, (t << 4) | o]))
+        return bool(resp and len(resp) >= 6 and resp[4] == 0xFB)
 
     def read_mode(self) -> tuple[str, bool]:
         resp_m = self._xfer(bytes([0x04]))

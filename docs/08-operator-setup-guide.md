@@ -12,7 +12,7 @@ This guide is written for motivated, experienced amateur HF digital-mode operato
 
 | Tier | Example Transceivers | Expected Peak PHY Burst Gear | Notes |
 | :--- | :--- | :---: | :--- |
-| **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps PHY burst rate) | Verified bit-exact through **`G7` (10,500 bps PHY)** on IC-7300 → IC-705! Keep ALC at **0–1 bar** (~15–22 W avg on a 100 W Class AB rig). |
+| **Tier 1 (Standard SSB + USB/Audio)** | Icom **IC-7300, IC-705, IC-7610, IC-7100**; Yaesu **FT-710, FT-DX10, FT-DX101, FT-991A, FT-891** (Digirig/SCU-17); Kenwood **TS-590S/SG, TS-890S**; Elecraft **K3/K3S, K4, KX2/KX3**; Xiegu **G90/X6100** | **`G5` – `G7`** (7,500 – 10,500 bps PHY burst rate) | Verified bit-exact through **`G7` (10,500 bps PHY)** on IC-7300 → IC-705! Keep ALC at **0–1 bar** (e.g., ~24 W avg at 100 W PEP on the IC-7300; see Section 3 item 5). |
 | **Tier 2 (Direct-Sampling SDR + DPD)** | **FlexRadio 6000/8000** (DAX + CAT), **Hermes-Lite 2 / ANAN / Apache Labs** (Thetis / SparkSDR / piHPSDR + PureSignal DPD) | **`G7`** (10,500 bps PHY burst rate; ~35–44 W avg in models, not yet measured) | PureSignal / DPD removes Class AB AM/AM & AM/PM distortion. |
 | **Not Supported for Wide APSK** | Constant-envelope / Class E polar rigs (**QMX, QDX, uSDX/truSDX**) | *(Not recommended)* | APSK relies on linear amplitude modulation across concentric rings. |
 
@@ -111,9 +111,9 @@ Use `--calibrate-tx` to transmit a single ~2-second `G4` test burst (carrying yo
 # Example using FLRIG (Windows / Linux / macOS — easiest if you already run flrig!):
 ohf-daemon --callsign NT7S --backend sounddevice \
   --audio-in "USB Audio" --audio-out "USB Audio" \
-  --ptt flrig --tx-gain 0.45 --calibrate-tx
+  --ptt flrig --tx-gain 0.50 --calibrate-tx
 ```
-Raise or lower `--tx-gain` (between `0.10` and `0.90`, or adjust the OS mixer slider) until the rig's ALC meter sits at **0 to barely tickling the first bar**.
+Keep the **OS playback volume for the radio's USB codec near 100%** (see Section 3 item 5) and adjust the radio's **USB MOD level** (and **RF POWER**) until ALC sits at **0 to barely tickling the first bar**. Only trim `--tx-gain` (typically `0.50`–`0.80`) if your radio's USB MOD range doesn't go low enough.
 
 ### Step B — Start the Live Modem Daemon (`ohf-daemon`)
 
@@ -198,7 +198,7 @@ ohf-file recv --port 7350 --out-dir ./received_files --watch
 
 ### D. Pat / Winlink Peer-to-Peer (P2P) Email via the VARA-Compatible TNC Shim (Ports `8300` / `8301`)
 
-`ohf-daemon` automatically exposes a **VARA-HF-compatible dual-port TCP TNC shim** (`127.0.0.1:8300` control / `127.0.0.1:8301` raw B2F data, riding on `StreamID.WINLINK = 5`). It supports `MYCALL`, `VERSION`, `PUBLIC`, `COMPRESSION`, `CHAT`, `WINLINK`/`P2P SESSION`, `LISTEN ON|OFF`, `BW500` (uses the 500 Hz `G0`–`N3` 100–900 bps ladder), `BW2300`/`BW2750`, `CONNECT`, `DISCONNECT`, `ABORT`, `ID`, `STATUS`, accurate in-flight `BUFFER` accounting, caller-first `CONNECTED`, `PTT ON|OFF`, and `BUSY ON|OFF`.
+`ohf-daemon` automatically exposes a **VARA-HF-compatible dual-port TCP TNC shim** (`127.0.0.1:8300` control / `127.0.0.1:8301` raw B2F data, riding on `StreamID.WINLINK = 5`). It supports `MYCALL`, `VERSION`, `PUBLIC`, `COMPRESSION`, `CHAT`, `WINLINK`/`P2P SESSION`, `LISTEN ON|OFF`, `BW500` (uses the 500 Hz `G0`–`N3` 80–720 bps ladder), `BW2300`/`BW2750`, `CONNECT`, `DISCONNECT`, `ABORT`, `ID`, `STATUS`, accurate in-flight `BUFFER` accounting, caller-first `CONNECTED`, `PTT ON|OFF`, and `BUSY ON|OFF`.
 
 > **Scope note (P2P vs. Official Winlink CMS Gateways):**
 > - **1-to-1 Peer-to-Peer (P2P) Winlink email** works directly between any two stations running **Pat** (or Winlink Express P2P) pointed at `ohf-daemon`'s `8300`/`8301` ports — full B2F email, attachments, and EmComm/ICS forms with zero changes to Pat.
@@ -226,7 +226,7 @@ ohf-file recv --port 7350 --out-dir ./received_files --watch
      }
    }
    ```
-   - Use `"bandwidth": 2750` for Wide mode (`G0`–`G7`, up to 10.5 kbps) or `"bandwidth": 500` for 500 Hz narrowband (`G0` + `N1`–`N3`, 100–900 bps — ideal for 30m or crowded bands).
+   - Use `"bandwidth": 2750` for Wide mode (`G0`–`G7`, up to 10.5 kbps) or `"bandwidth": 500` for 500 Hz narrowband (`G0` + `N1`–`N3`, 80–720 bps — ideal for 30m or crowded bands).
    - Keep `"ptt_ctrl": false` so `ohf-daemon` owns radio PTT cleanly (avoiding double-PTT conflicts).
 4. **Station B (Receiving / Listening Station):**
    Start Pat's web UI & P2P listener:
@@ -284,7 +284,7 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | :---: | :---: | :---: | :---: | :--- |
 | **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). |
 | **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). |
-| **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 100–900 bps) here. |
+| **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 80–720 bps) here. |
 | **20m** | **`14.115 MHz`** | `14.11525 – 14.11775` | General / Extra | **Primary skywave / DX test band**; well above the `14.100` NCDXF beacon (**never TX on 14.100!**) and Winlink/VarAC (`14.1005–14.112`). |
 | **17m** | **`18.095 MHz`** | `18.09525 – 18.09775` | General / Extra | Quiet daytime skywave; safely below FT8 (`18.100`) and above CW (`18.068–18.090`). |
 | **15m** | **`21.085 MHz`** | `21.08525 – 21.08775` | General / Extra | Daytime DX slot between JS8 (`21.078`) and ACDS (`21.090–21.100`). |
@@ -328,4 +328,7 @@ What gets saved inside `./ohf_logs/` (contains **no passwords or secrets**):
 1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording OS/Python/rig config, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, PortAudio overflows, watchdog events, and file SHA-256 outcomes.
 2. **`failed_bursts/*.wav`** *(when `--save-failed-wavs` is set, capped at 20 WAVs per session so disk usage stays tiny)* — Whenever a real preamble triggers (`Z ≥ 28`) and either the header or payload CRC fails, saves that ~1–2 s 48 kHz mono WAV snippet so we can run offline RF forensics (`ohf_bench.py`) on the exact waveform!
 
-**Reporting an issue or sharing an on-air field trial:** Simply attach the session `.jsonl` file (plus 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) along with your rig model, band, and power level!
+**Reporting an issue or sharing an on-air field trial:** Please attach the session `.jsonl` file (plus 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) and include:
+- **Transceiver model, OS, and PTT method** (e.g., Yaesu FT-710, Windows 11, `flrig`)
+- **Band, dial frequency, RF power setting, and ALC reading**
+- **`/status` `tx_check` result** (especially your best peer-reported EVM on a strong path — this helps calibrate the EVM pass threshold across more radio models; see [docs/14](14-part97-spectrum-compliance.md))

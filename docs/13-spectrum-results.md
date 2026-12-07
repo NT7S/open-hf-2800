@@ -5,8 +5,15 @@ Bench measurements of the transmitted signal from an IC-7300 and an IC-705 on 20
 
 ## Summary
 
-- **The legal limits are met.** Averaged over four sweeps, G4 and G7 are 2,592–2,705 Hz wide (limit 2,800), and N3 is
-  441 Hz (limit 500). Harmonics are at least 56 dB down at 97 W (limit 43).
+- **The legal limits are met across all bands and narrow gears tested.** Averaged over four sweeps on the IC-7300, G4
+  is 2,631–2,696 Hz wide across 160 m, 80 m, 40 m, 20 m and 10 m (limit 2,800 Hz), G7 is 2,677 Hz, N3 is 450–454 Hz
+  and G0 is 446 Hz at 45–100 W peak (limit 500 Hz). On the IC-705, G4 and G7 stay at 2,592–2,593 Hz. Harmonics are at
+  least 56 dB down on 80 m, 20 m and 10 m (limit 43 dB).
+- **Far-out emissions (±3 to ±30 kHz) are well inside the limits.** Measured with the IC-705 as a stepped
+  direct-sampling receiver (AGC off, floor −114 to −119 dBc/Hz — ~40 dB quieter than the DSA815), IC-7300 G4 drops to
+  −101 to −107 dBc/Hz at ±10 kHz (worst discrete peak −78.7 dBc at 100 W and −82.9 dBc at 45 W, vs. the −43 dBc
+  § 97.307(d) spurious limit). Total power beyond ±5 kHz is at most 0.0034%, adding only 1–2 Hz to the 26 dB bandwidth
+  (2,635 Hz at 100 W; 2,707 Hz at 45 W).
 - **The IC-7300 leaves G4 and G7 only about 100 Hz of margin.** Its distortion widens them from the ideal 2,590 Hz to as
   much as 2,705 Hz. On the IC-705 they stay at 2,593 Hz.
 - **The −43 dBc splatter target is not met by either radio.** The IC-7300 gives −28 to −32 dBc at every power from 2 W to
@@ -48,20 +55,55 @@ floor, like all the results below, are not affected.
 | G4, direct | 45 W / 9 W | 4 | 2,705 Hz | −29.9 / −29.7 dBc |
 | G7, direct | 45 W / 9 W | 4 | 2,677 Hz | −30.5 / −30.1 dBc |
 | G4, direct | 100 W / 24 W | 4 | 2,634 Hz | −32.3 / −31.7 dBc |
-| N3 | 45 W / 11 W | 1 | 441 Hz (limit 500) | −31.7 / −32.0 dBc |
+| N3 (20 m) | 45 W / 11 W | 4 | 454 Hz (limit 500) | −30.9 / −31.2 dBc |
+| N3 (20 m) | 100 W / 34 W | 4 | 450 Hz (limit 500) | −32.6 / −33.3 dBc |
+| G0 (20 m) | 100 W / 49 W | 3 | 446 Hz (limit 500) | −34.9 / −37.9 dBc *(nominal 14.0755 MHz)* |
 
-Single sweeps of G4 scatter widely, because about −29 dBc of splatter on each side is right at the level that defines the
-26 dB bandwidth (0.25% of the power outside it). The 2,981 Hz reading was one such sweep; averaged sweeps at the same power
-give 2,705 Hz.
+### Multi-band G4 (IC-7300, 4-sweep average, 30 Hz RBW)
+
+| Band (USB-D dial) | Drive | 26 dB bandwidth | Splatter below / above |
+|---|---|---|---|
+| 160 m (1.840 MHz) | 50% | 2,695 Hz | −30.3 / −29.6 dBc |
+| 80 m (3.581 MHz) | 50% | 2,696 Hz | −30.6 / −29.8 dBc |
+| 40 m (7.088 MHz) | 50% | 2,631 Hz | −32.5 / −31.7 dBc |
+| 20 m (14.074 MHz) | 50% (100 W) | 2,634 Hz | −32.3 / −31.7 dBc |
+| 10 m (28.110 MHz) | 50% (100 W) | 2,641 Hz | −31.9 / −31.6 dBc |
+| 10 m (28.110 MHz) | 37.9% (45 W) | 2,654 Hz | −31.8 / −30.9 dBc |
 
 ### Harmonics
 
-| Tone | 2nd | 3rd | 4th | 5th |
+| Band & tone | 2nd | 3rd | 4th | 5th |
 |---|---|---|---|---|
-| 43 W | −68 dBc | −59 dBc | below −70 dBc | below −70 dBc |
-| 97 W, direct | −68 dBc | −56 dBc | −75 dBc | −74 dBc |
+| 80 m, 55% | −64.5 dBc | −57.6 dBc | −70.0 dBc | −68.2 dBc |
+| 20 m, 43 W | −68 dBc | −59 dBc | below −70 dBc | below −70 dBc |
+| 20 m, 97 W, direct | −68 dBc | −56 dBc | −75 dBc | −74 dBc |
+| 10 m, 105 W (50%) | −62.2 dBc | −69.8 dBc | −61.2 dBc | −73.8 dBc |
 
 Measured with 1 kHz RBW at each harmonic. The limit is −43 dBc.
+
+### Far-out skirt and spurious domain (±3 to ±30 kHz, IC-705 direct-sampling RX)
+
+Measured on 20 m (`bench/ic705_far_skirt.py`) with the IC-705 in USB-D, AGC off, ATT 20 dB fixed, stepped across
+offsets using three CI-V RF-gain tiers (`RFG 70 / 180 / 255`, calibrated on a weak tone as +27.11 dB and +41.55 dB
+above `RFG 70`, zero clipping). A pure 100 W tone verified the receiver's own floor at −114 to −119 dBc/Hz (−78 to
+−84 dBc per 2.8 kHz; worst spur −94.9 dBc) — roughly 40 dB quieter than the DSA815.
+
+| Offset | G4 100 W PSD (dBc/Hz) | G4 100 W worst peak | G4 45 W PSD (dBc/Hz) | G4 45 W worst peak | Domain |
+|---|---|---|---|---|---|
+| ±3 kHz | −66.7 / −67.7 | −43.0 dBc | −65.9 / −66.0 | −40.3 dBc | Out-of-band |
+| ±4 kHz | −72.6 / −71.0 | −47.4 dBc | −76.8 / −75.4 | −51.6 dBc | Out-of-band |
+| ±5 kHz | −79.6 / −78.3 | −55.5 dBc | −83.7 / −82.9 | −59.8 dBc | Out-of-band |
+| ±7 kHz | −89.3 / −88.2 | −65.6 dBc | −94.3 / −92.8 | −70.4 dBc | Out-of-band |
+| ±10 kHz | −102.1 / −100.8 | **−78.7 dBc** | −107.0 / −106.9 | **−82.9 dBc** | **Spurious (§ 97.307(d), −43 dBc)** |
+| ±15 kHz | −111.9 / −110.9 | −87.2 dBc | −109.8 / −110.5 | −84.4 dBc | Spurious |
+| ±20 kHz | −113.3 / −112.9 | −88.1 dBc | −110.4 / −110.3 | −84.4 dBc | Spurious |
+| ±30 kHz | −113.5 / −114.1 | −88.4 dBc | −110.7 / −109.9 | −84.3 dBc | Spurious |
+
+Integrated power beyond ±5 kHz is 0.0033% at 100 W (upper bound incl. RX floor 0.0034%) and 0.0012% at 45 W (upper
+bound 0.0014%), against the 0.2506% total 26 dB bandwidth budget. Combined with the DSA815 ±5 kHz traces, the full-span
+±30 kHz 26 dB bandwidth is **2,635 Hz** at 100 W (+1–2 Hz) and **2,707 Hz** at 45 W (+1–2 Hz). Consistent with the
+two-tone results below, 45 W has slightly higher close-in IMD3 (±3 kHz) but 4–6 dB lower higher-order IMD5/7 beyond
+±4 kHz.
 
 ### Two-tone tests (700 + 2,300 Hz)
 
@@ -136,7 +178,8 @@ A power cycle cleared it both times.
 3. **Check each transmitter, not the modulation.** G4–G7 pass on both radios, but the IC-7300 leaves only about 100 Hz.
    Narrowing the waveform would not help much (see below). Instead, the modem can confirm a transmitter is clean from
    the EVM its peer reports.
-4. **Still to measure:** other bands, and N3 at full power.
+4. **Still to measure:** additional radio models (Yaesu, Kenwood, Elecraft, SDR with DPD) to calibrate the EVM pass
+   level across transceivers.
 
 ## Why narrowing G4–G7 would not remove the margin problem
 
@@ -174,6 +217,17 @@ analyzer and an IC-705 receiving with its 3.6 kHz filter. Analyzer power reading
 | 56%, into ALC | 100 W | 2,661 Hz | −31.0 dBc | −22.5 dB | −8.5 dB |
 | 63%, into ALC | 100 W | 2,636 Hz | −32.1 dBc | −22.8 dB | −9.3 dB |
 | 71%, into ALC | 100 W | 2,634 Hz | −32.2 dBc | −23.0 dB | −9.2 dB |
+
+Narrow-gear EVM calibration on the same IC-7300 → IC-705 bench (`bench/evm_rx_cal.py`, 3–5 bursts each):
+
+| Signal | IC-7300 audio / PEP | 26 dB bandwidth | Worst splatter (500 Hz adj.) | IC-705 EVM (median) | Splatter − EVM |
+|---|---|---|---|---|---|
+| N3 | 50% / 100 W | 450 Hz | −32.6 dBc | −26.9 dB (5/5 OK) | −5.7 dB |
+| N3 | 37.9% / 45 W | 454 Hz | −30.9 dBc | −24.1 dB (5/5 OK) | −6.8 dB |
+| G0 | 50% / 100 W | 446 Hz | −34.9 dBc *(nominal)* | −27.6 dB (3/3 OK) | −7.3 dB |
+
+On narrow gears, the IC-7300's EVM reads about 4 dB cleaner than on wide G4 at the same drive, bringing the `Splatter −
+EVM` gap down to −5.7 to −6.8 dB on N3 (close to the 5.5 dB memoryless model bound).
 
 - **EVM tracks splatter closely on a real radio:** splatter = EVM − 9.0 dB, within ±0.4 dB, at every level.
   Bursts in a run agreed within 0.3 dB.

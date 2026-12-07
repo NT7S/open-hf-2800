@@ -36,13 +36,15 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
 )
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
-# 500 Hz Narrowband ACM ladder (472 Hz OBW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
+# 500 Hz Narrowband ACM ladder (440 Hz 26 dB BW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
 # L1 v2 (#10): 24 data + 16 UW (100 ms blocks, 60% efficiency) -> 80 / 240 / 480 / 720 bps PHY burst rate.
+# Thresholds are on the narrow 400-baud `est_snr_db` scale (which reads ~7.8 dB higher than 2500 Hz SNR),
+# calibrated to the AWGN RV0 100% decode knees (G0 ~2.4 dB, N1 ~5.4 dB, N2 ~10.8 dB, N3 ~14.0 dB).
 NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,  80, -10.0, -99.0,  48, 1),
-    GearProfile("N1", True, 240,  -2.0,   0.0,  96, 1),
-    GearProfile("N2", True, 480,   3.0,   5.0, 160, 2),
-    GearProfile("N3", True, 720,   8.0,  10.0, 224, 2),
+    GearProfile("G0", True,  80,  0.0, -99.0,  48, 1),
+    GearProfile("N1", True, 240,  5.0,   6.5,  96, 1),
+    GearProfile("N2", True, 480, 10.0,  11.5, 160, 2),
+    GearProfile("N3", True, 720, 14.0,  15.5, 224, 2),
 )
 NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
 ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}

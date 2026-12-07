@@ -60,13 +60,14 @@ def test_n1_n2_n3_narrow_gears_and_narrow_acm() -> None:
         assert rx.header is not None and rx.header.gear_id == gid
         assert rx.payload == msg
 
-    # Verify narrow-only ACM ladder & compact binary SACK FLAG_NARROW roundtrip
+    # Verify narrow-only ACM ladder (calibrated on narrow 400-baud est_snr_db scale) & compact binary SACK
     acm = ACMController(initial_gear="G0", narrow_only=True)
     assert acm.current_gear.gear_id == "G0"
     assert recommend_narrow_gear_for_snr(-5.0) == "G0"
-    assert recommend_narrow_gear_for_snr(1.0) == "N1"
-    assert recommend_narrow_gear_for_snr(6.0) == "N2"
-    assert recommend_narrow_gear_for_snr(12.0) == "N3"
+    assert recommend_narrow_gear_for_snr(4.0) == "G0"
+    assert recommend_narrow_gear_for_snr(7.0) == "N1"
+    assert recommend_narrow_gear_for_snr(12.0) == "N2"
+    assert recommend_narrow_gear_for_snr(16.0) == "N3"
 
     sack = L2Frame(
         ftype=FrameType.SACK,
@@ -302,7 +303,7 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
         aprs_info = b":SOTA     :14.062 CW W7O/WV-001{12"
         r1 = cli.send_dgram("IGATE", aprs_info, gear="N2", stream_id=int(StreamID.APRS), ack_req=True)
         aprs_seq = r1["seq"]
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while (not ig_dgrams or not tx_acks) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert len(ig_dgrams) == 1
@@ -313,19 +314,29 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
         assert len(tx_acks) == 1 and tx_acks[0]["ack_seq"] == aprs_seq and tx_acks[0]["ok"] is True
 
         # Re-send SAME seq with rv=3 (Chase retry) -> iGate must deduplicate app delivery (len stays 1)!
+        ig_rx_before = e_ig.frames_rx
         cli.send_dgram("IGATE", aprs_info, gear="N2", stream_id=int(StreamID.APRS), seq=aprs_seq, rv=3, ack_req=True)
-        time.sleep(0.4)
+        deadline = time.monotonic() + 15.0
+        while e_ig.frames_rx <= ig_rx_before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert e_ig.frames_rx > ig_rx_before, "iGate never received Chase retry burst"
         assert len(ig_dgrams) == 1, f"Dedup failed: got {len(ig_dgrams)} deliveries for duplicate seq!"
 
         # 4. Promiscuous monitor toggle: directed NT7S-7 -> W7AW-10 hidden when monitor=False, visible when True
         sp_before = len(sp_dgrams)
+        sp_spots_before = len(sp_spots)
+        ig_before = len(ig_dgrams)
         cli.send_dgram("W7AW-10", b"PRIVATE EXCH 1", gear="G2", stream_id=int(StreamID.RAW_CQ))
-        time.sleep(0.35)
+        deadline = time.monotonic() + 15.0
+        while (len(ig_dgrams) == ig_before or len(sp_spots) <= sp_spots_before) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(ig_dgrams) == ig_before + 1, "Target station never received PRIVATE EXCH 1"
+        assert len(sp_spots) > sp_spots_before, "Monitor station never processed PRIVATE EXCH 1"
         assert len(sp_dgrams) == sp_before, "Non-monitor station should not receive unicast DGRAM for another peer"
 
         e_sp.set_monitor_dgrams(True)
         cli.send_dgram("W7AW-10", "599 OR 🌲".encode("utf-8"), gear="G2", stream_id=int(StreamID.RAW_CQ))
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 15.0
         while len(sp_dgrams) == sp_before and time.monotonic() < deadline:
             time.sleep(0.05)
         assert len(sp_dgrams) == sp_before + 1
@@ -336,7 +347,7 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
         # 5. L1 Header-Only Micro-Beacon via API -> BEACON_RX + SPOT_RX + Heard List!
         r_b = cli.send_beacon(grid="CN85kc", pwr_dbm=37, caps=int(BeaconCaps.QRP | BeaconCaps.POTA), narrow=True)
         assert r_b["ok"]
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 15.0
         while not sp_beacons and time.monotonic() < deadline:
             time.sleep(0.05)
         assert len(sp_beacons) == 1

@@ -1801,8 +1801,13 @@ class OpenHFLinkEngine:
         dial_hz = self.backend.get_dial_freq_hz()
         carrier_hz = float(pkt.carrier_hz)
         rf_freq_hz = (dial_hz + carrier_hz + float(rx.total_cfo_hz)) if (dial_hz is not None and dial_hz > 0) else None
-        rec_wide = self.acm.recommend_gear_for_snr(rx.est_snr_db, rx.evm_db) if not self.narrow_only else "G2"
-        rec_narrow = recommend_narrow_gear_for_snr(rx.est_snr_db, rx.evm_db)
+        heard_narrow = rx.header is not None and rx.header.narrow_mode
+        wide_est = rx.est_snr_db - NARROW_SNR_OFFSET_DB if heard_narrow else rx.est_snr_db
+        wide_evm = rx.evm_db + NARROW_SNR_OFFSET_DB if heard_narrow else rx.evm_db
+        narrow_est = rx.est_snr_db if heard_narrow else rx.est_snr_db + NARROW_SNR_OFFSET_DB
+        narrow_evm = rx.evm_db if heard_narrow else rx.evm_db - NARROW_SNR_OFFSET_DB
+        rec_wide = self.acm.recommend_gear_for_snr(wide_est, wide_evm) if not self.narrow_only else "G2"
+        rec_narrow = recommend_narrow_gear_for_snr(narrow_est, narrow_evm)
         gear_id = rx.header.gear_id if rx.header is not None else "G0"
         cs_key = src_call.strip().upper()
 

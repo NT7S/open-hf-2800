@@ -102,7 +102,12 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--audio-in", default="", help="Input audio device index or substring (e.g. 'USB Audio')")
     p.add_argument("--audio-out", default="", help="Output audio device index or substring (e.g. 'USB Audio')")
-    p.add_argument("--tx-gain", type=float, default=0.5, help="Digital TX audio scaling (0.05..1.0, default 0.5 for zero-ALC headroom)")
+    p.add_argument(
+        "--tx-gain",
+        type=float,
+        default=0.5,
+        help="Digital TX audio scaling (0.1..1.0, default 0.5; keep OS mixer near 100%% and set power via rig RF POWER / USB MOD)",
+    )
     p.add_argument("--ptt-lead-ms", type=float, default=120.0, help="PTT key-up lead time before audio (ms)")
     p.add_argument("--ptt-tail-ms", type=float, default=120.0, help="PTT release tail time after audio (ms)")
     p.add_argument("--tx-timeout", type=float, default=15.0, help="Independent hardware-style PTT watchdog TOT in seconds (default 15.0)")
@@ -292,7 +297,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 f"OBW99={tx.spectrum.obw_99_hz:.0f} Hz, PAPR={tx.papr_999_db:.2f} dB)..."
             )
             backend.transmit(tx.baseband_iq, tx.usb_audio)
-            print("[ohf-daemon] Calibration burst complete. Adjust --tx-gain or OS slider for 0-1 bar ALC.")
+            print(
+                "[ohf-daemon] Calibration burst complete. Keep OS mixer near 100% and adjust the radio's "
+                "USB MOD / RF POWER (or --tx-gain if needed) for 0-1 bar ALC."
+            )
             return 0
         finally:
             backend.close()

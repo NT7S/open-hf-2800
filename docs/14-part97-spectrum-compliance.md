@@ -13,11 +13,11 @@ Measurement details and raw tables are in [docs/13](13-spectrum-results.md); the
 | Question | Answer | Evidence |
 |---|---|---|
 | Does the modem's own signal fit the 2.8 kHz limit? | Yes. Every wide gear (G1–G7) is 2,585–2,603 Hz wide by the § 97.3(a)(8) definition, and every narrow gear (G0, N1–N3) 439–440 Hz, before any transmitter distortion. | Section 4 |
-| Does it fit on real radios? | Yes on the two radios measured. An IC-7300 gave 2,634–2,711 Hz for G4 and G7 at 11–100 W peak, and an IC-705 2,592–2,593 Hz. N3 measured 441 Hz on the IC-7300. | Section 5 |
-| Is the margin large? | No. The IC-7300 leaves about 90–170 Hz. The width on a real radio depends mostly on the radio's own distortion, which is why the modem lets each station confirm its transmitter. | Sections 3 and 5 |
-| Are harmonics within § 97.307(d)? | Yes on the IC-7300: 56 dB or more below the fundamental at 97 W, against a limit of 43 dB. | Section 5 |
+| Does it fit on real radios? | Yes on the two radios measured. An IC-7300 gave 2,631–2,711 Hz for G4 and G7 across 160 m–10 m at 11–100 W peak (2,635–2,707 Hz including the ±5 to ±30 kHz wings), and an IC-705 2,592–2,593 Hz. N3 measured 450–454 Hz and G0 446 Hz on the IC-7300 (limit 500 Hz). | Section 5 |
+| Is the margin large? | No. The IC-7300 leaves about 90–170 Hz on wide gears (46–54 Hz on narrow gears). The width on a real radio depends mostly on the radio's own distortion, which is why the modem lets each station confirm its transmitter. | Sections 3 and 5 |
+| Are harmonics and far-out spurs within § 97.307(d)? | Yes on the IC-7300: harmonics are 56 dB or more below the fundamental across 80 m, 20 m and 10 m, and emissions beyond ±10 kHz (spurious domain) are −78.7 dBc or lower (limit −43 dB). | Section 5 |
 | Can a station confirm its own transmitter? | Yes, for distortion from amplifier nonlinearity: a peer-reported EVM of −26 dB or better proves the bandwidth is inside 2,800 Hz with margin, on any radio. | Section 6 |
-| What has not been shown? | Far-out emissions between ±5 and ±10 kHz and beyond on real radios, other bands, other radio models, and N-gear margins under strong distortion. | Section 7 |
+| What has not been shown? | Additional radio models (Yaesu, Kenwood, Elecraft, SDR with DPD) to calibrate the EVM pass level across transceivers, and memoryless-clipping worst-case bounds for enabling narrow gears in `tx_check`. | Section 7 |
 
 ## 2. The rules
 
@@ -151,20 +151,43 @@ narrowest one that satisfies the definition, so it never understates the bandwid
   splatter result below is at least 10 dB above that.
 - **Coupler and tuner:** a second coupler agreed within 1–2 dB; removing an external tuner changed results by 0.5 dB.
 
-### 5.3 Results (20 m, 14.074 MHz, into a dummy load)
+### 5.3 Results (into a dummy load)
+
+#### 20 m (14.074 MHz)
 
 | Radio | Signal | Peak power | 26 dB bandwidth | Splatter, worse adjacent channel |
 |---|---|---|---|---|
 | IC-7300 | G4 | 11 W | 2,662 Hz | −30.5 dBc |
-| IC-7300 | G4 | 45 W | 2,705–2,711 Hz | −29.7 dBc |
+| IC-7300 | G4 | 45 W | 2,705–2,711 Hz *(2,707 Hz full ±30 kHz)* | −29.7 dBc |
 | IC-7300 | G7 | 45 W | 2,677 Hz | −30.1 dBc |
-| IC-7300 | G4 | 100 W | 2,634–2,643 Hz | −31.7 dBc |
+| IC-7300 | G4 | 100 W | 2,634–2,643 Hz *(2,635 Hz full ±30 kHz)* | −31.7 dBc |
 | IC-7300 | G4, driven into ALC | 100 W | 2,634–2,661 Hz | −31.0 to −32.2 dBc |
-| IC-7300 | N3 (single sweep) | 45 W | 441 Hz | −31.7 dBc |
+| IC-7300 | N3 (4 sweeps) | 45 W | 454 Hz (limit 500) | −30.9 dBc |
+| IC-7300 | N3 (4 sweeps) | 100 W | 450 Hz (limit 500) | −32.6 dBc |
+| IC-7300 | G0 (3 sweeps) | 100 W | 446 Hz (limit 500) | −34.9 dBc *(nominal carrier)* |
 | IC-705 | G4 | 4–8 W | 2,593 Hz | −33.1 to −34.8 dBc |
 | IC-705 | G7 | 8 W | 2,592 Hz | −35.7 dBc |
 
-Harmonics on the IC-7300 with a 97 W tone: 2nd −68 dBc, 3rd −56 dBc, 4th −75 dBc, 5th −74 dBc (limit −43 dB).
+#### Other bands (IC-7300, G4, 4-sweep average)
+
+| Band (USB-D dial) | 26 dB bandwidth | Splatter, worse adjacent channel |
+|---|---|---|
+| 160 m (1.840 MHz) | 2,695 Hz | −29.6 dBc |
+| 80 m (3.581 MHz) | 2,696 Hz | −29.8 dBc |
+| 40 m (7.088 MHz) | 2,631 Hz | −31.7 dBc |
+| 10 m (28.110 MHz), 100 W | 2,641 Hz | −31.6 dBc |
+| 10 m (28.110 MHz), 45 W | 2,654 Hz | −30.9 dBc |
+
+#### Harmonics and far-out spurious domain (IC-7300, § 97.307(d) limit −43 dBc)
+
+- **Harmonics:** 20 m at 97 W: 2nd −68, 3rd −56, 4th −75, 5th −74 dBc. 80 m (55% drive): 2nd −64.5, 3rd −57.6,
+  4th −70.0, 5th −68.2 dBc. 10 m at 105 W: 2nd −62.2, 3rd −69.8, 4th −61.2, 5th −73.8 dBc.
+- **Far-out emissions (±3 to ±30 kHz on 20 m):** measured with the IC-705 as a stepped direct-sampling receiver
+  (`bench/ic705_far_skirt.py`, AGC off, ATT 20 dB, three calibrated CI-V RF-gain tiers; pure-tone receiver floor −114
+  to −119 dBc/Hz, ~40 dB quieter than the DSA815). At ±10 kHz (the start of the ITU-R SM.1539 spurious domain), G4 drops
+  to **−100.8 dBc/Hz** at 100 W (worst discrete peak **−78.7 dBc**) and **−106.9 dBc/Hz** at 45 W (worst peak
+  **−82.9 dBc**), falling past −110 dBc/Hz by ±15–30 kHz. Total integrated power beyond ±5 kHz is at most 0.0034%
+  (100 W) and 0.0014% (45 W), adding only **1–2 Hz** to the DSA815's ±5 kHz 26 dB bandwidth.
 
 ## 6. Self-confirmation: how any station checks its own transmitter
 
@@ -253,31 +276,29 @@ Working a strong local station on the air gives the same confirmation.
 
 ## 7. Open items
 
-1. **Far-out emissions on real radios.** The analyzer span covered ±5 kHz. Beyond about ±4 kHz the IC-7300's measured
-   level (about −42 to −45 dB relative to the in-band density) matches the DSA815's own phase-noise floor, so the radio's
-   true level there is unknown. If that level continued unchanged to ±15 kHz, the 45 W G4 bandwidth would be 2,802 Hz
-   and the 100 W bandwidth 2,657–2,678 Hz. The real radio level is almost certainly lower, but this has to be measured,
-   not assumed. Plan: a receiver with much lower phase noise than the analyzer (for example a modern direct-sampling
-   transceiver) tuned in steps from 3 to 30 kHz away from the IC-7300's G4 signal, measuring the power in
-   its passband against the on-channel power. This also measures the start of the spurious domain (beyond ±10 kHz)
-   against § 97.307(d).
-2. **More radio models,** to calibrate the EVM pass level. If two or three common radios show gaps near the IC-7300's
-   9 dB, a level near −22 to −23 dB would be justified, which would let typical radios confirm.
-3. **Other bands.** Only 20 m was measured. Transmitter distortion usually varies little from band to band, but 160 m
-   and 10 m in particular should be checked.
-4. **Narrow gears under distortion.** N3 measured 441 Hz of 500 in a single sweep at 45 W. Averaged measurements at
-   full power, and an EVM calibration for the narrow gears, are still needed, since § 97.221(c)(2) applies to them.
+1. **More radio models,** to calibrate the EVM pass level. If two or three common radios (Yaesu, Kenwood, Elecraft, an
+   SDR with DPD) show gaps near the IC-7300's 9 dB on wide gears, a pass level near −22 to −23 dB would be justified,
+   letting typical Class AB rigs confirm cleanly. Beta testers' `--log-dir` reports and bench runs with
+   `bench/evm_rx_cal.py --rx-only` will build this dataset.
+2. **Narrow-gear `tx_check` threshold.** Averaged full-power N3 (450–454 Hz) and G0 (446 Hz) pass the 500 Hz limit on
+   the IC-7300, and IC-705 EVM calibration gave a narrower `Splatter − EVM` gap of −5.7 to −6.8 dB on N3 (−7.3 dB on
+   G0). Before enabling narrow gears in `TxQualityMonitor`, we should run the same memoryless hard-clipping sweep on N3
+   that established the 5.5 dB worst-case bound for wide gears.
 
 ## 8. Reproducing the results
 
-All scripts are in `bench/`. Analyzer traces are saved as CSV in `bench/results/spectrum_lab/`.
+All scripts are in `bench/`. Analyzer traces and IC-705 sweeps are saved in `bench/results/spectrum_lab/`.
 
 ```bash
 /usr/bin/python3 bench/spectrum_test.py make                       # test signals with matched peak levels
-/usr/bin/python3 bench/dsa815_lab.py set-power 45 --start 30%       # audio level for a 45 W tone
-/usr/bin/python3 bench/dsa815_lab.py measure g4_45w g4 37% --sweeps 4
-/usr/bin/python3 bench/dsa815_lab.py harmonics 50%
-/usr/bin/python3 bench/spectrum_test.py analyze bench/results/spectrum_lab/g4_45w.csv
+/usr/bin/python3 bench/dsa815_lab.py --band 20m set-power 45 --start 30%
+/usr/bin/python3 bench/dsa815_lab.py --band 20m measure g4_45w g4 37.9% --sweeps 4
+/usr/bin/python3 bench/dsa815_lab.py --band 20m measure n3_100w n3 50% --sweeps 4
+/usr/bin/python3 bench/dsa815_lab.py --band 10m harmonics 50%
+/usr/bin/python3 bench/evm_rx_cal.py run n3_100w N3 --rx-source <IC705_SRC> --tx-vol 50% --dsa-csv bench/results/spectrum_lab/n3_100w.csv
+/usr/bin/python3 bench/ic705_far_skirt.py --band 20m --rx-source <IC705_SRC> sweep g4_100w g4 50% \
+  --att-near 20 --att-far 20 --rfg-near 70 --rfg-mid 180 --rfg-mid-step-db 27.11 --rfg-far 255 --rfg-step-db 41.55 \
+  --att-switch-hz 3500 --far-switch-hz 6500 --dsa-csv bench/results/spectrum_lab/ic7300_g4_100pep.csv
 ```
 
 Anyone with a spectrum analyzer can repeat the measurements on their own radio, and anyone without one can use

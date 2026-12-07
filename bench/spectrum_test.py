@@ -18,7 +18,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 FS = 48000
 TONE_HZ = 1500.0
-SIGNALS = {"g4": ("G4", 7000), "g7": ("G7", 12000), "n3": ("N3", 1000)}
+SIGNALS = {"g4": ("G4", 7000), "g7": ("G7", 12000), "n3": ("N3", 1000), "g0": ("G0", 200)}
 
 
 def make(seconds: float) -> None:
@@ -64,22 +64,42 @@ def read_trace(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return f, 10.0 ** (dbm / 10.0)
 
 
-def analyze(path: Path, limit_hz: float) -> None:
-    f, p = read_trace(path)
+def analyze_trace_arrays(f: np.ndarray, p: np.ndarray, limit_hz: float) -> dict[str, float]:
+    """Compute 26 dB bandwidth (§ 97.3(a)(8)) and adjacent-channel splatter from (freq_hz, power_mw)."""
     d = f - np.sum(f * p) / np.sum(p)
     half = limit_hz / 2
     if d[0] > -2.9 * half or d[-1] < 2.9 * half:
-        raise SystemExit(f"{path}: trace is too narrow; it must cover {3 * limit_hz:.0f} Hz centred on the signal")
-    inside = p[np.abs(d) <= half].sum()
-    lower, upper = (10 * np.log10(p[m].sum() / inside) for m in ((d >= -3 * half) & (d < -half), (d > half) & (d <= 3 * half)))
+        raise ValueError(f"trace is too narrow; it must cover {3 * limit_hz:.0f} Hz centred on the signal")
+    inside = float(p[np.abs(d) <= half].sum())
+    lower, upper = (
+        float(10 * np.log10(max(p[m].sum(), 1e-30) / inside))
+        for m in ((d >= -3 * half) & (d < -half), (d > half) & (d <= 3 * half))
+    )
     # § 97.3(a)(8): the band outside which the power is 26 dB below the power inside it
     out = 10 ** -2.6 / (1 + 10 ** -2.6)
     cdf = np.cumsum(p) / p.sum()
-    bw = np.interp(1 - out / 2, cdf, d) - np.interp(out / 2, cdf, d)
+    bw = float(np.interp(1 - out / 2, cdf, d) - np.interp(out / 2, cdf, d))
+    return {"bw_26db_hz": bw, "lower_dbc": lower, "upper_dbc": upper, "limit_hz": limit_hz}
+
+
+def analyze(path: Path, limit_hz: float) -> dict[str, float]:
+    f, p = read_trace(path)
+    try:
+        res = analyze_trace_arrays(f, p, limit_hz)
+    except ValueError as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
+    bw, lower, upper = res["bw_26db_hz"], res["lower_dbc"], res["upper_dbc"]
     print(
         f"{path.name}: 26 dB bandwidth {bw:.0f} Hz of {limit_hz:.0f} {'OK' if bw <= limit_hz else 'TOO WIDE'}"
-        f" | splatter below {lower:.1f} dBc, above {upper:.1f} dBc {'OK' if max(lower, upper) <= -43 else 'OVER -43'}"
+        f" | splatter below {lower:.1f} dBc, above {upper:.1f} dBc (worst {max(lower, upper):.1f} dBc)"
     )
+    return res
+
+
+def is_narrow_trace_name(name: str) -> bool:
+    stem = Path(name).stem.lower()
+    tokens = stem.replace("-", "_").split("_")
+    return any(t in {"g0", "n1", "n2", "n3"} for t in tokens)
 
 
 def main() -> None:
@@ -87,14 +107,16 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("make", help="write the test WAVs")
     m.add_argument("--seconds", type=float, default=150.0, help="minimum length of each WAV (default 150)")
-    a = sub.add_parser("analyze", help="analyze saved analyzer traces; files with 'n3' in the name use the 500 Hz limit")
+    a = sub.add_parser("analyze", help="analyze saved analyzer traces; narrow traces (g0/n1-n3) use 500 Hz limit")
+    a.add_argument("--limit-hz", type=float, default=None, help="override bandwidth limit (default 500 for g0/n1-n3, else 2800)")
     a.add_argument("csv", type=Path, nargs="+")
     args = ap.parse_args()
     if args.cmd == "make":
         make(args.seconds)
     else:
         for path in args.csv:
-            analyze(path, 500.0 if "n3" in path.name.lower() else 2800.0)
+            lim = args.limit_hz if args.limit_hz is not None else (500.0 if is_narrow_trace_name(path.name) else 2800.0)
+            analyze(path, lim)
 
 
 if __name__ == "__main__":

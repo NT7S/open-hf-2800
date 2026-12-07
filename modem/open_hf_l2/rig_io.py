@@ -29,9 +29,11 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
+import wave
 import xmlrpc.client
 import numpy as np
 
@@ -1743,30 +1745,39 @@ class PipeWireCivBackend(BaseRigBackend):
         tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
         scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
         pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        tmp_wav: str | None = None
         try:
+            with tempfile.NamedTemporaryFile(prefix="ohf_tx_", suffix=".wav", delete=False) as tf:
+                tmp_wav = tf.name
+            with wave.open(tmp_wav, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(AUDIO_FS_HZ))
+                wf.writeframes(pcm)
             self.ptt.set_ptt(True)
             time.sleep(self.ptt_lead_ms / 1000.0)
             proc = subprocess.Popen(
-                [
-                    "paplay",
-                    f"--device={self.sink_name}",
-                    "--raw",
-                    "--format=s16le",
-                    f"--rate={int(AUDIO_FS_HZ)}",
-                    "--channels=1",
-                ],
-                stdin=subprocess.PIPE,
+                ["paplay", "-d", self.sink_name, tmp_wav],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
             self._play_proc = proc
-            assert proc.stdin is not None
-            proc.stdin.write(pcm)
-            proc.stdin.close()
-            proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 3.0))
+            try:
+                proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
             self._play_proc = None
             time.sleep(self.ptt_tail_ms / 1000.0)
         finally:
             self._play_proc = None
             self.ptt.set_ptt(False)
+            if tmp_wav is not None:
+                try:
+                    os.unlink(tmp_wav)
+                except OSError:
+                    pass
             time.sleep(0.08)
             self._detector.reset()
             self._tx_active.clear()
@@ -1783,6 +1794,8 @@ class PipeWireCivBackend(BaseRigBackend):
                     "--format=s16le",
                     f"--rate={int(AUDIO_FS_HZ)}",
                     "--channels=1",
+                    "--latency-msec=40",
+                    "--process-time-msec=20",
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
