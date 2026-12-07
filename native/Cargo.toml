@@ -27,6 +27,7 @@ directories = "5"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 sha2 = "0.10"
 ciborium = "0.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 ohf-proto = { path = "crates/ohf-proto" }
 ohf-phy = { path = "crates/ohf-phy" }
 ohf-l2 = { path = "crates/ohf-l2" }

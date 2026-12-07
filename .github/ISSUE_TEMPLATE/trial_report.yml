@@ -1,0 +1,51 @@
+name: On-Air Field Trial Report
+description: Share real HF propagation results, rig compatibility, and tx_check EVM data
+title: "[Field Trial]: "
+labels: ["field-trial"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing `open-hf-2800` on the air! Reports from **Yaesu, Kenwood, Elecraft, Xiegu, FlexRadio, and Hermes-Lite 2 / ANAN** rigs are especially helpful for calibrating `tx_check` and T/R turnaround across hardware.
+
+        Click **Report** -> **Export Diagnostics .zip** in `ohf-gui` and drag the `.zip` into the notes box below.
+  - type: input
+    id: rig
+    attributes:
+      label: Transceiver, Power & Antenna
+      placeholder: e.g., Elecraft K3S, 35 W PEP (0-1 bar ALC), 40m dipole
+    validations:
+      required: true
+  - type: input
+    id: path
+    attributes:
+      label: Band, Path & Peer Station
+      placeholder: e.g., 40m 7.088 MHz USB-D, ~250 km NVIS with W7AW
+    validations:
+      required: true
+  - type: input
+    id: metrics
+    attributes:
+      label: Peak Gear, SNR & Peer tx_check EVM
+      placeholder: e.g., Reached G5 (7500 bps), SNR +16 to +21 dB, tx_check confirmed (-27.0 dB)
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Client
+      options:
+        - Linux + ohf-gui
+        - Windows + ohf-gui
+        - macOS + ohf-gui
+        - Linux / RPi CLI (ohf-chat / ohf-qso)
+        - Windows CLI
+        - macOS CLI
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Session Notes & Diagnostics Bundle
+      description: How did chat, file transfer, rapid QSO, or Pat P2P feel? Drag `ohf-report-*.zip` or `.jsonl` logs here.
+      placeholder: (Observations + drag `ohf-report-*.zip` here)
+    validations:
+      required: true

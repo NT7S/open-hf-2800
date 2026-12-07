@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: No GitHub account? Email your report to NT7S
+    url: mailto:milldrum@gmail.com?subject=%5Bopen-hf-2800%5D%20Report
+    about: Don't have a GitHub account? Click Report -> Export Diagnostics .zip in ohf-gui and email it with [open-hf-2800] in the subject.

@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a problem with ohf-gui, ohf-daemon, audio/CAT/PTT, or on-air decoding
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Fastest way to give complete diagnostics:** Click **Report** (top-right of `ohf-gui`) -> **Export Diagnostics .zip**, then drag and drop the generated `ohf-report-*.zip` file right into the box below!
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe what went wrong and what you expected to happen.
+      placeholder: e.g., Connected to W7AW on 20m, file transfer stalled at 45% after a fade...
+    validations:
+      required: true
+  - type: input
+    id: rig
+    attributes:
+      label: Transceiver & Interface
+      description: Radio model, CAT/PTT method, and audio interface.
+      placeholder: e.g., Yaesu FT-710 via FLRIG + USB Audio CODEC
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Windows 11 / 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Raspberry Pi / ARM Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: open-hf-2800 Version / Commit
+      placeholder: e.g., v0.3.2-beta + ohf-gui 0.4.0-alpha.1
+  - type: input
+    id: band_mode
+    attributes:
+      label: Band, Mode & TX Check EVM
+      placeholder: e.g., 20m 14.115 MHz USB-D, Wide G4, tx_check -24.5 dB
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Diagnostics Attachment
+      description: Drag and drop your `ohf-report-*.zip` bundle (or `.jsonl` log / screenshot) here.
+      placeholder: |
+        1. ...
+        2. ...
+        (Drag `ohf-report-*.zip` here)

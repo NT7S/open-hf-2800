@@ -3,12 +3,18 @@
 pub mod adif;
 pub mod client;
 pub mod config;
+pub mod diagnostics;
 pub mod state;
 pub mod supervisor;
 pub mod waterfall;
 
 pub use adif::{freq_to_band, QsoLogEntry};
 pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind};
+pub use diagnostics::{
+    build_github_issue_url, build_mailto_url, export_diagnostics_bundle,
+    export_diagnostics_bundle_to, format_plain_summary, DiagnosticReportInput, ExportedBundle,
+    ReportKind, DEFAULT_REPORT_EMAIL,
+};
 pub use state::{
     pack_file_stream_payload, AppController, AppState, ChatMessage, ConnectionState,
     FileTransferItem, HeardEntry, QsoFeedItem, TransferDir,
@@ -77,5 +83,46 @@ mod tests {
         let meta_len = u32::from_be_bytes(packed[0..4].try_into().unwrap()) as usize;
         assert_eq!(packed.len(), 4 + meta_len + 12);
         assert_eq!(&packed[4 + meta_len..], b"Hello HF 73!");
+    }
+
+    #[test]
+    fn diagnostics_bundle_packs_json_logs_and_wavs() {
+        let tmp = std::env::temp_dir().join("ohf_diag_bundle_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let log_dir = tmp.join("logs");
+        let wav_dir = log_dir.join("failed_bursts");
+        std::fs::create_dir_all(&wav_dir).unwrap();
+        std::fs::write(
+            log_dir.join("ohf_session_NT7S_20261207.jsonl"),
+            b"{\"kind\":\"startup\"}\n",
+        )
+        .unwrap();
+        std::fs::write(wav_dir.join("fail_001.wav"), b"RIFF0000WAVE").unwrap();
+
+        let mut cfg = ClientConfig::default();
+        cfg.callsign = "NT7S-1".into();
+        cfg.log_dir = log_dir.to_string_lossy().into_owned();
+        let st = AppState::new(cfg, Some("test".into()));
+        let mut dlogs = std::collections::VecDeque::new();
+        dlogs.push_back("[ohf-daemon] ready".into());
+        let input = DiagnosticReportInput {
+            kind: ReportKind::Bug,
+            rig_model: "IC-7300".into(),
+            band_power: "20m 25W".into(),
+            summary: "Sample bug".into(),
+            include_failed_wavs: true,
+        };
+
+        let out = export_diagnostics_bundle_to(&tmp, &st, &dlogs, &input).unwrap();
+        assert_eq!(out.jsonl_count, 1);
+        assert_eq!(out.wav_count, 1);
+        assert!(out.zip_path.is_file());
+        let f = std::fs::File::open(&out.zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        assert!(archive.by_name("report.json").is_ok());
+        assert!(archive.by_name("daemon.log").is_ok());
+        assert!(archive.by_name("logs/ohf_session_NT7S_20261207.jsonl").is_ok());
+        assert!(archive.by_name("failed_bursts/fail_001.wav").is_ok());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

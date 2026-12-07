@@ -6,7 +6,9 @@ use std::sync::Arc;
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
-    AppController, ConnectionState, DaemonMode, PttKind, QsoLogEntry, TransferDir,
+    build_github_issue_url, build_mailto_url, export_diagnostics_bundle, format_plain_summary,
+    AppController, ConnectionState, DaemonMode, DiagnosticReportInput, ExportedBundle, PttKind,
+    QsoLogEntry, ReportKind, TransferDir, DEFAULT_REPORT_EMAIL,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -45,6 +47,10 @@ pub struct OhfGuiApp {
     // Frequency entry
     freq_mhz_input: String,
     show_logs_drawer: bool,
+    show_report_modal: bool,
+    report_input: DiagnosticReportInput,
+    last_exported_bundle: Option<ExportedBundle>,
+    report_feedback_msg: Option<String>,
     deck_height: f32,
 }
 
@@ -85,6 +91,10 @@ impl OhfGuiApp {
             selected_heard: if is_capture { Some("K7POTA".into()) } else { None },
             freq_mhz_input: freq_mhz,
             show_logs_drawer: false,
+            show_report_modal: false,
+            report_input: DiagnosticReportInput::default(),
+            last_exported_bundle: None,
+            report_feedback_msg: None,
             deck_height: 270.0,
         };
         if !is_capture {
@@ -229,6 +239,14 @@ impl OhfGuiApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.show_logs_drawer, "Logs");
+                    if ui
+                        .small_button("Report")
+                        .on_hover_text("Export diagnostics .zip or report a bug / enhancement")
+                        .clicked()
+                    {
+                        self.show_report_modal = true;
+                        self.report_feedback_msg = None;
+                    }
                 });
             });
 
@@ -1486,6 +1504,10 @@ impl eframe::App for OhfGuiApp {
                 egui::Stroke::new(2.0_f32, sep_col),
             );
 
+            if self.show_report_modal {
+                self.show_report_dialog(ctx);
+            }
+
             // Tab Bar
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, ActiveTab::ChatFiles, "💬 Chat & Files");
@@ -1502,6 +1524,144 @@ impl eframe::App for OhfGuiApp {
                 ActiveTab::Setup => self.show_setup_tab(ui),
             }
         });
+    }
+}
+
+impl OhfGuiApp {
+    fn show_report_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_report_modal;
+        egui::Window::new("Report Issue / Export Diagnostics")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.label("Create a privacy-safe .zip bundle containing your session JSONL logs, daemon output, rig/mode settings, tx_check EVM, and optional failed-burst WAVs.");
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.strong("Type:");
+                    ui.radio_value(&mut self.report_input.kind, ReportKind::Bug, "Bug Report");
+                    ui.radio_value(
+                        &mut self.report_input.kind,
+                        ReportKind::Enhancement,
+                        "Enhancement",
+                    );
+                    ui.radio_value(
+                        &mut self.report_input.kind,
+                        ReportKind::TrialReport,
+                        "On-Air Trial",
+                    );
+                });
+
+                ui.add_space(4.0);
+                egui::Grid::new("report_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Transceiver Model:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.report_input.rig_model)
+                                .desired_width(310.0)
+                                .hint_text("e.g., Icom IC-7300 / Yaesu FT-710 / Elecraft K3S"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Band / Power / Ant:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.report_input.band_power)
+                                .desired_width(310.0)
+                                .hint_text("e.g., 20m 14.115 MHz, 25W, dipole"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                ui.label("What happened or what would you like improved?");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.report_input.summary)
+                        .desired_rows(4)
+                        .desired_width(470.0)
+                        .hint_text("Describe the issue, trial result, or suggestion..."),
+                );
+
+                ui.checkbox(
+                    &mut self.report_input.include_failed_wavs,
+                    "Include up to 5 recent failed-burst WAV files (helpful for RF/decode bugs)",
+                );
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(RichText::new("📦 Export Diagnostics .zip").strong())
+                        .clicked()
+                    {
+                        let res = {
+                            let st = self.ctrl.state.lock().unwrap();
+                            let dlogs = self.ctrl.daemon_logs.lock().unwrap();
+                            export_diagnostics_bundle(&st, &dlogs, &self.report_input)
+                        };
+                        match res {
+                            Ok(bundle) => {
+                                let msg = format!(
+                                    "Saved {} ({} KB: report.json, {} JSONL, {} WAV)",
+                                    bundle.zip_path.display(),
+                                    (bundle.zip_bytes / 1024).max(1),
+                                    bundle.jsonl_count,
+                                    bundle.wav_count
+                                );
+                                if let Some(parent) = bundle.zip_path.parent() {
+                                    open_in_file_manager(&parent.to_string_lossy());
+                                }
+                                self.last_exported_bundle = Some(bundle);
+                                self.report_feedback_msg = Some(msg);
+                            }
+                            Err(e) => {
+                                self.report_feedback_msg = Some(format!("Export failed: {e}"));
+                            }
+                        }
+                    }
+
+                    if ui.button("🌐 Open GitHub Issue").clicked() {
+                        let url = {
+                            let st = self.ctrl.state.lock().unwrap();
+                            build_github_issue_url(&st, &self.report_input)
+                        };
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+
+                    if ui
+                        .button("✉ Email Report")
+                        .on_hover_text(format!(
+                            "Opens your mail app addressed to {DEFAULT_REPORT_EMAIL} with [open-hf-2800] subject tag (attach the exported .zip)"
+                        ))
+                        .clicked()
+                    {
+                        let url = {
+                            let st = self.ctrl.state.lock().unwrap();
+                            let zp = self.last_exported_bundle.as_ref().map(|b| b.zip_path.as_path());
+                            build_mailto_url(DEFAULT_REPORT_EMAIL, &st, &self.report_input, zp)
+                        };
+                        ctx.open_url(egui::OpenUrl::same_tab(url));
+                    }
+
+                    if ui.button("📋 Copy Summary").clicked() {
+                        let txt = {
+                            let st = self.ctrl.state.lock().unwrap();
+                            let zp = self.last_exported_bundle.as_ref().map(|b| b.zip_path.as_path());
+                            format_plain_summary(&st, &self.report_input, zp)
+                        };
+                        ctx.copy_text(txt);
+                        self.report_feedback_msg = Some("Copied report summary to clipboard.".into());
+                    }
+                });
+
+                if let Some(msg) = &self.report_feedback_msg {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(msg).color(Color32::from_rgb(130, 240, 175)).size(11.5));
+                }
+            });
+        self.show_report_modal = open;
     }
 }
 

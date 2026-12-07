@@ -1,0 +1,34 @@
+name: Enhancement / Feature Request
+description: Suggest a UX improvement, rig support addition, or new workflow capability
+title: "[Enhancement]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop GUI (ohf-gui)
+        - Waterfall / Spectrum / Constellation
+        - Chat & Resumable Files
+        - Rapid QSO / POTA / SOTA / ADIF
+        - Winlink / Pat Bridge
+        - Audio / CAT / PTT Rig Support
+        - PHY / L2 Protocol & DSP
+        - Documentation / Install
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow or pain point does this solve?
+      placeholder: e.g., When hunting POTA on 4 slots, I want a keyboard shortcut to switch S1-S4...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / Behavior
+      placeholder: Describe how you'd like it to look or behave.
+    validations:
+      required: true

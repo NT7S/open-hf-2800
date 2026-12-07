@@ -16,3 +16,4 @@ directories.workspace = true
 chrono.workspace = true
 sha2.workspace = true
 ciborium.workspace = true
+zip.workspace = true

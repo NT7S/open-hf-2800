@@ -116,7 +116,7 @@ Choose your PTT driver:
   - **Daemon pill:** Green `LOCAL :<api>/:<ohft>` or `REMOTE :<api>`, yellow `STARTING...`, red `ERROR` (hover for details), or `OFFLINE`, paired with **Start / Stop**.
   - **Dial Frequency:** Live yellow CAT readout (`14.1150 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
   - **Quick Trial Presets (`40m`, `30m N`, `20m`, `10m`):** Sets the logged/manual frequency to the suggested trial channels (`7.088`, `10.133`, `14.115`, `28.110 MHz`). *(Does not QSY your rig's VFO automatically—tune your rig to match.)*
-  - **`Logs` toggle (far right):** Opens a resizable bottom drawer showing live `ohf-daemon` trace lines for troubleshooting.
+  - **`Report` button & `Logs` toggle (far right):** **Report** opens the 1-click Diagnostics & Feedback dialog (exports a privacy-safe `ohf-report-*.zip` bundle containing `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional failed-burst WAVs, with buttons to open a pre-filled GitHub Issue, open your email client, or copy a plain-text summary). **Logs** toggles the live bottom daemon diagnostics drawer.
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
   - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
@@ -250,4 +250,4 @@ You can test every feature end-to-end on your bench with two transceivers connec
 | **Transmit holds off with `BUSY` in local noise** | Enable **`Override BUSY`** in the Top HUD (attended mode only) after listening to confirm the frequency is clear. |
 | **Constellation looks smeared or `TX CHECK` warns `CHECK ALC`** | Check rig filter width (2.8–3.0 kHz), confirm NB/NR/COMP are **OFF**, set **AGC-SLOW**, keep OS playback near 100%, and reduce rig USB MOD / RF POWER until ALC is 0–1 bar. |
 | **Drag-and-drop doesn't work on Linux Wayland/Hyprland** | Upstream `winit 0.30` Wayland doesn't wire file drops yet—use **`📁 Choose & Send File...`** (uses native `xdg-desktop-portal`). |
-| **Need detailed diagnostics for a bug report** | Toggle **`Logs`** in the top-right corner, and attach your UTC `.jsonl` session log from `~/.local/share/open-hf-2800/logs/` (plus any `failed_bursts/*.wav` if captured). |
+| **Need to report a bug, trial result, or enhancement** | Click **`Report`** in the top-right corner of `ohf-gui` → **`Export Diagnostics .zip`** to pack `report.json`, recent `.jsonl` logs, daemon output, and optional `failed_bursts/*.wav` into one `.zip`, then click **`Open GitHub Issue`** — or **`Email Report`** (addressed to `milldrum@gmail.com` with `[open-hf-2800]` in the subject) if you don't have a GitHub account. |

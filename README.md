@@ -72,7 +72,7 @@ cd ..
 - **Transceiver checklist, CLI usage & Pat P2P reference:** **[docs/08-operator-setup-guide.md](docs/08-operator-setup-guide.md)**
 
 - **Suggested USB-D trial frequencies:** 40 m `7.088 MHz`, 20 m `14.115 MHz`, 10 m `28.110 MHz` (or 30 m `10.133 MHz` with 500 Hz Narrow Only).
-- **Alpha/beta-tester feedback:** `ohf-gui` automatically logs UTC `.jsonl` session files (and failed burst WAVs) to your local app data `logs/` folder (CLI users: pass `--log-dir ./ohf_logs --save-failed-wavs`). Please share your `.jsonl` log along with your rig model, OS, band/power, and `tx_check` EVM—especially on **Yaesu, Kenwood, Elecraft, FlexRadio, or Hermes-Lite 2 / ANAN (PureSignal DPD)** across Windows, macOS, and Linux.
+- **Alpha/beta-tester feedback:** In `ohf-gui`, click **`Report`** (top-right) → **`Export Diagnostics .zip`** and either click **`Open GitHub Issue`** or **`Email Report`** (`milldrum@gmail.com` with `[open-hf-2800]` in the subject if you don't have a GitHub account). CLI users: pass `--log-dir ./ohf_logs --save-failed-wavs`. Reports from **Yaesu, Kenwood, Elecraft, FlexRadio, and Hermes-Lite 2 / ANAN (PureSignal DPD)** across Windows, macOS, and Linux are especially helpful!
 
 ---
 

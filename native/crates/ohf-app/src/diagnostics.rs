@@ -1,0 +1,364 @@
+//! One-click privacy-safe diagnostics bundle (`.zip`) & issue-link builders for bug/trial reporting.
+
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use directories::ProjectDirs;
+use serde::Serialize;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::state::AppState;
+
+const MAX_JSONL_LOGS: usize = 2;
+const MAX_FAILED_WAVS: usize = 5;
+const MAX_SINGLE_WAV_BYTES: u64 = 2_500_000;
+/// Default email recipient for testers without a GitHub account.
+pub const DEFAULT_REPORT_EMAIL: &str = "milldrum@gmail.com";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    Bug,
+    Enhancement,
+    TrialReport,
+}
+
+impl ReportKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bug => "Bug Report",
+            Self::Enhancement => "Enhancement Request",
+            Self::TrialReport => "On-Air Trial Report",
+        }
+    }
+
+    pub fn github_template(self) -> &'static str {
+        match self {
+            Self::Bug => "bug_report.yml",
+            Self::Enhancement => "feature_request.yml",
+            Self::TrialReport => "trial_report.yml",
+        }
+    }
+
+    pub fn subject_prefix(self) -> &'static str {
+        match self {
+            Self::Bug => "[Bug]",
+            Self::Enhancement => "[Enhancement]",
+            Self::TrialReport => "[Field Trial]",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticReportInput {
+    pub kind: ReportKind,
+    pub rig_model: String,
+    pub band_power: String,
+    pub summary: String,
+    pub include_failed_wavs: bool,
+}
+
+impl Default for DiagnosticReportInput {
+    fn default() -> Self {
+        Self {
+            kind: ReportKind::Bug,
+            rig_model: String::new(),
+            band_power: String::new(),
+            summary: String::new(),
+            include_failed_wavs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedBundle {
+    pub zip_path: PathBuf,
+    pub zip_bytes: u64,
+    pub jsonl_count: usize,
+    pub wav_count: usize,
+}
+
+fn reports_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800") {
+        dirs.data_local_dir().join("reports")
+    } else {
+        PathBuf::from("ohf_reports")
+    }
+}
+
+fn sanitize_filename_token(s: &str) -> String {
+    let cleaned: String = s
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "N0CALL".into()
+    } else {
+        cleaned
+    }
+}
+
+fn newest_files(dir: &Path, ext: &str, max_count: usize, max_bytes: Option<u64>) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let matches_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case(ext))
+            .unwrap_or(false);
+        if !matches_ext {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Some(limit) = max_bytes {
+            if meta.len() > limit {
+                continue;
+            }
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        items.push((mtime, path));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(max_count).map(|(_, p)| p).collect()
+}
+
+pub fn export_diagnostics_bundle(
+    state: &AppState,
+    daemon_logs: &VecDeque<String>,
+    input: &DiagnosticReportInput,
+) -> Result<ExportedBundle, std::io::Error> {
+    let out_dir = reports_dir();
+    export_diagnostics_bundle_to(&out_dir, state, daemon_logs, input)
+}
+
+pub fn export_diagnostics_bundle_to(
+    out_dir: &Path,
+    state: &AppState,
+    daemon_logs: &VecDeque<String>,
+    input: &DiagnosticReportInput,
+) -> Result<ExportedBundle, std::io::Error> {
+    fs::create_dir_all(out_dir)?;
+    let now = Utc::now();
+    let call_tok = sanitize_filename_token(&state.config.callsign);
+    let zip_name = format!(
+        "ohf-report-{}-{}.zip",
+        call_tok,
+        now.format("%Y%m%d_%H%M%SZ")
+    );
+    let zip_path = out_dir.join(zip_name);
+
+    let file = File::create(&zip_path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    // 1. Structured report.json (privacy-safe: no tokens/credentials, no arbitrary user paths)
+    let report = serde_json::json!({
+        "schema_version": 1,
+        "generated_utc": now.to_rfc3339(),
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile": state.profile_name,
+        "report_kind": input.kind,
+        "rig_model": input.rig_model.trim(),
+        "band_power": input.band_power.trim(),
+        "summary": input.summary.trim(),
+        "station": {
+            "callsign": state.config.callsign,
+            "grid": state.config.grid,
+            "daemon_mode": state.config.daemon_mode,
+            "audio_backend": state.config.audio_backend,
+            "ptt_kind": state.config.ptt_kind,
+            "tx_gain": state.config.tx_gain,
+            "narrow_only": state.config.narrow_only,
+            "narrow_slots_enabled": state.config.narrow_slots_enabled,
+            "waterfall_fps": state.config.waterfall_fps,
+            "winlink_enabled": state.config.winlink_enabled,
+        },
+        "link_status": state.link_status,
+        "heard_count": state.heard.len(),
+        "transfers_count": state.transfers.len(),
+        "measured_waterfall_fps": state.waterfall.measured_fps,
+    });
+    let report_json = serde_json::to_vec_pretty(&report)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    zip.start_file("report.json", opts)
+        .map_err(std::io::Error::other)?;
+    zip.write_all(&report_json)?;
+
+    // 2. Live daemon stdout/stderr tail
+    if !daemon_logs.is_empty() {
+        zip.start_file("daemon.log", opts)
+            .map_err(std::io::Error::other)?;
+        for line in daemon_logs {
+            zip.write_all(line.as_bytes())?;
+            zip.write_all(b"\n")?;
+        }
+    }
+
+    // 3. Recent UTC JSONL session logs & optional failed burst WAVs
+    let mut jsonl_count = 0usize;
+    let mut wav_count = 0usize;
+    if !state.config.log_dir.trim().is_empty() {
+        let log_dir = Path::new(state.config.log_dir.trim());
+        for log_p in newest_files(log_dir, "jsonl", MAX_JSONL_LOGS, Some(5_000_000)) {
+            if let Ok(bytes) = fs::read(&log_p) {
+                let fname = log_p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "session.jsonl".into());
+                zip.start_file(format!("logs/{fname}"), opts)
+                    .map_err(std::io::Error::other)?;
+                zip.write_all(&bytes)?;
+                jsonl_count += 1;
+            }
+        }
+        if input.include_failed_wavs {
+            let wav_dir = log_dir.join("failed_bursts");
+            for wav_p in newest_files(&wav_dir, "wav", MAX_FAILED_WAVS, Some(MAX_SINGLE_WAV_BYTES))
+            {
+                if let Ok(bytes) = fs::read(&wav_p) {
+                    let fname = wav_p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "failed.wav".into());
+                    zip.start_file(format!("failed_bursts/{fname}"), opts)
+                        .map_err(std::io::Error::other)?;
+                    zip.write_all(&bytes)?;
+                    wav_count += 1;
+                }
+            }
+        }
+    }
+
+    zip.finish().map_err(std::io::Error::other)?;
+    let zip_bytes = fs::metadata(&zip_path)?.len();
+    Ok(ExportedBundle {
+        zip_path,
+        zip_bytes,
+        jsonl_count,
+        wav_count,
+    })
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_plain_summary(
+    state: &AppState,
+    input: &DiagnosticReportInput,
+    zip_path: Option<&Path>,
+) -> String {
+    let tx_evm = state
+        .link_status
+        .as_ref()
+        .and_then(|s| s.tx_check.best_evm_db)
+        .map(|e| format!("{e:.1} dB"))
+        .unwrap_or_else(|| "none".into());
+    let dial = state
+        .link_status
+        .as_ref()
+        .and_then(|s| s.dial_freq_hz)
+        .map(|f| format!("{:.4} MHz", f / 1e6))
+        .unwrap_or_else(|| "unknown".into());
+    let mut s = format!(
+        "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nRig: {}\nBand/Power: {} (CAT: {})\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
+        state.config.callsign,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if input.rig_model.trim().is_empty() { "(specify)" } else { input.rig_model.trim() },
+        if input.band_power.trim().is_empty() { "(specify)" } else { input.band_power.trim() },
+        dial,
+        state.config.ptt_kind.label(),
+        state.config.narrow_only,
+        tx_evm,
+        input.summary.trim(),
+    );
+    if let Some(p) = zip_path {
+        s.push_str(&format!("\nDiagnostics bundle to attach: {}\n", p.display()));
+    }
+    s
+}
+
+pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -> String {
+    let tmpl = input.kind.github_template();
+    let ver = format!(
+        "ohf-gui {} ({}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let rig = format!(
+        "{} ({})",
+        input.rig_model.trim(),
+        state.config.ptt_kind.label()
+    );
+    let tx_evm = state
+        .link_status
+        .as_ref()
+        .and_then(|s| s.tx_check.best_evm_db)
+        .map(|e| format!("tx_check {e:.1} dB"))
+        .unwrap_or_default();
+    let band_mode = format!("{} {}", input.band_power.trim(), tx_evm).trim().to_owned();
+
+    format!(
+        "https://github.com/NT7S/open-hf-2800/issues/new?template={}&version={}&rig={}&band_mode={}&summary={}",
+        percent_encode(tmpl),
+        percent_encode(&ver),
+        percent_encode(rig.trim()),
+        percent_encode(&band_mode),
+        percent_encode(input.summary.trim()),
+    )
+}
+
+pub fn build_mailto_url(
+    recipient: &str,
+    state: &AppState,
+    input: &DiagnosticReportInput,
+    zip_path: Option<&Path>,
+) -> String {
+    let to = if recipient.trim().is_empty() {
+        DEFAULT_REPORT_EMAIL
+    } else {
+        recipient.trim()
+    };
+    let subj = format!(
+        "[open-hf-2800]{} ({})",
+        input.kind.subject_prefix(),
+        state.config.callsign
+    );
+    let body = format_plain_summary(state, input, zip_path);
+    format!(
+        "mailto:{}?subject={}&body={}",
+        to,
+        percent_encode(&subj),
+        percent_encode(&body),
+    )
+}
