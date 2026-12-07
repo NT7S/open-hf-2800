@@ -1,0 +1,11 @@
+[package]
+name = "ohf-l2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L2 Wire v2 (0x32) ARQ/IR-HARQ/ACM link engine, Part 97 compliance & Winlink TNC shim"
+
+[dependencies]
+ohf-proto.workspace = true
+ohf-phy.workspace = true
+thiserror.workspace = true

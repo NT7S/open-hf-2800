@@ -85,6 +85,13 @@ class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
     _manual_freq_hz: float | None = None
+    on_audio_tap: Callable[[np.ndarray, bool], None] | None = None
+
+    def is_tx_active(self) -> bool:
+        return False
+
+    def test_ptt(self, duration_ms: int = 500) -> bool:
+        return False
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
@@ -1050,6 +1057,11 @@ class UdpAudioBackend(BaseRigBackend):
         self._rx_thread.start()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
+        if self.on_audio_tap is not None:
+            try:
+                self.on_audio_tap(usb_audio, True)
+            except Exception:
+                pass
         pcm = np.clip(np.round(usb_audio * 32767.0), -32768, 32767).astype("<i2").tobytes()
         self._tx_id = (self._tx_id + 1) & 0xFFFF
         chunks = [pcm[i : i + self._CHUNK_BYTES] for i in range(0, len(pcm), self._CHUNK_BYTES)]
@@ -1079,6 +1091,11 @@ class UdpAudioBackend(BaseRigBackend):
                 del assemblies[msg_id]
                 del totals[msg_id]
                 samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
+                if self.on_audio_tap is not None:
+                    try:
+                        self.on_audio_tap(samples, False)
+                    except Exception:
+                        pass
                 pad = np.zeros(int(0.15 * AUDIO_FS_HZ), dtype=np.float64)
                 full = np.concatenate([pad, samples, pad])
                 self._rx_q.put(RxBurstPacket(samples=full, is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=time.monotonic()))
@@ -1555,6 +1572,11 @@ class SoundDeviceBackend(BaseRigBackend):
         if self._tx_active.is_set() or self._closed:
             return
         blk = indata[:, 0].astype(np.float64, copy=True)
+        if self.on_audio_tap is not None:
+            try:
+                self.on_audio_tap(blk, False)
+            except Exception:
+                pass
         pk = float(np.max(np.abs(blk))) if len(blk) else 0.0
         rm = float(np.sqrt(np.mean(blk ** 2))) if len(blk) else 0.0
         with self._level_lock:
@@ -1631,9 +1653,31 @@ class SoundDeviceBackend(BaseRigBackend):
         cat_f = self._refresh_cat_freq()
         return cat_f if cat_f is not None else self._manual_freq_hz
 
+    def is_tx_active(self) -> bool:
+        return bool(self._tx_active.is_set())
+
+    def test_ptt(self, duration_ms: int = 500) -> bool:
+        if self._tx_active.is_set():
+            return False
+        dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_active.set()
+        try:
+            keyed = bool(self.ptt.set_ptt(True))
+            if keyed:
+                time.sleep(dur)
+            return keyed
+        finally:
+            self.ptt.set_ptt(False)
+            self._tx_active.clear()
+
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
+        if self.on_audio_tap is not None:
+            try:
+                self.on_audio_tap(usb_audio * self.tx_gain, True)
+            except Exception:
+                pass
         # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
         # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
         lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
@@ -1738,9 +1782,31 @@ class PipeWireCivBackend(BaseRigBackend):
                 return 0.0, 0.0
             return max(self._recent_peaks), float(np.mean(self._recent_rms))
 
+    def is_tx_active(self) -> bool:
+        return bool(self._tx_active.is_set())
+
+    def test_ptt(self, duration_ms: int = 500) -> bool:
+        if self._tx_active.is_set():
+            return False
+        dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_active.set()
+        try:
+            keyed = bool(self.ptt.set_ptt(True))
+            if keyed:
+                time.sleep(dur)
+            return keyed
+        finally:
+            self.ptt.set_ptt(False)
+            self._tx_active.clear()
+
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
+        if self.on_audio_tap is not None:
+            try:
+                self.on_audio_tap(usb_audio * self.tx_gain, True)
+            except Exception:
+                pass
         lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
         tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
         scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
@@ -1812,6 +1878,11 @@ class PipeWireCivBackend(BaseRigBackend):
                 self._detector.reset()
                 continue
             blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+            if self.on_audio_tap is not None:
+                try:
+                    self.on_audio_tap(blk, False)
+                except Exception:
+                    pass
             pk = float(np.max(np.abs(blk))) if len(blk) else 0.0
             rm = float(np.sqrt(np.mean(blk ** 2))) if len(blk) else 0.0
             with self._level_lock:

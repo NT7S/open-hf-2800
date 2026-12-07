@@ -1,0 +1,10 @@
+[package]
+name = "ohf-phy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L1 Wire v2 (0x42) physical layer for open-hf-2800 (UW-SC-FDE, QC-LDPC, Turbo-FDE, 4-slot sync)"
+
+[dependencies]
+ohf-proto.workspace = true
+thiserror.workspace = true

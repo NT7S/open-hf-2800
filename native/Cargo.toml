@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ohf-proto",
+    "crates/ohf-phy",
+    "crates/ohf-l2",
+    "crates/ohf-rig",
+    "crates/ohf-modemd",
+    "crates/ohf-app",
+    "crates/ohf-gui",
+]
+
+[workspace.package]
+version = "0.4.0-alpha.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/NT7S/open-hf-2800"
+rust-version = "1.78"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.22"
+toml = "0.8"
+directories = "5"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+sha2 = "0.10"
+ciborium = "0.2"
+ohf-proto = { path = "crates/ohf-proto" }
+ohf-phy = { path = "crates/ohf-phy" }
+ohf-l2 = { path = "crates/ohf-l2" }
+ohf-rig = { path = "crates/ohf-rig" }
+ohf-app = { path = "crates/ohf-app" }

@@ -14,11 +14,15 @@ from pathlib import Path
 import queue
 import socket
 import threading
-from typing import Any
+from typing import Any, Callable
 
+from open_hf_bench.framing import GEAR_ID_TO_IDX
 from .callsign import CallsignAddress
 from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
+from .phy_bridge import HARQPhyModem
+from .regulatory import evaluate_tx_policy
+from .telemetry_stream import OhftTelemetryServer, TAG_BEACON, TAG_CRC_OK, TAG_NARROW, TAG_TO_US
 
 
 class L2ApiServer:
@@ -30,10 +34,14 @@ class L2ApiServer:
         host: str = "127.0.0.1",
         port: int = 7350,
         rx_dir: Path | str | None = None,
+        telemetry_server: OhftTelemetryServer | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.engine = engine
         self.host = host
         self.port = int(port)
+        self.telemetry_server = telemetry_server
+        self._on_shutdown = on_shutdown
         self._srv: socket.socket | None = None
         self._clients: list[socket.socket] = []
         self._clients_lock = threading.Lock()
@@ -316,6 +324,92 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd, "freq_hz": self.engine.backend.get_dial_freq_hz()}
             if cmd == "ID_NOW":
                 self.engine.send_station_id(str(req.get("text", "")))
+                return {"ok": True, "cmd": cmd}
+            if cmd == "LIST_AUDIO":
+                inputs: list[dict[str, Any]] = []
+                outputs: list[dict[str, Any]] = []
+                try:
+                    import sounddevice as sd
+
+                    devs = sd.query_devices()
+                    def_in, def_out = sd.default.device
+                    for idx, d in enumerate(devs):
+                        entry = {
+                            "id": str(idx),
+                            "name": str(d.get("name", f"dev-{idx}")),
+                            "is_default": False,
+                            "sample_rates": [int(d.get("default_samplerate", 48000))],
+                        }
+                        if int(d.get("max_input_channels", 0)) > 0:
+                            inputs.append({**entry, "is_default": idx == def_in})
+                        if int(d.get("max_output_channels", 0)) > 0:
+                            outputs.append({**entry, "is_default": idx == def_out})
+                except Exception as exc:
+                    return {"ok": False, "cmd": cmd, "error": str(exc)}
+                return {"ok": True, "cmd": cmd, "inputs": inputs, "outputs": outputs}
+            if cmd == "LIST_SERIAL":
+                ports: list[dict[str, Any]] = []
+                try:
+                    from serial.tools import list_ports
+
+                    for p in list_ports.comports():
+                        ports.append(
+                            {
+                                "port": str(p.device),
+                                "description": str(p.description or ""),
+                                "vid": p.vid,
+                                "pid": p.pid,
+                            }
+                        )
+                except Exception:
+                    pass
+                return {"ok": True, "cmd": cmd, "ports": ports}
+            if cmd == "SET_WATERFALL_FPS":
+                fps = int(req.get("fps", 60))
+                if self.telemetry_server is not None:
+                    fps = self.telemetry_server.set_fps(fps)
+                return {"ok": True, "cmd": cmd, "fps": fps}
+            if cmd == "PTT_TEST":
+                if self.engine.unattended:
+                    return {"ok": False, "cmd": cmd, "error": "PTT_TEST is disabled in --unattended mode"}
+                dur_ms = max(100, min(1000, int(req.get("duration_ms", 500))))
+                ok = self.engine.backend.test_ptt(dur_ms)
+                resp_ptt: dict[str, Any] = {"ok": ok, "cmd": cmd, "duration_ms": dur_ms}
+                if not ok:
+                    resp_ptt["error"] = "PTT driver did not acknowledge key-up (check CAT/CI-V baud, address, or serial port)"
+                return resp_ptt
+            if cmd == "CALIBRATE_TX":
+                if self.engine.unattended:
+                    return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is disabled in --unattended mode"}
+                mode = str(req.get("mode", "burst_g4")).lower()
+                if mode == "stop":
+                    return {"ok": True, "cmd": cmd, "mode": "stop"}
+                cal_gear = "N1" if self.engine.narrow_only else "G4"
+                dec = evaluate_tx_policy(
+                    unattended=False,
+                    narrow_locked=self.engine.narrow_locked,
+                    dial_hz=self.engine.backend.get_dial_freq_hz(),
+                    has_live_cat=self.engine.backend.has_live_cat_freq(),
+                    gear_id=cal_gear,
+                    carrier_hz=1500.0,
+                    tx_kind="dgram",
+                    is_interrogation_reply=False,
+                )
+                if not dec.allowed:
+                    return {"ok": False, "cmd": cmd, "error": dec.reason}
+                msg = (f"DE {self.engine.local_addr.format()} OPEN-HF-2800 CALIBRATION 73! " * 8).encode("ascii")[:320]
+                tx = HARQPhyModem().encode_harq_burst(
+                    msg, gear_id=cal_gear, callsign=self.engine.local_addr.format(), seq_num=1, rv=0
+                )
+                threading.Thread(
+                    target=self.engine.backend.transmit,
+                    args=(tx.baseband_iq, tx.usb_audio),
+                    daemon=True,
+                ).start()
+                return {"ok": True, "cmd": cmd, "mode": mode, "gear": cal_gear, "duration_sec": round(tx.duration_sec, 2)}
+            if cmd == "SHUTDOWN":
+                if self._on_shutdown is not None:
+                    threading.Thread(target=self._on_shutdown, daemon=True).start()
                 return {"ok": True, "cmd": cmd}
             return {"ok": False, "error": f"Unknown cmd: {cmd}"}
         except Exception as exc:

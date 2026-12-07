@@ -1,0 +1,464 @@
+//! JSON-lines L2 control commands, responses, server events, and `OHF_READY` handshake (`:7350`).
+
+use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const READY_PREFIX: &str = "OHF_READY ";
+
+/// Startup readiness handshake emitted on stdout by `ohf-modemd --supervised`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyHandshake {
+    pub api_port: u16,
+    pub telemetry_port: u16,
+    pub winlink_ctrl_port: Option<u16>,
+    pub winlink_data_port: Option<u16>,
+    pub pid: u32,
+    pub version: String,
+}
+
+impl ReadyHandshake {
+    pub fn format_line(&self) -> Result<String, serde_json::Error> {
+        Ok(format!("{READY_PREFIX}{}", serde_json::to_string(self)?))
+    }
+
+    pub fn parse_line(line: &str) -> Option<Result<Self, serde_json::Error>> {
+        let rest = line.trim().strip_prefix(READY_PREFIX)?;
+        Some(serde_json::from_str(rest))
+    }
+}
+
+/// Commands sent from client -> daemon on `:7350` (JSON-lines).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ControlCmd {
+    Status,
+    Connect {
+        peer: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gear: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+    },
+    Disconnect,
+    StreamOpen {
+        stream_id: u8,
+        #[serde(default)]
+        name: String,
+        #[serde(default = "default_true")]
+        compressible: bool,
+        #[serde(default)]
+        urgent: bool,
+        #[serde(default)]
+        resume_offset: u64,
+    },
+    StreamData {
+        stream_id: u8,
+        data_b64: String,
+        #[serde(default)]
+        fin: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        urgent: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compressible: Option<bool>,
+    },
+    StreamResume {
+        stream_id: u8,
+        rx_offset: u64,
+    },
+    DgramTx {
+        dst: String,
+        data_b64: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gear: Option<String>,
+        #[serde(default)]
+        stream_id: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u16>,
+        #[serde(default)]
+        rv: u8,
+        #[serde(default)]
+        ack_req: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+        #[serde(default)]
+        backoff_ms: f32,
+    },
+    DgramCancel,
+    SetMonitor {
+        enabled: bool,
+    },
+    SetIgnoreBusy {
+        enabled: bool,
+    },
+    GetHeard {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_age_sec: Option<f64>,
+    },
+    BeaconTx {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pwr_dbm: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caps: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        narrow: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+    },
+    BeaconConfig {
+        #[serde(default)]
+        grid: String,
+        #[serde(default = "default_pwr_dbm")]
+        pwr_dbm: u8,
+        #[serde(default)]
+        interval_sec: f64,
+        #[serde(default)]
+        caps: u8,
+        #[serde(default = "default_true")]
+        narrow: bool,
+        #[serde(default = "default_carrier_hz")]
+        carrier_hz: f32,
+    },
+    SetFreq {
+        freq_hz: Option<f64>,
+    },
+    IdNow {
+        #[serde(default)]
+        text: String,
+    },
+    // --- Phase 4 Native Client & Setup Commands ---
+    ListAudio,
+    ListSerial,
+    GetConfig,
+    SetConfig {
+        config: DaemonConfigPatch,
+        #[serde(default)]
+        save: bool,
+    },
+    PttTest {
+        duration_ms: u16,
+    },
+    CalibrateTx {
+        mode: CalibrateMode,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_sec: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gain: Option<f32>,
+    },
+    SetWaterfallFps {
+        fps: u16,
+    },
+    WinlinkConfig {
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control_port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data_port: Option<u16>,
+    },
+    Shutdown,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_pwr_dbm() -> u8 {
+    37
+}
+fn default_carrier_hz() -> f32 {
+    1500.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrateMode {
+    Tone,
+    BurstG4,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "driver", rename_all = "snake_case")]
+pub enum PttConfig {
+    Vox,
+    Flrig {
+        host: String,
+        port: u16,
+    },
+    Rigctld {
+        host: String,
+        port: u16,
+    },
+    Civ {
+        port: String,
+        baud: u32,
+        rig_addr: u8,
+    },
+    Serial {
+        port: String,
+        line: SerialPttLine,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SerialPttLine {
+    Rts,
+    Dtr,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_in: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_out: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_gain: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptt: Option<PttConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrow_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waterfall_fps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winlink_enabled: Option<bool>,
+}
+
+/// Transmitter EVM cleanliness monitor snapshot (`tx_check`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TxCheckStatus {
+    pub state: String,
+    pub reports: u64,
+    pub best_evm_db: Option<f32>,
+    #[serde(default)]
+    pub best_peer: Option<String>,
+    #[serde(default)]
+    pub best_gear: Option<String>,
+    #[serde(default)]
+    pub best_utc: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+/// Snapshot of `OpenHFLinkEngine.get_status()` (exact parity with Phase 3 Python daemon).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkStatus {
+    pub callsign: String,
+    pub state: String,
+    pub peer: Option<String>,
+    pub session_id: u16,
+    pub last_disconnect_reason: Option<String>,
+    pub tx_gear: String,
+    pub tx_bps: u32,
+    pub narrow_only: bool,
+    pub narrow_locked: bool,
+    pub unattended: bool,
+    pub regulatory_blocks: u64,
+    pub channel_busy: bool,
+    pub ignore_busy: bool,
+    pub session_carrier_hz: f32,
+    pub narrow_slots_hz: Vec<f32>,
+    pub monitor_dgrams: bool,
+    pub dial_freq_hz: Option<f64>,
+    pub rx_snr_db: Option<f32>,
+    pub rx_evm_db: Option<f32>,
+    pub tx_check: TxCheckStatus,
+    pub rx_cfo_hz: f32,
+    pub hum_freq_hz: f32,
+    pub delay_spread_ms: f32,
+    pub doppler_coherence: f32,
+    pub tx_queue_bytes: u64,
+    pub pending_dgrams: u64,
+    pub pending_beacons: u64,
+    pub heard_count: u64,
+    pub in_flight_seq: Option<u16>,
+    pub in_flight_rv: Option<u8>,
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub harq_repairs_tx: u64,
+    pub harq_repairs_rx: u64,
+    pub bytes_tx_app: u64,
+    pub bytes_rx_app: u64,
+    pub bytes_tx_wire: u64,
+    #[serde(default)]
+    pub stream_tx_acked: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub stream_tx_queued: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub stream_tx_unacked: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub peer_capabilities: Vec<String>,
+    #[serde(default)]
+    pub beacon_enabled: bool,
+    #[serde(default)]
+    pub beacon_grid: String,
+    #[serde(default)]
+    pub beacon_interval_sec: f64,
+    #[serde(default)]
+    pub id_count: u64,
+    #[serde(default)]
+    pub id_due_in_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    #[serde(default)]
+    pub sample_rates: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SerialPortInfo {
+    pub port: String,
+    pub description: String,
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+}
+
+/// Asynchronous server events pushed over `:7350` (JSON-lines).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ServerEvent {
+    LinkStatus(Box<LinkStatus>),
+    State {
+        state: String,
+        peer: Option<String>,
+    },
+    StreamData {
+        stream_id: u8,
+        offset: u64,
+        data_b64: String,
+        fin: bool,
+    },
+    StreamResumeReq {
+        stream_id: u8,
+        rx_offset: u64,
+    },
+    DgramRx {
+        src: String,
+        dst: String,
+        #[serde(default)]
+        addressed_to_us: bool,
+        #[serde(default)]
+        stream_id: u8,
+        #[serde(default)]
+        seq: u16,
+        #[serde(default)]
+        gear: String,
+        #[serde(default)]
+        snr_db: Option<f32>,
+        #[serde(default)]
+        evm_db: Option<f32>,
+        #[serde(default)]
+        cfo_hz: Option<f32>,
+        #[serde(default)]
+        carrier_hz: Option<f32>,
+        #[serde(default)]
+        rf_freq_hz: Option<f64>,
+        #[serde(default)]
+        delay_spread_ms: Option<f32>,
+        #[serde(default)]
+        coherence: Option<f32>,
+        data_b64: String,
+    },
+    DgramAck {
+        src: String,
+        #[serde(alias = "ack_seq", default)]
+        seq: u16,
+        #[serde(default)]
+        snr_db: Option<f32>,
+        #[serde(default)]
+        evm_db: Option<f32>,
+        #[serde(default)]
+        rec_gear: Option<String>,
+    },
+    BeaconRx {
+        src: String,
+        #[serde(alias = "tx_grid", default)]
+        grid: String,
+        #[serde(alias = "tx_pwr_dbm", default)]
+        pwr_dbm: Option<u8>,
+        #[serde(default)]
+        caps: u8,
+        #[serde(default)]
+        caps_names: Vec<String>,
+        #[serde(default)]
+        beacon_seq: u8,
+        #[serde(default)]
+        gear: String,
+        #[serde(default)]
+        snr_db: Option<f32>,
+        #[serde(default)]
+        evm_db: Option<f32>,
+        #[serde(default)]
+        carrier_hz: Option<f32>,
+        #[serde(default)]
+        rf_freq_hz: Option<f64>,
+        #[serde(default)]
+        delay_spread_ms: Option<f32>,
+        #[serde(default)]
+        coherence: Option<f32>,
+    },
+    SpotRx(Value),
+    FileRx {
+        phase: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        size: Option<u64>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        bytes_rx: Option<u64>,
+        #[serde(default)]
+        pct: Option<f32>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        sha_ok: Option<bool>,
+        #[serde(default)]
+        snr_db: Option<f32>,
+        #[serde(default)]
+        peer: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    WinlinkStatus {
+        enabled: bool,
+        control_port: u16,
+        data_port: u16,
+        client_connected: bool,
+        mycall: Option<String>,
+        bw_hz: u16,
+        buffer_bytes: u64,
+    },
+    DaemonAlert {
+        level: String,
+        code: String,
+        message: String,
+    },
+}
+
+/// Generic command response envelope (`"ok": true | false`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlResp {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}

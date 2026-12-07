@@ -332,6 +332,7 @@ class OpenHFLinkEngine:
         self.on_dgram_ack: Callable[[dict[str, Any]], None] | None = None
         self.on_beacon_rx: Callable[[dict[str, Any]], None] | None = None
         self.on_spot_rx: Callable[[dict[str, Any]], None] | None = None
+        self.on_burst_telemetry: Callable[[HARQRxResult, dict[str, Any]], None] | None = None
         self.on_state_change: Callable[[str, str | None], None] | None = None
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
@@ -1023,7 +1024,7 @@ class OpenHFLinkEngine:
         tx_res = self.phy.encode_harq_burst(
             payload=wire_bytes,
             gear_id=gear_id,
-            callsign=self.local_addr.callsign,
+            callsign=self.local_addr.format(),
             seq_num=seq_num,
             rv=rv,
             carrier_hz=carrier_hz,
@@ -1069,7 +1070,7 @@ class OpenHFLinkEngine:
             return False
 
         tx_res = self.phy.encode_beacon(
-            callsign=self.local_addr.callsign,
+            callsign=self.local_addr.format(),
             grid=bcn.grid,
             pwr_dbm=bcn.pwr_dbm,
             caps=bcn.caps,
@@ -1858,6 +1859,11 @@ class OpenHFLinkEngine:
         }
         if emit_spot and self.on_spot_rx is not None:
             self.on_spot_rx(spot)
+        if self.on_burst_telemetry is not None:
+            try:
+                self.on_burst_telemetry(rx, spot)
+            except Exception:
+                pass
         return spot
 
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:

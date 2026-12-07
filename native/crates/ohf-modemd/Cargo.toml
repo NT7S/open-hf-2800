@@ -1,0 +1,14 @@
+[package]
+name = "ohf-modemd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless native open-hf-2800 Layer 2 modem daemon & Winlink-compatible gateway service"
+
+[dependencies]
+ohf-proto.workspace = true
+ohf-phy.workspace = true
+ohf-l2.workspace = true
+ohf-rig.workspace = true
+serde.workspace = true
+serde_json.workspace = true

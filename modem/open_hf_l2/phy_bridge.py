@@ -86,6 +86,7 @@ class HARQRxResult:
     sync: SyncAcquisition | None = None
     tracking: TrackingEstimate | None = None
     raw_decoded_bytes: bytes = b""  # Exposed on outer CRC-32 failure so DATA_BURST can salvage intact subframes (#11)
+    eq_symbols: np.ndarray | None = None  # Equalized payload symbols for OHFT constellation telemetry
 
 
 def _interleaver_tag_for_rv(rv: int) -> int:
@@ -475,7 +476,7 @@ class HARQPhyModem:
 
         # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo TV-MMSE/FDE first!
         if rv in (0, 3) and existing is None:
-            info_bits, _, _, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
+            info_bits, eq_syms_fast, _, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
                 pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
                 gear.modulation, gear.code_rate, n_cw, rv_tag,
                 turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
@@ -489,10 +490,11 @@ class HARQPhyModem:
                     hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db,
                     delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
                     carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
+                    eq_symbols=eq_syms_fast[:512] if eq_syms_fast is not None else None,
                 )
 
         # Extract 1-pass soft LLRs for HARQ soft-buffer combining (RV0 fail, or RV1/RV2/RV3 repair!)
-        llrs_all, _, _, _, est_snr_db, evm_db = self._equalize_to_llrs(
+        llrs_all, eq_syms_soft, _, _, est_snr_db, evm_db = self._equalize_to_llrs(
             pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation, llr_clip=blk_cfg.llr_clip
         )
         llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, bits_per_cw)
@@ -539,6 +541,7 @@ class HARQPhyModem:
             sync=sync,
             tracking=trk_full,
             raw_decoded_bytes=b"" if pay_ok else raw_dec_bytes,
+            eq_symbols=eq_syms_soft[:512] if eq_syms_soft is not None else None,
         )
 
     def decode_harq_usb_audio(

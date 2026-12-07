@@ -1,0 +1,10 @@
+[package]
+name = "ohf-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform 48 kHz audio, high-refresh sliding FFT tap, universal CAT/PTT & TOT watchdog"
+
+[dependencies]
+ohf-proto.workspace = true
+thiserror.workspace = true

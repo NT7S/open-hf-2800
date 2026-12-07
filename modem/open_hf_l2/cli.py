@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import json
+import os
 from pathlib import Path
 import signal
+import sys
 import threading
 import time
 from typing import Any
 
-from open_hf_bench.framing import BeaconCaps
+from open_hf_bench.framing import BeaconCaps, GEAR_ID_TO_IDX
 
 from .api_server import L2ApiClient, L2ApiServer
 from .file_transfer import (
@@ -30,6 +33,17 @@ from .phy_bridge import HARQPhyModem
 from .qso_cli import cli_qso
 from .regulatory import evaluate_tx_policy
 from .telemetry import FieldTrialLogger
+from .telemetry_stream import (
+    FLAG_BUSY,
+    FLAG_NARROW_ONLY,
+    FLAG_PTT,
+    FLAG_RX_SYNC,
+    OhftTelemetryServer,
+    TAG_BEACON,
+    TAG_CRC_OK,
+    TAG_NARROW,
+    TAG_TO_US,
+)
 from .rig_io import (
     BasePttDriver,
     BaseRigBackend,
@@ -93,6 +107,7 @@ def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
 def build_daemon_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="open-hf-2800 Phase 3 Live Layer 2 Modem Daemon")
     p.add_argument("--list-audio", action="store_true", help="List available cross-platform PortAudio devices and exit")
+    p.add_argument("--list-devices-json", action="store_true", help="Emit JSON audio inputs/outputs and serial ports and exit")
     p.add_argument("--callsign", default="", help="Station callsign (e.g. NT7S or NT7S-1) for § 97.119 ID")
     p.add_argument(
         "--backend",
@@ -201,6 +216,9 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--ack-timeout", type=float, default=6.0, help="ARQ/HARQ ACK timeout after TX completes (seconds)")
     p.add_argument("--host", default="127.0.0.1", help="Local bind host for L2 API and Winlink TNC")
     p.add_argument("--api-port", type=int, default=7350, help="Layer 2 Link API TCP port")
+    p.add_argument("--telemetry-port", type=int, default=7351, help="OHFT binary waterfall/constellation TCP port (0=ephemeral, -1 to disable)")
+    p.add_argument("--waterfall-fps", type=int, default=60, help="Initial OHFT waterfall FFT refresh rate (30..240 Hz)")
+    p.add_argument("--supervised", action="store_true", help="Emit OHF_READY handshake on stdout and exit cleanly when stdin closes")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
     p.add_argument("--tnc-data-port", type=int, default=8301, help="Pat/Winlink TNC data TCP port")
     return p
@@ -211,6 +229,45 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     if args.ignore_busy and args.unattended:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)
         return 2
+
+    if args.list_devices_json:
+        inputs: list[dict[str, Any]] = []
+        outputs: list[dict[str, Any]] = []
+        ports: list[dict[str, Any]] = []
+        try:
+            import sounddevice as sd
+
+            devs = sd.query_devices()
+            def_in, def_out = sd.default.device
+            for idx, d in enumerate(devs):
+                entry = {
+                    "id": str(idx),
+                    "name": str(d.get("name", f"dev-{idx}")),
+                    "is_default": False,
+                    "sample_rates": [int(d.get("default_samplerate", 48000))],
+                }
+                if int(d.get("max_input_channels", 0)) > 0:
+                    inputs.append({**entry, "is_default": idx == def_in})
+                if int(d.get("max_output_channels", 0)) > 0:
+                    outputs.append({**entry, "is_default": idx == def_out})
+        except Exception:
+            pass
+        try:
+            from serial.tools import list_ports
+
+            for p in list_ports.comports():
+                ports.append(
+                    {
+                        "port": str(p.device),
+                        "description": str(p.description or ""),
+                        "vid": p.vid,
+                        "pid": p.pid,
+                    }
+                )
+        except Exception:
+            pass
+        print(json.dumps({"inputs": inputs, "outputs": outputs, "ports": ports}, separators=(",", ":")))
+        return 0
 
     if args.list_audio:
         devs = list_sounddevice_devices()
@@ -399,9 +456,87 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             caps=bcn_caps,
             narrow_mode=True,
         )
+    stop_flag = False
+
+    def _request_stop() -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    def _telemetry_flags() -> int:
+        f = 0
+        if backend.is_tx_active():
+            f |= FLAG_PTT
+        if backend.is_channel_busy():
+            f |= FLAG_BUSY
+        if backend.is_burst_active():
+            f |= FLAG_RX_SYNC
+        if engine.narrow_only:
+            f |= FLAG_NARROW_ONLY
+        return f
+
+    telemetry: OhftTelemetryServer | None = (
+        OhftTelemetryServer(
+            host=args.host,
+            port=args.telemetry_port,
+            fps=args.waterfall_fps,
+            state_flags_fn=_telemetry_flags,
+        )
+        if args.telemetry_port >= 0
+        else None
+    )
+    if telemetry is not None:
+        backend.on_audio_tap = telemetry.push_audio
+
+        def _on_burst_telemetry(rx: Any, spot: dict[str, Any]) -> None:
+            gear_s = str(spot.get("gear", "G2")).upper()
+            g_idx = int(GEAR_ID_TO_IDX.get(gear_s, 2))
+            carrier_hz = float(spot.get("carrier_hz", 1500.0))
+            snr_db = float(spot.get("snr_db", 0.0))
+            evm_db = float(spot.get("evm_db", 0.0))
+            if getattr(rx, "eq_symbols", None) is not None and len(rx.eq_symbols) > 0:
+                telemetry.emit_constellation(
+                    gear_idx=g_idx,
+                    rv=int(getattr(rx, "rv", 0)),
+                    carrier_hz=carrier_hz,
+                    snr_db=snr_db,
+                    evm_db=evm_db,
+                    eq_symbols=rx.eq_symbols,
+                )
+            hdr = getattr(rx, "header", None)
+            is_narrow = bool(hdr.narrow_mode) if hdr is not None else (spot.get("mode") == "OHF500")
+            is_bcn = bool(hdr.is_beacon) if hdr is not None else (spot.get("ftype") == "BEACON")
+            tflags = TAG_CRC_OK
+            if is_narrow:
+                tflags |= TAG_NARROW
+            if is_bcn:
+                tflags |= TAG_BEACON
+            if str(spot.get("dst", "")).upper() == engine.local_addr.format().upper():
+                tflags |= TAG_TO_US
+            grid = str(spot.get("tx_grid", ""))
+            lbl = f"{gear_s} {snr_db:+.0f}dB" + (f" {grid}" if grid else "")
+            telemetry.emit_waterfall_tag(
+                duration_sec=1.5 if is_narrow else 0.8,
+                carrier_hz=carrier_hz,
+                bw_hz=450.0 if is_narrow else 2600.0,
+                snr_db=snr_db,
+                gear_idx=g_idx,
+                tag_flags=tflags,
+                callsign=str(spot.get("src", "")),
+                label=lbl,
+            )
+
+        engine.on_burst_telemetry = _on_burst_telemetry
+
     engine.on_trace = lambda line: print(line, flush=True)
     rx_dir = args.rx_dir.strip() or None
-    api = L2ApiServer(engine, host=args.host, port=args.api_port, rx_dir=rx_dir)
+    api = L2ApiServer(
+        engine,
+        host=args.host,
+        port=args.api_port,
+        rx_dir=rx_dir,
+        telemetry_server=telemetry,
+        on_shutdown=_request_stop,
+    )
     if api.file_receiver is not None:
         orig_on_ev = api.file_receiver.on_event
 
@@ -432,6 +567,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     )
 
     api.start()
+    if telemetry is not None:
+        telemetry.start()
     if tnc is not None:
         tnc.start()
     engine.start()
@@ -439,17 +576,36 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     print(
         f"[ohf-daemon] Callsign={engine.local_addr.format()} | Backend={args.backend} | PTT={args.ptt} | "
         f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
+        + (f" | OHFT={args.host}:{telemetry.bound_port}@{telemetry.fps}Hz" if telemetry else "")
         + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
         + (f" | Inbox={rx_dir}" if rx_dir else "")
         + (f" | Log={logger.log_path}" if logger else ""),
         flush=True,
     )
 
-    stop_flag = False
+    if args.supervised:
+        ready = {
+            "api_port": api.bound_port,
+            "telemetry_port": telemetry.bound_port if telemetry is not None else 0,
+            "winlink_ctrl_port": tnc.bound_ctrl_port if tnc is not None else None,
+            "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
+            "pid": os.getpid(),
+            "version": "0.3.2-beta",
+        }
+        print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
+
+        def _watch_stdin() -> None:
+            try:
+                while sys.stdin.read(1):
+                    pass
+            except Exception:
+                pass
+            _request_stop()
+
+        threading.Thread(target=_watch_stdin, name="ohf-supervised-stdin", daemon=True).start()
 
     def _sig(_signum: int, _frame: object) -> None:
-        nonlocal stop_flag
-        stop_flag = True
+        _request_stop()
 
     signal.signal(signal.SIGINT, _sig)
     if hasattr(signal, "SIGTERM"):
@@ -463,6 +619,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         engine.stop()
         if tnc is not None:
             tnc.stop()
+        if telemetry is not None:
+            telemetry.stop()
         api.stop()
         backend.close()
         if logger is not None:

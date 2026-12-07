@@ -1,0 +1,18 @@
+[package]
+name = "ohf-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic client controller, daemon supervisor & state store shared by ohf-gui and ohf-tui"
+
+[dependencies]
+ohf-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+toml.workspace = true
+directories.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+ciborium.workspace = true

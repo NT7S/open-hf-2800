@@ -1,0 +1,12 @@
+[package]
+name = "ohf-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared IPC (JSON-lines :7350) and high-refresh binary telemetry (OHFT :7351) protocol for open-hf-2800"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true

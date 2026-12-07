@@ -1,0 +1,165 @@
+//! Canonical constants shared across open-hf-2800 PHY, L2, daemon, and clients.
+
+use serde::{Deserialize, Serialize};
+
+/// Default local TCP port for JSON-lines L2 control & events.
+pub const DEFAULT_API_PORT: u16 = 7350;
+/// Default local TCP port for `OHFT` binary waterfall/constellation telemetry.
+pub const DEFAULT_TELEMETRY_PORT: u16 = 7351;
+/// Default VARA-HF-compatible Winlink TNC control port.
+pub const DEFAULT_WINLINK_CTRL_PORT: u16 = 8300;
+/// Default VARA-HF-compatible Winlink TNC data port.
+pub const DEFAULT_WINLINK_DATA_PORT: u16 = 8301;
+
+/// Standard audio sample rate (Hz) across all desktop & SDR backends.
+pub const AUDIO_FS_HZ: u32 = 48_000;
+/// Standard complex baseband sample rate (Hz).
+pub const BASEBAND_FS_HZ: u32 = 19_200;
+/// Default USB-DATA wide carrier center frequency (Hz).
+pub const USB_CARRIER_HZ: f32 = 1_500.0;
+/// Default 4 simultaneous 500 Hz narrowband receive slots (Hz).
+pub const DEFAULT_NARROW_SLOTS_HZ: [f32; 4] = [600.0, 1_150.0, 1_700.0, 2_250.0];
+
+/// Canonical 1-byte Well-Known Layer 2 StreamID Registry (`0..=255`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamId {
+    RawCq = 0,
+    Chat = 1,
+    File = 2,
+    Bbs = 3,
+    Image = 4,
+    Winlink = 5,
+    Voice = 6,
+    Telemetry = 7,
+    IpGateway = 8,
+    Dtn = 9,
+    Qso = 10,
+    Aprs = 11,
+    Extended = 255,
+}
+
+impl StreamId {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::RawCq),
+            1 => Some(Self::Chat),
+            2 => Some(Self::File),
+            3 => Some(Self::Bbs),
+            4 => Some(Self::Image),
+            5 => Some(Self::Winlink),
+            6 => Some(Self::Voice),
+            7 => Some(Self::Telemetry),
+            8 => Some(Self::IpGateway),
+            9 => Some(Self::Dtn),
+            10 => Some(Self::Qso),
+            11 => Some(Self::Aprs),
+            255 => Some(Self::Extended),
+            _ => None,
+        }
+    }
+}
+
+/// Wire gear index (`0..=10`) matching L1 Wire v2 (`0x42`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GearId {
+    G0 = 0,
+    G1 = 1,
+    G2 = 2,
+    G3 = 3,
+    G4 = 4,
+    G5 = 5,
+    G6 = 6,
+    G7 = 7,
+    N1 = 8,
+    N2 = 9,
+    N3 = 10,
+}
+
+impl GearId {
+    pub const ALL: [GearId; 11] = [
+        Self::G0,
+        Self::G1,
+        Self::G2,
+        Self::G3,
+        Self::G4,
+        Self::G5,
+        Self::G6,
+        Self::G7,
+        Self::N1,
+        Self::N2,
+        Self::N3,
+    ];
+
+    pub fn from_idx(idx: u8) -> Option<Self> {
+        match idx {
+            0 => Some(Self::G0),
+            1 => Some(Self::G1),
+            2 => Some(Self::G2),
+            3 => Some(Self::G3),
+            4 => Some(Self::G4),
+            5 => Some(Self::G5),
+            6 => Some(Self::G6),
+            7 => Some(Self::G7),
+            8 => Some(Self::N1),
+            9 => Some(Self::N2),
+            10 => Some(Self::N3),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "G0" => Some(Self::G0),
+            "G1" => Some(Self::G1),
+            "G2" => Some(Self::G2),
+            "G3" => Some(Self::G3),
+            "G4" => Some(Self::G4),
+            "G5" => Some(Self::G5),
+            "G6" => Some(Self::G6),
+            "G7" => Some(Self::G7),
+            "N1" => Some(Self::N1),
+            "N2" => Some(Self::N2),
+            "N3" => Some(Self::N3),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::G0 => "G0",
+            Self::G1 => "G1",
+            Self::G2 => "G2",
+            Self::G3 => "G3",
+            Self::G4 => "G4",
+            Self::G5 => "G5",
+            Self::G6 => "G6",
+            Self::G7 => "G7",
+            Self::N1 => "N1",
+            Self::N2 => "N2",
+            Self::N3 => "N3",
+        }
+    }
+
+    pub fn is_narrow(self) -> bool {
+        matches!(self, Self::G0 | Self::N1 | Self::N2 | Self::N3)
+    }
+
+    pub fn is_wide(self) -> bool {
+        !self.is_narrow()
+    }
+}
+
+/// 8-bit capability bitmask carried in L1 Header-Only Micro-Beacons.
+pub mod beacon_caps {
+    pub const NONE: u8 = 0x00;
+    pub const QRP: u8 = 0x01;
+    pub const POTA: u8 = 0x02;
+    pub const SOTA: u8 = 0x04;
+    pub const IGATE: u8 = 0x08;
+    pub const BBS: u8 = 0x10;
+    pub const WINLINK: u8 = 0x20;
+    pub const WIDE: u8 = 0x40;
+    pub const SPOTTER: u8 = 0x80;
+}

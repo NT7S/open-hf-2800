@@ -1,0 +1,1012 @@
+//! Shared UI-agnostic client state store & high-level operator controller (`ohf-app`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use ohf_proto::{
+    AudioDeviceInfo, CalibrateMode, ControlCmd, LinkStatus, SerialPortInfo, ServerEvent, StreamId,
+    TelemetryFrame,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::adif::{append_adif, QsoLogEntry};
+use crate::client::OhfConnection;
+use crate::config::{ClientConfig, DaemonMode};
+use crate::supervisor::{probe_local_devices, SupervisedDaemon};
+use crate::waterfall::WaterfallStore;
+
+pub const MAX_CHAT_HISTORY: usize = 500;
+pub const MAX_QSO_FEED: usize = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected {
+        host: String,
+        api_port: u16,
+        telemetry_port: u16,
+        managed: bool,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub utc: DateTime<Utc>,
+    pub from: String,
+    pub text: String,
+    pub is_local: bool,
+    pub is_system: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferDir {
+    Outgoing,
+    Incoming,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTransferItem {
+    pub id: u64,
+    pub dir: TransferDir,
+    pub name: String,
+    pub peer: String,
+    pub size: u64,
+    pub bytes_done: u64,
+    pub sha256: String,
+    pub sha_ok: Option<bool>,
+    pub path: Option<String>,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HeardEntry {
+    pub callsign: String,
+    pub last_seen: DateTime<Utc>,
+    pub snr_db: f32,
+    pub evm_db: f32,
+    pub carrier_hz: f32,
+    pub rf_freq_hz: Option<f64>,
+    pub gear: String,
+    pub grid: String,
+    pub caps: Vec<String>,
+    pub last_kind: String,
+    pub rx_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct QsoFeedItem {
+    pub utc: DateTime<Utc>,
+    pub src: String,
+    pub dst: String,
+    pub carrier_hz: f32,
+    pub gear: String,
+    pub snr_db: Option<f32>,
+    pub text: String,
+    pub addressed_to_us: bool,
+}
+
+/// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
+pub struct AppState {
+    pub profile_name: Option<String>,
+    pub config: ClientConfig,
+    pub conn_state: ConnectionState,
+    pub link_status: Option<LinkStatus>,
+    pub waterfall: WaterfallStore,
+    pub chat: VecDeque<ChatMessage>,
+    pub chat_rx_utf8_buf: Vec<u8>,
+    pub transfers: Vec<FileTransferItem>,
+    pub heard: BTreeMap<String, HeardEntry>,
+    pub qso_feed: VecDeque<QsoFeedItem>,
+    pub qso_log: Vec<QsoLogEntry>,
+    pub active_slot_hz: f32,
+    pub audio_inputs: Vec<AudioDeviceInfo>,
+    pub audio_outputs: Vec<AudioDeviceInfo>,
+    pub serial_ports: Vec<SerialPortInfo>,
+    pub last_notice: Option<String>,
+    pub winlink_connected: bool,
+    pub winlink_buffer_bytes: u64,
+    next_transfer_id: u64,
+}
+
+impl AppState {
+    pub fn new(config: ClientConfig, profile_name: Option<String>) -> Self {
+        Self {
+            profile_name,
+            config,
+            conn_state: ConnectionState::Disconnected,
+            link_status: None,
+            waterfall: WaterfallStore::default(),
+            chat: VecDeque::with_capacity(MAX_CHAT_HISTORY),
+            chat_rx_utf8_buf: Vec::new(),
+            transfers: Vec::new(),
+            heard: BTreeMap::new(),
+            qso_feed: VecDeque::with_capacity(MAX_QSO_FEED),
+            qso_log: Vec::new(),
+            active_slot_hz: 1_500.0,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            serial_ports: Vec::new(),
+            last_notice: None,
+            winlink_connected: false,
+            winlink_buffer_bytes: 0,
+            next_transfer_id: 1,
+        }
+    }
+
+    pub fn push_chat(&mut self, from: impl Into<String>, text: impl Into<String>, is_local: bool, is_system: bool) {
+        if self.chat.len() >= MAX_CHAT_HISTORY {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(ChatMessage {
+            utc: Utc::now(),
+            from: from.into(),
+            text: text.into(),
+            is_local,
+            is_system,
+        });
+    }
+
+    fn flush_chat_utf8(&mut self, peer: String) {
+        while !self.chat_rx_utf8_buf.is_empty() {
+            match std::str::from_utf8(&self.chat_rx_utf8_buf) {
+                Ok(valid) => {
+                    let text = valid.to_owned();
+                    self.chat_rx_utf8_buf.clear();
+                    for line in text.split('\n') {
+                        let clean = line.trim_end_matches('\r');
+                        if !clean.is_empty() {
+                            self.push_chat(peer.clone(), clean.to_owned(), false, false);
+                        }
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = String::from_utf8_lossy(&self.chat_rx_utf8_buf[..valid_up_to]).into_owned();
+                        self.chat_rx_utf8_buf.drain(..valid_up_to);
+                        for line in valid.split('\n') {
+                            let clean = line.trim_end_matches('\r');
+                            if !clean.is_empty() {
+                                self.push_chat(peer.clone(), clean.to_owned(), false, false);
+                            }
+                        }
+                    }
+                    if e.error_len().is_none() {
+                        // Incomplete multi-byte UTF-8 sequence split across HF stream chunks: wait!
+                        break;
+                    }
+                    // Invalid byte: skip 1 byte to recover cleanly
+                    self.chat_rx_utf8_buf.drain(..1);
+                }
+            }
+        }
+    }
+
+    pub fn apply_event(&mut self, ev: ServerEvent) {
+        match ev {
+            ServerEvent::LinkStatus(st) => {
+                // Update outgoing file transfer ack progress from Stream #2 counters
+                if let Some(&acked) = st.stream_tx_acked.get("2") {
+                    if let Some(tx) = self
+                        .transfers
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.dir == TransferDir::Outgoing && !t.done)
+                    {
+                        tx.bytes_done = acked.min(tx.size);
+                        if tx.bytes_done >= tx.size && st.stream_tx_unacked.get("2").copied().unwrap_or(0) == 0 {
+                            tx.done = true;
+                        }
+                    }
+                }
+                self.link_status = Some(*st);
+            }
+            ServerEvent::State { state, peer } => {
+                let p = peer.clone().unwrap_or_else(|| "none".into());
+                self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
+                if let Some(st) = &mut self.link_status {
+                    st.state = state;
+                    st.peer = peer;
+                }
+            }
+            ServerEvent::StreamData {
+                stream_id,
+                data_b64,
+                ..
+            } => {
+                if stream_id == StreamId::Chat as u8 {
+                    if let Ok(bytes) = B64.decode(data_b64.as_bytes()) {
+                        let peer = self
+                            .link_status
+                            .as_ref()
+                            .and_then(|s| s.peer.clone())
+                            .unwrap_or_else(|| "PEER".into());
+                        self.chat_rx_utf8_buf.extend_from_slice(&bytes);
+                        self.flush_chat_utf8(peer);
+                    }
+                }
+            }
+            ServerEvent::DgramRx {
+                src,
+                dst,
+                addressed_to_us,
+                stream_id,
+                gear,
+                snr_db,
+                evm_db,
+                carrier_hz,
+                rf_freq_hz,
+                data_b64,
+                ..
+            } => {
+                let text = B64
+                    .decode(data_b64.as_bytes())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                self.upsert_heard(
+                    &src,
+                    snr_db.unwrap_or(0.0),
+                    evm_db.unwrap_or(0.0),
+                    carrier_hz.unwrap_or(1500.0),
+                    rf_freq_hz,
+                    &gear,
+                    "",
+                    &[],
+                    "DGRAM",
+                );
+                if stream_id == StreamId::RawCq as u8 || stream_id == StreamId::Chat as u8 {
+                    self.push_chat(
+                        format!("{src} -> {dst} ({gear})"),
+                        text.clone(),
+                        false,
+                        false,
+                    );
+                }
+                if self.qso_feed.len() >= MAX_QSO_FEED {
+                    self.qso_feed.pop_front();
+                }
+                self.qso_feed.push_back(QsoFeedItem {
+                    utc: Utc::now(),
+                    src,
+                    dst,
+                    carrier_hz: carrier_hz.unwrap_or(1500.0),
+                    gear,
+                    snr_db,
+                    text,
+                    addressed_to_us,
+                });
+            }
+            ServerEvent::BeaconRx {
+                src,
+                grid,
+                pwr_dbm,
+                caps_names,
+                gear,
+                snr_db,
+                evm_db,
+                carrier_hz,
+                rf_freq_hz,
+                ..
+            } => {
+                self.upsert_heard(
+                    &src,
+                    snr_db.unwrap_or(0.0),
+                    evm_db.unwrap_or(0.0),
+                    carrier_hz.unwrap_or(1500.0),
+                    rf_freq_hz,
+                    &gear,
+                    &grid,
+                    &caps_names,
+                    "BEACON",
+                );
+                if self.qso_feed.len() >= MAX_QSO_FEED {
+                    self.qso_feed.pop_front();
+                }
+                self.qso_feed.push_back(QsoFeedItem {
+                    utc: Utc::now(),
+                    src,
+                    dst: "BEACON".into(),
+                    carrier_hz: carrier_hz.unwrap_or(1500.0),
+                    gear,
+                    snr_db,
+                    text: format!(
+                        "Beacon {grid} {} dBm {}",
+                        pwr_dbm.unwrap_or(0),
+                        caps_names.join(",")
+                    ),
+                    addressed_to_us: false,
+                });
+            }
+            ServerEvent::FileRx {
+                phase,
+                name,
+                size,
+                sha256,
+                bytes_rx,
+                path,
+                sha_ok,
+                peer,
+                error,
+                ..
+            } => {
+                let fname = name.unwrap_or_else(|| "incoming.bin".into());
+                let pstr = peer.unwrap_or_else(|| "PEER".into());
+                if phase == "start" {
+                    let id = self.next_transfer_id;
+                    self.next_transfer_id += 1;
+                    self.transfers.push(FileTransferItem {
+                        id,
+                        dir: TransferDir::Incoming,
+                        name: fname.clone(),
+                        peer: pstr.clone(),
+                        size: size.unwrap_or(0),
+                        bytes_done: 0,
+                        sha256: sha256.unwrap_or_default(),
+                        sha_ok: None,
+                        path: None,
+                        done: false,
+                        error: None,
+                    });
+                    self.push_chat(
+                        "FILE",
+                        format!("Incoming file '{fname}' ({} B) from {pstr}", size.unwrap_or(0)),
+                        false,
+                        true,
+                    );
+                } else if let Some(item) = self
+                    .transfers
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.dir == TransferDir::Incoming && !t.done)
+                {
+                    if let Some(b) = bytes_rx {
+                        item.bytes_done = b;
+                    }
+                    if phase == "complete" {
+                        item.bytes_done = item.size;
+                        item.done = true;
+                        item.sha_ok = sha_ok;
+                        item.path = path.clone();
+                        let tag = if sha_ok.unwrap_or(false) { "SHA-256 PASS" } else { "SHA-256 FAIL" };
+                        self.push_chat(
+                            "FILE",
+                            format!("Received '{fname}' ({tag}) -> {}", path.unwrap_or_default()),
+                            false,
+                            true,
+                        );
+                    } else if phase == "error" {
+                        item.done = true;
+                        item.error = error.clone();
+                        self.push_chat(
+                            "FILE",
+                            format!("File RX error: {}", error.unwrap_or_default()),
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+            ServerEvent::WinlinkStatus {
+                client_connected,
+                buffer_bytes,
+                ..
+            } => {
+                self.winlink_connected = client_connected;
+                self.winlink_buffer_bytes = buffer_bytes;
+            }
+            ServerEvent::DaemonAlert { level, message, .. } => {
+                self.last_notice = Some(format!("[{level}] {message}"));
+                self.push_chat("ALERT", message, false, true);
+            }
+            ServerEvent::StreamResumeReq { stream_id, rx_offset } => {
+                self.push_chat(
+                    "SYSTEM",
+                    format!("Peer requested STREAM_RESUME on stream #{stream_id} at offset {rx_offset} B"),
+                    false,
+                    true,
+                );
+            }
+            ServerEvent::DgramAck { src, seq, snr_db, .. } => {
+                self.push_chat(
+                    "ACK",
+                    format!("1-shot ACK from {src} (seq={seq}, SNR={:.1} dB)", snr_db.unwrap_or(0.0)),
+                    false,
+                    true,
+                );
+            }
+            ServerEvent::SpotRx(_) => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_heard(
+        &mut self,
+        call: &str,
+        snr_db: f32,
+        evm_db: f32,
+        carrier_hz: f32,
+        rf_freq_hz: Option<f64>,
+        gear: &str,
+        grid: &str,
+        caps: &[String],
+        kind: &str,
+    ) {
+        let key = call.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        let entry = self.heard.entry(key.clone()).or_insert_with(|| HeardEntry {
+            callsign: key,
+            last_seen: Utc::now(),
+            snr_db,
+            evm_db,
+            carrier_hz,
+            rf_freq_hz,
+            gear: gear.to_owned(),
+            grid: grid.to_owned(),
+            caps: caps.to_vec(),
+            last_kind: kind.to_owned(),
+            rx_count: 0,
+        });
+        entry.last_seen = Utc::now();
+        entry.snr_db = snr_db;
+        entry.evm_db = evm_db;
+        entry.carrier_hz = carrier_hz;
+        if rf_freq_hz.is_some() {
+            entry.rf_freq_hz = rf_freq_hz;
+        }
+        if !gear.is_empty() {
+            entry.gear = gear.to_owned();
+        }
+        if !grid.is_empty() {
+            entry.grid = grid.to_owned();
+        }
+        if !caps.is_empty() {
+            entry.caps = caps.to_vec();
+        }
+        entry.last_kind = kind.to_owned();
+        entry.rx_count += 1;
+    }
+
+    pub fn apply_telemetry(&mut self, frame: TelemetryFrame) {
+        match frame {
+            TelemetryFrame::FftRow(row) => {
+                let alpha = self.config.spectrum_avg;
+                self.waterfall.push_fft_row(&row, alpha);
+            }
+            TelemetryFrame::AudioMeter(m) => {
+                self.waterfall.push_audio_meter(&m);
+            }
+            TelemetryFrame::Constellation(c) => {
+                self.waterfall.push_constellation(c);
+            }
+            TelemetryFrame::WaterfallTag(t) => {
+                self.waterfall.push_tag(t);
+            }
+            TelemetryFrame::ClientHello(_) => {}
+        }
+    }
+}
+
+/// Wire-compatible Profile 1 file stream payload packer (`[4B len][CBOR {name,size,sha256}][raw]`).
+pub fn pack_file_bytes_payload(name: &str, raw: &[u8]) -> Result<(Vec<u8>, String, u64), std::io::Error> {
+    #[derive(Serialize)]
+    struct FileMeta<'a> {
+        name: &'a str,
+        size: u64,
+        sha256: &'a str,
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(raw);
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let meta = FileMeta {
+        name,
+        size: raw.len() as u64,
+        sha256: &digest,
+    };
+    let mut cbor_buf = Vec::new();
+    ciborium::into_writer(&meta, &mut cbor_buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut out = Vec::with_capacity(4 + cbor_buf.len() + raw.len());
+    out.extend_from_slice(&(cbor_buf.len() as u32).to_be_bytes());
+    out.extend_from_slice(&cbor_buf);
+    out.extend_from_slice(raw);
+    Ok((out, digest, raw.len() as u64))
+}
+
+pub fn pack_file_stream_payload(path: &Path) -> Result<(Vec<u8>, String, String, u64), std::io::Error> {
+    let raw = fs::read(path)?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    let (out, digest, size) = pack_file_bytes_payload(&name, &raw)?;
+    Ok((out, name, digest, size))
+}
+
+/// Thread-safe application controller usable identically from `ohf-gui` (`egui`) and `ohf-tui` (`ratatui`).
+pub struct AppController {
+    pub state: Arc<Mutex<AppState>>,
+    pub daemon_logs: Arc<Mutex<VecDeque<String>>>,
+    supervisor: Mutex<Option<SupervisedDaemon>>,
+    conn: Mutex<Option<Arc<OhfConnection>>>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl AppController {
+    pub fn new(config: ClientConfig, wake_ui: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_profile(config, None, wake_ui)
+    }
+
+    pub fn with_profile(
+        config: ClientConfig,
+        profile_name: Option<String>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AppState::new(config, profile_name))),
+            daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
+            supervisor: Mutex::new(None),
+            conn: Mutex::new(None),
+            wake_ui,
+        }
+    }
+
+    pub fn start_or_connect(&self) {
+        self.stop_or_disconnect();
+        let cfg = {
+            let mut st = self.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connecting;
+            st.last_notice = None;
+            st.config.clone()
+        };
+        (self.wake_ui)();
+
+        let (host, api_port, tel_port, managed) = match cfg.daemon_mode {
+            DaemonMode::ManagedLocal => {
+                match SupervisedDaemon::spawn(
+                    &cfg,
+                    Arc::clone(&self.daemon_logs),
+                    Arc::clone(&self.wake_ui),
+                ) {
+                    Ok(sup) => {
+                        let api_p = sup.ready.api_port;
+                        let tel_p = sup.ready.telemetry_port;
+                        *self.supervisor.lock().unwrap() = Some(sup);
+                        ("127.0.0.1".to_owned(), api_p, tel_p, true)
+                    }
+                    Err(e) => {
+                        let mut st = self.state.lock().unwrap();
+                        st.conn_state = ConnectionState::Error(e.to_string());
+                        st.last_notice = Some(e.to_string());
+                        (self.wake_ui)();
+                        return;
+                    }
+                }
+            }
+            DaemonMode::Remote => (
+                cfg.remote_host.clone(),
+                cfg.remote_api_port,
+                cfg.remote_telemetry_port,
+                false,
+            ),
+        };
+
+        let st_ev = Arc::clone(&self.state);
+        let wake_ev = Arc::clone(&self.wake_ui);
+        let on_event = Arc::new(move |ev: ServerEvent| {
+            if let Ok(mut s) = st_ev.lock() {
+                s.apply_event(ev);
+            }
+            wake_ev();
+        });
+
+        let st_tel = Arc::clone(&self.state);
+        let wake_tel = Arc::clone(&self.wake_ui);
+        let on_telemetry = Arc::new(move |frame: TelemetryFrame| {
+            if let Ok(mut s) = st_tel.lock() {
+                s.apply_telemetry(frame);
+            }
+            wake_tel();
+        });
+
+        let st_dc = Arc::clone(&self.state);
+        let wake_dc = Arc::clone(&self.wake_ui);
+        let on_disconnect = Arc::new(move |reason: String| {
+            if let Ok(mut s) = st_dc.lock() {
+                s.conn_state = ConnectionState::Error(reason.clone());
+                s.last_notice = Some(reason);
+            }
+            wake_dc();
+        });
+
+        match OhfConnection::connect(
+            &host,
+            api_port,
+            tel_port,
+            cfg.waterfall_fps,
+            on_event,
+            on_telemetry,
+            on_disconnect,
+        ) {
+            Ok(c) => {
+                *self.conn.lock().unwrap() = Some(Arc::new(c));
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.conn_state = ConnectionState::Connected {
+                        host,
+                        api_port,
+                        telemetry_port: tel_port,
+                        managed,
+                    };
+                }
+                self.refresh_devices();
+                (self.wake_ui)();
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.conn_state = ConnectionState::Error(e.to_string());
+                st.last_notice = Some(e.to_string());
+                (self.wake_ui)();
+            }
+        }
+    }
+
+    pub fn stop_or_disconnect(&self) {
+        if let Some(c) = self.conn.lock().unwrap().take() {
+            let _ = c.send_cmd(&ControlCmd::Shutdown);
+            c.close();
+        }
+        if let Some(mut sup) = self.supervisor.lock().unwrap().take() {
+            sup.stop();
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.conn_state = ConnectionState::Disconnected;
+        }
+        (self.wake_ui)();
+    }
+
+    pub fn send_cmd_async(&self, cmd: ControlCmd) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
+                            .into(),
+                    );
+                }
+                wake();
+                return;
+            };
+            let is_ptt_test = matches!(cmd, ControlCmd::PttTest { .. });
+            match c.send_cmd(&cmd) {
+                Ok(resp) if !resp.ok => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(
+                            resp.error
+                                .unwrap_or_else(|| "Daemon rejected command".into()),
+                        );
+                    }
+                    wake();
+                }
+                Ok(_) if is_ptt_test => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some("PTT test OK — transceiver keyed and released.".into());
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(e.to_string());
+                    }
+                    wake();
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub fn refresh_devices(&self) {
+        let conn = self.conn.lock().unwrap().clone();
+        let cfg = self.state.lock().unwrap().config.clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            if let Some(c) = conn {
+                if let Ok(resp) = c.send_cmd(&ControlCmd::ListAudio) {
+                    if resp.ok {
+                        let inputs = resp
+                            .extra
+                            .get("inputs")
+                            .and_then(|v| serde_json::from_value::<Vec<AudioDeviceInfo>>(v.clone()).ok())
+                            .unwrap_or_default();
+                        let outputs = resp
+                            .extra
+                            .get("outputs")
+                            .and_then(|v| serde_json::from_value::<Vec<AudioDeviceInfo>>(v.clone()).ok())
+                            .unwrap_or_default();
+                        if let Ok(mut s) = st_c.lock() {
+                            s.audio_inputs = inputs;
+                            s.audio_outputs = outputs;
+                        }
+                    }
+                }
+                if let Ok(resp) = c.send_cmd(&ControlCmd::ListSerial) {
+                    if resp.ok {
+                        let ports = resp
+                            .extra
+                            .get("ports")
+                            .and_then(|v| serde_json::from_value::<Vec<SerialPortInfo>>(v.clone()).ok())
+                            .unwrap_or_default();
+                        if let Ok(mut s) = st_c.lock() {
+                            s.serial_ports = ports;
+                        }
+                    }
+                }
+            } else {
+                // Offline / first-run Setup Wizard: probe local audio & serial devices directly!
+                let (inputs, outputs, ports) = probe_local_devices(&cfg);
+                if let Ok(mut s) = st_c.lock() {
+                    s.audio_inputs = inputs;
+                    s.audio_outputs = outputs;
+                    s.serial_ports = ports;
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn connect_peer(&self, peer: String, gear: Option<String>, carrier_hz: Option<f32>) {
+        self.send_cmd_async(ControlCmd::Connect {
+            peer: peer.trim().to_ascii_uppercase(),
+            gear,
+            carrier_hz,
+        });
+    }
+
+    pub fn disconnect_peer(&self) {
+        self.send_cmd_async(ControlCmd::Disconnect);
+    }
+
+    pub fn send_chat(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let payload = format!("{trimmed}\n");
+        let mycall = {
+            let mut st = self.state.lock().unwrap();
+            let mc = st
+                .link_status
+                .as_ref()
+                .map(|s| s.callsign.clone())
+                .unwrap_or_else(|| st.config.callsign.clone());
+            st.push_chat(mc.clone(), trimmed.to_owned(), true, false);
+            mc
+        };
+        let _ = mycall;
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::StreamData {
+            stream_id: StreamId::Chat as u8,
+            data_b64: B64.encode(payload.as_bytes()),
+            fin: false,
+            urgent: Some(true),
+            compressible: Some(true),
+        });
+    }
+
+    pub fn send_dgram(&self, dst: &str, text: &str, stream_id: u8, gear: Option<String>, carrier_hz: Option<f32>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            let mc = st.config.callsign.clone();
+            st.push_chat(format!("{mc} -> {dst}"), trimmed.to_owned(), true, false);
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::DgramTx {
+            dst: dst.trim().to_ascii_uppercase(),
+            data_b64: B64.encode(trimmed.as_bytes()),
+            gear,
+            stream_id,
+            seq: None,
+            rv: 0,
+            ack_req: false,
+            carrier_hz,
+            backoff_ms: 0.0,
+        });
+    }
+
+    pub fn send_file(&self, path: &Path) {
+        match fs::read(path) {
+            Ok(raw) => {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file.bin".into());
+                self.send_file_bytes(&name, &raw, Some(path.to_string_lossy().into_owned()));
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.last_notice = Some(format!("Failed to read file: {e}"));
+                (self.wake_ui)();
+            }
+        }
+    }
+
+    pub fn send_file_bytes(&self, name: &str, raw: &[u8], path_str: Option<String>) {
+        let is_connected = self
+            .state
+            .lock()
+            .unwrap()
+            .link_status
+            .as_ref()
+            .map(|s| s.state == "CONNECTED")
+            .unwrap_or(false);
+        if !is_connected {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some("Connect to a peer first before sending a file.".into());
+            (self.wake_ui)();
+            return;
+        }
+        match pack_file_bytes_payload(name, raw) {
+            Ok((stream_bytes, sha256, size)) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let id = st.next_transfer_id;
+                    st.next_transfer_id += 1;
+                    let peer = st
+                        .link_status
+                        .as_ref()
+                        .and_then(|s| s.peer.clone())
+                        .unwrap_or_else(|| "PEER".into());
+                    st.transfers.push(FileTransferItem {
+                        id,
+                        dir: TransferDir::Outgoing,
+                        name: name.to_owned(),
+                        peer,
+                        size: stream_bytes.len() as u64,
+                        bytes_done: 0,
+                        sha256,
+                        sha_ok: Some(true),
+                        path: path_str,
+                        done: false,
+                        error: None,
+                    });
+                    st.push_chat(
+                        "FILE",
+                        format!("Queued outgoing file '{name}' ({size} B)"),
+                        true,
+                        true,
+                    );
+                }
+                (self.wake_ui)();
+                self.send_cmd_async(ControlCmd::StreamData {
+                    stream_id: StreamId::File as u8,
+                    data_b64: B64.encode(&stream_bytes),
+                    fin: true,
+                    urgent: Some(false),
+                    compressible: Some(true),
+                });
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.last_notice = Some(format!("Failed to pack file: {e}"));
+                (self.wake_ui)();
+            }
+        }
+    }
+
+    pub fn set_waterfall_fps(&self, fps: u16) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let prof = st.profile_name.clone();
+            st.config.waterfall_fps = fps;
+            let _ = st.config.save_profile(prof.as_deref());
+        }
+        self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
+    }
+
+    pub fn set_freq_hz(&self, freq_hz: f64) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.manual_freq_hz = freq_hz;
+        }
+        self.send_cmd_async(ControlCmd::SetFreq {
+            freq_hz: Some(freq_hz),
+        });
+    }
+
+    pub fn set_ignore_busy(&self, enabled: bool) {
+        self.send_cmd_async(ControlCmd::SetIgnoreBusy { enabled });
+    }
+
+    pub fn id_now(&self) {
+        self.send_cmd_async(ControlCmd::IdNow { text: String::new() });
+    }
+
+    pub fn send_beacon_now(&self) {
+        let (grid, pwr, caps, narrow, slot) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.config.grid.clone(),
+                st.config.pwr_dbm,
+                st.config.beacon_caps,
+                st.config.narrow_only || st.active_slot_hz != 1500.0,
+                st.active_slot_hz,
+            )
+        };
+        self.send_cmd_async(ControlCmd::BeaconTx {
+            grid: if grid.is_empty() { None } else { Some(grid) },
+            pwr_dbm: Some(pwr),
+            caps: Some(caps),
+            narrow: Some(narrow),
+            carrier_hz: Some(slot),
+        });
+    }
+
+    pub fn ptt_test(&self, duration_ms: u16) {
+        self.send_cmd_async(ControlCmd::PttTest { duration_ms });
+    }
+
+    pub fn calibrate_tx(&self, mode: CalibrateMode) {
+        let gain = self.state.lock().unwrap().config.tx_gain;
+        self.send_cmd_async(ControlCmd::CalibrateTx {
+            mode,
+            duration_sec: Some(3.0),
+            gain: Some(gain),
+        });
+    }
+
+    pub fn log_qso(&self, entry: QsoLogEntry) {
+        let path_s = {
+            let mut st = self.state.lock().unwrap();
+            st.qso_log.push(entry.clone());
+            st.config.adif_log_path.clone()
+        };
+        if let Err(e) = append_adif(Path::new(&path_s), &entry) {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some(format!("ADIF write error: {e}"));
+        } else {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some(format!("Logged QSO with {} to {path_s}", entry.call));
+        }
+        (self.wake_ui)();
+    }
+
+    pub fn save_config(&self) {
+        let res = {
+            let st = self.state.lock().unwrap();
+            st.config.save_profile(st.profile_name.as_deref())
+        };
+        if let Err(e) = res {
+            self.state.lock().unwrap().last_notice = Some(format!("Config save failed: {e}"));
+        }
+    }
+}
+
+impl Drop for AppController {
+    fn drop(&mut self) {
+        self.stop_or_disconnect();
+    }
+}

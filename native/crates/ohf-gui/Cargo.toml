@@ -1,0 +1,19 @@
+[package]
+name = "ohf-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-refresh-rate (60-144+ Hz) egui/wgpu desktop operator client for open-hf-2800"
+
+[dependencies]
+ohf-proto.workspace = true
+ohf-app.workspace = true
+eframe = { version = "0.31", features = ["wgpu"] }
+bytemuck = { version = "1", features = ["derive"] }
+chrono.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.15"

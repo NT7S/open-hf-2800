@@ -1,0 +1,1463 @@
+//! Main operator GUI layout: Top RF/Link HUD, Chat & Files, Rapid QSO (4-Slot), Winlink Bridge & Setup Wizard.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::Utc;
+use eframe::egui::{self, Color32, RichText};
+use ohf_app::{
+    AppController, ConnectionState, DaemonMode, PttKind, QsoLogEntry, TransferDir,
+};
+use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+
+use crate::rf_deck::show_rf_deck;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    ChatFiles,
+    RapidQso,
+    Winlink,
+    Setup,
+}
+
+pub struct OhfGuiApp {
+    ctrl: Arc<AppController>,
+    tab: ActiveTab,
+    // Chat & Files form state
+    connect_peer_input: String,
+    was_connected: bool,
+    connect_gear: String,
+    chat_input: String,
+    cq_input: String,
+    file_path_input: String,
+    // QSO form state
+    qso_call: String,
+    qso_grid: String,
+    qso_rst_sent: String,
+    qso_rst_rcvd: String,
+    qso_comment: String,
+    qso_custom_msg: String,
+    selected_heard: Option<String>,
+    // Frequency entry
+    freq_mhz_input: String,
+    show_logs_drawer: bool,
+    deck_height: f32,
+}
+
+impl OhfGuiApp {
+    pub fn new(ctrl: Arc<AppController>) -> Self {
+        let (first_run, freq_mhz, grid) = {
+            let st = ctrl.state.lock().unwrap();
+            (
+                !st.config.first_run_complete,
+                format!("{:.3}", st.config.manual_freq_hz / 1e6),
+                st.config.grid.clone(),
+            )
+        };
+        let app = Self {
+            ctrl,
+            tab: if first_run {
+                ActiveTab::Setup
+            } else {
+                ActiveTab::ChatFiles
+            },
+            connect_peer_input: String::new(),
+            was_connected: false,
+            connect_gear: "G2".into(),
+            chat_input: String::new(),
+            cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
+            file_path_input: String::new(),
+            qso_call: String::new(),
+            qso_grid: String::new(),
+            qso_rst_sent: "+10".into(),
+            qso_rst_rcvd: "+10".into(),
+            qso_comment: String::new(),
+            qso_custom_msg: String::new(),
+            selected_heard: None,
+            freq_mhz_input: freq_mhz,
+            show_logs_drawer: false,
+            deck_height: 270.0,
+        };
+        // Always populate local audio & serial device lists immediately on startup,
+        // and auto-start/connect if setup already completed.
+        app.ctrl.refresh_devices();
+        if !first_run {
+            let c = Arc::clone(&app.ctrl);
+            std::thread::spawn(move || c.start_or_connect());
+        }
+        app
+    }
+
+    fn show_top_hud(&mut self, ctx: &egui::Context) {
+        let (conn_state, link_status, wf_flags, callsign_cfg, narrow_only_cfg, profile_name) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.conn_state.clone(),
+                st.link_status.clone(),
+                st.waterfall.state_flags,
+                st.config.callsign.clone(),
+                st.config.narrow_only,
+                st.profile_name.clone(),
+            )
+        };
+
+        egui::TopBottomPanel::top("top_hud").show(ctx, |ui| {
+            ui.add_space(2.0);
+            // Row 1: Station identity, daemon state, CAT frequency & band presets
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                let call = link_status
+                    .as_ref()
+                    .map(|s| s.callsign.as_str())
+                    .unwrap_or(callsign_cfg.as_str());
+                ui.label(
+                    RichText::new("open-hf-2800")
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::from_rgb(80, 220, 245)),
+                );
+                if let Some(p) = &profile_name {
+                    pill(
+                        ui,
+                        p,
+                        Color32::from_rgb(56, 38, 78),
+                        Color32::from_rgb(225, 195, 255),
+                    );
+                }
+                pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
+
+                match &conn_state {
+                    ConnectionState::Connected {
+                        api_port,
+                        telemetry_port,
+                        managed,
+                        ..
+                    } => {
+                        let lbl = if *managed {
+                            format!("LOCAL :{api_port}/:{telemetry_port}")
+                        } else {
+                            format!("REMOTE :{api_port}")
+                        };
+                        pill(
+                            ui,
+                            &lbl,
+                            Color32::from_rgb(20, 72, 46),
+                            Color32::from_rgb(130, 250, 175),
+                        );
+                        if ui.small_button("Stop").clicked() {
+                            let c = Arc::clone(&self.ctrl);
+                            std::thread::spawn(move || c.stop_or_disconnect());
+                        }
+                    }
+                    ConnectionState::Connecting => {
+                        pill(
+                            ui,
+                            "STARTING...",
+                            Color32::from_rgb(82, 65, 20),
+                            Color32::from_rgb(255, 225, 110),
+                        );
+                    }
+                    ConnectionState::Disconnected => {
+                        pill(
+                            ui,
+                            "OFFLINE",
+                            Color32::from_rgb(60, 40, 40),
+                            Color32::from_rgb(230, 160, 160),
+                        );
+                        if ui.small_button("Start / Connect").clicked() {
+                            let c = Arc::clone(&self.ctrl);
+                            std::thread::spawn(move || c.start_or_connect());
+                        }
+                    }
+                    ConnectionState::Error(msg) => {
+                        pill(
+                            ui,
+                            "ERROR",
+                            Color32::from_rgb(115, 28, 28),
+                            Color32::from_rgb(255, 200, 200),
+                        )
+                        .on_hover_text(msg);
+                        if ui.small_button("Retry").clicked() {
+                            let c = Arc::clone(&self.ctrl);
+                            std::thread::spawn(move || c.start_or_connect());
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
+                    ui.label(
+                        RichText::new(format!("{:.4} MHz", f / 1e6))
+                            .monospace()
+                            .strong()
+                            .size(12.5)
+                            .color(Color32::from_rgb(250, 215, 110)),
+                    );
+                } else {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.freq_mhz_input)
+                            .desired_width(64.0)
+                            .hint_text("14.115"),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Ok(mhz) = self.freq_mhz_input.trim().parse::<f64>() {
+                            self.ctrl.set_freq_hz(mhz * 1e6);
+                        }
+                    }
+                    ui.label("MHz");
+                }
+
+                for (lbl, mhz) in [("40m", 7.088), ("30m N", 10.133), ("20m", 14.115), ("10m", 28.110)] {
+                    if ui.small_button(lbl).clicked() {
+                        self.freq_mhz_input = format!("{mhz:.3}");
+                        self.ctrl.set_freq_hz(mhz * 1e6);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.show_logs_drawer, "Logs");
+                });
+            });
+
+            ui.add_space(2.0);
+
+            // Row 2: Live RF state, active link gear/bps, § 97.119 ID timer & tx_check badge
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                let is_tx = (wf_flags & state_flags::PTT) != 0;
+                let is_busy = link_status
+                    .as_ref()
+                    .map(|s| s.channel_busy)
+                    .unwrap_or((wf_flags & state_flags::BUSY) != 0);
+                if is_tx {
+                    pill(ui, "TX", Color32::from_rgb(175, 32, 32), Color32::WHITE);
+                } else if is_busy {
+                    pill(
+                        ui,
+                        "BUSY",
+                        Color32::from_rgb(135, 92, 18),
+                        Color32::from_rgb(255, 235, 150),
+                    );
+                } else {
+                    pill(
+                        ui,
+                        "RX",
+                        Color32::from_rgb(22, 68, 56),
+                        Color32::from_rgb(130, 240, 200),
+                    );
+                }
+
+                if let Some(st) = &link_status {
+                    let mut ign = st.ignore_busy;
+                    if ui
+                        .add_enabled(!st.unattended, egui::Checkbox::new(&mut ign, "Override BUSY"))
+                        .changed()
+                    {
+                        self.ctrl.set_ignore_busy(ign);
+                    }
+
+                    let peer_s = st.peer.as_deref().unwrap_or("IDLE");
+                    pill(
+                        ui,
+                        &format!("{} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
+                        Color32::from_rgb(30, 42, 60),
+                        Color32::from_rgb(190, 225, 250),
+                    );
+
+                    if ui
+                        .small_button(format!("ID {:.0}s", st.id_due_in_sec))
+                        .on_hover_text("Transmit FCC § 97.119 station identification now")
+                        .clicked()
+                    {
+                        self.ctrl.id_now();
+                    }
+
+                    let (bg, fg, lbl) = match st.tx_check.state.as_str() {
+                        "confirmed" => (
+                            Color32::from_rgb(22, 85, 48),
+                            Color32::from_rgb(140, 255, 180),
+                            format!(
+                                "TX CLEAN ({:.1} dB)",
+                                st.tx_check.best_evm_db.unwrap_or(-26.0)
+                            ),
+                        ),
+                        "not_confirmed" => {
+                            let poor = st.tx_check.best_evm_db.unwrap_or(-30.0) > -20.0
+                                && st.tx_check.reports >= 10;
+                            if poor {
+                                (
+                                    Color32::from_rgb(135, 32, 32),
+                                    Color32::from_rgb(255, 210, 210),
+                                    format!(
+                                        "CHECK ALC ({:.1} dB)",
+                                        st.tx_check.best_evm_db.unwrap_or(0.0)
+                                    ),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(95, 76, 20),
+                                    Color32::from_rgb(255, 232, 130),
+                                    format!(
+                                        "TX UNCONF ({:.1} dB)",
+                                        st.tx_check.best_evm_db.unwrap_or(0.0)
+                                    ),
+                                )
+                            }
+                        }
+                        _ => (
+                            Color32::from_rgb(44, 50, 60),
+                            Color32::from_rgb(170, 180, 195),
+                            "TX CHECK: --".into(),
+                        ),
+                    };
+                    let tip = st
+                        .tx_check
+                        .hint
+                        .clone()
+                        .unwrap_or_else(|| "Peer-reported EVM <= -26 dB confirms clean <2.8 kHz TX".into());
+                    pill(ui, &lbl, bg, fg).on_hover_text(tip);
+                } else if narrow_only_cfg {
+                    pill(
+                        ui,
+                        "500 Hz NARROW",
+                        Color32::from_rgb(45, 58, 82),
+                        Color32::from_rgb(175, 215, 255),
+                    );
+                }
+            });
+            ui.add_space(2.0);
+        });
+    }
+
+    fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
+        let (heard_calls, link_state, chat_msgs, transfers, active_slot) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.heard.keys().cloned().collect::<Vec<_>>(),
+                st.link_status.as_ref().map(|s| (s.state.clone(), s.peer.clone())),
+                st.chat.clone(),
+                st.transfers.clone(),
+                st.active_slot_hz,
+            )
+        };
+
+        let is_conn = link_state
+            .as_ref()
+            .map(|(s, _)| s == "CONNECTED" || s == "CONNECTING")
+            .unwrap_or(false);
+        // Auto-populate Peer field on connect, and clear it cleanly when a session drops back to IDLE
+        if is_conn {
+            if let Some((_, Some(active_peer))) = &link_state {
+                if self.connect_peer_input != *active_peer {
+                    self.connect_peer_input = active_peer.clone();
+                }
+            }
+        } else if self.was_connected {
+            self.connect_peer_input.clear();
+        }
+        self.was_connected = is_conn;
+
+        // Connection bar
+        ui.horizontal(|ui| {
+            if is_conn {
+                let st_lbl = link_state
+                    .as_ref()
+                    .map(|(s, _)| s.as_str())
+                    .unwrap_or("CONNECTED");
+                pill(
+                    ui,
+                    st_lbl,
+                    Color32::from_rgb(20, 82, 48),
+                    Color32::from_rgb(135, 250, 180),
+                );
+            } else {
+                pill(
+                    ui,
+                    "IDLE",
+                    Color32::from_rgb(46, 52, 62),
+                    Color32::from_rgb(175, 185, 200),
+                );
+            }
+            ui.label("Peer:");
+            ui.add_enabled(
+                !is_conn,
+                egui::TextEdit::singleline(&mut self.connect_peer_input)
+                    .desired_width(115.0)
+                    .hint_text("K7POTA-1"),
+            );
+            if !is_conn && !heard_calls.is_empty() {
+                egui::ComboBox::from_id_salt("heard_pick")
+                    .width(96.0)
+                    .selected_text("Heard...")
+                    .show_ui(ui, |ui| {
+                        for cs in &heard_calls {
+                            if ui.selectable_label(false, cs).clicked() {
+                                self.connect_peer_input = cs.clone();
+                            }
+                        }
+                    });
+            }
+            egui::ComboBox::from_id_salt("init_gear")
+                .width(56.0)
+                .selected_text(&self.connect_gear)
+                .show_ui(ui, |ui| {
+                    for g in ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"] {
+                        ui.selectable_value(&mut self.connect_gear, g.into(), g);
+                    }
+                });
+            if !is_conn {
+                if ui.button("Connect").clicked() && !self.connect_peer_input.trim().is_empty() {
+                    self.ctrl.connect_peer(
+                        self.connect_peer_input.clone(),
+                        Some(self.connect_gear.clone()),
+                        Some(active_slot),
+                    );
+                }
+            } else if ui.button("Disconnect").clicked() {
+                self.ctrl.disconnect_peer();
+            }
+
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cq_input)
+                    .desired_width(210.0)
+                    .hint_text("CQ message..."),
+            );
+            if ui.button("Send CQ").clicked() {
+                self.ctrl.send_dgram(
+                    "CQ",
+                    &self.cq_input,
+                    StreamId::RawCq as u8,
+                    Some(self.connect_gear.clone()),
+                    Some(active_slot),
+                );
+            }
+        });
+
+        ui.separator();
+
+        // Split: Left = Chat (65%), Right = Resumable Files & Auto-Inbox (35%)
+        let avail = ui.available_width();
+        let file_w = (avail * 0.34).clamp(240.0, 380.0);
+        let chat_w = (avail - file_w - 12.0).max(260.0);
+        let body_h = ui.available_height().max(160.0);
+
+        ui.horizontal_top(|ui| {
+            // CHAT COLUMN
+            ui.vertical(|ui| {
+                ui.set_width(chat_w);
+                ui.set_height(body_h);
+                let scroll_h = (body_h - 36.0).max(80.0);
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(13, 17, 24))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("chat_scroll")
+                            .stick_to_bottom(true)
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                ui.set_min_width(chat_w - 16.0);
+                                for m in &chat_msgs {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(m.utc.format("%H:%M:%S").to_string())
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(105, 120, 140)),
+                                        );
+                                        let from_col = if m.is_system {
+                                            Color32::from_rgb(240, 190, 85)
+                                        } else if m.is_local {
+                                            Color32::from_rgb(95, 225, 175)
+                                        } else {
+                                            Color32::from_rgb(95, 200, 250)
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("<{}>", m.from))
+                                                .monospace()
+                                                .strong()
+                                                .color(from_col),
+                                        );
+                                        ui.label(&m.text);
+                                    });
+                                }
+                            });
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .desired_width((chat_w - 70.0).max(120.0))
+                            .hint_text("Type UTF-8 / emoji message (URGENT Stream #1)..."),
+                    );
+                    let send_now = ui.button("Send").clicked()
+                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if send_now && !self.chat_input.trim().is_empty() {
+                        let msg = std::mem::take(&mut self.chat_input);
+                        self.ctrl.send_chat(&msg);
+                        resp.request_focus();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // FILES & INBOX COLUMN
+            ui.vertical(|ui| {
+                ui.set_width(file_w);
+                ui.set_height(body_h);
+                let rx_dir = self.ctrl.state.lock().unwrap().config.rx_dir.clone();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Resumable Files & Inbox").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Open Inbox")
+                            .on_hover_text(&rx_dir)
+                            .clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&rx_dir);
+                            open_in_file_manager(&rx_dir);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            is_conn,
+                            egui::Button::new(RichText::new("📁 Choose & Send File...").strong()),
+                        )
+                        .on_disabled_hover_text("Connect to a peer first to send a file")
+                        .clicked()
+                    {
+                        let ctrl_c = Arc::clone(&self.ctrl);
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Choose File to Send over HF")
+                                .pick_file()
+                            {
+                                ctrl_c.send_file(&path);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_path_input)
+                            .desired_width((file_w - 60.0).max(110.0))
+                            .hint_text("Or paste file path..."),
+                    );
+                    if ui
+                        .add_enabled(is_conn, egui::Button::new("Send"))
+                        .clicked()
+                        && !self.file_path_input.trim().is_empty()
+                    {
+                        let raw_p = self.file_path_input.trim().trim_start_matches("file://");
+                        let p = PathBuf::from(raw_p);
+                        self.ctrl.send_file(&p);
+                        self.file_path_input.clear();
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("files_scroll")
+                    .max_height((body_h - 94.0).max(80.0))
+                    .show(ui, |ui| {
+                        if transfers.is_empty() {
+                            ui.label(
+                                RichText::new("No file transfers yet.")
+                                    .italics()
+                                    .color(Color32::from_rgb(115, 130, 145)),
+                            );
+                        }
+                        for t in transfers.iter().rev() {
+                            let card_resp = egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(18, 24, 34))
+                                .show(ui, |ui| {
+                                    let dir_lbl = match t.dir {
+                                        TransferDir::Outgoing => "TX",
+                                        TransferDir::Incoming => "RX",
+                                    };
+                                    ui.horizontal(|ui| {
+                                        pill(
+                                            ui,
+                                            dir_lbl,
+                                            if t.dir == TransferDir::Outgoing {
+                                                Color32::from_rgb(35, 65, 95)
+                                            } else {
+                                                Color32::from_rgb(28, 78, 56)
+                                            },
+                                            Color32::WHITE,
+                                        );
+                                        let name_resp = ui.add(
+                                            egui::Label::new(RichText::new(&t.name).strong())
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        if t.done {
+                                            if let Some(p) = &t.path {
+                                                if name_resp.double_clicked() {
+                                                    open_in_file_manager(p);
+                                                }
+                                                name_resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(format!("Double-click to open {p}"));
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("Open").clicked() {
+                                                            open_in_file_manager(p);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    });
+                                    let frac = if t.size == 0 {
+                                        1.0
+                                    } else {
+                                        (t.bytes_done as f32 / t.size as f32).clamp(0.0, 1.0)
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .text(format!(
+                                                "{} / {} B ({:.0}%)",
+                                                t.bytes_done,
+                                                t.size,
+                                                frac * 100.0
+                                            ))
+                                            .desired_height(14.0),
+                                    );
+                                    if let Some(ok) = t.sha_ok {
+                                        let col = if ok {
+                                            Color32::from_rgb(115, 240, 165)
+                                        } else {
+                                            Color32::from_rgb(245, 100, 100)
+                                        };
+                                        ui.label(
+                                            RichText::new(if ok {
+                                                "SHA-256 PASS"
+                                            } else {
+                                                "SHA-256 FAIL"
+                                            })
+                                            .size(10.5)
+                                            .color(col),
+                                        );
+                                    }
+                                })
+                                .response;
+                            if t.done {
+                                if let Some(p) = &t.path {
+                                    let click_resp = ui.interact(
+                                        card_resp.rect,
+                                        ui.id().with(("xfer_card", t.id)),
+                                        egui::Sense::click(),
+                                    );
+                                    if click_resp.double_clicked() {
+                                        open_in_file_manager(p);
+                                    }
+                                    click_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Double-click to open {p}"));
+                                }
+                            }
+                            ui.add_space(3.0);
+                        }
+                    });
+            });
+        });
+    }
+
+    fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
+        let (heard, feed, qso_log, active_slot, mycall, mygrid, dial_hz) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.heard.values().cloned().collect::<Vec<_>>(),
+                st.qso_feed.clone(),
+                st.qso_log.clone(),
+                st.active_slot_hz,
+                st.config.callsign.clone(),
+                st.config.grid.clone(),
+                st.link_status
+                    .as_ref()
+                    .and_then(|s| s.dial_freq_hz)
+                    .or(Some(st.config.manual_freq_hz)),
+            )
+        };
+
+        // 4-Slot Selector + Micro-Beacon button
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Active Slot:").strong());
+            for (idx, &hz) in DEFAULT_NARROW_SLOTS_HZ.iter().enumerate() {
+                let sel = (active_slot - hz).abs() < 40.0;
+                if ui
+                    .selectable_label(sel, format!("S{} ({:.0} Hz)", idx + 1, hz))
+                    .clicked()
+                {
+                    self.ctrl.state.lock().unwrap().active_slot_hz = hz;
+                }
+            }
+            let wide_sel = (active_slot - USB_CARRIER_HZ).abs() < 40.0;
+            if ui.selectable_label(wide_sel, "Wide (1500 Hz)").clicked() {
+                self.ctrl.state.lock().unwrap().active_slot_hz = USB_CARRIER_HZ;
+            }
+            ui.separator();
+            if ui.button("Send Micro-Beacon").clicked() {
+                self.ctrl.send_beacon_now();
+            }
+        });
+
+        ui.separator();
+
+        // QSO Exchange Macro & ADIF Logging Bar
+        let qso_gear = if (active_slot - USB_CARRIER_HZ).abs() < 40.0 {
+            "G2"
+        } else {
+            "N2"
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Work:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_call)
+                    .desired_width(92.0)
+                    .hint_text("CALLSIGN"),
+            );
+            ui.label("Grid:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_grid)
+                    .desired_width(64.0)
+                    .hint_text("CN85"),
+            );
+            ui.label("S:");
+            ui.add(egui::TextEdit::singleline(&mut self.qso_rst_sent).desired_width(42.0));
+            ui.label("R:");
+            ui.add(egui::TextEdit::singleline(&mut self.qso_rst_rcvd).desired_width(42.0));
+
+            if ui.button("CQ").clicked() {
+                let txt = format!("CQ POTA DE {mycall} {mygrid}");
+                self.ctrl.send_dgram(
+                    "CQ",
+                    &txt,
+                    StreamId::Qso as u8,
+                    Some(qso_gear.into()),
+                    Some(active_slot),
+                );
+            }
+            if ui.button("Reply").clicked() && !self.qso_call.trim().is_empty() {
+                let txt = format!(
+                    "{} DE {mycall} {} {mygrid}",
+                    self.qso_call.trim().to_ascii_uppercase(),
+                    self.qso_rst_sent
+                );
+                self.ctrl.send_dgram(
+                    &self.qso_call,
+                    &txt,
+                    StreamId::Qso as u8,
+                    Some(qso_gear.into()),
+                    Some(active_slot),
+                );
+            }
+            if ui.button("RRR 73").clicked() && !self.qso_call.trim().is_empty() {
+                let txt = format!(
+                    "{} DE {mycall} RRR {} 73",
+                    self.qso_call.trim().to_ascii_uppercase(),
+                    self.qso_rst_sent
+                );
+                self.ctrl.send_dgram(
+                    &self.qso_call,
+                    &txt,
+                    StreamId::Qso as u8,
+                    Some(qso_gear.into()),
+                    Some(active_slot),
+                );
+            }
+            if ui.button("Log ADIF").clicked() && !self.qso_call.trim().is_empty() {
+                self.ctrl.log_qso(QsoLogEntry {
+                    call: self.qso_call.trim().to_ascii_uppercase(),
+                    utc: Utc::now(),
+                    freq_hz: dial_hz,
+                    submode: if qso_gear.starts_with('N') {
+                        "OHF500".into()
+                    } else {
+                        "OHF2800".into()
+                    },
+                    rst_sent: self.qso_rst_sent.clone(),
+                    rst_rcvd: self.qso_rst_rcvd.clone(),
+                    gridsquare: self.qso_grid.clone(),
+                    comment: self.qso_comment.clone(),
+                });
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_custom_msg)
+                    .desired_width(340.0)
+                    .hint_text("Free-text QSO / POTA exchange on active slot..."),
+            );
+            if ui.button("Send QSO Burst").clicked() && !self.qso_custom_msg.trim().is_empty() {
+                let dst = if self.qso_call.trim().is_empty() {
+                    "CQ"
+                } else {
+                    self.qso_call.trim()
+                };
+                let txt = std::mem::take(&mut self.qso_custom_msg);
+                self.ctrl.send_dgram(
+                    dst,
+                    &txt,
+                    StreamId::Qso as u8,
+                    Some(qso_gear.into()),
+                    Some(active_slot),
+                );
+            }
+            ui.label("Note:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_comment)
+                    .desired_width(140.0)
+                    .hint_text("POTA US-1234"),
+            );
+        });
+
+        ui.separator();
+
+        // Split: Left = Heard Stations (click to work), Right = Live Overheard QSO Feed + ADIF Log
+        let avail = ui.available_width();
+        let left_w = (avail * 0.48).max(260.0);
+        let right_w = (avail - left_w - 10.0).max(240.0);
+        let h = ui.available_height().max(120.0);
+
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                ui.label(
+                    RichText::new(format!(
+                        "Heard Stations ({}) — double-click to populate Work & Peer",
+                        heard.len()
+                    ))
+                    .strong(),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("heard_scroll")
+                    .max_height((h - 24.0).max(80.0))
+                    .show(ui, |ui| {
+                        egui::Grid::new("heard_grid")
+                            .striped(true)
+                            .min_col_width(48.0)
+                            .show(ui, |ui| {
+                                ui.strong("Call");
+                                ui.strong("Slot");
+                                ui.strong("Gear");
+                                ui.strong("SNR");
+                                ui.strong("Grid");
+                                ui.strong("Age");
+                                ui.end_row();
+                                for hst in &heard {
+                                    let age = (Utc::now() - hst.last_seen).num_seconds().max(0);
+                                    let is_sel = self
+                                        .selected_heard
+                                        .as_deref()
+                                        .map(|s| s == hst.callsign)
+                                        .unwrap_or(false);
+                                    let r_call = ui
+                                        .selectable_label(is_sel, &hst.callsign)
+                                        .on_hover_text("Double-click to set Work & Peer");
+                                    let r_slot = ui.selectable_label(is_sel, format!("{:.0}", hst.carrier_hz));
+                                    let r_gear = ui.selectable_label(is_sel, &hst.gear);
+                                    let r_snr = ui.selectable_label(is_sel, format!("{:+.1}", hst.snr_db));
+                                    let r_grid = ui.selectable_label(is_sel, &hst.grid);
+                                    let r_age = ui.selectable_label(is_sel, format!("{age}s"));
+                                    let clicked = r_call.clicked()
+                                        || r_slot.clicked()
+                                        || r_gear.clicked()
+                                        || r_snr.clicked()
+                                        || r_grid.clicked()
+                                        || r_age.clicked();
+                                    let dbl = r_call.double_clicked()
+                                        || r_slot.double_clicked()
+                                        || r_gear.double_clicked()
+                                        || r_snr.double_clicked()
+                                        || r_grid.double_clicked()
+                                        || r_age.double_clicked();
+                                    if clicked {
+                                        self.selected_heard = Some(hst.callsign.clone());
+                                    }
+                                    if dbl {
+                                        self.selected_heard = Some(hst.callsign.clone());
+                                        self.qso_call = hst.callsign.clone();
+                                        self.qso_grid = hst.grid.clone();
+                                        self.qso_rst_sent = format!("{:+.0}", hst.snr_db);
+                                        if !self.was_connected {
+                                            self.connect_peer_input = hst.callsign.clone();
+                                        }
+                                        self.ctrl.state.lock().unwrap().active_slot_hz = hst.carrier_hz;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.label(RichText::new(format!("Live 4-Slot Activity & Logged QSOs ({})", qso_log.len())).strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("qso_feed_scroll")
+                    .stick_to_bottom(true)
+                    .max_height((h - 24.0).max(80.0))
+                    .show(ui, |ui| {
+                        for item in &feed {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} @{:.0} {} {:+.0}dB",
+                                        item.utc.format("%H:%M:%S"),
+                                        item.carrier_hz,
+                                        item.gear,
+                                        item.snr_db.unwrap_or(0.0)
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(130, 155, 180)),
+                                );
+                                let src_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{} -> {}", item.src, item.dst))
+                                            .strong()
+                                            .color(if item.addressed_to_us {
+                                                Color32::from_rgb(120, 245, 175)
+                                            } else {
+                                                Color32::from_rgb(120, 200, 245)
+                                            }),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                if src_resp.double_clicked() {
+                                    self.qso_call = item.src.clone();
+                                    if let Some(s) = item.snr_db {
+                                        self.qso_rst_sent = format!("{s:+.0}");
+                                    }
+                                    if !self.was_connected {
+                                        self.connect_peer_input = item.src.clone();
+                                    }
+                                    self.ctrl.state.lock().unwrap().active_slot_hz = item.carrier_hz;
+                                }
+                                ui.label(&item.text);
+                            });
+                        }
+                    });
+            });
+        });
+    }
+
+    fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
+        let (enabled, ctrl_p, data_p, connected, buf_b) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.config.winlink_enabled,
+                st.config.winlink_ctrl_port,
+                st.config.winlink_data_port,
+                st.winlink_connected,
+                st.winlink_buffer_bytes,
+            )
+        };
+
+        ui.heading("Pat / Winlink P2P Bridge (VARA-HF Compatible TNC Shim)");
+        ui.add_space(6.0);
+
+        let mut en = enabled;
+        if ui
+            .checkbox(&mut en, "Enable VARA-HF compatible TCP TNC Shim (applies on daemon restart)")
+            .changed()
+        {
+            {
+                let mut st = self.ctrl.state.lock().unwrap();
+                st.config.winlink_enabled = en;
+            }
+            self.ctrl.save_config();
+        }
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Control / Data Ports:");
+                ui.monospace(format!("127.0.0.1:{ctrl_p} / :{data_p}"));
+            });
+            ui.horizontal(|ui| {
+                ui.strong("Pat Client:");
+                ui.label(if connected { "Connected" } else { "Listening (idle)" });
+                ui.separator();
+                ui.strong("In-Flight B2F Buffer:");
+                ui.monospace(format!("{buf_b} bytes"));
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.label("Point Pat (`pat configure`) at this bridge under `varahf`:");
+        let snippet = format!(
+            "{{\n  \"varahf\": {{\n    \"addr\": \"127.0.0.1:{ctrl_p}\",\n    \"bandwidth\": 2750\n  }}\n}}"
+        );
+        let mut readonly = snippet.clone();
+        ui.add(
+            egui::TextEdit::multiline(&mut readonly)
+                .code_editor()
+                .desired_rows(6)
+                .desired_width(360.0),
+        );
+    }
+
+    fn show_setup_tab(&mut self, ui: &mut egui::Ui) {
+        let (audio_in_list, audio_out_list, serial_list, tx_check, first_run, is_connected, dial_hz) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.audio_inputs.clone(),
+                st.audio_outputs.clone(),
+                st.serial_ports.clone(),
+                st.link_status.as_ref().map(|s| s.tx_check.clone()),
+                !st.config.first_run_complete,
+                matches!(st.conn_state, ConnectionState::Connected { .. }),
+                st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+            )
+        };
+
+        if first_run {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(20, 46, 68))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Welcome to open-hf-2800 — Station Setup & Calibration Wizard")
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(130, 230, 255)),
+                    );
+                    ui.label("Configure your callsign, USB-DATA audio devices, and CAT/PTT driver below, then click Save & Start Modem.");
+                });
+            ui.add_space(6.0);
+        }
+
+        egui::ScrollArea::vertical().id_salt("setup_scroll").show(ui, |ui| {
+            let mut refresh_clicked = false;
+            let mut st = self.ctrl.state.lock().unwrap();
+            let cfg = &mut st.config;
+
+            // STEP 1: Station Identity & Daemon Mode
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("1. Station Identity & Daemon Mode").strong());
+                egui::Grid::new("setup_step1").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Callsign (with optional -SSID):");
+                    ui.text_edit_singleline(&mut cfg.callsign);
+                    ui.end_row();
+
+                    ui.label("Maidenhead Grid (4 or 6 char):");
+                    ui.text_edit_singleline(&mut cfg.grid);
+                    ui.end_row();
+
+                    ui.label("Daemon Connection Mode:");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut cfg.daemon_mode, DaemonMode::ManagedLocal, "Managed Local (Auto-Start)");
+                        ui.radio_value(&mut cfg.daemon_mode, DaemonMode::Remote, "Remote Daemon (LAN / Pi)");
+                    });
+                    ui.end_row();
+
+                    if cfg.daemon_mode == DaemonMode::Remote {
+                        ui.label("Remote Host / API / OHFT Ports:");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut cfg.remote_host).desired_width(130.0));
+                            ui.add(egui::DragValue::new(&mut cfg.remote_api_port));
+                            ui.add(egui::DragValue::new(&mut cfg.remote_telemetry_port));
+                        });
+                        ui.end_row();
+                    } else {
+                        ui.label("Daemon Binary Override (optional):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cfg.daemon_cmd)
+                                .desired_width(260.0)
+                                .hint_text("Auto-detect ohf-modemd / ohf-daemon"),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("Mode Options:");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
+                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX");
+                        ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
+                    });
+                    ui.end_row();
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // STEP 2: Audio Interfaces
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("2. USB-DATA Audio Interfaces").strong());
+                    if ui.small_button("Refresh Devices").clicked() {
+                        refresh_clicked = true;
+                    }
+                });
+                egui::Grid::new("setup_step2").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("RX Audio Input:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cfg.audio_in)
+                                .desired_width(180.0)
+                                .hint_text("Default or substring/index"),
+                        );
+                        if !audio_in_list.is_empty() {
+                            egui::ComboBox::from_id_salt("ain_pick")
+                                .width(180.0)
+                                .selected_text("Pick input...")
+                                .show_ui(ui, |ui| {
+                                    for d in &audio_in_list {
+                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
+                                            cfg.audio_in = d.id.clone();
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("TX Audio Output:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cfg.audio_out)
+                                .desired_width(180.0)
+                                .hint_text("Default or substring/index"),
+                        );
+                        if !audio_out_list.is_empty() {
+                            egui::ComboBox::from_id_salt("aout_pick")
+                                .width(180.0)
+                                .selected_text("Pick output...")
+                                .show_ui(ui, |ui| {
+                                    for d in &audio_out_list {
+                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
+                                            cfg.audio_out = d.id.clone();
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
+                    ui.add(egui::Slider::new(&mut cfg.tx_gain, 0.10..=1.00).step_by(0.05));
+                    ui.end_row();
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // STEP 3: CAT & PTT
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("3. CAT & PTT Control").strong());
+                egui::Grid::new("setup_step3").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("PTT Driver:");
+                    egui::ComboBox::from_id_salt("ptt_kind")
+                        .selected_text(cfg.ptt_kind.label())
+                        .show_ui(ui, |ui| {
+                            for k in [
+                                PttKind::Vox,
+                                PttKind::Flrig,
+                                PttKind::Rigctld,
+                                PttKind::Civ,
+                                PttKind::Rts,
+                                PttKind::Dtr,
+                            ] {
+                                ui.selectable_value(&mut cfg.ptt_kind, k, k.label());
+                            }
+                        });
+                    ui.end_row();
+
+                    match cfg.ptt_kind {
+                        PttKind::Flrig => {
+                            ui.label("FLRIG Host / Port:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut cfg.flrig_host).desired_width(130.0));
+                                ui.add(egui::DragValue::new(&mut cfg.flrig_port));
+                            });
+                            ui.end_row();
+                        }
+                        PttKind::Rigctld => {
+                            ui.label("rigctld Host / Port:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
+                                ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                            });
+                            ui.end_row();
+                        }
+                        PttKind::Civ => {
+                            ui.label("CI-V Port / Baud / Addr:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut cfg.civ_port).desired_width(130.0));
+                                if !serial_list.is_empty() {
+                                    egui::ComboBox::from_id_salt("civ_pick")
+                                        .selected_text("Detected...")
+                                        .show_ui(ui, |ui| {
+                                            for p in &serial_list {
+                                                if ui
+                                                    .selectable_label(false, format!("{} ({})", p.port, p.description))
+                                                    .clicked()
+                                                {
+                                                    cfg.civ_port = p.port.clone();
+                                                }
+                                            }
+                                        });
+                                }
+                                ui.add(egui::DragValue::new(&mut cfg.civ_baud));
+                                ui.add(egui::TextEdit::singleline(&mut cfg.civ_addr).desired_width(54.0));
+                            });
+                            ui.end_row();
+                        }
+                        PttKind::Rts | PttKind::Dtr => {
+                            ui.label("Serial Port:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut cfg.serial_port).desired_width(160.0));
+                                if !serial_list.is_empty() {
+                                    egui::ComboBox::from_id_salt("ser_pick")
+                                        .selected_text("Detected...")
+                                        .show_ui(ui, |ui| {
+                                            for p in &serial_list {
+                                                if ui
+                                                    .selectable_label(false, format!("{} ({})", p.port, p.description))
+                                                    .clicked()
+                                                {
+                                                    cfg.serial_port = p.port.clone();
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        PttKind::Vox => {}
+                    }
+                });
+            });
+
+            drop(st);
+            if refresh_clicked {
+                self.ctrl.refresh_devices();
+            }
+            ui.add_space(8.0);
+
+            // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Save & Start / Restart Modem").strong().size(13.0))
+                    .clicked()
+                {
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        st.config.first_run_complete = true;
+                    }
+                    self.ctrl.save_config();
+                    let c = Arc::clone(&self.ctrl);
+                    std::thread::spawn(move || c.start_or_connect());
+                }
+                if ui.button("Save Only").clicked() {
+                    self.ctrl.save_config();
+                }
+                if is_connected {
+                    if let Some(f) = dial_hz {
+                        ui.label(
+                            RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
+                                .monospace()
+                                .color(Color32::from_rgb(125, 240, 170)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Modem live")
+                                .color(Color32::from_rgb(125, 240, 170)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Click Save & Start Modem to apply settings before testing PTT")
+                            .color(Color32::from_rgb(245, 200, 100)),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // STEP 4: Calibration & Live Hardware Verification
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("4. Hardware Verification & Zero-ALC Calibration").strong());
+                ui.label("Set rig to USB-DATA, 2.8-3.0 kHz filter, NB/NR/COMP OFF, AGC-Slow. Transmit into a dummy load and adjust USB MOD / RF POWER for 0-1 bar ALC.");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(is_connected, egui::Button::new("Test PTT (0.5 s)"))
+                        .on_disabled_hover_text("Click 'Save & Start / Restart Modem' above first")
+                        .clicked()
+                    {
+                        self.ctrl.ptt_test(500);
+                    }
+                    if ui
+                        .add_enabled(is_connected, egui::Button::new("Send G4 Calibration Burst"))
+                        .on_disabled_hover_text("Click 'Save & Start / Restart Modem' above first")
+                        .clicked()
+                    {
+                        self.ctrl.calibrate_tx(CalibrateMode::BurstG4);
+                    }
+                    if let Some(tc) = &tx_check {
+                        ui.label(
+                            RichText::new(format!(
+                                "Peer tx_check: {} (best EVM: {:?})",
+                                tc.state, tc.best_evm_db
+                            ))
+                            .monospace()
+                            .size(11.0),
+                        );
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl eframe::App for OhfGuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Handle OS drag-and-drop files onto the window -> send via Stream #2!
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            if let Some(p) = f.path {
+                self.ctrl.send_file(&p);
+                self.tab = ActiveTab::ChatFiles;
+            } else if let Some(bytes) = f.bytes {
+                let name = if f.name.is_empty() { "dropped.bin".into() } else { f.name };
+                self.ctrl.send_file_bytes(&name, &bytes, None);
+                self.tab = ActiveTab::ChatFiles;
+            }
+        }
+
+        // Visual drag-hover overlay when OS/WM sends hovered_files
+        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering_file {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("file_drop_overlay"),
+            ));
+            painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 24, 38, 185));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop file to transmit over HF (Stream #2)",
+                egui::FontId::proportional(22.0),
+                Color32::from_rgb(120, 235, 255),
+            );
+        }
+
+        // Top HUD
+        self.show_top_hud(ctx);
+
+        // Optional Daemon Diagnostics Log Drawer
+        if self.show_logs_drawer {
+            egui::TopBottomPanel::bottom("logs_drawer")
+                .resizable(true)
+                .default_height(130.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Daemon Log");
+                        if ui.small_button("Close").clicked() {
+                            self.show_logs_drawer = false;
+                        }
+                    });
+                    let logs = self.ctrl.daemon_logs.lock().unwrap().clone();
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &logs {
+                                ui.label(RichText::new(line).monospace().size(10.5));
+                            }
+                        });
+                });
+        }
+
+        // Central Panel: High-Refresh RF Deck + Workspace Tabs
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Notice banner if present
+            let notice = self.ctrl.state.lock().unwrap().last_notice.clone();
+            if let Some(msg) = notice {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(msg).color(Color32::from_rgb(250, 200, 95)));
+                    if ui.small_button("×").clicked() {
+                        self.ctrl.state.lock().unwrap().last_notice = None;
+                    }
+                });
+            }
+
+            // Resizable RF Deck (Spectrum + 60-144+ Hz GPU Waterfall + Constellation + Audio Meters)
+            show_rf_deck(ui, &self.ctrl, self.deck_height);
+
+            // Draggable splitter handle between RF deck and workspace tabs
+            let (sep_rect, sep_resp) = ui.allocate_exact_size(
+                egui::Vec2::new(ui.available_width(), 6.0),
+                egui::Sense::drag(),
+            );
+            if sep_resp.dragged() {
+                self.deck_height = (self.deck_height + sep_resp.drag_delta().y).clamp(185.0, 520.0);
+            }
+            let sep_col = if sep_resp.hovered() || sep_resp.dragged() {
+                Color32::from_rgb(85, 195, 235)
+            } else {
+                Color32::from_rgb(42, 52, 68)
+            };
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(sep_rect.left(), sep_rect.center().y),
+                    egui::Pos2::new(sep_rect.right(), sep_rect.center().y),
+                ],
+                egui::Stroke::new(2.0_f32, sep_col),
+            );
+
+            // Tab Bar
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, ActiveTab::ChatFiles, "💬 Chat & Files");
+                ui.selectable_value(&mut self.tab, ActiveTab::RapidQso, "⚡ Rapid QSO (4-Slot)");
+                ui.selectable_value(&mut self.tab, ActiveTab::Winlink, "✉ Winlink / Pat");
+                ui.selectable_value(&mut self.tab, ActiveTab::Setup, "⚙ Setup & Calibration");
+            });
+            ui.separator();
+
+            match self.tab {
+                ActiveTab::ChatFiles => self.show_chat_files_tab(ui),
+                ActiveTab::RapidQso => self.show_rapid_qso_tab(ui),
+                ActiveTab::Winlink => self.show_winlink_tab(ui),
+                ActiveTab::Setup => self.show_setup_tab(ui),
+            }
+        });
+    }
+}
+
+fn open_in_file_manager(path: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().strong().size(11.0).color(fg))
+                    .extend(),
+            );
+        })
+        .response
+}
