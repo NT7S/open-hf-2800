@@ -4,7 +4,7 @@
 
 > **Try it in your browser first:** Watch and listen to `UW-SC-FDE` vs. `W-OFDM` through a 100 W Class AB amplifier, HF multipath fading, and lightning QRN in the live **[Interactive DSP Sandbox](https://nt7s.github.io/open-hf-2800/)**.
 >
-> **Looking for on-air alpha/beta testers (`v0.3.2-beta` + native `ohf-gui`):** Already wired up for HF digital modes (`flrig`, `rigctld`, CI-V, or RTS/DTR + USB-DATA audio)? Jump straight to [Quick Start](#quick-start--install--launch-gui-or-cli) or the new **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
+> **Looking for on-air alpha/beta testers (`v0.4.0-beta.1`):** Already wired up for HF digital modes (`flrig`, `rigctld`, CI-V, or RTS/DTR + USB-DATA audio)? Jump straight to [Quick Start](#quick-start--install--launch-gui-or-cli) or the **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
 
 ![open-hf-2800 native desktop GUI with 120 Hz GPU waterfall, 16-APSK constellation, and Chat & Files](docs/images/gui_01_overview_chat_files.png)
 
@@ -19,9 +19,9 @@ When the FCC lifted the 300-baud HF symbol-rate cap in January 2024 and replaced
 - **Single-Carrier `UW-SC-FDE` + APSK instead of OFDM:** Multi-carrier OFDM has high Peak-to-Average Power Ratio (PAPR), forcing a stock Class AB SSB amplifier to back way down or splatter outside 2.8 kHz. Unique-Word Single-Carrier Frequency-Domain Equalization (`UW-SC-FDE`) with concentric **APSK** constellations keeps PAPR low (~2× more clean average RF watts on a 100 W Class AB rig) while still equalizing HF multipath notches in the frequency domain—plus kurtosis-gated QRN blanking and automatic blind 50/60 Hz mains-hum cancellation.
 - **Closed-Loop Adaptive Gearbox + Type-II IR-HARQ:** Frozen QC-LDPC codes with incremental redundancy smoothly shift from **`G7` (10,500 bps PHY burst, 128-APSK)** down to **`G0` (80 bps in 500 Hz)** below the noise floor, plus three higher-speed 500 Hz narrowband gears (**`N1`–`N3`**, 240–720 bps) for 30 m, crowded bands, and § 97.221(c)(2) automatic control. Multi-subframe `DATA_BURST` aggregation (L2 Wire v2 `0x32`) sustains **~60–75% of PHY burst rate** on bulk transfers.
 - **Built for Real Ham Workflows (Linux, macOS, Windows):**
-  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `tx_check` traffic-light HUD, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files (with native file picker and double-click inbox), 4-slot Rapid QSO / ADIF logging, Winlink/Pat bridge toggle, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-daemon` with zero terminal commands.
+  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `tx_check` traffic-light HUD, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files (with native file picker and double-click inbox), **Auto-CQ with safety timeout timer** (LBT busy deferral + auto-stop on reply/connect), **Template-Based ASCII QSL Card Studio** (auto-filled live from modem telemetry, custom drop-in `.txt`/`.qsl` templates + `AGENT_INSTRUCTIONS.md` for AI-designed cards, sent straight over HF Stream `#2`), 4-slot Rapid QSO / ADIF logging, Winlink/Pat bridge toggle, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-daemon` with zero terminal commands.
   - **`ohf-daemon`:** Background modem daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS/VOX), mode-independent listen-before-talk busy detector, `--unattended` Part 97 subband enforcement, `:7351` `OHFT` binary waterfall telemetry, and a built-in **VARA-HF-compatible TCP TNC shim (`8300`/`8301`)** for **Pat / Winlink P2P** email.
-  - **`ohf-chat`, `ohf-file` & `ohf-qso` (CLI clients):** Lightweight terminal clients for SSH/headless rigs, interactive UTF-8 chat (`URGENT` Stream `#1`), resumable SHA-256 file transfer, and 4-slot async POTA/SOTA/contest QSOs.
+  - **`ohf-chat`, `ohf-file`, `ohf-qso` & `ohf_qsl.py` (CLI clients):** Lightweight terminal clients for SSH/headless rigs, interactive UTF-8 chat (`URGENT` Stream `#1`), resumable SHA-256 file transfer, 4-slot async POTA/SOTA/contest QSOs, and template-based live ASCII QSL card generation/transmission.
 
 ---
 
@@ -68,7 +68,8 @@ cd ..
 ./native/target/release/ohf-gui --profile ic705
 ```
 
-- **Full GUI walkthrough (setup, waterfall/constellation, Chat & Files, 4-Slot Rapid QSO, Winlink/Pat & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
+- **Full GUI walkthrough (setup, waterfall/constellation, Chat & Files, Auto-CQ, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
+- **Custom ASCII QSL templates & AI agent design guide:** **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)**
 - **Transceiver checklist, CLI usage & Pat P2P reference:** **[docs/08-operator-setup-guide.md](docs/08-operator-setup-guide.md)**
 
 - **Suggested USB-D trial frequencies:** 40 m `7.088 MHz`, 20 m `14.115 MHz`, 10 m `28.110 MHz` (or 30 m `10.133 MHz` with 500 Hz Narrow Only).
@@ -110,6 +111,7 @@ open-hf-2800/
 │   ├── 14-part97-spectrum-compliance.md # Complete Part 97 compliance account, rules quoted & EVM self-check
 │   ├── 15-daemon-ipc-and-telemetry.md   # Daemon IPC (:7350 JSON-lines) & high-refresh OHFT (:7351) binary spec
 │   ├── 16-gui-operator-guide.md         # Desktop GUI (`ohf-gui`) setup, UI tour & step-by-step QSO playbooks
+│   ├── 17-qsl-templates-and-agent-guide.md # Custom ASCII QSL templates (`{{TAG:width}}`) & AI agent design guide
 │   ├── images/                          # Annotated `ohf-gui` operator screenshots
 │   └── scripts/                         # Reproducible screenshot annotation script
 ├── native/                              # Phase 4 native Rust workspace (`ohf-proto`, `ohf-app`, `ohf-gui`, core stubs)
@@ -139,6 +141,7 @@ open-hf-2800/
     ├── ohf_chat.py                      # Profile 1: Interactive UTF-8/emoji HF chat (URGENT Stream #1 + CQ)
     ├── ohf_file.py                      # Profile 1: Resumable chunked file transfer (Stream #2 + SHA-256)
     ├── ohf_qso.py                       # Profile 1: Async rapid QSO / POTA / SOTA / Contest client + ADIF logger
+    ├── ohf_qsl.py                       # Live-filled ASCII QSL card generator & Stream #2 HF sender (`--template`)
     ├── open_hf_l2/                      # IR-HARQ, Wide+Narrow ACM, L2 v2 engine, tx_check, TCP API & Winlink shim
     └── tests/                           # Phase 3, Wave 1–4, QSO/APRS/Beacon, busy detector & tx_check suites
 ```

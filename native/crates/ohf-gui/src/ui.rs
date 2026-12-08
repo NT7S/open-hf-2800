@@ -1,14 +1,16 @@
 //! Main operator GUI layout: Top RF/Link HUD, Chat & Files, Rapid QSO (4-Slot), Winlink Bridge & Setup Wizard.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
-    build_github_issue_url, build_mailto_url, export_diagnostics_bundle, format_plain_summary,
-    AppController, ConnectionState, DaemonMode, DiagnosticReportInput, ExportedBundle, PttKind,
-    QsoLogEntry, ReportKind, TransferDir, DEFAULT_REPORT_EMAIL,
+    build_github_issue_url, build_mailto_url, ensure_qsl_templates_seeded,
+    export_diagnostics_bundle, format_plain_summary, import_qsl_template, list_qsl_templates,
+    render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
+    ExportedBundle, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir,
+    AGENT_INSTRUCTIONS_FILENAME, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -35,7 +37,17 @@ pub struct OhfGuiApp {
     connect_gear: String,
     chat_input: String,
     cq_input: String,
+    auto_cq_interval_sec: u32,
+    auto_cq_timeout_min: u32,
+    auto_cq_stop_on_reply: bool,
     file_path_input: String,
+    // QSL Card Studio modal state
+    show_qsl_modal: bool,
+    qsl_templates: Vec<QslTemplateEntry>,
+    qsl_selected_template: String,
+    qsl_peer_override: String,
+    qsl_feedback_msg: Option<String>,
+    qsl_import_result: Arc<Mutex<Option<Result<QslTemplateEntry, String>>>>,
     // QSO form state
     qso_call: String,
     qso_grid: String,
@@ -57,13 +69,28 @@ pub struct OhfGuiApp {
 impl OhfGuiApp {
     pub fn new(ctrl: Arc<AppController>, capture_dir: Option<PathBuf>) -> Self {
         let is_capture = capture_dir.is_some();
-        let (first_run, freq_mhz, grid) = {
+        let (first_run, freq_mhz, grid, acq_iv, acq_to, acq_stop, qsl_sel, qsl_dir) = {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
                 format!("{:.3}", st.config.manual_freq_hz / 1e6),
                 st.config.grid.clone(),
+                st.config.auto_cq_interval_sec,
+                st.config.auto_cq_timeout_min,
+                st.config.auto_cq_stop_on_reply,
+                st.config.qsl_selected_template.clone(),
+                PathBuf::from(&st.config.qsl_templates_dir),
             )
+        };
+        let _ = ensure_qsl_templates_seeded(&qsl_dir);
+        let qsl_templates = list_qsl_templates(&qsl_dir);
+        let qsl_selected = if qsl_templates.iter().any(|t| t.filename == qsl_sel) {
+            qsl_sel
+        } else {
+            qsl_templates
+                .first()
+                .map(|t| t.filename.clone())
+                .unwrap_or_else(|| DEFAULT_TEMPLATE_FILENAME.to_owned())
         };
         let app = Self {
             ctrl,
@@ -81,7 +108,16 @@ impl OhfGuiApp {
             connect_gear: "G2".into(),
             chat_input: String::new(),
             cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
+            auto_cq_interval_sec: acq_iv,
+            auto_cq_timeout_min: acq_to,
+            auto_cq_stop_on_reply: acq_stop,
             file_path_input: String::new(),
+            show_qsl_modal: false,
+            qsl_templates,
+            qsl_selected_template: qsl_selected,
+            qsl_peer_override: String::new(),
+            qsl_feedback_msg: None,
+            qsl_import_result: Arc::new(Mutex::new(None)),
             qso_call: if is_capture { "K7POTA".into() } else { String::new() },
             qso_grid: if is_capture { "CN85".into() } else { String::new() },
             qso_rst_sent: if is_capture { "+14".into() } else { "+10".into() },
@@ -110,7 +146,7 @@ impl OhfGuiApp {
     }
 
     fn show_top_hud(&mut self, ctx: &egui::Context) {
-        let (conn_state, link_status, wf_flags, callsign_cfg, narrow_only_cfg, profile_name) = {
+        let (conn_state, link_status, wf_flags, callsign_cfg, narrow_only_cfg, profile_name, auto_cq) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.conn_state.clone(),
@@ -119,6 +155,7 @@ impl OhfGuiApp {
                 st.config.callsign.clone(),
                 st.config.narrow_only,
                 st.profile_name.clone(),
+                st.auto_cq.clone(),
             )
         };
 
@@ -247,6 +284,26 @@ impl OhfGuiApp {
                         self.show_report_modal = true;
                         self.report_feedback_msg = None;
                     }
+                    if auto_cq.active {
+                        let rem = auto_cq.remaining_timeout_sec();
+                        let lbl = format!("⏹ AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(255, 225, 130)),
+                                )
+                                .fill(Color32::from_rgb(115, 62, 14)),
+                            )
+                            .on_hover_text("Auto-CQ is running — click to stop immediately")
+                            .clicked()
+                        {
+                            self.ctrl.stop_auto_cq("Stopped from top bar");
+                        }
+                    }
                 });
             });
 
@@ -362,7 +419,7 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot) = {
+        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.heard.keys().cloned().collect::<Vec<_>>(),
@@ -370,6 +427,8 @@ impl OhfGuiApp {
                 st.chat.clone(),
                 st.transfers.clone(),
                 st.active_slot_hz,
+                st.auto_cq.clone(),
+                matches!(st.conn_state, ConnectionState::Connected { .. }),
             )
         };
 
@@ -389,8 +448,8 @@ impl OhfGuiApp {
         }
         self.was_connected = is_conn;
 
-        // Connection bar
-        ui.horizontal(|ui| {
+        // Connection & CQ bar
+        ui.horizontal_wrapped(|ui| {
             if is_conn {
                 let st_lbl = link_state
                     .as_ref()
@@ -414,12 +473,12 @@ impl OhfGuiApp {
             ui.add_enabled(
                 !is_conn,
                 egui::TextEdit::singleline(&mut self.connect_peer_input)
-                    .desired_width(115.0)
+                    .desired_width(110.0)
                     .hint_text("K7POTA-1"),
             );
             if !is_conn && !heard_calls.is_empty() {
                 egui::ComboBox::from_id_salt("heard_pick")
-                    .width(96.0)
+                    .width(92.0)
                     .selected_text("Heard...")
                     .show_ui(ui, |ui| {
                         for cs in &heard_calls {
@@ -430,7 +489,7 @@ impl OhfGuiApp {
                     });
             }
             egui::ComboBox::from_id_salt("init_gear")
-                .width(56.0)
+                .width(54.0)
                 .selected_text(&self.connect_gear)
                 .show_ui(ui, |ui| {
                     for g in ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"] {
@@ -452,7 +511,7 @@ impl OhfGuiApp {
             ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.cq_input)
-                    .desired_width(210.0)
+                    .desired_width(195.0)
                     .hint_text("CQ message..."),
             );
             if ui.button("Send CQ").clicked() {
@@ -464,7 +523,130 @@ impl OhfGuiApp {
                     Some(active_slot),
                 );
             }
+
+            if auto_cq.active {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("⏹ Stop Auto-CQ")
+                                .strong()
+                                .color(Color32::from_rgb(255, 230, 145)),
+                        )
+                        .fill(Color32::from_rgb(130, 52, 18)),
+                    )
+                    .clicked()
+                {
+                    self.ctrl.stop_auto_cq("Stopped by operator");
+                }
+            } else if ui
+                .add_enabled(
+                    daemon_connected && !is_conn,
+                    egui::Button::new("🔁 Auto-CQ"),
+                )
+                .on_hover_text(format!(
+                    "Periodically transmit CQ every {}s with automatic timeout after {} min",
+                    self.auto_cq_interval_sec, self.auto_cq_timeout_min
+                ))
+                .on_disabled_hover_text(if !daemon_connected {
+                    "Start the modem in Setup first"
+                } else {
+                    "Disconnect from active peer before starting Auto-CQ"
+                })
+                .clicked()
+            {
+                self.ctrl.start_auto_cq(
+                    self.cq_input.clone(),
+                    StreamId::RawCq as u8,
+                    self.connect_gear.clone(),
+                    active_slot,
+                    self.auto_cq_interval_sec,
+                    self.auto_cq_timeout_min,
+                    self.auto_cq_stop_on_reply,
+                );
+            }
+
+            let timer_lbl = format!("⏱ {}s / {}m", self.auto_cq_interval_sec, self.auto_cq_timeout_min);
+            ui.menu_button(timer_lbl, |ui| {
+                ui.label(RichText::new("Auto-CQ Timer Settings").strong());
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Repeat every:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.auto_cq_interval_sec)
+                            .range(15..=600)
+                            .suffix(" s"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    for s in [30u32, 45, 60, 90, 120] {
+                        if ui.selectable_label(self.auto_cq_interval_sec == s, format!("{s}s")).clicked() {
+                            self.auto_cq_interval_sec = s;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Auto-stop timeout:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.auto_cq_timeout_min)
+                            .range(1..=240)
+                            .suffix(" min"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    for m in [10u32, 15, 30, 60, 120] {
+                        if ui.selectable_label(self.auto_cq_timeout_min == m, format!("{m}m")).clicked() {
+                            self.auto_cq_timeout_min = m;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.auto_cq_stop_on_reply,
+                    "Auto-stop on incoming reply or connect",
+                );
+            });
         });
+
+        // Live Auto-CQ status strip
+        if auto_cq.active {
+            let next_s = auto_cq.remaining_next_tx_sec();
+            let rem_s = auto_cq.remaining_timeout_sec();
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(56, 36, 12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill(
+                            ui,
+                            "AUTO-CQ",
+                            Color32::from_rgb(165, 92, 16),
+                            Color32::WHITE,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Sent: {}  |  Gear: {}  |  Next CQ: {}  |  Auto-stop in: {:02}:{:02}",
+                                auto_cq.sent_count,
+                                auto_cq.gear,
+                                if auto_cq.deferred_busy {
+                                    "waiting for clear channel...".to_owned()
+                                } else {
+                                    format!("{next_s}s")
+                                },
+                                rem_s / 60,
+                                rem_s % 60
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(255, 224, 145)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("⏹ Stop").clicked() {
+                                self.ctrl.stop_auto_cq("Stopped by operator");
+                            }
+                        });
+                    });
+                });
+        }
 
         ui.separator();
 
@@ -554,7 +736,7 @@ impl OhfGuiApp {
                     });
                 });
                 ui.add_space(3.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             is_conn,
@@ -572,6 +754,15 @@ impl OhfGuiApp {
                                 ctrl_c.send_file(&path);
                             }
                         });
+                    }
+                    if ui
+                        .button(RichText::new("🪪 Send QSL...").strong())
+                        .on_hover_text("Preview, customize, or transmit a template-based ASCII QSL card filled live from the modem")
+                        .clicked()
+                    {
+                        self.refresh_qsl_templates();
+                        self.qsl_feedback_msg = None;
+                        self.show_qsl_modal = true;
                     }
                 });
                 ui.add_space(3.0);
@@ -1507,6 +1698,9 @@ impl eframe::App for OhfGuiApp {
             if self.show_report_modal {
                 self.show_report_dialog(ctx);
             }
+            if self.show_qsl_modal {
+                self.show_qsl_dialog(ctx);
+            }
 
             // Tab Bar
             ui.horizontal(|ui| {
@@ -1662,6 +1856,333 @@ impl OhfGuiApp {
                 }
             });
         self.show_report_modal = open;
+    }
+
+    fn refresh_qsl_templates(&mut self) {
+        let dir = PathBuf::from(&self.ctrl.state.lock().unwrap().config.qsl_templates_dir);
+        let _ = ensure_qsl_templates_seeded(&dir);
+        self.qsl_templates = list_qsl_templates(&dir);
+        if !self
+            .qsl_templates
+            .iter()
+            .any(|t| t.filename == self.qsl_selected_template)
+        {
+            self.qsl_selected_template = self
+                .qsl_templates
+                .first()
+                .map(|t| t.filename.clone())
+                .unwrap_or_else(|| DEFAULT_TEMPLATE_FILENAME.to_owned());
+        }
+    }
+
+    fn show_qsl_dialog(&mut self, ctx: &egui::Context) {
+        // Consume any completed async template import
+        let imported = self.qsl_import_result.lock().unwrap().take();
+        if let Some(res) = imported {
+            match res {
+                Ok(entry) => {
+                    self.refresh_qsl_templates();
+                    self.qsl_selected_template = entry.filename.clone();
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        st.config.qsl_selected_template = entry.filename.clone();
+                    }
+                    self.ctrl.save_config();
+                    self.qsl_feedback_msg = Some(format!(
+                        "Imported template '{}' into qsl_templates.",
+                        entry.filename
+                    ));
+                }
+                Err(e) => {
+                    self.qsl_feedback_msg = Some(format!("Import failed: {e}"));
+                }
+            }
+        }
+
+        let mut open = self.show_qsl_modal;
+        egui::Window::new("QSL Card Studio — Live Template & HF Transfer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .default_height(610.0)
+            .show(ctx, |ui| {
+                let (templates_dir, is_connected) = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    (
+                        st.config.qsl_templates_dir.clone(),
+                        st.link_status
+                            .as_ref()
+                            .map(|s| s.state == "CONNECTED")
+                            .unwrap_or(false),
+                    )
+                };
+
+                // Template selector + import/folder buttons
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Template:").strong());
+                    egui::ComboBox::from_id_salt("qsl_tmpl_pick")
+                        .width(230.0)
+                        .selected_text(&self.qsl_selected_template)
+                        .show_ui(ui, |ui| {
+                            for t in &self.qsl_templates {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.qsl_selected_template,
+                                        t.filename.clone(),
+                                        &t.filename,
+                                    )
+                                    .clicked()
+                                {
+                                    self.ctrl.state.lock().unwrap().config.qsl_selected_template =
+                                        t.filename.clone();
+                                    self.ctrl.save_config();
+                                }
+                            }
+                        });
+                    if ui.small_button("↻ Refresh").clicked() {
+                        self.refresh_qsl_templates();
+                    }
+                    if ui
+                        .small_button("📥 Import Template...")
+                        .on_hover_text("Copy a custom .txt or .qsl template into your QSL templates folder")
+                        .clicked()
+                    {
+                        let tdir = PathBuf::from(&templates_dir);
+                        let slot = Arc::clone(&self.qsl_import_result);
+                        let ctx_c = ctx.clone();
+                        std::thread::spawn(move || {
+                            if let Some(src) = rfd::FileDialog::new()
+                                .set_title("Import QSL Card Template (.txt / .qsl)")
+                                .add_filter("QSL Templates", &["txt", "qsl"])
+                                .pick_file()
+                            {
+                                let r = import_qsl_template(&src, &tdir)
+                                    .map_err(|e| e.to_string());
+                                *slot.lock().unwrap() = Some(r);
+                                ctx_c.request_repaint();
+                            }
+                        });
+                    }
+                    if ui
+                        .small_button("📂 Templates Folder")
+                        .on_hover_text(&templates_dir)
+                        .clicked()
+                    {
+                        let _ = ensure_qsl_templates_seeded(std::path::Path::new(&templates_dir));
+                        open_in_file_manager(&templates_dir);
+                    }
+                    if ui
+                        .small_button("📖 Agent Guide")
+                        .on_hover_text("Open AGENT_INSTRUCTIONS.md (tag reference & AI QSL design guide)")
+                        .clicked()
+                    {
+                        let dir = PathBuf::from(&templates_dir);
+                        let _ = ensure_qsl_templates_seeded(&dir);
+                        let guide = dir.join(AGENT_INSTRUCTIONS_FILENAME);
+                        open_in_file_manager(&guide.to_string_lossy());
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Editable station & card fields (persisted in client.toml)
+                let mut cfg_changed = false;
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let mut st = self.ctrl.state.lock().unwrap();
+                    let cfg = &mut st.config;
+                    egui::Grid::new("qsl_fields_grid")
+                        .num_columns(6)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Op:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_operator).desired_width(105.0).hint_text("JASON"))
+                                .changed();
+                            ui.label("QTH:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_qth).desired_width(120.0).hint_text("AMITY, OR"))
+                                .changed();
+                            ui.label("URL:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_url).desired_width(125.0).hint_text("nt7s.com"))
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Rig:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_rig).desired_width(105.0).hint_text("IC-7300"))
+                                .changed();
+                            ui.label("Power:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_pwr).desired_width(120.0).hint_text("45 W"))
+                                .changed();
+                            ui.label("Ant:");
+                            cfg_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut cfg.qsl_ant).desired_width(125.0).hint_text("Dipole"))
+                                .changed();
+                            ui.end_row();
+                        });
+
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Card ID:");
+                        cfg_changed |= ui
+                            .add(egui::TextEdit::singleline(&mut cfg.qsl_card_prefix).desired_width(58.0).hint_text("BETA"))
+                            .changed();
+                        ui.label("#");
+                        cfg_changed |= ui
+                            .add(egui::DragValue::new(&mut cfg.qsl_card_counter).range(1..=99999))
+                            .changed();
+                        ui.separator();
+                        ui.label("Peer override:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.qsl_peer_override)
+                                .desired_width(88.0)
+                                .hint_text("auto"),
+                        );
+                        ui.separator();
+                        cfg_changed |= ui.radio_value(&mut cfg.qsl_tnx, false, "PSE QSL").changed();
+                        cfg_changed |= ui.radio_value(&mut cfg.qsl_tnx, true, "TNX QSL").changed();
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Remarks:");
+                        cfg_changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cfg.qsl_remarks)
+                                    .desired_width(ui.available_width() - 8.0)
+                                    .hint_text("Thanks for beta testing open-hf-2800! 73!"),
+                            )
+                            .changed();
+                    });
+                });
+                if cfg_changed {
+                    self.ctrl.save_config();
+                }
+
+                ui.add_space(4.0);
+
+                // Live rendered preview
+                let peer_ov = (!self.qsl_peer_override.trim().is_empty())
+                    .then_some(self.qsl_peer_override.trim());
+                let preview = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    render_qsl_for_state(&st, &self.qsl_selected_template, peer_ov)
+                };
+
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(11, 15, 22))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("qsl_preview_scroll")
+                            .max_height(315.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&preview.text)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(185, 240, 210)),
+                                    )
+                                    .extend(),
+                                );
+                            });
+                    });
+
+                // Diagnostics / size strip
+                ui.horizontal_wrapped(|ui| {
+                    let col_warn = preview.max_cols > 80 || preview.non_ascii_chars > 0;
+                    let status_col = if col_warn {
+                        Color32::from_rgb(250, 195, 90)
+                    } else {
+                        Color32::from_rgb(135, 160, 185)
+                    };
+                    let ascii_note = if preview.non_ascii_chars == 0 {
+                        "7-bit ASCII OK".to_owned()
+                    } else {
+                        format!("{} non-ASCII chars", preview.non_ascii_chars)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "File: {}  |  {} lines  |  {} cols max  |  {} B raw  |  {}",
+                            preview.filename,
+                            preview.lines,
+                            preview.max_cols,
+                            preview.bytes_raw,
+                            ascii_note
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(status_col),
+                    );
+                });
+
+                ui.add_space(4.0);
+
+                // Action buttons
+                ui.horizontal_wrapped(|ui| {
+                    let send_btn = ui
+                        .add_enabled(
+                            is_connected,
+                            egui::Button::new(
+                                RichText::new("📡 Send QSL Over HF (Stream #2)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(24, 108, 66)),
+                        )
+                        .on_disabled_hover_text(
+                            "Connect to a peer first to transmit over HF — or use Save .txt Copy",
+                        );
+                    if send_btn.clicked() {
+                        match self.ctrl.send_qsl_card(&self.qsl_selected_template, peer_ov) {
+                            Ok((path, res)) => {
+                                self.qsl_feedback_msg = Some(format!(
+                                    "Queued '{}' ({} B) on Stream #2! Archived copy -> {}",
+                                    res.filename,
+                                    res.bytes_raw,
+                                    path.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.qsl_feedback_msg = Some(format!("Send failed: {e}"));
+                            }
+                        }
+                    }
+
+                    if ui.button("💾 Save .txt Copy").clicked() {
+                        match self.ctrl.save_qsl_card_copy(&self.qsl_selected_template, peer_ov, None) {
+                            Ok((path, res)) => {
+                                self.qsl_feedback_msg = Some(format!(
+                                    "Saved '{}' ({} B) -> {}",
+                                    res.filename,
+                                    res.bytes_raw,
+                                    path.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.qsl_feedback_msg = Some(format!("Save failed: {e}"));
+                            }
+                        }
+                    }
+
+                    if ui.button("📋 Copy Text").clicked() {
+                        ctx.copy_text(preview.text.clone());
+                        self.qsl_feedback_msg = Some("Copied rendered QSL card to clipboard.".into());
+                    }
+                });
+
+                if let Some(msg) = &self.qsl_feedback_msg {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .color(Color32::from_rgb(130, 240, 175))
+                            .size(11.5),
+                    );
+                }
+            });
+        self.show_qsl_modal = open;
     }
 }
 

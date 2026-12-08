@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use ohf_proto::{
-    AudioDeviceInfo, CalibrateMode, ControlCmd, LinkStatus, SerialPortInfo, ServerEvent, StreamId,
-    TelemetryFrame,
+    state_flags, AudioDeviceInfo, CalibrateMode, ControlCmd, LinkStatus, SerialPortInfo,
+    ServerEvent, StreamId, TelemetryFrame,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::adif::{append_adif, QsoLogEntry};
 use crate::client::OhfConnection;
 use crate::config::{ClientConfig, DaemonMode};
+use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
 use crate::waterfall::WaterfallStore;
 
@@ -95,6 +98,47 @@ pub struct QsoFeedItem {
     pub addressed_to_us: bool,
 }
 
+/// Live state for periodic Auto-CQ calling with an operator safety timeout.
+#[derive(Debug, Clone, Default)]
+pub struct AutoCqStatus {
+    pub active: bool,
+    pub message: String,
+    pub gear: String,
+    pub carrier_hz: f32,
+    pub stream_id: u8,
+    pub interval_sec: u32,
+    pub timeout_min: u32,
+    pub stop_on_reply: bool,
+    pub started_at: Option<Instant>,
+    pub expires_at: Option<Instant>,
+    pub next_tx_at: Option<Instant>,
+    pub sent_count: u32,
+    pub deferred_busy: bool,
+    pub last_stop_reason: Option<String>,
+}
+
+impl AutoCqStatus {
+    pub fn remaining_timeout_sec(&self) -> u64 {
+        self.expires_at
+            .map(|e| e.saturating_duration_since(Instant::now()).as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn remaining_next_tx_sec(&self) -> u64 {
+        self.next_tx_at
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn stop(&mut self, reason: impl Into<String>) {
+        self.active = false;
+        self.deferred_busy = false;
+        self.expires_at = None;
+        self.next_tx_at = None;
+        self.last_stop_reason = Some(reason.into());
+    }
+}
+
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
 pub struct AppState {
     pub profile_name: Option<String>,
@@ -115,6 +159,7 @@ pub struct AppState {
     pub last_notice: Option<String>,
     pub winlink_connected: bool,
     pub winlink_buffer_bytes: u64,
+    pub auto_cq: AutoCqStatus,
     next_transfer_id: u64,
 }
 
@@ -139,6 +184,7 @@ impl AppState {
             last_notice: None,
             winlink_connected: false,
             winlink_buffer_bytes: 0,
+            auto_cq: AutoCqStatus::default(),
             next_transfer_id: 1,
         }
     }
@@ -215,6 +261,12 @@ impl AppState {
             ServerEvent::State { state, peer } => {
                 let p = peer.clone().unwrap_or_else(|| "none".into());
                 self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
+                if self.auto_cq.active && state != "IDLE" {
+                    let reason = format!("Link active: {state} ({p})");
+                    self.auto_cq.stop(reason.clone());
+                    self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
+                    self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
+                }
                 if let Some(st) = &mut self.link_status {
                     st.state = state;
                     st.peer = peer;
@@ -272,6 +324,12 @@ impl AppState {
                         false,
                         false,
                     );
+                }
+                if self.auto_cq.active && self.auto_cq.stop_on_reply && addressed_to_us {
+                    let reason = format!("Reply received from {src}");
+                    self.auto_cq.stop(reason.clone());
+                    self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
+                    self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
                 }
                 if self.qso_feed.len() >= MAX_QSO_FEED {
                     self.qso_feed.pop_front();
@@ -545,6 +603,7 @@ pub struct AppController {
     pub daemon_logs: Arc<Mutex<VecDeque<String>>>,
     supervisor: Mutex<Option<SupervisedDaemon>>,
     conn: Mutex<Option<Arc<OhfConnection>>>,
+    auto_cq_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -563,6 +622,7 @@ impl AppController {
             daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             supervisor: Mutex::new(None),
             conn: Mutex::new(None),
+            auto_cq_gen: Arc::new(AtomicU64::new(0)),
             wake_ui,
         }
     }
@@ -668,6 +728,7 @@ impl AppController {
     }
 
     pub fn stop_or_disconnect(&self) {
+        self.stop_auto_cq("Modem disconnected");
         if let Some(c) = self.conn.lock().unwrap().take() {
             let _ = c.send_cmd(&ControlCmd::Shutdown);
             c.close();
@@ -775,6 +836,7 @@ impl AppController {
     }
 
     pub fn connect_peer(&self, peer: String, gear: Option<String>, carrier_hz: Option<f32>) {
+        self.stop_auto_cq("Connecting to peer");
         self.send_cmd_async(ControlCmd::Connect {
             peer: peer.trim().to_ascii_uppercase(),
             gear,
@@ -1002,6 +1064,270 @@ impl AppController {
         if let Err(e) = res {
             self.state.lock().unwrap().last_notice = Some(format!("Config save failed: {e}"));
         }
+    }
+
+    /// Start periodic Auto-CQ calling with an operator safety timeout timer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_auto_cq(
+        self: &Arc<Self>,
+        message: String,
+        stream_id: u8,
+        gear: String,
+        carrier_hz: f32,
+        interval_sec: u32,
+        timeout_min: u32,
+        stop_on_reply: bool,
+    ) {
+        let msg = message.trim().to_owned();
+        if msg.is_empty() {
+            self.state.lock().unwrap().last_notice = Some("Enter a CQ message before starting Auto-CQ.".into());
+            (self.wake_ui)();
+            return;
+        }
+        let interval = interval_sec.clamp(15, 600);
+        let timeout = timeout_min.clamp(1, 240);
+        let now = Instant::now();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
+                st.last_notice = Some("Modem is offline — start the modem in Setup before starting Auto-CQ.".into());
+                (self.wake_ui)();
+                return;
+            }
+            if st
+                .link_status
+                .as_ref()
+                .map(|s| s.state != "IDLE")
+                .unwrap_or(false)
+            {
+                st.last_notice = Some("Already connected to a peer — disconnect before starting Auto-CQ.".into());
+                (self.wake_ui)();
+                return;
+            }
+            st.config.auto_cq_interval_sec = interval;
+            st.config.auto_cq_timeout_min = timeout;
+            st.config.auto_cq_stop_on_reply = stop_on_reply;
+            let prof = st.profile_name.clone();
+            let _ = st.config.save_profile(prof.as_deref());
+
+            st.auto_cq = AutoCqStatus {
+                active: true,
+                message: msg.clone(),
+                gear: gear.clone(),
+                carrier_hz,
+                stream_id,
+                interval_sec: interval,
+                timeout_min: timeout,
+                stop_on_reply,
+                started_at: Some(now),
+                expires_at: Some(now + Duration::from_secs(timeout as u64 * 60)),
+                next_tx_at: Some(now),
+                sent_count: 0,
+                deferred_busy: false,
+                last_stop_reason: None,
+            };
+            st.push_chat(
+                "AUTO-CQ",
+                format!("Started: calling every {interval}s on {gear} (auto-stop in {timeout}m)"),
+                true,
+                true,
+            );
+        }
+        (self.wake_ui)();
+
+        let my_gen = self.auto_cq_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl_c = Arc::clone(self);
+        thread::Builder::new()
+            .name("ohf-auto-cq".into())
+            .spawn(move || {
+                let mut last_ui_tick = Instant::now();
+                loop {
+                    if ctrl_c.auto_cq_gen.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+                    let mut fire_cq: Option<(String, u8, String, f32)> = None;
+                    let mut should_exit = false;
+                    let mut wake_now = false;
+                    {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if !st.auto_cq.active {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
+                            st.auto_cq.stop("Modem disconnected");
+                            st.push_chat("AUTO-CQ", "Stopped (modem disconnected)", false, true);
+                            should_exit = true;
+                            wake_now = true;
+                        } else if st
+                            .link_status
+                            .as_ref()
+                            .map(|s| s.state != "IDLE")
+                            .unwrap_or(false)
+                        {
+                            st.auto_cq.stop("Link active");
+                            st.push_chat("AUTO-CQ", "Stopped (link active)", false, true);
+                            should_exit = true;
+                            wake_now = true;
+                        } else if st.auto_cq.expires_at.map(|e| now >= e).unwrap_or(true) {
+                            let count = st.auto_cq.sent_count;
+                            let mins = st.auto_cq.timeout_min;
+                            let reason = format!("Timeout reached ({mins}m, {count} CQs sent)");
+                            st.auto_cq.stop(reason.clone());
+                            st.push_chat("AUTO-CQ", format!("Stopped: {reason}"), false, true);
+                            st.last_notice = Some(format!("Auto-CQ finished: {reason}"));
+                            should_exit = true;
+                            wake_now = true;
+                        } else if st.auto_cq.next_tx_at.map(|t| now >= t).unwrap_or(false) {
+                            let wf_flags = st.waterfall.state_flags;
+                            let wf_busy = (wf_flags
+                                & (state_flags::PTT | state_flags::BUSY | state_flags::RX_SYNC))
+                                != 0;
+                            let ls_busy = st
+                                .link_status
+                                .as_ref()
+                                .map(|s| {
+                                    (s.channel_busy && !s.ignore_busy)
+                                        || s.pending_dgrams > 0
+                                        || s.tx_queue_bytes > 0
+                                })
+                                .unwrap_or(false);
+                            if wf_busy || ls_busy {
+                                st.auto_cq.deferred_busy = true;
+                                st.auto_cq.next_tx_at = Some(now + Duration::from_secs(2));
+                                wake_now = true;
+                            } else {
+                                st.auto_cq.deferred_busy = false;
+                                st.auto_cq.sent_count += 1;
+                                let iv = st.auto_cq.interval_sec as u64;
+                                st.auto_cq.next_tx_at = Some(now + Duration::from_secs(iv));
+                                fire_cq = Some((
+                                    st.auto_cq.message.clone(),
+                                    st.auto_cq.stream_id,
+                                    st.auto_cq.gear.clone(),
+                                    st.auto_cq.carrier_hz,
+                                ));
+                                wake_now = true;
+                            }
+                        }
+                    }
+
+                    if let Some((txt, sid, g, slot)) = fire_cq {
+                        ctrl_c.send_dgram("CQ", &txt, sid, Some(g), Some(slot));
+                    }
+                    if wake_now || last_ui_tick.elapsed() >= Duration::from_secs(1) {
+                        last_ui_tick = Instant::now();
+                        (ctrl_c.wake_ui)();
+                    }
+                    if should_exit {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            })
+            .ok();
+    }
+
+    /// Stop periodic Auto-CQ calling cleanly.
+    pub fn stop_auto_cq(&self, reason: &str) {
+        self.auto_cq_gen.fetch_add(1, Ordering::SeqCst);
+        let was_active = {
+            let mut st = self.state.lock().unwrap();
+            if st.auto_cq.active {
+                let count = st.auto_cq.sent_count;
+                st.auto_cq.stop(reason);
+                st.push_chat(
+                    "AUTO-CQ",
+                    format!("Stopped ({reason}; {count} CQs sent)"),
+                    false,
+                    true,
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if was_active {
+            (self.wake_ui)();
+        }
+    }
+
+    /// Render the selected QSL template, save an archived copy, bump card serial, and transmit over HF Stream #2.
+    pub fn send_qsl_card(
+        &self,
+        template_filename: &str,
+        peer_override: Option<&str>,
+    ) -> Result<(PathBuf, QslRenderResult), String> {
+        let (rendered, sent_dir, is_connected) = {
+            let st = self.state.lock().unwrap();
+            let conn = st
+                .link_status
+                .as_ref()
+                .map(|s| s.state == "CONNECTED")
+                .unwrap_or(false);
+            let res = render_qsl_for_state(&st, template_filename, peer_override);
+            (res, PathBuf::from(&st.config.qsl_sent_dir), conn)
+        };
+        if !is_connected {
+            return Err("Connect to a peer first before sending a QSL card over HF.".into());
+        }
+        fs::create_dir_all(&sent_dir).map_err(|e| format!("Failed to create qsl_sent folder: {e}"))?;
+        let saved_path = sent_dir.join(&rendered.filename);
+        fs::write(&saved_path, rendered.text.as_bytes())
+            .map_err(|e| format!("Failed to archive QSL card: {e}"))?;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.qsl_selected_template = template_filename.to_owned();
+            st.config.qsl_card_counter = st.config.qsl_card_counter.saturating_add(1);
+            let prof = st.profile_name.clone();
+            let _ = st.config.save_profile(prof.as_deref());
+        }
+
+        self.send_file_bytes(
+            &rendered.filename,
+            rendered.text.as_bytes(),
+            Some(saved_path.to_string_lossy().into_owned()),
+        );
+        Ok((saved_path, rendered))
+    }
+
+    /// Render the selected QSL template and save a `.txt` copy locally (without transmitting).
+    pub fn save_qsl_card_copy(
+        &self,
+        template_filename: &str,
+        peer_override: Option<&str>,
+        dest_override: Option<&Path>,
+    ) -> Result<(PathBuf, QslRenderResult), String> {
+        let (rendered, sent_dir) = {
+            let st = self.state.lock().unwrap();
+            let res = render_qsl_for_state(&st, template_filename, peer_override);
+            (res, PathBuf::from(&st.config.qsl_sent_dir))
+        };
+        let dest = match dest_override {
+            Some(p) => {
+                if let Some(parent) = p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                p.to_path_buf()
+            }
+            None => {
+                fs::create_dir_all(&sent_dir)
+                    .map_err(|e| format!("Failed to create qsl_sent folder: {e}"))?;
+                sent_dir.join(&rendered.filename)
+            }
+        };
+        fs::write(&dest, rendered.text.as_bytes())
+            .map_err(|e| format!("Failed to save QSL card: {e}"))?;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.qsl_selected_template = template_filename.to_owned();
+            st.last_notice = Some(format!("Saved QSL card -> {}", dest.display()));
+            let prof = st.profile_name.clone();
+            let _ = st.config.save_profile(prof.as_deref());
+        }
+        (self.wake_ui)();
+        Ok((dest, rendered))
     }
 }
 

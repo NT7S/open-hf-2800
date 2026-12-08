@@ -4,6 +4,7 @@ pub mod adif;
 pub mod client;
 pub mod config;
 pub mod diagnostics;
+pub mod qsl;
 pub mod state;
 pub mod supervisor;
 pub mod waterfall;
@@ -15,8 +16,14 @@ pub use diagnostics::{
     export_diagnostics_bundle_to, format_plain_summary, DiagnosticReportInput, ExportedBundle,
     ReportKind, DEFAULT_REPORT_EMAIL,
 };
+pub use qsl::{
+    build_qsl_context, ensure_qsl_templates_seeded, import_qsl_template, list_qsl_templates,
+    load_qsl_template_text, render_qsl_for_state, render_qsl_template, QslRenderResult,
+    QslTemplateEntry, AGENT_INSTRUCTIONS_FILENAME, AGENT_INSTRUCTIONS_MD,
+    DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
+};
 pub use state::{
-    pack_file_stream_payload, AppController, AppState, ChatMessage, ConnectionState,
+    pack_file_stream_payload, AppController, AppState, AutoCqStatus, ChatMessage, ConnectionState,
     FileTransferItem, HeardEntry, QsoFeedItem, TransferDir,
 };
 pub use waterfall::{WaterfallStore, WATERFALL_BINS, WATERFALL_HISTORY_ROWS};
@@ -124,5 +131,50 @@ mod tests {
         assert!(archive.by_name("logs/ohf_session_NT7S_20261207.jsonl").is_ok());
         assert!(archive.by_name("failed_bursts/fail_001.wav").is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_cq_stops_automatically_on_connect_and_addressed_reply() {
+        use ohf_proto::ServerEvent;
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.auto_cq.active = true;
+        st.auto_cq.stop_on_reply = true;
+        st.apply_event(ServerEvent::DgramRx {
+            src: "W7AW".into(),
+            dst: "NT7S".into(),
+            addressed_to_us: true,
+            stream_id: 0,
+            seq: 1,
+            gear: "G2".into(),
+            snr_db: Some(12.0),
+            evm_db: Some(-20.0),
+            cfo_hz: None,
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: Some(14_116_500.0),
+            delay_spread_ms: None,
+            coherence: None,
+            data_b64: "REVOVDdTIEtB".into(),
+        });
+        assert!(!st.auto_cq.active);
+        assert!(st
+            .auto_cq
+            .last_stop_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("W7AW"));
+
+        st.auto_cq.active = true;
+        st.apply_event(ServerEvent::State {
+            state: "CONNECTED".into(),
+            peer: Some("K7POTA".into()),
+        });
+        assert!(!st.auto_cq.active);
+        assert!(st
+            .auto_cq
+            .last_stop_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("CONNECTED"));
     }
 }
