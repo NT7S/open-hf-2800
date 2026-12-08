@@ -25,6 +25,9 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(to_numeric_version("0.3.2"), "0.3.2.0")
         self.assertEqual(to_numeric_version("0.3.2-beta"), "0.3.2.0")
         self.assertEqual(to_numeric_version("0.3.2-dev.abc1234"), "0.3.2.0")
+        self.assertEqual(to_numeric_version("0.4.0-beta.1"), "0.4.0.1")
+        self.assertEqual(to_numeric_version("0.4.0b1"), "0.4.0.1")
+        self.assertEqual(to_numeric_version("0.4.0-beta.2"), "0.4.0.2")
 
 
 class PortableZipTests(unittest.TestCase):

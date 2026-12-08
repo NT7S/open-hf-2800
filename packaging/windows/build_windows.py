@@ -52,13 +52,20 @@ def read_pyproject_version() -> str:
 def to_numeric_version(version: str) -> str:
     """Map a release string to a four-part Windows file version.
 
-    `0.3.2`, `0.3.2-beta` and `0.3.2-dev.abc1234` all become `0.3.2.0`.
+    `0.3.2`, `0.3.2-beta` and `0.3.2-dev.abc1234` become `0.3.2.0`, while
+    numbered pre-releases like `0.4.0-beta.1` or `0.4.0b1` become `0.4.0.1`
+    so Windows/Inno Setup compares subsequent betas cleanly as upgrades.
     """
-    base = version.split("-", 1)[0]
-    nums = [int(tok) for tok in re.findall(r"\d+", base)]
+    m_base = re.match(r"^\s*v?(\d+(?:\.\d+)*)", version)
+    nums = [int(tok) for tok in m_base.group(1).split(".")] if m_base else []
     while len(nums) < 3:
         nums.append(0)
-    return ".".join(str(n) for n in (*nums[:3], 0))
+    tail = version[m_base.end() :] if m_base else ""
+    m_rev = re.search(r"(?i)(?:beta|rc|alpha|pre|win)\.?(\d+)|^[ab](\d+)", tail)
+    rev = int(m_rev.group(1) or m_rev.group(2)) if m_rev else 0
+    if rev > 65535:
+        raise RuntimeError(f"Windows file-version revision is too large: {rev}")
+    return ".".join(str(n) for n in (*nums[:3], rev))
 
 
 def sha256_file(path: Path) -> str:

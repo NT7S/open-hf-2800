@@ -173,7 +173,7 @@ jobs:
           \`\`\`
 
           ### What's Included
-          - \`ohf-gui.exe\` — native desktop GUI with live GPU waterfall, constellation, Chat & Files, 4-Slot Rapid QSO, and Winlink/Pat bridge
+          - \`ohf-gui.exe\` — native desktop GUI with live GPU waterfall, constellation, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, and Winlink/Pat bridge
           - \`ohf-daemon.exe\` — bundled modem daemon (launched and supervised automatically by \`ohf-gui.exe\`)
           - \`hamlib/rigctld.exe\` & \`hamlib/rigctl.exe\` — official Hamlib 4.7.2 CAT/PTT utilities
 
