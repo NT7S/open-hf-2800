@@ -6,6 +6,9 @@ __pycache__/
 venv/
 .pytest_cache/
 .ipynb_checkpoints/
+build/
+dist/
+native/target/
 
 # Simulation / Audio / IQ outputs
 *.wav
