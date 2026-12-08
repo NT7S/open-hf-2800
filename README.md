@@ -35,6 +35,20 @@ Before inviting stations on the air, `open-hf-2800` was measured on real transce
 
 ---
 
+## Download for Windows (Standalone Installer & Portable ZIP)
+
+If you are on **Windows 10 or Windows 11 (64-bit)** and just want to get on the air without installing Python, Rust, or developer tools:
+
+1. Download the latest Windows release from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**:
+   - **Installer (recommended):** `open-hf-2800-<version>-windows-x64-setup.exe` — per-user install (no admin rights needed), Start Menu shortcuts, and standard Windows uninstaller.
+   - **Portable ZIP:** `open-hf-2800-<version>-windows-x64-portable.zip` — extract anywhere and launch `ohf-gui.exe`.
+2. Both packages bundle `ohf-gui.exe`, the frozen `ohf-daemon.exe` modem daemon, and **Hamlib `rigctld`** (LGPL/GPL; licenses and source pointer included) for CAT/PTT across 250+ rigs — alongside upstream `flrig`, Icom CI-V, Serial RTS/DTR, and VOX/SignaLink support.
+3. Because these open-source builds are unsigned, Windows SmartScreen will show **"Windows protected your PC"** on first run — click **More info → Run anyway** (and optionally verify the SHA-256 checksum).
+
+**Full Windows install, audio/ALC, CAT/PTT, and troubleshooting guide:** **[WINDOWS.md](WINDOWS.md)**
+
+---
+
 ## Quick Start — Install & Launch (GUI or CLI)
 
 ### 1. Install the Modem Daemon (`ohf-daemon`)
