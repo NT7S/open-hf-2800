@@ -11,10 +11,58 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
+use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use ohf_app::{AppController, ClientConfig};
 
 use crate::ui::OhfGuiApp;
 use crate::waterfall_gpu::WaterfallGpuResources;
+
+/// Select the best surface-compatible GPU adapter, falling back cleanly to
+/// software rasterizers (Windows WARP / Linux llvmpipe) on RDP, VMs, and older rigs.
+fn select_wgpu_adapter(
+    adapters: &[wgpu::Adapter],
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    let mut best: Option<((u8, u8), &wgpu::Adapter)> = None;
+    for adapter in adapters {
+        if let Some(surface) = compatible_surface {
+            if !adapter.is_surface_supported(surface) {
+                continue;
+            }
+        }
+        let info = adapter.get_info();
+        let dev_rank = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Cpu => 3,
+            wgpu::DeviceType::Other => 4,
+        };
+        let backend_rank = match info.backend {
+            wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Gl => 1,
+            _ => 2,
+        };
+        let key = (dev_rank, backend_rank);
+        if best.map(|(k, _)| key < k).unwrap_or(true) {
+            best = Some((key, adapter));
+        }
+    }
+    if let Some((_, adapter)) = best {
+        return Ok(adapter.clone());
+    }
+    let found: Vec<String> = adapters
+        .iter()
+        .map(|a| {
+            let i = a.get_info();
+            format!("{} ({:?}/{:?})", i.name, i.device_type, i.backend)
+        })
+        .collect();
+    Err(format!(
+        "No compatible graphics adapter found (enumerated: [{}])",
+        found.join(", ")
+    ))
+}
 
 struct CliArgs {
     profile: Option<String>,
@@ -53,17 +101,25 @@ fn main() -> eframe::Result<()> {
         None => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
     };
 
+    let wgpu_setup = WgpuSetupCreateNew {
+        native_adapter_selector: Some(Arc::new(select_wgpu_adapter)),
+        ..WgpuSetupCreateNew::default()
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([920.0, 620.0]),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: WgpuConfiguration {
+            wgpu_setup: WgpuSetup::CreateNew(wgpu_setup),
+            ..WgpuConfiguration::default()
+        },
         vsync: true,
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "open-hf-2800",
         options,
         Box::new(move |cc| {
@@ -92,5 +148,16 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(OhfGuiApp::new(ctrl, cli.capture_docs)))
         }),
-    )
+    );
+    #[cfg(windows)]
+    if let Err(ref err) = res {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("open-hf-2800 failed to start")
+            .set_description(format!(
+                "Could not initialize the graphics window:\n\n{err}\n\nCheck graphics drivers or try updating DirectX 12 / Vulkan."
+            ))
+            .show();
+    }
+    res
 }

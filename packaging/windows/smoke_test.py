@@ -306,8 +306,8 @@ def smoke_test_gui_launch(app_dir: Path) -> None:
         else:
             unsigned = rc & 0xFFFFFFFF
             print(f"ohf-gui.exe exited early with code {rc} (0x{unsigned:08X})", flush=True)
-            if (unsigned & 0xC0000000) == 0xC0000000:
-                raise RuntimeError(f"ohf-gui.exe crashed with Windows NTSTATUS 0x{unsigned:08X}")
+            if rc != 0:
+                raise RuntimeError(f"ohf-gui.exe exited early with error code {rc} (0x{unsigned:08X})")
     finally:
         if proc.poll() is None:
             proc.kill()
