@@ -1601,13 +1601,76 @@ impl AppController {
         self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
     }
 
+    /// Tune transceiver via CAT (when live) or update manual dial frequency, surfacing daemon feedback.
     pub fn set_freq_hz(&self, freq_hz: f64) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.config.manual_freq_hz = freq_hz;
+        if !freq_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&freq_hz) {
+            if let Ok(mut s) = self.state.lock() {
+                s.last_notice = Some(format!(
+                    "Invalid QSY frequency ({:.4} MHz — expected 0.1–1500 MHz).",
+                    freq_hz / 1e6
+                ));
+            }
+            (self.wake_ui)();
+            return;
         }
-        self.send_cmd_async(ControlCmd::SetFreq {
-            freq_hz: Some(freq_hz),
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.config.manual_freq_hz = freq_hz;
+                    s.last_notice = Some(
+                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY."
+                            .into(),
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::SetFreq {
+                freq_hz: Some(freq_hz),
+            }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let actual = resp
+                                .extra
+                                .get("freq_hz")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(freq_hz);
+                            let source = resp
+                                .extra
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("manual");
+                            if source != "cat" {
+                                s.config.manual_freq_hz = actual;
+                            }
+                            if let Some(ls) = &mut s.link_status {
+                                ls.dial_freq_hz = Some(actual);
+                            }
+                            s.last_notice = Some(if source == "cat" {
+                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
+                            } else {
+                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
+                            });
+                        } else {
+                            s.last_notice = Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("QSY failed: {e}"));
+                    }
+                    wake();
+                }
+            }
         });
     }
 

@@ -82,6 +82,60 @@ class RxBurstPacket:
     header_precheck_ok: bool = True
 
 
+BAND_CALLING_FREQS_HZ: dict[str, float] = {
+    "160m": 1_842_000.0,
+    "80m": 3_585_000.0,
+    "40m": 7_088_000.0,
+    "30m": 10_133_000.0,
+    "20m": 14_115_000.0,
+    "17m": 18_106_000.0,
+    "15m": 21_115_000.0,
+    "12m": 24_926_000.0,
+    "10m": 28_110_000.0,
+    "6m": 50_320_000.0,
+}
+
+
+def parse_freq_input_hz(text: str) -> float:
+    """Parse an operator QSY frequency string into Hz.
+
+    Accepts band presets (e.g. ``40m``, ``20m``), explicit units (``14.115MHz``,
+    ``14115kHz``, ``14115000Hz``), or bare numbers using standard ham convention:
+      - ``< 1500`` -> MHz (e.g. ``14.115`` -> 14,115,000 Hz)
+      - ``1500 .. < 1_500_000`` -> kHz (e.g. ``14115`` -> 14,115,000 Hz)
+      - ``>= 1_500_000`` -> Hz (e.g. ``14115000`` -> 14,115,000 Hz)
+    """
+    raw = str(text or "").strip().lower().replace(",", "").replace(" ", "")
+    if not raw:
+        raise ValueError("Empty frequency")
+    if raw in BAND_CALLING_FREQS_HZ:
+        return BAND_CALLING_FREQS_HZ[raw]
+    scale: float | None = None
+    num_s = raw
+    for suffix, mult in (("mhz", 1e6), ("khz", 1e3), ("hz", 1.0)):
+        if num_s.endswith(suffix):
+            num_s = num_s[: -len(suffix)]
+            scale = mult
+            break
+    try:
+        val = float(num_s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid frequency: {text!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"Invalid frequency: {text!r}")
+    if scale is not None:
+        hz = val * scale
+    elif val < 1_500.0:
+        hz = val * 1e6
+    elif val < 1_500_000.0:
+        hz = val * 1e3
+    else:
+        hz = val
+    if hz < 100_000.0 or hz > 1_500_000_000.0:
+        raise ValueError(f"Frequency {hz / 1e6:.4f} MHz is outside valid 0.1-1500 MHz range")
+    return float(hz)
+
+
 class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
@@ -253,6 +307,17 @@ class BaseRigBackend:
 
     def set_manual_freq_hz(self, freq_hz: float | None) -> None:
         self._manual_freq_hz = float(freq_hz) if (freq_hz is not None and freq_hz > 0) else None
+
+    def set_dial_freq_hz(self, freq_hz: float) -> tuple[bool, str]:
+        """Tune transceiver dial frequency via CAT when available, else update manual frequency.
+
+        Returns `(ok, detail)` where `detail` is `"cat"`, `"manual"`, or an error reason.
+        """
+        f = float(freq_hz)
+        if not math.isfinite(f) or f < 100_000.0 or f > 1_500_000_000.0:
+            return False, f"Frequency {freq_hz} Hz is outside valid 0.1-1500 MHz range"
+        self._manual_freq_hz = f
+        return True, "manual"
 
     def get_dial_freq_hz(self) -> float | None:
         """Return transceiver dial frequency in Hz (from CAT if available, else manual fallback)."""
@@ -1468,6 +1533,16 @@ class SimRigBackend(BaseRigBackend):
             return self.simulated_cat_freq_hz
         return self._manual_freq_hz
 
+    def set_dial_freq_hz(self, freq_hz: float) -> tuple[bool, str]:
+        f = float(freq_hz)
+        if not math.isfinite(f) or f < 100_000.0 or f > 1_500_000_000.0:
+            return False, f"Frequency {freq_hz} Hz is outside valid 0.1-1500 MHz range"
+        if self.simulated_cat_freq_hz is not None and self.simulated_cat_freq_hz > 0:
+            self.simulated_cat_freq_hz = f
+            return True, "cat"
+        self._manual_freq_hz = f
+        return True, "manual"
+
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         if not self._begin_simple_tx():
             return
@@ -1578,6 +1653,10 @@ class BasePttDriver:
         """Query transceiver dial frequency in Hz via CAT, or None if unsupported."""
         return None
 
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        """Set transceiver dial frequency in Hz via CAT. Returns True on success."""
+        return False
+
     def rig_info(self) -> tuple[int | None, str | None]:
         """(Hamlib model number, model name) of the rig behind CAT, when the driver can tell."""
         return (None, None)
@@ -1669,6 +1748,13 @@ class PttWatchdog(BasePttDriver):
             if self._tx_started_at is not None:
                 return None
         return self.inner.get_dial_freq_hz()
+
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        # Never QSY while PTT is keyed (prevents hot-switching relays/PA).
+        with self._lock:
+            if self._tx_started_at is not None:
+                return False
+        return bool(self.inner.set_dial_freq_hz(freq_hz))
 
     @property
     def supports_cat(self) -> bool:  # type: ignore[override]
@@ -1819,6 +1905,29 @@ class RigctldPtt(BasePttDriver):
                         continue
             self._rig_model, self._rig_name = None, None
             return None
+        finally:
+            self._poll_lock.release()
+
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        """Set VFO dial frequency via Hamlib rigctld (`+F <hz>`)."""
+        hz_int = int(round(float(freq_hz)))
+        if hz_int < 100_000 or hz_int > 1_500_000_000:
+            return False
+        if not self._poll_lock.acquire(timeout=self.timeout):
+            return False
+        try:
+            cmd = f"F {hz_int}".encode("ascii")
+            for attempt in range(2):
+                try:
+                    if self._poll_sock is None:
+                        self._connect_poll()
+                    self._extended(cmd)
+                    return True
+                except (OSError, ValueError, RigctldError):
+                    self._close_poll()
+                    if attempt == 0:
+                        continue
+            return False
         finally:
             self._poll_lock.release()
 
@@ -1992,6 +2101,20 @@ class CatPoller:
         finally:
             self._lock.release()
 
+    def set_freq(self, freq_hz: float, tx_active: bool) -> bool:
+        """Command CAT QSY and immediately update the cached frequency on success."""
+        if tx_active or not getattr(self.ptt, "supports_cat", False):
+            return False
+        with self._lock:
+            ok = bool(self.ptt.set_dial_freq_hz(float(freq_hz)))
+            if ok:
+                now = self._clock()
+                self._freq_hz = float(freq_hz)
+                self._fails = 0
+                # Confirm actual rig VFO shortly after QSY.
+                self._next_poll = now + min(0.25, self.interval_sec)
+            return ok
+
     def status(self) -> dict[str, Any]:
         if not getattr(self.ptt, "supports_cat", False):
             return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
@@ -2037,6 +2160,17 @@ class FlrigPtt(BasePttDriver):
             return val if val > 0 else None
         except Exception:
             return None
+
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        """Set VFO frequency via FLRIG XML-RPC `rig.set_vfo`."""
+        f = float(round(float(freq_hz)))
+        if not math.isfinite(f) or f < 100_000.0 or f > 1_500_000_000.0:
+            return False
+        try:
+            self._poll_proxy.rig.set_vfo(f)
+            return True
+        except Exception:
+            return False
 
     def close(self) -> None:
         if self._possibly_keyed:
@@ -2195,6 +2329,19 @@ class CivPtt(BasePttDriver):
         with self._io_lock:
             return self._get_dial_freq_hz_locked()
 
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        """Set Icom operating frequency via CI-V command 0x05 (5-byte LSB-first BCD)."""
+        try:
+            bcd = encode_civ_bcd_freq(freq_hz)
+        except ValueError:
+            return False
+        frame = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x05]) + bcd + bytes([0xFD])
+        ack = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD])
+        with self._io_lock:
+            if self._fd is None and self._ser is None:
+                return False
+            return self._send_civ_once(frame, ack, timeout_sec=0.35)
+
     def _get_dial_freq_hz_locked(self) -> float | None:
         req = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x03, 0xFD])
         prefix = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0x03])
@@ -2268,6 +2415,30 @@ class CivPtt(BasePttDriver):
                 if self._ser is not None:
                     self._ser.close()
                     self._ser = None
+
+
+def encode_civ_bcd_freq(freq_hz: float) -> bytes:
+    """Encode frequency in Hz into Icom CI-V 5-byte LSB-first BCD (1 Hz..9,999,999,999 Hz)."""
+    hz = int(round(float(freq_hz)))
+    if hz < 100_000 or hz > 1_500_000_000:
+        raise ValueError(f"CI-V frequency out of range: {freq_hz}")
+    out = bytearray(5)
+    rem = hz
+    for i in range(5):
+        lo = rem % 10
+        rem //= 10
+        hi = rem % 10
+        rem //= 10
+        out[i] = (hi << 4) | lo
+    return bytes(out)
+
+
+def format_kenwood_fa_set(freq_hz: float) -> bytes:
+    """Format a Kenwood/Flex/Elecraft `FA00014115000;` VFO-A set command."""
+    hz = int(round(float(freq_hz)))
+    if hz < 100_000 or hz > 1_500_000_000:
+        raise ValueError(f"Kenwood FA frequency out of range: {freq_hz}")
+    return f"FA{hz:011d};".encode("ascii")
 
 
 def parse_kenwood_fa_response(text: str) -> float | None:
@@ -2358,6 +2529,8 @@ class KenwoodCatPtt(BasePttDriver):
         """Query VFO-A dial frequency in Hz via Kenwood/Flex/Elecraft `FA;`."""
         try:
             with self._io_lock:
+                if self._ser is None:
+                    return None
                 self._ser.reset_input_buffer()
                 self._ser.write(b"FA;")
                 self._ser.flush()
@@ -2374,6 +2547,23 @@ class KenwoodCatPtt(BasePttDriver):
         except Exception:
             return None
         return None
+
+    def set_dial_freq_hz(self, freq_hz: float) -> bool:
+        """Set VFO-A dial frequency in Hz via Kenwood/Flex/Elecraft `FA00014115000;`."""
+        try:
+            cmd = format_kenwood_fa_set(freq_hz)
+        except ValueError:
+            return False
+        try:
+            with self._io_lock:
+                if self._ser is None:
+                    return False
+                self._ser.reset_input_buffer()
+                self._ser.write(cmd)
+                self._ser.flush()
+            return True
+        except Exception:
+            return False
 
     def close(self) -> None:
         try:
@@ -2594,6 +2784,19 @@ class SoundDeviceBackend(BaseRigBackend):
     def get_dial_freq_hz(self) -> float | None:
         cat_f = self._refresh_cat_freq()
         return cat_f if cat_f is not None else self._manual_freq_hz
+
+    def set_dial_freq_hz(self, freq_hz: float) -> tuple[bool, str]:
+        f = float(freq_hz)
+        if not math.isfinite(f) or f < 100_000.0 or f > 1_500_000_000.0:
+            return False, f"Frequency {freq_hz} Hz is outside valid 0.1-1500 MHz range"
+        if self._tx_active.is_set():
+            return False, "Cannot QSY while transmitting"
+        if getattr(self.ptt, "supports_cat", False):
+            if self._cat.set_freq(f, self._tx_active.is_set()):
+                return True, "cat"
+            return False, "CAT QSY failed (check transceiver CAT connection)"
+        self._manual_freq_hz = f
+        return True, "manual"
 
     def is_tx_active(self) -> bool:
         return bool(self._tx_active.is_set())
@@ -3335,6 +3538,19 @@ class PipeWireCivBackend(BaseRigBackend):
     def get_dial_freq_hz(self) -> float | None:
         cat_f = self._refresh_cat_freq()
         return cat_f if cat_f is not None else self._manual_freq_hz
+
+    def set_dial_freq_hz(self, freq_hz: float) -> tuple[bool, str]:
+        f = float(freq_hz)
+        if not math.isfinite(f) or f < 100_000.0 or f > 1_500_000_000.0:
+            return False, f"Frequency {freq_hz} Hz is outside valid 0.1-1500 MHz range"
+        if self._tx_active.is_set():
+            return False, "Cannot QSY while transmitting"
+        if getattr(self.ptt, "supports_cat", False):
+            if self._cat.set_freq(f, self._tx_active.is_set()):
+                return True, "cat"
+            return False, "CAT QSY failed (check transceiver CAT connection)"
+        self._manual_freq_hz = f
+        return True, "manual"
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:

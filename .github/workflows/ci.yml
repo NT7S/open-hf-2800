@@ -44,6 +44,9 @@ jobs:
       - name: Run GUI telemetry, CAT, TNC & KISS regression tests
         run: python modem/tests/test_gui_telemetry_and_cat.py
 
+      - name: Run CAT QSY driver, engine & API tests
+        run: python modem/tests/test_cat_qsy.py
+
       - name: Run TX quality & serial safety tests
         run: python modem/tests/test_tx_check.py
 

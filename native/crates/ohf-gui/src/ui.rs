@@ -305,6 +305,8 @@ impl OhfGuiApp {
                 ui.separator();
 
                 let top_cat = link_status.as_ref().map(CatStatus::from);
+                let cat_live = top_cat.as_ref().and_then(|c| c.live) == Some(true);
+                let calibrating_tx = link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false);
                 if let Some((text, color)) = cat_problem(top_cat.as_ref()) {
                     ui.label(RichText::new(text).strong().size(12.5).color(color))
                         .on_hover_text(cat_problem_help(top_cat.as_ref()));
@@ -315,27 +317,61 @@ impl OhfGuiApp {
                             .strong()
                             .size(12.5)
                             .color(Color32::from_rgb(250, 215, 110)),
-                    );
-                } else {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.freq_mhz_input)
-                            .desired_width(64.0)
-                            .hint_text("14.115"),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Ok(mhz) = self.freq_mhz_input.trim().parse::<f64>() {
+                    )
+                    .on_hover_text(if cat_live {
+                        "Live transceiver dial frequency via CAT"
+                    } else {
+                        "Manual dial frequency (no live CAT)"
+                    });
+                }
+
+                ui.add_enabled_ui(!calibrating_tx, |ui| {
+                    let qsy_hint = if cat_live {
+                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                    } else {
+                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY"
+                    };
+                    let resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.freq_mhz_input)
+                                .desired_width(68.0)
+                                .hint_text("14.115"),
+                        )
+                        .on_hover_text(qsy_hint);
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let qsy_clicked = ui
+                        .small_button("QSY")
+                        .on_hover_text(if cat_live {
+                            "Tune transceiver via CAT"
+                        } else {
+                            "Set dial frequency"
+                        })
+                        .clicked();
+                    if enter_pressed || qsy_clicked {
+                        if let Some(hz) = parse_qsy_input_hz(&self.freq_mhz_input) {
+                            self.freq_mhz_input = format!("{:.4}", hz / 1e6);
+                            self.ctrl.set_freq_hz(hz);
+                        } else {
+                            self.ctrl.state.lock().unwrap().last_notice = Some(
+                                "Invalid QSY frequency — enter MHz (14.115), kHz (14115), Hz, or band (20m)."
+                                    .into(),
+                            );
+                        }
+                    }
+
+                    for (lbl, mhz) in [("40m", 7.088), ("30m N", 10.133), ("20m", 14.115), ("10m", 28.110)] {
+                        let tip = if cat_live {
+                            format!("QSY via CAT to {mhz:.3} MHz ({lbl})")
+                        } else {
+                            format!("Set dial frequency to {mhz:.3} MHz ({lbl})")
+                        };
+                        if ui.small_button(lbl).on_hover_text(tip).clicked() {
+                            self.freq_mhz_input = format!("{mhz:.4}");
                             self.ctrl.set_freq_hz(mhz * 1e6);
                         }
                     }
-                    ui.label("MHz");
-                }
-
-                for (lbl, mhz) in [("40m", 7.088), ("30m N", 10.133), ("20m", 14.115), ("10m", 28.110)] {
-                    if ui.small_button(lbl).clicked() {
-                        self.freq_mhz_input = format!("{mhz:.3}");
-                        self.ctrl.set_freq_hz(mhz * 1e6);
-                    }
-                }
+                });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.show_logs_drawer, "Logs");
@@ -3591,6 +3627,74 @@ mod cat_ui_tests {
         assert_eq!(g, 1.00);
     }
 
+    #[test]
+    fn parse_qsy_input_handles_mhz_khz_hz_and_bands() {
+        assert_eq!(parse_qsy_input_hz("14.115"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("14.115 MHz"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("7088"), Some(7_088_000.0));
+        assert_eq!(parse_qsy_input_hz("7088 kHz"), Some(7_088_000.0));
+        assert_eq!(parse_qsy_input_hz("14115000"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("20m"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
+        assert_eq!(parse_qsy_input_hz(""), None);
+        assert_eq!(parse_qsy_input_hz("abc"), None);
+        assert_eq!(parse_qsy_input_hz("-7.088"), None);
+        assert_eq!(parse_qsy_input_hz("2000 MHz"), None);
+    }
+}
+
+/// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
+fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ',')
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let band_hz = match clean.as_str() {
+        "160m" => Some(1_842_000.0),
+        "80m" => Some(3_585_000.0),
+        "40m" => Some(7_088_000.0),
+        "30m" => Some(10_133_000.0),
+        "20m" => Some(14_115_000.0),
+        "17m" => Some(18_106_000.0),
+        "15m" => Some(21_115_000.0),
+        "12m" => Some(24_926_000.0),
+        "10m" => Some(28_110_000.0),
+        "6m" => Some(50_320_000.0),
+        _ => None,
+    };
+    if band_hz.is_some() {
+        return band_hz;
+    }
+    let (num_s, explicit_mult) = if let Some(s) = clean.strip_suffix("mhz") {
+        (s, Some(1e6))
+    } else if let Some(s) = clean.strip_suffix("khz") {
+        (s, Some(1e3))
+    } else if let Some(s) = clean.strip_suffix("hz") {
+        (s, Some(1.0))
+    } else {
+        (clean.as_str(), None)
+    };
+    let val: f64 = num_s.parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let hz = match explicit_mult {
+        Some(m) => val * m,
+        None if val < 1_500.0 => val * 1e6,
+        None if val < 1_500_000.0 => val * 1e3,
+        None => val,
+    };
+    if (100_000.0..=1_500_000_000.0).contains(&hz) {
+        Some(hz)
+    } else {
+        None
+    }
 }
 
 /// Step Digital TX Gain in exact 0.01 increments clamped to `[0.05, 1.00]`.
