@@ -182,4 +182,145 @@ mod tests {
             .unwrap_or("")
             .contains("CONNECTED"));
     }
+
+    #[test]
+    fn legacy_client_config_toml_deserializes_with_new_beta4_defaults() {
+        // Simulates a user upgrading from v0.4.0-beta.2 before Kenwood CAT or KISS fields existed.
+        let legacy_toml = r#"
+first_run_complete = true
+daemon_mode = "managed_local"
+callsign = "NT7S"
+grid = "CN85kc"
+audio_backend = "sounddevice"
+audio_in = "USB Audio CODEC"
+audio_out = "USB Audio CODEC"
+tx_gain = 0.65
+ptt_kind = "civ"
+civ_port = "COM4"
+winlink_enabled = true
+"#;
+        let cfg: ClientConfig = toml::from_str(legacy_toml).expect("legacy config must deserialize");
+        assert_eq!(cfg.callsign, "NT7S");
+        assert_eq!(cfg.grid, "CN85kc");
+        assert_eq!(cfg.ptt_kind, PttKind::Civ);
+        assert_eq!(cfg.civ_port, "COM4");
+        assert!(cfg.winlink_enabled);
+        // New beta.3 / beta.4 defaults must populate cleanly without clobbering user settings
+        assert!(!cfg.kiss_enabled);
+        assert_eq!(cfg.kiss_port, ohf_proto::DEFAULT_KISS_PORT);
+        assert_eq!(cfg.kenwood_baud, 38_400);
+        assert_eq!(cfg.kenwood_ptt_mode, "cat");
+        assert_eq!(cfg.kenwood_ptt_port, "");
+
+        // Round-trip new Kenwood + KISS fields
+        let mut modern = cfg;
+        modern.ptt_kind = PttKind::Kenwood;
+        modern.kenwood_port = "COM10".into();
+        modern.kenwood_ptt_mode = "rts".into();
+        modern.kenwood_ptt_port = "COM11".into();
+        modern.kiss_enabled = true;
+        modern.kiss_port = 8105;
+        let encoded = toml::to_string_pretty(&modern).unwrap();
+        let decoded: ClientConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.ptt_kind, PttKind::Kenwood);
+        assert_eq!(decoded.kenwood_port, "COM10");
+        assert_eq!(decoded.kenwood_ptt_mode, "rts");
+        assert_eq!(decoded.kenwood_ptt_port, "COM11");
+        assert!(decoded.kiss_enabled);
+        assert_eq!(decoded.kiss_port, 8105);
+    }
+
+    #[test]
+    fn app_state_syncs_link_status_override_busy_cat_freq_and_tx_meter() {
+        use ohf_proto::{AudioMeter, LinkStatus, ServerEvent, TelemetryFrame, TxCheckStatus};
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let status = LinkStatus {
+            callsign: "NT7S".into(),
+            state: "IDLE".into(),
+            peer: None,
+            session_id: 0,
+            last_disconnect_reason: None,
+            tx_gear: "G2".into(),
+            tx_bps: 1800,
+            narrow_only: false,
+            narrow_locked: false,
+            unattended: false,
+            regulatory_blocks: 0,
+            channel_busy: true,
+            ignore_busy: true,
+            session_carrier_hz: 1500.0,
+            narrow_slots_hz: vec![],
+            monitor_dgrams: false,
+            dial_freq_hz: Some(7_078_000.0),
+            rx_snr_db: Some(12.5),
+            rx_evm_db: Some(-18.0),
+            tx_check: TxCheckStatus {
+                state: "ok".into(),
+                reports: 3,
+                best_evm_db: Some(-24.0),
+                best_peer: Some("W7AW".into()),
+                best_gear: Some("G4".into()),
+                best_utc: None,
+                hint: None,
+            },
+            rx_cfo_hz: 0.4,
+            hum_freq_hz: 0.0,
+            delay_spread_ms: 0.5,
+            doppler_coherence: 0.98,
+            tx_queue_bytes: 0,
+            pending_dgrams: 0,
+            pending_beacons: 0,
+            heard_count: 1,
+            in_flight_seq: None,
+            in_flight_rv: None,
+            frames_tx: 4,
+            frames_rx: 2,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 120,
+            bytes_rx_app: 64,
+            bytes_tx_wire: 200,
+            stream_tx_acked: Default::default(),
+            stream_tx_queued: Default::default(),
+            stream_tx_unacked: Default::default(),
+            capabilities: vec!["winlink".into(), "kiss".into()],
+            peer_capabilities: vec![],
+            beacon_enabled: false,
+            beacon_grid: String::new(),
+            beacon_interval_sec: 0.0,
+            id_count: 1,
+            id_due_in_sec: 540.0,
+        };
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
+        let ls = st.link_status.as_ref().expect("link_status populated");
+        assert!(ls.ignore_busy);
+        assert_eq!(ls.dial_freq_hz, Some(7_078_000.0));
+
+        // AudioMeter updates live TX RMS + peak during PTT
+        st.apply_telemetry(TelemetryFrame::AudioMeter(AudioMeter {
+            ts_us: 2_000_000,
+            rx_rms_dbfs: -52.0,
+            rx_peak_dbfs: -38.0,
+            tx_rms_dbfs: -12.5,
+            tx_peak_dbfs: -3.2,
+            state_flags: 0x01,
+        }));
+        assert!((st.waterfall.tx_rms_dbfs - (-12.5)).abs() < 0.01);
+        assert!((st.waterfall.tx_peak_dbfs - (-3.2)).abs() < 0.01);
+
+        // Next RX FFT row with idle TX clears tx_peak_dbfs cleanly
+        st.apply_telemetry(TelemetryFrame::FftRow(FftRow {
+            ts_us: 2_050_000,
+            fs_hz: AUDIO_FS_HZ,
+            fft_size: 4096,
+            bin_start: 0,
+            state_flags: 0,
+            rx_rms_dbfs: -50.0,
+            rx_peak_dbfs: -35.0,
+            tx_rms_dbfs: -120.0,
+            bins: vec![dbfs_to_u8(-90.0); 308],
+        }));
+        assert!(st.waterfall.tx_peak_dbfs <= -119.0);
+    }
 }

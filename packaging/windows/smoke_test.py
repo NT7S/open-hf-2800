@@ -115,17 +115,18 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
     print("=== ohf-daemon.exe --list-audio ===", flush=True)
     run_checked([str(daemon), "--list-audio"], cwd=app_dir)
 
-    print("=== ohf-daemon.exe --list-devices-json ===", flush=True)
-    dev_res = run_checked([str(daemon), "--list-devices-json"], cwd=app_dir)
-    parsed = json.loads(dev_res.stdout)
-    for key in ("inputs", "outputs", "ports"):
-        if key not in parsed or not isinstance(parsed[key], list):
-            raise RuntimeError(f"Unexpected --list-devices-json schema: {parsed}")
-    print(
-        f"Device probe JSON OK: inputs={len(parsed['inputs'])} "
-        f"outputs={len(parsed['outputs'])} ports={len(parsed['ports'])}",
-        flush=True,
-    )
+    for flag in ("--list-devices-json", "--list-audio-json", "--list-serial-json"):
+        print(f"=== ohf-daemon.exe {flag} ===", flush=True)
+        dev_res = run_checked([str(daemon), flag], cwd=app_dir)
+        parsed = json.loads(dev_res.stdout)
+        for key in ("inputs", "outputs", "ports"):
+            if key not in parsed or not isinstance(parsed[key], list):
+                raise RuntimeError(f"Unexpected {flag} schema: {parsed}")
+        print(
+            f"Device probe {flag} OK: inputs={len(parsed['inputs'])} "
+            f"outputs={len(parsed['outputs'])} ports={len(parsed['ports'])}",
+            flush=True,
+        )
 
     print("=== hamlib/rigctld.exe --version ===", flush=True)
     ver_res = run_checked([str(rigctld), "--version"], cwd=app_dir)
@@ -133,7 +134,13 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         raise RuntimeError(f"Unexpected rigctld --version output: {ver_res.stdout!r}")
 
     if run_supervised:
-        print("=== ohf-daemon.exe --supervised handshake (UDP loopback, no RF) ===", flush=True)
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            kiss_test_port = probe_sock.getsockname()[1]
+
+        print("=== ohf-daemon.exe --supervised handshake (UDP loopback + KISS, no RF) ===", flush=True)
         proc = subprocess.Popen(
             [
                 str(daemon),
@@ -148,6 +155,8 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
                 "0",
                 "--tnc-ctrl-port",
                 "0",
+                "--kiss-port",
+                str(kiss_test_port),
                 "--rx-dir",
                 "",
             ],
@@ -175,7 +184,11 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         if not ready_line:
             raise RuntimeError("ohf-daemon --supervised did not emit OHF_READY")
         ready = json.loads(ready_line.split(" ", 1)[1])
-        if not (ready.get("api_port", 0) > 0 and ready.get("telemetry_port", 0) > 0):
+        if not (
+            ready.get("api_port", 0) > 0
+            and ready.get("telemetry_port", 0) > 0
+            and ready.get("kiss_port") == kiss_test_port
+        ):
             raise RuntimeError(f"Unexpected OHF_READY payload: {ready}")
         if rc != 0:
             raise RuntimeError(f"ohf-daemon --supervised exited with non-zero code {rc}")
