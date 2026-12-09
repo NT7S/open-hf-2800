@@ -43,9 +43,13 @@ x64 build (`hamlib-w64-4.7.2.zip`):
 
 Bundled Python Daemon Runtime (`_internal\`)
 --------------------------------------------
-`ohf-daemon.exe` is frozen with PyInstaller 6.22.3. This package keeps
-`libportaudio64bit.dll` (MME, DirectSound, WDM/KS, and WASAPI). It does not
-ship PortAudio's ASIO build or the 32-bit, ARM64, or macOS PortAudio binaries.
+`ohf-daemon.exe` is frozen with PyInstaller 6.22.3. `libportaudio64bit.dll`
+is built from the official PortAudio 19.7.0 source with a backported upstream
+fix for a WDM/KS heap-corruption crash (PortAudio issue #1176, commit 17967f3).
+It provides the MME, DirectSound, and WASAPI host APIs; the WDM-KS host API and
+ASIO are not built. Source, options, and hashes are recorded in
+`licenses\portaudio\BUILD-INFO.txt`. The package does not ship the 32-bit,
+ARM64, or macOS PortAudio binaries.
 Full texts:
 
 - CPython — Python Software Foundation License.

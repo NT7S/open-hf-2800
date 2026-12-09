@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -50,6 +52,7 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "licenses/openssl/LICENSE.txt",
         "licenses/openssl/NOTICE.txt",
         "licenses/portaudio/LICENSE.txt",
+        "licenses/portaudio/BUILD-INFO.txt",
         "licenses/libffi/LICENSE",
         "licenses/pyserial/LICENSE.txt",
         "licenses/gcc-runtime/COPYING.RUNTIME",
@@ -155,6 +158,55 @@ def assert_portaudio_is_windows_x64_only(app_dir: Path) -> None:
     ]
     if bad:
         raise RuntimeError(f"unexpected PortAudio binaries in the Windows x64 bundle: {bad}")
+    assert_portaudio_is_patched_build(app_dir)
+
+
+def assert_portaudio_is_patched_build(app_dir: Path) -> None:
+    """The bundled DLL must be our source build, not sounddevice's stock 19.7.0 DLL.
+
+    Checks the DLL hash against BUILD-INFO.txt, then loads it and confirms that
+    Pa_Initialize() exposes MME and does not register the WDM-KS host API.
+    """
+    dlls = [p for p in app_dir.rglob("libportaudio64bit.dll")]
+    if len(dlls) != 1:
+        raise RuntimeError(f"expected one libportaudio64bit.dll, found {dlls}")
+    dll = dlls[0]
+    info = (app_dir / "licenses" / "portaudio" / "BUILD-INFO.txt").read_text(encoding="utf-8")
+    digest = hashlib.sha256(dll.read_bytes()).hexdigest()
+    if f"DLL SHA-256: {digest}" not in info:
+        raise RuntimeError(f"bundled PortAudio DLL {digest} does not match BUILD-INFO.txt")
+    if "17967f32de95f2179e7f7caa9632a79c5d59a2ea" not in info:
+        raise RuntimeError("BUILD-INFO.txt does not record the WDM/KS fix backport")
+
+    class PaHostApiInfo(ctypes.Structure):
+        _fields_ = [
+            ("structVersion", ctypes.c_int),
+            ("type", ctypes.c_int),
+            ("name", ctypes.c_char_p),
+            ("deviceCount", ctypes.c_int),
+            ("defaultInputDevice", ctypes.c_int),
+            ("defaultOutputDevice", ctypes.c_int),
+        ]
+
+    lib = ctypes.CDLL(str(dll))
+    lib.Pa_GetHostApiInfo.restype = ctypes.POINTER(PaHostApiInfo)
+    lib.Pa_GetVersionText.restype = ctypes.c_char_p
+    if lib.Pa_Initialize() != 0:
+        raise RuntimeError("Pa_Initialize() failed on the bundled PortAudio DLL")
+    try:
+        names = [lib.Pa_GetHostApiInfo(i).contents.name.decode() for i in range(lib.Pa_GetHostApiCount())]
+        version_text = lib.Pa_GetVersionText().decode()
+    finally:
+        lib.Pa_Terminate()
+        # Unload so the installer smoke test can uninstall this folder afterwards.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+        kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
+    print(f"{version_text} host APIs: {names}", flush=True)
+    if "MME" not in names:
+        raise RuntimeError(f"bundled PortAudio is missing the MME host API: {names}")
+    if any("WDM-KS" in n or "ASIO" in n for n in names):
+        raise RuntimeError(f"bundled PortAudio still registers WDM-KS or ASIO: {names}")
 
 
 def assert_license_texts(app_dir: Path) -> None:
