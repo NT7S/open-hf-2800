@@ -84,7 +84,16 @@ cd ..
 ./native/target/release/ohf-gui --profile ic705
 ```
 
-- **Full GUI walkthrough (setup, waterfall/constellation, Chat & Files, Auto-CQ, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
+### 3. Standalone / Headless TNC Mode (Pat, Winlink Express, BPQ32, KISS)
+`ohf-daemon` is decoupled from `ohf-gui` and can run headless as a drop-in soundcard TNC—even when a third-party client owns CAT/PTT (`--ptt vox` emits `PTT ON`/`PTT OFF` over TCP `8300`):
+- **TCP `8300` / `8301` (VARA-HF compatible control + binary data):** `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, `PTT ON`/`PTT OFF`.
+- **Optional TCP `8100` (KISS-over-TCP):** pass `--kiss-port 8100` (or toggle in the GUI TNC tab) for APRS / AX.25 UI / BPQ32 KISS clients (prefer `:8300/:8301` for connected bulk traffic to avoid double-ARQ).
+
+```bash
+ohf-daemon --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
+```
+
+- **Full GUI walkthrough (setup, waterfall/constellation, Chat & Files, Auto-CQ, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & KISS bridges & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
 - **Custom ASCII QSL templates & AI agent design guide:** **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)**
 - **Transceiver checklist, CLI usage & Pat P2P reference:** **[docs/08-operator-setup-guide.md](docs/08-operator-setup-guide.md)**
 

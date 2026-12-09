@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 use directories::ProjectDirs;
 use ohf_proto::{
-    DEFAULT_API_PORT, DEFAULT_TELEMETRY_PORT, DEFAULT_WINLINK_CTRL_PORT, DEFAULT_WINLINK_DATA_PORT,
+    DEFAULT_API_PORT, DEFAULT_KISS_PORT, DEFAULT_TELEMETRY_PORT, DEFAULT_WINLINK_CTRL_PORT,
+    DEFAULT_WINLINK_DATA_PORT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +45,7 @@ impl PttKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Vox => "VOX / SignaLink",
+            Self::Vox => "VOX / SignaLink / External App (TCP 8300 PTT)",
             Self::Flrig => "FLRIG (XML-RPC)",
             Self::Rigctld => "Hamlib rigctld",
             Self::Civ => "Icom CI-V Serial",
@@ -122,10 +123,12 @@ pub struct ClientConfig {
     pub narrow_slots_enabled: bool,
     pub monitor_dgrams: bool,
 
-    // Winlink / Inbox / Logs
+    // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
     pub winlink_ctrl_port: u16,
     pub winlink_data_port: u16,
+    pub kiss_enabled: bool,
+    pub kiss_port: u16,
     pub rx_dir: String,
     pub log_dir: String,
     pub save_failed_wavs: bool,
@@ -207,6 +210,8 @@ impl Default for ClientConfig {
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
+            kiss_enabled: false,
+            kiss_port: DEFAULT_KISS_PORT,
             rx_dir: base_data.join("inbox").to_string_lossy().into_owned(),
             log_dir: base_data.join("logs").to_string_lossy().into_owned(),
             save_failed_wavs: true,

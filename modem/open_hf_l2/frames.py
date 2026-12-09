@@ -99,6 +99,7 @@ class StreamID(IntEnum):
     DTN = 9           # Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward)
     QSO = 10          # Structured rapid QSO / POTA / SOTA / Contest exchanges (compact CBOR over DGRAM)
     APRS = 11         # Verbatim APRS TNC2 info payloads (zero CBOR tax for HF iGates & KISS bridges)
+    KISS = 12         # Raw binary AX.25 / packet frames bridged by KISS-over-TCP (:8100)
     EXTENDED = 255    # Reserved escape for future extended service multiplexing
 
 

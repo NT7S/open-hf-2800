@@ -19,8 +19,10 @@ for _p in (REPO_ROOT / "sim", REPO_ROOT / "bench", REPO_ROOT / "modem"):
 
 from open_hf_l2.api_server import L2ApiClient, L2ApiServer
 from open_hf_l2.cli import build_daemon_parser
+from open_hf_l2.kiss_tnc import FEND, FESC, KissTncServer, kiss_decode_stream, kiss_encode
 from open_hf_l2.link_engine import OpenHFLinkEngine
 from open_hf_l2.rig_io import SimHFChannelHub, SimRigBackend, parse_kenwood_fa_response
+from open_hf_l2.winlink_shim import WinlinkTncShim
 from open_hf_l2.telemetry_stream import (
     FLAG_PTT,
     MSG_AUDIO_METER,
@@ -222,6 +224,143 @@ def test_kenwood_cat_fa_parser_and_cli_flags() -> None:
     assert args.kenwood_ptt_mode == "rts"
     assert args.kenwood_ptt_port == "COM6"
 
+    args2 = build_daemon_parser().parse_args(["--list-audio-json", "--list-serial-json", "--kiss-port", "8100"])
+    assert args2.list_audio_json is True
+    assert args2.list_serial_json is True
+    assert args2.kiss_port == 8100
+
+
+def test_tnc_mycall_alias_pending_and_ping_pong() -> None:
+    hub = SimHFChannelHub()
+    rig_a = hub.register("NT7S")
+    rig_b = hub.register("N0CALL")
+    eng_a = OpenHFLinkEngine("NT7S", rig_a, initial_gear="G2", ack_timeout_sec=1.0)
+    eng_b = OpenHFLinkEngine("N0CALL", rig_b, initial_gear="G2", ack_timeout_sec=1.0)
+    tnc_a = WinlinkTncShim(eng_a, host="127.0.0.1", ctrl_port=0, data_port=0)
+    tnc_b = WinlinkTncShim(eng_b, host="127.0.0.1", ctrl_port=0, data_port=0)
+    tnc_a.start()
+    tnc_b.start()
+    eng_a.start()
+    eng_b.start()
+    try:
+        sock_a = socket.create_connection(("127.0.0.1", tnc_a.bound_ctrl_port), timeout=2.0)
+        sock_b = socket.create_connection(("127.0.0.1", tnc_b.bound_ctrl_port), timeout=2.0)
+        sock_a.settimeout(2.0)
+        sock_b.settimeout(2.0)
+        try:
+            def _cmd(s: socket.socket, line: str) -> str:
+                s.sendall((line + "\r").encode("ascii"))
+                buf = bytearray()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    ch = s.recv(512)
+                    if not ch:
+                        break
+                    buf.extend(ch)
+                    if b"\r" in buf:
+                        break
+                return buf.decode("ascii", errors="ignore")
+
+            # Station B dynamically sets primary + alias callsign via MYCALL (#22)
+            assert "OK" in _cmd(sock_b, "MYCALL K5CG K5CG-10")
+            assert eng_b.local_addr.format() == "K5CG"
+            assert "REGISTERED K5CG" in _cmd(sock_b, "REGISTERED")
+            assert "BITRATE " in _cmd(sock_a, "BITRATE")
+
+            # Station A sends PING to K5CG-10 alias -> receives PONG over RF
+            assert "OK" in _cmd(sock_a, "PING NT7S K5CG-10")
+            pong_buf = ""
+            deadline = time.monotonic() + 5.0
+            sock_a.settimeout(0.25)
+            while time.monotonic() < deadline and "PONG " not in pong_buf:
+                try:
+                    pong_buf += sock_a.recv(512).decode("ascii", errors="ignore")
+                except socket.timeout:
+                    continue
+            assert "PONG " in pong_buf, f"Expected PONG reply, got {pong_buf!r}"
+
+            # Station A connects to Station B's alias K5CG-10 -> PENDING then CONNECTED NT7S K5CG-10
+            sock_a.sendall(b"CONNECT NT7S K5CG-10\r")
+            ev_a = ""
+            ev_b = ""
+            sock_b.settimeout(0.25)
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline and ("CONNECTED NT7S K5CG-10" not in ev_a or "CONNECTED NT7S K5CG-10" not in ev_b):
+                try:
+                    ev_a += sock_a.recv(512).decode("ascii", errors="ignore")
+                except socket.timeout:
+                    pass
+                try:
+                    ev_b += sock_b.recv(512).decode("ascii", errors="ignore")
+                except socket.timeout:
+                    pass
+            assert "PENDING" in ev_a, f"Expected PENDING on caller, got {ev_a!r}"
+            assert "CONNECTED NT7S K5CG-10" in ev_a, f"Caller did not see CONNECTED to alias: {ev_a!r}"
+            assert "CONNECTED NT7S K5CG-10" in ev_b, f"Callee did not see CONNECTED to alias: {ev_b!r}"
+        finally:
+            sock_a.close()
+            sock_b.close()
+    finally:
+        eng_a.stop()
+        eng_b.stop()
+        tnc_a.stop()
+        tnc_b.stop()
+
+
+def test_kiss_framing_and_over_the_air_roundtrip() -> None:
+    # Pure framing + escaping edge cases (embedded FEND 0xC0 and FESC 0xDB, split chunks)
+    raw = bytes([0x82, 0xA0, FEND, 0x01, FESC, 0x02, FEND, FESC])
+    enc = kiss_encode(raw)
+    buf = bytearray(enc[:5])
+    assert kiss_decode_stream(buf) == []
+    buf.extend(enc[5:])
+    decoded = kiss_decode_stream(buf)
+    assert len(decoded) == 1
+    assert decoded[0] == (0, 0, raw)
+
+    # Full 2-station KISS-over-TCP -> RF DGRAM (StreamID.KISS) -> KISS-over-TCP roundtrip (#23)
+    hub = SimHFChannelHub()
+    rig_a = hub.register("NT7S")
+    rig_b = hub.register("K5CG")
+    eng_a = OpenHFLinkEngine("NT7S", rig_a, initial_gear="G2", monitor_dgrams=True)
+    eng_b = OpenHFLinkEngine("K5CG", rig_b, initial_gear="G2", monitor_dgrams=True)
+    kiss_a = KissTncServer(eng_a, host="127.0.0.1", port=0)
+    kiss_b = KissTncServer(eng_b, host="127.0.0.1", port=0)
+    kiss_a.start()
+    kiss_b.start()
+    eng_a.start()
+    eng_b.start()
+    try:
+        sock_a = socket.create_connection(("127.0.0.1", kiss_a.bound_port), timeout=2.0)
+        sock_b = socket.create_connection(("127.0.0.1", kiss_b.bound_port), timeout=2.0)
+        sock_b.settimeout(0.25)
+        try:
+            time.sleep(0.05)
+            ax25_payload = b"\x82\xa0\xa4\xa6@@`\x9c\xa8n\xa6@@\x61\x03\xf0!4507.00N/12312.00W-open-hf-2800 KISS" + bytes([FEND, FESC])
+            sock_a.sendall(kiss_encode(ax25_payload))
+
+            rx_buf = bytearray()
+            got = []
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not got:
+                try:
+                    chunk = sock_b.recv(4096)
+                    if chunk:
+                        rx_buf.extend(chunk)
+                        got.extend(kiss_decode_stream(rx_buf))
+                except socket.timeout:
+                    continue
+            assert len(got) == 1, f"Expected 1 KISS frame on receiver, got {got!r}"
+            assert got[0][2] == ax25_payload
+        finally:
+            sock_a.close()
+            sock_b.close()
+    finally:
+        eng_a.stop()
+        eng_b.stop()
+        kiss_a.stop()
+        kiss_b.stop()
+
 
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
@@ -234,4 +373,8 @@ if __name__ == "__main__":
     print("[PASS] Wide gears clamp carrier_hz to 1500 Hz while narrow gears keep slots (#16)")
     test_kenwood_cat_fa_parser_and_cli_flags()
     print("[PASS] Kenwood/Flex CAT FA; parser and split-PTT CLI flags (#17)")
+    test_tnc_mycall_alias_pending_and_ping_pong()
+    print("[PASS] TCP 8300 TNC MYCALL alias, PENDING, CONNECTED, and PING/PONG (#22)")
+    test_kiss_framing_and_over_the_air_roundtrip()
+    print("[PASS] KISS-over-TCP framing & 2-station over-the-air roundtrip (#23)")
     print("\nALL GUI TELEMETRY & CAT REGRESSION TESTS PASSED!")

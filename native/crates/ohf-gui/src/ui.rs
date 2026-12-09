@@ -1253,59 +1253,106 @@ impl OhfGuiApp {
     }
 
     fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
-        let (enabled, ctrl_p, data_p, connected, buf_b) = {
+        let (enabled, ctrl_p, data_p, kiss_en, kiss_p, connected, buf_b) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.config.winlink_enabled,
                 st.config.winlink_ctrl_port,
                 st.config.winlink_data_port,
+                st.config.kiss_enabled,
+                st.config.kiss_port,
                 st.winlink_connected,
                 st.winlink_buffer_bytes,
             )
         };
 
-        ui.heading("Pat / Winlink P2P Bridge (VARA-HF Compatible TNC Shim)");
-        ui.add_space(6.0);
+        egui::ScrollArea::vertical().id_salt("tnc_scroll").show(ui, |ui| {
+            ui.heading("TNC Bridges — Winlink / Pat / BPQ32 (:8300/:8301) & KISS (:8100)");
+            ui.add_space(6.0);
 
-        let mut en = enabled;
-        if ui
-            .checkbox(&mut en, "Enable VARA-HF compatible TCP TNC Shim (applies on daemon restart)")
-            .changed()
-        {
-            {
-                let mut st = self.ctrl.state.lock().unwrap();
-                st.config.winlink_enabled = en;
-            }
-            self.ctrl.save_config();
-        }
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("1. VARA-HF Compatible TCP TNC (Pat, Winlink Express, BPQ32, VarAC, RadioMail)").strong());
+                let mut en = enabled;
+                if ui
+                    .checkbox(&mut en, "Enable VARA-HF compatible TCP TNC Shim (applies on daemon restart)")
+                    .changed()
+                {
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        st.config.winlink_enabled = en;
+                    }
+                    self.ctrl.save_config();
+                }
 
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Control / Data Ports:");
-                ui.monospace(format!("127.0.0.1:{ctrl_p} / :{data_p}"));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Control / Data Ports:");
+                    ui.monospace(format!("127.0.0.1:{ctrl_p} / :{data_p}"));
+                    ui.separator();
+                    ui.strong("Client:");
+                    ui.label(if connected { "Connected" } else { "Listening (idle)" });
+                    ui.separator();
+                    ui.strong("In-Flight Buffer:");
+                    ui.monospace(format!("{buf_b} bytes"));
+                });
+                ui.label(
+                    RichText::new(
+                        "Supports MYCALL, LISTEN (ON/OFF/CQ), CONNECT, DISCONNECT, ABORT, BW500/2300/2750, \
+                         PING/PONG, PENDING/CANCELPENDING, IAMALIVE, SN, BITRATE, BUFFER, BUSY, and PTT ON/OFF. \
+                         If your client app controls CAT/PTT directly, pick 'VOX / SignaLink / External App (TCP 8300 PTT)' in Setup.",
+                    )
+                    .size(11.0)
+                    .color(Color32::from_rgb(160, 185, 210)),
+                );
+                ui.add_space(4.0);
+                ui.label("Pat (`pat configure`) snippet under `varahf`:");
+                let snippet = format!(
+                    "{{\n  \"varahf\": {{\n    \"addr\": \"127.0.0.1:{ctrl_p}\",\n    \"bandwidth\": 2750\n  }}\n}}"
+                );
+                let mut readonly = snippet.clone();
+                ui.add(
+                    egui::TextEdit::multiline(&mut readonly)
+                        .code_editor()
+                        .desired_rows(5)
+                        .desired_width(360.0),
+                );
             });
-            ui.horizontal(|ui| {
-                ui.strong("Pat Client:");
-                ui.label(if connected { "Connected" } else { "Listening (idle)" });
-                ui.separator();
-                ui.strong("In-Flight B2F Buffer:");
-                ui.monospace(format!("{buf_b} bytes"));
+
+            ui.add_space(8.0);
+
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("2. Optional KISS-over-TCP TNC (APRSISCE/32, PinPoint, YAAC, BPQ32 KISS)").strong());
+                let mut k_en = kiss_en;
+                let mut k_port = kiss_p;
+                let mut k_changed = false;
+                ui.horizontal(|ui| {
+                    k_changed |= ui
+                        .checkbox(&mut k_en, "Enable KISS-over-TCP Server (applies on daemon restart)")
+                        .changed();
+                    ui.separator();
+                    ui.label("Port:");
+                    k_changed |= ui
+                        .add(egui::DragValue::new(&mut k_port).range(1024..=65535))
+                        .changed();
+                });
+                if k_changed {
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        st.config.kiss_enabled = k_en;
+                        st.config.kiss_port = k_port;
+                    }
+                    self.ctrl.save_config();
+                }
+                ui.label(
+                    RichText::new(
+                        "Maps KISS data frames 1:1 onto open-hf-2800 FEC-only datagrams (Stream #12) with automatic § 97.119 ID and LBT. \
+                         Best for APRS / UI / short packet traffic; use TCP :8300/:8301 above for connected Winlink/BBS/bulk sessions to avoid double-ARQ.",
+                    )
+                    .size(11.0)
+                    .color(Color32::from_rgb(160, 185, 210)),
+                );
             });
         });
-
-        ui.add_space(8.0);
-        ui.label("Point Pat (`pat configure`) at this bridge under `varahf`:");
-        let snippet = format!(
-            "{{\n  \"varahf\": {{\n    \"addr\": \"127.0.0.1:{ctrl_p}\",\n    \"bandwidth\": 2750\n  }}\n}}"
-        );
-        let mut readonly = snippet.clone();
-        ui.add(
-            egui::TextEdit::multiline(&mut readonly)
-                .code_editor()
-                .desired_rows(6)
-                .desired_width(360.0),
-        );
     }
 
     fn show_setup_tab(&mut self, ui: &mut egui::Ui) {

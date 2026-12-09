@@ -177,7 +177,69 @@ fn read_lossy_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+fn run_daemon_probe_flag(launch: &DaemonLaunch, flag: &str) -> Result<std::process::Output, String> {
+    let mut cmd = match launch {
+        DaemonLaunch::Direct(bin) => {
+            let mut c = Command::new(bin);
+            c.arg(flag);
+            c
+        }
+        DaemonLaunch::PythonScript { python, script } => {
+            let mut c = Command::new(python);
+            c.arg(script).arg(flag);
+            c
+        }
+    };
+    configure_child_command(&mut cmd);
+    cmd.output()
+        .map_err(|e| format!("Could not run device probe ({flag}): {e}"))
+}
+
+fn format_probe_failure(kind: &str, out: &std::process::Output) -> String {
+    let status_s = out.status.to_string();
+    let err_s = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if status_s.to_ascii_lowercase().contains("0xc0000374") {
+        return format!(
+            "{kind} probe crashed with 0xc0000374 (heap corruption — often PortAudio WDM-KS on virtual audio like Flex DAX); you can still type device names directly"
+        );
+    }
+    if err_s.is_empty() {
+        format!("{kind} probe exited with {status_s}")
+    } else {
+        format!("{kind} probe failed: {err_s}")
+    }
+}
+
+fn parse_probe_json(
+    stdout: &[u8],
+) -> Option<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>, Vec<SerialPortInfo>)> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let inputs = val
+        .get("inputs")
+        .and_then(|v| serde_json::from_value::<Vec<AudioDeviceInfo>>(v.clone()).ok())
+        .unwrap_or_default();
+    let outputs = val
+        .get("outputs")
+        .and_then(|v| serde_json::from_value::<Vec<AudioDeviceInfo>>(v.clone()).ok())
+        .unwrap_or_default();
+    let ports = val
+        .get("ports")
+        .and_then(|v| serde_json::from_value::<Vec<SerialPortInfo>>(v.clone()).ok())
+        .unwrap_or_default();
+    Some((inputs, outputs, ports))
+}
+
 /// Probe local audio & serial devices even before the daemon is started (first-run Setup Wizard).
+///
+/// Runs audio (`--list-audio-json`) and serial (`--list-serial-json`) in separate processes so a
+/// PortAudio driver crash on Windows virtual audio (#21) cannot prevent COM ports from listing,
+/// and preserves any valid JSON written before a teardown crash (e.g. `Pa_Terminate`).
 pub fn probe_local_devices(
     cfg: &ClientConfig,
 ) -> (
@@ -189,69 +251,74 @@ pub fn probe_local_devices(
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut ports = Vec::new();
-    let mut probe_err: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
 
     match discover_daemon(cfg) {
         Ok(launch) => {
-            let mut cmd = match launch {
-                DaemonLaunch::Direct(bin) => {
-                    let mut c = Command::new(bin);
-                    c.arg("--list-devices-json");
-                    c
+            // 1. Probe serial COM ports first (fast, never loads PortAudio)
+            let mut need_combined_fallback = false;
+            match run_daemon_probe_flag(&launch, "--list-serial-json") {
+                Ok(out) => {
+                    let stderr_s = String::from_utf8_lossy(&out.stderr);
+                    if !out.status.success() && stderr_s.contains("unrecognized arguments") {
+                        need_combined_fallback = true;
+                    } else if let Some((_, _, p)) = parse_probe_json(&out.stdout) {
+                        ports = p;
+                    } else if !out.status.success() {
+                        errors.push(format_probe_failure("Serial port", &out));
+                    }
                 }
-                DaemonLaunch::PythonScript { python, script } => {
-                    let mut c = Command::new(python);
-                    c.arg(script).arg("--list-devices-json");
-                    c
-                }
-            };
-            configure_child_command(&mut cmd);
-            match cmd.output() {
-                Ok(out) if out.status.success() => {
-                    match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                        Ok(val) => {
-                            if let Some(v) = val.get("inputs") {
-                                inputs = serde_json::from_value(v.clone()).unwrap_or_default();
-                            }
-                            if let Some(v) = val.get("outputs") {
-                                outputs = serde_json::from_value(v.clone()).unwrap_or_default();
-                            }
-                            if let Some(v) = val.get("ports") {
-                                ports = serde_json::from_value(v.clone()).unwrap_or_default();
+                Err(e) => errors.push(e),
+            }
+
+            // 2. Probe audio devices in isolation (or fall back to legacy --list-devices-json)
+            if need_combined_fallback {
+                match run_daemon_probe_flag(&launch, "--list-devices-json") {
+                    Ok(out) => {
+                        if let Some((ins, outs, p)) = parse_probe_json(&out.stdout) {
+                            inputs = ins;
+                            outputs = outs;
+                            if ports.is_empty() {
+                                ports = p;
                             }
                             if inputs.is_empty() && outputs.is_empty() {
                                 let err_s = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                                 if !err_s.is_empty() {
-                                    probe_err = Some(err_s);
+                                    errors.push(err_s);
                                 }
                             }
-                        }
-                        Err(e) => {
-                            probe_err = Some(format!("Device probe returned invalid JSON: {e}"));
+                        } else if !out.status.success() {
+                            errors.push(format_probe_failure("Device", &out));
+                        } else {
+                            errors.push("Device probe returned invalid JSON".into());
                         }
                     }
+                    Err(e) => errors.push(e),
                 }
-                Ok(out) => {
-                    let err_s = String::from_utf8_lossy(&out.stderr)
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    probe_err = Some(if err_s.is_empty() {
-                        format!("Device probe exited with {}", out.status)
-                    } else {
-                        format!("Device probe failed: {err_s}")
-                    });
-                }
-                Err(e) => {
-                    probe_err = Some(format!("Could not run device probe: {e}"));
+            } else {
+                match run_daemon_probe_flag(&launch, "--list-audio-json") {
+                    Ok(out) => {
+                        if let Some((ins, outs, _)) = parse_probe_json(&out.stdout) {
+                            inputs = ins;
+                            outputs = outs;
+                            if inputs.is_empty() && outputs.is_empty() {
+                                let err_s = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                if !err_s.is_empty() {
+                                    errors.push(err_s);
+                                }
+                            }
+                        } else if !out.status.success() {
+                            errors.push(format_probe_failure("Audio device", &out));
+                        } else {
+                            errors.push("Audio device probe returned invalid JSON".into());
+                        }
+                    }
+                    Err(e) => errors.push(e),
                 }
             }
         }
         Err(e) => {
-            probe_err = Some(e.to_string());
+            errors.push(e.to_string());
         }
     }
 
@@ -274,6 +341,11 @@ pub fn probe_local_devices(
         }
     }
 
+    let probe_err = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join(" | "))
+    };
     (inputs, outputs, ports, probe_err)
 }
 
@@ -345,6 +417,13 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
         args.push(cfg.winlink_data_port.to_string());
     } else {
         args.push("--tnc-ctrl-port".into());
+        args.push("0".into());
+    }
+    if cfg.kiss_enabled && cfg.kiss_port > 0 {
+        args.push("--kiss-port".into());
+        args.push(cfg.kiss_port.to_string());
+    } else {
+        args.push("--kiss-port".into());
         args.push("0".into());
     }
     if !cfg.log_dir.trim().is_empty() {
@@ -718,5 +797,26 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--kenwood-baud", "38400"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-mode", "rts"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-port", "COM6"]));
+    }
+
+    #[test]
+    fn build_daemon_args_emits_kiss_port_and_probe_parser_handles_partial_json() {
+        let mut cfg = ClientConfig::default();
+        cfg.kiss_enabled = true;
+        cfg.kiss_port = 8100;
+        let args = build_daemon_args(&cfg);
+        assert!(args.windows(2).any(|w| w == ["--kiss-port", "8100"]));
+
+        cfg.kiss_enabled = false;
+        let args_off = build_daemon_args(&cfg);
+        assert!(args_off.windows(2).any(|w| w == ["--kiss-port", "0"]));
+
+        let raw = br#"{"inputs":[{"id":"0","name":"DAX Audio RX 1","is_default":true,"sample_rates":[48000]}],"outputs":[],"ports":[{"port":"COM5","description":"SmartSDR CAT"}]}"#;
+        let (ins, outs, ports) = parse_probe_json(raw).unwrap();
+        assert_eq!(ins.len(), 1);
+        assert_eq!(ins[0].name, "DAX Audio RX 1");
+        assert!(outs.is_empty());
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, "COM5");
     }
 }
