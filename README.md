@@ -4,7 +4,9 @@
 
 > **Try it in your browser first:** Watch and listen to `UW-SC-FDE` vs. `W-OFDM` through a 100 W Class AB amplifier, HF multipath fading, and lightning QRN in the live **[Interactive DSP Sandbox](https://nt7s.github.io/open-hf-2800/)**.
 >
-> **Looking for on-air alpha/beta testers (`v0.4.0-beta.1`):** Already wired up for HF digital modes (`flrig`, `rigctld`, CI-V, or RTS/DTR + USB-DATA audio)? Jump straight to [Quick Start](#quick-start--install--launch-gui-or-cli) or the **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
+> **Looking for on-air alpha/beta testers (`v0.4.0-beta.1`):**
+> - **Windows 10/11 (easiest):** Download the one-click installer from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — no Python, Rust, or Hamlib setup needed (see **[WINDOWS.md](WINDOWS.md)**).
+> - **Linux / macOS / from source:** Jump to [Quick Start](#quick-start--install-from-source-linux--macos--developers) or the **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
 
 ![open-hf-2800 native desktop GUI with 120 Hz GPU waterfall, 16-APSK constellation, and Chat & Files](docs/images/gui_01_overview_chat_files.png)
 
@@ -49,7 +51,7 @@ If you are on **Windows 10 or Windows 11 (64-bit)** and just want to get on the 
 
 ---
 
-## Quick Start — Install & Launch (GUI or CLI)
+## Quick Start — Install from Source (Linux / macOS / Developers)
 
 ### 1. Install the Modem Daemon (`ohf-daemon`)
 Requires **Python 3.10+** (prebuilt binary wheels for `numpy`, `sounddevice`, and `pyserial` — **no C/C++ compiler needed**):
@@ -106,8 +108,11 @@ Try the live demo at **[nt7s.github.io/open-hf-2800](https://nt7s.github.io/open
 ```text
 open-hf-2800/
 ├── README.md
+├── WINDOWS.md                           # Standalone Windows 10/11 x64 installer, audio/ALC, CAT/PTT & troubleshooting guide
 ├── pyproject.toml                       # `pip install` entry points: ohf-daemon, ohf-chat, ohf-file, ohf-qso
 ├── requirements.txt                     # Prebuilt wheel deps (`numpy`, `sounddevice`, `pyserial`)
+├── packaging/
+│   └── windows/                         # Standalone Windows x64 build scripts (PyInstaller, Hamlib 4.7.2, Inno Setup 6, smoke tests)
 ├── docs/
 │   ├── 01-regulatory-envelope.md        # Current FCC Part 97 constraints (post-Jan 2024)
 │   ├── 02-architecture-plan.md          # PHY/MAC design, hardware tiers, and phased roadmap

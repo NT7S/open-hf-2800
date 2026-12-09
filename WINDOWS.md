@@ -4,7 +4,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 
 `open-hf-2800` is created by **Jason Milldrum (NT7S)** under the MIT License ([NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800)). This Windows package bundles:
 
-- **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, Chat & Files, 4-Slot Rapid QSO, Winlink/Pat bridge, and Setup Wizard)
+- **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and Setup Wizard)
 - **`ohf-daemon.exe`** — the bundled modem daemon (launched and supervised automatically by `ohf-gui.exe`)
 - **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#licenses--credits) below)
 
@@ -21,7 +21,7 @@ Download the latest release from the **[Releases page](https://github.com/NT7S/o
 
 ### Windows SmartScreen Warning (Unsigned Open-Source Build)
 
-These community builds are **not Authenticode code-signed**, so Windows Defender SmartScreen will usually display **"Windows protected your PC"** the first time you run the installer or `ohf-gui.exe`:
+These open-source releases are **not Authenticode code-signed**, so Windows Defender SmartScreen will usually display **"Windows protected your PC"** the first time you run the installer or `ohf-gui.exe`:
 
 1. Click **More info** in the SmartScreen dialog.
 2. Verify the filename matches the release you downloaded (and optionally verify its SHA-256 hash against `SHA256SUMS-windows-x64.txt` in PowerShell: `Get-FileHash .\open-hf-2800-*.exe -Algorithm SHA256`).
@@ -121,7 +121,7 @@ Clean linear audio is essential for high-order APSK gears (`G5`–`G7`) and keep
    - Click **Send G4 Calibration Burst** while watching your transceiver's ALC meter.
    - Adjust your **radio's USB MOD / DAX TX / RF POWER** control so ALC stays at **zero or barely tickling the first bar**. Only trim **Digital TX Gain** in `ohf-gui` if the radio's own input gain cannot be lowered enough.
 
-See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, 4-Slot Rapid QSO, Winlink/Pat bridge, and `tx_check` EVM verification).
+See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
 
 ---
 
@@ -143,6 +143,8 @@ This guide is operational documentation, not legal advice. Always listen before 
 | **Received files (Inbox)** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\inbox\` |
 | **Session JSONL logs & failed WAVs** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\logs\` |
 | **ADIF QSO log** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\ohf_qso_log.adi` |
+| **Custom QSL templates & AI guide** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\qsl_templates\` |
+| **Archived sent QSL cards** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\qsl_sent\` |
 | **Exported diagnostics bundles** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\reports\` |
 
 *Tip:* Press **Win+R**, paste `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data` (or `%APPDATA%\open-hf-2800\open-hf-2800\config`), and press Enter to open the folder directly in File Explorer.
@@ -177,8 +179,8 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
     ohf-daemon --list-audio
     rigctld --version
     ```
-- **GUI fails to start over Remote Desktop or on older GPUs:**
-  - `ohf-gui` renders its waterfall with `wgpu` (DirectX 12 / Vulkan). Make sure your Windows GPU drivers are up to date; over Remote Desktop, ensure hardware acceleration or the Microsoft Basic Render Driver is enabled.
+- **Running over Remote Desktop, in a VM, or on older GPUs:**
+  - `ohf-gui` uses DirectX 12 / Vulkan via `wgpu` and automatically falls back to Windows' built-in DirectX 12 software renderer (Microsoft Basic Render Driver / WARP) if no hardware GPU is available. If graphics initialization ever fails, `ohf-gui` displays an error dialog with the exact adapter details; check that Windows Update / GPU drivers are current.
 - **Reporting issues:**
   - Click **Report** in the top-right corner of `ohf-gui` to export a privacy-safe diagnostics `.zip` bundle.
 

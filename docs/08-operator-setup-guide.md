@@ -20,8 +20,11 @@ This guide is written for motivated, experienced amateur HF digital-mode operato
 
 ---
 
-## 2. One-Command Installation (Windows, Linux, macOS)
+## 2. Installation (Windows One-Click Installer, or CLI on Windows / Linux / macOS)
 
+> **Windows 10 / 11 Desktop GUI Users (Easiest):** Skip Python and Rust completely — download the standalone one-click installer (`open-hf-2800-<version>-windows-x64-setup.exe`) or portable `.zip` from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** (bundles `ohf-gui.exe`, `ohf-daemon.exe`, and Hamlib `rigctld.exe`). See **[WINDOWS.md](../WINDOWS.md)** for the full Windows walkthrough.
+
+### Python / CLI Install (Linux, macOS, Headless Pi, or Windows CLI)
 All runtime dependencies (`numpy`, `sounddevice`, `pyserial`) ship prebuilt binary wheels on Windows, macOS, and Linux — **no C/C++ compiler is required**.
 
 ### Prerequisites

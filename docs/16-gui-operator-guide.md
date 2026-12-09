@@ -8,7 +8,9 @@
 
 ## 1. Installing & Launching `ohf-gui`
 
-Right now (alpha/beta stage), `ohf-gui` pairs with the Python `ohf-daemon` backend so you get the permanent native desktop UI while on-air testing shakes out HF edge cases.
+> **Windows 10 / 11 (Recommended — One-Click Installer):** You do **not** need Python, Rust, or Hamlib installed. Download `open-hf-2800-<version>-windows-x64-setup.exe` (or the portable `.zip`) directly from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**, run it, and jump straight to **[Section 2](#2-first-run-setup--calibration-setup--calibration-tab)** (see **[WINDOWS.md](../WINDOWS.md)** for Windows SmartScreen, USB audio, and bundled Hamlib `rigctld` tips).
+
+The steps below are for **Linux, macOS, or building from source**. Right now (alpha/beta stage), `ohf-gui` pairs with the Python `ohf-daemon` backend so you get the permanent native desktop UI while on-air testing shakes out HF edge cases.
 
 ### Step 1 — Install the Modem Daemon (`ohf-daemon`)
 Requires **Python 3.10+** (all dependencies ship prebuilt wheels — no C/C++ compiler required):
@@ -47,7 +49,7 @@ The standalone executable is written to:
 ./native/target/release/ohf-gui
 ```
 
-- **Auto-discovery order:** `ohf-gui` automatically looks for (1) your configured **Daemon Binary Override**, (2) a sibling `ohf-modemd`, (3) repo-local `.venv/bin/ohf-daemon` or `ohf-venv/bin/ohf-daemon`, (4) `ohf-modemd` / `ohf-daemon` on your `PATH`, and (5) `modem/ohf_daemon.py`.
+- **Auto-discovery order:** `ohf-gui` automatically looks for (1) your configured **Daemon Binary Override**, (2) a sibling `ohf-modemd(.exe)` or bundled `ohf-daemon(.exe)` right next to `ohf-gui`, (3) repo-local `.venv/bin/ohf-daemon` or `ohf-venv/bin/ohf-daemon`, (4) `ohf-modemd` / `ohf-daemon` on your `PATH`, and (5) `modem/ohf_daemon.py`.
 - **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
   ```bash
   ./native/target/release/ohf-gui                   # Default profile (client.toml)
