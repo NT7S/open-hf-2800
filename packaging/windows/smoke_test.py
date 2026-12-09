@@ -584,6 +584,27 @@ def smoke_test_gui_launch(app_dir: Path) -> None:
             proc.wait(timeout=5)
 
 
+def smoke_test_resource_budgets(app_dir: Path) -> None:
+    """Verify bundled ohf-daemon.exe and ohf-gui.exe stay within steady-state CPU and RAM budgets."""
+    script = Path(__file__).resolve().parents[2] / "modem" / "tests" / "test_resource_budget.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Resource budget test script not found: {script}")
+    print("=== CPU & RAM resource-budget check (ohf-daemon.exe + ohf-gui.exe idle & 60 Hz live) ===", flush=True)
+    run_checked(
+        [
+            sys.executable,
+            str(script),
+            "--mode",
+            "all",
+            "--daemon-exe",
+            str(app_dir / "ohf-daemon.exe"),
+            "--gui-exe",
+            str(app_dir / "ohf-gui.exe"),
+        ],
+        cwd=app_dir,
+    )
+
+
 def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
     temp_root = Path(tempfile.mkdtemp(prefix="ohf-portable-smoke-"))
     try:
@@ -600,6 +621,7 @@ def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
         smoke_test_parent_kill_reaps_daemon(spaced)
         smoke_test_managed_rigctld(spaced)
         smoke_test_gui_launch(spaced)
+        smoke_test_resource_budgets(spaced)
         assert_no_daemon_process()
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
