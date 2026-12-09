@@ -27,24 +27,40 @@ def stable_audio_ids(devs: Any, hostapis: list[str]) -> list[str]:
     return [s if full.count(s) == 1 else str(i) for i, s in enumerate(full)]
 
 
+def _direction_ids(indices: list[int], devs: Any, hostapis: list[str]) -> dict[int, str]:
+    pairs: dict[int, str] = {}
+    counts: dict[str, int] = {}
+    for idx in indices:
+        d = devs[idx]
+        h = int(d.get("hostapi", -1))
+        api = hostapis[h] if 0 <= h < len(hostapis) else ""
+        name = str(d.get("name", f"dev-{idx}"))
+        cand = f"{name}, {api}" if api else name
+        pairs[idx] = cand
+        counts[cand] = counts.get(cand, 0) + 1
+    return {idx: (cand if counts[cand] == 1 else str(idx)) for idx, cand in pairs.items()}
+
+
 def audio_device_lists(devs: Any, hostapis: list[str], default_in: int | None, default_out: int | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    ids = stable_audio_ids(devs, hostapis)
+    devs_list = list(devs)
+    in_idxs = [idx for idx, d in enumerate(devs_list) if int(d.get("max_input_channels", 0)) > 0]
+    out_idxs = [idx for idx, d in enumerate(devs_list) if int(d.get("max_output_channels", 0)) > 0]
+    in_ids = _direction_ids(in_idxs, devs_list, hostapis)
+    out_ids = _direction_ids(out_idxs, devs_list, hostapis)
     inputs: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
-    for idx, d in enumerate(devs):
+    for idx, d in enumerate(devs_list):
         h = int(d.get("hostapi", -1))
-        entry = {
-            "id": ids[idx],
+        base = {
             "name": str(d.get("name", f"dev-{idx}")),
             "hostapi": hostapis[h] if 0 <= h < len(hostapis) else None,
             "index": idx,
-            "is_default": False,
             "sample_rates": [int(d.get("default_samplerate", 48000))],
         }
-        if int(d.get("max_input_channels", 0)) > 0:
-            inputs.append({**entry, "is_default": idx == default_in})
-        if int(d.get("max_output_channels", 0)) > 0:
-            outputs.append({**entry, "is_default": idx == default_out})
+        if idx in in_ids:
+            inputs.append({**base, "id": in_ids[idx], "is_default": idx == default_in})
+        if idx in out_ids:
+            outputs.append({**base, "id": out_ids[idx], "is_default": idx == default_out})
     return inputs, outputs
 
 

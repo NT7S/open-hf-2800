@@ -26,17 +26,44 @@ fn hostapi_of(d: &AudioDeviceInfo) -> &str {
     d.hostapi.as_deref().unwrap_or("").trim()
 }
 
+fn candidate_id(d: &AudioDeviceInfo) -> String {
+    let api = hostapi_of(d);
+    let name = if d.name.trim().is_empty() { "" } else { d.name.as_str() };
+    if !api.is_empty() && name.trim() != api {
+        format!("{name}, {api}")
+    } else {
+        name.trim().to_string()
+    }
+}
+
+fn candidate_is_unique(d: &AudioDeviceInfo, devices: &[AudioDeviceInfo]) -> bool {
+    let cand = candidate_id(d);
+    !cand.is_empty() && devices.iter().filter(|other| candidate_id(other) == cand).count() == 1
+}
+
 /// The stable value to store for a device: its `id` when the daemon made it stable,
 /// otherwise `"<name>, <host API>"` built from the reported fields.
 pub fn stable_id(d: &AudioDeviceInfo) -> String {
     if !is_numeric(&d.id) && !d.id.trim().is_empty() {
         return d.id.clone();
     }
-    let api = hostapi_of(d);
-    if !api.is_empty() && d.name.trim() != api {
-        format!("{}, {}", d.name.trim(), api)
+    candidate_id(d)
+}
+
+/// Stable value to store for `d` within `devices`: preserves the numeric PortAudio index
+/// when two devices in the same direction share both `name` and `hostapi`.
+pub fn stable_id_in(d: &AudioDeviceInfo, devices: &[AudioDeviceInfo]) -> String {
+    if !is_numeric(&d.id) && !d.id.trim().is_empty() {
+        return d.id.clone();
+    }
+    if candidate_is_unique(d, devices) {
+        candidate_id(d)
+    } else if !d.id.trim().is_empty() {
+        d.id.trim().to_string()
+    } else if let Some(idx) = d.index {
+        idx.to_string()
     } else {
-        d.name.trim().to_string()
+        candidate_id(d)
     }
 }
 
@@ -50,19 +77,33 @@ pub fn device_label(d: &AudioDeviceInfo) -> String {
     }
 }
 
+/// Human-readable picker text, disambiguated with `(#index)` when two devices share `(name, hostapi)`.
+pub fn device_label_in(d: &AudioDeviceInfo, devices: &[AudioDeviceInfo]) -> String {
+    let base = device_label(d);
+    if !candidate_is_unique(d, devices) {
+        if let Some(idx) = d.index {
+            return format!("{base} (#{idx})");
+        }
+    }
+    base
+}
+
 fn find_device<'a>(saved: &str, devices: &'a [AudioDeviceInfo]) -> Option<&'a AudioDeviceInfo> {
     let v = saved.trim();
     if v.is_empty() {
         return None;
     }
-    if let Some(d) = devices.iter().find(|d| d.id.trim() == v) {
+    if let Some(d) = devices.iter().find(|d| d.id == saved || d.id.trim() == v) {
         return Some(d);
     }
     if is_numeric(v) {
         let idx: u32 = v.parse().ok()?;
         return devices.iter().find(|d| d.index == Some(idx));
     }
-    if let Some(d) = devices.iter().find(|d| stable_id(d) == v) {
+    if let Some(d) = devices.iter().find(|d| {
+        let sid = stable_id_in(d, devices);
+        sid == saved || sid.trim() == v
+    }) {
         return Some(d);
     }
     // Bare name (substring configs from older docs): only if exactly one device has it.
@@ -78,10 +119,10 @@ pub fn resolve_audio_selection(saved: &str, devices: &[AudioDeviceInfo]) -> Audi
     if v.is_empty() {
         return AudioSelection::Default;
     }
-    if let Some(d) = find_device(v, devices) {
+    if let Some(d) = find_device(saved, devices) {
         return AudioSelection::Found {
-            id: stable_id(d),
-            label: device_label(d),
+            id: stable_id_in(d, devices),
+            label: device_label_in(d, devices),
         };
     }
     let text = if is_numeric(v) {
@@ -178,6 +219,55 @@ mod tests {
         );
         assert_eq!(migrate_audio_setting("99", &devs), None);
         assert_eq!(audio_selection_text("", &devs), "Default device");
+    }
+
+    #[test]
+    fn duplicate_usb_codecs_preserve_distinct_indices_and_labels() {
+        let devs = vec![
+            AudioDeviceInfo {
+                id: "5".into(),
+                name: "Microphone (USB Audio CODEC)".into(),
+                is_default: false,
+                sample_rates: vec![48000],
+                hostapi: Some("MME".into()),
+                index: Some(5),
+            },
+            AudioDeviceInfo {
+                id: "12".into(),
+                name: "Microphone (USB Audio CODEC)".into(),
+                is_default: false,
+                sample_rates: vec![48000],
+                hostapi: Some("MME".into()),
+                index: Some(12),
+            },
+        ];
+        assert_eq!(stable_id_in(&devs[0], &devs), "5");
+        assert_eq!(stable_id_in(&devs[1], &devs), "12");
+        assert_eq!(migrate_audio_setting("5", &devs), None);
+        assert_eq!(
+            resolve_audio_selection("12", &devs),
+            AudioSelection::Found {
+                id: "12".into(),
+                label: "Microphone (USB Audio CODEC) — MME (#12)".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn mme_trailing_space_in_truncated_name_is_preserved() {
+        let d = AudioDeviceInfo {
+            id: "10".into(),
+            name: "DAX Audio RX 1 (FlexRadio DAX  ".into(),
+            is_default: false,
+            sample_rates: vec![48000],
+            hostapi: Some("MME".into()),
+            index: Some(10),
+        };
+        let devs = vec![d];
+        assert_eq!(
+            migrate_audio_setting("10", &devs).as_deref(),
+            Some("DAX Audio RX 1 (FlexRadio DAX  , MME")
+        );
     }
 }
 

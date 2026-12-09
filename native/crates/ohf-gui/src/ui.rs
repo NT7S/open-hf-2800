@@ -1412,9 +1412,9 @@ impl OhfGuiApp {
                                 cfg.audio_in.clear();
                             }
                             for d in &audio_in_list {
-                                let id = ohf_app::audio_select::stable_id(d);
+                                let id = ohf_app::audio_select::stable_id_in(d, &audio_in_list);
                                 let selected = matches!(&sel_in, ohf_app::audio_select::AudioSelection::Found { id: sid, .. } if *sid == id);
-                                if ui.selectable_label(selected, ohf_app::audio_select::device_label(d)).clicked() {
+                                if ui.selectable_label(selected, ohf_app::audio_select::device_label_in(d, &audio_in_list)).clicked() {
                                     cfg.audio_in = id;
                                 }
                             }
@@ -1446,9 +1446,9 @@ impl OhfGuiApp {
                                 cfg.audio_out.clear();
                             }
                             for d in &audio_out_list {
-                                let id = ohf_app::audio_select::stable_id(d);
+                                let id = ohf_app::audio_select::stable_id_in(d, &audio_out_list);
                                 let selected = matches!(&sel_out, ohf_app::audio_select::AudioSelection::Found { id: sid, .. } if *sid == id);
-                                if ui.selectable_label(selected, ohf_app::audio_select::device_label(d)).clicked() {
+                                if ui.selectable_label(selected, ohf_app::audio_select::device_label_in(d, &audio_out_list)).clicked() {
                                     cfg.audio_out = id;
                                 }
                             }
