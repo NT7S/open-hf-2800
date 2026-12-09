@@ -385,3 +385,260 @@ def test_ptt_watchdog_and_rigctld_unkey_on_close_and_retry_unkey() -> None:
         srv.close()
         th.join(1.0)
 
+
+def test_send_beacon_now_succeeds_cancels_by_kind_and_aborts_without_sent() -> None:
+    # 1. Clear channel: send_beacon_now must not raise TypeError and must record queued -> sending -> sent.
+    eng, log = _engine()
+    eng.backend.set_manual_freq_hz(14_078_000.0)
+    eng.start()
+    try:
+        bseq = eng.send_beacon_now(grid="EM12", pwr_dbm=37)
+        deadline = time.monotonic() + 8.0
+        while eng.frames_tx == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert eng.frames_tx == 1
+        bcn_states = [
+            f["state"] for k, f in log.events if k == "tx_item" and f["item_kind"] == "BEACON" and f["seq"] == bseq
+        ]
+        assert bcn_states == ["queued", "sending", "sent"]
+    finally:
+        eng.stop()
+
+    # 2. Held beacon can be canceled individually by seq + kind without touching same-seq DGRAM.
+    eng2, _ = _engine()
+    eng2.backend.forced_rx_active = True
+    dseq = eng2.send_datagram("CQ", b"keep me", seq=1, stream_id=int(StreamID.CHAT))
+    bseq2 = eng2.send_beacon_now(grid="EM12", pwr_dbm=37)
+    assert dseq == 1 and bseq2 == 1
+    assert eng2.cancel_pending_tx(1, kind="BEACON") == 1
+    assert eng2._pending_beacons_tx == []
+    assert [d.frame.seq for d in eng2._pending_dgrams_tx] == [1]
+
+    # 3. Beacon aborted mid-burst by TX Hold must record 'canceled', never 'sent'.
+    import threading
+
+    eng3, log3 = _engine()
+    eng3.backend.set_manual_freq_hz(14_078_000.0)
+    in_tx = threading.Event()
+    aborted_ev = threading.Event()
+
+    def slow_tx(_iq, _usb) -> None:
+        in_tx.set()
+        aborted_ev.wait(timeout=3.0)
+
+    eng3.backend.transmit = slow_tx
+    eng3.backend.is_tx_active = lambda: in_tx.is_set() and not aborted_ev.is_set()
+    eng3.backend.abort_tx = aborted_ev.set
+    eng3.backend.was_tx_aborted = aborted_ev.is_set
+    eng3.start()
+    try:
+        bseq3 = eng3.send_beacon_now(grid="EM12", pwr_dbm=37)
+        assert in_tx.wait(timeout=3.0)
+        eng3.set_tx_hold(True)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            st = [
+                f["state"]
+                for k, f in log3.events
+                if k == "tx_item" and f["item_kind"] == "BEACON" and f["seq"] == bseq3
+            ]
+            if st and st[-1] in ("canceled", "sent", "failed"):
+                break
+            time.sleep(0.02)
+        st = [f["state"] for k, f in log3.events if k == "tx_item" and f["item_kind"] == "BEACON" and f["seq"] == bseq3]
+        assert st == ["queued", "sending", "canceled"]
+    finally:
+        eng3.stop()
+
+
+def test_held_control_frames_expire_drop_on_qsy_and_never_queue_under_tx_hold() -> None:
+    import numpy as np
+
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    phy = HARQPhyModem()
+    pad = np.zeros(4800, dtype=np.complex128)
+
+    def inject_rx(eng: OpenHFLinkEngine, frame: L2Frame) -> None:
+        tx = phy.encode_harq_burst(
+            pack_l2_frame(frame), gear_id="G1", callsign=frame.src.callsign, seq_num=frame.seq, rv=0
+        )
+        sig = np.concatenate([pad, tx.baseband_iq, pad])
+        eng._handle_rx_packet(RxBurstPacket(sig, True, 19200.0, time.monotonic(), 1500.0, "wide"))
+
+    # 1. Under TX Hold, inbound ACK_REQ datagram and inbound CONNECT must not queue SACK / CONN_ACK or enter CONNECTED.
+    eng, _ = _engine(busy_hold_timeout_sec=10.0)
+    eng.backend.set_manual_freq_hz(14_115_000.0)
+    eng.set_tx_hold(True)
+    inject_rx(
+        eng,
+        L2Frame(
+            ftype=FrameType.DGRAM,
+            src=CallsignAddress("K5PO"),
+            dst=CallsignAddress("N0CALL"),
+            seq=7,
+            stream_id=int(StreamID.QSO),
+            flags=make_flags(ack_req=True),
+            payload=b"QSO",
+        ),
+    )
+    inject_rx(
+        eng,
+        L2Frame(
+            ftype=FrameType.CONNECT,
+            src=CallsignAddress("K5PO"),
+            dst=CallsignAddress("N0CALL"),
+            seq=8,
+            session_id=0x1234,
+            flags=make_flags(eot_id=True),
+            meta={"comp": ["zlib"], "caps": []},
+        ),
+    )
+    assert eng._pending_control_tx == []
+    assert eng.state == "IDLE"
+
+    # 2. Directed ACK_REQ datagram received while BUSY queues CTRL/SACK, holds on LBT, and expires after timeout.
+    eng2, log2 = _engine(busy_hold_timeout_sec=5.0)
+    eng2.backend.set_manual_freq_hz(14_115_000.0)
+    eng2.backend.forced_rx_active = True
+    inject_rx(
+        eng2,
+        L2Frame(
+            ftype=FrameType.DGRAM,
+            src=CallsignAddress("K5PO"),
+            dst=CallsignAddress("N0CALL"),
+            seq=9,
+            stream_id=int(StreamID.QSO),
+            flags=make_flags(ack_req=True),
+            payload=b"QSO",
+        ),
+    )
+    assert len(eng2._pending_control_tx) == 1
+    assert eng2.tx_queue_status()["tx_pending"][0]["kind"] == "CTRL/SACK"
+    eng2._service_tx_queue(100.0, busy_held=True)
+    eng2._service_tx_queue(105.5, busy_held=False)
+    assert eng2._pending_control_tx == []
+    assert any(k == "tx_item" and f["item_kind"] == "CTRL/SACK" and f["state"] == "expired" for k, f in log2.events)
+
+    # 3. Held CTRL/ID_FRAME drops on QSY >= 100 Hz.
+    eng3, log3 = _engine(busy_hold_timeout_sec=30.0)
+    eng3.backend.set_manual_freq_hz(14_115_000.0)
+    eng3.send_station_id()
+    assert len(eng3._pending_control_tx) == 1
+    eng3.backend.set_manual_freq_hz(14_115_250.0)
+    eng3._service_tx_queue(10.0, busy_held=False)
+    assert eng3._pending_control_tx == []
+    assert any(k == "tx_item" and f["item_kind"] == "CTRL/ID_FRAME" and f["state"] == "canceled" for k, f in log3.events)
+
+
+def test_mid_encode_races_and_stop_abort_active_burst() -> None:
+    import threading
+
+    # 1. Cancel, QSY, or TX Hold during encode_harq_burst must prevent backend.transmit from firing.
+    for action in ("tx_hold", "cancel", "qsy"):
+        eng, log = _engine()
+        eng.backend.set_manual_freq_hz(14_115_000.0)
+        tx_calls = 0
+
+        def count_tx(_iq, _usb) -> None:
+            nonlocal tx_calls
+            tx_calls += 1
+
+        eng.backend.transmit = count_tx
+        seq = _queue(eng, b"race test")
+        real_encode = eng.phy.encode_harq_burst
+
+        def hooked_encode(*args, _eng=eng, _seq=seq, _action=action, _real=real_encode, **kwargs):
+            res = _real(*args, **kwargs)
+            if _action == "tx_hold":
+                _eng.set_tx_hold(True)
+            elif _action == "cancel":
+                _eng.cancel_pending_tx(_seq)
+            elif _action == "qsy":
+                _eng.backend.set_manual_freq_hz(14_120_000.0)
+            return res
+
+        eng.phy.encode_harq_burst = hooked_encode
+        eng._run_tick()
+        assert tx_calls == 0, f"backend.transmit called despite {action} during encode"
+        if action in ("cancel", "qsy"):
+            assert _states(log, seq)[-1] == "canceled"
+        else:
+            assert len(eng._pending_dgrams_tx) == 1  # held by TX Hold without keying
+
+    # 2. engine.stop() during an active burst calls abort_tx() immediately and exits quickly.
+    eng_s, log_s = _engine()
+    eng_s.backend.set_manual_freq_hz(14_115_000.0)
+    in_tx = threading.Event()
+    aborted = threading.Event()
+
+    def long_tx(_iq, _usb) -> None:
+        in_tx.set()
+        aborted.wait(timeout=5.0)
+
+    eng_s.backend.transmit = long_tx
+    eng_s.backend.is_tx_active = lambda: in_tx.is_set() and not aborted.is_set()
+    eng_s.backend.abort_tx = aborted.set
+    eng_s.backend.was_tx_aborted = aborted.is_set
+    seq_s = _queue(eng_s, b"stop mid burst")
+    eng_s.start()
+    assert in_tx.wait(timeout=3.0)
+    t0 = time.monotonic()
+    eng_s.stop()
+    assert aborted.is_set()
+    assert (time.monotonic() - t0) < 1.0
+    assert _states(log_s, seq_s)[-1] == "canceled"
+
+
+def test_api_watch_past_200_history_and_tx_hold_blocks_ptt_test_and_calibrate() -> None:
+    from open_hf_l2.api_server import L2ApiClient, L2ApiServer
+
+    eng, _ = _engine()
+    eng.backend.set_manual_freq_hz(14_115_000.0)
+    # Fill _tx_history to its 200-entry cap so len(_tx_history) stays constant at 200.
+    for i in range(205):
+        eng._record_tx_item("sent", kind="DGRAM/CHAT", seq=i + 1, gear="G1", size=4)
+    assert len(eng._tx_history) == 200
+
+    abort_calls: list[str] = []
+    eng.backend.abort_tx = lambda: abort_calls.append("abort")
+
+    api = L2ApiServer(eng, host="127.0.0.1", port=0)
+    api.start()
+    cli = L2ApiClient("127.0.0.1", api.bound_port)
+    eng.start()
+    try:
+        # With TX Hold ON, PTT_TEST and CALIBRATE_TX must be rejected, while CALIBRATE_TX stop calls abort_tx().
+        assert cli.send_cmd({"cmd": "SET_TX_HOLD", "enabled": True})["ok"] is True
+        r_ptt = cli.send_cmd({"cmd": "PTT_TEST", "duration_ms": 200})
+        assert r_ptt["ok"] is False and "TX Hold" in r_ptt["error"]
+        r_cal = cli.send_cmd({"cmd": "CALIBRATE_TX", "mode": "burst_g4"})
+        assert r_cal["ok"] is False and "TX Hold" in r_cal["error"]
+        r_stop = cli.send_cmd({"cmd": "CALIBRATE_TX", "mode": "stop"})
+        assert r_stop["ok"] is True and abort_calls == ["abort"]
+
+        # Clear TX Hold and send a datagram: watch loop must still push LINK_STATUS with 'sent' past 200 history items.
+        assert cli.send_cmd({"cmd": "SET_TX_HOLD", "enabled": False})["ok"] is True
+        r_dg = cli.send_dgram("CQ", b"201st", gear="G4", stream_id=int(StreamID.CHAT))
+        seq = r_dg["seq"]
+        got_sent = False
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not got_sent:
+            while not cli.events.empty():
+                ev = cli.events.get_nowait()
+                if ev.get("event") == "LINK_STATUS":
+                    hist = ev.get("tx_history") or []
+                    if any(h.get("seq") == seq and h.get("state") == "sent" for h in hist):
+                        got_sent = True
+                        break
+            time.sleep(0.05)
+        assert got_sent, "L2ApiServer failed to broadcast sent tx_history update after 200-entry cap"
+    finally:
+        cli.close()
+        eng.stop()
+        api.stop()
+
+

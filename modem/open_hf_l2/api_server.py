@@ -122,10 +122,10 @@ class L2ApiServer:
             waiting = bool(self.engine.busy_hold_status().get("tx_waiting_busy"))
             tq = self.engine.tx_queue_status()
             pending_key = tuple(
-                (i["seq"], i["state"], None if i["expires_in_sec"] is None else int(i["expires_in_sec"]))
+                (i["kind"], i["seq"], i["state"], None if i["expires_in_sec"] is None else int(i["expires_in_sec"]))
                 for i in tq["tx_pending"]
             )
-            history_len = len(self.engine._tx_history)
+            tx_event_seq = int(getattr(self.engine, "_tx_event_seq", len(self.engine._tx_history)))
             key = (
                 dial,
                 cat.get("cat_live"),
@@ -134,10 +134,10 @@ class L2ApiServer:
                 self.engine.ignore_busy,
                 waiting,
                 pending_key,
-                history_len,
+                tx_event_seq,
                 tq["tx_hold"],
             )
-            if last is not None and key != last:
+            if last is None or key != last:
                 self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()})
             last = key
 
@@ -367,7 +367,11 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd, "tx_hold": hold}
             if cmd == "TX_CANCEL":
                 seq = req.get("seq")
-                n = self.engine.cancel_pending_tx(None if seq is None else int(seq))
+                kind = req.get("kind")
+                n = self.engine.cancel_pending_tx(
+                    None if seq is None else int(seq),
+                    kind=str(kind) if kind is not None else None,
+                )
                 threading.Thread(
                     target=lambda: self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()}),
                     daemon=True,
@@ -443,6 +447,10 @@ class L2ApiServer:
             if cmd == "PTT_TEST":
                 if self.engine.unattended:
                     return {"ok": False, "cmd": cmd, "error": "PTT_TEST is disabled in --unattended mode"}
+                if self.engine.tx_hold:
+                    return {"ok": False, "cmd": cmd, "error": "PTT_TEST is blocked while TX Hold is enabled"}
+                if self.engine.backend.is_tx_active():
+                    return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
                 dur_ms = max(100, min(1000, int(req.get("duration_ms", 500))))
                 ok = self.engine.backend.test_ptt(dur_ms)
                 resp_ptt: dict[str, Any] = {"ok": ok, "cmd": cmd, "duration_ms": dur_ms}
@@ -454,7 +462,14 @@ class L2ApiServer:
                     return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is disabled in --unattended mode"}
                 mode = str(req.get("mode", "burst_g4")).lower()
                 if mode == "stop":
+                    abort_fn = getattr(self.engine.backend, "abort_tx", None)
+                    if callable(abort_fn):
+                        abort_fn()
                     return {"ok": True, "cmd": cmd, "mode": "stop"}
+                if self.engine.tx_hold:
+                    return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is blocked while TX Hold is enabled"}
+                if self.engine.backend.is_tx_active():
+                    return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
                 cal_gear = "N1" if self.engine.narrow_only else "G4"
                 dec = evaluate_tx_policy(
                     unattended=False,

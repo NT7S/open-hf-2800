@@ -83,6 +83,31 @@ class PendingBeacon:
     ctx_narrow: bool = False
 
 
+@dataclass(eq=False)
+class PendingControl:
+    """Queued L2 control frame (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)."""
+
+    frame: L2Frame
+    gear_id: str
+    carrier_hz: float = USB_CARRIER_HZ
+    session_bound: bool = False
+    held_since: float | None = None
+    ctx_dial_hz: float | None = None
+    ctx_ignore_busy: bool = False
+    ctx_narrow: bool = False
+
+    def __iter__(self):
+        yield self.frame
+        yield self.gear_id
+        yield self.carrier_hz
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, idx: int):
+        return (self.frame, self.gear_id, self.carrier_hz)[idx]
+
+
 
 @dataclass
 class HeardStation:
@@ -301,7 +326,7 @@ class OpenHFLinkEngine:
         self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
-        self._pending_control_tx: list[tuple[L2Frame, str, float]] = []
+        self._pending_control_tx: list[PendingControl] = []
         self._pending_dgrams_tx: list[PendingDatagram] = []
         self._busy_hold_started = 0.0
         self._busy_hold_logged = 0.0
@@ -310,6 +335,8 @@ class OpenHFLinkEngine:
         self.tx_hold = False
         self.busy_hold_timeout_sec = float(busy_hold_timeout_sec)
         self._tx_history: list[dict[str, Any]] = []
+        self._tx_event_seq: int = 0
+        self._active_tx_item: dict[str, Any] | None = None
         self._tx_hold_drop_dial_hz: float | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
         self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
@@ -359,6 +386,7 @@ class OpenHFLinkEngine:
         self.on_trace: Callable[[str], None] | None = None
 
         self._running = False
+        self._stopping = False
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------
@@ -368,12 +396,26 @@ class OpenHFLinkEngine:
     def start(self) -> None:
         if self._running:
             return
+        self._stopping = False
         self._running = True
+        inhibit = getattr(self.backend, "set_tx_inhibit", None)
+        if callable(inhibit):
+            try:
+                inhibit(bool(self.tx_hold))
+            except Exception:
+                pass
         self._thread = threading.Thread(target=self._run_loop, name=f"ohf-l2-{self.local_addr.format()}", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        self._stopping = True
         self._running = False
+        abort = getattr(self.backend, "abort_tx", None)
+        if abort is not None and self.backend.is_tx_active():
+            try:
+                abort()
+            except Exception:
+                pass
         self._clear_tx_queue_reason("modem stopped")
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -460,6 +502,12 @@ class OpenHFLinkEngine:
 
     def abort(self) -> None:
         """Immediately abort any active link/TX queue and return to IDLE (used by TNC ABORT)."""
+        abort = getattr(self.backend, "abort_tx", None)
+        if abort is not None and self.backend.is_tx_active():
+            try:
+                abort()
+            except Exception:
+                pass
         with self._lock:
             self._pending_control_tx.clear()
             self._reset_session_state()
@@ -548,7 +596,7 @@ class OpenHFLinkEngine:
                 flags=make_flags(eot_id=True),
                 meta={"id": f"DE {self.local_addr.format()} SK"},
             )
-            self._pending_control_tx.append((frame, self.control_gear, self.session_carrier_hz))
+            self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=False)
             self._in_flight = None
 
     def open_stream(
@@ -651,7 +699,7 @@ class OpenHFLinkEngine:
                 session_id=self.session_id,
                 meta={"rx_offset": int(rx_offset)},
             )
-            self._pending_control_tx.append((frame, self.control_gear, self.session_carrier_hz))
+            self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=True)
 
     def send_datagram(
         self,
@@ -705,7 +753,19 @@ class OpenHFLinkEngine:
                 payload=payload,
             )
             ready_at = time.monotonic() + max(0.0, float(backoff_ms)) / 1000.0
-            self._pending_dgrams_tx.append(PendingDatagram(frame=frame, gear_id=g, rv=use_rv, carrier_hz=c_hz, ready_at=ready_at))
+            ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
+            self._pending_dgrams_tx.append(
+                PendingDatagram(
+                    frame=frame,
+                    gear_id=g,
+                    rv=use_rv,
+                    carrier_hz=c_hz,
+                    ready_at=ready_at,
+                    ctx_dial_hz=ctx_dial,
+                    ctx_ignore_busy=ctx_ignore,
+                    ctx_narrow=ctx_narrow,
+                )
+            )
         self._record_tx_item(
             "queued",
             kind=f"DGRAM/{self._port_name(stream_id)}",
@@ -765,6 +825,8 @@ class OpenHFLinkEngine:
                 items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
             for _b in self._pending_beacons_tx:
                 items.append("BEACON")
+            for c in self._pending_control_tx:
+                items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
             if self.state in ("CONNECTING", "CONNECTED") and (
                 (self._in_flight is not None and not self._in_flight.is_probe)
                 or bool(self._retry_subframes)
@@ -831,15 +893,30 @@ class OpenHFLinkEngine:
     # ------------------------------------------------------------------
 
     def _dial_cached_hz(self) -> float | None:
-        """Last known CAT dial without touching rigctld (falls back to the manual frequency)."""
+        """Last known CAT dial without touching rigctld (falls back to manual freq only without CAT)."""
+        sim_cat = getattr(self.backend, "simulated_cat_freq_hz", None)
+        if sim_cat is not None and sim_cat > 0:
+            return float(sim_cat)
         cat = getattr(self.backend, "_cat", None)
-        f = getattr(cat, "_freq_hz", None) if cat is not None else None
-        if f is None:
-            f = getattr(self.backend, "_manual_freq_hz", None)
+        if cat is not None:
+            f = getattr(cat, "_freq_hz", None)
+            if f is not None and f > 0:
+                return float(f)
+            if getattr(getattr(cat, "ptt", None), "supports_cat", False):
+                return None
+        f = getattr(self.backend, "_manual_freq_hz", None)
         return float(f) if f else None
 
     def _tx_context(self) -> tuple[float | None, bool, bool]:
         return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
+
+    def _emit_status(self) -> None:
+        cb = self.on_status_update
+        if cb is not None:
+            try:
+                cb(self.get_status())
+            except Exception:
+                pass
 
     @staticmethod
     def _port_name(stream_id: int) -> str:
@@ -847,6 +924,26 @@ class OpenHFLinkEngine:
             return StreamID(int(stream_id)).name
         except ValueError:
             return f"port {int(stream_id)}"
+
+    @staticmethod
+    def _control_kind(frame: L2Frame) -> str:
+        return f"CTRL/{frame.ftype.name}"
+
+    def _queue_control_tx(self, frame: L2Frame, gear_id: str, carrier_hz: float, *, session_bound: bool = False) -> None:
+        with self._lock:
+            ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
+            self._pending_control_tx.append(
+                PendingControl(
+                    frame=frame,
+                    gear_id=gear_id,
+                    carrier_hz=float(carrier_hz),
+                    session_bound=session_bound,
+                    ctx_dial_hz=ctx_dial,
+                    ctx_ignore_busy=ctx_ignore,
+                    ctx_narrow=ctx_narrow,
+                )
+            )
+            self._tx_event_seq += 1
 
     def _dgram_label(self, d: PendingDatagram) -> str:
         return f"DGRAM/{self._port_name(d.frame.stream_id)} seq={d.frame.seq} gear={d.gear_id}"
@@ -881,10 +978,17 @@ class OpenHFLinkEngine:
             self._tx_history.append(rec)
             if len(self._tx_history) > 200:
                 del self._tx_history[: len(self._tx_history) - 200]
+            self._tx_event_seq += 1
         if self.logger is not None:
             self.logger.log_event("tx_item", **rec)
 
-    def _drop_pending_item(self, item: PendingDatagram | PendingBeacon, state: str, reason: str, now: float) -> None:
+    def _drop_pending_item(
+        self,
+        item: PendingDatagram | PendingBeacon | PendingControl,
+        state: str,
+        reason: str,
+        now: float,
+    ) -> None:
         held = (now - item.held_since) if item.held_since is not None else 0.0
         if isinstance(item, PendingDatagram):
             kind, seq, gear, size = (
@@ -893,23 +997,51 @@ class OpenHFLinkEngine:
                 item.gear_id,
                 len(item.frame.payload),
             )
-        else:
+        elif isinstance(item, PendingBeacon):
             kind, seq, gear, size = "BEACON", item.seq_num, "G0" if item.narrow_mode else "G1", 0
+        else:
+            kind, seq, gear, size = (
+                self._control_kind(item.frame),
+                item.frame.seq,
+                item.gear_id,
+                len(item.frame.payload),
+            )
+            with self._lock:
+                if item.frame.ftype == FrameType.ID_FRAME:
+                    self.id_tracker.tx_since_last_id = False
+                elif item.frame.ftype == FrameType.DISCONNECT and self.state == "DISCONNECTING":
+                    self._reset_session_state()
+                    self.state = "IDLE"
+                    self.peer_addr = None
+                    self.connect_originator = ""
+                    self.session_carrier_hz = USB_CARRIER_HZ
+                    self._restore_base_narrow_mode()
+                    self._emit_state()
         self._trace(f"[TX QUEUE] {state.upper()}: {kind} seq={seq} — {reason}")
         self._record_tx_item(state, kind=kind, seq=seq, gear=gear, size=size, reason=reason, held_sec=held)
 
     def _service_tx_queue(self, now: float, busy_held: bool) -> None:
-        """Expire or drop held queued transmissions; runs every scheduler tick."""
+        """Expire or drop held/stale queued transmissions; runs before and after RX on every tick."""
         blocked = busy_held or self.tx_hold
-        dial = self._dial_cached_hz()
-        drops: list[tuple[PendingDatagram | PendingBeacon, str, str]] = []
+        drops: list[tuple[PendingDatagram | PendingBeacon | PendingControl, str, str]] = []
         with self._lock:
-            for queue_ in (self._pending_dgrams_tx, self._pending_beacons_tx):
+            dial, cur_ignore, cur_narrow = self._tx_context()
+            for queue_ in (self._pending_dgrams_tx, self._pending_beacons_tx, self._pending_control_tx):
                 keep = []
                 for item in queue_:
-                    if blocked and item.held_since is None:
+                    is_ctrl = isinstance(item, PendingControl)
+                    item_blocked = (self.tx_hold or (busy_held and not item.session_bound)) if is_ctrl else blocked
+                    if item.ctx_dial_hz is None and dial is not None and item.held_since is None:
+                        item.ctx_dial_hz = dial
+                    if cur_ignore and not item.ctx_ignore_busy:
+                        item.ctx_ignore_busy = True
+                    if item_blocked and item.held_since is None:
                         item.held_since = now
-                        item.ctx_dial_hz, item.ctx_ignore_busy, item.ctx_narrow = self._tx_context()
+                        if item.ctx_dial_hz is None:
+                            item.ctx_dial_hz = dial
+                        item.ctx_ignore_busy = item.ctx_ignore_busy or cur_ignore
+                        item.ctx_narrow = cur_narrow
+                        wait_reason = "TX Hold" if self.tx_hold else "channel busy"
                         if isinstance(item, PendingDatagram):
                             self._record_tx_item(
                                 "waiting",
@@ -917,8 +1049,19 @@ class OpenHFLinkEngine:
                                 seq=item.frame.seq,
                                 gear=item.gear_id,
                                 size=len(item.frame.payload),
-                                reason="TX Hold" if self.tx_hold else "channel busy",
+                                reason=wait_reason,
                             )
+                        elif isinstance(item, PendingBeacon):
+                            self._record_tx_item(
+                                "waiting",
+                                kind="BEACON",
+                                seq=item.seq_num,
+                                gear="G0" if item.narrow_mode else "G1",
+                                size=0,
+                                reason=wait_reason,
+                            )
+                        else:
+                            self._tx_event_seq += 1
                     reason = ""
                     state = ""
                     if item.held_since is not None:
@@ -927,17 +1070,18 @@ class OpenHFLinkEngine:
                         if timeout > 0.0 and held >= timeout:
                             state = "expired"
                             reason = f"channel stayed busy {timeout:.0f} s" if not self.tx_hold else f"TX Hold / busy for {timeout:.0f} s"
-                        elif (
+                    if not state:
+                        if (
                             item.ctx_dial_hz is not None
                             and dial is not None
                             and abs(dial - item.ctx_dial_hz) >= 100.0
                         ):
                             state = "canceled"
                             reason = f"frequency changed ({item.ctx_dial_hz / 1e6:.4f} -> {dial / 1e6:.4f} MHz)"
-                        elif item.ctx_narrow != bool(self.narrow_only):
+                        elif item.ctx_narrow != cur_narrow:
                             state = "canceled"
                             reason = "mode changed (wide/narrow)"
-                        elif item.ctx_ignore_busy and not self.ignore_busy:
+                        elif item.ctx_ignore_busy and not cur_ignore:
                             state = "canceled"
                             reason = "BUSY override turned off"
                     if state:
@@ -947,8 +1091,10 @@ class OpenHFLinkEngine:
                 queue_[:] = keep
         for item, state, reason in drops:
             self._drop_pending_item(item, state, reason, now)
-            seq = item.frame.seq if isinstance(item, PendingDatagram) else item.seq_num
+            seq = item.seq_num if isinstance(item, PendingBeacon) else item.frame.seq
             self._trace(f"[TX QUEUE] TX {state}: seq {seq} — {reason}")
+        if drops:
+            self._emit_status()
 
     def set_tx_hold(self, enabled: bool) -> bool:
         """Operator TX Hold: while on, nothing new is keyed and queued items stay pending (expiry keeps running).
@@ -959,6 +1105,9 @@ class OpenHFLinkEngine:
         with self._lock:
             changed = enabled != self.tx_hold
             self.tx_hold = enabled
+            inhibit = getattr(self.backend, "set_tx_inhibit", None)
+            if inhibit is not None:
+                inhibit(enabled)
         if changed:
             self._trace(f"[TX QUEUE] TX Hold {'ON: nothing will key; queued items stay pending' if enabled else 'OFF'}")
             if self.logger is not None:
@@ -973,26 +1122,55 @@ class OpenHFLinkEngine:
                         self._trace(f"[TX QUEUE] TX Hold abort failed: {exc}")
         return self.tx_hold
 
-    def cancel_pending_tx(self, seq: int | None = None) -> int:
-        """Cancel one queued datagram (by seq) or all queued datagrams and beacons."""
+    def cancel_pending_tx(self, seq: int | None = None, kind: str | None = None) -> int:
+        """Cancel one queued transmission (by seq and optional kind) or every pending transmission."""
         now = time.monotonic()
-        removed: list[PendingDatagram | PendingBeacon] = []
+        removed: list[PendingDatagram | PendingBeacon | PendingControl] = []
+        norm_kind = kind.strip().upper() if kind else None
         with self._lock:
             if seq is None:
                 removed.extend(self._pending_dgrams_tx)
                 removed.extend(self._pending_beacons_tx)
+                removed.extend(self._pending_control_tx)
                 self._pending_dgrams_tx.clear()
                 self._pending_beacons_tx.clear()
+                self._pending_control_tx.clear()
             else:
-                keep = []
-                for d in self._pending_dgrams_tx:
-                    if d.frame.seq == int(seq) and not any(isinstance(r, PendingDatagram) for r in removed):
-                        removed.append(d)
-                    else:
-                        keep.append(d)
-                self._pending_dgrams_tx[:] = keep
+                target = int(seq)
+                if norm_kind is None or norm_kind.startswith("DGRAM"):
+                    keep_d = []
+                    for d in self._pending_dgrams_tx:
+                        d_kind = f"DGRAM/{self._port_name(d.frame.stream_id)}".upper()
+                        kind_ok = norm_kind is None or norm_kind in ("DGRAM", d_kind)
+                        if d.frame.seq == target and kind_ok and not removed:
+                            removed.append(d)
+                        else:
+                            keep_d.append(d)
+                    self._pending_dgrams_tx[:] = keep_d
+                if (norm_kind is None and not removed) or norm_kind == "BEACON":
+                    keep_b = []
+                    for b in self._pending_beacons_tx:
+                        if b.seq_num == target and not removed:
+                            removed.append(b)
+                        else:
+                            keep_b.append(b)
+                    self._pending_beacons_tx[:] = keep_b
+                if (norm_kind is None and not removed) or (
+                    norm_kind is not None and norm_kind != "BEACON" and not norm_kind.startswith("DGRAM")
+                ):
+                    keep_c = []
+                    for c in self._pending_control_tx:
+                        c_kind = self._control_kind(c.frame).upper()
+                        kind_ok = norm_kind is None or c_kind == norm_kind
+                        if c.frame.seq == target and kind_ok and not removed:
+                            removed.append(c)
+                        else:
+                            keep_c.append(c)
+                    self._pending_control_tx[:] = keep_c
         for item in removed:
             self._drop_pending_item(item, "canceled", "canceled by operator", now)
+        if removed:
+            self._emit_status()
         return len(removed)
 
     def clear_tx_queue(self, reason: str) -> int:
@@ -1001,9 +1179,13 @@ class OpenHFLinkEngine:
     def _clear_tx_queue_reason(self, reason: str) -> int:
         now = time.monotonic()
         with self._lock:
-            removed = list(self._pending_dgrams_tx) + list(self._pending_beacons_tx)
+            removed: list[PendingDatagram | PendingBeacon | PendingControl] = (
+                list(self._pending_dgrams_tx) + list(self._pending_beacons_tx) + list(self._pending_control_tx)
+            )
             self._pending_dgrams_tx.clear()
             self._pending_beacons_tx.clear()
+            self._pending_control_tx.clear()
+            self._active_tx_item = None
         for item in removed:
             self._drop_pending_item(item, "canceled", reason, now)
         return len(removed)
@@ -1012,6 +1194,8 @@ class OpenHFLinkEngine:
         now = time.monotonic()
         pending: list[dict[str, Any]] = []
         with self._lock:
+            if self._active_tx_item is not None:
+                pending.append(dict(self._active_tx_item))
             for d in self._pending_dgrams_tx:
                 held = (now - d.held_since) if d.held_since is not None else 0.0
                 waiting = d.held_since is not None
@@ -1043,6 +1227,24 @@ class OpenHFLinkEngine:
                         "bytes": 0,
                         "state": "waiting" if b.held_since is not None else "queued",
                         "reason": ("TX Hold" if self.tx_hold else "channel busy") if b.held_since is not None else "",
+                        "held_sec": round(held, 1),
+                        "expires_in_sec": None if left is None else round(left, 1),
+                    }
+                )
+            for c in self._pending_control_tx:
+                held = (now - c.held_since) if c.held_since is not None else 0.0
+                waiting = c.held_since is not None
+                left = None
+                if waiting and self.busy_hold_timeout_sec > 0.0:
+                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                pending.append(
+                    {
+                        "kind": self._control_kind(c.frame),
+                        "seq": int(c.frame.seq),
+                        "gear": c.gear_id,
+                        "bytes": len(c.frame.payload),
+                        "state": "waiting" if waiting else "queued",
+                        "reason": ("TX Hold" if self.tx_hold else "channel busy") if waiting else "",
                         "held_sec": round(held, 1),
                         "expires_in_sec": None if left is None else round(left, 1),
                     }
@@ -1099,17 +1301,22 @@ class OpenHFLinkEngine:
         with self._lock:
             self._beacon_seq = (self._beacon_seq + 1) & 0xFF
             bseq = self._beacon_seq
+            use_narrow = bool(narrow_mode if narrow_mode is not None else self._beacon_cfg.get("narrow_mode", True))
+            ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
             self._pending_beacons_tx.append(
                 PendingBeacon(
                     grid=(grid if grid is not None else str(self._beacon_cfg.get("grid", ""))).strip(),
                     pwr_dbm=max(0, min(63, int(pwr_dbm if pwr_dbm is not None else self._beacon_cfg.get("pwr_dbm", 37)))),
                     caps=(int(caps) if caps is not None else int(self._beacon_cfg.get("caps", 0))) & 0xFF,
                     seq_num=bseq,
-                    narrow_mode=bool(narrow_mode if narrow_mode is not None else self._beacon_cfg.get("narrow_mode", True)),
+                    narrow_mode=use_narrow,
                     carrier_hz=float(carrier_hz if carrier_hz is not None else self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
+                    ctx_dial_hz=ctx_dial,
+                    ctx_ignore_busy=ctx_ignore,
+                    ctx_narrow=ctx_narrow,
                 )
             )
-        self._record_tx_item("queued", kind="BEACON", seq=bseq, gear="", size=0)
+        self._record_tx_item("queued", kind="BEACON", seq=bseq, gear="G0" if use_narrow else "G1", size=0)
         return bseq
 
     def get_heard(self, max_age_sec: float | None = None) -> list[dict[str, Any]]:
@@ -1135,7 +1342,7 @@ class OpenHFLinkEngine:
                 flags=make_flags(eot_id=True),
                 meta={"id": text or f"DE {self.local_addr.format()} OPEN-HF-2800"},
             )
-            self._pending_control_tx.append((frame, self.control_gear, self.session_carrier_hz))
+            self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=False)
 
     def _record_tx_quality(self, peer_evm: float | None, gear_id: str, peer: str) -> None:
         """Feed a peer's EVM report on our burst to the transmitter check; log and trace the first confirmation."""
@@ -1341,6 +1548,7 @@ class OpenHFLinkEngine:
         label: str = "FRAME",
         carrier_hz: float = USB_CARRIER_HZ,
         stream_id: int | None = None,
+        pre_tx_gate: Callable[[], bool] | None = None,
     ) -> bool:
         lbl = label.upper()
         tx_kind = lbl.lower()
@@ -1374,11 +1582,13 @@ class OpenHFLinkEngine:
             rv=rv,
             carrier_hz=carrier_hz,
         )
-        self.frames_tx += 1
-        self.bytes_tx_wire += len(wire_bytes)
-        if rv > 0:
-            self.harq_repairs_tx += 1
-        self.id_tracker.record_tx(included_explicit_id=explicit_id)
+        if self.tx_hold or self._stopping:
+            return False
+        if pre_tx_gate is not None and not pre_tx_gate():
+            return False
+        if self.tx_hold or self._stopping:
+            return False
+
         slot_s = f" @{carrier_hz:.0f}Hz" if abs(carrier_hz - USB_CARRIER_HZ) > 1.0 else ""
         self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv}{slot_s} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
         if self.logger is not None:
@@ -1401,9 +1611,15 @@ class OpenHFLinkEngine:
         finally:
             if self.on_ptt_change is not None:
                 self.on_ptt_change(False)
-        return True
+        was_aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+        self.frames_tx += 1
+        self.bytes_tx_wire += len(wire_bytes)
+        if rv > 0:
+            self.harq_repairs_tx += 1
+        self.id_tracker.record_tx(included_explicit_id=explicit_id)
+        return not was_aborted
 
-    def _transmit_beacon(self, bcn: PendingBeacon) -> bool:
+    def _transmit_beacon(self, bcn: PendingBeacon, pre_tx_gate: Callable[[], bool] | None = None) -> bool:
         bcn_gear = "G0" if bcn.narrow_mode else "G1"
         dec = self._check_tx_allowed(
             tx_kind="beacon",
@@ -1423,8 +1639,13 @@ class OpenHFLinkEngine:
             narrow_mode=bcn.narrow_mode,
             carrier_hz=bcn.carrier_hz,
         )
-        self.frames_tx += 1
-        self.id_tracker.record_tx(included_explicit_id=True)
+        if self.tx_hold or self._stopping:
+            return False
+        if pre_tx_gate is not None and not pre_tx_gate():
+            return False
+        if self.tx_hold or self._stopping:
+            return False
+
         mode_s = "G0/500Hz" if bcn.narrow_mode else "G1/Wide"
         self._trace(
             f"[TX] BEACON seq={bcn.seq_num} {mode_s} @{bcn.carrier_hz:.0f}Hz grid={bcn.grid or '-'} pwr={bcn.pwr_dbm}dBm ({tx_res.duration_sec:.2f}s)"
@@ -1449,7 +1670,10 @@ class OpenHFLinkEngine:
         finally:
             if self.on_ptt_change is not None:
                 self.on_ptt_change(False)
-        return True
+        was_aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+        self.frames_tx += 1
+        self.id_tracker.record_tx(included_explicit_id=True)
+        return not was_aborted
 
     def _compress_subframe(self, sf: SubframeState) -> tuple[bytes, int]:
         st = self._streams.get(sf.stream_id)
@@ -1725,27 +1949,34 @@ class OpenHFLinkEngine:
             if pkt is not None:
                 self._handle_rx_packet(pkt)
 
+            # Re-service queue after receive/decode so items that expired or became stale during RX never key.
+            self._service_tx_queue(time.monotonic(), self.is_tx_held())
+
+            # Operator TX Hold: nothing keys while it is on.
+            if self.tx_hold:
+                return
+
             # 2. Enforce § 97.119 periodic 10-minute ID timer (with backoff if regulatory-blocked)
             now = time.monotonic()
             with self._lock:
                 if (
                     self.id_tracker.id_due_periodic()
                     and now >= self._id_retry_after
-                    and not any(f.ftype == FrameType.ID_FRAME for f, _, _ in self._pending_control_tx)
+                    and not any(c.frame.ftype == FrameType.ID_FRAME for c in self._pending_control_tx)
                 ):
                     self.send_station_id()
 
-            # Operator TX Hold: nothing keys while it is on.
-            if self.tx_hold:
-                return
-
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
-            ctrl_item: tuple[L2Frame, str, float] | None = None
+            ctrl_item: PendingControl | None = None
             with self._lock:
-                if self._pending_control_tx:
-                    ctrl_item = self._pending_control_tx.pop(0)
+                for cand in self._pending_control_tx:
+                    if cand.session_bound or not self.is_tx_held():
+                        ctrl_item = cand
+                        break
             if ctrl_item is not None:
-                frm, g, c_hz = ctrl_item
+                frm = ctrl_item.frame
+                g = ctrl_item.gear_id
+                c_hz = ctrl_item.carrier_hz
                 is_id = frm.ftype in (
                     FrameType.ID_FRAME,
                     FrameType.DISCONNECT,
@@ -1753,6 +1984,24 @@ class OpenHFLinkEngine:
                     FrameType.CONN_ACK,
                     FrameType.CONN_BUSY,
                 )
+                ctrl_gate_passed = False
+                ctrl_held_or_gone = False
+
+                def _ctrl_gate() -> bool:
+                    nonlocal ctrl_gate_passed, ctrl_held_or_gone
+                    self._service_tx_queue(time.monotonic(), self.is_tx_held())
+                    with self._lock:
+                        if ctrl_item not in self._pending_control_tx:
+                            ctrl_held_or_gone = True
+                            return False
+                        if self._stopping or self.tx_hold or (not ctrl_item.session_bound and self.is_tx_held()):
+                            ctrl_held_or_gone = True
+                            return False
+                        self._pending_control_tx.remove(ctrl_item)
+                        self._tx_event_seq += 1
+                        ctrl_gate_passed = True
+                    return True
+
                 sent_ctrl = self._transmit_wire(
                     pack_l2_frame(frm),
                     gear_id=g,
@@ -1761,12 +2010,18 @@ class OpenHFLinkEngine:
                     explicit_id=is_id,
                     label=frm.ftype.name,
                     carrier_hz=c_hz,
+                    pre_tx_gate=_ctrl_gate,
                 )
-                if not sent_ctrl and frm.ftype == FrameType.ID_FRAME:
+                if not ctrl_gate_passed and not ctrl_held_or_gone:
+                    with self._lock:
+                        if ctrl_item in self._pending_control_tx:
+                            self._pending_control_tx.remove(ctrl_item)
+                            self._tx_event_seq += 1
+                if not sent_ctrl and frm.ftype == FrameType.ID_FRAME and not self.tx_hold:
                     # Avoid 20 Hz retry spam when CAT is offline and ID_FRAME is due
                     with self._lock:
                         self._id_retry_after = time.monotonic() + 5.0
-                if frm.ftype == FrameType.DISCONNECT:
+                if frm.ftype == FrameType.DISCONNECT and (ctrl_gate_passed or not ctrl_held_or_gone):
                     with self._lock:
                         if self.state == "DISCONNECTING":
                             self._reset_session_state()
@@ -1822,40 +2077,113 @@ class OpenHFLinkEngine:
             with self._lock:
                 if self._in_flight is None and self._pending_dgrams_tx:
                     if now >= self._pending_dgrams_tx[0].ready_at:
-                        dgram_item = self._pending_dgrams_tx.pop(0)
+                        dgram_item = self._pending_dgrams_tx[0]
             if dgram_item is not None:
                 kind = f"DGRAM/{self._port_name(dgram_item.frame.stream_id)}"
                 size = len(dgram_item.frame.payload)
-                held = (time.monotonic() - dgram_item.held_since) if dgram_item.held_since is not None else 0.0
-                self._record_tx_item("sending", kind=kind, seq=dgram_item.frame.seq, gear=dgram_item.gear_id, size=size, held_sec=held)
+                held = 0.0
+                dgram_started = False
+                dgram_deferred_or_gone = False
                 t0 = time.monotonic()
-                sent = self._transmit_wire(
-                    pack_l2_frame(dgram_item.frame),
-                    gear_id=dgram_item.gear_id,
-                    seq_num=dgram_item.frame.seq,
-                    rv=dgram_item.rv,
-                    explicit_id=True,
-                    label="DGRAM",
-                    carrier_hz=dgram_item.carrier_hz,
-                )
-                self._record_tx_item(
-                    "sent" if sent else "failed",
-                    kind=kind,
-                    seq=dgram_item.frame.seq,
-                    gear=dgram_item.gear_id,
-                    size=size,
-                    held_sec=held,
-                    dur_sec=time.monotonic() - t0,
-                    reason="" if sent else "TX not allowed (regulatory or aborted)",
-                )
+
+                def _dgram_gate() -> bool:
+                    nonlocal held, dgram_started, dgram_deferred_or_gone, t0
+                    self._service_tx_queue(time.monotonic(), self.is_tx_held())
+                    with self._lock:
+                        if dgram_item not in self._pending_dgrams_tx:
+                            dgram_deferred_or_gone = True
+                            return False
+                        if self._stopping or self.tx_hold or self.is_tx_held() or self._in_flight is not None:
+                            dgram_deferred_or_gone = True
+                            return False
+                        self._pending_dgrams_tx.remove(dgram_item)
+                        held = (time.monotonic() - dgram_item.held_since) if dgram_item.held_since is not None else 0.0
+                        self._active_tx_item = {
+                            "kind": kind,
+                            "seq": int(dgram_item.frame.seq),
+                            "gear": dgram_item.gear_id,
+                            "bytes": size,
+                            "state": "sending",
+                            "reason": "",
+                            "held_sec": round(held, 1),
+                            "expires_in_sec": None,
+                        }
+                        dgram_started = True
+                        t0 = time.monotonic()
+                    self._record_tx_item("sending", kind=kind, seq=dgram_item.frame.seq, gear=dgram_item.gear_id, size=size, held_sec=held)
+                    self._emit_status()
+                    return True
+
+                tx_exc: Exception | None = None
+                sent = False
+                try:
+                    sent = self._transmit_wire(
+                        pack_l2_frame(dgram_item.frame),
+                        gear_id=dgram_item.gear_id,
+                        seq_num=dgram_item.frame.seq,
+                        rv=dgram_item.rv,
+                        explicit_id=True,
+                        label="DGRAM",
+                        carrier_hz=dgram_item.carrier_hz,
+                        pre_tx_gate=_dgram_gate,
+                    )
+                except Exception as exc:
+                    tx_exc = exc
+                finally:
+                    with self._lock:
+                        self._active_tx_item = None
+
+                if dgram_started:
+                    aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+                    if tx_exc is not None:
+                        end_state = "failed"
+                        end_reason = f"TX error: {tx_exc}"
+                    elif sent and not aborted:
+                        end_state = "sent"
+                        end_reason = ""
+                    else:
+                        end_state = "canceled"
+                        end_reason = "aborted by TX Hold" if self.tx_hold else ("modem stopped" if self._stopping else "TX aborted")
+                    self._record_tx_item(
+                        end_state,
+                        kind=kind,
+                        seq=dgram_item.frame.seq,
+                        gear=dgram_item.gear_id,
+                        size=size,
+                        held_sec=held,
+                        dur_sec=time.monotonic() - t0,
+                        reason=end_reason,
+                    )
+                    self._emit_status()
+                elif not dgram_deferred_or_gone and not self.tx_hold and not self._stopping:
+                    removed_reg = False
+                    with self._lock:
+                        if dgram_item in self._pending_dgrams_tx:
+                            self._pending_dgrams_tx.remove(dgram_item)
+                            held = (time.monotonic() - dgram_item.held_since) if dgram_item.held_since is not None else 0.0
+                            removed_reg = True
+                    if removed_reg:
+                        self._record_tx_item(
+                            "failed",
+                            kind=kind,
+                            seq=dgram_item.frame.seq,
+                            gear=dgram_item.gear_id,
+                            size=size,
+                            held_sec=held,
+                            reason="TX not allowed (regulatory)" if tx_exc is None else f"TX error: {tx_exc}",
+                        )
+                        self._emit_status()
+                if tx_exc is not None:
+                    raise tx_exc
                 return
 
             # 4b. Drain queued or scheduled periodic L1 Header-Only Micro-Beacons (LBT-safe, IDLE-only for periodic)
             beacon_item: PendingBeacon | None = None
+            queued_beacon = False
             with self._lock:
-                queued_user_beacons = list(self._pending_beacons_tx)
                 if self._in_flight is None and self._pending_beacons_tx:
-                    beacon_item = self._pending_beacons_tx.pop(0)
+                    beacon_item = self._pending_beacons_tx[0]
+                    queued_beacon = True
                 elif (
                     self.state == "IDLE"
                     and self._in_flight is None
@@ -1875,15 +2203,99 @@ class OpenHFLinkEngine:
                         carrier_hz=float(self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
                     )
             if beacon_item is not None:
-                queued_beacon = any(b is beacon_item for b in queued_user_beacons)
-                if queued_beacon:
-                    self._record_tx_item("sending", kind="BEACON", seq=beacon_item.seq_num)
+                bcn_gear = "G0" if beacon_item.narrow_mode else "G1"
+                bcn_held = 0.0
+                bcn_started = False
+                bcn_deferred_or_gone = False
                 t0 = time.monotonic()
-                self._transmit_beacon(beacon_item)
+
+                def _bcn_gate() -> bool:
+                    nonlocal bcn_held, bcn_started, bcn_deferred_or_gone, t0
+                    self._service_tx_queue(time.monotonic(), self.is_tx_held())
+                    with self._lock:
+                        if queued_beacon:
+                            if beacon_item not in self._pending_beacons_tx:
+                                bcn_deferred_or_gone = True
+                                return False
+                            if self._stopping or self.tx_hold or self.is_tx_held() or self._in_flight is not None:
+                                bcn_deferred_or_gone = True
+                                return False
+                            self._pending_beacons_tx.remove(beacon_item)
+                            bcn_held = (time.monotonic() - beacon_item.held_since) if beacon_item.held_since is not None else 0.0
+                            self._active_tx_item = {
+                                "kind": "BEACON",
+                                "seq": int(beacon_item.seq_num),
+                                "gear": bcn_gear,
+                                "bytes": 0,
+                                "state": "sending",
+                                "reason": "",
+                                "held_sec": round(bcn_held, 1),
+                                "expires_in_sec": None,
+                            }
+                        else:
+                            if self._stopping or self.tx_hold or self.backend.is_rx_active() or self._in_flight is not None:
+                                bcn_deferred_or_gone = True
+                                return False
+                        bcn_started = True
+                        t0 = time.monotonic()
+                    if queued_beacon:
+                        self._record_tx_item("sending", kind="BEACON", seq=beacon_item.seq_num, gear=bcn_gear, size=0, held_sec=bcn_held)
+                        self._emit_status()
+                    return True
+
+                bcn_exc: Exception | None = None
+                sent_bcn = False
+                try:
+                    sent_bcn = self._transmit_beacon(beacon_item, pre_tx_gate=_bcn_gate)
+                except Exception as exc:
+                    bcn_exc = exc
+                finally:
+                    with self._lock:
+                        self._active_tx_item = None
+
                 if queued_beacon:
-                    self._record_tx_item(
-                        "sent", kind="BEACON", seq=beacon_item.seq_num, dur_sec=time.monotonic() - t0
-                    )
+                    if bcn_started:
+                        aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+                        if bcn_exc is not None:
+                            end_state = "failed"
+                            end_reason = f"TX error: {bcn_exc}"
+                        elif sent_bcn and not aborted:
+                            end_state = "sent"
+                            end_reason = ""
+                        else:
+                            end_state = "canceled"
+                            end_reason = "aborted by TX Hold" if self.tx_hold else ("modem stopped" if self._stopping else "TX aborted")
+                        self._record_tx_item(
+                            end_state,
+                            kind="BEACON",
+                            seq=beacon_item.seq_num,
+                            gear=bcn_gear,
+                            size=0,
+                            held_sec=bcn_held,
+                            dur_sec=time.monotonic() - t0,
+                            reason=end_reason,
+                        )
+                        self._emit_status()
+                    elif not bcn_deferred_or_gone and not self.tx_hold and not self._stopping:
+                        removed_bcn = False
+                        with self._lock:
+                            if beacon_item in self._pending_beacons_tx:
+                                self._pending_beacons_tx.remove(beacon_item)
+                                bcn_held = (time.monotonic() - beacon_item.held_since) if beacon_item.held_since is not None else 0.0
+                                removed_bcn = True
+                        if removed_bcn:
+                            self._record_tx_item(
+                                "failed",
+                                kind="BEACON",
+                                seq=beacon_item.seq_num,
+                                gear=bcn_gear,
+                                size=0,
+                                held_sec=bcn_held,
+                                reason="TX not allowed (regulatory)" if bcn_exc is None else f"TX error: {bcn_exc}",
+                            )
+                            self._emit_status()
+                if bcn_exc is not None:
+                    raise bcn_exc
                 return
 
             # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame
@@ -1988,7 +2400,9 @@ class OpenHFLinkEngine:
                 with self._lock:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         inf = self._in_flight
-                        if inf.frame.ftype == FrameType.CONNECT:
+                        if self.tx_hold or self._stopping:
+                            inf.attempts = max(0, inf.attempts - 1)
+                        elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE
                             self._reset_session_state()
                             self.state = "IDLE"
@@ -2080,8 +2494,8 @@ class OpenHFLinkEngine:
             flags=make_flags(narrow=use_narrow),
             meta=meta,
         )
-        with self._lock:
-            self._pending_control_tx.append((sack, ack_gear, float(carrier_hz)))
+        sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
+        self._queue_control_tx(sack, ack_gear, float(carrier_hz), session_bound=sess_bound)
 
     def _deliver_stream_subframe_locked(
         self,
@@ -2580,7 +2994,11 @@ class OpenHFLinkEngine:
                 self._rx_dgram_dedup[dedup_key] = now_mono
 
             # Stateless 1-shot ACK for FLAG_ACK_REQ datagrams (re-ACK even on Chase retry duplicate!)
-            if frame.is_ack_req and (addressed_to_us or (frame.dst.broadcast and self.auto_ack_anycast_dgrams)):
+            if (
+                frame.is_ack_req
+                and not self.tx_hold
+                and (addressed_to_us or (frame.dst.broadcast and self.auto_ack_anycast_dgrams))
+            ):
                 self._last_interrogation_mono = time.monotonic()
                 force_n = rx.header.narrow_mode or self.narrow_only or self.narrow_locked
                 if self.unattended:
@@ -2660,6 +3078,9 @@ class OpenHFLinkEngine:
             with self._lock:
                 if not self.accept_inbound_connects:
                     return
+                if self.tx_hold:
+                    self._trace(f"[TX-HOLD] Ignored inbound CONNECT from {frame.src.format()} while TX Hold is ON")
+                    return
                 rx_slot_hz = float(pkt.carrier_hz) if rx.header.narrow_mode else USB_CARRIER_HZ
                 # Issue #3: Never let a third station hijack an active CONNECTING / CONNECTED session!
                 # Send a rate-limited explicit CONN_BUSY so the caller returns to IDLE immediately
@@ -2706,7 +3127,7 @@ class OpenHFLinkEngine:
                                     "peer": self.peer_addr.format(),
                                 },
                             )
-                            self._pending_control_tx.append((busy_frame, busy_gear, rx_slot_hz))
+                            self._queue_control_tx(busy_frame, busy_gear, rx_slot_hz, session_bound=False)
                     return
 
                 # Bind connected narrow session to the slot where CONNECT arrived (#6); wide always uses 1500 Hz
@@ -2798,7 +3219,7 @@ class OpenHFLinkEngine:
                         "caps": list(self.capabilities),
                     },
                 )
-                self._pending_control_tx.append((reply, reply_gear, self.session_carrier_hz))
+                self._queue_control_tx(reply, reply_gear, self.session_carrier_hz, session_bound=True)
                 self._emit_state()
             return
 
