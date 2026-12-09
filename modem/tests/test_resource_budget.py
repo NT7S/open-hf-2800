@@ -659,10 +659,21 @@ def _write_gui_profile_toml(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _drain_stderr_lines(stream, out_lines: list[str]) -> None:
+def _drain_stderr_lines(
+    stream,
+    out_lines: list[str],
+    adapter_ready: threading.Event | None = None,
+    adapter_holder: list[str] | None = None,
+) -> None:
     try:
         for line in stream:
-            out_lines.append(line.rstrip("\r\n"))
+            clean = line.rstrip("\r\n")
+            out_lines.append(clean)
+            if "[ohf-gui] graphics adapter:" in clean:
+                if adapter_holder is not None:
+                    adapter_holder.append(clean)
+                if adapter_ready is not None:
+                    adapter_ready.set()
     except OSError:
         pass
 
@@ -673,6 +684,7 @@ def check_gui_resource_budgets(
     sample_sec: float,
     max_idle_cpu_pct: float,
     max_live_cpu_pct: float,
+    max_live_sw_cpu_pct: float,
     max_rss_mib: float,
     max_rss_growth_mib: float,
 ) -> tuple[ResourceMeasurement, ResourceMeasurement]:
@@ -690,6 +702,8 @@ def check_gui_resource_budgets(
 
         print(f"=== ohf-gui idle resource budget ({gui_exe.name}) ===", flush=True)
         idle_stderr: list[str] = []
+        idle_adapter_ev = threading.Event()
+        idle_adapter_lines: list[str] = []
         idle_proc = subprocess.Popen(
             [str(gui_exe), "--profile", idle_profile],
             cwd=gui_exe.parent,
@@ -701,9 +715,22 @@ def check_gui_resource_budgets(
             errors="replace",
         )
         assert idle_proc.stderr is not None
-        t_err = threading.Thread(target=_drain_stderr_lines, args=(idle_proc.stderr, idle_stderr), daemon=True)
+        t_err = threading.Thread(
+            target=_drain_stderr_lines,
+            args=(idle_proc.stderr, idle_stderr, idle_adapter_ev, idle_adapter_lines),
+            daemon=True,
+        )
         t_err.start()
         try:
+            # Wait for wgpu adapter initialization before starting steady-state warmup
+            # (software renderers like llvmpipe/WARP JIT-compile shaders during startup).
+            init_deadline = time.monotonic() + 15.0
+            while time.monotonic() < init_deadline and not idle_adapter_ev.is_set():
+                if idle_proc.poll() is not None:
+                    raise RuntimeError(
+                        f"ohf-gui exited early with code {idle_proc.returncode} (stderr={idle_stderr})"
+                    )
+                time.sleep(0.05)
             idle_meas = sample_process_resources(idle_proc, warmup_sec=warmup_sec, sample_sec=sample_sec)
         finally:
             terminate_process(idle_proc)
@@ -751,6 +778,8 @@ def check_gui_resource_budgets(
             flush=True,
         )
         live_stderr: list[str] = []
+        live_adapter_ev = threading.Event()
+        live_adapter_lines: list[str] = []
         live_proc = subprocess.Popen(
             [str(gui_exe), "--profile", live_profile],
             cwd=gui_exe.parent,
@@ -762,7 +791,11 @@ def check_gui_resource_budgets(
             errors="replace",
         )
         assert live_proc.stderr is not None
-        t_err2 = threading.Thread(target=_drain_stderr_lines, args=(live_proc.stderr, live_stderr), daemon=True)
+        t_err2 = threading.Thread(
+            target=_drain_stderr_lines,
+            args=(live_proc.stderr, live_stderr, live_adapter_ev, live_adapter_lines),
+            daemon=True,
+        )
         t_err2.start()
         try:
             conn_deadline = time.monotonic() + 15.0
@@ -771,7 +804,7 @@ def check_gui_resource_budgets(
                     raise RuntimeError(
                         f"ohf-gui exited early with code {live_proc.returncode} (stderr={live_stderr})"
                     )
-                if mock.api_connected.is_set() and mock.ohft_connected.is_set():
+                if mock.api_connected.is_set() and mock.ohft_connected.is_set() and live_adapter_ev.is_set():
                     break
                 time.sleep(0.05)
             if not (mock.api_connected.is_set() and mock.ohft_connected.is_set()):
@@ -790,10 +823,14 @@ def check_gui_resource_budgets(
         for line in live_stderr:
             if "[ohf-gui]" in line:
                 print(f"  {line}", flush=True)
+        is_software_gpu = any("software CPU" in line for line in live_adapter_lines)
+        effective_live_limit = max_live_sw_cpu_pct if is_software_gpu else max_live_cpu_pct
+        renderer_tag = "software-CPU" if is_software_gpu else "hardware-GPU"
         print(
-            f"ohf-gui LIVE-60Hz result: avg_cpu={live_meas.avg_cpu_pct:.1f}% (peak={live_meas.peak_cpu_pct:.1f}%, "
-            f"limit={max_live_cpu_pct:.0f}%), rss={live_meas.end_rss_mib:.1f} MiB "
-            f"(peak={live_meas.peak_rss_mib:.1f}, growth={live_meas.rss_growth_mib:.1f}, limit={max_rss_mib:.0f} MiB), "
+            f"ohf-gui LIVE-60Hz ({renderer_tag}) result: avg_cpu={live_meas.avg_cpu_pct:.1f}% "
+            f"(peak={live_meas.peak_cpu_pct:.1f}%, limit={effective_live_limit:.0f}%), "
+            f"rss={live_meas.end_rss_mib:.1f} MiB (peak={live_meas.peak_rss_mib:.1f}, "
+            f"growth={live_meas.rss_growth_mib:.1f}, limit={max_rss_mib:.0f} MiB), "
             f"ohft_frames_streamed={frames_during}",
             flush=True,
         )
@@ -801,9 +838,10 @@ def check_gui_resource_budgets(
             raise AssertionError(
                 f"Expected >= 100 live OHFT waterfall frames during sample window, got {frames_during}"
             )
-        if live_meas.avg_cpu_pct > max_live_cpu_pct:
+        if live_meas.avg_cpu_pct > effective_live_limit:
             raise AssertionError(
-                f"ohf-gui LIVE CPU regression: {live_meas.avg_cpu_pct:.1f}% > {max_live_cpu_pct:.1f}% limit"
+                f"ohf-gui LIVE ({renderer_tag}) CPU regression: "
+                f"{live_meas.avg_cpu_pct:.1f}% > {effective_live_limit:.1f}% limit"
             )
         if live_meas.peak_rss_mib > max_rss_mib:
             raise AssertionError(
@@ -833,12 +871,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--daemon-exe", default="", help="Path to standalone ohf-daemon binary (optional)")
     parser.add_argument("--gui-exe", default="", help="Path to ohf-gui binary (required for gui/all)")
-    parser.add_argument("--warmup-sec", type=float, default=2.5)
+    parser.add_argument("--warmup-sec", type=float, default=4.0)
     parser.add_argument("--sample-sec", type=float, default=5.0)
     parser.add_argument("--max-daemon-cpu", type=float, default=60.0)
     parser.add_argument("--max-daemon-rss-mib", type=float, default=512.0)
-    parser.add_argument("--max-gui-idle-cpu", type=float, default=25.0)
-    parser.add_argument("--max-gui-live-cpu", type=float, default=85.0)
+    parser.add_argument("--max-gui-idle-cpu", type=float, default=20.0)
+    parser.add_argument("--max-gui-live-cpu", type=float, default=50.0)
+    parser.add_argument("--max-gui-live-sw-cpu", type=float, default=120.0)
     parser.add_argument("--max-gui-rss-mib", type=float, default=600.0)
     parser.add_argument("--max-rss-growth-mib", type=float, default=80.0)
     args = parser.parse_args(argv)
@@ -872,6 +911,7 @@ def main(argv: list[str] | None = None) -> int:
             sample_sec=args.sample_sec,
             max_idle_cpu_pct=args.max_gui_idle_cpu,
             max_live_cpu_pct=args.max_gui_live_cpu,
+            max_live_sw_cpu_pct=args.max_gui_live_sw_cpu,
             max_rss_mib=args.max_gui_rss_mib,
             max_rss_growth_mib=args.max_rss_growth_mib,
         )

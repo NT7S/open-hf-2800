@@ -2193,9 +2193,10 @@ impl OhfGuiApp {
                         );
                         if gpu_sw {
                             ui.label(
-                                RichText::new(
-                                    "(software fallback — waterfall UI capped to 20 Hz to save CPU)",
-                                )
+                                RichText::new(format!(
+                                    "(software fallback — waterfall UI capped to {} Hz to save CPU)",
+                                    ohf_app::SOFTWARE_RENDERER_MAX_WAKE_FPS
+                                ))
                                 .size(10.0)
                                 .color(Color32::from_rgb(245, 200, 95)),
                             );
