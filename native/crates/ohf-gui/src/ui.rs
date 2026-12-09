@@ -32,6 +32,7 @@ pub struct OhfGuiApp {
     capture_step: usize,
     capture_wait_frames: usize,
     capture_requested: bool,
+    capture_shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     // Chat & Files form state
     connect_peer_input: String,
     was_connected: bool,
@@ -129,6 +130,7 @@ impl OhfGuiApp {
             capture_step: 0,
             capture_wait_frames: 4,
             capture_requested: false,
+            capture_shot: Arc::new(Mutex::new(None)),
             connect_peer_input: if is_capture { "W7AW".into() } else { String::new() },
             was_connected: is_capture,
             connect_gear: "G2".into(),
@@ -183,7 +185,7 @@ impl OhfGuiApp {
         app
     }
 
-    fn show_top_hud(&mut self, ctx: &egui::Context) {
+    fn show_top_hud(&mut self, ui: &mut egui::Ui) {
         let (
             conn_state,
             link_status,
@@ -209,7 +211,7 @@ impl OhfGuiApp {
             )
         };
 
-        egui::TopBottomPanel::top("top_hud").show(ctx, |ui| {
+        egui::Panel::top("top_hud").show(ui, |ui| {
             ui.add_space(2.0);
             // Row 1: Station identity, daemon state, CAT frequency & band presets
             ui.horizontal(|ui| {
@@ -1053,7 +1055,7 @@ impl OhfGuiApp {
                                 if let Some(p) = &t.path {
                                     let click_resp = ui.interact(
                                         card_resp.rect,
-                                        ui.id().with(("xfer_card", t.id)),
+                                        ui.scope_id().with(("xfer_card", t.id)),
                                         egui::Sense::click(),
                                     );
                                     if click_resp.double_clicked() {
@@ -1686,9 +1688,9 @@ impl OhfGuiApp {
                     ui.end_row();
 
                     ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
-                    let gain_resp = ui.add(egui::Slider::new(&mut cfg.tx_gain, 0.05..=1.00).step_by(0.01));
-                    if gain_resp.changed() || gain_resp.drag_stopped() {
-                        live_gain_update = Some((cfg.tx_gain, gain_resp.drag_stopped()));
+                    let (gain_resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cfg.tx_gain);
+                    if gain_changed || gain_resp.drag_stopped() {
+                        live_gain_update = Some((cfg.tx_gain, gain_force || gain_resp.drag_stopped()));
                     }
                     ui.end_row();
                 });
@@ -2011,10 +2013,10 @@ impl OhfGuiApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Live Digital TX Gain:").strong());
                     let mut cur_gain = self.ctrl.state.lock().unwrap().config.tx_gain;
-                    let resp = ui.add(egui::Slider::new(&mut cur_gain, 0.05..=1.00).step_by(0.01));
-                    if resp.changed() || resp.drag_stopped() {
+                    let (resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cur_gain);
+                    if gain_changed || resp.drag_stopped() {
                         self.ctrl.state.lock().unwrap().config.tx_gain = cur_gain;
-                        step4_gain_update = Some((cur_gain, resp.drag_stopped()));
+                        step4_gain_update = Some((cur_gain, gain_force || resp.drag_stopped()));
                     }
                     if ui
                         .small_button("Save Gain")
@@ -2156,12 +2158,14 @@ impl OhfGuiApp {
             ui.add_space(8.0);
 
             // STEP 5: Software Updates (GitHub Releases)
-            let (update_state, mut auto_upd, mut include_pre) = {
+            let (update_state, mut auto_upd, mut include_pre, gpu_info, gpu_sw) = {
                 let st = self.ctrl.state.lock().unwrap();
                 (
                     st.update_state.clone(),
                     st.config.auto_check_updates,
                     st.config.update_include_prereleases,
+                    st.gpu_adapter_info.clone(),
+                    st.gpu_is_software,
                 )
             };
             let install_kind = detect_install_kind();
@@ -2175,6 +2179,29 @@ impl OhfGuiApp {
                             .color(Color32::from_rgb(150, 175, 200)),
                     );
                 });
+                if let Some(gpu) = &gpu_info {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Graphics: {gpu}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(if gpu_sw {
+                                    Color32::from_rgb(245, 200, 95)
+                                } else {
+                                    Color32::from_rgb(130, 155, 180)
+                                }),
+                        );
+                        if gpu_sw {
+                            ui.label(
+                                RichText::new(
+                                    "(software fallback — waterfall UI capped to 20 Hz to save CPU)",
+                                )
+                                .size(10.0)
+                                .color(Color32::from_rgb(245, 200, 95)),
+                            );
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     let mut pref_changed = false;
                     pref_changed |= ui
@@ -2278,7 +2305,8 @@ impl OhfGuiApp {
 }
 
 impl eframe::App for OhfGuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         if self.ctrl.state.lock().unwrap().update_restart_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -2291,15 +2319,7 @@ impl eframe::App for OhfGuiApp {
                 (ActiveTab::Winlink, "03_winlink"),
                 (ActiveTab::Setup, "04_setup"),
             ];
-            let shot = ctx.input(|i| {
-                i.events.iter().find_map(|ev| {
-                    if let egui::Event::Screenshot { image, .. } = ev {
-                        Some(Arc::clone(image))
-                    } else {
-                        None
-                    }
-                })
-            });
+            let shot = self.capture_shot.lock().unwrap().take();
             if let Some(img) = shot {
                 if self.capture_step < STEPS.len() {
                     let name = STEPS[self.capture_step].1;
@@ -2307,7 +2327,7 @@ impl eframe::App for OhfGuiApp {
                     let w = img.width();
                     let h = img.height();
                     let mut rgb = Vec::with_capacity(w * h * 3);
-                    for px in &img.pixels {
+                    for px in img.pixels() {
                         rgb.push(px.r());
                         rgb.push(px.g());
                         rgb.push(px.b());
@@ -2330,8 +2350,13 @@ impl eframe::App for OhfGuiApp {
                     self.capture_wait_frames -= 1;
                 } else if !self.capture_requested {
                     self.capture_requested = true;
+                    let slot = Arc::clone(&self.capture_shot);
+                    let ctx_c = ctx.clone();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                        egui::UserData::default(),
+                        egui::ScreenshotCallback::new(move |img| {
+                            *slot.lock().unwrap() = Some(img);
+                            ctx_c.request_repaint();
+                        }),
                     ));
                 }
                 ctx.request_repaint();
@@ -2341,23 +2366,17 @@ impl eframe::App for OhfGuiApp {
         // Handle OS drag-and-drop files onto the window -> send via Stream #2!
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {
-            if let Some(p) = f.path {
-                self.ctrl.send_file(&p);
-                self.tab = ActiveTab::ChatFiles;
-            } else if let Some(bytes) = f.bytes {
-                let name = if f.name.is_empty() { "dropped.bin".into() } else { f.name };
-                self.ctrl.send_file_bytes(&name, &bytes, None);
-                self.tab = ActiveTab::ChatFiles;
-            }
+            self.ctrl.send_file(f.path());
+            self.tab = ActiveTab::ChatFiles;
         }
 
         // Visual drag-hover overlay when OS/WM sends hovered_files
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_file {
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
-                egui::Id::new("file_drop_overlay"),
+                egui::Id::unique("file_drop_overlay"),
             ));
             painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 24, 38, 185));
             painter.text(
@@ -2370,14 +2389,14 @@ impl eframe::App for OhfGuiApp {
         }
 
         // Top HUD
-        self.show_top_hud(ctx);
+        self.show_top_hud(ui);
 
         // Optional Daemon Diagnostics Log Drawer
         if self.show_logs_drawer {
-            egui::TopBottomPanel::bottom("logs_drawer")
+            egui::Panel::bottom("logs_drawer")
                 .resizable(true)
-                .default_height(130.0)
-                .show(ctx, |ui| {
+                .default_size(130.0)
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong("Daemon Log");
                         if ui.small_button("Close").clicked() {
@@ -2396,7 +2415,7 @@ impl eframe::App for OhfGuiApp {
         }
 
         // Central Panel: High-Refresh RF Deck + Workspace Tabs
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             // Notice banner if present
             let notice = self.ctrl.state.lock().unwrap().last_notice.clone();
             if let Some(msg) = notice {
@@ -2490,7 +2509,7 @@ impl eframe::App for OhfGuiApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         let cal_active = self.cal_hold_active
             || self
                 .ctrl
@@ -3180,11 +3199,11 @@ impl OhfGuiApp {
 
     /// Dock the TX queue panel at the bottom of `ui`; the caller lays out its columns in what remains.
     fn show_tx_queues_bottom(&mut self, ui: &mut egui::Ui, id_salt: &str) {
-        egui::TopBottomPanel::bottom(egui::Id::new(("txq_bottom", id_salt)))
+        egui::Panel::bottom(("txq_bottom", id_salt))
             .resizable(false)
             .show_separator_line(true)
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
-            .show_inside(ui, |ui| self.show_tx_queues_panel(ui, id_salt));
+            .show(ui, |ui| self.show_tx_queues_panel(ui, id_salt));
     }
 
     /// Pending TX queue and Sent TX list, shown in both Chat & Files and Rapid QSO.
@@ -3537,6 +3556,79 @@ mod cat_ui_tests {
         assert!(cat_problem_help(Some(&dummy)).contains("not your radio"));
     }
 
+    #[test]
+    fn tx_gain_stepping_rounds_and_clamps_cleanly() {
+        assert_eq!(step_tx_gain(0.80, 1), 0.81);
+        assert_eq!(step_tx_gain(0.80, -1), 0.79);
+        assert_eq!(step_tx_gain(0.05, -1), 0.05);
+        assert_eq!(step_tx_gain(1.00, 1), 1.00);
+        // Guard against binary floating-point drift over repeated 0.01 steps.
+        let mut g = 0.05f32;
+        for _ in 0..95 {
+            g = step_tx_gain(g, 1);
+        }
+        assert_eq!(g, 1.00);
+    }
+
+}
+
+/// Step Digital TX Gain in exact 0.01 increments clamped to `[0.05, 1.00]`.
+fn step_tx_gain(cur: f32, steps: i32) -> f32 {
+    let cents = ((cur * 100.0).round() as i32 + steps).clamp(5, 100);
+    cents as f32 / 100.0
+}
+
+/// Digital TX Gain slider that retains keyboard focus after mouse adjustment so
+/// Left/Right arrows (native `egui::Slider` step) and mouse scroll wheel (up/down)
+/// make exact `0.01` fine adjustments without scrolling the enclosing Setup view.
+/// Returns `(response, changed, force_immediate_send)`.
+fn tx_gain_slider(ui: &mut egui::Ui, gain: &mut f32) -> (egui::Response, bool, bool) {
+    let resp = ui
+        .add(egui::Slider::new(gain, 0.05..=1.00).step_by(0.01))
+        .on_hover_text("Drag, or use Left/Right arrows or mouse wheel for 0.01 fine steps");
+
+    // Keep keyboard focus on the slider after clicking or dragging it with the mouse.
+    if resp.dragged() || resp.drag_stopped() || resp.clicked() {
+        resp.request_focus();
+    }
+
+    let mut changed = resp.changed();
+    // Keyboard arrow steps and drag releases should send immediately; continuous drags throttle.
+    let mut force = changed && !resp.dragged();
+
+    // Mouse scroll wheel (up/down) steps by exact +/-0.01 per detent while hovered or focused,
+    // consuming vertical scroll so the Setup ScrollArea does not jump while tuning ALC.
+    if resp.hovered() || resp.has_focus() {
+        let mut wheel_steps: i32 = 0;
+        ui.input_mut(|i| {
+            i.events.retain(|ev| {
+                if let egui::Event::MouseWheel { delta, .. } = ev {
+                    if delta.y > 0.0 {
+                        wheel_steps += 1;
+                        return false;
+                    } else if delta.y < 0.0 {
+                        wheel_steps -= 1;
+                        return false;
+                    }
+                }
+                true
+            });
+            if wheel_steps != 0 {
+                i.smooth_scroll_delta.y = 0.0;
+            }
+        });
+        if wheel_steps != 0 {
+            let next = step_tx_gain(*gain, wheel_steps);
+            if (next - *gain).abs() > 1e-6 {
+                *gain = next;
+                changed = true;
+                force = true;
+            }
+            resp.request_focus();
+        }
+    }
+
+    (resp, changed, force)
 }
 
 /// `45s`, or `2m 05s` once it passes a minute.

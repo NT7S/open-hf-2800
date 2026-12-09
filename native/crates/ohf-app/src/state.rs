@@ -275,6 +275,8 @@ pub struct AppState {
     pub auto_cq: AutoCqStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
+    pub gpu_adapter_info: Option<String>,
+    pub gpu_is_software: bool,
     pub conn_epoch: u64,
     next_transfer_id: u64,
     next_chat_id: u64,
@@ -307,6 +309,8 @@ impl AppState {
             auto_cq: AutoCqStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
+            gpu_adapter_info: None,
+            gpu_is_software: false,
             conn_epoch: 1,
             next_transfer_id: 1,
             next_chat_id: 1,
@@ -1034,11 +1038,26 @@ impl AppController {
 
         let st_tel = Arc::clone(&self.state);
         let wake_tel = Arc::clone(&self.wake_ui);
+        let tel_pacer = Arc::new(Mutex::new(TelemetryWakePacer::new()));
         let on_telemetry = Arc::new(move |frame: TelemetryFrame| {
-            if let Ok(mut s) = st_tel.lock() {
+            let urgent = matches!(
+                frame,
+                TelemetryFrame::Constellation(_) | TelemetryFrame::WaterfallTag(_)
+            );
+            let (fps, is_sw) = if let Ok(mut s) = st_tel.lock() {
                 s.apply_telemetry(frame);
+                (s.config.waterfall_fps, s.gpu_is_software)
+            } else {
+                (60, false)
+            };
+            let should_wake = if let Ok(mut pacer) = tel_pacer.lock() {
+                pacer.should_wake(Instant::now(), fps, is_sw, urgent)
+            } else {
+                true
+            };
+            if should_wake {
+                wake_tel();
             }
-            wake_tel();
         });
 
         let st_dc = Arc::clone(&self.state);
@@ -2289,5 +2308,88 @@ fn migrate_saved_audio_devices(s: &mut AppState) {
     }
     if let Some(id) = migrate_audio_setting(&s.config.audio_out, &s.audio_outputs) {
         s.config.audio_out = id;
+    }
+}
+
+/// Cap software-rendered (`llvmpipe` / WARP) UI repaint wakeups so CPU rasterizers stay cool.
+pub const SOFTWARE_RENDERER_MAX_WAKE_FPS: u16 = 20;
+
+/// Compute the minimum interval between telemetry-triggered UI repaint requests.
+pub fn telemetry_wake_interval(waterfall_fps: u16, gpu_is_software: bool) -> Duration {
+    let mut target_fps = waterfall_fps.clamp(10, 240);
+    if gpu_is_software {
+        target_fps = target_fps.min(SOFTWARE_RENDERER_MAX_WAKE_FPS);
+    }
+    // Slight 0.9x headroom so jittery socket arrivals don't skip every other frame.
+    let nanos = (900_000_000u64) / u64::from(target_fps);
+    Duration::from_nanos(nanos)
+}
+
+/// Coalesces rapid back-to-back telemetry frames (e.g. `FftRow` + `AudioMeter` during TX,
+/// or socket burst reads) into at most one UI repaint per target frame interval.
+pub struct TelemetryWakePacer {
+    last_wake: Option<Instant>,
+}
+
+impl TelemetryWakePacer {
+    pub fn new() -> Self {
+        Self { last_wake: None }
+    }
+
+    pub fn should_wake(
+        &mut self,
+        now: Instant,
+        waterfall_fps: u16,
+        gpu_is_software: bool,
+        urgent: bool,
+    ) -> bool {
+        if urgent {
+            self.last_wake = Some(now);
+            return true;
+        }
+        let min_dt = telemetry_wake_interval(waterfall_fps, gpu_is_software);
+        let due = self
+            .last_wake
+            .map(|prev| now.saturating_duration_since(prev) >= min_dt)
+            .unwrap_or(true);
+        if due {
+            self.last_wake = Some(now);
+        }
+        due
+    }
+}
+
+impl Default for TelemetryWakePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wake_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_back_to_back_telemetry_frames() {
+        let mut p = TelemetryWakePacer::new();
+        let t0 = Instant::now();
+        assert!(p.should_wake(t0, 60, false, false));
+        // Back-to-back AudioMeter right after FftRow should coalesce into the same frame.
+        assert!(!p.should_wake(t0 + Duration::from_millis(1), 60, false, false));
+        // Urgent constellation/tag frame wakes immediately.
+        assert!(p.should_wake(t0 + Duration::from_millis(2), 60, false, true));
+        // Next frame due after ~15 ms at 60 Hz.
+        assert!(!p.should_wake(t0 + Duration::from_millis(10), 60, false, false));
+        assert!(p.should_wake(t0 + Duration::from_millis(18), 60, false, false));
+    }
+
+    #[test]
+    fn caps_software_renderer_wake_rate() {
+        let mut p = TelemetryWakePacer::new();
+        let t0 = Instant::now();
+        assert!(p.should_wake(t0, 60, true, false));
+        // Even if configured for 60 Hz, software renderer caps wakes at 20 Hz (~45 ms).
+        assert!(!p.should_wake(t0 + Duration::from_millis(20), 60, true, false));
+        assert!(p.should_wake(t0 + Duration::from_millis(50), 60, true, false));
     }
 }

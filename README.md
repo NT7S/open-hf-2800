@@ -70,11 +70,11 @@ ohf-daemon --list-audio
 *(For CLI-only installs without cloning: `pip install git+https://github.com/NT7S/open-hf-2800.git` inside a venv.)*
 
 ### 2. Build & Launch the Native Desktop GUI (`ohf-gui`)
-Requires the standard [Rust toolchain](https://rustup.rs/) (`cargo` 1.78+):
+Requires the standard [Rust toolchain](https://rustup.rs/) (`cargo` 1.95+):
 
 ```bash
 cd native
-cargo build --release -p ohf-gui
+cargo build --release --locked -p ohf-gui
 cd ..
 
 # Launch GUI (auto-discovers .venv/bin/ohf-daemon and opens the Setup Wizard on first run):

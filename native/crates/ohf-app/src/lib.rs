@@ -25,9 +25,9 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, pack_file_stream_payload, AppController, AppState, AutoCqStatus,
-    ChatMessage, ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, QsoFeedItem,
-    TransferDir,
+    dgram_state_from_link_status, pack_file_stream_payload, telemetry_wake_interval, AppController,
+    AppState, AutoCqStatus, ChatMessage, ChatTxStatus, ConnectionState, FileTransferItem,
+    HeardEntry, QsoFeedItem, TelemetryWakePacer, TransferDir, SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,

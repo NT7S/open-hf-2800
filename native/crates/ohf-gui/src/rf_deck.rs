@@ -273,7 +273,7 @@ fn show_spectrum_and_waterfall(
             .width(68.0)
             .selected_text(format!("{selected_fps} Hz"))
             .show_ui(ui, |ui| {
-                for &f in &[30u16, 60, 90, 120, 144] {
+                for &f in &[15u16, 20, 30, 60, 90, 120, 144] {
                     if ui.selectable_value(&mut selected_fps, f, format!("{f} Hz")).changed() {
                         ctrl.set_waterfall_fps(f);
                     }

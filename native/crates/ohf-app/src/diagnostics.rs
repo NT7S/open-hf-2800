@@ -193,6 +193,8 @@ pub fn export_diagnostics_bundle_to(
         "heard_count": state.heard.len(),
         "transfers_count": state.transfers.len(),
         "measured_waterfall_fps": state.waterfall.measured_fps,
+        "gpu_adapter": state.gpu_adapter_info,
+        "gpu_is_software": state.gpu_is_software,
     });
     let report_json = serde_json::to_vec_pretty(&report)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -287,12 +289,17 @@ pub fn format_plain_summary(
         .and_then(|s| s.dial_freq_hz)
         .map(|f| format!("{:.4} MHz", f / 1e6))
         .unwrap_or_else(|| "unknown".into());
+    let gpu = state
+        .gpu_adapter_info
+        .as_deref()
+        .unwrap_or("unknown");
     let mut s = format!(
-        "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nRig: {}\nBand/Power: {} (CAT: {})\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
+        "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nGraphics: {}\nRig: {}\nBand/Power: {} (CAT: {})\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
         state.config.callsign,
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        gpu,
         if input.rig_model.trim().is_empty() { "(specify)" } else { input.rig_model.trim() },
         if input.band_power.trim().is_empty() { "(specify)" } else { input.band_power.trim() },
         dial,

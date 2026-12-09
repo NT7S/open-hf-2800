@@ -8,7 +8,7 @@ description = "High-refresh-rate (60-144+ Hz) egui/wgpu desktop operator client 
 [dependencies]
 ohf-proto.workspace = true
 ohf-app.workspace = true
-eframe = { version = "0.31", features = ["wgpu"] }
+eframe = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 chrono.workspace = true
 
@@ -19,6 +19,5 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "a
 rfd = "0.15"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# eframe 0.31 disables wgpu default features (dropping dx12), leaving Windows
-# Vulkan-only unless dx12 is opted in explicitly (needed for native DX12 + WARP).
-wgpu = { version = "24", default-features = false, features = ["dx12"] }
+# Ensure DX12 is enabled on Windows for native DX12 + WARP adapter support.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
