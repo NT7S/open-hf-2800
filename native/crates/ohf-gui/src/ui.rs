@@ -754,12 +754,13 @@ impl OhfGuiApp {
                                         );
                                         ui.label(&m.text);
                                         if m.is_local {
-                                            if let Some(seq) = m.tx_seq {
-                                                let (state, reason, left) = tx_state_for_seq(link_status_for_chat.as_ref(), seq);
+                                            if let Some((state, reason, left, hover)) =
+                                                m.tx_badge(link_status_for_chat.as_ref())
+                                            {
                                                 let (txt, col) = tx_state_style(&state, &reason);
                                                 let cd = left.map(|s| format!(" ({s:.0}s)")).unwrap_or_default();
                                                 ui.label(RichText::new(format!("[{txt}{cd}]")).small().strong().color(col))
-                                                    .on_hover_text(format!("seq={seq}{}", if reason.is_empty() { String::new() } else { format!(" — {reason}") }));
+                                                    .on_hover_text(hover);
                                             }
                                         }
                                     });
@@ -769,13 +770,24 @@ impl OhfGuiApp {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    let can_stream_chat = daemon_connected && is_conn;
+                    let resp = ui.add_enabled(
+                        can_stream_chat,
                         egui::TextEdit::singleline(&mut self.chat_input)
                             .desired_width((chat_w - 70.0).max(120.0))
-                            .hint_text("Type UTF-8 / emoji message (URGENT Stream #1)..."),
+                            .hint_text(if can_stream_chat {
+                                "Type UTF-8 / emoji message (URGENT Stream #1)..."
+                            } else {
+                                "Connect to a peer above for Stream #1 chat (or use Send CQ / Rapid QSO)..."
+                            }),
                     );
-                    let send_now = ui.button("Send").clicked()
-                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    let send_now = ui
+                        .add_enabled(can_stream_chat, egui::Button::new("Send"))
+                        .on_disabled_hover_text(
+                            "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)",
+                        )
+                        .clicked()
+                        || (can_stream_chat && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if send_now && !self.chat_input.trim().is_empty() {
                         let msg = std::mem::take(&mut self.chat_input);
                         self.ctrl.send_chat(&msg);
@@ -2407,15 +2419,22 @@ impl OhfGuiApp {
                 None => (Vec::new(), Vec::new(), false, 30.0),
             }
         };
+        let sent_count = history.iter().filter(|h| h.state == "sent").count();
+        let dropped_count = history
+            .iter()
+            .filter(|h| matches!(h.state.as_str(), "expired" | "canceled" | "failed"))
+            .count();
+        let hist_summary = if dropped_count > 0 {
+            format!("Sent ({sent_count})   ·   Dropped/Failed ({dropped_count})")
+        } else {
+            format!("Sent ({sent_count})")
+        };
         egui::CollapsingHeader::new(
             RichText::new(format!(
-                "Pending TX ({}){}   ·   Sent TX log ({})",
+                "Pending TX ({}){}   ·   {}",
                 pending.len(),
                 if tx_hold { "   ⏸ TX HOLD" } else { "" },
-                history
-                    .iter()
-                    .filter(|h| matches!(h.state.as_str(), "sent" | "expired" | "canceled" | "failed"))
-                    .count()
+                hist_summary,
             ))
             .strong(),
         )
@@ -2425,8 +2444,8 @@ impl OhfGuiApp {
             ui.columns(2, |cols| {
                 cols[0].horizontal(|ui| {
                     ui.label(RichText::new("Pending TX").strong());
-                    if !pending.is_empty() && ui.small_button("Cancel All").clicked() {
-                        self.ctrl.cancel_pending_tx(None);
+                    if pending.iter().any(|p| p.state != "sending") && ui.small_button("Cancel All").clicked() {
+                        self.ctrl.cancel_pending_tx(None, None);
                     }
                     if timeout <= 0.0 {
                         ui.label(RichText::new("no expiry (opt-in)").small().color(Color32::from_rgb(255, 170, 80)));
@@ -2449,13 +2468,13 @@ impl OhfGuiApp {
                             RichText::new(format!("{} seq={} {} {} B{}", item.kind, item.seq, item.gear, item.bytes, cd))
                                 .monospace(),
                         );
-                        if ui.small_button("Cancel").clicked() {
-                            self.ctrl.cancel_pending_tx(Some(item.seq));
+                        if item.state != "sending" && ui.small_button("Cancel").clicked() {
+                            self.ctrl.cancel_pending_tx(Some(item.seq), Some(item.kind.clone()));
                         }
                     });
                 }
 
-                cols[1].label(RichText::new("Sent TX log").strong());
+                cols[1].label(RichText::new("Recent TX log").strong());
                 egui::ScrollArea::vertical()
                     .id_salt(("tx_history", id_salt))
                     .max_height(140.0)
@@ -2595,19 +2614,4 @@ fn tx_state_style(state: &str, reason: &str) -> (String, Color32) {
         "failed" => ("⚠ Failed".into(), Color32::from_rgb(255, 100, 100)),
         other => (other.to_string(), Color32::GRAY),
     }
-}
-
-/// Current TX state of a locally sent datagram: pending entry first, then the latest history entry.
-fn tx_state_for_seq(ls: Option<&ohf_proto::LinkStatus>, seq: u16) -> (String, String, Option<f64>) {
-    let Some(ls) = ls else {
-        return ("queued".into(), String::new(), None);
-    };
-    if let Some(p) = ls.tx_pending.iter().find(|p| p.seq == seq && p.kind.starts_with("DGRAM")) {
-        return (p.state.clone(), p.reason.clone(), p.expires_in_sec);
-    }
-    if let Some(h) = ls.tx_history.iter().rev().find(|h| h.seq == seq && h.kind.starts_with("DGRAM")) {
-        return (h.state.clone(), h.reason.clone(), None);
-    }
-    // Not queued and no record: the modem has not reported it yet.
-    ("queued".into(), String::new(), None)
 }
