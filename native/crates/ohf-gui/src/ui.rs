@@ -572,10 +572,11 @@ impl OhfGuiApp {
                 });
             if !is_conn {
                 if ui.button("Connect").clicked() && !self.connect_peer_input.trim().is_empty() {
+                    let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
                     self.ctrl.connect_peer(
                         self.connect_peer_input.clone(),
                         Some(self.connect_gear.clone()),
-                        Some(active_slot),
+                        Some(tx_carrier),
                     );
                 }
             } else if ui.button("Disconnect").clicked() {
@@ -589,12 +590,13 @@ impl OhfGuiApp {
                     .hint_text("CQ message..."),
             );
             if ui.button("Send CQ").clicked() {
+                let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
                 self.ctrl.send_dgram(
                     "CQ",
                     &self.cq_input,
                     StreamId::RawCq as u8,
                     Some(self.connect_gear.clone()),
-                    Some(active_slot),
+                    Some(tx_carrier),
                 );
             }
 
@@ -628,11 +630,12 @@ impl OhfGuiApp {
                 })
                 .clicked()
             {
+                let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
                 self.ctrl.start_auto_cq(
                     self.cq_input.clone(),
                     StreamId::RawCq as u8,
                     self.connect_gear.clone(),
-                    active_slot,
+                    tx_carrier,
                     self.auto_cq_interval_sec,
                     self.auto_cq_timeout_min,
                     self.auto_cq_stop_on_reply,
@@ -1306,18 +1309,31 @@ impl OhfGuiApp {
     }
 
     fn show_setup_tab(&mut self, ui: &mut egui::Ui) {
-        let (audio_in_list, audio_out_list, serial_list, tx_check, first_run, is_connected, dial_hz) = {
+        let (
+            audio_in_list,
+            audio_out_list,
+            serial_list,
+            devices_probing,
+            device_probe_error,
+            tx_check,
+            first_run,
+            conn_state,
+            dial_hz,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.audio_inputs.clone(),
                 st.audio_outputs.clone(),
                 st.serial_ports.clone(),
+                st.devices_probing,
+                st.device_probe_error.clone(),
                 st.link_status.as_ref().map(|s| s.tx_check.clone()),
                 !st.config.first_run_complete,
-                matches!(st.conn_state, ConnectionState::Connected { .. }),
+                st.conn_state.clone(),
                 st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
             )
         };
+        let is_connected = matches!(conn_state, ConnectionState::Connected { .. });
 
         if first_run {
             egui::Frame::group(ui.style())
@@ -1392,8 +1408,30 @@ impl OhfGuiApp {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("2. USB-DATA Audio Interfaces").strong());
-                    if ui.small_button("Refresh Devices").clicked() {
+                    if ui
+                        .add_enabled(!devices_probing, egui::Button::new("Refresh Devices").small())
+                        .clicked()
+                    {
                         refresh_clicked = true;
+                    }
+                    if devices_probing {
+                        ui.label(
+                            RichText::new("Probing audio & serial devices...")
+                                .size(11.0)
+                                .color(Color32::from_rgb(155, 200, 235)),
+                        );
+                    } else if let Some(err) = &device_probe_error {
+                        ui.label(
+                            RichText::new(err)
+                                .size(11.0)
+                                .color(Color32::from_rgb(255, 145, 130)),
+                        );
+                    } else if audio_in_list.is_empty() && audio_out_list.is_empty() {
+                        ui.label(
+                            RichText::new("No devices detected — click Refresh Devices or type a name substring")
+                                .size(11.0)
+                                .color(Color32::from_rgb(245, 200, 100)),
+                        );
                     }
                 });
                 egui::Grid::new("setup_step2").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1401,17 +1439,17 @@ impl OhfGuiApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut cfg.audio_in)
-                                .desired_width(180.0)
-                                .hint_text("Default or substring/index"),
+                                .desired_width(210.0)
+                                .hint_text("Default or device name substring"),
                         );
                         if !audio_in_list.is_empty() {
                             egui::ComboBox::from_id_salt("ain_pick")
-                                .width(180.0)
+                                .width(200.0)
                                 .selected_text("Pick input...")
                                 .show_ui(ui, |ui| {
                                     for d in &audio_in_list {
                                         if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_in = d.id.clone();
+                                            cfg.audio_in = pick_stable_audio_device_value(&audio_in_list, d);
                                         }
                                     }
                                 });
@@ -1423,17 +1461,17 @@ impl OhfGuiApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut cfg.audio_out)
-                                .desired_width(180.0)
-                                .hint_text("Default or substring/index"),
+                                .desired_width(210.0)
+                                .hint_text("Default or device name substring"),
                         );
                         if !audio_out_list.is_empty() {
                             egui::ComboBox::from_id_salt("aout_pick")
-                                .width(180.0)
+                                .width(200.0)
                                 .selected_text("Pick output...")
                                 .show_ui(ui, |ui| {
                                     for d in &audio_out_list {
                                         if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_out = d.id.clone();
+                                            cfg.audio_out = pick_stable_audio_device_value(&audio_out_list, d);
                                         }
                                     }
                                 });
@@ -1455,6 +1493,7 @@ impl OhfGuiApp {
                 egui::Grid::new("setup_step3").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("PTT Driver:");
                     egui::ComboBox::from_id_salt("ptt_kind")
+                        .width(230.0)
                         .selected_text(cfg.ptt_kind.label())
                         .show_ui(ui, |ui| {
                             for k in [
@@ -1462,6 +1501,7 @@ impl OhfGuiApp {
                                 PttKind::Flrig,
                                 PttKind::Rigctld,
                                 PttKind::Civ,
+                                PttKind::Kenwood,
                                 PttKind::Rts,
                                 PttKind::Dtr,
                             ] {
@@ -1484,6 +1524,13 @@ impl OhfGuiApp {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
                                 ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                                if cfg!(windows) {
+                                    ui.label(
+                                        RichText::new("(rigctld.exe is bundled in hamlib\\)")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(145, 170, 195)),
+                                    );
+                                }
                             });
                             ui.end_row();
                         }
@@ -1507,6 +1554,71 @@ impl OhfGuiApp {
                                 }
                                 ui.add(egui::DragValue::new(&mut cfg.civ_baud));
                                 ui.add(egui::TextEdit::singleline(&mut cfg.civ_addr).desired_width(54.0));
+                            });
+                            ui.end_row();
+                        }
+                        PttKind::Kenwood => {
+                            ui.label("CAT Port / Baud:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.kenwood_port)
+                                        .desired_width(130.0)
+                                        .hint_text(if cfg!(windows) { "COM5" } else { "/dev/ttyUSB0" }),
+                                );
+                                if !serial_list.is_empty() {
+                                    egui::ComboBox::from_id_salt("kw_cat_pick")
+                                        .selected_text("Detected...")
+                                        .show_ui(ui, |ui| {
+                                            for p in &serial_list {
+                                                if ui
+                                                    .selectable_label(false, format!("{} ({})", p.port, p.description))
+                                                    .clicked()
+                                                {
+                                                    cfg.kenwood_port = p.port.clone();
+                                                }
+                                            }
+                                        });
+                                }
+                                ui.add(egui::DragValue::new(&mut cfg.kenwood_baud));
+                            });
+                            ui.end_row();
+
+                            ui.label("PTT Method / Separate Port:");
+                            ui.horizontal(|ui| {
+                                let mode_lbl = match cfg.kenwood_ptt_mode.as_str() {
+                                    "rts" => "Serial RTS",
+                                    "dtr" => "Serial DTR",
+                                    _ => "CAT (TX;/RX;)",
+                                };
+                                egui::ComboBox::from_id_salt("kw_ptt_mode")
+                                    .width(120.0)
+                                    .selected_text(mode_lbl)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut cfg.kenwood_ptt_mode, "cat".into(), "CAT (TX;/RX;)");
+                                        ui.selectable_value(&mut cfg.kenwood_ptt_mode, "rts".into(), "Serial RTS");
+                                        ui.selectable_value(&mut cfg.kenwood_ptt_mode, "dtr".into(), "Serial DTR");
+                                    });
+                                if cfg.kenwood_ptt_mode == "rts" || cfg.kenwood_ptt_mode == "dtr" {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut cfg.kenwood_ptt_port)
+                                            .desired_width(130.0)
+                                            .hint_text("Same as CAT, or COMx"),
+                                    );
+                                    if !serial_list.is_empty() {
+                                        egui::ComboBox::from_id_salt("kw_ptt_pick")
+                                            .selected_text("Detected...")
+                                            .show_ui(ui, |ui| {
+                                                for p in &serial_list {
+                                                    if ui
+                                                        .selectable_label(false, format!("{} ({})", p.port, p.description))
+                                                        .clicked()
+                                                    {
+                                                        cfg.kenwood_ptt_port = p.port.clone();
+                                                    }
+                                                }
+                                            });
+                                    }
+                                }
                             });
                             ui.end_row();
                         }
@@ -1559,24 +1671,42 @@ impl OhfGuiApp {
                 if ui.button("Save Only").clicked() {
                     self.ctrl.save_config();
                 }
-                if is_connected {
-                    if let Some(f) = dial_hz {
+                match &conn_state {
+                    ConnectionState::Connected { .. } => {
+                        if let Some(f) = dial_hz {
+                            ui.label(
+                                RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
+                                    .monospace()
+                                    .color(Color32::from_rgb(125, 240, 170)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Modem live")
+                                    .color(Color32::from_rgb(125, 240, 170)),
+                            );
+                        }
+                    }
+                    ConnectionState::Connecting => {
                         ui.label(
-                            RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
-                                .monospace()
-                                .color(Color32::from_rgb(125, 240, 170)),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("Modem live")
-                                .color(Color32::from_rgb(125, 240, 170)),
+                            RichText::new("Starting modem...")
+                                .color(Color32::from_rgb(245, 210, 110)),
                         );
                     }
-                } else {
-                    ui.label(
-                        RichText::new("Click Save & Start Modem to apply settings before testing PTT")
-                            .color(Color32::from_rgb(245, 200, 100)),
-                    );
+                    ConnectionState::Error(msg) => {
+                        ui.label(
+                            RichText::new(format!("Start failed: {msg}"))
+                                .color(Color32::from_rgb(255, 130, 120)),
+                        );
+                        if ui.small_button("Show Logs").clicked() {
+                            self.show_logs_drawer = true;
+                        }
+                    }
+                    ConnectionState::Disconnected => {
+                        ui.label(
+                            RichText::new("Click Save & Start Modem to apply settings before testing PTT")
+                                .color(Color32::from_rgb(245, 200, 100)),
+                        );
+                    }
                 }
             });
 
@@ -2593,6 +2723,29 @@ impl OhfGuiApp {
                 }
             });
         self.show_update_modal = open && !close_clicked;
+    }
+}
+
+fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
+    match gear.trim().to_ascii_uppercase().as_str() {
+        "G0" | "N1" | "N2" | "N3" => active_slot,
+        _ => USB_CARRIER_HZ,
+    }
+}
+
+fn pick_stable_audio_device_value(
+    list: &[ohf_proto::AudioDeviceInfo],
+    chosen: &ohf_proto::AudioDeviceInfo,
+) -> String {
+    let name = chosen.name.trim();
+    if name.is_empty() {
+        return chosen.id.clone();
+    }
+    let count = list.iter().filter(|d| d.name.trim() == name).count();
+    if count == 1 {
+        name.to_owned()
+    } else {
+        chosen.id.clone()
     }
 }
 

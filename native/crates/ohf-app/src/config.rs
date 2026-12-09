@@ -24,6 +24,7 @@ pub enum PttKind {
     Flrig,
     Rigctld,
     Civ,
+    Kenwood,
     Rts,
     Dtr,
 }
@@ -35,6 +36,7 @@ impl PttKind {
             Self::Flrig => "flrig",
             Self::Rigctld => "rigctld",
             Self::Civ => "civ",
+            Self::Kenwood => "kenwood",
             Self::Rts => "rts",
             Self::Dtr => "dtr",
         }
@@ -46,6 +48,7 @@ impl PttKind {
             Self::Flrig => "FLRIG (XML-RPC)",
             Self::Rigctld => "Hamlib rigctld",
             Self::Civ => "Icom CI-V Serial",
+            Self::Kenwood => "Kenwood / Flex / Elecraft CAT",
             Self::Rts => "Serial RTS",
             Self::Dtr => "Serial DTR",
         }
@@ -106,6 +109,10 @@ pub struct ClientConfig {
     pub civ_port: String,
     pub civ_baud: u32,
     pub civ_addr: String,
+    pub kenwood_port: String,
+    pub kenwood_baud: u32,
+    pub kenwood_ptt_mode: String,
+    pub kenwood_ptt_port: String,
     pub manual_freq_hz: f64,
 
     // Mode & protocol
@@ -184,9 +191,13 @@ impl Default for ClientConfig {
             rigctld_host: "127.0.0.1".into(),
             rigctld_port: 4532,
             serial_port: "/dev/ttyUSB0".into(),
-            civ_port: "/dev/ttyUSB0".into(),
+            civ_port: if cfg!(windows) { "COM3".into() } else { "/dev/ttyUSB0".into() },
             civ_baud: 19200,
             civ_addr: "0x94".into(),
+            kenwood_port: if cfg!(windows) { "COM3".into() } else { "/dev/ttyUSB0".into() },
+            kenwood_baud: 38400,
+            kenwood_ptt_mode: "cat".into(),
+            kenwood_ptt_port: String::new(),
             manual_freq_hz: 14_115_000.0,
             initial_gear: "G2".into(),
             max_gear: "G7".into(),

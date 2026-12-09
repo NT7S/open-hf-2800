@@ -18,8 +18,9 @@ for _p in (REPO_ROOT / "sim", REPO_ROOT / "bench", REPO_ROOT / "modem"):
         sys.path.insert(0, str(_p))
 
 from open_hf_l2.api_server import L2ApiClient, L2ApiServer
+from open_hf_l2.cli import build_daemon_parser
 from open_hf_l2.link_engine import OpenHFLinkEngine
-from open_hf_l2.rig_io import SimHFChannelHub, SimRigBackend
+from open_hf_l2.rig_io import SimHFChannelHub, SimRigBackend, parse_kenwood_fa_response
 from open_hf_l2.telemetry_stream import (
     FLAG_PTT,
     MSG_AUDIO_METER,
@@ -180,6 +181,48 @@ def test_tx_audio_telemetry_is_paced_and_reports_rms_and_peak() -> None:
         tel.stop()
 
 
+def test_wide_gear_datagram_clamps_carrier_to_1500_hz() -> None:
+    hub = SimHFChannelHub()
+    rig = hub.register("NT7S")
+    eng = OpenHFLinkEngine("NT7S", rig)
+    # Wide gear G2 with an off-center narrow slot must clamp to 1500 Hz (#16)
+    eng.send_datagram("CQ", b"CQ CQ NT7S", gear_id="G2", carrier_hz=600.0)
+    assert len(eng._pending_dgrams_tx) == 1
+    assert eng._pending_dgrams_tx[0].carrier_hz == 1500.0
+
+    # Narrow gear N2 preserves its 600 Hz narrow slot
+    eng.send_datagram("CQ", b"CQ CQ NT7S", gear_id="N2", carrier_hz=600.0)
+    assert len(eng._pending_dgrams_tx) == 2
+    assert eng._pending_dgrams_tx[1].carrier_hz == 600.0
+
+
+def test_kenwood_cat_fa_parser_and_cli_flags() -> None:
+    assert parse_kenwood_fa_response("FA00014115000;") == 14_115_000.0
+    assert parse_kenwood_fa_response("IF00014115000;FA00007088000;") == 7_088_000.0
+    assert parse_kenwood_fa_response("FA00000000000;") is None
+    assert parse_kenwood_fa_response("?;") is None
+
+    args = build_daemon_parser().parse_args(
+        [
+            "--ptt",
+            "kenwood",
+            "--kenwood-port",
+            "COM5",
+            "--kenwood-baud",
+            "38400",
+            "--kenwood-ptt-mode",
+            "rts",
+            "--kenwood-ptt-port",
+            "COM6",
+        ]
+    )
+    assert args.ptt == "kenwood"
+    assert args.kenwood_port == "COM5"
+    assert args.kenwood_baud == 38400
+    assert args.kenwood_ptt_mode == "rts"
+    assert args.kenwood_ptt_port == "COM6"
+
+
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
     print("[PASS] Override BUSY broadcasts LINK_STATUS")
@@ -187,4 +230,8 @@ if __name__ == "__main__":
     print("[PASS] CAT frequency changes push LINK_STATUS while idle")
     test_tx_audio_telemetry_is_paced_and_reports_rms_and_peak()
     print("[PASS] TX audio telemetry is paced in real time and reports RMS + peak")
+    test_wide_gear_datagram_clamps_carrier_to_1500_hz()
+    print("[PASS] Wide gears clamp carrier_hz to 1500 Hz while narrow gears keep slots (#16)")
+    test_kenwood_cat_fa_parser_and_cli_flags()
+    print("[PASS] Kenwood/Flex CAT FA; parser and split-PTT CLI flags (#17)")
     print("\nALL GUI TELEMETRY & CAT REGRESSION TESTS PASSED!")

@@ -1473,6 +1473,116 @@ class CivPtt(BasePttDriver):
                 self._ser = None
 
 
+def parse_kenwood_fa_response(text: str) -> float | None:
+    """Parse a Kenwood/Flex/Elecraft `FA00014115000;` response and return frequency in Hz."""
+    idx = text.rfind("FA")
+    while idx >= 0:
+        end = text.find(";", idx + 2)
+        if end > idx + 2:
+            digits = text[idx + 2 : end].strip()
+            if digits.isdigit():
+                val = float(int(digits))
+                if val > 0.0:
+                    return val
+        idx = text.rfind("FA", 0, idx)
+    return None
+
+
+class KenwoodCatPtt(BasePttDriver):
+    """Direct Kenwood / Flex SmartSDR / Elecraft serial CAT driver (`FA;`, `TX;`, `RX;`).
+
+    Optionally supports a separate serial port or RTS/DTR line for hardware PTT
+    (e.g., Flex SmartSDR CAT on one virtual COM port + RTS PTT on another).
+    """
+
+    def __init__(
+        self,
+        port: str,
+        baud: int = 38400,
+        ptt_mode: str = "cat",
+        ptt_port: str = "",
+    ) -> None:
+        try:
+            import serial  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("Kenwood/Flex CAT requires `pyserial` (`pip install pyserial`).") from exc
+        self.port = port
+        self.baud = int(baud)
+        self.ptt_mode = (ptt_mode or "cat").strip().lower()
+        if self.ptt_mode not in ("cat", "rts", "dtr"):
+            raise ValueError(f"Kenwood PTT mode must be 'cat', 'rts', or 'dtr', got {ptt_mode!r}")
+        self.ptt_port = ptt_port.strip()
+        self._ser = _open_serial_lines_low(serial, port, self.baud, timeout=0.08)
+        self._ptt_ser: Any = None
+        if self.ptt_mode in ("rts", "dtr") and self.ptt_port and self.ptt_port != self.port:
+            self._ptt_ser = _open_serial_lines_low(serial, self.ptt_port, 9600, timeout=0.05)
+
+    def _ptt_target_ser(self) -> Any:
+        return self._ptt_ser if self._ptt_ser is not None else self._ser
+
+    def set_ptt(self, on: bool) -> bool:
+        if self.ptt_mode == "rts":
+            self._ptt_target_ser().rts = bool(on)
+            return True
+        if self.ptt_mode == "dtr":
+            self._ptt_target_ser().dtr = bool(on)
+            return True
+        cmd = b"TX;" if on else b"RX;"
+        attempts = 1 if on else 2
+        for _ in range(attempts):
+            try:
+                self._ser.write(cmd)
+                self._ser.flush()
+                if on:
+                    return True
+                time.sleep(0.02)
+            except Exception:
+                if on:
+                    return False
+        return True
+
+    def get_dial_freq_hz(self) -> float | None:
+        """Query VFO-A dial frequency in Hz via Kenwood/Flex/Elecraft `FA;`."""
+        try:
+            self._ser.reset_input_buffer()
+            self._ser.write(b"FA;")
+            self._ser.flush()
+            deadline = time.monotonic() + 0.25
+            buf = bytearray()
+            while time.monotonic() < deadline:
+                chunk = self._ser.read(64)
+                if chunk:
+                    buf.extend(chunk)
+                    text = buf.decode("ascii", errors="ignore")
+                    hz = parse_kenwood_fa_response(text)
+                    if hz is not None:
+                        return hz
+        except Exception:
+            return None
+        return None
+
+    def close(self) -> None:
+        try:
+            self.set_ptt(False)
+        finally:
+            if self._ptt_ser is not None:
+                try:
+                    self._ptt_ser.rts = False
+                    self._ptt_ser.dtr = False
+                    self._ptt_ser.close()
+                except Exception:
+                    pass
+                self._ptt_ser = None
+            if self._ser is not None:
+                try:
+                    self._ser.rts = False
+                    self._ser.dtr = False
+                    self._ser.close()
+                except Exception:
+                    pass
+                self._ser = None
+
+
 # ---------------------------------------------------------------------------
 # 4. Cross-Platform Live Audio Backend (PortAudio via `python-sounddevice`)
 # ---------------------------------------------------------------------------
