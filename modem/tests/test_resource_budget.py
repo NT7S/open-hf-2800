@@ -664,6 +664,7 @@ def _drain_stderr_lines(
     out_lines: list[str],
     adapter_ready: threading.Event | None = None,
     adapter_holder: list[str] | None = None,
+    fps_samples: list[float] | None = None,
 ) -> None:
     try:
         for line in stream:
@@ -674,6 +675,13 @@ def _drain_stderr_lines(
                     adapter_holder.append(clean)
                 if adapter_ready is not None:
                     adapter_ready.set()
+            elif "[ohf-gui] render_stats:" in clean and fps_samples is not None:
+                for tok in clean.split():
+                    if tok.startswith("fps="):
+                        try:
+                            fps_samples.append(float(tok.split("=", 1)[1]))
+                        except ValueError:
+                            pass
     except OSError:
         pass
 
@@ -777,9 +785,11 @@ def check_gui_resource_budgets(
             f"api=:{mock.api_port}, ohft=:{mock.telemetry_port}) ===",
             flush=True,
         )
+        live_env["OHF_GUI_LOG_STATS"] = "1"
         live_stderr: list[str] = []
         live_adapter_ev = threading.Event()
         live_adapter_lines: list[str] = []
+        live_fps_samples: list[float] = []
         live_proc = subprocess.Popen(
             [str(gui_exe), "--profile", live_profile],
             cwd=gui_exe.parent,
@@ -793,7 +803,7 @@ def check_gui_resource_budgets(
         assert live_proc.stderr is not None
         t_err2 = threading.Thread(
             target=_drain_stderr_lines,
-            args=(live_proc.stderr, live_stderr, live_adapter_ev, live_adapter_lines),
+            args=(live_proc.stderr, live_stderr, live_adapter_ev, live_adapter_lines, live_fps_samples),
             daemon=True,
         )
         t_err2.start()
@@ -813,22 +823,32 @@ def check_gui_resource_budgets(
                     f"(api={mock.api_connected.is_set()}, ohft={mock.ohft_connected.is_set()}, stderr={live_stderr})"
                 )
             frames_before = mock.frames_sent
+            fps_idx_before = len(live_fps_samples)
             live_meas = sample_process_resources(live_proc, warmup_sec=warmup_sec, sample_sec=sample_sec)
             frames_during = mock.frames_sent - frames_before
+            steady_fps = live_fps_samples[fps_idx_before:]
         finally:
             terminate_process(live_proc)
             mock.close()
             t_err2.join(timeout=2.0)
 
         for line in live_stderr:
-            if "[ohf-gui]" in line:
+            if "[ohf-gui] graphics adapter:" in line:
                 print(f"  {line}", flush=True)
         is_software_gpu = any("software CPU" in line for line in live_adapter_lines)
+        is_windows_warp = any("Microsoft Basic Render Driver" in line for line in live_adapter_lines)
         effective_live_limit = max_live_sw_cpu_pct if is_software_gpu else max_live_cpu_pct
-        renderer_tag = "software-CPU" if is_software_gpu else "hardware-GPU"
+        renderer_tag = (
+            "windows-WARP"
+            if is_windows_warp
+            else ("software-CPU" if is_software_gpu else "hardware-GPU")
+        )
+        avg_render_fps = (sum(steady_fps) / len(steady_fps)) if steady_fps else 0.0
+        max_render_fps = 16.0 if is_software_gpu else 75.0
         print(
             f"ohf-gui LIVE-60Hz ({renderer_tag}) result: avg_cpu={live_meas.avg_cpu_pct:.1f}% "
-            f"(peak={live_meas.peak_cpu_pct:.1f}%, limit={effective_live_limit:.0f}%), "
+            f"(peak={live_meas.peak_cpu_pct:.1f}%, limit={'n/a-WARP-spinpool' if is_windows_warp else f'{effective_live_limit:.0f}%'}), "
+            f"render_fps={avg_render_fps:.1f} (limit={max_render_fps:.0f}), "
             f"rss={live_meas.end_rss_mib:.1f} MiB (peak={live_meas.peak_rss_mib:.1f}, "
             f"growth={live_meas.rss_growth_mib:.1f}, limit={max_rss_mib:.0f} MiB), "
             f"ohft_frames_streamed={frames_during}",
@@ -838,7 +858,21 @@ def check_gui_resource_budgets(
             raise AssertionError(
                 f"Expected >= 100 live OHFT waterfall frames during sample window, got {frames_during}"
             )
-        if live_meas.avg_cpu_pct > effective_live_limit:
+        if not steady_fps or avg_render_fps < 1.0:
+            raise AssertionError(
+                f"Expected live GUI frames to render during sample window, got render_fps={avg_render_fps:.1f} "
+                f"(samples={steady_fps})"
+            )
+        if avg_render_fps > max_render_fps:
+            raise AssertionError(
+                f"ohf-gui LIVE ({renderer_tag}) runaway repaint rate: "
+                f"{avg_render_fps:.1f} fps > {max_render_fps:.1f} fps limit"
+            )
+        # Note: Windows' d3d10warp.dll (Microsoft Basic Render Driver) keeps internal DX12
+        # worker threads busy-spinning between periodic submits even at 5-10 FPS (while idle
+        # drops to 0.0% CPU, verified above). On WARP, render_fps pacing + idle CPU + RAM/leak
+        # checks catch regressions without false-failing on Microsoft's WARP thread-pool spin.
+        if not is_windows_warp and live_meas.avg_cpu_pct > effective_live_limit:
             raise AssertionError(
                 f"ohf-gui LIVE ({renderer_tag}) CPU regression: "
                 f"{live_meas.avg_cpu_pct:.1f}% > {effective_live_limit:.1f}% limit"

@@ -78,6 +78,10 @@ pub struct OhfGuiApp {
     cal_started_at: Option<std::time::Instant>,
     last_live_tx_gain: Option<f32>,
     last_live_tx_gain_at: std::time::Instant,
+    // Optional opt-in render-rate telemetry (`OHF_GUI_LOG_STATS=1`) for CI resource-budget checks.
+    log_render_stats: bool,
+    stats_window_start: std::time::Instant,
+    stats_window_frames: u64,
 }
 
 impl OhfGuiApp {
@@ -169,6 +173,9 @@ impl OhfGuiApp {
             cal_started_at: None,
             last_live_tx_gain: None,
             last_live_tx_gain_at: std::time::Instant::now(),
+            log_render_stats: std::env::var_os("OHF_GUI_LOG_STATS").is_some(),
+            stats_window_start: std::time::Instant::now(),
+            stats_window_frames: 0,
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -2307,6 +2314,19 @@ impl OhfGuiApp {
 
 impl eframe::App for OhfGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.log_render_stats {
+            self.stats_window_frames += 1;
+            let elapsed = self.stats_window_start.elapsed().as_secs_f64();
+            if elapsed >= 1.0 {
+                let fps = self.stats_window_frames as f64 / elapsed;
+                eprintln!(
+                    "[ohf-gui] render_stats: frames={} elapsed_sec={:.2} fps={:.1}",
+                    self.stats_window_frames, elapsed, fps
+                );
+                self.stats_window_frames = 0;
+                self.stats_window_start = std::time::Instant::now();
+            }
+        }
         let ctx = &ui.ctx().clone();
         if self.ctrl.state.lock().unwrap().update_restart_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

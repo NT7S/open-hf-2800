@@ -2313,7 +2313,7 @@ fn migrate_saved_audio_devices(s: &mut AppState) {
 
 /// Cap software-rendered (`llvmpipe` / WARP) UI repaint wakeups so CPU rasterizers stay cool
 /// and leave ample CPU headroom for real-time 48 kHz audio/DSP on RDP, VMs, and older laptops.
-pub const SOFTWARE_RENDERER_MAX_WAKE_FPS: u16 = 5;
+pub const SOFTWARE_RENDERER_MAX_WAKE_FPS: u16 = 10;
 
 /// Compute the minimum interval between telemetry-triggered UI repaint requests.
 pub fn telemetry_wake_interval(waterfall_fps: u16, gpu_is_software: bool) -> Duration {
@@ -2389,8 +2389,8 @@ mod wake_pacer_tests {
         let mut p = TelemetryWakePacer::new();
         let t0 = Instant::now();
         assert!(p.should_wake(t0, 60, true, false));
-        // Even if configured for 60 Hz, software renderer caps wakes at 5 Hz (~180 ms).
-        assert!(!p.should_wake(t0 + Duration::from_millis(100), 60, true, false));
-        assert!(p.should_wake(t0 + Duration::from_millis(190), 60, true, false));
+        // Even if configured for 60 Hz, software renderer caps wakes at 10 Hz (~90 ms).
+        assert!(!p.should_wake(t0 + Duration::from_millis(45), 60, true, false));
+        assert!(p.should_wake(t0 + Duration::from_millis(95), 60, true, false));
     }
 }
