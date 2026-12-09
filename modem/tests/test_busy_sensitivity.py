@@ -15,7 +15,7 @@ for _p in (_ROOT / "modem", _ROOT / "bench", _ROOT / "sim"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from open_hf_l2.rig_io import ChannelBusyDetector, busy_sensitivity_settings  # noqa: E402
+from open_hf_l2.rig_io import ChannelBusyDetector, busy_sensitivity_settings, busy_sensitivity_summary  # noqa: E402
 
 FS = 48_000
 
@@ -103,3 +103,18 @@ def test_dax_like_floor_reads_clear() -> None:
     # Digital silence / near-silence as a WASAPI DAX path can deliver.
     assert _busy_fraction(np.zeros(60 * FS), skip_sec=0.0) == 0.0
     assert _busy_fraction(_floor(rng, 60, dbfs=-95.0), skip_sec=0.0) == 0.0
+
+
+def test_startup_line_shows_the_sign_of_a_negative_offset() -> None:
+    low = busy_sensitivity_settings("low", -2.0)
+    assert "thresholds +1.0 dB" in busy_sensitivity_summary("low", low)
+    neg = busy_sensitivity_settings("normal", -2.0)
+    line = busy_sensitivity_summary("normal", neg)
+    assert "thresholds -2.0 dB" in line and "+-" not in line, line
+    assert "thresholds +1.5 dB" in busy_sensitivity_summary("normal", busy_sensitivity_settings("normal", 1.5))
+
+
+def test_non_finite_extra_offset_cannot_disable_busy() -> None:
+    base = busy_sensitivity_settings("normal")["offset_db"]
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        assert busy_sensitivity_settings("normal", bad)["offset_db"] == base, bad

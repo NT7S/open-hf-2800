@@ -389,15 +389,11 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 if not managed_rigctld.start():
                     print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
 
-        from .rig_io import busy_sensitivity_settings
+        from .rig_io import busy_sensitivity_settings, busy_sensitivity_summary
 
         busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
         if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
-            print(
-                f"[ohf-daemon] BUSY sensitivity {args.busy_sensitivity}: thresholds +{busy_sens['offset_db']:.1f} dB, "
-                f"{busy_sens['votes_needed']}-of-{busy_sens['votes_window']} hop persistence",
-                flush=True,
-            )
+            print(f"[ohf-daemon] {busy_sensitivity_summary(args.busy_sensitivity, busy_sens)}", flush=True)
 
         backend: BaseRigBackend | None = None
         try:

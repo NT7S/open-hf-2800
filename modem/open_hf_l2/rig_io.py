@@ -524,10 +524,13 @@ class ChannelBusyDetector:
         for k in [k for k in self._adapt_slots if k < oldest]:
             del self._adapt_slots[k]
 
-    def _learning_spread_ok(self) -> bool:
-        # A slot counts if it holds at least 1 s of admitted hops.
+    def _learned_slot_count(self) -> int:
+        """Number of 5 s slots that hold at least 1 s of admitted hops (the ones that count as spread)."""
         need = max(1, int(round(1.0 / self.hop_sec)))
-        return sum(1 for n in self._adapt_slots.values() if n >= need) >= self.adapt_min_slots
+        return sum(1 for n in self._adapt_slots.values() if n >= need)
+
+    def _learning_spread_ok(self) -> bool:
+        return self._learned_slot_count() >= self.adapt_min_slots
 
     def _update_adaptive_thresholds(self) -> None:
         """Move the tonal / peak thresholds to the learned noise baselines (clamped), or back to fixed."""
@@ -563,7 +566,7 @@ class ChannelBusyDetector:
             "tonal_base_db": r(self.tonal_base_db),
             "peak_base_db": r(self.peak_base_db),
             "learned_hops": int(min(self._tonal_stat.count, self._peak_stat.count)),
-            "learned_slots": int(len(self._adapt_slots)),
+            "learned_slots": int(self._learned_slot_count()),
             "signal_evidence": bool(self.last_signal_evidence),
         }
 
@@ -771,7 +774,8 @@ class ChannelBusyDetector:
                 self._tonal_stat.add(tonal_db)
                 self._peak_stat.add(peak_db)
                 self._note_admitted(now_s)
-            if self.adaptive and (self._hop_count % 12 == 0 or not self.adapt_ready):
+            if self.adaptive and self._hop_count % 12 == 0:
+                # About every 0.25 s: the percentile fits are too costly to run on every 21 ms hop.
                 self._update_adaptive_thresholds()
 
         self.last_tonal_db = tonal_db
@@ -1782,11 +1786,22 @@ BUSY_SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
 
 def busy_sensitivity_settings(preset: str, extra_offset_db: float = 0.0) -> dict[str, float]:
     base = BUSY_SENSITIVITY_PRESETS.get((preset or "normal").strip().lower(), BUSY_SENSITIVITY_PRESETS["normal"])
+    extra = float(extra_offset_db)
+    if not math.isfinite(extra):
+        extra = 0.0  # inf/NaN would disable (or poison) the BUSY thresholds
     return {
-        "offset_db": float(base["offset_db"]) + float(extra_offset_db),
+        "offset_db": float(base["offset_db"]) + extra,
         "votes_needed": int(base["votes_needed"]),
         "votes_window": int(base["votes_window"]),
     }
+
+
+def busy_sensitivity_summary(preset: str, settings: dict[str, float]) -> str:
+    """Startup log line for a non-default BUSY sensitivity (the offset always carries its sign)."""
+    return (
+        f"BUSY sensitivity {preset}: thresholds {settings['offset_db']:+.1f} dB, "
+        f"{int(settings['votes_needed'])}-of-{int(settings['votes_window'])} hop persistence"
+    )
 
 
 def busy_levels(backend: Any) -> dict[str, Any]:

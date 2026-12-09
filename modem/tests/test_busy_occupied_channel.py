@@ -159,3 +159,72 @@ def test_busy_levels_logs_peak_statistic_not_tonal() -> None:
     d.last_tonal_db, d.last_peak_db = 9.7, 4.2
     levels = busy_levels(SimpleNamespace(_detector=SimpleNamespace(busy_detector=d)))
     assert levels["peak_db"] == 4.2 and levels["tonal_db"] == 9.7
+
+
+# --- static narrow spur in the floor (Jason's note on #28) ---------------------------------------------------
+
+
+def _with_spur(noise: np.ndarray, spur_db: float, freq_hz: float = 1850.0) -> np.ndarray:
+    return noise + _amp(noise, spur_db) * np.sin(2 * np.pi * freq_hz * np.arange(len(noise)) / FS)
+
+
+def test_static_spur_blocks_learning_but_only_ever_keeps_the_fixed_thresholds() -> None:
+    """A spur that sits in one sub-band all the time looks like a signal to `_signal_evidence`.
+
+    Until `_background_db` has seen it for `background_sec` (240 s by default) nothing is learned: the
+    thresholds stay at the fixed defaults, the safe direction. It never desensitizes and never raises BUSY
+    by itself when it is below the fixed thresholds.
+    """
+    for noise_kind in ("white", "lumpy"):
+        rng = np.random.default_rng(910 + (noise_kind == "lumpy"))
+        noise = _white(rng, 120.0) if noise_kind == "white" else _lumpy(rng, 120.0, 2.0)
+        busy, d = _run(_with_spur(noise, 6.5))
+        t = (np.arange(len(busy)) + 1) * d.hop_sec
+        assert not d.adapt_ready and d.last_signal_evidence, noise_kind
+        assert (d.tonal_thresh_db, d.peak_thresh_db) == (d.tonal_base_db, d.peak_base_db), noise_kind
+        if noise_kind == "white":
+            assert float(busy[t > 20.0].mean()) <= 0.10, "a +6.5 dB spur is under the fixed thresholds"
+
+
+def test_static_spur_becomes_background_and_learning_then_proceeds_without_missing_real_signals() -> None:
+    """Once the spur has been there for the whole background window it is background: evidence clears, the
+    baseline learns, and a real CW signal on another frequency still reads BUSY (no weakening)."""
+    for noise_kind in ("white", "lumpy"):
+        rng = np.random.default_rng(920 + (noise_kind == "lumpy"))
+        secs = 160.0
+        noise = _white(rng, secs) if noise_kind == "white" else _lumpy(rng, secs, 2.0)
+        x = _with_spur(noise, 7.0)
+        a = _amp(noise, 12.0)
+        i = int(125 * FS)
+        x[i:] += _cw(len(x) - i, a, rng)  # CW at 1234 Hz, the spur is at 1850 Hz
+        busy, d = _run(x, background_sec=40.0)  # shortened from 240 s so the test stays quick
+        t = (np.arange(len(busy)) + 1) * d.hop_sec
+        assert d.adapt_ready, f"{noise_kind}: spur never became background; learning stayed blocked"
+        assert d.tonal_thresh_db <= d.tonal_base_db + d.max_rise_db + 1e-6, noise_kind
+        assert d.peak_thresh_db <= d.peak_base_db + d.max_rise_db + 1e-6, noise_kind
+        before = (t > 100.0) & (t < 124.0)  # spur only, learned
+        assert float(busy[before].mean()) <= 0.05, f"{noise_kind}: spur alone reads BUSY {busy[before].mean():.0%}"
+        cw_on = t > 127.0
+        assert float(busy[cw_on].mean()) >= 0.95, f"{noise_kind}: CW over the spur read BUSY {busy[cw_on].mean():.0%}"
+
+
+def test_adaptive_levels_count_only_slots_that_have_enough_hops() -> None:
+    d = ChannelBusyDetector(fs_audio=FS)
+    need = max(1, int(round(1.0 / d.hop_sec)))
+    d._adapt_slots = {0: need, 1: need - 1, 2: 1, 3: need + 5}
+    assert d.adaptive_levels()["learned_slots"] == 2
+    assert not d.adaptive_levels()["adapt_ready"]  # nowhere near 12 slots
+
+
+def test_thresholds_are_only_refit_every_12_hops() -> None:
+    d = ChannelBusyDetector(fs_audio=FS)
+    calls: list[int] = []
+    orig = d._update_adaptive_thresholds
+    d._update_adaptive_thresholds = lambda: (calls.append(d._hop_count), orig())  # type: ignore[method-assign]
+    x = _white(np.random.default_rng(930), 20.0)
+    for j in range(len(x) // d.hop):
+        d.push(x[j * d.hop : (j + 1) * d.hop])
+    hops = len(x) // d.hop
+    assert not d.adapt_ready  # the whole run is warmup: the old `or not adapt_ready` refit every hop
+    assert len(calls) <= hops // 12 + 1, (len(calls), hops)
+    assert calls and all(c % 12 == 0 for c in calls)

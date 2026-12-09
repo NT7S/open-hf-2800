@@ -411,9 +411,10 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
         args.push("--busy-sensitivity".into());
         args.push("low".into());
     }
-    if cfg.busy_threshold_offset_db.abs() > 0.01 {
-        args.push("--busy-threshold-offset-db".into());
-        args.push(format!("{:.1}", cfg.busy_threshold_offset_db));
+    // One `--flag=value` token so a negative offset can't be mistaken for another option by argparse.
+    // A hand-edited inf/NaN in client.toml is ignored: an infinite offset would disable BUSY.
+    if cfg.busy_threshold_offset_db.is_finite() && cfg.busy_threshold_offset_db.abs() > 0.01 {
+        args.push(format!("--busy-threshold-offset-db={:.1}", cfg.busy_threshold_offset_db));
     }
     if let Some(secs) = cfg.effective_tx_expire_sec() {
         args.push("--tx-expire-sec".into());
@@ -929,7 +930,8 @@ mod tests {
         let args = build_daemon_args(&cfg, None);
         let pos = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
         assert_eq!(pos("--busy-sensitivity").as_deref(), Some("low"));
-        assert_eq!(pos("--busy-threshold-offset-db").as_deref(), Some("1.5"));
+        assert!(args.iter().any(|a| a == "--busy-threshold-offset-db=1.5"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--busy-threshold-offset-db"), "offset must be a single token");
         assert_eq!(pos("--tx-expire-sec").as_deref(), Some("120.0"));
         // 0 / negative / unset all mean "never expire": no flag, daemon default (0) applies.
         for v in [None, Some(0.0), Some(-3.0)] {
@@ -937,6 +939,26 @@ mod tests {
             let args = build_daemon_args(&cfg, None);
             assert!(!args.iter().any(|a| a == "--tx-expire-sec"), "{v:?}");
         }
+    }
+
+    #[test]
+    fn busy_offset_is_one_token_negative_ok_and_non_finite_is_ignored() {
+        let offset_args = |v: f32| {
+            let mut cfg = ClientConfig::default();
+            cfg.busy_threshold_offset_db = v;
+            build_daemon_args(&cfg, None)
+                .into_iter()
+                .filter(|a| a.contains("busy-threshold-offset-db"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offset_args(-2.0), vec!["--busy-threshold-offset-db=-2.0".to_string()]);
+        assert_eq!(offset_args(2.5), vec!["--busy-threshold-offset-db=2.5".to_string()]);
+        // Hand-edited garbage must never reach the daemon (an infinite offset would disable BUSY).
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(offset_args(bad).is_empty(), "{bad}");
+        }
+        // Tiny offsets are "unset".
+        assert!(offset_args(0.0).is_empty() && offset_args(0.005).is_empty());
     }
 
     #[test]
