@@ -51,7 +51,9 @@ Launch **open-hf-2800** from the Start Menu (or double-click `ohf-gui.exe` in th
 
 ### Step 2 — Selecting RX & TX Audio Devices (Sound Card / USB Codec)
 
-Click **Refresh Devices**, then select your radio's audio input and output from **Pick input...** and **Pick output...** (or type a unique substring of the device name so Windows USB re-indexing won't shift your selection):
+Click **Refresh Devices**, then pick your radio's audio input and output in the **RX Audio Input** and **TX Audio Output** drop-downs. Each entry shows the device name and Windows audio API (e.g. `DAX Audio RX 1 (FlexRadio DAX Audio) — MME`), and the setting is saved as that name, not a number, so USB re-indexing won't shift your selection. A setting saved as a number by an older build is matched to its device and saved as the name next time.
+
+You can also type into the **or type a name** field under each drop-down: any part of the device name works (case doesn't matter; every word must match), for example `USB Audio CODEC` or `DAX Audio RX 1`. If the text matches more than one device, Setup says so; make it more specific.
 
 - **Built-in transceiver USB codecs** *(Icom IC-7300 / IC-705 / IC-7610, Yaesu FT-710 / FT-DX10 / FT-991A, Kenwood TS-590SG, etc.)*
   - Look for entries such as `Microphone (USB Audio CODEC)` for **RX Audio Input** and `Speakers (USB Audio CODEC)` for **TX Audio Output** (or type `USB Audio CODEC`).
@@ -64,11 +66,15 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
 
 ### Step 3 — Setting Up CAT & PTT
 
-`open-hf-2800` supports all five upstream PTT methods. Pick the one that fits your station in the **PTT Driver** dropdown:
+`open-hf-2800` supports six CAT/PTT methods. Pick the one that fits your station in the **PTT Driver** dropdown:
 
 #### Option A — Hamlib `rigctld` (Bundled — 250+ Transceivers)
 
-`rigctld.exe` is bundled in the `hamlib\` folder inside your install directory. It provides both PTT keying and live dial-frequency readout, and allows multiple ham apps to share CAT cleanly.
+`rigctld.exe` is bundled in the `hamlib\` folder inside your install directory. It provides both PTT keying and live dial-frequency readout, and allows multiple ham apps to share CAT cleanly. `rigctld` needs your radio's model number and CAT port on its command line; started with no arguments it runs Hamlib's **Dummy** test rig, so don't double-click `rigctld.exe`.
+
+**Easiest: let `ohf-gui` start it.** Select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, then pick a **Radio preset** or enter your rig's Hamlib **Model**, **Rig Path** (`COM3` or `host:port`), and **Baud** (`0` = Hamlib default). The modem starts `rigctld` on `127.0.0.1` at the **Listen Port** (default `4532`), restarts it if it exits, and stops it when the modem stops. If something is already listening on that port (for example a `rigctld` you started), the modem uses it instead of starting a second copy.
+
+**Or run it yourself** (leave **Start rigctld for me** unticked):
 
 1. Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** (or open PowerShell in your portable folder and prefix commands with `.\hamlib\`).
 2. Find your rig's Hamlib model number:
@@ -76,21 +82,28 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
    rigctld -l | findstr /i "7300"
    ```
    *(Replace `7300` with your radio model, such as `FT-710`, `TS-590`, `Flex`, or `K3`.)*
-3. Start `rigctld` for your radio and leave that window open while operating:
-   - **Serial / USB CAT transceiver example** (replace `<MODEL>`, `COM3`, and `19200` with your rig's values):
-     ```cmd
-     rigctld -m <MODEL> -r COM3 -s 19200 -t 4532
-     ```
-     *(Example for an Icom IC-7300 on COM3 at 19200 baud: `rigctld -m 3073 -r COM3 -s 19200 -t 4532`.)*
-   - **Worked example — FlexRadio SmartSDR (DAX + CAT):**
-     In **SmartSDR CAT**, note your slice's TCP CAT port (commonly `60000` or your configured port). Start Hamlib using model `2036` (FlexRadio 6xxx/8xxx SmartSDR):
-     ```cmd
-     rigctld -m 2036 -r 127.0.0.1:60000 -t 4534
-     ```
-     In `ohf-gui`, select **PTT Driver → Hamlib rigctld**, set Host `127.0.0.1` and Port `4534` (or `4532` if you used `-t 4532`), and select your SmartSDR `DAX Audio RX` / `DAX Audio TX` devices in Step 2.
+3. Start `rigctld` for your radio and leave that window open while operating (replace `<MODEL>`, `COM3`, and `19200` with your rig's values):
+   ```cmd
+   rigctld -m <MODEL> -r COM3 -s 19200 -t 4532
+   ```
+   *(Example for an Icom IC-7300 on COM3 at 19200 baud: `rigctld -m 3073 -r COM3 -s 19200 -t 4532`.)*
 4. In `ohf-gui`, choose **Hamlib rigctld** and enter the matching host (`127.0.0.1`) and port (default `4532`).
 
 *(Already running `rigctld` via WSJT-X, JTDX, or another logger? Just point `ohf-gui` to its host and port — no need to start a second copy.)*
+
+After the modem connects it asks `rigctld` which rig it is driving. The top bar shows **CAT disconnected** instead of a stale frequency when the dial can't be read, and warns if `rigctld` is running the Dummy rig (model 1 or 6).
+
+#### FlexRadio SmartSDR quick start (DAX + CAT)
+
+1. In **SmartSDR CAT**, make sure a **TCP** port exists for your slice (commonly `60000`). In **SmartSDR DAX**, enable **DAX RX 1** on the slice and **DAX TX**.
+2. In `ohf-gui` **Setup → Step 2**, click **Refresh Devices**, then pick `DAX Audio RX 1` for **RX Audio Input** and `DAX Audio TX` for **TX Audio Output**. The pickers show the Windows audio API next to each name and save the name, not a number, so the choice survives USB devices coming and going.
+3. In **Step 3**, select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, and pick the **FlexRadio SmartSDR CAT (TCP)** preset (model `2036`, rig path `127.0.0.1:60000`; change the port if your SmartSDR CAT port differs). Leave **Listen Port** at `4532`.
+4. **Save & Start / Restart Modem**. The top bar should show your slice frequency within a second or two of a QSY.
+5. WSJT-X or another program on the same SmartSDR CAT port can collide with `rigctld`. Close it, give it its own SmartSDR CAT port, or point it at `rigctld` on `127.0.0.1:4532` as **Hamlib NET rigctl**.
+
+*Fallback:* the `hamlib\` folder also has `start-rigctld-flex.bat`, which runs `rigctld.exe -m 2036 -r 127.0.0.1:60000 -t 4532 -T 127.0.0.1` in a window. Use it with **Start rigctld for me** unticked and port `4532`.
+
+*Alternative without rigctld:* SmartSDR CAT can also create a virtual **serial** CAT port (Kenwood protocol) for the slice; use it with **Option F** below.
 
 #### Option B — FLRIG (XML-RPC)
 - Start **flrig** as usual (default XML-RPC port `12345`).
@@ -108,6 +121,12 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
 
 #### Option F — VOX / SignaLink / External App (TCP 8300 PTT)
 - Select **VOX / SignaLink / External App (TCP 8300 PTT)** for audio-triggered VOX interfaces (SignaLink USB) **or** when a third-party client (Winlink Express, Pat, BPQ32, VarAC) controls CAT/PTT directly via `PTT ON`/`PTT OFF` over TCP `8300`. Because this mode has no internal CAT connection, enter or select your dial frequency in the Top HUD for spot/ADIF logging.
+
+#### Option F — Direct Kenwood / Flex / Elecraft serial CAT
+- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port from **Detected...**, and set the baud rate (commonly `38400`). The modem reads the dial with `FA;` and, with **PTT Method → CAT**, keys with `TX;` / `RX;`. No `rigctld` is involved.
+- **FlexRadio SmartSDR:** in **SmartSDR CAT** add a serial (virtual COM) port for your slice and choose it here. If you prefer hardware-style PTT, create a separate SmartSDR CAT PTT port and pick **PTT Method → Serial RTS** (or DTR) with that port as the separate PTT port.
+- The top bar shows **CAT disconnected** if the radio stops answering `FA;`.
+- Use either this or **Option A** for a given radio and COM port, not both: only one program can open a serial port at a time.
 
 ---
 
@@ -188,13 +207,13 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 - **RX audio is silent even though the right device is selected:**
   - Open **Windows Settings → Privacy & security → Microphone** and verify both **Microphone access** and **Let desktop apps access your microphone** are turned **On**. Windows treats radio USB audio inputs as microphones and silently mutes them if this is off.
 - **Audio stops working after plugging/unplugging USB devices:**
-  - Numeric PortAudio device indices can shift when USB hardware changes. Instead of a number like `6`, enter a unique substring of the device name (for example `USB Audio CODEC` or `DAX Audio RX 1`) in the Setup tab.
+  - Numeric PortAudio device indices can shift when USB hardware changes. The Setup tab pickers show and save the device name and Windows audio API instead; an older numeric setting is converted to the name automatically. If a saved device is missing, the picker shows it marked `(not found)`.
 - **`Access Denied` on `COMx`:**
   - Only one Windows application can open a serial COM port at a time. Close any other program using that port, or use **FLRIG** or **Hamlib `rigctld`** so multiple programs can share CAT/PTT.
 - **SmartScreen or antivirus blocks `ohf-daemon.exe` or `ohf-gui.exe`:**
   - Unsigned PyInstaller bundles can occasionally trigger heuristic warnings. Confirm the file's SHA-256 matches `SHA256SUMS-windows-x64.txt` from the GitHub Release; if needed, add an exclusion for `%LOCALAPPDATA%\Programs\open-hf-2800` in Windows Security.
 - **`ohf-daemon.exe` is still in Task Manager after the window closes:**
-  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. `ohf-gui` does not start `rigctld`; a Hamlib window you opened yourself keeps running until you close it.
+  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. A `rigctld` started by **Start rigctld for me** stops with the modem; a Hamlib window you opened yourself (or `hamlib\start-rigctld-flex.bat`) keeps running until you close it.
 - **Testing audio devices or Hamlib from the command line:**
   - Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** and run:
     ```cmd

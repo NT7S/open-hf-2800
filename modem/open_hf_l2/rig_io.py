@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import select
 import socket
 import struct
@@ -125,6 +126,10 @@ class BaseRigBackend:
     def get_dial_freq_hz(self) -> float | None:
         """Return transceiver dial frequency in Hz (from CAT if available, else manual fallback)."""
         return self._manual_freq_hz
+
+    def cat_status(self) -> dict[str, Any]:
+        """CAT health for LINK_STATUS: `cat_live` is None when the PTT driver has no CAT."""
+        return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
 
     def get_narrow_slots_hz(self) -> list[float]:
         """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
@@ -1120,12 +1125,19 @@ class UdpAudioBackend(BaseRigBackend):
 
 
 class BasePttDriver:
+    #: True for drivers that can read the dial over CAT (rigctld, FLRIG, CI-V).
+    supports_cat: bool = False
+
     def set_ptt(self, on: bool) -> bool:
         return True
 
     def get_dial_freq_hz(self) -> float | None:
         """Query transceiver dial frequency in Hz via CAT, or None if unsupported."""
         return None
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        """(Hamlib model number, model name) of the rig behind CAT, when the driver can tell."""
+        return (None, None)
 
     def close(self) -> None:
         pass
@@ -1193,20 +1205,45 @@ class PttWatchdog(BasePttDriver):
         with self._lock:
             if on:
                 self._tx_started_at = time.monotonic()
+                try:
+                    return self.inner.set_ptt(True)
+                except Exception:
+                    self._tx_started_at = None
+                    try:
+                        self.inner.set_ptt(False)
+                    except Exception:
+                        pass
+                    raise
             else:
                 self._tx_started_at = None
-            return self.inner.set_ptt(on)
+                return self.inner.set_ptt(False)
 
     def get_dial_freq_hz(self) -> float | None:
+        # Check keyed state under the lock, but do the (possibly slow) CAT read outside it so a
+        # stalled rigctld/FLRIG poll can never delay set_ptt(), abort_tx() or the TOT loop.
+        # Drivers that share one port between PTT and polling serialize their own I/O.
         with self._lock:
             if self._tx_started_at is not None:
                 return None
-            return self.inner.get_dial_freq_hz()
+        return self.inner.get_dial_freq_hz()
+
+    @property
+    def supports_cat(self) -> bool:  # type: ignore[override]
+        return bool(getattr(self.inner, "supports_cat", False))
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return self.inner.rig_info()
 
     def close(self) -> None:
         self._closed = True
         with self._lock:
+            was_keyed = self._tx_started_at is not None
             self._tx_started_at = None
+            if was_keyed:
+                try:
+                    self.inner.set_ptt(False)
+                except Exception:
+                    pass
             self.inner.close()
 
 
@@ -1214,51 +1251,271 @@ class VoxPtt(BasePttDriver):
     """No-op PTT driver for VOX / SignaLink USB / DATA-VOX interfaces."""
 
 
+class RigctldError(Exception):
+    """rigctld answered a command with a non-zero `RPRT` code."""
+
+
+_RPRT_LINE = re.compile(rb"(?:^|\n)RPRT (-?\d+)\r?\n")
+
+
+def _set_tcp_nodelay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 class RigctldPtt(BasePttDriver):
-    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS)."""
+    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS).
+
+    PTT uses a fresh short-lived connection per command, so keying never waits on a
+    dial poll. Dial reads use one persistent connection in rigctld's extended
+    response mode (`+f`), and on each (re)connect the driver asks rigctld which
+    Hamlib model it is driving (`+\\dump_caps`) so the UI can flag the Dummy rig.
+    """
+
+    supports_cat = True
 
     def __init__(self, host: str = "127.0.0.1", port: int = 4532, timeout: float = 1.5) -> None:
         self.host = host
         self.port = int(port)
         self.timeout = float(timeout)
+        self._poll_lock = threading.Lock()
+        self._poll_sock: socket.socket | None = None
+        self._poll_buf = b""
+        self._rig_model: int | None = None
+        self._rig_name: str | None = None
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        cmd = b"T 1\n" if on else b"T 0\n"
-        with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-            s.sendall(cmd)
-            resp = s.recv(128)
-            return b"RPRT 0" in resp
+        if on:
+            self._possibly_keyed = True
+            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                _set_tcp_nodelay(s)
+                s.sendall(b"T 1\n")
+                resp = s.recv(128)
+                ok = b"RPRT 0" in resp
+                if not ok:
+                    self._possibly_keyed = False
+                return ok
+
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: OSError | None = None
+        for attempt in range(attempts):
+            try:
+                with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                    _set_tcp_nodelay(s)
+                    s.sendall(b"T 0\n")
+                    resp = s.recv(128)
+                    if b"RPRT 0" in resp:
+                        self._possibly_keyed = False
+                        return True
+            except OSError as exc:
+                last_err = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
+
+    def _close_poll(self) -> None:
+        if self._poll_sock is not None:
+            try:
+                self._poll_sock.close()
+            except OSError:
+                pass
+        self._poll_sock = None
+        self._poll_buf = b""
+
+    def _extended(self, cmd: bytes) -> list[str]:
+        """Send one extended-mode command on the poll socket and return its reply lines (minus `RPRT`)."""
+        assert self._poll_sock is not None
+        self._poll_sock.sendall(b"+" + cmd + b"\n")
+        while True:
+            m = _RPRT_LINE.search(self._poll_buf)
+            if m:
+                block = self._poll_buf[: m.start()].decode("ascii", errors="replace")
+                self._poll_buf = self._poll_buf[m.end() :]
+                if m.group(1) != b"0":
+                    raise RigctldError(f"rigctld returned RPRT {m.group(1).decode()} for {cmd!r}")
+                return [line for line in block.splitlines() if line.strip()]
+            chunk = self._poll_sock.recv(4096)
+            if not chunk:
+                raise OSError("rigctld closed the connection")
+            self._poll_buf += chunk
+            if len(self._poll_buf) > 262144:
+                raise OSError("rigctld reply too long")
+
+    def _connect_poll(self) -> None:
+        self._poll_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        _set_tcp_nodelay(self._poll_sock)
+        self._poll_buf = b""
+        self._rig_model, self._rig_name = None, None
+        try:
+            self._rig_model, self._rig_name = parse_rigctld_caps(self._extended(b"\\dump_caps"))
+        except RigctldError:
+            pass  # very old rigctld without dump_caps: keep polling, model unknown
 
     def get_dial_freq_hz(self) -> float | None:
-        try:
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-                s.sendall(b"f\n")
-                resp = s.recv(128).decode("ascii", errors="ignore").strip().splitlines()
-                if resp:
-                    val = float(resp[0].strip())
-                    return val if val > 0 else None
-        except Exception:
+        if not self._poll_lock.acquire(timeout=self.timeout):
             return None
-        return None
+        try:
+            for attempt in range(2):
+                try:
+                    if self._poll_sock is None:
+                        self._connect_poll()
+                    for line in self._extended(b"f"):
+                        key, _, val = line.partition(":")
+                        if key.strip().lower() == "frequency":
+                            hz = float(val.strip())
+                            return hz if hz > 0 else None
+                    return None
+                except (OSError, ValueError, RigctldError):
+                    self._close_poll()
+                    if attempt == 0:
+                        continue
+            self._rig_model, self._rig_name = None, None
+            return None
+        finally:
+            self._poll_lock.release()
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (self._rig_model, self._rig_name)
+
+    def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except OSError:
+                pass
+        with self._poll_lock:
+            self._close_poll()
+
+
+def parse_rigctld_caps(lines: list[str]) -> tuple[int | None, str | None]:
+    """Pull (model number, "Mfg Model") out of rigctld `dump_caps` lines."""
+    model: int | None = None
+    name = mfg = ""
+    for line in lines:
+        key, _, val = line.partition(":")
+        key, val = key.strip().lower(), val.strip()
+        if key == "caps dump for model":
+            try:
+                model = int(val)
+            except ValueError:
+                model = None
+        elif key == "model name":
+            name = val
+        elif key == "mfg name":
+            mfg = val
+    label = " ".join(part for part in (mfg, name) if part) or None
+    return (model, label)
+
+
+#: Hamlib's built-in test rigs: 1 = Dummy, 6 = Dummy without VFO. Neither is a real radio.
+HAMLIB_DUMMY_MODELS = frozenset({1, 6})
+
+
+class CatPoller:
+    """Light, rate-limited dial-frequency poll shared by the live audio backends.
+
+    Reads the dial about once a second, never while transmitting, backs off (up to
+    `max_backoff_sec`) while CAT keeps failing, and reports CAT offline after
+    `offline_after` failures in a row so the UI never shows a stale VFO.
+    """
+
+    def __init__(
+        self,
+        ptt: BasePttDriver,
+        interval_sec: float = 1.0,
+        max_backoff_sec: float = 8.0,
+        offline_after: int = 2,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ptt = ptt
+        self.interval_sec = float(interval_sec)
+        self.max_backoff_sec = float(max_backoff_sec)
+        self.offline_after = max(1, int(offline_after))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._freq_hz: float | None = None
+        self._fails = 0
+        self._next_poll = 0.0
+
+    def refresh(self, tx_active: bool) -> float | None:
+        if tx_active or not self._lock.acquire(blocking=False):
+            return self._freq_hz
+        try:
+            now = self._clock()
+            if now < self._next_poll:
+                return self._freq_hz
+            cat_f = self.ptt.get_dial_freq_hz()
+            if cat_f is not None and cat_f > 0:
+                self._freq_hz = float(cat_f)
+                self._fails = 0
+                self._next_poll = now + self.interval_sec
+            else:
+                self._fails += 1
+                if self._fails >= self.offline_after:
+                    self._freq_hz = None
+                backoff = self.interval_sec * (2 ** min(self._fails - 1, 6))
+                self._next_poll = now + min(self.max_backoff_sec, backoff)
+            return self._freq_hz
+        finally:
+            self._lock.release()
+
+    def status(self) -> dict[str, Any]:
+        if not getattr(self.ptt, "supports_cat", False):
+            return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
+        model, name = self.ptt.rig_info()
+        return {"cat_live": self._freq_hz is not None, "cat_rig_model": model, "cat_rig_name": name}
 
 
 class FlrigPtt(BasePttDriver):
     """FLRIG XML-RPC PTT driver (default http://127.0.0.1:12345, zero external deps)."""
 
+    supports_cat = True
+
     def __init__(self, host: str = "127.0.0.1", port: int = 12345) -> None:
         self.url = f"http://{host}:{int(port)}/"
         self._proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
+        # Separate connection for dial polling so a poll never shares a connection with PTT.
+        self._poll_proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        self._proxy.rig.set_ptt(1 if on else 0)
-        return True
+        if on:
+            self._possibly_keyed = True
+            self._proxy.rig.set_ptt(1)
+            return True
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                self._proxy.rig.set_ptt(0)
+                self._possibly_keyed = False
+                return True
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
 
     def get_dial_freq_hz(self) -> float | None:
         try:
-            val = float(self._proxy.rig.get_vfo())
+            val = float(self._poll_proxy.rig.get_vfo())
             return val if val > 0 else None
         except Exception:
             return None
+
+    def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except Exception:
+                pass
 
 
 def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
@@ -1317,12 +1574,16 @@ class CivPtt(BasePttDriver):
       - Retries PTT-OFF up to 3 times if no CI-V `0xFB` ACK arrives within 150 ms.
     """
 
+    supports_cat = True
+
     def __init__(self, port: str, baud: int = 19200, rig_addr: int = 0x94, pc_addr: int = 0xE0) -> None:
         self.port = port
         self.baud = int(baud)
         self.rig_addr = rig_addr
         self.pc_addr = pc_addr
         self._fd: int | None = None
+        # PTT and the dial poll share the CI-V port; never interleave their frames.
+        self._io_lock = threading.Lock()
         self._ser: Any = None
 
         if _HAS_TERMIOS:
@@ -1393,7 +1654,9 @@ class CivPtt(BasePttDriver):
         ack = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0xFB, 0xFD])
         attempts = 1 if on else 3
         for _ in range(attempts):
-            if self._send_civ_once(frame, ack, timeout_sec=0.25 if on else 0.15):
+            with self._io_lock:
+                ok = self._send_civ_once(frame, ack, timeout_sec=0.25 if on else 0.15)
+            if ok:
                 return True
             if not on:
                 time.sleep(0.03)
@@ -1401,6 +1664,10 @@ class CivPtt(BasePttDriver):
 
     def get_dial_freq_hz(self) -> float | None:
         """Query Icom operating frequency via CI-V command 0x03 (5-byte LSB-first BCD)."""
+        with self._io_lock:
+            return self._get_dial_freq_hz_locked()
+
+    def _get_dial_freq_hz_locked(self) -> float | None:
         req = bytes([0xFE, 0xFE, self.rig_addr, self.pc_addr, 0x03, 0xFD])
         prefix = bytes([0xFE, 0xFE, self.pc_addr, self.rig_addr, 0x03])
         buf = bytearray()
@@ -1495,6 +1762,8 @@ class KenwoodCatPtt(BasePttDriver):
     (e.g., Flex SmartSDR CAT on one virtual COM port + RTS PTT on another).
     """
 
+    supports_cat = True
+
     def __init__(
         self,
         port: str,
@@ -1516,6 +1785,11 @@ class KenwoodCatPtt(BasePttDriver):
         self._ptt_ser: Any = None
         if self.ptt_mode in ("rts", "dtr") and self.ptt_port and self.ptt_port != self.port:
             self._ptt_ser = _open_serial_lines_low(serial, self.ptt_port, 9600, timeout=0.05)
+        # The dial poll (CatPoller) and PTT share one serial port; never interleave their bytes.
+        self._io_lock = threading.Lock()
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (None, f"Kenwood/Flex CAT ({self.port})")
 
     def _ptt_target_ser(self) -> Any:
         return self._ptt_ser if self._ptt_ser is not None else self._ser
@@ -1531,8 +1805,9 @@ class KenwoodCatPtt(BasePttDriver):
         attempts = 1 if on else 2
         for _ in range(attempts):
             try:
-                self._ser.write(cmd)
-                self._ser.flush()
+                with self._io_lock:
+                    self._ser.write(cmd)
+                    self._ser.flush()
                 if on:
                     return True
                 time.sleep(0.02)
@@ -1544,19 +1819,20 @@ class KenwoodCatPtt(BasePttDriver):
     def get_dial_freq_hz(self) -> float | None:
         """Query VFO-A dial frequency in Hz via Kenwood/Flex/Elecraft `FA;`."""
         try:
-            self._ser.reset_input_buffer()
-            self._ser.write(b"FA;")
-            self._ser.flush()
-            deadline = time.monotonic() + 0.25
-            buf = bytearray()
-            while time.monotonic() < deadline:
-                chunk = self._ser.read(64)
-                if chunk:
-                    buf.extend(chunk)
-                    text = buf.decode("ascii", errors="ignore")
-                    hz = parse_kenwood_fa_response(text)
-                    if hz is not None:
-                        return hz
+            with self._io_lock:
+                self._ser.reset_input_buffer()
+                self._ser.write(b"FA;")
+                self._ser.flush()
+                deadline = time.monotonic() + 0.25
+                buf = bytearray()
+                while time.monotonic() < deadline:
+                    chunk = self._ser.read(64)
+                    if chunk:
+                        buf.extend(chunk)
+                        text = buf.decode("ascii", errors="ignore")
+                        hz = parse_kenwood_fa_response(text)
+                        if hz is not None:
+                            return hz
         except Exception:
             return None
         return None
@@ -1595,12 +1871,15 @@ def list_sounddevice_devices() -> list[dict[str, Any]]:
     except ImportError as exc:
         raise RuntimeError("`python-sounddevice` is required (`pip install sounddevice`).") from exc
     devs = sd.query_devices()
+    hostapis = [str(h.get("name", "")) for h in sd.query_hostapis()]
     out: list[dict[str, Any]] = []
     for idx, d in enumerate(devs):
+        h = int(d.get("hostapi", -1))
         out.append(
             {
                 "index": idx,
                 "name": str(d["name"]),
+                "hostapi": hostapis[h] if 0 <= h < len(hostapis) else "",
                 "max_in": int(d["max_input_channels"]),
                 "max_out": int(d["max_output_channels"]),
                 "default_sr": float(d["default_samplerate"]),
@@ -1639,9 +1918,7 @@ class SoundDeviceBackend(BaseRigBackend):
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
-        self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = -10.0
-        self._cached_cat_freq_ok_ts: float = 0.0
+        self._cat = CatPoller(self.ptt)
 
         self._tx_active = threading.Event()
         self._closed = False
@@ -1659,15 +1936,19 @@ class SoundDeviceBackend(BaseRigBackend):
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
-        self._in_stream = sd.InputStream(
-            device=self.input_device,
-            samplerate=int(AUDIO_FS_HZ),
-            channels=1,
-            dtype="float32",
-            blocksize=block_samples,
-            callback=self._audio_callback,
-        )
-        self._in_stream.start()
+        try:
+            self._in_stream = sd.InputStream(
+                device=self.input_device,
+                samplerate=int(AUDIO_FS_HZ),
+                channels=1,
+                dtype="float32",
+                blocksize=block_samples,
+                callback=self._audio_callback,
+            )
+            self._in_stream.start()
+        except Exception:
+            self.ptt.close()
+            raise
         self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
         self._proc_thread.start()
 
@@ -1744,17 +2025,11 @@ class SoundDeviceBackend(BaseRigBackend):
         return []
 
     def _refresh_cat_freq(self) -> float | None:
-        now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
-            self._cached_cat_freq_ts = now
-            cat_f = self.ptt.get_dial_freq_hz()
-            if cat_f is not None and cat_f > 0:
-                self._cached_cat_freq_hz = cat_f
-                self._cached_cat_freq_ok_ts = now
-            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
-                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
-                self._cached_cat_freq_hz = None
-        return self._cached_cat_freq_hz
+        # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
+        return self._cat.refresh(self._tx_active.is_set())
+
+    def cat_status(self) -> dict[str, Any]:
+        return self._cat.status()
 
     def has_live_cat_freq(self) -> bool:
         return self._refresh_cat_freq() is not None
@@ -1866,9 +2141,7 @@ class PipeWireCivBackend(BaseRigBackend):
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
-        self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = -10.0
-        self._cached_cat_freq_ok_ts: float = 0.0
+        self._cat = CatPoller(self.ptt)
 
         self._tx_active = threading.Event()
         self._closed = False
@@ -2029,17 +2302,11 @@ class PipeWireCivBackend(BaseRigBackend):
         return []
 
     def _refresh_cat_freq(self) -> float | None:
-        now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
-            self._cached_cat_freq_ts = now
-            cat_f = self.ptt.get_dial_freq_hz()
-            if cat_f is not None and cat_f > 0:
-                self._cached_cat_freq_hz = cat_f
-                self._cached_cat_freq_ok_ts = now
-            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
-                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
-                self._cached_cat_freq_hz = None
-        return self._cached_cat_freq_hz
+        # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
+        return self._cat.refresh(self._tx_active.is_set())
+
+    def cat_status(self) -> dict[str, Any]:
+        return self._cat.status()
 
     def has_live_cat_freq(self) -> bool:
         return self._refresh_cat_freq() is not None

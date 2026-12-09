@@ -268,6 +268,15 @@ pub struct LinkStatus {
     pub narrow_slots_hz: Vec<f32>,
     pub monitor_dgrams: bool,
     pub dial_freq_hz: Option<f64>,
+    /// `Some(false)` when the PTT driver has CAT but the last reads failed (rigctld gone, etc.).
+    /// `None` for drivers without CAT (VOX, RTS/DTR) and for older daemons.
+    #[serde(default)]
+    pub cat_live: Option<bool>,
+    /// Hamlib model number reported by rigctld (`1`/`6` are Hamlib's Dummy rigs).
+    #[serde(default)]
+    pub cat_rig_model: Option<i64>,
+    #[serde(default)]
+    pub cat_rig_name: Option<String>,
     pub rx_snr_db: Option<f32>,
     pub rx_evm_db: Option<f32>,
     pub tx_check: TxCheckStatus,
@@ -312,11 +321,19 @@ pub struct LinkStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
+    /// Value to store in `audio_in` / `audio_out`. Newer daemons send the stable
+    /// `"<name>, <host API>"` form; older ones send the PortAudio index.
     pub id: String,
     pub name: String,
     pub is_default: bool,
     #[serde(default)]
     pub sample_rates: Vec<u32>,
+    /// PortAudio host API (`MME`, `Windows WASAPI`, ...), when the daemon reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostapi: Option<String>,
+    /// Current PortAudio index (informational only; it changes when devices change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

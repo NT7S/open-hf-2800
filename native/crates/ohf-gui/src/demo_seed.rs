@@ -40,6 +40,8 @@ pub fn seed_demo_state(st: &mut AppState) {
         name: "USB Audio CODEC (IC-7300)".into(),
         is_default: false,
         sample_rates: vec![48000],
+        hostapi: None,
+        index: None,
     }];
     st.audio_outputs = st.audio_inputs.clone();
     st.serial_ports = vec![SerialPortInfo {
@@ -67,6 +69,9 @@ pub fn seed_demo_state(st: &mut AppState) {
         narrow_slots_hz: DEFAULT_NARROW_SLOTS_HZ.to_vec(),
         monitor_dgrams: true,
         dial_freq_hz: Some(14_115_000.0),
+        cat_live: None,
+        cat_rig_model: None,
+        cat_rig_name: None,
         rx_snr_db: Some(19.4),
         rx_evm_db: Some(-27.2),
         tx_check: TxCheckStatus {

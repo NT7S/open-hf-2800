@@ -274,7 +274,11 @@ impl OhfGuiApp {
 
                 ui.separator();
 
-                if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
+                let top_cat = link_status.as_ref().map(CatStatus::from);
+                if let Some((text, color)) = cat_problem(top_cat.as_ref()) {
+                    ui.label(RichText::new(text).strong().size(12.5).color(color))
+                        .on_hover_text(cat_problem_help(top_cat.as_ref()));
+                } else if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
                     ui.label(
                         RichText::new(format!("{:.4} MHz", f / 1e6))
                             .monospace()
@@ -1366,6 +1370,7 @@ impl OhfGuiApp {
             first_run,
             conn_state,
             dial_hz,
+            cat_status,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -1378,6 +1383,7 @@ impl OhfGuiApp {
                 !st.config.first_run_complete,
                 st.conn_state.clone(),
                 st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                st.link_status.as_ref().map(CatStatus::from),
             )
         };
         let is_connected = matches!(conn_state, ConnectionState::Connected { .. });
@@ -1475,7 +1481,7 @@ impl OhfGuiApp {
                         );
                     } else if audio_in_list.is_empty() && audio_out_list.is_empty() {
                         ui.label(
-                            RichText::new("No devices detected — click Refresh Devices or type a name substring")
+                            RichText::new("No devices detected — click Refresh Devices, or type a device name below")
                                 .size(11.0)
                                 .color(Color32::from_rgb(245, 200, 100)),
                         );
@@ -1483,47 +1489,11 @@ impl OhfGuiApp {
                 });
                 egui::Grid::new("setup_step2").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("RX Audio Input:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut cfg.audio_in)
-                                .desired_width(210.0)
-                                .hint_text("Default or device name substring"),
-                        );
-                        if !audio_in_list.is_empty() {
-                            egui::ComboBox::from_id_salt("ain_pick")
-                                .width(200.0)
-                                .selected_text("Pick input...")
-                                .show_ui(ui, |ui| {
-                                    for d in &audio_in_list {
-                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_in = pick_stable_audio_device_value(&audio_in_list, d);
-                                        }
-                                    }
-                                });
-                        }
-                    });
+                    audio_device_picker(ui, "ain_pick", &mut cfg.audio_in, &audio_in_list, devices_probing);
                     ui.end_row();
 
                     ui.label("TX Audio Output:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut cfg.audio_out)
-                                .desired_width(210.0)
-                                .hint_text("Default or device name substring"),
-                        );
-                        if !audio_out_list.is_empty() {
-                            egui::ComboBox::from_id_salt("aout_pick")
-                                .width(200.0)
-                                .selected_text("Pick output...")
-                                .show_ui(ui, |ui| {
-                                    for d in &audio_out_list {
-                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_out = pick_stable_audio_device_value(&audio_out_list, d);
-                                        }
-                                    }
-                                });
-                        }
-                    });
+                    audio_device_picker(ui, "aout_pick", &mut cfg.audio_out, &audio_out_list, devices_probing);
                     ui.end_row();
 
                     ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
@@ -1567,19 +1537,85 @@ impl OhfGuiApp {
                             ui.end_row();
                         }
                         PttKind::Rigctld => {
-                            ui.label("rigctld Host / Port:");
+                            let bundled = bundled_rigctld();
+                            ui.label("rigctld:");
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
-                                ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
-                                if cfg!(windows) {
-                                    ui.label(
-                                        RichText::new("(rigctld.exe is bundled in hamlib\\)")
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(145, 170, 195)),
+                                let resp = ui.add_enabled(
+                                    bundled.is_some(),
+                                    egui::Checkbox::new(&mut cfg.rigctld_managed, "Start rigctld for me"),
+                                );
+                                if bundled.is_none() {
+                                    resp.on_disabled_hover_text(
+                                        "No hamlib/rigctld next to ohf-gui and none on PATH. Run your own rigctld and enter its port below.",
+                                    );
+                                } else {
+                                    resp.on_hover_text(
+                                        "The modem starts Hamlib rigctld with the model and rig path below, restarts it if it \
+                                         dies, and stops it when the modem stops. Off = use a rigctld you run yourself \
+                                         (WSJT-X, a script, a service).",
                                     );
                                 }
                             });
                             ui.end_row();
+
+                            let managed = cfg.rigctld_managed && bundled.is_some();
+                            if managed {
+                                ui.label("Radio preset:");
+                                egui::ComboBox::from_id_salt("rigctld_preset")
+                                    .selected_text(
+                                        ohf_app::config::RIGCTLD_PRESETS
+                                            .iter()
+                                            .find(|p| {
+                                                p.model == cfg.rigctld_model
+                                                    && p.rig_path == cfg.rigctld_rig_path.trim()
+                                                    && p.serial_speed == cfg.rigctld_serial_speed
+                                            })
+                                            .map(|p| p.label)
+                                            .unwrap_or("Custom"),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for p in ohf_app::config::RIGCTLD_PRESETS {
+                                            if ui.selectable_label(false, p.label).clicked() {
+                                                cfg.rigctld_model = p.model;
+                                                cfg.rigctld_rig_path = p.rig_path.into();
+                                                cfg.rigctld_serial_speed = p.serial_speed;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Hamlib Model / Rig Path / Baud:");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_model).range(1..=99999))
+                                        .on_hover_text("Hamlib model number (rigctl -l lists them). 2036 = FlexRadio SmartSDR.");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut cfg.rigctld_rig_path)
+                                            .desired_width(130.0)
+                                            .hint_text("COM3 or 127.0.0.1:60000"),
+                                    );
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_serial_speed).range(0..=460800))
+                                        .on_hover_text("Serial baud rate; 0 = Hamlib default. Ignored for TCP rigs.");
+                                });
+                                ui.end_row();
+                                if cfg.rigctld_model == 1 || cfg.rigctld_model == 6 {
+                                    ui.label("");
+                                    ui.label(
+                                        RichText::new("Model 1/6 is Hamlib's Dummy rig, not a radio.")
+                                            .color(Color32::from_rgb(255, 150, 90)),
+                                    );
+                                    ui.end_row();
+                                }
+                                ui.label("rigctld Listen Port:");
+                                ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                                ui.end_row();
+                            } else {
+                                ui.label("rigctld Host / Port:");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                                });
+                                ui.end_row();
+                            }
                         }
                         PttKind::Civ => {
                             ui.label("CI-V Port / Baud / Addr:");
@@ -1720,7 +1756,10 @@ impl OhfGuiApp {
                 }
                 match &conn_state {
                     ConnectionState::Connected { .. } => {
-                        if let Some(f) = dial_hz {
+                        if let Some((text, color)) = cat_problem(cat_status.as_ref()) {
+                            ui.label(RichText::new(format!("Modem live · {text}")).strong().color(color))
+                                .on_hover_text(cat_problem_help(cat_status.as_ref()));
+                        } else if let Some(f) = dial_hz {
                             ui.label(
                                 RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
                                     .monospace()
@@ -2780,20 +2819,71 @@ fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
     }
 }
 
-fn pick_stable_audio_device_value(
+/// Audio device row for Setup: a drop-down of detected devices plus a free-text field.
+///
+/// The drop-down stores the stable `"<name>, <host API>"` id. The text field accepts any part of
+/// a device name (case-insensitive, every word must match, as python-sounddevice does), which Linux
+/// ALSA users need because the `(hw:N,M)` part of the full name changes on replug or reboot.
+fn audio_device_picker(
+    ui: &mut egui::Ui,
+    salt: &str,
+    value: &mut String,
     list: &[ohf_proto::AudioDeviceInfo],
-    chosen: &ohf_proto::AudioDeviceInfo,
-) -> String {
-    let name = chosen.name.trim();
-    if name.is_empty() {
-        return chosen.id.clone();
-    }
-    let count = list.iter().filter(|d| d.name.trim() == name).count();
-    if count == 1 {
-        name.to_owned()
+    probing: bool,
+) {
+    use ohf_app::audio_select::{self as asel, AudioSelection};
+    let sel = asel::resolve_audio_selection(value, list);
+    // While probing, or when nothing was listed, we can't tell whether the device exists:
+    // show what's saved without claiming "(not found)".
+    let unknown = probing || list.is_empty();
+    let missing = !unknown && matches!(sel, AudioSelection::Missing { .. });
+    let text = if unknown && !value.trim().is_empty() {
+        if probing {
+            format!("{} (checking...)", value.trim())
+        } else {
+            value.trim().to_string()
+        }
     } else {
-        chosen.id.clone()
-    }
+        asel::audio_selection_text(value, list)
+    };
+    let warn = Color32::from_rgb(255, 170, 80);
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt(salt)
+            .width(420.0)
+            .selected_text(if missing { RichText::new(text).color(warn) } else { RichText::new(text) })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(value.trim().is_empty(), "Default device").clicked() {
+                    value.clear();
+                }
+                for d in list {
+                    let id = asel::stable_id_in(d, list);
+                    let selected = matches!(&sel, AudioSelection::Found { id: sid, .. } if *sid == id);
+                    if ui.selectable_label(selected, asel::device_label_in(d, list)).clicked() {
+                        *value = id;
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("or type a name:").size(11.0));
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(300.0)
+                    .hint_text("e.g. USB Audio CODEC"),
+            )
+            .on_hover_text(
+                "Any part of the device name; case doesn't matter and every word must match. \
+                 On Linux ALSA use the stable part (\"USB Audio CODEC\"), not the (hw:N,M) card number, \
+                 which changes after a replug or reboot.",
+            );
+        });
+        if missing {
+            ui.label(
+                RichText::new("Not in the device list. Pick one above, fix the name, or click Refresh Devices.")
+                    .size(11.0)
+                    .color(warn),
+            );
+        }
+    });
 }
 
 fn open_in_file_manager(path: &str) {
@@ -2817,4 +2907,80 @@ fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Respon
             );
         })
         .response
+}
+
+/// CAT health fields copied out of `LinkStatus` for display.
+#[derive(Debug, Clone, PartialEq)]
+struct CatStatus {
+    live: Option<bool>,
+    model: Option<i64>,
+    name: Option<String>,
+}
+
+impl From<&ohf_proto::LinkStatus> for CatStatus {
+    fn from(s: &ohf_proto::LinkStatus) -> Self {
+        Self {
+            live: s.cat_live,
+            model: s.cat_rig_model,
+            name: s.cat_rig_name.clone(),
+        }
+    }
+}
+
+/// A short warning when CAT is down or rigctld is driving Hamlib's Dummy rig; `None` when fine.
+fn cat_problem(cat: Option<&CatStatus>) -> Option<(String, Color32)> {
+    let cat = cat?;
+    if cat.live == Some(false) {
+        return Some(("CAT disconnected".into(), Color32::from_rgb(255, 120, 110)));
+    }
+    if cat.model.is_some_and(ohf_app::config::is_hamlib_dummy_model) {
+        return Some((
+            "CAT: Dummy rig".into(),
+            Color32::from_rgb(255, 170, 80),
+        ));
+    }
+    None
+}
+
+fn cat_problem_help(cat: Option<&CatStatus>) -> String {
+    match cat {
+        Some(c) if c.live == Some(false) => "The modem can't read the dial over CAT. Check that rigctld (or FLRIG) \
+             is running and the host/port in Setup match. The frequency is hidden rather than shown stale."
+            .into(),
+        Some(c) if c.model.is_some_and(ohf_app::config::is_hamlib_dummy_model) => format!(
+            "rigctld is running Hamlib's Dummy rig, not your radio: model {} ({}). Start rigctld with your radio's model, \
+             e.g. -m 2036 -r 127.0.0.1:60000 for FlexRadio SmartSDR CAT, or tick 'Start rigctld for me' in Setup.",
+            c.model.unwrap_or_default(),
+            c.name.as_deref().unwrap_or("Dummy")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Bundled or PATH rigctld, looked up once per GUI run.
+fn bundled_rigctld() -> Option<&'static std::path::Path> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(ohf_app::supervisor::find_rigctld_exe).as_deref()
+}
+
+
+#[cfg(test)]
+mod cat_ui_tests {
+    use super::*;
+
+    #[test]
+    fn cat_problem_flags_disconnect_and_dummy_only() {
+        let ok = CatStatus { live: Some(true), model: Some(2036), name: None };
+        assert!(cat_problem(Some(&ok)).is_none());
+        let none = CatStatus { live: None, model: None, name: None };
+        assert!(cat_problem(Some(&none)).is_none());
+        let down = CatStatus { live: Some(false), model: None, name: None };
+        assert_eq!(cat_problem(Some(&down)).unwrap().0, "CAT disconnected");
+        let dummy = CatStatus { live: Some(true), model: Some(1), name: Some("Hamlib Dummy".into()) };
+        let (short, _) = cat_problem(Some(&dummy)).unwrap();
+        assert!(short.contains("Dummy"));
+        assert!(short.len() <= 20, "top-bar label must stay short: {short}");
+        assert!(cat_problem_help(Some(&dummy)).contains("not your radio"));
+    }
+
 }

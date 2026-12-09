@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,7 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "LICENSE",
         "THIRD_PARTY_NOTICES.txt",
         "WINDOWS.md",
+        "hamlib/start-rigctld-flex.bat",
         "licenses/hamlib/COPYING.txt",
         "licenses/hamlib/COPYING.LIB.txt",
         "licenses/hamlib/LICENSE.txt",
@@ -127,6 +129,9 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
             f"outputs={len(parsed['outputs'])} ports={len(parsed['ports'])}",
             flush=True,
         )
+
+    print("=== LIST_AUDIO over the daemon API (stable device ids) ===", flush=True)
+    check_list_audio_api_stable_ids(app_dir)
 
     print("=== hamlib/rigctld.exe --version ===", flush=True)
     ver_res = run_checked([str(rigctld), "--version"], cwd=app_dir)
@@ -388,6 +393,171 @@ def smoke_test_parent_kill_reaps_daemon(app_dir: Path) -> None:
     raise RuntimeError(f"ohf-daemon pid {daemon_pid} kept running after its parent was killed")
 
 
+def _free_tcp_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _rigctld_answers(port: int) -> str | None:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(b"f\n")
+            return s.recv(256).decode("ascii", "replace").strip() or None
+    except OSError:
+        return None
+
+
+def smoke_test_managed_rigctld(app_dir: Path) -> None:
+    """--rigctld-managed starts the bundled rigctld and it dies with the daemon, even on a hard kill.
+
+    Uses Hamlib's Dummy rig (model 1) on a free loopback port and the UDP backend: no radio, sound device or COM port.
+    """
+    print("=== ohf-daemon.exe --rigctld-managed (Hamlib Dummy rig, loopback) ===", flush=True)
+    port = _free_tcp_port()
+    proc = subprocess.Popen(
+        [
+            str(app_dir / "ohf-daemon.exe"),
+            "--supervised",
+            "--callsign",
+            "N0CALL",
+            "--backend",
+            "udp",
+            "--api-port",
+            "0",
+            "--telemetry-port",
+            "0",
+            "--tnc-ctrl-port",
+            "0",
+            "--rx-dir",
+            "",
+            "--ptt",
+            "rigctld",
+            "--rigctld-managed",
+            "--rigctld-model",
+            "1",
+            "--rigctld-port",
+            str(port),
+        ],
+        cwd=app_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    try:
+        deadline = time.monotonic() + 30.0
+        for line in LineReader(proc.stdout).lines_until(deadline):
+            print(line, end="", flush=True)
+            if line.startswith("OHF_READY "):
+                break
+        answer = _rigctld_answers(port)
+        if not answer or not answer.split()[0].isdigit():
+            raise RuntimeError(f"managed rigctld on port {port} did not answer a frequency read: {answer!r}")
+        print(f"Managed rigctld answered on port {port}: f -> {answer.split()[0]}", flush=True)
+    finally:
+        # Hard kill: no stdin EOF, no cleanup code. The Job Object must take rigctld down with the daemon.
+        subprocess.run(["taskkill", "/F", "/PID", str(proc.pid)], check=False, capture_output=True)
+        proc.wait(timeout=15)
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if _rigctld_answers(port) is None:
+            print("Managed rigctld exited with the daemon after a hard kill.", flush=True)
+            return
+        time.sleep(0.25)
+    subprocess.run(["taskkill", "/F", "/IM", "rigctld.exe"], check=False)
+    raise RuntimeError(f"managed rigctld on port {port} kept running after ohf-daemon was killed")
+
+
+def _assert_stable_audio_ids(entries: list, source: str) -> None:
+    for e in entries:
+        api = e.get("hostapi")
+        if api and e.get("id") != f"{e.get('name')}, {api}":
+            # Allowed only when two devices share name and host API.
+            dupes = [x for x in entries if x.get("name") == e.get("name") and x.get("hostapi") == api]
+            if len(dupes) < 2 or not str(e.get("id", "")).isdigit():
+                raise RuntimeError(f"{source}: device id is not '<name>, <host API>': {e}")
+
+
+def check_list_audio_api_stable_ids(app_dir: Path) -> None:
+    """The GUI's Refresh Devices asks the running daemon's LIST_AUDIO; it must return stable ids too.
+
+    UDP loopback backend: no sound device is opened for streaming, no PTT, no COM port.
+    """
+    proc = subprocess.Popen(
+        [
+            str(app_dir / "ohf-daemon.exe"),
+            "--supervised",
+            "--callsign",
+            "N0CALL",
+            "--backend",
+            "udp",
+            "--api-port",
+            "0",
+            "--telemetry-port",
+            "0",
+            "--tnc-ctrl-port",
+            "0",
+            "--rx-dir",
+            "",
+        ],
+        cwd=app_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        ready = None
+        deadline = time.monotonic() + 30.0
+        for line in LineReader(proc.stdout).lines_until(deadline):
+            if line.startswith("OHF_READY "):
+                ready = json.loads(line.split(" ", 1)[1])
+                break
+        if not ready:
+            raise RuntimeError("ohf-daemon did not emit OHF_READY for the LIST_AUDIO check")
+        with socket.create_connection(("127.0.0.1", int(ready["api_port"])), timeout=5.0) as sock:
+            sock.sendall(b'{"cmd":"LIST_AUDIO"}\n')
+            sock.settimeout(10.0)
+            buf = b""
+            resp = None
+            while resp is None:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if not raw.strip():
+                        continue
+                    msg = json.loads(raw)
+                    if "inputs" in msg:
+                        resp = msg
+                        break
+        if not resp or not resp.get("ok"):
+            raise RuntimeError(f"LIST_AUDIO failed: {resp}")
+        _assert_stable_audio_ids(resp.get("inputs", []), "LIST_AUDIO inputs")
+        _assert_stable_audio_ids(resp.get("outputs", []), "LIST_AUDIO outputs")
+        dev_res = run_checked([str(app_dir / "ohf-daemon.exe"), "--list-devices-json"], cwd=app_dir)
+        parsed = json.loads(dev_res.stdout)
+        _assert_stable_audio_ids(parsed.get("inputs", []), "--list-devices-json inputs")
+        _assert_stable_audio_ids(parsed.get("outputs", []), "--list-devices-json outputs")
+        sample = [e.get("id") for e in resp.get("inputs", [])[:3]]
+        print(f"LIST_AUDIO and --list-devices-json return stable ids. Sample inputs: {sample}", flush=True)
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def smoke_test_gui_launch(app_dir: Path) -> None:
     gui = app_dir / "ohf-gui.exe"
     print("=== ohf-gui.exe launch-without-crash check ===", flush=True)
@@ -428,10 +598,14 @@ def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
         shutil.copytree(app_dir, spaced)
         smoke_test_daemon_and_hamlib(spaced, run_supervised=True)
         smoke_test_parent_kill_reaps_daemon(spaced)
+        smoke_test_managed_rigctld(spaced)
         smoke_test_gui_launch(spaced)
         assert_no_daemon_process()
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
+
+
+test_portable_zip.__test__ = False  # type: ignore[attr-defined]
 
 
 def test_installer(setup_exe: Path) -> None:
@@ -469,6 +643,9 @@ def test_installer(setup_exe: Path) -> None:
         print("Silent per-user install, smoke check, and uninstall passed.", flush=True)
     finally:
         shutil.rmtree(install_root, ignore_errors=True)
+
+
+test_installer.__test__ = False  # type: ignore[attr-defined]
 
 
 def main(argv: list[str] | None = None) -> int:

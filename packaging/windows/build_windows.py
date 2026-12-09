@@ -256,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
     shutil.copy2(PACKAGING_DIR / "THIRD_PARTY_NOTICES.txt", stage_dir / "THIRD_PARTY_NOTICES.txt")
     shutil.copy2(REPO_ROOT / "WINDOWS.md", stage_dir / "WINDOWS.md")
+    shutil.copy2(PACKAGING_DIR / "start-rigctld-flex.bat", stage_dir / "hamlib" / "start-rigctld-flex.bat")
     stage_all_licenses(stage_dir)
     (stage_dir / "licenses" / "portaudio" / "BUILD-INFO.txt").write_text(
         build_info_text(portaudio_dll), encoding="utf-8"

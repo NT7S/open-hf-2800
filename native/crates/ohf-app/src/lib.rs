@@ -1,6 +1,7 @@
 //! `ohf-app` — UI-agnostic client controller, daemon supervisor, ADIF logger & waterfall store.
 
 pub mod adif;
+pub mod audio_select;
 pub mod client;
 pub mod config;
 pub mod diagnostics;
@@ -253,6 +254,9 @@ winlink_enabled = true
             narrow_slots_hz: vec![],
             monitor_dgrams: false,
             dial_freq_hz: Some(7_078_000.0),
+            cat_live: Some(true),
+            cat_rig_model: Some(2036),
+            cat_rig_name: Some("SmartSDR".into()),
             rx_snr_db: Some(12.5),
             rx_evm_db: Some(-18.0),
             tx_check: TxCheckStatus {
