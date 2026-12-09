@@ -95,7 +95,7 @@ Choose your PTT driver:
 1. Click **Save & Start / Restart Modem** right below Step 3.
 2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1150 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
 3. Put your rig into a **dummy load** (or confirm the frequency is clear) and click **Test PTT (0.5 s)**. The rig should key for half a second and unkey cleanly, and a green notice will confirm `PTT test OK`.
-4. Click **Send G4 Calibration Burst** while watching your rig's ALC meter. Adjust your rig's **USB MOD** / **RF POWER** so ALC stays at **0 to barely tickling 1 bar**.
+4. Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your rig's power and ALC meters settle. Adjust your rig's **USB MOD** / **RF POWER** — or drag the **Live Digital TX Gain** slider in Step 4 in real time and click **Save Gain** — so ALC stays at **0 to barely tickling 1 bar**.
 
 ### Where Files Are Stored
 | Platform | Config (`client.toml`) | Inbox, JSONL Logs & ADIF (`ohf_qso_log.adi`) |

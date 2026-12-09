@@ -47,6 +47,7 @@ class L2ApiServer:
         self._srv: socket.socket | None = None
         self._clients: list[socket.socket] = []
         self._clients_lock = threading.Lock()
+        self._cal_owner_conn: socket.socket | None = None
         self._running = False
         self._accept_thread: threading.Thread | None = None
         self._status_thread: threading.Thread | None = None
@@ -246,6 +247,8 @@ class L2ApiServer:
             None if status.get("tx_waiting_sec") is None else int(status["tx_waiting_sec"]),
             L2ApiServer._pending_status_key(status.get("tx_pending") or []),
             status.get("tx_hold"),
+            status.get("calibrating_tx"),
+            status.get("tx_gain"),
             tuple((h.get("seq"), h.get("state"), h.get("utc")) for h in (status.get("tx_history") or [])[-3:]),
         )
 
@@ -345,20 +348,30 @@ class L2ApiServer:
                     del buf[: idx + 1]
                     if not line:
                         continue
-                    resp = self._handle_cmd(line)
+                    resp = self._handle_cmd(line, conn=conn)
                     conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
         except OSError:
             pass
         finally:
+            stop_cal = False
             with self._clients_lock:
                 if conn in self._clients:
                     self._clients.remove(conn)
+                if self._cal_owner_conn is conn or not self._clients:
+                    if self._cal_owner_conn is conn:
+                        self._cal_owner_conn = None
+                    stop_cal = True
+            if stop_cal and self.engine.is_calibrating_tx():
+                try:
+                    self.engine.stop_calibrate_tx()
+                except Exception:
+                    pass
             try:
                 conn.close()
             except OSError:
                 pass
 
-    def _handle_cmd(self, line: bytes) -> dict[str, Any]:
+    def _handle_cmd(self, line: bytes, conn: socket.socket | None = None) -> dict[str, Any]:
         try:
             req = json.loads(line.decode("utf-8"))
             cmd = str(req.get("cmd", "")).upper()
@@ -517,42 +530,32 @@ class L2ApiServer:
                 if not ok:
                     resp_ptt["error"] = "PTT driver did not acknowledge key-up (check CAT/CI-V baud, address, or serial port)"
                 return resp_ptt
+            if cmd == "SET_TX_GAIN":
+                if "gain" not in req:
+                    return {"ok": False, "cmd": cmd, "error": "SET_TX_GAIN requires 'gain'"}
+                gain_f = float(req["gain"])
+                applied = self.engine.set_tx_gain(gain_f)
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "gain": round(applied, 3)}
             if cmd == "CALIBRATE_TX":
                 if self.engine.unattended:
                     return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is disabled in --unattended mode"}
                 mode = str(req.get("mode", "burst_g4")).lower()
                 if mode == "stop":
-                    abort_fn = getattr(self.engine.backend, "abort_tx", None)
-                    if callable(abort_fn):
-                        abort_fn()
+                    with self._clients_lock:
+                        self._cal_owner_conn = None
+                    self.engine.stop_calibrate_tx()
+                    self._broadcast_status()
                     return {"ok": True, "cmd": cmd, "mode": "stop"}
-                if self.engine.tx_hold:
-                    return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is blocked while TX Hold is enabled"}
-                if self.engine.backend.is_tx_active():
-                    return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
-                cal_gear = "N1" if self.engine.narrow_only else "G4"
-                dec = evaluate_tx_policy(
-                    unattended=False,
-                    narrow_locked=self.engine.narrow_locked,
-                    dial_hz=self.engine.backend.get_dial_freq_hz(),
-                    has_live_cat=self.engine.backend.has_live_cat_freq(),
-                    gear_id=cal_gear,
-                    carrier_hz=1500.0,
-                    tx_kind="dgram",
-                    is_interrogation_reply=False,
-                )
-                if not dec.allowed:
-                    return {"ok": False, "cmd": cmd, "error": dec.reason}
-                msg = (f"DE {self.engine.local_addr.format()} OPEN-HF-2800 CALIBRATION 73! " * 8).encode("ascii")[:320]
-                tx = HARQPhyModem().encode_harq_burst(
-                    msg, gear_id=cal_gear, callsign=self.engine.local_addr.format(), seq_num=1, rv=0
-                )
-                threading.Thread(
-                    target=self.engine.backend.transmit,
-                    args=(tx.baseband_iq, tx.usb_audio),
-                    daemon=True,
-                ).start()
-                return {"ok": True, "cmd": cmd, "mode": mode, "gear": cal_gear, "duration_sec": round(tx.duration_sec, 2)}
+                dur = float(req["duration_sec"]) if req.get("duration_sec") is not None else None
+                gain = float(req["gain"]) if req.get("gain") is not None else None
+                ok, info = self.engine.start_calibrate_tx(mode=mode, duration_sec=dur, gain=gain)
+                if not ok:
+                    return {"ok": False, "cmd": cmd, **info}
+                if conn is not None:
+                    with self._clients_lock:
+                        self._cal_owner_conn = conn
+                return {"ok": True, "cmd": cmd, **info}
             if cmd == "SHUTDOWN":
                 if self._on_shutdown is not None:
                     threading.Thread(target=self._on_shutdown, daemon=True).start()

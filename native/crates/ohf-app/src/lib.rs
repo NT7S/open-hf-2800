@@ -303,6 +303,8 @@ winlink_enabled = true
             beacon_interval_sec: 0.0,
             id_count: 1,
             id_due_in_sec: 540.0,
+            calibrating_tx: false,
+            tx_gain: Some(0.5),
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -409,6 +411,8 @@ winlink_enabled = true
                 beacon_interval_sec: 0.0,
                 id_count: 0,
                 id_due_in_sec: 540.0,
+                calibrating_tx: false,
+                tx_gain: None,
             }
         }
 

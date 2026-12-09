@@ -90,16 +90,98 @@ class BaseRigBackend:
     _tx_stopped: bool = False
     _last_tx_aborted: bool = False
     _last_tx_keyed: bool = False
+    tx_gain: float = 1.0
+    _simple_tx_active: threading.Event | None = None
+    _simple_tx_abort: threading.Event | None = None
     on_audio_tap: Callable[[np.ndarray, bool], None] | None = None
 
     def is_tx_active(self) -> bool:
-        return False
+        ev = self._simple_tx_active
+        return bool(ev is not None and ev.is_set())
+
+    def set_tx_gain(self, gain: float) -> float:
+        """Update digital TX output gain live (clamped to 0.05..1.00; non-finite values ignored)."""
+        try:
+            g = float(gain)
+        except (TypeError, ValueError):
+            return float(self.tx_gain)
+        if not math.isfinite(g):
+            return float(self.tx_gain)
+        self.tx_gain = max(0.05, min(1.0, g))
+        return float(self.tx_gain)
+
+    def get_tx_timeout_sec(self) -> float:
+        """Maximum single-transmission duration enforced by the hardware PTT watchdog."""
+        ptt = getattr(self, "ptt", None)
+        if ptt is not None and hasattr(ptt, "max_tx_sec"):
+            return max(1.0, float(ptt.max_tx_sec))
+        return 15.0
 
     def test_ptt(self, duration_ms: int = 500) -> bool:
         return False
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
+
+    def transmit_continuous(self, loop_audio: np.ndarray, *, max_sec: float = 15.0) -> dict[str, Any]:
+        """Loop `loop_audio` continuously with live `self.tx_gain` scaling until `abort_tx()` or `max_sec`."""
+        base = np.asarray(loop_audio, dtype=np.float32).reshape(-1)
+        if base.size == 0:
+            raise ValueError("loop_audio must not be empty")
+        if self._simple_tx_active is None:
+            self._simple_tx_active = threading.Event()
+        if self._simple_tx_abort is None:
+            self._simple_tx_abort = threading.Event()
+        if not self._begin_simple_tx():
+            return {"keyed": False, "aborted": True, "elapsed_sec": 0.0, "timed_out": False}
+        self._simple_tx_abort.clear()
+        self._simple_tx_active.set()
+        limit = max(0.2, float(max_sec))
+        block = 1024
+        pos = 0
+        prev_gain = float(self.tx_gain)
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            while not self._simple_tx_abort.is_set() and not self._tx_stopped and not getattr(self, "_closed", False):
+                elapsed = time.monotonic() - t0
+                if elapsed >= limit:
+                    timed_out = True
+                    break
+                rem_samples = block
+                if pos + rem_samples <= base.size:
+                    raw = base[pos : pos + rem_samples]
+                    pos = (pos + rem_samples) % base.size
+                else:
+                    first = base[pos:]
+                    need = rem_samples - first.size
+                    reps = (need + base.size - 1) // base.size
+                    tail = np.tile(base, reps)[:need]
+                    raw = np.concatenate([first, tail])
+                    pos = need % base.size
+                target_gain = float(self.tx_gain)
+                ramp = np.linspace(prev_gain, target_gain, raw.size, dtype=np.float32)
+                prev_gain = target_gain
+                out = np.clip(raw * ramp, -0.99, 0.99)
+                if self.on_audio_tap is not None:
+                    try:
+                        self.on_audio_tap(out, True)
+                    except Exception:
+                        pass
+                dt = min(block / AUDIO_FS_HZ, max(0.0, limit - (time.monotonic() - t0)))
+                if dt > 0.0:
+                    self._simple_tx_abort.wait(dt)
+            aborted = bool(self._simple_tx_abort.is_set() or self._tx_stopped or getattr(self, "_closed", False))
+            if aborted:
+                self._last_tx_aborted = True
+            return {
+                "keyed": True,
+                "aborted": aborted,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+                "timed_out": timed_out,
+            }
+        finally:
+            self._simple_tx_active.clear()
 
     def set_tx_inhibit(self, enabled: bool) -> None:
         """Inhibit any new PTT key-up while operator TX Hold is engaged."""
@@ -142,6 +224,8 @@ class BaseRigBackend:
     def abort_tx(self) -> None:
         """Stop a burst in progress and drop PTT as soon as the backend allows (operator TX Hold)."""
         self._last_tx_aborted = True
+        if self._simple_tx_abort is not None:
+            self._simple_tx_abort.set()
         return None
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
@@ -2367,18 +2451,33 @@ class SoundDeviceBackend(BaseRigBackend):
         self.input_device = input_device
         self.output_device = output_device
         raw_ptt = ptt or VoxPtt()
-        self.ptt: BasePttDriver = (
-            raw_ptt if isinstance(raw_ptt, PttWatchdog) else PttWatchdog(raw_ptt, max_tx_sec=tx_timeout_sec, on_timeout=sd.stop)
-        )
-        self.ptt_lead_ms = float(ptt_lead_ms)
-        self.ptt_tail_ms = float(ptt_tail_ms)
-        self.tx_gain = float(tx_gain)
-        self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
-        self._cat = CatPoller(self.ptt)
-
+        self._out_stream: Any = None
         self._tx_active = threading.Event()
         self._tx_abort = threading.Event()
         self._tx_lock = threading.Lock()
+
+        def _on_wd_timeout() -> None:
+            self._tx_abort.set()
+            st = self._out_stream
+            if st is not None:
+                try:
+                    st.abort()
+                except Exception:
+                    pass
+            try:
+                sd.stop()
+            except Exception:
+                pass
+
+        self.ptt: BasePttDriver = (
+            raw_ptt if isinstance(raw_ptt, PttWatchdog) else PttWatchdog(raw_ptt, max_tx_sec=tx_timeout_sec, on_timeout=_on_wd_timeout)
+        )
+        self.ptt_lead_ms = float(ptt_lead_ms)
+        self.ptt_tail_ms = float(ptt_tail_ms)
+        self.tx_gain = max(0.05, min(1.0, float(tx_gain))) if math.isfinite(float(tx_gain)) else 1.0
+        self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
+        self._cat = CatPoller(self.ptt)
+
         self._closed = False
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
@@ -2507,11 +2606,17 @@ class SoundDeviceBackend(BaseRigBackend):
         return lock
 
     def abort_tx(self) -> None:
-        """Operator TX Hold: stop playback now; the transmit path then drops PTT in its `finally`."""
+        """Operator TX Hold / calibration stop: halt playback now and drop PTT."""
         self._last_tx_aborted = True
         with self._get_tx_lock():
             self._tx_abort.set()
+            st = getattr(self, "_out_stream", None)
             try:
+                if st is not None:
+                    try:
+                        st.abort()
+                    except Exception:
+                        pass
                 self._sd.stop()
             finally:
                 try:
@@ -2612,6 +2717,185 @@ class SoundDeviceBackend(BaseRigBackend):
             finally:
                 self._tx_active.clear()
 
+    def transmit_continuous(self, loop_audio: np.ndarray, *, max_sec: float = 15.0) -> dict[str, Any]:
+        """Stream `loop_audio` seamlessly with live `self.tx_gain` ramping until `abort_tx()` or `max_sec`."""
+        base = np.asarray(loop_audio, dtype=np.float32).reshape(-1)
+        if base.size == 0:
+            raise ValueError("loop_audio must not be empty")
+        limit = max(0.2, min(float(max_sec), self.get_tx_timeout_sec()))
+        with self._get_tx_lock():
+            self._tx_active.set()
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
+        self._last_tx_keyed = False
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            self._detector.reset()
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    self._last_tx_aborted = True
+                    return {"keyed": False, "aborted": True, "elapsed_sec": 0.0, "timed_out": False}
+                ptt_attempted = True
+                self._last_tx_keyed = True
+                self.ptt.set_ptt(True)
+            t0 = time.monotonic()
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
+            out_stream_cls = getattr(self._sd, "OutputStream", None)
+            if not self._tx_abort.is_set() and out_stream_cls is not None:
+                callback_stop = getattr(self._sd, "CallbackStop", StopIteration)
+                done_ev = threading.Event()
+                state = {"pos": 0, "prev_gain": float(self.tx_gain), "lead_left": int(0.04 * AUDIO_FS_HZ), "timed_out": False}
+                deadline = t0 + limit
+
+                def _cb(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+                    if self._tx_abort.is_set() or getattr(self, "_closed", False):
+                        outdata.fill(0.0)
+                        done_ev.set()
+                        raise callback_stop()
+                    if time.monotonic() >= deadline:
+                        state["timed_out"] = True
+                        outdata.fill(0.0)
+                        done_ev.set()
+                        raise callback_stop()
+                    lead_left = int(state["lead_left"])
+                    if lead_left >= frames:
+                        state["lead_left"] = lead_left - frames
+                        outdata.fill(0.0)
+                        return
+                    buf = np.empty(frames, dtype=np.float32)
+                    off = 0
+                    if lead_left > 0:
+                        buf[:lead_left] = 0.0
+                        off = lead_left
+                        state["lead_left"] = 0
+                    need = frames - off
+                    pos = int(state["pos"])
+                    if pos + need <= base.size:
+                        raw = base[pos : pos + need]
+                        pos = (pos + need) % base.size
+                    else:
+                        first = base[pos:]
+                        rem = need - first.size
+                        reps = (rem + base.size - 1) // base.size
+                        raw = np.concatenate([first, np.tile(base, reps)[:rem]])
+                        pos = rem % base.size
+                    state["pos"] = pos
+                    target_gain = float(self.tx_gain)
+                    prev_gain = float(state["prev_gain"])
+                    ramp = np.linspace(prev_gain, target_gain, need, dtype=np.float32)
+                    state["prev_gain"] = target_gain
+                    buf[off:] = np.clip(raw * ramp, -0.99, 0.99)
+                    outdata[:, 0] = buf
+                    if self.on_audio_tap is not None:
+                        try:
+                            self.on_audio_tap(buf.copy(), True)
+                        except Exception:
+                            pass
+
+                stream = out_stream_cls(
+                    device=self.output_device,
+                    samplerate=int(AUDIO_FS_HZ),
+                    channels=1,
+                    dtype="float32",
+                    blocksize=1024,
+                    callback=_cb,
+                    finished_callback=done_ev.set,
+                )
+                try:
+                    with self._get_tx_lock():
+                        if not self._tx_abort.is_set():
+                            self._out_stream = stream
+                            stream.start()
+                        else:
+                            done_ev.set()
+                    while not done_ev.is_set() and not self._tx_abort.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            state["timed_out"] = True
+                            break
+                        self._tx_abort.wait(min(0.05, rem))
+                    timed_out = bool(state["timed_out"])
+                finally:
+                    with self._get_tx_lock():
+                        self._out_stream = None
+                    try:
+                        stream.abort()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            elif not self._tx_abort.is_set():
+                # Minimal fallback for fake sounddevice mocks lacking OutputStream.
+                block = 2048
+                pos = 0
+                prev_gain = float(self.tx_gain)
+                deadline = t0 + limit
+                while not self._tx_abort.is_set():
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    if pos + block <= base.size:
+                        raw = base[pos : pos + block]
+                        pos = (pos + block) % base.size
+                    else:
+                        first = base[pos:]
+                        rem = block - first.size
+                        reps = (rem + base.size - 1) // base.size
+                        raw = np.concatenate([first, np.tile(base, reps)[:rem]])
+                        pos = rem % base.size
+                    target_gain = float(self.tx_gain)
+                    ramp = np.linspace(prev_gain, target_gain, raw.size, dtype=np.float32)
+                    prev_gain = target_gain
+                    chunk = np.clip(raw * ramp, -0.99, 0.99)
+                    if self.on_audio_tap is not None:
+                        try:
+                            self.on_audio_tap(chunk, True)
+                        except Exception:
+                            pass
+                    with self._get_tx_lock():
+                        playing = not self._tx_abort.is_set()
+                        if playing:
+                            self._sd.play(chunk, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=False)
+                    if playing:
+                        self._tx_abort.wait(min(block / AUDIO_FS_HZ, max(0.0, deadline - time.monotonic())))
+            aborted = bool(self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before)
+            if aborted:
+                self._last_tx_aborted = True
+            return {
+                "keyed": ptt_attempted,
+                "aborted": aborted,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+                "timed_out": timed_out,
+            }
+        finally:
+            try:
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
+                    time.sleep(0.08)
+                while True:
+                    try:
+                        self._raw_rx_q.get_nowait()
+                    except queue.Empty:
+                        break
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
+
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:
             return self._rx_q.get(timeout=timeout_sec)
@@ -2660,6 +2944,7 @@ class PipeWireCivBackend(BaseRigBackend):
         raw_ptt = ptt or VoxPtt()
 
         def _kill_play() -> None:
+            self._tx_abort.set()
             p = self._play_proc
             if p is not None and p.poll() is None:
                 try:
@@ -2672,7 +2957,7 @@ class PipeWireCivBackend(BaseRigBackend):
         )
         self.ptt_lead_ms = float(ptt_lead_ms)
         self.ptt_tail_ms = float(ptt_tail_ms)
-        self.tx_gain = float(tx_gain)
+        self.tx_gain = max(0.05, min(1.0, float(tx_gain))) if math.isfinite(float(tx_gain)) else 1.0
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
         self._cat = CatPoller(self.ptt)
 
@@ -2832,6 +3117,136 @@ class PipeWireCivBackend(BaseRigBackend):
                     except OSError:
                         pass
                 if ptt_attempted:
+                    time.sleep(0.08)
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
+
+    def transmit_continuous(self, loop_audio: np.ndarray, *, max_sec: float = 15.0) -> dict[str, Any]:
+        """Stream `loop_audio` through raw `paplay` with live `self.tx_gain` ramping until `abort_tx()` or `max_sec`."""
+        base = np.asarray(loop_audio, dtype=np.float32).reshape(-1)
+        if base.size == 0:
+            raise ValueError("loop_audio must not be empty")
+        limit = max(0.2, min(float(max_sec), self.get_tx_timeout_sec()))
+        with self._get_tx_lock():
+            self._tx_active.set()
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
+        self._last_tx_keyed = False
+        t0 = time.monotonic()
+        timed_out = False
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            self._detector.reset()
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    self._last_tx_aborted = True
+                    return {"keyed": False, "aborted": True, "elapsed_sec": 0.0, "timed_out": False}
+                ptt_attempted = True
+                self._last_tx_keyed = True
+                self.ptt.set_ptt(True)
+            t0 = time.monotonic()
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
+            with self._get_tx_lock():
+                if not self._tx_abort.is_set():
+                    proc = subprocess.Popen(
+                        [
+                            "paplay",
+                            "--raw",
+                            f"--rate={int(AUDIO_FS_HZ)}",
+                            "--channels=1",
+                            "--format=float32le",
+                            "--latency-msec=40",
+                            "-d",
+                            self.sink_name,
+                        ],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self._play_proc = proc
+            if proc is not None and proc.stdin is not None:
+                block = 1024
+                pos = 0
+                prev_gain = float(self.tx_gain)
+                deadline = t0 + limit
+                stream_t0 = time.monotonic()
+                written_samples = 0
+                try:
+                    while not self._tx_abort.is_set():
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        if pos + block <= base.size:
+                            raw = base[pos : pos + block]
+                            pos = (pos + block) % base.size
+                        else:
+                            first = base[pos:]
+                            rem = block - first.size
+                            reps = (rem + base.size - 1) // base.size
+                            raw = np.concatenate([first, np.tile(base, reps)[:rem]])
+                            pos = rem % base.size
+                        target_gain = float(self.tx_gain)
+                        ramp = np.linspace(prev_gain, target_gain, raw.size, dtype=np.float32)
+                        prev_gain = target_gain
+                        chunk = np.clip(raw * ramp, -0.99, 0.99).astype("<f4")
+                        try:
+                            proc.stdin.write(chunk.tobytes())
+                            proc.stdin.flush()
+                        except (BrokenPipeError, OSError):
+                            break
+                        written_samples += chunk.size
+                        if self.on_audio_tap is not None:
+                            try:
+                                self.on_audio_tap(chunk.copy(), True)
+                            except Exception:
+                                pass
+                        target_t = stream_t0 + (written_samples / AUDIO_FS_HZ)
+                        sleep_s = min(target_t - time.monotonic(), deadline - time.monotonic())
+                        if sleep_s > 0.001:
+                            self._tx_abort.wait(sleep_s)
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        pass
+                    with self._get_tx_lock():
+                        if self._play_proc is proc:
+                            self._play_proc = None
+            aborted = bool(self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before)
+            if aborted:
+                self._last_tx_aborted = True
+            return {
+                "keyed": ptt_attempted,
+                "aborted": aborted,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+                "timed_out": timed_out,
+            }
+        finally:
+            try:
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
                     time.sleep(0.08)
                 self._detector.reset()
             finally:

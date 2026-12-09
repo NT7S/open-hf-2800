@@ -142,8 +142,8 @@ Clean linear audio is essential for high-order APSK gears (`G5`–`G7`) and keep
 4. **Calibrate TX drive into a dummy load:**
    - Start with **Digital TX Gain** at **`0.50`** in `ohf-gui`.
    - Click **Test PTT (0.5 s)** to confirm clean key-up and release.
-   - Click **Send G4 Calibration Burst** while watching your transceiver's ALC meter.
-   - Adjust your **radio's USB MOD / DAX TX / RF POWER** control so ALC stays at **zero or barely tickling the first bar**. Only trim **Digital TX Gain** in `ohf-gui` if the radio's own input gain cannot be lowered enough.
+   - Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your transceiver's power and ALC meters settle. You can choose **G4 OFDM** (realistic PAPR) or **1500 Hz Tone**.
+   - Adjust your **radio's USB MOD / DAX TX / RF POWER** control — or drag the **Live Digital TX Gain** slider right in Step 4 in real time (then click **Save Gain**) — so ALC stays at **zero or barely tickling the first bar**. Only trim **Digital TX Gain** in `ohf-gui` if the radio's own input gain cannot be lowered enough.
 
 See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & KISS bridges, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
 
