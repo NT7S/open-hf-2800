@@ -9,6 +9,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from build_portaudio import apply_wdmks_free_fix
 from build_windows import create_portable_zip, to_numeric_version
 from stage_licenses import (
     VENDORED_DIR,
@@ -43,6 +44,37 @@ class PortableZipTests(unittest.TestCase):
             with zipfile.ZipFile(out) as zf:
                 self.assertEqual(zf.read("bundle/licenses/LICENSE"), b"mit\n")
                 self.assertGreaterEqual(zf.getinfo("bundle/licenses/LICENSE").date_time[0], 1980)
+
+
+class PortAudioFixTests(unittest.TestCase):
+    BUGGY = (
+        "    if( result != paNoError )\r\n    {{\r\n        PaUtil_FreeMemory( ksMultipleItem );\r\n    }}\r\n"
+    )
+
+    def _tree(self, root: Path, wdmks_sites: int, utils_sites: int) -> None:
+        for rel, n in (
+            ("src/hostapi/wdmks/pa_win_wdmks.c", wdmks_sites),
+            ("src/os/win/pa_win_wdmks_utils.c", utils_sites),
+        ):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(("/* x */\r\n" + self.BUGGY.format() * n).encode())
+
+    def test_backport_frees_the_allocation_and_clears_out_param(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root, 2, 1)
+            apply_wdmks_free_fix(root)
+            text = (root / "src/hostapi/wdmks/pa_win_wdmks.c").read_bytes().decode()
+            self.assertNotIn("PaUtil_FreeMemory( ksMultipleItem );", text)
+            self.assertEqual(text.count("PaUtil_FreeMemory( *ksMultipleItem );\r\n        *ksMultipleItem = NULL;\r\n"), 2)
+
+    def test_backport_refuses_unexpected_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root, 1, 1)
+            with self.assertRaises(RuntimeError):
+                apply_wdmks_free_fix(root)
 
 
 class LicenseExpressionTests(unittest.TestCase):
