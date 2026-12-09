@@ -56,6 +56,27 @@ impl PttKind {
     }
 }
 
+/// A one-click starting point for the managed rigctld fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RigctldPreset {
+    pub label: &'static str,
+    pub model: u32,
+    pub rig_path: &'static str,
+    pub serial_speed: u32,
+}
+
+pub const RIGCTLD_PRESETS: [RigctldPreset; 1] = [RigctldPreset {
+    label: "FlexRadio SmartSDR CAT (TCP)",
+    model: 2036,
+    rig_path: "127.0.0.1:60000",
+    serial_speed: 0,
+}];
+
+/// Hamlib's built-in test rigs (1 = Dummy, 6 = Dummy without VFO). Neither is a real radio.
+pub fn is_hamlib_dummy_model(model: i64) -> bool {
+    model == 1 || model == 6
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColormapKind {
@@ -106,6 +127,14 @@ pub struct ClientConfig {
     pub flrig_port: u16,
     pub rigctld_host: String,
     pub rigctld_port: u16,
+    /// Let the daemon start and stop the bundled `hamlib/rigctld` itself (off = use a rigctld you run).
+    pub rigctld_managed: bool,
+    /// Hamlib model for the managed rigctld (2036 = FlexRadio SmartSDR CAT).
+    pub rigctld_model: u32,
+    /// Rig path for the managed rigctld: COM port, /dev/tty*, or host:port (SmartSDR CAT TCP).
+    pub rigctld_rig_path: String,
+    /// Serial baud for the managed rigctld (0 = Hamlib default; unused for TCP rigs).
+    pub rigctld_serial_speed: u32,
     pub serial_port: String,
     pub civ_port: String,
     pub civ_baud: u32,
@@ -193,6 +222,10 @@ impl Default for ClientConfig {
             flrig_port: 12345,
             rigctld_host: "127.0.0.1".into(),
             rigctld_port: 4532,
+            rigctld_managed: false,
+            rigctld_model: RIGCTLD_PRESETS[0].model,
+            rigctld_rig_path: RIGCTLD_PRESETS[0].rig_path.into(),
+            rigctld_serial_speed: 0,
             serial_port: "/dev/ttyUSB0".into(),
             civ_port: if cfg!(windows) { "COM3".into() } else { "/dev/ttyUSB0".into() },
             civ_baud: 19200,

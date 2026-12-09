@@ -21,6 +21,7 @@ from typing import Any
 from open_hf_bench.framing import BeaconCaps, GEAR_ID_TO_IDX
 
 from .api_server import L2ApiClient, L2ApiServer
+from .audio_devices import stable_audio_ids as stable_audio_ids
 from .file_transfer import (
     AutoFileReceiver,
     FILE_STREAM_ID,
@@ -94,6 +95,7 @@ def _parse_audio_dev(val: str | None) -> int | str | None:
         return val
 
 
+
 def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     if args.ptt == "civ":
         return CivPtt(args.civ_port, baud=args.civ_baud, rig_addr=int(args.civ_addr, 0))
@@ -150,6 +152,15 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--rigctld-host", default="127.0.0.1", help="Hamlib rigctld host")
     p.add_argument("--rigctld-port", type=int, default=4532, help="Hamlib rigctld port")
+    p.add_argument(
+        "--rigctld-managed",
+        action="store_true",
+        help="Start and supervise rigctld ourselves on 127.0.0.1:--rigctld-port (needs --rigctld-model)",
+    )
+    p.add_argument("--rigctld-exe", default="", help="rigctld executable (default: bundled hamlib\\rigctld, then PATH)")
+    p.add_argument("--rigctld-model", type=int, default=0, help="Hamlib model for managed rigctld (e.g. 2036 = FlexRadio SmartSDR)")
+    p.add_argument("--rigctld-rig-path", default="", help="Rig path for managed rigctld: COM port, /dev/tty*, or host:port")
+    p.add_argument("--rigctld-serial-speed", type=int, default=0, help="Serial baud for managed rigctld (0 = Hamlib default)")
     p.add_argument("--flrig-host", default="127.0.0.1", help="FLRIG XML-RPC host")
     p.add_argument("--flrig-port", type=int, default=12345, help="FLRIG XML-RPC port")
     p.add_argument("--serial-port", default="/dev/ttyUSB0", help="Serial port for --ptt rts|dtr (e.g. COM4 or /dev/ttyUSB0)")
@@ -271,27 +282,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         probed_audio = False
         if args.list_devices_json or args.list_audio_json:
             probed_audio = True
-            try:
-                import sounddevice as sd
+            from .audio_devices import probe_audio_devices
 
-                devs = sd.query_devices()
-                try:
-                    def_in, def_out = sd.default.device
-                except Exception:
-                    def_in, def_out = (-1, -1)
-                for idx, d in enumerate(devs):
-                    entry = {
-                        "id": str(idx),
-                        "name": str(d.get("name", f"dev-{idx}")),
-                        "is_default": False,
-                        "sample_rates": [int(d.get("default_samplerate", 48000))],
-                    }
-                    if int(d.get("max_input_channels", 0)) > 0:
-                        inputs.append({**entry, "is_default": idx == def_in})
-                    if int(d.get("max_output_channels", 0)) > 0:
-                        outputs.append({**entry, "is_default": idx == def_out})
-            except Exception as exc:
-                print(f"[ohf-daemon] Audio device probe failed: {exc}", file=sys.stderr, flush=True)
+            # "name, host API" IDs, unique per direction (same IDs as LIST_AUDIO).
+            inputs, outputs, err = probe_audio_devices()
+            if err:
+                print(f"[ohf-daemon] Audio device probe failed: {err}", file=sys.stderr, flush=True)
         if args.list_devices_json or args.list_serial_json:
             try:
                 from serial.tools import list_ports
@@ -321,9 +317,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     if args.list_audio:
         devs = list_sounddevice_devices()
-        print("Available PortAudio devices (use index or unique name substring with --audio-in / --audio-out):")
+        print(
+            "Available PortAudio devices. For --audio-in / --audio-out use the quoted \"name, host API\" "
+            "(stable across restarts), a unique name substring, or the index (can change when USB devices change):"
+        )
         for d in devs:
-            print(f"  [{d['index']:2d}] {d['name']}  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
+            label = f"{d['name']}, {d['hostapi']}" if d.get("hostapi") else d["name"]
+            print(f"  [{d['index']:2d}] \"{label}\"  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
         if sys.platform == "win32" and argv is None:
             try:
                 sys.stdout.flush()
@@ -344,356 +344,390 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
     manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
 
-    backend: BaseRigBackend
-    if args.backend == "udp":
-        bh, bp = _parse_host_port(args.udp_bind)
-        ph, pp = _parse_host_port(args.udp_peer)
-        backend = UdpAudioBackend(bh, bp, ph, pp)
-        if manual_freq is not None:
-            backend.set_manual_freq_hz(manual_freq)
-    elif args.backend == "pipewire":
-        if not args.sink or not args.source:
-            raise SystemExit("--sink and --source are required for --backend pipewire")
-        backend = PipeWireCivBackend(
-            args.sink,
-            args.source,
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
-        )
-    else:
-        backend = SoundDeviceBackend(
-            input_device=_parse_audio_dev(args.audio_in),
-            output_device=_parse_audio_dev(args.audio_out),
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
-        )
+    managed_rigctld = None
+    # Everything after this point runs under one try/finally so any start-up failure (backend init,
+    # API port in use, ...) still stops a managed rigctld instead of orphaning it (it has no Job Object
+    # outside Windows).
+    try:
+        if args.rigctld_managed and args.ptt == "rigctld":
+            from open_hf_l2.rigctld_manager import ManagedRigctld, find_rigctld
 
-    if args.calibrate_tx:
+            exe = find_rigctld(args.rigctld_exe)
+            if exe is None:
+                print("[ohf-daemon] --rigctld-managed: rigctld not found (bundled hamlib folder or PATH); not starting it.", flush=True)
+            elif args.rigctld_model <= 0:
+                print("[ohf-daemon] --rigctld-managed needs --rigctld-model; not starting rigctld.", flush=True)
+            else:
+                args.rigctld_host = "127.0.0.1"
+                managed_rigctld = ManagedRigctld(
+                    exe,
+                    model=args.rigctld_model,
+                    rig_path=args.rigctld_rig_path,
+                    listen_port=args.rigctld_port,
+                    serial_speed=args.rigctld_serial_speed,
+                )
+                if not managed_rigctld.start():
+                    print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
+
+
+        backend: BaseRigBackend | None = None
         try:
-            if args.unattended:
+            if args.backend == "udp":
+                bh, bp = _parse_host_port(args.udp_bind)
+                ph, pp = _parse_host_port(args.udp_peer)
+                backend = UdpAudioBackend(bh, bp, ph, pp)
+                if manual_freq is not None:
+                    backend.set_manual_freq_hz(manual_freq)
+            elif args.backend == "pipewire":
+                if not args.sink or not args.source:
+                    raise SystemExit("--sink and --source are required for --backend pipewire")
+                backend = PipeWireCivBackend(
+                    args.sink,
+                    args.source,
+                    ptt=_build_ptt(args),
+                    ptt_lead_ms=args.ptt_lead_ms,
+                    ptt_tail_ms=args.ptt_tail_ms,
+                    tx_gain=args.tx_gain,
+                    tx_timeout_sec=args.tx_timeout,
+                    narrow_slots_hz=narrow_slots,
+                    manual_freq_hz=manual_freq,
+                )
+            else:
+                backend = SoundDeviceBackend(
+                    input_device=_parse_audio_dev(args.audio_in),
+                    output_device=_parse_audio_dev(args.audio_out),
+                    ptt=_build_ptt(args),
+                    ptt_lead_ms=args.ptt_lead_ms,
+                    ptt_tail_ms=args.ptt_tail_ms,
+                    tx_gain=args.tx_gain,
+                    tx_timeout_sec=args.tx_timeout,
+                    narrow_slots_hz=narrow_slots,
+                    manual_freq_hz=manual_freq,
+                )
+        except BaseException:
+            if backend is not None:
+                backend.close()
+            raise
+
+        if args.calibrate_tx:
+            try:
+                if args.unattended:
+                    print(
+                        "[ohf-daemon] REFUSED: --calibrate-tx is a manual attended dummy-load procedure "
+                        "and cannot run with --unattended.",
+                        flush=True,
+                    )
+                    return 2
+                cal_gear = "N1" if args.narrow_only else "G4"
+                dec = evaluate_tx_policy(
+                    unattended=False,
+                    narrow_locked=args.narrow_only,
+                    dial_hz=backend.get_dial_freq_hz(),
+                    has_live_cat=backend.has_live_cat_freq(),
+                    gear_id=cal_gear,
+                    carrier_hz=1500.0,
+                    tx_kind="dgram",
+                    is_interrogation_reply=False,
+                )
+                if not dec.allowed:
+                    print(f"[ohf-daemon] REFUSED --calibrate-tx: {dec.reason}", flush=True)
+                    return 2
+                phy = HARQPhyModem()
+                msg_len = 96 if args.narrow_only else 900
+                msg = (f"DE {args.callsign.upper()} OPEN-HF-2800 TX ALC CALIBRATION BURST (SET 0-1 BAR ALC) 73! " * 14).encode("ascii")[:msg_len]
+                tx = phy.encode_harq_burst(msg, gear_id=cal_gear, callsign=args.callsign.upper(), seq_num=1, rv=0)
                 print(
-                    "[ohf-daemon] REFUSED: --calibrate-tx is a manual attended dummy-load procedure "
-                    "and cannot run with --unattended.",
+                    f"[ohf-daemon] Sending {tx.duration_sec:.2f}s {cal_gear} calibration burst (tx_gain={args.tx_gain:.2f}, "
+                    f"OBW99={tx.spectrum.obw_99_hz:.0f} Hz, PAPR={tx.papr_999_db:.2f} dB)..."
+                )
+                backend.transmit(tx.baseband_iq, tx.usb_audio)
+                print(
+                    "[ohf-daemon] Calibration burst complete. Keep OS mixer near 100% and adjust the radio's "
+                    "USB MOD / RF POWER (or --tx-gain if needed) for 0-1 bar ALC."
+                )
+                return 0
+            finally:
+                backend.close()
+
+        log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
+        logger: FieldTrialLogger | None = (
+            FieldTrialLogger(log_dir_str, callsign=args.callsign, save_failed_wavs=args.save_failed_wavs)
+            if log_dir_str
+            else None
+        )
+        if logger is not None:
+            logger.log_startup(
+                backend=args.backend,
+                ptt=args.ptt,
+                audio_in=args.audio_in or args.source,
+                audio_out=args.audio_out or args.sink,
+                tx_gain=args.tx_gain,
+                initial_gear=args.initial_gear,
+                min_gear=args.min_gear,
+                max_gear=args.max_gear,
+                ack_timeout=args.ack_timeout,
+                tx_timeout=args.tx_timeout,
+                save_failed_wavs=args.save_failed_wavs,
+            )
+            if isinstance(backend, SoundDeviceBackend):
+                backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
+
+        # 0.5-second live RX audio health check on startup (immediately catches silent/muted/clipping rigs!)
+        rx_probe = backend.probe_rx_level(0.5)
+        if rx_probe is not None:
+            pk, rm = rx_probe
+            if pk < 0.0002:
+                print(
+                    f"[ohf-daemon] WARNING: RX audio appears SILENT (peak={pk:.4f}, rms={rm:.4f})! "
+                    "Check rig USB AF Output, Linux PipeWire duplex profile, or --audio-in index.",
                     flush=True,
                 )
-                return 2
-            cal_gear = "N1" if args.narrow_only else "G4"
-            dec = evaluate_tx_policy(
-                unattended=False,
-                narrow_locked=args.narrow_only,
-                dial_hz=backend.get_dial_freq_hz(),
-                has_live_cat=backend.has_live_cat_freq(),
-                gear_id=cal_gear,
-                carrier_hz=1500.0,
-                tx_kind="dgram",
-                is_interrogation_reply=False,
-            )
-            if not dec.allowed:
-                print(f"[ohf-daemon] REFUSED --calibrate-tx: {dec.reason}", flush=True)
-                return 2
-            phy = HARQPhyModem()
-            msg_len = 96 if args.narrow_only else 900
-            msg = (f"DE {args.callsign.upper()} OPEN-HF-2800 TX ALC CALIBRATION BURST (SET 0-1 BAR ALC) 73! " * 14).encode("ascii")[:msg_len]
-            tx = phy.encode_harq_burst(msg, gear_id=cal_gear, callsign=args.callsign.upper(), seq_num=1, rv=0)
-            print(
-                f"[ohf-daemon] Sending {tx.duration_sec:.2f}s {cal_gear} calibration burst (tx_gain={args.tx_gain:.2f}, "
-                f"OBW99={tx.spectrum.obw_99_hz:.0f} Hz, PAPR={tx.papr_999_db:.2f} dB)..."
-            )
-            backend.transmit(tx.baseband_iq, tx.usb_audio)
-            print(
-                "[ohf-daemon] Calibration burst complete. Keep OS mixer near 100% and adjust the radio's "
-                "USB MOD / RF POWER (or --tx-gain if needed) for 0-1 bar ALC."
-            )
-            return 0
-        finally:
-            backend.close()
+                rx_status = "silent"
+            elif pk > 0.95:
+                print(
+                    f"[ohf-daemon] WARNING: RX audio CLIPPING (peak={pk:.3f}, rms={rm:.3f})! "
+                    "Lower rig USB AF output level or OS capture volume.",
+                    flush=True,
+                )
+                rx_status = "clipping"
+            else:
+                print(f"[ohf-daemon] RX Audio Check: peak={pk:.3f} rms={rm:.3f} (OK — live audio detected)", flush=True)
+                rx_status = "ok"
+            if logger is not None:
+                logger.log_event("rx_audio_check", status=rx_status, peak=round(pk, 4), rms=round(rm, 4))
 
-    log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
-    logger: FieldTrialLogger | None = (
-        FieldTrialLogger(log_dir_str, callsign=args.callsign, save_failed_wavs=args.save_failed_wavs)
-        if log_dir_str
-        else None
-    )
-    if logger is not None:
-        logger.log_startup(
-            backend=args.backend,
-            ptt=args.ptt,
-            audio_in=args.audio_in or args.source,
-            audio_out=args.audio_out or args.sink,
-            tx_gain=args.tx_gain,
+        engine = OpenHFLinkEngine(
+            callsign=args.callsign,
+            backend=backend,
             initial_gear=args.initial_gear,
             min_gear=args.min_gear,
             max_gear=args.max_gear,
-            ack_timeout=args.ack_timeout,
-            tx_timeout=args.tx_timeout,
-            save_failed_wavs=args.save_failed_wavs,
+            ack_timeout_sec=args.ack_timeout,
+            max_link_timeouts=args.max_link_timeouts,
+            logger=logger,
+            narrow_only=args.narrow_only,
+            narrow_locked=args.narrow_only,
+            unattended=args.unattended,
+            monitor_dgrams=args.monitor,
+            ignore_busy=args.ignore_busy,
+            auto_ack_anycast_dgrams=args.auto_ack_anycast,
         )
-        if isinstance(backend, SoundDeviceBackend):
-            backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
-
-    # 0.5-second live RX audio health check on startup (immediately catches silent/muted/clipping rigs!)
-    rx_probe = backend.probe_rx_level(0.5)
-    if rx_probe is not None:
-        pk, rm = rx_probe
-        if pk < 0.0002:
-            print(
-                f"[ohf-daemon] WARNING: RX audio appears SILENT (peak={pk:.4f}, rms={rm:.4f})! "
-                "Check rig USB AF Output, Linux PipeWire duplex profile, or --audio-in index.",
-                flush=True,
-            )
-            rx_status = "silent"
-        elif pk > 0.95:
-            print(
-                f"[ohf-daemon] WARNING: RX audio CLIPPING (peak={pk:.3f}, rms={rm:.3f})! "
-                "Lower rig USB AF output level or OS capture volume.",
-                flush=True,
-            )
-            rx_status = "clipping"
-        else:
-            print(f"[ohf-daemon] RX Audio Check: peak={pk:.3f} rms={rm:.3f} (OK — live audio detected)", flush=True)
-            rx_status = "ok"
-        if logger is not None:
-            logger.log_event("rx_audio_check", status=rx_status, peak=round(pk, 4), rms=round(rm, 4))
-
-    engine = OpenHFLinkEngine(
-        callsign=args.callsign,
-        backend=backend,
-        initial_gear=args.initial_gear,
-        min_gear=args.min_gear,
-        max_gear=args.max_gear,
-        ack_timeout_sec=args.ack_timeout,
-        max_link_timeouts=args.max_link_timeouts,
-        logger=logger,
-        narrow_only=args.narrow_only,
-        narrow_locked=args.narrow_only,
-        unattended=args.unattended,
-        monitor_dgrams=args.monitor,
-        ignore_busy=args.ignore_busy,
-        auto_ack_anycast_dgrams=args.auto_ack_anycast,
-    )
-    if args.ignore_busy:
-        print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
-    if args.unattended:
-        cat_ok = backend.has_live_cat_freq()
-        dial_f = backend.get_dial_freq_hz()
-        if not cat_ok or dial_f is None:
-            print(
-                "[ohf-daemon] --unattended ACTIVE: live CAT dial frequency is currently UNKNOWN — "
-                "all RF transmissions will be BLOCKED until CAT reports an authorized frequency (§ 97.221 / § 97.203).",
-                flush=True,
-            )
-        else:
-            print(
-                f"[ohf-daemon] --unattended ACTIVE: live CAT dial={dial_f / 1e6:.4f} MHz "
-                "(enforcing § 97.221(b)/(c)(2), § 97.203(d), and § 97.305(c) centrally).",
-                flush=True,
-            )
-    bcn_caps = 0
-    if args.beacon_caps.strip():
-        for tok in args.beacon_caps.split(","):
-            name = tok.strip().upper()
-            if name and hasattr(BeaconCaps, name):
-                bcn_caps |= int(getattr(BeaconCaps, name))
-    if args.grid.strip() or args.beacon_interval > 0.0:
-        engine.configure_beacon(
-            grid=args.grid.strip(),
-            pwr_dbm=args.pwr_dbm,
-            interval_sec=args.beacon_interval,
-            caps=bcn_caps,
-            narrow_mode=True,
-        )
-    stop_flag = False
-
-    def _request_stop() -> None:
-        nonlocal stop_flag
-        stop_flag = True
-
-    def _telemetry_flags() -> int:
-        f = 0
-        if backend.is_tx_active():
-            f |= FLAG_PTT
-        if backend.is_channel_busy():
-            f |= FLAG_BUSY
-        if backend.is_burst_active():
-            f |= FLAG_RX_SYNC
-        if engine.narrow_only:
-            f |= FLAG_NARROW_ONLY
-        return f
-
-    telemetry: OhftTelemetryServer | None = (
-        OhftTelemetryServer(
-            host=args.host,
-            port=args.telemetry_port,
-            fps=args.waterfall_fps,
-            state_flags_fn=_telemetry_flags,
-        )
-        if args.telemetry_port >= 0
-        else None
-    )
-    if telemetry is not None:
-        backend.on_audio_tap = telemetry.push_audio
-
-        def _on_burst_telemetry(rx: Any, spot: dict[str, Any]) -> None:
-            gear_s = str(spot.get("gear", "G2")).upper()
-            g_idx = int(GEAR_ID_TO_IDX.get(gear_s, 2))
-            carrier_hz = float(spot.get("carrier_hz", 1500.0))
-            snr_db = float(spot.get("snr_db", 0.0))
-            evm_db = float(spot.get("evm_db", 0.0))
-            if getattr(rx, "eq_symbols", None) is not None and len(rx.eq_symbols) > 0:
-                telemetry.emit_constellation(
-                    gear_idx=g_idx,
-                    rv=int(getattr(rx, "rv", 0)),
-                    carrier_hz=carrier_hz,
-                    snr_db=snr_db,
-                    evm_db=evm_db,
-                    eq_symbols=rx.eq_symbols,
+        if args.ignore_busy:
+            print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
+        if args.unattended:
+            cat_ok = backend.has_live_cat_freq()
+            dial_f = backend.get_dial_freq_hz()
+            if not cat_ok or dial_f is None:
+                print(
+                    "[ohf-daemon] --unattended ACTIVE: live CAT dial frequency is currently UNKNOWN — "
+                    "all RF transmissions will be BLOCKED until CAT reports an authorized frequency (§ 97.221 / § 97.203).",
+                    flush=True,
                 )
-            hdr = getattr(rx, "header", None)
-            is_narrow = bool(hdr.narrow_mode) if hdr is not None else (spot.get("mode") == "OHF500")
-            is_bcn = bool(hdr.is_beacon) if hdr is not None else (spot.get("ftype") == "BEACON")
-            tflags = TAG_CRC_OK
-            if is_narrow:
-                tflags |= TAG_NARROW
-            if is_bcn:
-                tflags |= TAG_BEACON
-            if str(spot.get("dst", "")).upper() == engine.local_addr.format().upper():
-                tflags |= TAG_TO_US
-            grid = str(spot.get("tx_grid", ""))
-            lbl = f"{gear_s} {snr_db:+.0f}dB" + (f" {grid}" if grid else "")
-            telemetry.emit_waterfall_tag(
-                duration_sec=1.5 if is_narrow else 0.8,
-                carrier_hz=carrier_hz,
-                bw_hz=450.0 if is_narrow else 2600.0,
-                snr_db=snr_db,
-                gear_idx=g_idx,
-                tag_flags=tflags,
-                callsign=str(spot.get("src", "")),
-                label=lbl,
+            else:
+                print(
+                    f"[ohf-daemon] --unattended ACTIVE: live CAT dial={dial_f / 1e6:.4f} MHz "
+                    "(enforcing § 97.221(b)/(c)(2), § 97.203(d), and § 97.305(c) centrally).",
+                    flush=True,
+                )
+        bcn_caps = 0
+        if args.beacon_caps.strip():
+            for tok in args.beacon_caps.split(","):
+                name = tok.strip().upper()
+                if name and hasattr(BeaconCaps, name):
+                    bcn_caps |= int(getattr(BeaconCaps, name))
+        if args.grid.strip() or args.beacon_interval > 0.0:
+            engine.configure_beacon(
+                grid=args.grid.strip(),
+                pwr_dbm=args.pwr_dbm,
+                interval_sec=args.beacon_interval,
+                caps=bcn_caps,
+                narrow_mode=True,
             )
+        stop_flag = False
 
-        engine.on_burst_telemetry = _on_burst_telemetry
+        def _request_stop() -> None:
+            nonlocal stop_flag
+            stop_flag = True
 
-    engine.on_trace = lambda line: print(line, flush=True)
-    rx_dir = args.rx_dir.strip() or None
-    api = L2ApiServer(
-        engine,
-        host=args.host,
-        port=args.api_port,
-        rx_dir=rx_dir,
-        telemetry_server=telemetry,
-        on_shutdown=_request_stop,
-    )
-    if api.file_receiver is not None:
-        orig_on_ev = api.file_receiver.on_event
+        def _telemetry_flags() -> int:
+            f = 0
+            if backend.is_tx_active():
+                f |= FLAG_PTT
+            if backend.is_channel_busy():
+                f |= FLAG_BUSY
+            if backend.is_burst_active():
+                f |= FLAG_RX_SYNC
+            if engine.narrow_only:
+                f |= FLAG_NARROW_ONLY
+            return f
 
-        def _log_file_ev(ev: dict[str, Any]) -> None:
-            phase = ev.get("phase")
-            if phase == "start":
-                print(f"[ohf-daemon] Incoming file: {ev.get('name')} ({ev.get('size')} B)...", flush=True)
-            elif phase == "complete":
-                tag = "PASS" if ev.get("sha_ok") else "FAIL"
-                print(f"[ohf-daemon] Saved {ev.get('path')} ({ev.get('size')} B, SHA-256 {tag})", flush=True)
-                if logger is not None:
-                    logger.log_event(
-                        "file_rx_complete",
-                        name=ev.get("name"),
-                        size=ev.get("size"),
-                        sha_ok=ev.get("sha_ok"),
-                        sha256=ev.get("sha256"),
+        telemetry: OhftTelemetryServer | None = (
+            OhftTelemetryServer(
+                host=args.host,
+                port=args.telemetry_port,
+                fps=args.waterfall_fps,
+                state_flags_fn=_telemetry_flags,
+            )
+            if args.telemetry_port >= 0
+            else None
+        )
+        if telemetry is not None:
+            backend.on_audio_tap = telemetry.push_audio
+
+            def _on_burst_telemetry(rx: Any, spot: dict[str, Any]) -> None:
+                gear_s = str(spot.get("gear", "G2")).upper()
+                g_idx = int(GEAR_ID_TO_IDX.get(gear_s, 2))
+                carrier_hz = float(spot.get("carrier_hz", 1500.0))
+                snr_db = float(spot.get("snr_db", 0.0))
+                evm_db = float(spot.get("evm_db", 0.0))
+                if getattr(rx, "eq_symbols", None) is not None and len(rx.eq_symbols) > 0:
+                    telemetry.emit_constellation(
+                        gear_idx=g_idx,
+                        rv=int(getattr(rx, "rv", 0)),
+                        carrier_hz=carrier_hz,
+                        snr_db=snr_db,
+                        evm_db=evm_db,
+                        eq_symbols=rx.eq_symbols,
                     )
-            if orig_on_ev is not None:
-                orig_on_ev(ev)
+                hdr = getattr(rx, "header", None)
+                is_narrow = bool(hdr.narrow_mode) if hdr is not None else (spot.get("mode") == "OHF500")
+                is_bcn = bool(hdr.is_beacon) if hdr is not None else (spot.get("ftype") == "BEACON")
+                tflags = TAG_CRC_OK
+                if is_narrow:
+                    tflags |= TAG_NARROW
+                if is_bcn:
+                    tflags |= TAG_BEACON
+                if str(spot.get("dst", "")).upper() == engine.local_addr.format().upper():
+                    tflags |= TAG_TO_US
+                grid = str(spot.get("tx_grid", ""))
+                lbl = f"{gear_s} {snr_db:+.0f}dB" + (f" {grid}" if grid else "")
+                telemetry.emit_waterfall_tag(
+                    duration_sec=1.5 if is_narrow else 0.8,
+                    carrier_hz=carrier_hz,
+                    bw_hz=450.0 if is_narrow else 2600.0,
+                    snr_db=snr_db,
+                    gear_idx=g_idx,
+                    tag_flags=tflags,
+                    callsign=str(spot.get("src", "")),
+                    label=lbl,
+                )
 
-        api.file_receiver.on_event = _log_file_ev
+            engine.on_burst_telemetry = _on_burst_telemetry
 
-    tnc = (
-        WinlinkTncShim(engine, host=args.host, ctrl_port=args.tnc_ctrl_port, data_port=args.tnc_data_port)
-        if args.tnc_ctrl_port > 0
-        else None
-    )
-    kiss = (
-        KissTncServer(engine, host=args.host, port=args.kiss_port)
-        if args.kiss_port > 0
-        else None
-    )
+        engine.on_trace = lambda line: print(line, flush=True)
+        rx_dir = args.rx_dir.strip() or None
+        api = L2ApiServer(
+            engine,
+            host=args.host,
+            port=args.api_port,
+            rx_dir=rx_dir,
+            telemetry_server=telemetry,
+            on_shutdown=_request_stop,
+        )
+        if api.file_receiver is not None:
+            orig_on_ev = api.file_receiver.on_event
 
-    api.start()
-    if telemetry is not None:
-        telemetry.start()
-    if tnc is not None:
-        tnc.start()
-    if kiss is not None:
-        kiss.start()
-    engine.start()
+            def _log_file_ev(ev: dict[str, Any]) -> None:
+                phase = ev.get("phase")
+                if phase == "start":
+                    print(f"[ohf-daemon] Incoming file: {ev.get('name')} ({ev.get('size')} B)...", flush=True)
+                elif phase == "complete":
+                    tag = "PASS" if ev.get("sha_ok") else "FAIL"
+                    print(f"[ohf-daemon] Saved {ev.get('path')} ({ev.get('size')} B, SHA-256 {tag})", flush=True)
+                    if logger is not None:
+                        logger.log_event(
+                            "file_rx_complete",
+                            name=ev.get("name"),
+                            size=ev.get("size"),
+                            sha_ok=ev.get("sha_ok"),
+                            sha256=ev.get("sha256"),
+                        )
+                if orig_on_ev is not None:
+                    orig_on_ev(ev)
 
-    print(
-        f"[ohf-daemon] Callsign={engine.local_addr.format()} | Backend={args.backend} | PTT={args.ptt} | "
-        f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
-        + (f" | OHFT={args.host}:{telemetry.bound_port}@{telemetry.fps}Hz" if telemetry else "")
-        + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
-        + (f" | KISS={args.host}:{kiss.bound_port}" if kiss else "")
-        + (f" | Inbox={rx_dir}" if rx_dir else "")
-        + (f" | Log={logger.log_path}" if logger else ""),
-        flush=True,
-    )
+            api.file_receiver.on_event = _log_file_ev
 
-    if args.supervised:
-        ready = {
-            "api_port": api.bound_port,
-            "telemetry_port": telemetry.bound_port if telemetry is not None else 0,
-            "winlink_ctrl_port": tnc.bound_ctrl_port if tnc is not None else None,
-            "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
-            "kiss_port": kiss.bound_port if kiss is not None else None,
-            "pid": os.getpid(),
-            "version": "0.4.0-beta.4",
-        }
-        print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
+        tnc = (
+            WinlinkTncShim(engine, host=args.host, ctrl_port=args.tnc_ctrl_port, data_port=args.tnc_data_port)
+            if args.tnc_ctrl_port > 0
+            else None
+        )
+        kiss = (
+            KissTncServer(engine, host=args.host, port=args.kiss_port)
+            if args.kiss_port > 0
+            else None
+        )
 
-        def _watch_stdin() -> None:
-            try:
-                while sys.stdin.read(1):
+        api.start()
+        if telemetry is not None:
+            telemetry.start()
+        if tnc is not None:
+            tnc.start()
+        if kiss is not None:
+            kiss.start()
+        engine.start()
+
+        print(
+            f"[ohf-daemon] Callsign={engine.local_addr.format()} | Backend={args.backend} | PTT={args.ptt} | "
+            f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
+            + (f" | OHFT={args.host}:{telemetry.bound_port}@{telemetry.fps}Hz" if telemetry else "")
+            + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
+            + (f" | KISS={args.host}:{kiss.bound_port}" if kiss else "")
+            + (f" | Inbox={rx_dir}" if rx_dir else "")
+            + (f" | Log={logger.log_path}" if logger else ""),
+            flush=True,
+        )
+
+        if args.supervised:
+            ready = {
+                "api_port": api.bound_port,
+                "telemetry_port": telemetry.bound_port if telemetry is not None else 0,
+                "winlink_ctrl_port": tnc.bound_ctrl_port if tnc is not None else None,
+                "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
+                "kiss_port": kiss.bound_port if kiss is not None else None,
+                "pid": os.getpid(),
+                "version": "0.4.0-beta.4",
+            }
+            print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
+
+            def _watch_stdin() -> None:
+                try:
+                    while sys.stdin.read(1):
+                        pass
+                except Exception:
                     pass
-            except Exception:
-                pass
+                _request_stop()
+
+            threading.Thread(target=_watch_stdin, name="ohf-supervised-stdin", daemon=True).start()
+
+        def _sig(_signum: int, _frame: object) -> None:
             _request_stop()
 
-        threading.Thread(target=_watch_stdin, name="ohf-supervised-stdin", daemon=True).start()
+        signal.signal(signal.SIGINT, _sig)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _sig)
 
-    def _sig(_signum: int, _frame: object) -> None:
-        _request_stop()
-
-    signal.signal(signal.SIGINT, _sig)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _sig)
-
-    try:
-        while not stop_flag:
-            time.sleep(0.25)
+        try:
+            while not stop_flag:
+                time.sleep(0.25)
+        finally:
+            print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
+            engine.stop()
+            if kiss is not None:
+                kiss.stop()
+            if tnc is not None:
+                tnc.stop()
+            if telemetry is not None:
+                telemetry.stop()
+            api.stop()
+            backend.close()
+            if logger is not None:
+                logger.log_event("shutdown", status=engine.get_status())
+                logger.close()
+        return 0
     finally:
-        print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
-        engine.stop()
-        if kiss is not None:
-            kiss.stop()
-        if tnc is not None:
-            tnc.stop()
-        if telemetry is not None:
-            telemetry.stop()
-        api.stop()
-        backend.close()
-        if logger is not None:
-            logger.log_event("shutdown", status=engine.get_status())
-            logger.close()
-    return 0
+        if managed_rigctld is not None:
+            managed_rigctld.stop()
 
 
 # ---------------------------------------------------------------------------

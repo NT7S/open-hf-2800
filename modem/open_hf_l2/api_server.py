@@ -206,6 +206,8 @@ class L2ApiServer:
             status.get("beacon_enabled"),
             tx_chk.get("state"),
             tx_chk.get("reports"),
+            status.get("cat_live"),
+            status.get("cat_rig_model"),
         )
 
     def _broadcast_status(self, status: dict[str, Any] | None = None) -> None:
@@ -392,26 +394,18 @@ class L2ApiServer:
                 self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}
             if cmd == "LIST_AUDIO":
-                inputs: list[dict[str, Any]] = []
-                outputs: list[dict[str, Any]] = []
-                try:
-                    import sounddevice as sd
+                from .audio_devices import probe_audio_devices
 
-                    devs = sd.query_devices()
-                    def_in, def_out = sd.default.device
-                    for idx, d in enumerate(devs):
-                        entry = {
-                            "id": str(idx),
-                            "name": str(d.get("name", f"dev-{idx}")),
-                            "is_default": False,
-                            "sample_rates": [int(d.get("default_samplerate", 48000))],
-                        }
-                        if int(d.get("max_input_channels", 0)) > 0:
-                            inputs.append({**entry, "is_default": idx == def_in})
-                        if int(d.get("max_output_channels", 0)) > 0:
-                            outputs.append({**entry, "is_default": idx == def_out})
-                except Exception as exc:
-                    return {"ok": False, "cmd": cmd, "error": str(exc)}
+                inputs, outputs, err = probe_audio_devices()
+                if err is not None:
+                    # Surface the failure so Refresh Devices shows why the lists are empty.
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error": f"Audio device probe failed: {err}",
+                        "inputs": [],
+                        "outputs": [],
+                    }
                 return {"ok": True, "cmd": cmd, "inputs": inputs, "outputs": outputs}
             if cmd == "LIST_SERIAL":
                 ports: list[dict[str, Any]] = []

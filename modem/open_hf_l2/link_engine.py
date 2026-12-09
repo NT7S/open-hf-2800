@@ -762,10 +762,15 @@ class OpenHFLinkEngine:
             if enabled and self.unattended:
                 self._trace("[BUSY] Override refused: not available in --unattended mode.")
                 return False
-            if bool(enabled) != self.ignore_busy:
-                self.ignore_busy = bool(enabled)
-                changed = True
-                self._trace(f"[BUSY] Operator override {'ON: listen before transmitting!' if enabled else 'OFF'}")
+            changed = bool(enabled) != self.ignore_busy
+            self.ignore_busy = bool(enabled)
+        # Always echo, even when unchanged, so the operator can see the request arrived.
+        self._trace(
+            f"[BUSY] Operator override {'ON: listen before transmitting!' if enabled else 'OFF'}"
+            + ("" if changed else " (already set)")
+        )
+        if changed and self.logger is not None:
+            self.logger.log_event("busy_override", enabled=bool(enabled))
         if changed and self.on_status_update is not None:
             self.on_status_update(self.get_status())
         return True
@@ -864,6 +869,8 @@ class OpenHFLinkEngine:
 
     def get_status(self) -> dict[str, Any]:
         dial_hz = self.backend.get_dial_freq_hz()
+        cat_status = getattr(self.backend, "cat_status", None)
+        cat = cat_status() if cat_status is not None else {}
         with self._lock:
             tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values()) + sum(
                 len(sf.raw_data) for sf in self._retry_subframes
@@ -887,6 +894,7 @@ class OpenHFLinkEngine:
                 "narrow_slots_hz": self.backend.get_narrow_slots_hz(),
                 "monitor_dgrams": self.monitor_dgrams,
                 "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
+                **cat,
                 "rx_snr_db": round(self.last_rx_snr_db, 2) if self.last_rx_snr_db is not None else None,
                 "rx_evm_db": round(self.last_rx_evm_db, 2) if self.last_rx_evm_db is not None else None,
                 "tx_check": self.tx_quality.status(),

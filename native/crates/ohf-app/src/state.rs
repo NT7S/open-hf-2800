@@ -826,6 +826,7 @@ impl AppController {
                         if let Ok(mut s) = st_c.lock() {
                             s.audio_inputs = inputs;
                             s.audio_outputs = outputs;
+                            migrate_saved_audio_devices(&mut s);
                         }
                     }
                     Ok(resp) => {
@@ -863,6 +864,7 @@ impl AppController {
                     s.serial_ports = ports;
                     s.devices_probing = false;
                     s.device_probe_error = probe_err;
+                    migrate_saved_audio_devices(&mut s);
                 }
             }
             wake();
@@ -1033,6 +1035,10 @@ impl AppController {
         });
     }
 
+    /// Toggle the operator BUSY override and show what the daemon actually did.
+    ///
+    /// The checkbox reads `link_status.ignore_busy`, so it is updated right away and then
+    /// corrected from the daemon's reply (the daemon also pushes a fresh LINK_STATUS).
     pub fn set_ignore_busy(&self, enabled: bool) {
         let prev = {
             let mut st = self.state.lock().unwrap();
@@ -1155,6 +1161,10 @@ impl AppController {
     }
 
     pub fn save_config(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            migrate_saved_audio_devices(&mut st);
+        }
         let res = {
             let st = self.state.lock().unwrap();
             st.config.save_profile(st.profile_name.as_deref())
@@ -1611,5 +1621,17 @@ impl AppController {
 impl Drop for AppController {
     fn drop(&mut self) {
         self.stop_or_disconnect();
+    }
+}
+
+/// Replace old numeric `audio_in` / `audio_out` settings with the matching device's
+/// stable `"<name>, <host API>"` id, in memory only; the next save writes it to disk.
+fn migrate_saved_audio_devices(s: &mut AppState) {
+    use crate::audio_select::migrate_audio_setting;
+    if let Some(id) = migrate_audio_setting(&s.config.audio_in, &s.audio_inputs) {
+        s.config.audio_in = id;
+    }
+    if let Some(id) = migrate_audio_setting(&s.config.audio_out, &s.audio_outputs) {
+        s.config.audio_out = id;
     }
 }
