@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-app"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "base64",
  "chrono",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-gui"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-l2"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "ohf-phy",
  "ohf-proto",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-modemd"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "ohf-l2",
  "ohf-phy",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-phy"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "ohf-proto",
  "thiserror 2.0.21",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-proto"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "base64",
  "serde",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-rig"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 dependencies = [
  "ohf-proto",
  "thiserror 2.0.21",

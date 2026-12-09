@@ -162,40 +162,96 @@ fn discover_daemon_with(
     ))
 }
 
+fn read_lossy_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
 /// Probe local audio & serial devices even before the daemon is started (first-run Setup Wizard).
-pub fn probe_local_devices(cfg: &ClientConfig) -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>, Vec<SerialPortInfo>) {
+pub fn probe_local_devices(
+    cfg: &ClientConfig,
+) -> (
+    Vec<AudioDeviceInfo>,
+    Vec<AudioDeviceInfo>,
+    Vec<SerialPortInfo>,
+    Option<String>,
+) {
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut ports = Vec::new();
+    let mut probe_err: Option<String> = None;
 
-    if let Ok(launch) = discover_daemon(cfg) {
-        let mut cmd = match launch {
-            DaemonLaunch::Direct(bin) => {
-                let mut c = Command::new(bin);
-                c.arg("--list-devices-json");
-                c
-            }
-            DaemonLaunch::PythonScript { python, script } => {
-                let mut c = Command::new(python);
-                c.arg(script).arg("--list-devices-json");
-                c
-            }
-        };
-        configure_child_command(&mut cmd);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    if let Some(v) = val.get("inputs") {
-                        inputs = serde_json::from_value(v.clone()).unwrap_or_default();
-                    }
-                    if let Some(v) = val.get("outputs") {
-                        outputs = serde_json::from_value(v.clone()).unwrap_or_default();
-                    }
-                    if let Some(v) = val.get("ports") {
-                        ports = serde_json::from_value(v.clone()).unwrap_or_default();
+    match discover_daemon(cfg) {
+        Ok(launch) => {
+            let mut cmd = match launch {
+                DaemonLaunch::Direct(bin) => {
+                    let mut c = Command::new(bin);
+                    c.arg("--list-devices-json");
+                    c
+                }
+                DaemonLaunch::PythonScript { python, script } => {
+                    let mut c = Command::new(python);
+                    c.arg(script).arg("--list-devices-json");
+                    c
+                }
+            };
+            configure_child_command(&mut cmd);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                        Ok(val) => {
+                            if let Some(v) = val.get("inputs") {
+                                inputs = serde_json::from_value(v.clone()).unwrap_or_default();
+                            }
+                            if let Some(v) = val.get("outputs") {
+                                outputs = serde_json::from_value(v.clone()).unwrap_or_default();
+                            }
+                            if let Some(v) = val.get("ports") {
+                                ports = serde_json::from_value(v.clone()).unwrap_or_default();
+                            }
+                            if inputs.is_empty() && outputs.is_empty() {
+                                let err_s = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                if !err_s.is_empty() {
+                                    probe_err = Some(err_s);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            probe_err = Some(format!("Device probe returned invalid JSON: {e}"));
+                        }
                     }
                 }
+                Ok(out) => {
+                    let err_s = String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    probe_err = Some(if err_s.is_empty() {
+                        format!("Device probe exited with {}", out.status)
+                    } else {
+                        format!("Device probe failed: {err_s}")
+                    });
+                }
+                Err(e) => {
+                    probe_err = Some(format!("Could not run device probe: {e}"));
+                }
             }
+        }
+        Err(e) => {
+            probe_err = Some(e.to_string());
         }
     }
 
@@ -218,7 +274,7 @@ pub fn probe_local_devices(cfg: &ClientConfig) -> (Vec<AudioDeviceInfo>, Vec<Aud
         }
     }
 
-    (inputs, outputs, ports)
+    (inputs, outputs, ports, probe_err)
 }
 
 fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
@@ -320,6 +376,23 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
             args.push("--civ-addr".into());
             args.push(cfg.civ_addr.clone());
         }
+        PttKind::Kenwood => {
+            args.push("--kenwood-port".into());
+            args.push(cfg.kenwood_port.clone());
+            args.push("--kenwood-baud".into());
+            args.push(cfg.kenwood_baud.to_string());
+            let mode = match cfg.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
+                "rts" => "rts",
+                "dtr" => "dtr",
+                _ => "cat",
+            };
+            args.push("--kenwood-ptt-mode".into());
+            args.push(mode.into());
+            if !cfg.kenwood_ptt_port.trim().is_empty() {
+                args.push("--kenwood-ptt-port".into());
+                args.push(cfg.kenwood_ptt_port.trim().into());
+            }
+        }
         PttKind::Rts | PttKind::Dtr => {
             args.push("--serial-port".into());
             args.push(cfg.serial_port.clone());
@@ -370,6 +443,7 @@ impl SupervisedDaemon {
         let stderr = child.stderr.take();
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<ReadyHandshake, String>>();
+        let last_stderr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         if let Some(out) = stdout {
             let logs_c = Arc::clone(&logs);
@@ -377,10 +451,11 @@ impl SupervisedDaemon {
             thread::Builder::new()
                 .name("ohf-daemon-stdout".into())
                 .spawn(move || {
-                    let reader = BufReader::new(out);
+                    let mut reader = BufReader::new(out);
+                    let mut buf = Vec::new();
                     let mut sent_ready = false;
                     let mut last_line = String::new();
-                    for line in reader.lines().map_while(Result::ok) {
+                    while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
                         if let Some(res) = ReadyHandshake::parse_line(&line) {
                             if !sent_ready {
                                 sent_ready = true;
@@ -393,7 +468,7 @@ impl SupervisedDaemon {
                                     }
                                 }
                             }
-                        } else {
+                        } else if !line.trim().is_empty() {
                             last_line = line.clone();
                         }
                         if let Ok(mut q) = logs_c.lock() {
@@ -411,14 +486,21 @@ impl SupervisedDaemon {
                 .ok();
         }
 
-        if let Some(err) = stderr {
+        let stderr_handle = stderr.and_then(|err| {
             let logs_c = Arc::clone(&logs);
             let wake_c = Arc::clone(&wake_ui);
+            let last_err_c = Arc::clone(&last_stderr);
             thread::Builder::new()
                 .name("ohf-daemon-stderr".into())
                 .spawn(move || {
-                    let reader = BufReader::new(err);
-                    for line in reader.lines().map_while(Result::ok) {
+                    let mut reader = BufReader::new(err);
+                    let mut buf = Vec::new();
+                    while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
+                        if !line.trim().is_empty() {
+                            if let Ok(mut le) = last_err_c.lock() {
+                                *le = Some(line.clone());
+                            }
+                        }
                         if let Ok(mut q) = logs_c.lock() {
                             if q.len() >= MAX_DAEMON_LOG_LINES {
                                 q.pop_front();
@@ -428,8 +510,26 @@ impl SupervisedDaemon {
                         wake_c();
                     }
                 })
-                .ok();
-        }
+                .ok()
+        });
+
+        let collect_early_reason = |stdout_last: String,
+                                    status_fallback: Option<String>,
+                                    stderr_join: Option<thread::JoinHandle<()>>|
+         -> String {
+            if let Some(h) = stderr_join {
+                let _ = h.join();
+            }
+            if let Some(se) = last_stderr.lock().ok().and_then(|g| g.clone()) {
+                if !se.trim().is_empty() {
+                    return se;
+                }
+            }
+            if !stdout_last.trim().is_empty() {
+                return stdout_last;
+            }
+            status_fallback.unwrap_or_else(|| "daemon exited without output (check Logs)".into())
+        };
 
         let deadline = Instant::now() + Duration::from_secs(12);
         let ready = loop {
@@ -441,17 +541,29 @@ impl SupervisedDaemon {
             match ready_rx.recv_timeout(rem.min(Duration::from_millis(200))) {
                 Ok(Ok(h)) => break h,
                 Ok(Err(last)) => {
-                    let _ = child.wait();
-                    return Err(SupervisorError::ExitedEarly(last));
+                    let st = child.wait().ok().map(|s| format!("exit status {s}"));
+                    return Err(SupervisorError::ExitedEarly(collect_early_reason(
+                        last,
+                        st,
+                        stderr_handle,
+                    )));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Ok(Some(status)) = child.try_wait() {
-                        return Err(SupervisorError::ExitedEarly(format!("exit status {status}")));
+                        return Err(SupervisorError::ExitedEarly(collect_early_reason(
+                            String::new(),
+                            Some(format!("exit status {status}")),
+                            stderr_handle,
+                        )));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = child.wait();
-                    return Err(SupervisorError::ExitedEarly("stdout closed".into()));
+                    let st = child.wait().ok().map(|s| format!("exit status {s}"));
+                    return Err(SupervisorError::ExitedEarly(collect_early_reason(
+                        String::new(),
+                        st.or_else(|| Some("stdout closed".into())),
+                        stderr_handle,
+                    )));
                 }
             }
         };
@@ -572,5 +684,39 @@ mod tests {
         assert_eq!(found, DaemonLaunch::Direct(custom));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lossy_line_reader_survives_windows_cp1252_em_dash() {
+        // Simulates Windows venv stdout emitting cp1252 byte 0x97 (em-dash) before OHF_READY (#18).
+        let raw: &[u8] = b"[ohf-daemon] RX Audio Check (OK \x97 live audio)\r\nOHF_READY {\"api_port\":7350}\r\n";
+        let mut reader = BufReader::new(raw);
+        let mut buf = Vec::new();
+
+        let l1 = read_lossy_line(&mut reader, &mut buf).unwrap().unwrap();
+        assert!(l1.contains("RX Audio Check"));
+        assert!(l1.contains('\u{FFFD}'));
+
+        let l2 = read_lossy_line(&mut reader, &mut buf).unwrap().unwrap();
+        assert!(l2.starts_with("OHF_READY "));
+
+        assert!(read_lossy_line(&mut reader, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn build_daemon_args_emits_kenwood_split_ptt_flags() {
+        let mut cfg = ClientConfig::default();
+        cfg.ptt_kind = PttKind::Kenwood;
+        cfg.kenwood_port = "COM5".into();
+        cfg.kenwood_baud = 38400;
+        cfg.kenwood_ptt_mode = "rts".into();
+        cfg.kenwood_ptt_port = "COM6".into();
+
+        let args = build_daemon_args(&cfg);
+        assert!(args.windows(2).any(|w| w == ["--ptt", "kenwood"]));
+        assert!(args.windows(2).any(|w| w == ["--kenwood-port", "COM5"]));
+        assert!(args.windows(2).any(|w| w == ["--kenwood-baud", "38400"]));
+        assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-mode", "rts"]));
+        assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-port", "COM6"]));
     }
 }

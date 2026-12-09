@@ -50,6 +50,7 @@ from .rig_io import (
     CivPtt,
     DEFAULT_NARROW_SLOTS_HZ,
     FlrigPtt,
+    KenwoodCatPtt,
     PipeWireCivBackend,
     RigctldPtt,
     SerialPtt,
@@ -95,6 +96,13 @@ def _parse_audio_dev(val: str | None) -> int | str | None:
 def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     if args.ptt == "civ":
         return CivPtt(args.civ_port, baud=args.civ_baud, rig_addr=int(args.civ_addr, 0))
+    if args.ptt == "kenwood":
+        return KenwoodCatPtt(
+            args.kenwood_port,
+            baud=args.kenwood_baud,
+            ptt_mode=args.kenwood_ptt_mode,
+            ptt_port=args.kenwood_ptt_port,
+        )
     if args.ptt == "rigctld":
         return RigctldPtt(args.rigctld_host, args.rigctld_port)
     if args.ptt == "flrig":
@@ -133,9 +141,9 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--udp-peer", default="127.0.0.1:9101", help="UDP peer host:port")
     p.add_argument(
         "--ptt",
-        choices=["vox", "rigctld", "flrig", "civ", "rts", "dtr"],
+        choices=["vox", "rigctld", "flrig", "civ", "kenwood", "rts", "dtr"],
         default="vox",
-        help="PTT driver: vox, rigctld (Hamlib), flrig (XML-RPC), civ (Icom), rts/dtr (serial pin)",
+        help="PTT driver: vox, rigctld (Hamlib), flrig (XML-RPC), civ (Icom), kenwood (Kenwood/Flex/Elecraft CAT), rts/dtr (serial pin)",
     )
     p.add_argument("--rigctld-host", default="127.0.0.1", help="Hamlib rigctld host")
     p.add_argument("--rigctld-port", type=int, default=4532, help="Hamlib rigctld port")
@@ -145,6 +153,19 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--civ-port", default="/dev/ttyUSB0", help="Icom CI-V serial port (e.g. COM3 or /dev/ttyUSB0)")
     p.add_argument("--civ-baud", type=int, default=19200, help="Icom CI-V baud rate")
     p.add_argument("--civ-addr", default="0x94", help="Icom CI-V rig address in hex (0x94=IC-7300, 0xA4=IC-705)")
+    p.add_argument("--kenwood-port", default="COM3" if sys.platform == "win32" else "/dev/ttyUSB0", help="Kenwood/Flex/Elecraft CAT serial port")
+    p.add_argument("--kenwood-baud", type=int, default=38400, help="Kenwood/Flex/Elecraft CAT baud rate")
+    p.add_argument(
+        "--kenwood-ptt-mode",
+        choices=["cat", "rts", "dtr"],
+        default="cat",
+        help="PTT method for --ptt kenwood: cat (TX;/RX;), rts, or dtr",
+    )
+    p.add_argument(
+        "--kenwood-ptt-port",
+        default="",
+        help="Optional separate serial port for RTS/DTR PTT when using --ptt kenwood (e.g. Flex SmartSDR split COM ports)",
+    )
     p.add_argument(
         "--calibrate-tx",
         action="store_true",
@@ -225,6 +246,15 @@ def build_daemon_parser() -> argparse.ArgumentParser:
 
 
 def cli_daemon(argv: list[str] | None = None) -> int:
+    # Ensure redirected stdout/stderr pipes always emit valid UTF-8 on Windows venv installs
+    # (prevents cp1252 em-dash/symbol bytes from closing ohf-gui's pipe and raising Errno 22).
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     args = build_daemon_parser().parse_args(argv)
     if args.ignore_busy and args.unattended:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)
@@ -238,7 +268,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             import sounddevice as sd
 
             devs = sd.query_devices()
-            def_in, def_out = sd.default.device
+            try:
+                def_in, def_out = sd.default.device
+            except Exception:
+                def_in, def_out = (-1, -1)
             for idx, d in enumerate(devs):
                 entry = {
                     "id": str(idx),
@@ -250,8 +283,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                     inputs.append({**entry, "is_default": idx == def_in})
                 if int(d.get("max_output_channels", 0)) > 0:
                     outputs.append({**entry, "is_default": idx == def_out})
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[ohf-daemon] Audio device probe failed: {exc}", file=sys.stderr, flush=True)
         try:
             from serial.tools import list_ports
 
@@ -590,7 +623,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             "winlink_ctrl_port": tnc.bound_ctrl_port if tnc is not None else None,
             "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
             "pid": os.getpid(),
-            "version": "0.4.0-beta.2",
+            "version": "0.4.0-beta.3",
         }
         print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
 

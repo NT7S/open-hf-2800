@@ -160,6 +160,8 @@ pub struct AppState {
     pub audio_inputs: Vec<AudioDeviceInfo>,
     pub audio_outputs: Vec<AudioDeviceInfo>,
     pub serial_ports: Vec<SerialPortInfo>,
+    pub devices_probing: bool,
+    pub device_probe_error: Option<String>,
     pub last_notice: Option<String>,
     pub winlink_connected: bool,
     pub winlink_buffer_bytes: u64,
@@ -187,6 +189,8 @@ impl AppState {
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
             serial_ports: Vec::new(),
+            devices_probing: false,
+            device_probe_error: None,
             last_notice: None,
             winlink_connected: false,
             winlink_buffer_bytes: 0,
@@ -795,13 +799,20 @@ impl AppController {
 
     pub fn refresh_devices(&self) {
         let conn = self.conn.lock().unwrap().clone();
-        let cfg = self.state.lock().unwrap().config.clone();
+        let cfg = {
+            let mut st = self.state.lock().unwrap();
+            st.devices_probing = true;
+            st.device_probe_error = None;
+            st.config.clone()
+        };
+        (self.wake_ui)();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
         thread::spawn(move || {
             if let Some(c) = conn {
-                if let Ok(resp) = c.send_cmd(&ControlCmd::ListAudio) {
-                    if resp.ok {
+                let mut probe_err: Option<String> = None;
+                match c.send_cmd(&ControlCmd::ListAudio) {
+                    Ok(resp) if resp.ok => {
                         let inputs = resp
                             .extra
                             .get("inputs")
@@ -817,6 +828,15 @@ impl AppController {
                             s.audio_outputs = outputs;
                         }
                     }
+                    Ok(resp) => {
+                        probe_err = Some(
+                            resp.error
+                                .unwrap_or_else(|| "Daemon failed to list audio devices".into()),
+                        );
+                    }
+                    Err(e) => {
+                        probe_err = Some(format!("Audio device query failed: {e}"));
+                    }
                 }
                 if let Ok(resp) = c.send_cmd(&ControlCmd::ListSerial) {
                     if resp.ok {
@@ -830,13 +850,19 @@ impl AppController {
                         }
                     }
                 }
+                if let Ok(mut s) = st_c.lock() {
+                    s.devices_probing = false;
+                    s.device_probe_error = probe_err;
+                }
             } else {
                 // Offline / first-run Setup Wizard: probe local audio & serial devices directly!
-                let (inputs, outputs, ports) = probe_local_devices(&cfg);
+                let (inputs, outputs, ports, probe_err) = probe_local_devices(&cfg);
                 if let Ok(mut s) = st_c.lock() {
                     s.audio_inputs = inputs;
                     s.audio_outputs = outputs;
                     s.serial_ports = ports;
+                    s.devices_probing = false;
+                    s.device_probe_error = probe_err;
                 }
             }
             wake();

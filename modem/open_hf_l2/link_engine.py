@@ -656,7 +656,9 @@ class OpenHFLinkEngine:
         """
         with self._lock:
             g = (gear_id or self.control_gear).upper()
-            c_hz = float(carrier_hz) if carrier_hz is not None else USB_CARRIER_HZ
+            # Wide 2.8 kHz gears (G1..G7) must always be centered at 1500 Hz; only narrow 500 Hz gears
+            # (G0, N1..N3) may transmit on off-center narrow slots (#16).
+            c_hz = float(carrier_hz) if (carrier_hz is not None and is_narrow_gear(g)) else USB_CARRIER_HZ
             dec = evaluate_tx_policy(
                 unattended=self.unattended,
                 narrow_locked=self.narrow_locked,
@@ -1007,6 +1009,8 @@ class OpenHFLinkEngine:
         carrier_hz: float = USB_CARRIER_HZ,
         stream_id: int | None = None,
     ) -> bool:
+        if not is_narrow_gear(gear_id):
+            carrier_hz = USB_CARRIER_HZ
         lbl = label.upper()
         tx_kind = lbl.lower()
         if lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
@@ -1072,10 +1076,11 @@ class OpenHFLinkEngine:
 
     def _transmit_beacon(self, bcn: PendingBeacon) -> bool:
         bcn_gear = "G0" if bcn.narrow_mode else "G1"
+        eff_carrier = bcn.carrier_hz if bcn.narrow_mode else USB_CARRIER_HZ
         dec = self._check_tx_allowed(
             tx_kind="beacon",
             gear_id=bcn_gear,
-            carrier_hz=bcn.carrier_hz,
+            carrier_hz=eff_carrier,
             is_interrogation_reply=False,
         )
         if not dec.allowed:
@@ -1088,13 +1093,13 @@ class OpenHFLinkEngine:
             caps=bcn.caps,
             seq_num=bcn.seq_num,
             narrow_mode=bcn.narrow_mode,
-            carrier_hz=bcn.carrier_hz,
+            carrier_hz=eff_carrier,
         )
         self.frames_tx += 1
         self.id_tracker.record_tx(included_explicit_id=True)
         mode_s = "G0/500Hz" if bcn.narrow_mode else "G1/Wide"
         self._trace(
-            f"[TX] BEACON seq={bcn.seq_num} {mode_s} @{bcn.carrier_hz:.0f}Hz grid={bcn.grid or '-'} pwr={bcn.pwr_dbm}dBm ({tx_res.duration_sec:.2f}s)"
+            f"[TX] BEACON seq={bcn.seq_num} {mode_s} @{eff_carrier:.0f}Hz grid={bcn.grid or '-'} pwr={bcn.pwr_dbm}dBm ({tx_res.duration_sec:.2f}s)"
         )
         if self.logger is not None:
             self.logger.log_event(
@@ -1102,7 +1107,7 @@ class OpenHFLinkEngine:
                 ftype="BEACON",
                 seq=bcn.seq_num,
                 gear=tx_res.header.gear_id,
-                carrier_hz=round(bcn.carrier_hz, 1),
+                carrier_hz=round(eff_carrier, 1),
                 grid=bcn.grid,
                 pwr_dbm=bcn.pwr_dbm,
                 caps=bcn.caps,
