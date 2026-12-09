@@ -14,6 +14,7 @@ from pathlib import Path
 import queue
 import socket
 import threading
+import time
 from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
@@ -23,6 +24,19 @@ from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .regulatory import evaluate_tx_policy
 from .telemetry_stream import OhftTelemetryServer, TAG_BEACON, TAG_CRC_OK, TAG_NARROW, TAG_TO_US
+
+
+def _busy_levels(backend: Any) -> str:
+    """Short level summary from the backend's busy detector, for the [BUSY] log line."""
+    det = getattr(getattr(backend, "_detector", None), "busy_detector", None)
+    if det is None:
+        return ""
+    floor = det.noise_floor_db
+    return (
+        f" (in-band {det.last_total_db:.1f} dBFS, floor "
+        + (f"{floor:.1f}" if floor is not None else "learning")
+        + f" dBFS, peak +{det.last_tonal_db:.1f} dB)"
+    )
 
 
 class L2ApiServer:
@@ -87,6 +101,33 @@ class L2ApiServer:
         self._running = True
         self._accept_thread = threading.Thread(target=self._accept_loop, name="ohf-api-accept", daemon=True)
         self._accept_thread.start()
+        threading.Thread(target=self._cat_watch_loop, name="ohf-api-cat-watch", daemon=True).start()
+
+    def _cat_watch_loop(self) -> None:
+        """Push LINK_STATUS when the dial or CAT health changes.
+
+        LINK_STATUS is otherwise only sent on link events, so a QSY on an idle
+        station never reached clients. The backend rate-limits the actual CAT
+        reads (about 1 Hz, none while keyed), so this loop is cheap.
+        """
+        last: tuple[Any, ...] | None = None
+        last_busy: bool | None = None
+        while self._running:
+            time.sleep(0.5)
+            try:
+                backend = self.engine.backend
+                dial = backend.get_dial_freq_hz()
+                cat = backend.cat_status()
+                busy = bool(backend.is_channel_busy())
+            except Exception:
+                continue
+            if last_busy is not None and busy != last_busy:
+                self.engine._trace(f"[BUSY] Channel {'BUSY' if busy else 'clear'}{_busy_levels(backend)}")
+            last_busy = busy
+            key = (dial, cat.get("cat_live"), cat.get("cat_rig_model"), busy, self.engine.ignore_busy)
+            if last is not None and key != last:
+                self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()})
+            last = key
 
     def stop(self) -> None:
         self._running = False
@@ -295,6 +336,11 @@ class L2ApiServer:
                 resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}
                 if not ok:
                     resp["error"] = "Busy override is not available in --unattended mode"
+                # Push the new state to every client so GUI checkboxes reflect what the daemon did.
+                threading.Thread(
+                    target=lambda: self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()}),
+                    daemon=True,
+                ).start()
                 return resp
             if cmd == "GET_HEARD":
                 max_age = float(req["max_age_sec"]) if req.get("max_age_sec") is not None else None

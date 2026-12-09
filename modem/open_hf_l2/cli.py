@@ -92,6 +92,23 @@ def _parse_audio_dev(val: str | None) -> int | str | None:
         return val
 
 
+def stable_audio_ids(devs: Any, hostapis: list[str]) -> list[str]:
+    """Device identifiers that survive reboots, USB changes and PortAudio rebuilds.
+
+    Returns `"<name>, <host API>"` for each device. python-sounddevice treats that
+    exact string as a unique match even when the same name appears under MME,
+    DirectSound and WASAPI. Falls back to the numeric index only when two devices
+    share both name and host API.
+    """
+    full: list[str] = []
+    for idx, d in enumerate(devs):
+        h = int(d.get("hostapi", -1))
+        api = hostapis[h] if 0 <= h < len(hostapis) else ""
+        name = str(d.get("name", f"dev-{idx}"))
+        full.append(f"{name}, {api}" if api else name)
+    return [s if full.count(s) == 1 else str(i) for i, s in enumerate(full)]
+
+
 def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     if args.ptt == "civ":
         return CivPtt(args.civ_port, baud=args.civ_baud, rig_addr=int(args.civ_addr, 0))
@@ -139,6 +156,15 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--rigctld-host", default="127.0.0.1", help="Hamlib rigctld host")
     p.add_argument("--rigctld-port", type=int, default=4532, help="Hamlib rigctld port")
+    p.add_argument(
+        "--rigctld-managed",
+        action="store_true",
+        help="Start and supervise rigctld ourselves on 127.0.0.1:--rigctld-port (needs --rigctld-model)",
+    )
+    p.add_argument("--rigctld-exe", default="", help="rigctld executable (default: bundled hamlib\\rigctld, then PATH)")
+    p.add_argument("--rigctld-model", type=int, default=0, help="Hamlib model for managed rigctld (e.g. 2036 = FlexRadio SmartSDR)")
+    p.add_argument("--rigctld-rig-path", default="", help="Rig path for managed rigctld: COM port, /dev/tty*, or host:port")
+    p.add_argument("--rigctld-serial-speed", type=int, default=0, help="Serial baud for managed rigctld (0 = Hamlib default)")
     p.add_argument("--flrig-host", default="127.0.0.1", help="FLRIG XML-RPC host")
     p.add_argument("--flrig-port", type=int, default=12345, help="FLRIG XML-RPC port")
     p.add_argument("--serial-port", default="/dev/ttyUSB0", help="Serial port for --ptt rts|dtr (e.g. COM4 or /dev/ttyUSB0)")
@@ -238,11 +264,16 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             import sounddevice as sd
 
             devs = sd.query_devices()
+            hostapis = [str(h.get("name", "")) for h in sd.query_hostapis()]
+            ids = stable_audio_ids(devs, hostapis)
             def_in, def_out = sd.default.device
             for idx, d in enumerate(devs):
+                hostapi_idx = int(d.get("hostapi", -1))
                 entry = {
-                    "id": str(idx),
+                    "id": ids[idx],
                     "name": str(d.get("name", f"dev-{idx}")),
+                    "hostapi": hostapis[hostapi_idx] if 0 <= hostapi_idx < len(hostapis) else None,
+                    "index": idx,
                     "is_default": False,
                     "sample_rates": [int(d.get("default_samplerate", 48000))],
                 }
@@ -271,9 +302,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     if args.list_audio:
         devs = list_sounddevice_devices()
-        print("Available PortAudio devices (use index or unique name substring with --audio-in / --audio-out):")
+        print(
+            "Available PortAudio devices. For --audio-in / --audio-out use the quoted \"name, host API\" "
+            "(stable across restarts), a unique name substring, or the index (can change when USB devices change):"
+        )
         for d in devs:
-            print(f"  [{d['index']:2d}] {d['name']}  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
+            label = f"{d['name']}, {d['hostapi']}" if d.get("hostapi") else d["name"]
+            print(f"  [{d['index']:2d}] \"{label}\"  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
         return 0
 
     if not args.callsign:
@@ -287,6 +322,27 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         else:
             narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
     manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
+
+    managed_rigctld = None
+    if args.rigctld_managed and args.ptt == "rigctld":
+        from open_hf_l2.rigctld_manager import ManagedRigctld, find_rigctld
+
+        exe = find_rigctld(args.rigctld_exe)
+        if exe is None:
+            print("[ohf-daemon] --rigctld-managed: rigctld not found (bundled hamlib folder or PATH); not starting it.", flush=True)
+        elif args.rigctld_model <= 0:
+            print("[ohf-daemon] --rigctld-managed needs --rigctld-model; not starting rigctld.", flush=True)
+        else:
+            args.rigctld_host = "127.0.0.1"
+            managed_rigctld = ManagedRigctld(
+                exe,
+                model=args.rigctld_model,
+                rig_path=args.rigctld_rig_path,
+                listen_port=args.rigctld_port,
+                serial_speed=args.rigctld_serial_speed,
+            )
+            if not managed_rigctld.start():
+                print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
 
     backend: BaseRigBackend
     if args.backend == "udp":
@@ -623,6 +679,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             telemetry.stop()
         api.stop()
         backend.close()
+        if managed_rigctld is not None:
+            managed_rigctld.stop()
         if logger is not None:
             logger.log_event("shutdown", status=engine.get_status())
             logger.close()

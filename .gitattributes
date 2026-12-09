@@ -1,2 +1,5 @@
 # Vendored license hashes are of the LF texts. Keep that byte form on Windows.
 packaging/windows/third_party_licenses/** text eol=lf
+
+# Windows batch files need CRLF.
+*.bat text eol=crlf

@@ -957,6 +957,9 @@ mod tests {
             narrow_slots_hz: vec![],
             monitor_dgrams: true,
             dial_freq_hz: Some(14_115_000.0),
+            cat_live: None,
+            cat_rig_model: None,
+            cat_rig_name: None,
             rx_snr_db: Some(18.4),
             rx_evm_db: Some(-28.6),
             tx_check: TxCheckStatus {

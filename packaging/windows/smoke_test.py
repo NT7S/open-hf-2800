@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,7 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "LICENSE",
         "THIRD_PARTY_NOTICES.txt",
         "WINDOWS.md",
+        "start-rigctld-flex.bat",
         "licenses/hamlib/COPYING.txt",
         "licenses/hamlib/COPYING.LIB.txt",
         "licenses/hamlib/LICENSE.txt",
@@ -340,6 +342,85 @@ def smoke_test_parent_kill_reaps_daemon(app_dir: Path) -> None:
     raise RuntimeError(f"ohf-daemon pid {daemon_pid} kept running after its parent was killed")
 
 
+def _free_tcp_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _rigctld_answers(port: int) -> str | None:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(b"f\n")
+            return s.recv(256).decode("ascii", "replace").strip() or None
+    except OSError:
+        return None
+
+
+def smoke_test_managed_rigctld(app_dir: Path) -> None:
+    """--rigctld-managed starts the bundled rigctld and it dies with the daemon, even on a hard kill.
+
+    Uses Hamlib's Dummy rig (model 1) on a free loopback port and the UDP backend: no radio, sound device or COM port.
+    """
+    print("=== ohf-daemon.exe --rigctld-managed (Hamlib Dummy rig, loopback) ===", flush=True)
+    port = _free_tcp_port()
+    proc = subprocess.Popen(
+        [
+            str(app_dir / "ohf-daemon.exe"),
+            "--supervised",
+            "--callsign",
+            "N0CALL",
+            "--backend",
+            "udp",
+            "--api-port",
+            "0",
+            "--telemetry-port",
+            "0",
+            "--tnc-ctrl-port",
+            "0",
+            "--rx-dir",
+            "",
+            "--ptt",
+            "rigctld",
+            "--rigctld-managed",
+            "--rigctld-model",
+            "1",
+            "--rigctld-port",
+            str(port),
+        ],
+        cwd=app_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    try:
+        deadline = time.monotonic() + 30.0
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            if line.startswith("OHF_READY ") or time.monotonic() > deadline:
+                break
+        answer = _rigctld_answers(port)
+        if not answer or not answer.split()[0].isdigit():
+            raise RuntimeError(f"managed rigctld on port {port} did not answer a frequency read: {answer!r}")
+        print(f"Managed rigctld answered on port {port}: f -> {answer.split()[0]}", flush=True)
+    finally:
+        # Hard kill: no stdin EOF, no cleanup code. The Job Object must take rigctld down with the daemon.
+        subprocess.run(["taskkill", "/F", "/PID", str(proc.pid)], check=False, capture_output=True)
+        proc.wait(timeout=15)
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if _rigctld_answers(port) is None:
+            print("Managed rigctld exited with the daemon after a hard kill.", flush=True)
+            return
+        time.sleep(0.25)
+    subprocess.run(["taskkill", "/F", "/IM", "rigctld.exe"], check=False)
+    raise RuntimeError(f"managed rigctld on port {port} kept running after ohf-daemon was killed")
+
+
 def smoke_test_gui_launch(app_dir: Path) -> None:
     gui = app_dir / "ohf-gui.exe"
     print("=== ohf-gui.exe launch-without-crash check ===", flush=True)
@@ -380,6 +461,7 @@ def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
         shutil.copytree(app_dir, spaced)
         smoke_test_daemon_and_hamlib(spaced, run_supervised=True)
         smoke_test_parent_kill_reaps_daemon(spaced)
+        smoke_test_managed_rigctld(spaced)
         smoke_test_gui_launch(spaced)
         assert_no_daemon_process()
     finally:

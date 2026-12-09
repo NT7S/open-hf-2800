@@ -162,6 +162,26 @@ fn discover_daemon_with(
     ))
 }
 
+/// The Hamlib `rigctld` that "managed rigctld" would start: the bundled `hamlib/rigctld[.exe]`
+/// next to the GUI, else `rigctld` on PATH. `None` means the option is unavailable.
+pub fn find_rigctld_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    find_rigctld_exe_with(exe.as_deref(), path_var.as_deref())
+}
+
+fn find_rigctld_exe_with(current_exe: Option<&Path>, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = current_exe.and_then(|e| e.parent()) {
+        for name in ["rigctld.exe", "rigctld"] {
+            let cand = dir.join("hamlib").join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    find_in_path_var("rigctld", path_var)
+}
+
 /// Probe local audio & serial devices even before the daemon is started (first-run Setup Wizard).
 pub fn probe_local_devices(cfg: &ClientConfig) -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>, Vec<SerialPortInfo>) {
     let mut inputs = Vec::new();
@@ -221,7 +241,7 @@ pub fn probe_local_devices(cfg: &ClientConfig) -> (Vec<AudioDeviceInfo>, Vec<Aud
     (inputs, outputs, ports)
 }
 
-fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
+fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
         "--callsign".into(),
@@ -307,10 +327,30 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
             args.push(cfg.flrig_port.to_string());
         }
         PttKind::Rigctld => {
+            let managed = if cfg.rigctld_managed { rigctld_exe } else { None };
             args.push("--rigctld-host".into());
-            args.push(cfg.rigctld_host.clone());
+            args.push(if managed.is_some() {
+                "127.0.0.1".into()
+            } else {
+                cfg.rigctld_host.clone()
+            });
             args.push("--rigctld-port".into());
             args.push(cfg.rigctld_port.to_string());
+            if let Some(exe) = managed {
+                args.push("--rigctld-managed".into());
+                args.push("--rigctld-exe".into());
+                args.push(exe.to_string_lossy().into_owned());
+                args.push("--rigctld-model".into());
+                args.push(cfg.rigctld_model.to_string());
+                if !cfg.rigctld_rig_path.trim().is_empty() {
+                    args.push("--rigctld-rig-path".into());
+                    args.push(cfg.rigctld_rig_path.trim().into());
+                }
+                if cfg.rigctld_serial_speed > 0 {
+                    args.push("--rigctld-serial-speed".into());
+                    args.push(cfg.rigctld_serial_speed.to_string());
+                }
+            }
         }
         PttKind::Civ => {
             args.push("--civ-port".into());
@@ -344,7 +384,8 @@ impl SupervisedDaemon {
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, SupervisorError> {
         let launch = discover_daemon(cfg)?;
-        let args = build_daemon_args(cfg);
+        let rigctld = find_rigctld_exe();
+        let args = build_daemon_args(cfg, rigctld.as_deref());
 
         let mut cmd = match &launch {
             DaemonLaunch::Direct(bin) => {
@@ -553,6 +594,47 @@ mod tests {
         let found = discover_daemon_with(&cfg, Some(&gui), Some(&target_dir), None).unwrap();
         assert_eq!(found, DaemonLaunch::Direct(venv_daemon));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_rigctld_args_only_when_enabled_and_found() {
+        let mut cfg = ClientConfig::default();
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.rigctld_host = "192.168.1.50".into();
+        let exe = PathBuf::from("C:/ohf/hamlib/rigctld.exe");
+
+        let external = build_daemon_args(&cfg, Some(&exe));
+        assert!(!external.iter().any(|a| a == "--rigctld-managed"));
+        assert!(external.windows(2).any(|w| w[0] == "--rigctld-host" && w[1] == "192.168.1.50"));
+
+        cfg.rigctld_managed = true;
+        let missing = build_daemon_args(&cfg, None);
+        assert!(!missing.iter().any(|a| a == "--rigctld-managed"));
+
+        let managed = build_daemon_args(&cfg, Some(&exe));
+        let pairs: Vec<(&str, &str)> = managed
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(managed.iter().any(|a| a == "--rigctld-managed"));
+        assert!(pairs.contains(&("--rigctld-host", "127.0.0.1")));
+        assert!(pairs.contains(&("--rigctld-port", "4532")));
+        assert!(pairs.contains(&("--rigctld-model", "2036")));
+        assert!(pairs.contains(&("--rigctld-rig-path", "127.0.0.1:60000")));
+        assert!(!managed.iter().any(|a| a == "--rigctld-serial-speed"));
+    }
+
+    #[test]
+    fn bundled_rigctld_found_next_to_gui() {
+        let root = temp_test_dir("rigctld");
+        let gui = root.join("ohf-gui.exe");
+        let hamlib = root.join("hamlib");
+        fs::create_dir_all(&hamlib).unwrap();
+        fs::write(&gui, b"").unwrap();
+        assert_eq!(find_rigctld_exe_with(Some(&gui), None), None);
+        fs::write(hamlib.join("rigctld.exe"), b"").unwrap();
+        assert_eq!(find_rigctld_exe_with(Some(&gui), None), Some(hamlib.join("rigctld.exe")));
         let _ = fs::remove_dir_all(&root);
     }
 

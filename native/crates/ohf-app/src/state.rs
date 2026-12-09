@@ -999,8 +999,46 @@ impl AppController {
         });
     }
 
+    /// Toggle the operator BUSY override and show what the daemon actually did.
+    ///
+    /// The checkbox reads `link_status.ignore_busy`, so it is updated right away and then
+    /// corrected from the daemon's reply (the daemon also pushes a fresh LINK_STATUS).
     pub fn set_ignore_busy(&self, enabled: bool) {
-        self.send_cmd_async(ControlCmd::SetIgnoreBusy { enabled });
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let set_local = move |value: bool, notice: String| {
+            if let Ok(mut s) = st_c.lock() {
+                if let Some(ls) = s.link_status.as_mut() {
+                    ls.ignore_busy = value;
+                }
+                s.last_notice = Some(notice);
+            }
+            wake();
+        };
+        let Some(c) = conn else {
+            set_local(false, "Modem is offline — start it before using Override BUSY.".into());
+            return;
+        };
+        set_local(enabled, format!("Override BUSY {}: sending to modem...", if enabled { "ON" } else { "OFF" }));
+        thread::spawn(move || match c.send_cmd(&ControlCmd::SetIgnoreBusy { enabled }) {
+            Ok(resp) => {
+                let applied = resp
+                    .extra
+                    .get("ignore_busy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(resp.ok && enabled);
+                let notice = if !resp.ok {
+                    resp.error.unwrap_or_else(|| "Modem refused the BUSY override".into())
+                } else if applied {
+                    "Override BUSY is ON in the modem — listen before you transmit.".into()
+                } else {
+                    "Override BUSY is OFF in the modem.".into()
+                };
+                set_local(applied, notice);
+            }
+            Err(e) => set_local(!enabled, format!("Override BUSY not applied: {e}")),
+        });
     }
 
     pub fn id_now(&self) {
