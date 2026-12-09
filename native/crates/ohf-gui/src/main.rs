@@ -94,6 +94,18 @@ fn parse_cli_args() -> CliArgs {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/open-hf-2800-256.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            eprintln!("[ohf-gui] warning: failed to decode embedded app icon: {err}");
+            None
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let cli = parse_cli_args();
     let title = match &cli.profile {
@@ -105,11 +117,16 @@ fn main() -> eframe::Result<()> {
         native_adapter_selector: Some(Arc::new(select_wgpu_adapter)),
         ..WgpuSetupCreateNew::without_display_handle()
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_app_id("open-hf-2800")
+        .with_inner_size([1240.0, 820.0])
+        .with_min_inner_size([920.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([920.0, 620.0]),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(wgpu_setup),
@@ -186,4 +203,21 @@ fn main() -> eframe::Result<()> {
         }
     }
     res
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_to_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded open-hf-2800-256.png must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // Verify transparent corners and opaque center badge.
+        assert_eq!(icon.rgba[3], 0, "top-left corner should be transparent");
+        let center_alpha = icon.rgba[(128 * 256 + 128) * 4 + 3];
+        assert_eq!(center_alpha, 255, "center of icon badge should be opaque");
+    }
 }

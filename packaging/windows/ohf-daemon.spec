@@ -90,12 +90,15 @@ if unexpected:
 
 pyz = PYZ(a.pure)
 
+APP_ICO = REPO_ROOT / "native" / "crates" / "ohf-gui" / "assets" / "open-hf-2800.ico"
+
 exe = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
     name="ohf-daemon",
+    icon=str(APP_ICO) if APP_ICO.is_file() else None,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
