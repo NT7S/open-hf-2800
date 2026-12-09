@@ -188,7 +188,7 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ---
 
-## 6a. Pending TX and TX Hold
+## 6a. Pending TX, TX Hold, and BUSY Sensitivity
 
 **Pending TX / Sent TX.** Chat & Files and Rapid QSO both show a *Pending TX* queue and a *Sent TX* log under the
 conversation. Every outgoing datagram or beacon carries its own status, with the time of each change:
@@ -225,6 +225,27 @@ Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)
 - Switching it OFF lets pending items transmit, as long as they have not expired (if you set an auto-expire) and the channel is clear.
 - Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
 - When BUSY holds a transmission, the session log (`tx_busy_hold`, `busy_snapshot`) records which detector branch tripped (wideband, tonal or peak) and by how much.
+
+**BUSY Sensitivity** (Setup).
+- **Normal** (default) uses the upstream thresholds.
+- **Low** raises the BUSY wideband/tonal/peak thresholds by 3 dB and requires 7 of 9 hops. In synthetic tests this
+  stopped slow band-noise swells of about ±4 to ±6 dB from holding TX, and a CW tone 6 dB over the floor still read
+  busy. Slow swells of about ±8 dB can still trip it.
+- **Extra offset (dB)** is an advanced setting added on top of the preset.
+- `busy_snapshot` and `tx_busy_hold` also carry the learned baselines (`adapt_ready`, `learned_hops`,
+  `learned_slots`, `signal_evidence`), so you can see what the detector has learned.
+
+**Adaptive thresholds.** On a lumpy noise floor (for example a Flex DAX feed) the detector learns how far the
+tonal and peak statistics wander on noise alone and raises its thresholds to match, so noise doesn't hold TX forever.
+It is built to err on the side of reading BUSY:
+- It never learns from hops where a signal sits in one place (CW, FT8, PSK, RTTY), so tuning onto an occupied
+  channel can't teach it to ignore that signal.
+- It needs at least 30 s of quiet hops spread over 60 s before it adapts. Until then, and for about a minute after
+  every start or QSY of 100 Hz or more (or a wide/narrow change), the fixed thresholds apply.
+- A learned threshold is never more than 3 dB above the fixed one.
+- A steady narrow spur or carrier in the passband that never goes away looks like a signal at first, so learning
+  is held off and the fixed thresholds stay in force. After it has been there for about 4 minutes it is treated as
+  part of the background and learning continues.
 
 ## 7. Uninstall
 
