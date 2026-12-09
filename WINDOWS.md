@@ -113,7 +113,12 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
 Clean linear audio is essential for high-order APSK gears (`G5`–`G7`) and keeping your transmitted signal inside the 2.8 kHz passband:
 
 1. Click **Save & Start / Restart Modem** in the Setup tab. The top status pill should turn green (`LOCAL`) and the waterfall should start scrolling.
-2. **RX level:** Check the waterfall and bottom **Logs** drawer (`RX Audio Check`). Adjust your radio's USB AF / DAX RX level so band noise sits comfortably above silence without clipping.
+2. **RX level & Windows Audio Enhancements (important):** `open-hf-2800` applies no software RX gain, AGC, or waterfall auto-scaling — RX level is set upstream at your radio and Windows sound settings (while **Ref** / **Span** below the waterfall adjust display contrast only):
+   - Press **Win+R**, run `mmsys.cpl`, open the **Recording** tab, and double-click your radio's input (`Microphone (USB Audio CODEC)`):
+     - **Advanced / Enhancements:** turn **Audio Enhancements OFF**. Leaving Windows audio enhancements / microphone AGC enabled can cause Windows to boost or re-normalize capture gain back up as soon as `open-hf-2800` transmits on the paired USB playback endpoint.
+     - **Levels:** right-click the percentage slider to switch to **Decibels** and set it near **`0.0 dB`** (roughly 40–55% on radios using the PCM2901 USB CODEC such as the Icom IC-7300; 100% adds ~+30 dB of gain and makes band noise look very hot).
+   - In the **Communications** tab of `mmsys.cpl`, choose **Do nothing**.
+   - Fine-tune your radio's USB AF / DAX RX level (e.g., IC-7300 `SET → Connectors → ACC/USB AF Output Level`) until idle band noise reads around **`-45` to `-30 dB`** on the `RX` meter next to the constellation and strong signals stay well below `-3 dB` (no clipping). Check the bottom **Logs** drawer (`RX Audio Check`) to confirm clean startup audio.
 3. **Windows TX playback volume:** Keep Windows' playback volume slider for your radio's USB audio device near **100%**. Many USB audio codecs (such as the PCM2901 in common transceivers) implement low OS volume as digital attenuation inside the chip, raising the noise floor.
 4. **Calibrate TX drive into a dummy load:**
    - Start with **Digital TX Gain** at **`0.50`** in `ohf-gui`.
@@ -163,6 +168,9 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ## 8. Troubleshooting
 
+- **Waterfall looks very hot, `BUSY` stays on, or RX level jumps back up right after transmitting:**
+  - `open-hf-2800` has no software RX gain or waterfall auto-scaling; a sudden jump in the `RX -XX dB` meter or waterfall brightness after a transmission is Windows re-normalizing the `USB Audio CODEC` input when TX playback opens.
+  - Press **Win+R** → `mmsys.cpl` → **Recording** → **`Microphone (USB Audio CODEC)` → Properties**, turn **Audio Enhancements OFF**, set **Levels** near **`0.0 dB`** (~40–55% on PCM2901 rigs like the IC-7300), and set the **Communications** tab to **Do nothing**. Then adjust your radio's USB AF Output Level so idle noise sits around `-45` to `-30 dB` on the app's `RX` meter.
 - **RX audio is silent even though the right device is selected:**
   - Open **Windows Settings → Privacy & security → Microphone** and verify both **Microphone access** and **Let desktop apps access your microphone** are turned **On**. Windows treats radio USB audio inputs as microphones and silently mutes them if this is off.
 - **Audio stops working after plugging/unplugging USB devices:**
