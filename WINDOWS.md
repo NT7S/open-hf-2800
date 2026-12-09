@@ -100,11 +100,14 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
 - Select **Icom CI-V Serial**, pick the radio's COM port from **Detected...**, set baud rate (commonly `19200`), and enter the hex CI-V address (e.g., `0x94` for IC-7300, `0xA4` for IC-705, `0x98` for IC-7610).
 - **Important:** Turn **USB SEND** and **USB Keying** **OFF** in your Icom's connector settings so opening the COM port never keys TX unintentionally.
 
-#### Option D — Serial RTS or DTR
+#### Option D — Direct Kenwood / Flex / Elecraft CAT (with optional split RTS/DTR PTT)
+- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port and baud rate (commonly `38400` on Flex SmartSDR CAT / Kenwood / Elecraft), and pick **CAT (`TX;`/`RX;`)** or **Serial RTS / DTR**—with an optional separate COM port for RTS/DTR PTT (no `rigctld` or FLRIG required).
+
+#### Option E — Serial RTS or DTR
 - For Digirig, SCU-17, or dedicated serial PTT interfaces, select **Serial RTS** or **Serial DTR** and pick the interface COM port from **Detected...**.
 
-#### Option E — VOX / SignaLink
-- Select **VOX / SignaLink** for audio-triggered PTT interfaces such as SignaLink USB. Because VOX has no CAT connection, enter or select your dial frequency in the Top HUD for spot/ADIF logging.
+#### Option F — VOX / SignaLink / External App (TCP 8300 PTT)
+- Select **VOX / SignaLink / External App (TCP 8300 PTT)** for audio-triggered VOX interfaces (SignaLink USB) **or** when a third-party client (Winlink Express, Pat, BPQ32, VarAC) controls CAT/PTT directly via `PTT ON`/`PTT OFF` over TCP `8300`. Because this mode has no internal CAT connection, enter or select your dial frequency in the Top HUD for spot/ADIF logging.
 
 ---
 
@@ -126,7 +129,18 @@ Clean linear audio is essential for high-order APSK gears (`G5`–`G7`) and keep
    - Click **Send G4 Calibration Burst** while watching your transceiver's ALC meter.
    - Adjust your **radio's USB MOD / DAX TX / RF POWER** control so ALC stays at **zero or barely tickling the first bar**. Only trim **Digital TX Gain** in `ohf-gui` if the radio's own input gain cannot be lowered enough.
 
-See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
+See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & KISS bridges, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
+
+### Using `open-hf-2800` as a Standalone / Headless TNC (Pat, Winlink Express, BPQ32, VarAC, KISS)
+
+`ohf-daemon.exe` is an independent modem daemon bundled alongside `ohf-gui.exe`. You can run it **headless** from **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** without opening the GUI, or leave the bridges running alongside `ohf-gui`:
+
+- **VARA-HF-compatible TCP TNC (`127.0.0.1:8300` control / `:8301` data):** Enabled by default (`--tnc-ctrl-port 8300 --tnc-data-port 8301`). Supports `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, and `PTT ON`/`PTT OFF`. Pass `--ptt vox` when your client app owns CAT/PTT.
+- **Optional KISS-over-TCP (`127.0.0.1:8100`):** Enable in the GUI's **Winlink / Pat** tab or pass `--kiss-port 8100` for APRS / AX.25 UI / BPQ32 KISS clients (mapped 1:1 onto FEC-only `DGRAM`s with automatic § 97.119 ID and LBT; prefer `:8300/:8301` for connected bulk sessions to avoid AX.25 double-ARQ).
+
+```cmd
+ohf-daemon --callsign N0CALL --audio-in "DAX Audio RX 1" --audio-out "DAX Audio TX" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
+```
 
 ---
 

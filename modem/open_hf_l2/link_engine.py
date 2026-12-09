@@ -234,6 +234,8 @@ class OpenHFLinkEngine:
         dgram_dedup_ttl_sec: float = 120.0,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
+        self.local_aliases: list[CallsignAddress] = []
+        self.active_called_addr: CallsignAddress | None = None
         self.backend = backend
         self.phy = phy or HARQPhyModem()
         self.logger = logger
@@ -346,6 +348,44 @@ class OpenHFLinkEngine:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def set_registered_callsigns(self, callsigns: list[str]) -> list[str]:
+        """Update primary local callsign and optional alias SSIDs (e.g. from TNC `MYCALL`)."""
+        parsed: list[CallsignAddress] = []
+        seen: set[tuple[str, int]] = set()
+        for raw in callsigns:
+            tok = raw.strip().upper()
+            if not tok:
+                continue
+            try:
+                addr = CallsignAddress.parse(tok)
+            except Exception:
+                continue
+            if addr.broadcast:
+                continue
+            key = (addr.callsign, addr.ssid)
+            if key not in seen:
+                seen.add(key)
+                parsed.append(addr)
+        if not parsed:
+            return []
+        with self._lock:
+            self.local_addr = parsed[0]
+            self.local_aliases = parsed[1:]
+            self.id_tracker.address = self.local_addr
+            out = [a.format() for a in parsed]
+        if self.on_status_update is not None:
+            self.on_status_update(self.get_status())
+        return out
+
+    def _is_addressed_to_us(self, dst: CallsignAddress) -> bool:
+        if dst.callsign == self.local_addr.callsign and dst.ssid == self.local_addr.ssid:
+            return True
+        return any(dst.callsign == a.callsign and dst.ssid == a.ssid for a in self.local_aliases)
+
+    def _session_local_addr(self) -> CallsignAddress:
+        """Local address active for the current session (preserves dialed MYCALL alias SSID)."""
+        return self.active_called_addr or self.local_addr
+
     def start(self) -> None:
         if self._running:
             return
@@ -401,6 +441,7 @@ class OpenHFLinkEngine:
             # Data queued while IDLE is meant for this peer; data left from another session is not
             self._reset_session_state(keep_queued=self.peer_addr is None)
             self.peer_addr = CallsignAddress.parse(peer_callsign)
+            self.active_called_addr = self.local_addr
             self.session_id = self._alloc_session_id()
             self.last_disconnect_reason = ""
             self.connect_originator = "local"
@@ -445,6 +486,7 @@ class OpenHFLinkEngine:
             self._reset_session_state()
             self.state = "IDLE"
             self.peer_addr = None
+            self.active_called_addr = None
             self.connect_originator = ""
             self.session_carrier_hz = USB_CARRIER_HZ
             self._restore_base_narrow_mode()
@@ -521,7 +563,7 @@ class OpenHFLinkEngine:
             seq = self._alloc_seq()
             frame = L2Frame(
                 ftype=FrameType.DISCONNECT,
-                src=self.local_addr,
+                src=self._session_local_addr(),
                 dst=self.peer_addr,
                 seq=seq,
                 session_id=self.session_id,
@@ -624,7 +666,7 @@ class OpenHFLinkEngine:
             st.rx_offset = rx_offset
             frame = L2Frame(
                 ftype=FrameType.STREAM_RESUME,
-                src=self.local_addr,
+                src=self._session_local_addr(),
                 dst=self.peer_addr,
                 seq=self._alloc_seq(),
                 stream_id=stream_id,
@@ -1182,7 +1224,7 @@ class OpenHFLinkEngine:
                 comp_bytes, alg = self._compress_subframe(sf)
                 frame = L2Frame(
                     ftype=FrameType.DATA,
-                    src=self.local_addr,
+                    src=self._session_local_addr(),
                     dst=self.peer_addr,
                     seq=self._alloc_seq(),
                     stream_id=sf.stream_id,
@@ -1217,7 +1259,7 @@ class OpenHFLinkEngine:
             comp_bytes, alg = self._compress_subframe(sf)
             frame = L2Frame(
                 ftype=FrameType.DATA,
-                src=self.local_addr,
+                src=self._session_local_addr(),
                 dst=self.peer_addr,
                 seq=self._alloc_seq(),
                 stream_id=sf.stream_id,
@@ -1294,7 +1336,7 @@ class OpenHFLinkEngine:
             comp_bytes, alg = self._compress_subframe(sf)
             frame = L2Frame(
                 ftype=FrameType.DATA,
-                src=self.local_addr,
+                src=self._session_local_addr(),
                 dst=self.peer_addr,
                 seq=self._alloc_seq(),
                 stream_id=sf.stream_id,
@@ -1318,7 +1360,7 @@ class OpenHFLinkEngine:
             )
         frame = L2Frame(
             ftype=FrameType.DATA_BURST,
-            src=self.local_addr,
+            src=self._session_local_addr(),
             dst=self.peer_addr,
             seq=self._alloc_seq(),
             stream_id=chosen[0].stream_id,
@@ -1370,7 +1412,7 @@ class OpenHFLinkEngine:
             return False  # queued data is about to test the link anyway
         frame = L2Frame(
             ftype=FrameType.DATA,
-            src=self.local_addr,
+            src=self._session_local_addr(),
             dst=self.peer_addr,
             seq=self._alloc_seq(),
             stream_id=int(StreamID.RAW_CQ),
@@ -1717,7 +1759,7 @@ class OpenHFLinkEngine:
             meta["ack_bitmap"] = int(ack_bitmap) & 0xFFFF
         sack = L2Frame(
             ftype=FrameType.SACK,
-            src=self.local_addr,
+            src=self._session_local_addr(),
             dst=dst,
             seq=self._alloc_seq(),
             session_id=int(session_id) & 0xFFFF,
@@ -1993,10 +2035,7 @@ class OpenHFLinkEngine:
             if rx.raw_decoded_bytes:
                 p_hdr, p_bm, p_sc, p_valid = unpack_partial_data_burst(rx.raw_decoded_bytes)
                 if p_hdr is not None and p_bm != 0 and p_sc > 0 and p_hdr.seq == rx.header.seq_num:
-                    p_to_us = (
-                        p_hdr.dst.callsign == self.local_addr.callsign
-                        and p_hdr.dst.ssid == self.local_addr.ssid
-                    )
+                    p_to_us = self._is_addressed_to_us(p_hdr.dst)
                     delivered_p: list[tuple[int, int, bytes, bool]] = []
                     salvaged_ok = False
                     reply_slot_p = USB_CARRIER_HZ
@@ -2206,8 +2245,8 @@ class OpenHFLinkEngine:
             emit_spot=True,
         )
 
-        # Filter addressing: accept frames addressed to us, broadcast/anycast, or promiscuous DGRAM monitor!
-        addressed_to_us = (frame.dst.callsign == self.local_addr.callsign and frame.dst.ssid == self.local_addr.ssid)
+        # Filter addressing: accept frames addressed to us (primary or MYCALL alias), broadcast/anycast, or promiscuous DGRAM monitor!
+        addressed_to_us = self._is_addressed_to_us(frame.dst)
         if frame.ftype == FrameType.DGRAM:
             if not addressed_to_us and not frame.dst.broadcast and not self.monitor_dgrams:
                 return
@@ -2339,7 +2378,7 @@ class OpenHFLinkEngine:
                             busy_gear, _ = self._reply_and_rec_gear(rx, force_n_busy, self.control_gear)
                             busy_frame = L2Frame(
                                 ftype=FrameType.CONN_BUSY,
-                                src=self.local_addr,
+                                src=frame.dst,
                                 dst=frame.src,
                                 seq=self._alloc_seq(),
                                 session_id=frame.session_id,
@@ -2416,6 +2455,7 @@ class OpenHFLinkEngine:
                 self._last_interrogation_mono = time.monotonic()
                 self._last_peer_rx_mono = self._last_interrogation_mono
                 self.peer_addr = frame.src
+                self.active_called_addr = frame.dst
                 self.connect_originator = "remote"
                 self.session_carrier_hz = rx_slot_hz
                 self._last_connect_seq = frame.seq
@@ -2428,7 +2468,7 @@ class OpenHFLinkEngine:
                 self.acm.update_from_feedback(peer_recommended_gear=rec_gear, acked=True, rv_used=0)
                 reply = L2Frame(
                     ftype=FrameType.CONN_ACK,
-                    src=self.local_addr,
+                    src=self._session_local_addr(),
                     dst=frame.src,
                     seq=self._alloc_seq(),
                     session_id=self.session_id,

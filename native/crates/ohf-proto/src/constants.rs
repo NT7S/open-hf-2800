@@ -10,6 +10,8 @@ pub const DEFAULT_TELEMETRY_PORT: u16 = 7351;
 pub const DEFAULT_WINLINK_CTRL_PORT: u16 = 8300;
 /// Default VARA-HF-compatible Winlink TNC data port.
 pub const DEFAULT_WINLINK_DATA_PORT: u16 = 8301;
+/// Default optional KISS-over-TCP port (AX.25 / APRS / BPQ32).
+pub const DEFAULT_KISS_PORT: u16 = 8100;
 
 /// Standard audio sample rate (Hz) across all desktop & SDR backends.
 pub const AUDIO_FS_HZ: u32 = 48_000;
@@ -36,6 +38,7 @@ pub enum StreamId {
     Dtn = 9,
     Qso = 10,
     Aprs = 11,
+    Kiss = 12,
     Extended = 255,
 }
 
@@ -54,6 +57,7 @@ impl StreamId {
             9 => Some(Self::Dtn),
             10 => Some(Self::Qso),
             11 => Some(Self::Aprs),
+            12 => Some(Self::Kiss),
             255 => Some(Self::Extended),
             _ => None,
         }

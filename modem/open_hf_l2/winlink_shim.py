@@ -53,6 +53,10 @@ class WinlinkTncShim:
         self.registered_calls: list[str] = [engine.local_addr.format()]
         self._last_buffer_sent: int | None = None
         self._last_busy: bool = False
+        self._last_state: str = engine.state
+        self._last_snr_sent: float | None = None
+        self._last_bps_sent: int | None = None
+        self._pending_ping_seqs: set[int] = set()
 
         self._ctrl_srv: socket.socket | None = None
         self._data_srv: socket.socket | None = None
@@ -65,11 +69,13 @@ class WinlinkTncShim:
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_ptt_change = engine.on_ptt_change
+        self._prev_on_dgram_ack = engine.on_dgram_ack
 
         engine.on_stream_data = self._on_stream_data
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_ptt_change = self._on_ptt_change
+        engine.on_dgram_ack = self._on_dgram_ack
 
     @property
     def bound_ctrl_port(self) -> int:
@@ -98,6 +104,7 @@ class WinlinkTncShim:
         threading.Thread(target=self._accept_ctrl, name="ohf-tnc-ctrl", daemon=True).start()
         threading.Thread(target=self._accept_data, name="ohf-tnc-data", daemon=True).start()
         threading.Thread(target=self._busy_watch_loop, name="ohf-tnc-busy", daemon=True).start()
+        threading.Thread(target=self._keepalive_loop, name="ohf-tnc-keepalive", daemon=True).start()
 
     def stop(self) -> None:
         self._running = False
@@ -143,14 +150,46 @@ class WinlinkTncShim:
                 self._last_busy = busy
                 self._send_ctrl_line("BUSY ON" if busy else "BUSY OFF")
 
+    def _keepalive_loop(self) -> None:
+        """Emit VARA-style IAMALIVE keepalive every 60 s for Winlink Express / BPQ32 / VarAC."""
+        last_sent = time.monotonic()
+        while self._running:
+            time.sleep(0.5)
+            if not self._running:
+                break
+            now = time.monotonic()
+            if (now - last_sent) >= 60.0:
+                last_sent = now
+                self._send_ctrl_line("IAMALIVE")
+
+    def _on_dgram_ack(self, ack: dict) -> None:
+        seq = int(ack.get("ack_seq", -1))
+        if seq in self._pending_ping_seqs:
+            self._pending_ping_seqs.discard(seq)
+            snr = ack.get("snr_db")
+            if snr is not None:
+                self._send_ctrl_line(f"PONG {float(snr):.1f}")
+            else:
+                self._send_ctrl_line("PONG 0.0")
+        if self._prev_on_dgram_ack is not None:
+            self._prev_on_dgram_ack(ack)
+
     def _on_ptt_change(self, on: bool) -> None:
         self._send_ctrl_line("PTT ON" if on else "PTT OFF")
         if self._prev_on_ptt_change is not None:
             self._prev_on_ptt_change(on)
 
     def _on_state_change(self, state: str, peer: str | None) -> None:
-        if state == "CONNECTED" and peer:
-            local = self.engine.local_addr.format()
+        prev = self._last_state
+        self._last_state = state
+        if state == "CONNECTING":
+            self._send_ctrl_line("PENDING")
+        elif state == "CONNECTED" and peer:
+            local = (
+                self.engine.active_called_addr.format()
+                if self.engine.active_called_addr is not None
+                else self.engine.local_addr.format()
+            )
             # VARA/Pat convention: CONNECTED <caller> <callee> <bw>
             if self.engine.connect_originator == "remote":
                 caller, callee = peer, local
@@ -161,12 +200,27 @@ class WinlinkTncShim:
             self._emit_buffer(force=True)
         elif state == "IDLE":
             self._last_buffer_sent = None
+            if prev == "CONNECTING":
+                self._send_ctrl_line("CANCELPENDING")
             self._send_ctrl_line("DISCONNECTED")
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 
     def _on_status_update(self, status: dict) -> None:
-        self._emit_buffer(force=False)
+        if status.get("state") == "CONNECTED":
+            self._emit_buffer(force=False)
+        snr = status.get("rx_snr_db")
+        if snr is not None:
+            snr_f = round(float(snr), 1)
+            if snr_f != self._last_snr_sent:
+                self._last_snr_sent = snr_f
+                self._send_ctrl_line(f"SN {snr_f:.1f}")
+        bps = status.get("tx_bps")
+        if status.get("state") == "CONNECTED" and bps is not None:
+            bps_i = int(bps)
+            if bps_i != self._last_bps_sent:
+                self._last_bps_sent = bps_i
+                self._send_ctrl_line(f"BITRATE {bps_i}")
         if self._prev_on_status_update is not None:
             self._prev_on_status_update(status)
 
@@ -232,9 +286,11 @@ class WinlinkTncShim:
                     del buf[: idx + 1]
                     if not line:
                         continue
-                    resp = self._exec_tnc_command(line)
+                    resp, post_action = self._exec_tnc_command(line)
                     if resp:
                         conn.sendall((resp + "\r").encode("ascii"))
+                    if post_action is not None:
+                        post_action()
         except OSError:
             pass
         finally:
@@ -246,60 +302,76 @@ class WinlinkTncShim:
             except OSError:
                 pass
 
-    def _exec_tnc_command(self, line: str) -> str:
+    def _exec_tnc_command(self, line: str) -> tuple[str, object]:
         parts = line.split()
         cmd = parts[0].upper()
         if cmd == "MYCALL":
-            if len(parts) >= 2:
-                self.registered_calls = [p.upper() for p in parts[1:]]
-            return "OK"
+            if len(parts) < 2:
+                return ("WRONG", None)
+            updated = self.engine.set_registered_callsigns(parts[1:])
+            if not updated:
+                return ("WRONG", None)
+            self.registered_calls = updated
+            return ("OK", None)
         if cmd == "VERSION":
-            return "VERSION VARA HF 4.8.0 (open-hf-2800)"
+            return ("VERSION VARA HF 4.8.0 (open-hf-2800)", None)
+        if cmd == "REGISTERED":
+            return (f"REGISTERED {self.engine.local_addr.format()}", None)
         if cmd == "LISTEN":
             arg = parts[1].upper() if len(parts) >= 2 else "ON"
             self.listen_enabled = (arg != "OFF")
             self.engine.accept_inbound_connects = self.listen_enabled
-            return "OK"
+            if arg == "CQ":
+                self.engine.set_monitor_dgrams(True)
+            return ("OK", None)
         if cmd == "COMPRESSION":
             arg = parts[1].upper() if len(parts) >= 2 else "FILES"
             self.compression_enabled = (arg != "OFF")
             self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
-            return "OK"
-        if cmd in ("CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "SN", "BITRATE"):
-            return "OK"
+            return ("OK", None)
+        if cmd == "SN":
+            snr = self.engine.last_rx_snr_db
+            return (f"SN {snr:.1f}" if snr is not None else "OK", None)
+        if cmd == "BITRATE":
+            return (f"BITRATE {self.engine.acm.current_gear.net_bps}", None)
+        if cmd == "PING":
+            dst = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 else "")
+            if not dst:
+                return ("WRONG", None)
+            seq = self.engine.send_datagram(dst, b"PING", stream_id=int(StreamID.RAW_CQ), ack_req=True)
+            self._pending_ping_seqs.add(seq)
+            return ("OK", None)
+        if cmd in ("CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "TUNE", "CQFRAME"):
+            return ("OK", None)
         if cmd == "BW500":
             self.bw_mode = 500
             # Uses full 500 Hz Narrowband ladder G0, N1..N3 (100..900 bps, <500 Hz OBW)!
             self.engine.set_narrow_only(True)
-            return "OK"
+            return ("OK", None)
         if cmd in ("BW2300", "BW2750"):
             if not self.engine.set_narrow_only(False):
                 self.bw_mode = 500
-                return "WRONG"
+                return ("WRONG", None)
             self.bw_mode = 2300 if cmd == "BW2300" else 2750
-            return "OK"
+            return ("OK", None)
         if cmd == "CONNECT":
             # Accepts either `CONNECT <SRC> <DST>` (VARA/Pat style) or `CONNECT <DST>`
             dst = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 else "")
             if not dst:
-                return "WRONG"
+                return ("WRONG", None)
             self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
-            self.engine.connect(dst)
-            return "OK"
+            return ("OK", lambda: self.engine.connect(dst))
         if cmd == "DISCONNECT":
-            self.engine.disconnect()
-            return "OK"
+            return ("OK", self.engine.disconnect)
         if cmd == "ABORT":
-            self.engine.abort()
-            return "OK"
+            return ("OK", self.engine.abort)
         if cmd == "ID":
-            self.engine.send_station_id()
-            return "OK"
+            return ("OK", self.engine.send_station_id)
         if cmd == "STATUS":
             st = self.engine.get_status()
             unacked = self.engine.stream_tx_unacked_bytes(self.STREAM_ID)
-            return f"STATUS {st['state']} GEAR={st['tx_gear']} BPS={st['tx_bps']} SNR={st['rx_snr_db']} BUFFER={unacked}"
-        return "WRONG"
+            return (f"STATUS {st['state']} GEAR={st['tx_gear']} BPS={st['tx_bps']} SNR={st['rx_snr_db']} BUFFER={unacked}", None)
+        return ("WRONG", None)
 
     def _handle_data_client(self, conn: socket.socket) -> None:
         self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)

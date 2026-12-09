@@ -59,6 +59,7 @@ from .rig_io import (
     VoxPtt,
     list_sounddevice_devices,
 )
+from .kiss_tnc import KissTncServer
 from .winlink_shim import WinlinkTncShim
 
 
@@ -116,6 +117,8 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="open-hf-2800 Phase 3 Live Layer 2 Modem Daemon")
     p.add_argument("--list-audio", action="store_true", help="List available cross-platform PortAudio devices and exit")
     p.add_argument("--list-devices-json", action="store_true", help="Emit JSON audio inputs/outputs and serial ports and exit")
+    p.add_argument("--list-audio-json", action="store_true", help="Emit JSON audio inputs/outputs only (without importing pyserial) and exit")
+    p.add_argument("--list-serial-json", action="store_true", help="Emit JSON serial COM ports only (without loading PortAudio) and exit")
     p.add_argument("--callsign", default="", help="Station callsign (e.g. NT7S or NT7S-1) for § 97.119 ID")
     p.add_argument(
         "--backend",
@@ -242,6 +245,7 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--supervised", action="store_true", help="Emit OHF_READY handshake on stdout and exit cleanly when stdin closes")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
     p.add_argument("--tnc-data-port", type=int, default=8301, help="Pat/Winlink TNC data TCP port")
+    p.add_argument("--kiss-port", type=int, default=0, help="Optional KISS-over-TCP port for APRS/AX.25/BPQ32 (e.g. 8100; 0 to disable)")
     return p
 
 
@@ -260,46 +264,59 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)
         return 2
 
-    if args.list_devices_json:
+    if args.list_devices_json or args.list_audio_json or args.list_serial_json:
         inputs: list[dict[str, Any]] = []
         outputs: list[dict[str, Any]] = []
         ports: list[dict[str, Any]] = []
-        try:
-            import sounddevice as sd
-
-            devs = sd.query_devices()
+        probed_audio = False
+        if args.list_devices_json or args.list_audio_json:
+            probed_audio = True
             try:
-                def_in, def_out = sd.default.device
-            except Exception:
-                def_in, def_out = (-1, -1)
-            for idx, d in enumerate(devs):
-                entry = {
-                    "id": str(idx),
-                    "name": str(d.get("name", f"dev-{idx}")),
-                    "is_default": False,
-                    "sample_rates": [int(d.get("default_samplerate", 48000))],
-                }
-                if int(d.get("max_input_channels", 0)) > 0:
-                    inputs.append({**entry, "is_default": idx == def_in})
-                if int(d.get("max_output_channels", 0)) > 0:
-                    outputs.append({**entry, "is_default": idx == def_out})
-        except Exception as exc:
-            print(f"[ohf-daemon] Audio device probe failed: {exc}", file=sys.stderr, flush=True)
-        try:
-            from serial.tools import list_ports
+                import sounddevice as sd
 
-            for p in list_ports.comports():
-                ports.append(
-                    {
-                        "port": str(p.device),
-                        "description": str(p.description or ""),
-                        "vid": p.vid,
-                        "pid": p.pid,
+                devs = sd.query_devices()
+                try:
+                    def_in, def_out = sd.default.device
+                except Exception:
+                    def_in, def_out = (-1, -1)
+                for idx, d in enumerate(devs):
+                    entry = {
+                        "id": str(idx),
+                        "name": str(d.get("name", f"dev-{idx}")),
+                        "is_default": False,
+                        "sample_rates": [int(d.get("default_samplerate", 48000))],
                     }
-                )
-        except Exception:
-            pass
-        print(json.dumps({"inputs": inputs, "outputs": outputs, "ports": ports}, separators=(",", ":")))
+                    if int(d.get("max_input_channels", 0)) > 0:
+                        inputs.append({**entry, "is_default": idx == def_in})
+                    if int(d.get("max_output_channels", 0)) > 0:
+                        outputs.append({**entry, "is_default": idx == def_out})
+            except Exception as exc:
+                print(f"[ohf-daemon] Audio device probe failed: {exc}", file=sys.stderr, flush=True)
+        if args.list_devices_json or args.list_serial_json:
+            try:
+                from serial.tools import list_ports
+
+                for p in list_ports.comports():
+                    ports.append(
+                        {
+                            "port": str(p.device),
+                            "description": str(p.description or ""),
+                            "vid": p.vid,
+                            "pid": p.pid,
+                        }
+                    )
+            except Exception as exc:
+                print(f"[ohf-daemon] Serial port probe failed: {exc}", file=sys.stderr, flush=True)
+        print(json.dumps({"inputs": inputs, "outputs": outputs, "ports": ports}, separators=(",", ":")), flush=True)
+        # On Windows, PortAudio's Pa_Terminate() during Python teardown can crash with
+        # 0xc0000374 (STATUS_HEAP_CORRUPTION) on virtual audio drivers like Flex DAX (#21).
+        # Exit immediately after flushing stdout for real CLI probe invocations.
+        if probed_audio and sys.platform == "win32" and argv is None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                os._exit(0)
         return 0
 
     if args.list_audio:
@@ -307,6 +324,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         print("Available PortAudio devices (use index or unique name substring with --audio-in / --audio-out):")
         for d in devs:
             print(f"  [{d['index']:2d}] {d['name']}  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
+        if sys.platform == "win32" and argv is None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                os._exit(0)
         return 0
 
     if not args.callsign:
@@ -598,12 +621,19 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         if args.tnc_ctrl_port > 0
         else None
     )
+    kiss = (
+        KissTncServer(engine, host=args.host, port=args.kiss_port)
+        if args.kiss_port > 0
+        else None
+    )
 
     api.start()
     if telemetry is not None:
         telemetry.start()
     if tnc is not None:
         tnc.start()
+    if kiss is not None:
+        kiss.start()
     engine.start()
 
     print(
@@ -611,6 +641,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         f"Gear={args.initial_gear}..{args.max_gear} | L2-API={args.host}:{api.bound_port}"
         + (f" | OHFT={args.host}:{telemetry.bound_port}@{telemetry.fps}Hz" if telemetry else "")
         + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
+        + (f" | KISS={args.host}:{kiss.bound_port}" if kiss else "")
         + (f" | Inbox={rx_dir}" if rx_dir else "")
         + (f" | Log={logger.log_path}" if logger else ""),
         flush=True,
@@ -622,8 +653,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             "telemetry_port": telemetry.bound_port if telemetry is not None else 0,
             "winlink_ctrl_port": tnc.bound_ctrl_port if tnc is not None else None,
             "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
+            "kiss_port": kiss.bound_port if kiss is not None else None,
             "pid": os.getpid(),
-            "version": "0.4.0-beta.3",
+            "version": "0.4.0-beta.4",
         }
         print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
 
@@ -650,6 +682,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     finally:
         print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
         engine.stop()
+        if kiss is not None:
+            kiss.stop()
         if tnc is not None:
             tnc.stop()
         if telemetry is not None:
