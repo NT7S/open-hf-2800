@@ -119,6 +119,8 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    #[cfg(windows)]
+    let is_capture = cli.capture_docs.is_some();
     let res = eframe::run_native(
         "open-hf-2800",
         options,
@@ -151,13 +153,15 @@ fn main() -> eframe::Result<()> {
     );
     #[cfg(windows)]
     if let Err(ref err) = res {
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("open-hf-2800 failed to start")
-            .set_description(format!(
-                "Could not initialize the graphics window:\n\n{err}\n\nCheck graphics drivers or try updating DirectX 12 / Vulkan."
-            ))
-            .show();
+        if !is_capture && std::env::var_os("CI").is_none() {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("open-hf-2800 failed to start")
+                .set_description(format!(
+                    "Could not initialize the graphics window:\n\n{err}\n\nCheck graphics drivers or try updating DirectX 12 / Vulkan."
+                ))
+                .show();
+        }
     }
     res
 }
