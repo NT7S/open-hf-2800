@@ -86,6 +86,8 @@ class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
     _manual_freq_hz: float | None = None
+    _tx_inhibited_flag: bool = False
+    _last_tx_aborted: bool = False
     on_audio_tap: Callable[[np.ndarray, bool], None] | None = None
 
     def is_tx_active(self) -> bool:
@@ -97,8 +99,17 @@ class BaseRigBackend:
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
 
+    def set_tx_inhibit(self, enabled: bool) -> None:
+        """Inhibit any new PTT key-up while operator TX Hold is engaged."""
+        self._tx_inhibited_flag = bool(enabled)
+
+    def was_tx_aborted(self) -> bool:
+        """True if the most recent `transmit()` was inhibited or aborted before completion."""
+        return bool(self._last_tx_aborted)
+
     def abort_tx(self) -> None:
         """Stop a burst in progress and drop PTT as soon as the backend allows (operator TX Hold)."""
+        self._last_tx_aborted = True
         return None
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
@@ -1257,9 +1268,18 @@ class PttWatchdog(BasePttDriver):
         with self._lock:
             if on:
                 self._tx_started_at = time.monotonic()
+                try:
+                    return self.inner.set_ptt(True)
+                except Exception:
+                    self._tx_started_at = None
+                    try:
+                        self.inner.set_ptt(False)
+                    except Exception:
+                        pass
+                    raise
             else:
                 self._tx_started_at = None
-            return self.inner.set_ptt(on)
+                return self.inner.set_ptt(False)
 
     def get_dial_freq_hz(self) -> float | None:
         with self._lock:
@@ -1277,7 +1297,13 @@ class PttWatchdog(BasePttDriver):
     def close(self) -> None:
         self._closed = True
         with self._lock:
+            was_keyed = self._tx_started_at is not None
             self._tx_started_at = None
+            if was_keyed:
+                try:
+                    self.inner.set_ptt(False)
+                except Exception:
+                    pass
             self.inner.close()
 
 
@@ -1290,6 +1316,13 @@ class RigctldError(Exception):
 
 
 _RPRT_LINE = re.compile(rb"(?:^|\n)RPRT (-?\d+)\r?\n")
+
+
+def _set_tcp_nodelay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
 
 
 class RigctldPtt(BasePttDriver):
@@ -1312,13 +1345,38 @@ class RigctldPtt(BasePttDriver):
         self._poll_buf = b""
         self._rig_model: int | None = None
         self._rig_name: str | None = None
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        cmd = b"T 1\n" if on else b"T 0\n"
-        with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-            s.sendall(cmd)
-            resp = s.recv(128)
-            return b"RPRT 0" in resp
+        if on:
+            self._possibly_keyed = True
+            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                _set_tcp_nodelay(s)
+                s.sendall(b"T 1\n")
+                resp = s.recv(128)
+                ok = b"RPRT 0" in resp
+                if not ok:
+                    self._possibly_keyed = False
+                return ok
+
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: OSError | None = None
+        for attempt in range(attempts):
+            try:
+                with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                    _set_tcp_nodelay(s)
+                    s.sendall(b"T 0\n")
+                    resp = s.recv(128)
+                    if b"RPRT 0" in resp:
+                        self._possibly_keyed = False
+                        return True
+            except OSError as exc:
+                last_err = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
 
     def _close_poll(self) -> None:
         if self._poll_sock is not None:
@@ -1350,6 +1408,7 @@ class RigctldPtt(BasePttDriver):
 
     def _connect_poll(self) -> None:
         self._poll_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        _set_tcp_nodelay(self._poll_sock)
         self._poll_buf = b""
         self._rig_model, self._rig_name = None, None
         try:
@@ -1384,6 +1443,11 @@ class RigctldPtt(BasePttDriver):
         return (self._rig_model, self._rig_name)
 
     def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except OSError:
+                pass
         with self._poll_lock:
             self._close_poll()
 
@@ -1541,10 +1605,27 @@ class FlrigPtt(BasePttDriver):
     def __init__(self, host: str = "127.0.0.1", port: int = 12345) -> None:
         self.url = f"http://{host}:{int(port)}/"
         self._proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        self._proxy.rig.set_ptt(1 if on else 0)
-        return True
+        if on:
+            self._possibly_keyed = True
+            self._proxy.rig.set_ptt(1)
+            return True
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                self._proxy.rig.set_ptt(0)
+                self._possibly_keyed = False
+                return True
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
 
     def get_dial_freq_hz(self) -> float | None:
         try:
@@ -1552,6 +1633,13 @@ class FlrigPtt(BasePttDriver):
             return val if val > 0 else None
         except Exception:
             return None
+
+    def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except Exception:
+                pass
 
 
 def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
@@ -1832,6 +1920,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
         self._tx_active = threading.Event()
         self._tx_abort = threading.Event()
+        self._tx_lock = threading.Lock()
         self._closed = False
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
@@ -1847,15 +1936,19 @@ class SoundDeviceBackend(BaseRigBackend):
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
-        self._in_stream = sd.InputStream(
-            device=self.input_device,
-            samplerate=int(AUDIO_FS_HZ),
-            channels=1,
-            dtype="float32",
-            blocksize=block_samples,
-            callback=self._audio_callback,
-        )
-        self._in_stream.start()
+        try:
+            self._in_stream = sd.InputStream(
+                device=self.input_device,
+                samplerate=int(AUDIO_FS_HZ),
+                channels=1,
+                dtype="float32",
+                blocksize=block_samples,
+                callback=self._audio_callback,
+            )
+            self._in_stream.start()
+        except Exception:
+            self.ptt.close()
+            raise
         self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
         self._proc_thread.start()
 
@@ -1948,60 +2041,99 @@ class SoundDeviceBackend(BaseRigBackend):
     def is_tx_active(self) -> bool:
         return bool(self._tx_active.is_set())
 
+    def _get_tx_lock(self) -> threading.Lock:
+        lock = getattr(self, "_tx_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tx_lock = lock
+        return lock
+
     def abort_tx(self) -> None:
         """Operator TX Hold: stop playback now; the transmit path then drops PTT in its `finally`."""
+        self._last_tx_aborted = True
         self._tx_abort.set()
-        try:
-            self._sd.stop()
-        finally:
-            self.ptt.set_ptt(False)
+        with self._get_tx_lock():
+            try:
+                self._sd.stop()
+            finally:
+                try:
+                    self.ptt.set_ptt(False)
+                except Exception:
+                    pass
 
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set():
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_abort.clear()
         self._tx_active.set()
+        ptt_attempted = False
         try:
-            keyed = bool(self.ptt.set_ptt(True))
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                    return False
+                ptt_attempted = True
+                keyed = bool(self.ptt.set_ptt(True))
             if keyed:
-                time.sleep(dur)
-            return keyed
+                self._tx_abort.wait(dur)
+            return keyed and not self._tx_abort.is_set()
         finally:
-            self.ptt.set_ptt(False)
+            try:
+                if ptt_attempted:
+                    self.ptt.set_ptt(False)
+            except Exception:
+                pass
             self._tx_active.clear()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
+        self._last_tx_aborted = False
         self._tx_abort.clear()
         self._tx_active.set()
-        self._detector.reset()
-        if self.on_audio_tap is not None:
-            try:
-                self.on_audio_tap(usb_audio * self.tx_gain, True)
-            except Exception:
-                pass
-        # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
-        # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
-        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
-        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
-        out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
         try:
-            self.ptt.set_ptt(True)
-            time.sleep(self.ptt_lead_ms / 1000.0)
+            self._detector.reset()
+            if self.on_audio_tap is not None:
+                try:
+                    self.on_audio_tap(usb_audio * self.tx_gain, True)
+                except Exception:
+                    pass
+            # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
+            # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
+            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
+            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
+            out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                    self._last_tx_aborted = True
+                    return
+                ptt_attempted = True
+                self.ptt.set_ptt(True)
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
             if not self._tx_abort.is_set():
                 self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
             if not self._tx_abort.is_set():
-                time.sleep(max(self.ptt_tail_ms, 180.0) / 1000.0)
+                self._tx_abort.wait(max(self.ptt_tail_ms, 180.0) / 1000.0)
         finally:
-            self.ptt.set_ptt(False)
-            time.sleep(0.08)
-            # Drain any stale mic chunks captured during TX before re-arming RX
-            while True:
-                try:
-                    self._raw_rx_q.get_nowait()
-                except queue.Empty:
-                    break
-            self._detector.reset()
-            self._tx_active.clear()
+            try:
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
+                    time.sleep(0.08)
+                # Drain any stale mic chunks captured during TX before re-arming RX
+                while True:
+                    try:
+                        self._raw_rx_q.get_nowait()
+                    except queue.Empty:
+                        break
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:
@@ -2011,6 +2143,9 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_abort.set()
+        if self._tx_active.is_set():
+            self.abort_tx()
         try:
             self._in_stream.stop()
             self._in_stream.close()
@@ -2064,6 +2199,7 @@ class PipeWireCivBackend(BaseRigBackend):
         self._cat = CatPoller(self.ptt)
 
         self._tx_active = threading.Event()
+        self._tx_lock = threading.Lock()
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
         self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
@@ -2088,45 +2224,73 @@ class PipeWireCivBackend(BaseRigBackend):
     def is_tx_active(self) -> bool:
         return bool(self._tx_active.is_set())
 
+    def _get_tx_lock(self) -> threading.Lock:
+        lock = getattr(self, "_tx_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tx_lock = lock
+        return lock
+
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set():
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_abort.clear()
         self._tx_active.set()
+        ptt_attempted = False
         try:
-            keyed = bool(self.ptt.set_ptt(True))
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                    return False
+                ptt_attempted = True
+                keyed = bool(self.ptt.set_ptt(True))
             if keyed:
-                time.sleep(dur)
-            return keyed
+                self._tx_abort.wait(dur)
+            return keyed and not self._tx_abort.is_set()
         finally:
-            self.ptt.set_ptt(False)
+            try:
+                if ptt_attempted:
+                    self.ptt.set_ptt(False)
+            except Exception:
+                pass
             self._tx_active.clear()
 
     def abort_tx(self) -> None:
         """Operator TX Hold: kill playback now and drop PTT (Windows uses SoundDeviceBackend)."""
+        self._last_tx_aborted = True
         self._tx_abort.set()
-        proc = self._play_proc
-        try:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-        finally:
-            self.ptt.set_ptt(False)
+        with self._get_tx_lock():
+            proc = self._play_proc
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+            finally:
+                try:
+                    self.ptt.set_ptt(False)
+                except Exception:
+                    pass
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
+        self._last_tx_aborted = False
         self._tx_abort.clear()
         self._tx_active.set()
-        self._detector.reset()
-        if self.on_audio_tap is not None:
-            try:
-                self.on_audio_tap(usb_audio * self.tx_gain, True)
-            except Exception:
-                pass
-        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
-        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
-        scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
-        pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
         tmp_wav: str | None = None
         try:
+            self._detector.reset()
+            if self.on_audio_tap is not None:
+                try:
+                    self.on_audio_tap(usb_audio * self.tx_gain, True)
+                except Exception:
+                    pass
+            if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                self._last_tx_aborted = True
+                return
+            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
+            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
+            scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
+            pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
             with tempfile.NamedTemporaryFile(prefix="ohf_tx_", suffix=".wav", delete=False) as tf:
                 tmp_wav = tf.name
             with wave.open(tmp_wav, "wb") as wf:
@@ -2134,36 +2298,52 @@ class PipeWireCivBackend(BaseRigBackend):
                 wf.setsampwidth(2)
                 wf.setframerate(int(AUDIO_FS_HZ))
                 wf.writeframes(pcm)
-            self.ptt.set_ptt(True)
-            time.sleep(self.ptt_lead_ms / 1000.0)
-            proc = subprocess.Popen(
-                ["paplay", "-d", self.sink_name, tmp_wav],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._play_proc = proc
-            if self._tx_abort.is_set():
-                proc.kill()
-            try:
-                proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise
-            self._play_proc = None
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                    self._last_tx_aborted = True
+                    return
+                ptt_attempted = True
+                self.ptt.set_ptt(True)
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
             if not self._tx_abort.is_set():
-                time.sleep(self.ptt_tail_ms / 1000.0)
-        finally:
-            self._play_proc = None
-            self.ptt.set_ptt(False)
-            if tmp_wav is not None:
+                proc = subprocess.Popen(
+                    ["paplay", "-d", self.sink_name, tmp_wav],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._play_proc = proc
+                if self._tx_abort.is_set():
+                    proc.kill()
                 try:
-                    os.unlink(tmp_wav)
-                except OSError:
-                    pass
-            time.sleep(0.08)
-            self._detector.reset()
-            self._tx_active.clear()
+                    proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                self._play_proc = None
+            if not self._tx_abort.is_set():
+                self._tx_abort.wait(self.ptt_tail_ms / 1000.0)
+        finally:
+            try:
+                self._play_proc = None
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
+                if tmp_wav is not None:
+                    try:
+                        os.unlink(tmp_wav)
+                    except OSError:
+                        pass
+                if ptt_attempted:
+                    time.sleep(0.08)
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
 
     def _rx_capture_loop(self) -> None:
         block_samples = int(0.05 * AUDIO_FS_HZ)
@@ -2257,6 +2437,9 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_abort.set()
+        if self._tx_active.is_set():
+            self.abort_tx()
         if self._rec_proc is not None:
             try:
                 self._rec_proc.terminate()

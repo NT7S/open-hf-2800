@@ -207,3 +207,181 @@ def test_per_item_states_logged_in_order() -> None:
     eng._service_tx_queue(0.0, busy_held=True)
     eng.cancel_pending_tx(seq)
     assert _states(log, seq) == ["queued", "waiting", "canceled"]
+
+
+def test_sounddevice_ptt_exception_always_clears_tx_active() -> None:
+    import queue as _q
+    import threading
+
+    import numpy as np
+    import pytest
+
+    from open_hf_l2 import rig_io
+
+    class DeadRigctldPtt:
+        def set_ptt(self, _on: bool) -> bool:
+            raise ConnectionRefusedError("rigctld offline")
+
+    resets = 0
+
+    class Det:
+        def reset(self) -> None:
+            nonlocal resets
+            resets += 1
+
+    class SD:
+        def play(self, *_a, **_k) -> None:
+            raise AssertionError("must not play audio when PTT key-up raised")
+
+        def stop(self) -> None:
+            pass
+
+    b = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+    b._sd = SD()
+    b.ptt = DeadRigctldPtt()
+    b._tx_abort = threading.Event()
+    b._tx_active = threading.Event()
+    b._detector = Det()
+    b.on_audio_tap = None
+    b.tx_gain = 1.0
+    b.output_device = None
+    b.ptt_lead_ms = 0.0
+    b.ptt_tail_ms = 0.0
+    b._raw_rx_q = _q.Queue()
+    b._raw_rx_q.put(np.zeros(16))
+
+    with pytest.raises(ConnectionRefusedError):
+        b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    assert not b.is_tx_active(), "_tx_active stayed stuck True after PTT error"
+    assert b._raw_rx_q.empty()
+    assert resets >= 2
+
+    with pytest.raises(ConnectionRefusedError):
+        b.test_ptt(200)
+    assert not b.is_tx_active(), "_tx_active stayed stuck True after test_ptt error"
+
+
+def test_sounddevice_inhibit_and_pre_ptt_abort_never_pulse_ptt() -> None:
+    import queue as _q
+    import threading
+
+    import numpy as np
+
+    from open_hf_l2 import rig_io
+
+    ptt_calls: list[bool] = []
+
+    class PTT:
+        def set_ptt(self, on: bool) -> bool:
+            ptt_calls.append(bool(on))
+            return True
+
+    class Det:
+        def reset(self) -> None:
+            pass
+
+    class SD:
+        def play(self, *_a, **_k) -> None:
+            raise AssertionError("must not play when inhibited/aborted")
+
+        def stop(self) -> None:
+            pass
+
+    b = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+    b._sd = SD()
+    b.ptt = PTT()
+    b._tx_abort = threading.Event()
+    b._tx_active = threading.Event()
+    b._detector = Det()
+    b.on_audio_tap = None
+    b.tx_gain = 1.0
+    b.output_device = None
+    b.ptt_lead_ms = 500.0
+    b.ptt_tail_ms = 500.0
+    b._raw_rx_q = _q.Queue()
+
+    # Case 1: TX Hold inhibit engaged before transmit() starts (even before _tx_abort.clear()).
+    b.set_tx_inhibit(True)
+    b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    assert ptt_calls == []
+    assert b.was_tx_aborted() is True
+    assert b.test_ptt(200) is False
+    assert ptt_calls == []
+
+    # Case 2: abort_tx() races between _tx_active.set() and set_ptt(True) (during audio prep).
+    b.set_tx_inhibit(False)
+    b.on_audio_tap = lambda _samples, is_tx: b.abort_tx() if is_tx else None
+    b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    assert True not in ptt_calls, f"PTT keyed after abort_tx: {ptt_calls}"
+    assert b.was_tx_aborted() is True
+    assert not b.is_tx_active()
+
+
+def test_ptt_watchdog_and_rigctld_unkey_on_close_and_retry_unkey() -> None:
+    import socket
+    import threading
+
+    from open_hf_l2.rig_io import BasePttDriver, PttWatchdog, RigctldPtt
+
+    # 1. PttWatchdog.close() forces PTT OFF if currently keyed, no-op if idle.
+    log: list[bool] = []
+
+    class RecPtt(BasePttDriver):
+        def set_ptt(self, on: bool) -> bool:
+            log.append(bool(on))
+            return True
+
+    wd_idle = PttWatchdog(RecPtt(), max_tx_sec=10.0)
+    wd_idle.close()
+    assert log == []
+
+    wd_keyed = PttWatchdog(RecPtt(), max_tx_sec=10.0)
+    wd_keyed.set_ptt(True)
+    wd_keyed.close()
+    assert log == [True, False]
+
+    # 2. RigctldPtt retries T 0 on transient error and sends T 0 on close() if still keyed.
+    cmds: list[bytes] = []
+    fail_first_off = True
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    stop_srv = threading.Event()
+
+    def run_srv() -> None:
+        nonlocal fail_first_off
+        srv.settimeout(0.1)
+        while not stop_srv.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with c:
+                data = c.recv(64)
+                cmds.append(data)
+                if data.startswith(b"T 0") and fail_first_off:
+                    fail_first_off = False
+                    c.sendall(b"RPRT -5\n")
+                else:
+                    c.sendall(b"RPRT 0\n")
+
+    th = threading.Thread(target=run_srv, daemon=True)
+    th.start()
+    try:
+        ptt = RigctldPtt("127.0.0.1", port, timeout=0.5)
+        assert ptt.set_ptt(True) is True
+        assert ptt.set_ptt(False) is True  # first T 0 returns RPRT -5, retry returns RPRT 0
+        assert cmds.count(b"T 0\n") == 2
+
+        cmds.clear()
+        assert ptt.set_ptt(True) is True
+        ptt.close()  # still keyed -> close() must send T 0
+        assert b"T 0\n" in cmds
+    finally:
+        stop_srv.set()
+        srv.close()
+        th.join(1.0)
+
