@@ -559,6 +559,9 @@ def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
+test_portable_zip.__test__ = False  # type: ignore[attr-defined]
+
+
 def test_installer(setup_exe: Path) -> None:
     install_root = Path(tempfile.mkdtemp(prefix="ohf-install-smoke-"))
     install_dir = install_root / "Program Files"
@@ -594,6 +597,9 @@ def test_installer(setup_exe: Path) -> None:
         print("Silent per-user install, smoke check, and uninstall passed.", flush=True)
     finally:
         shutil.rmtree(install_root, ignore_errors=True)
+
+
+test_installer.__test__ = False  # type: ignore[attr-defined]
 
 
 def main(argv: list[str] | None = None) -> int:

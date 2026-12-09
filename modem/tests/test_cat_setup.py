@@ -279,3 +279,100 @@ def test_set_ignore_busy_round_trip_is_visible() -> None:
         ]
     finally:
         api.stop()
+
+
+def test_managed_rigctld_pipe_close_external_takeover_and_cli_cleanup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import sys
+    import threading
+
+    from open_hf_l2 import cli, rigctld_manager
+
+    # 1. Child exits immediately; while supervisor is in backoff, an external listener binds the port ->
+    #    ManagedRigctld adopts external=True instead of crash-looping, and closes proc.stdout cleanly.
+    fake_exe = tmp_path / "fake_rigctld.py"
+    fake_exe.write_text("import sys\nprint('hello from fake rigctld', flush=True)\nsys.exit(1)\n", encoding="utf-8")
+
+    port = _free_port()
+    logs: list[str] = []
+    mgr = ManagedRigctld(sys.executable, model=1, rig_path="", listen_port=port, log=logs.append)
+    mgr.args = [sys.executable, str(fake_exe)]
+
+    ext_srv = socket.socket()
+    ext_srv.bind(("127.0.0.1", port))
+    # Not listening yet when start() checks, so _spawn() runs and exits with code 1.
+    monkeypatch.setattr(rigctld_manager, "port_is_listening", lambda _h, _p, timeout=0.3: False)
+    assert mgr.start(wait_sec=0.5) is False
+    first_proc = mgr._proc
+    assert first_proc is not None
+    first_proc.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
+    while first_proc.stdout is not None and not first_proc.stdout.closed and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert first_proc.stdout is not None and first_proc.stdout.closed
+
+    # Now external service takes the port before backoff elapses.
+    ext_srv.listen(2)
+    monkeypatch.setattr(rigctld_manager, "port_is_listening", lambda _h, _p, timeout=0.3: True)
+    try:
+        deadline = time.monotonic() + 3.5
+        while not mgr.external and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert mgr.external is True
+        assert any("served externally" in line for line in logs)
+    finally:
+        mgr.stop()
+        ext_srv.close()
+
+    # 2. cli_daemon stops ManagedRigctld even if backend initialization raises or --calibrate-tx exits early.
+    stopped: list[str] = []
+
+    class FakeManaged:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def start(self, *_a, **_kw) -> bool:
+            return True
+
+        def stop(self) -> None:
+            stopped.append("stop")
+
+    monkeypatch.setattr(rigctld_manager, "ManagedRigctld", FakeManaged)
+    monkeypatch.setattr(rigctld_manager, "find_rigctld", lambda _e="": str(fake_exe))
+
+    def boom_sd(*_a, **_kw):
+        raise RuntimeError("audio device unavailable")
+
+    monkeypatch.setattr(cli, "SoundDeviceBackend", boom_sd)
+    with pytest.raises(RuntimeError, match="audio device unavailable"):
+        cli.cli_daemon(
+            [
+                "--callsign",
+                "N0CALL",
+                "--ptt",
+                "rigctld",
+                "--rigctld-managed",
+                "--rigctld-model",
+                "2036",
+            ]
+        )
+    assert stopped == ["stop"]
+
+    stopped.clear()
+    rc = cli.cli_daemon(
+        [
+            "--callsign",
+            "N0CALL",
+            "--backend",
+            "udp",
+            "--ptt",
+            "rigctld",
+            "--rigctld-managed",
+            "--rigctld-model",
+            "2036",
+            "--calibrate-tx",
+            "--unattended",
+        ]
+    )
+    assert rc == 2
+    assert stopped == ["stop"]
+

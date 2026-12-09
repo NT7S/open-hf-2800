@@ -301,7 +301,9 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
         args.push("--beacon-interval".into());
         args.push(format!("{:.0}", cfg.beacon_interval_sec));
     }
-    if cfg.manual_freq_hz > 0.0 {
+    let uses_cat = matches!(cfg.ptt_kind, PttKind::Flrig | PttKind::Rigctld | PttKind::Civ)
+        && cfg.audio_backend != "udp";
+    if !uses_cat && cfg.manual_freq_hz > 0.0 {
         args.push("--freq-hz".into());
         args.push(format!("{:.0}", cfg.manual_freq_hz));
     }
@@ -520,7 +522,7 @@ impl SupervisedDaemon {
     pub fn stop(&mut self) {
         // Closing stdin signals `--supervised` daemon to unkey and exit cleanly.
         self.stdin_guard.take();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
@@ -681,6 +683,31 @@ mod tests {
         assert_eq!(pos("--busy-sensitivity").as_deref(), Some("low"));
         assert_eq!(pos("--busy-threshold-offset-db").as_deref(), Some("1.5"));
         assert_eq!(pos("--busy-hold-timeout").as_deref(), Some("0.0"));
+    }
+
+    #[test]
+    fn manual_freq_flag_omitted_for_cat_modes_and_passed_for_vox_rts_udp() {
+        let mut cfg = ClientConfig::default();
+        cfg.manual_freq_hz = 14_115_000.0;
+
+        for cat_kind in [PttKind::Rigctld, PttKind::Flrig, PttKind::Civ] {
+            cfg.ptt_kind = cat_kind;
+            cfg.audio_backend = "sounddevice".into();
+            let args = build_daemon_args(&cfg, None);
+            assert!(!args.iter().any(|a| a == "--freq-hz"), "unexpected --freq-hz for {cat_kind:?}");
+        }
+
+        for non_cat in [PttKind::Vox, PttKind::Rts, PttKind::Dtr] {
+            cfg.ptt_kind = non_cat;
+            cfg.audio_backend = "sounddevice".into();
+            let args = build_daemon_args(&cfg, None);
+            assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+        }
+
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.audio_backend = "udp".into();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
     }
 
 }

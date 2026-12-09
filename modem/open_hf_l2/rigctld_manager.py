@@ -57,7 +57,22 @@ def port_is_listening(host: str, port: int, timeout: float = 0.3) -> bool:
         return False
 
 
-def _kill_with_parent(proc: subprocess.Popen) -> object | None:
+def _close_job_handle(job: object | None) -> None:
+    if os.name != "nt" or not job:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle(wintypes.HANDLE(int(job)))  # type: ignore[arg-type]
+    except Exception:
+        pass
+
+
+def _kill_with_parent(proc: subprocess.Popen, existing_job: object | None = None) -> object | None:
     """Windows: put `proc` in a kill-on-close Job Object owned by this process."""
     if os.name != "nt":
         return None
@@ -94,18 +109,32 @@ def _kill_with_parent(proc: subprocess.Popen) -> object | None:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
         k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        info = EXTENDED()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-        k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle)))  # type: ignore[attr-defined]
-        return job  # keep the handle open for the daemon's lifetime
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        created = False
+        if existing_job:
+            job = wintypes.HANDLE(int(existing_job))  # type: ignore[arg-type]
+        else:
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            created = True
+            info = EXTENDED()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return None
+        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):  # type: ignore[attr-defined]
+            if created:
+                k32.CloseHandle(job)
+                return None
+        return int(job) if not isinstance(job, int) and getattr(job, "value", None) is not None else job
     except Exception:
-        return None
+        return existing_job
 
 
 class ManagedRigctld:
@@ -145,16 +174,24 @@ class ManagedRigctld:
             errors="replace",
             **kwargs,
         )
-        self._job = _kill_with_parent(proc)
+        self._job = _kill_with_parent(proc, self._job)
         self._proc = proc
         threading.Thread(target=self._pump, args=(proc,), name="ohf-rigctld-log", daemon=True).start()
 
     def _pump(self, proc: subprocess.Popen) -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                self._log(f"[rigctld] {line}")
+        out = proc.stdout
+        if out is None:
+            return
+        try:
+            for line in out:
+                line = line.rstrip()
+                if line:
+                    self._log(f"[rigctld] {line}")
+        finally:
+            try:
+                out.close()
+            except Exception:
+                pass
 
     def start(self, wait_sec: float = 8.0) -> bool:
         """Start rigctld; True once it accepts connections. Reuses one that is already listening."""
@@ -167,9 +204,12 @@ class ManagedRigctld:
             return True
         self._log("[rigctld] Starting: " + " ".join(self.args))
         with self._lock:
+            if self._stopping.is_set():
+                return False
             self._spawn()
         ok = self._wait_listening(wait_sec)
-        threading.Thread(target=self._supervise, name="ohf-rigctld-supervisor", daemon=True).start()
+        if not self._stopping.is_set():
+            threading.Thread(target=self._supervise, name="ohf-rigctld-supervisor", daemon=True).start()
         return ok
 
     def _wait_listening(self, wait_sec: float) -> bool:
@@ -206,6 +246,12 @@ class ManagedRigctld:
             with self._lock:
                 if self._stopping.is_set():
                     return
+                if port_is_listening(self.listen_host, self.listen_port):
+                    self.external = True
+                    self._log(
+                        f"[rigctld] Port {self.listen_port} is now served externally; stopping managed restarts."
+                    )
+                    return
                 try:
                     self._spawn()
                     started = time.monotonic()
@@ -216,12 +262,14 @@ class ManagedRigctld:
         self._stopping.set()
         with self._lock:
             proc = self._proc
-            if proc is None or proc.poll() is not None:
-                return
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-            self._log("[rigctld] Stopped")
+            job = self._job
+            self._job = None
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                self._log("[rigctld] Stopped")
+            _close_job_handle(job)

@@ -335,41 +335,48 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    backend: BaseRigBackend
-    if args.backend == "udp":
-        bh, bp = _parse_host_port(args.udp_bind)
-        ph, pp = _parse_host_port(args.udp_peer)
-        backend = UdpAudioBackend(bh, bp, ph, pp)
-        if manual_freq is not None:
-            backend.set_manual_freq_hz(manual_freq)
-    elif args.backend == "pipewire":
-        if not args.sink or not args.source:
-            raise SystemExit("--sink and --source are required for --backend pipewire")
-        backend = PipeWireCivBackend(
-            args.sink,
-            args.source,
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
-            busy_sensitivity=busy_sens,
-        )
-    else:
-        backend = SoundDeviceBackend(
-            input_device=_parse_audio_dev(args.audio_in),
-            output_device=_parse_audio_dev(args.audio_out),
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
-            busy_sensitivity=busy_sens,
-        )
+    backend: BaseRigBackend | None = None
+    try:
+        if args.backend == "udp":
+            bh, bp = _parse_host_port(args.udp_bind)
+            ph, pp = _parse_host_port(args.udp_peer)
+            backend = UdpAudioBackend(bh, bp, ph, pp)
+            if manual_freq is not None:
+                backend.set_manual_freq_hz(manual_freq)
+        elif args.backend == "pipewire":
+            if not args.sink or not args.source:
+                raise SystemExit("--sink and --source are required for --backend pipewire")
+            backend = PipeWireCivBackend(
+                args.sink,
+                args.source,
+                ptt=_build_ptt(args),
+                ptt_lead_ms=args.ptt_lead_ms,
+                ptt_tail_ms=args.ptt_tail_ms,
+                tx_gain=args.tx_gain,
+                tx_timeout_sec=args.tx_timeout,
+                narrow_slots_hz=narrow_slots,
+                manual_freq_hz=manual_freq,
+                busy_sensitivity=busy_sens,
+            )
+        else:
+            backend = SoundDeviceBackend(
+                input_device=_parse_audio_dev(args.audio_in),
+                output_device=_parse_audio_dev(args.audio_out),
+                ptt=_build_ptt(args),
+                ptt_lead_ms=args.ptt_lead_ms,
+                ptt_tail_ms=args.ptt_tail_ms,
+                tx_gain=args.tx_gain,
+                tx_timeout_sec=args.tx_timeout,
+                narrow_slots_hz=narrow_slots,
+                manual_freq_hz=manual_freq,
+                busy_sensitivity=busy_sens,
+            )
+    except BaseException:
+        if backend is not None:
+            backend.close()
+        if managed_rigctld is not None:
+            managed_rigctld.stop()
+        raise
 
     if args.calibrate_tx:
         try:
@@ -410,6 +417,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             return 0
         finally:
             backend.close()
+            if managed_rigctld is not None:
+                managed_rigctld.stop()
 
     log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
     logger: FieldTrialLogger | None = (
