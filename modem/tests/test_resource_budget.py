@@ -844,7 +844,9 @@ def check_gui_resource_budgets(
             else ("software-CPU" if is_software_gpu else "hardware-GPU")
         )
         avg_render_fps = (sum(steady_fps) / len(steady_fps)) if steady_fps else 0.0
-        max_render_fps = 16.0 if is_software_gpu else 75.0
+        # Allow headroom for egui multi-pass layout calls and 0.9x pacer margin while still
+        # catching any runaway repaint loop (e.g. 60-500+ fps on software or unbounded on GPU).
+        max_render_fps = 30.0 if is_software_gpu else 100.0
         print(
             f"ohf-gui LIVE-60Hz ({renderer_tag}) result: avg_cpu={live_meas.avg_cpu_pct:.1f}% "
             f"(peak={live_meas.peak_cpu_pct:.1f}%, limit={'n/a-WARP-spinpool' if is_windows_warp else f'{effective_live_limit:.0f}%'}), "
