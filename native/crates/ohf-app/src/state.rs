@@ -1088,7 +1088,20 @@ impl AppController {
 
     pub fn stop_or_disconnect(&self) {
         self.stop_auto_cq("Modem disconnected");
+        let is_cal = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.link_status.as_ref().map(|ls| ls.calibrating_tx))
+            .unwrap_or(false);
         if let Some(c) = self.conn.lock().unwrap().take() {
+            if is_cal {
+                let _ = c.send_cmd(&ControlCmd::CalibrateTx {
+                    mode: CalibrateMode::Stop,
+                    duration_sec: None,
+                    gain: None,
+                });
+            }
             let _ = c.send_cmd(&ControlCmd::Shutdown);
             c.close();
         }
@@ -1739,13 +1752,50 @@ impl AppController {
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
     }
 
+    pub fn set_tx_gain(&self, gain: f32) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.05, 1.0)
+        } else {
+            return;
+        };
+        self.send_cmd_async(ControlCmd::SetTxGain { gain: clamped });
+    }
+
     pub fn calibrate_tx(&self, mode: CalibrateMode) {
-        let gain = self.state.lock().unwrap().config.tx_gain;
+        self.calibrate_tx_with_duration(mode, 15.0);
+    }
+
+    pub fn calibrate_tx_with_duration(&self, mode: CalibrateMode, duration_sec: f32) {
+        if mode == CalibrateMode::Stop {
+            self.stop_calibrate_tx();
+            return;
+        }
+        let gain = self.state.lock().unwrap().config.tx_gain.clamp(0.05, 1.0);
+        let dur = duration_sec.clamp(1.0, 15.0);
         self.send_cmd_async(ControlCmd::CalibrateTx {
             mode,
-            duration_sec: Some(3.0),
+            duration_sec: Some(dur),
             gain: Some(gain),
         });
+    }
+
+    pub fn stop_calibrate_tx(&self) {
+        self.send_cmd_async(ControlCmd::CalibrateTx {
+            mode: CalibrateMode::Stop,
+            duration_sec: None,
+            gain: None,
+        });
+    }
+
+    /// Synchronous best-effort calibration stop for window exit / shutdown paths.
+    pub fn stop_calibrate_tx_sync(&self) {
+        if let Some(c) = self.conn.lock().unwrap().clone() {
+            let _ = c.send_cmd(&ControlCmd::CalibrateTx {
+                mode: CalibrateMode::Stop,
+                duration_sec: None,
+                gain: None,
+            });
+        }
     }
 
     pub fn log_qso(&self, entry: QsoLogEntry) {

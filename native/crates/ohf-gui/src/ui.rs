@@ -71,6 +71,12 @@ pub struct OhfGuiApp {
     // Setup: "Auto-expire pending TX (seconds)" text and its validation message (None = valid).
     tx_expire_input: String,
     tx_expire_err: Option<String>,
+    // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
+    cal_mode: CalibrateMode,
+    cal_hold_active: bool,
+    cal_started_at: Option<std::time::Instant>,
+    last_live_tx_gain: Option<f32>,
+    last_live_tx_gain_at: std::time::Instant,
 }
 
 impl OhfGuiApp {
@@ -156,6 +162,11 @@ impl OhfGuiApp {
             deck_height: 270.0,
             tx_expire_input: tx_expire_text,
             tx_expire_err: None,
+            cal_mode: CalibrateMode::BurstG4,
+            cal_hold_active: false,
+            cal_started_at: None,
+            last_live_tx_gain: None,
+            last_live_tx_gain_at: std::time::Instant::now(),
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -1447,6 +1458,27 @@ impl OhfGuiApp {
         });
     }
 
+    /// Push live Digital TX Gain updates to the running daemon (throttled while dragging, immediate on release).
+    fn push_live_tx_gain(&mut self, gain: f32, is_connected: bool, force: bool) {
+        if !is_connected || !gain.is_finite() {
+            return;
+        }
+        let g = gain.clamp(0.05, 1.0);
+        let unchanged = self
+            .last_live_tx_gain
+            .map(|prev| (prev - g).abs() < 0.0005)
+            .unwrap_or(false);
+        if unchanged {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if force || now.duration_since(self.last_live_tx_gain_at).as_millis() >= 50 {
+            self.last_live_tx_gain = Some(g);
+            self.last_live_tx_gain_at = now;
+            self.ctrl.set_tx_gain(g);
+        }
+    }
+
     fn show_setup_tab(&mut self, ui: &mut egui::Ui) {
         let (
             audio_in_list,
@@ -1459,6 +1491,11 @@ impl OhfGuiApp {
             conn_state,
             dial_hz,
             cat_status,
+            calibrating_tx,
+            tx_hold,
+            unattended,
+            narrow_only,
+            live_tx_gain,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -1472,9 +1509,22 @@ impl OhfGuiApp {
                 st.conn_state.clone(),
                 st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
                 st.link_status.as_ref().map(CatStatus::from),
+                st.link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false),
+                st.link_status.as_ref().map(|s| s.tx_hold).unwrap_or(false),
+                st.link_status.as_ref().map(|s| s.unattended).unwrap_or(false),
+                st.link_status.as_ref().map(|s| s.narrow_only).unwrap_or(st.config.narrow_only),
+                st.link_status.as_ref().and_then(|s| s.tx_gain),
             )
         };
         let is_connected = matches!(conn_state, ConnectionState::Connected { .. });
+        if calibrating_tx {
+            if self.cal_started_at.is_none() {
+                self.cal_started_at = Some(std::time::Instant::now());
+            }
+        } else if !self.cal_hold_active {
+            self.cal_started_at = None;
+        }
+        let mut live_gain_update: Option<(f32, bool)> = None;
 
         if first_run {
             egui::Frame::group(ui.style())
@@ -1636,7 +1686,10 @@ impl OhfGuiApp {
                     ui.end_row();
 
                     ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
-                    ui.add(egui::Slider::new(&mut cfg.tx_gain, 0.10..=1.00).step_by(0.05));
+                    let gain_resp = ui.add(egui::Slider::new(&mut cfg.tx_gain, 0.05..=1.00).step_by(0.01));
+                    if gain_resp.changed() || gain_resp.drag_stopped() {
+                        live_gain_update = Some((cfg.tx_gain, gain_resp.drag_stopped()));
+                    }
                     ui.end_row();
                 });
             });
@@ -1871,6 +1924,9 @@ impl OhfGuiApp {
             });
 
             drop(st);
+            if let Some((g, force)) = live_gain_update.take() {
+                self.push_live_tx_gain(g, is_connected, force);
+            }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
             }
@@ -1946,23 +2002,144 @@ impl OhfGuiApp {
             // STEP 4: Calibration & Live Hardware Verification
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new("4. Hardware Verification & Zero-ALC Calibration").strong());
-                ui.label("Set rig to USB-DATA, 2.8-3.0 kHz filter, NB/NR/COMP OFF, AGC-Slow. Transmit into a dummy load and adjust USB MOD / RF POWER for 0-1 bar ALC.");
+                ui.label("Set rig to USB-DATA, 2.8-3.0 kHz filter, NB/NR/COMP OFF, AGC-Slow. Transmit into a dummy load and adjust Digital TX Gain / USB MOD for 0-1 bar ALC.");
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+
+                // Live Digital TX Gain slider right inside Step 4 so the operator can tune ALC smoothly while transmitting.
+                let mut step4_gain_update: Option<(f32, bool)> = None;
+                let mut save_gain_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Live Digital TX Gain:").strong());
+                    let mut cur_gain = self.ctrl.state.lock().unwrap().config.tx_gain;
+                    let resp = ui.add(egui::Slider::new(&mut cur_gain, 0.05..=1.00).step_by(0.01));
+                    if resp.changed() || resp.drag_stopped() {
+                        self.ctrl.state.lock().unwrap().config.tx_gain = cur_gain;
+                        step4_gain_update = Some((cur_gain, resp.drag_stopped()));
+                    }
                     if ui
-                        .add_enabled(is_connected, egui::Button::new("Test PTT (0.5 s)"))
-                        .on_disabled_hover_text("Click 'Save & Start / Restart Modem' above first")
+                        .small_button("Save Gain")
+                        .on_hover_text("Persist the current Digital TX Gain to client.toml without restarting the modem")
+                        .clicked()
+                    {
+                        save_gain_clicked = true;
+                    }
+                    if let Some(g_live) = live_tx_gain {
+                        ui.label(
+                            RichText::new(format!("(daemon live: {:.2})", g_live))
+                                .monospace()
+                                .size(11.0)
+                                .color(Color32::from_rgb(135, 195, 165)),
+                        );
+                    }
+                });
+                if let Some((g, force)) = step4_gain_update {
+                    self.push_live_tx_gain(g, is_connected, force);
+                }
+                if save_gain_clicked {
+                    self.ctrl.save_config();
+                    self.ctrl.state.lock().unwrap().last_notice = Some("Saved Digital TX Gain to config.".into());
+                }
+
+                ui.add_space(4.0);
+                let can_cal_start = is_connected && !tx_hold && !unattended;
+                let disabled_tip = if !is_connected {
+                    "Click 'Save & Start / Restart Modem' above first"
+                } else if unattended {
+                    "TX calibration is disabled in --unattended mode"
+                } else {
+                    "Turn TX Hold OFF in the top bar before calibrating"
+                };
+
+                // Waveform picker (G4/N1 OFDM with real PAPR vs clean 1500 Hz tone)
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Calibration signal:");
+                    let ofdm_lbl = if narrow_only { "N1 Narrow OFDM" } else { "G4 OFDM (real PAPR)" };
+                    ui.add_enabled_ui(!calibrating_tx, |ui| {
+                        ui.radio_value(&mut self.cal_mode, CalibrateMode::BurstG4, ofdm_lbl);
+                        ui.radio_value(&mut self.cal_mode, CalibrateMode::Tone, "1500 Hz Tone");
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(can_cal_start && !calibrating_tx, egui::Button::new("Test PTT (0.5 s)"))
+                        .on_disabled_hover_text(disabled_tip)
                         .clicked()
                     {
                         self.ctrl.ptt_test(500);
                     }
-                    if ui
-                        .add_enabled(is_connected, egui::Button::new("Send G4 Calibration Burst"))
-                        .on_disabled_hover_text("Click 'Save & Start / Restart Modem' above first")
+
+                    // Momentary click-and-hold calibration TX button (K5CG request)
+                    let hold_lbl = if self.cal_hold_active {
+                        RichText::new("📡 CALIBRATING — RELEASE TO STOP").strong().color(Color32::WHITE)
+                    } else {
+                        RichText::new("Hold to Calibrate TX").strong()
+                    };
+                    let mut hold_btn = egui::Button::new(hold_lbl).sense(egui::Sense::click_and_drag());
+                    if self.cal_hold_active {
+                        hold_btn = hold_btn.fill(Color32::from_rgb(190, 42, 42));
+                    }
+                    let hold_enabled = can_cal_start && (!calibrating_tx || self.cal_hold_active);
+                    let hold_resp = ui
+                        .add_enabled(hold_enabled, hold_btn)
+                        .on_hover_text("Press and hold mouse button to transmit continuously; release to drop PTT immediately (15 s watchdog limit).")
+                        .on_disabled_hover_text(disabled_tip);
+                    let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+                    let held_now = hold_enabled && hold_resp.is_pointer_button_down_on() && pointer_down;
+                    if held_now && !self.cal_hold_active {
+                        self.cal_hold_active = true;
+                        self.cal_started_at = Some(std::time::Instant::now());
+                        self.ctrl.calibrate_tx_with_duration(self.cal_mode, 15.0);
+                    } else if !held_now && self.cal_hold_active {
+                        self.cal_hold_active = false;
+                        self.cal_started_at = None;
+                        self.ctrl.stop_calibrate_tx();
+                    }
+
+                    // Toggle Start / Stop calibration TX button (hands-free so operator can drag the Live TX Gain slider)
+                    let rem_sec = self
+                        .cal_started_at
+                        .map(|t| (15.0_f32 - t.elapsed().as_secs_f32()).max(0.0))
+                        .unwrap_or(15.0);
+                    if calibrating_tx && !self.cal_hold_active {
+                        let stop_btn = egui::Button::new(
+                            RichText::new(format!("■ STOP CALIBRATION TX ({:.0}s)", rem_sec.ceil()))
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(195, 38, 38));
+                        if ui
+                            .add(stop_btn)
+                            .on_hover_text("Immediately stops calibration TX and drops PTT (or press Esc).")
+                            .clicked()
+                        {
+                            self.cal_started_at = None;
+                            self.ctrl.stop_calibrate_tx();
+                        }
+                    } else if ui
+                        .add_enabled(
+                            can_cal_start && !self.cal_hold_active,
+                            egui::Button::new("Start Calibration TX (15s)"),
+                        )
+                        .on_hover_text(
+                            "Click once to transmit continuously for up to 15 s (PttWatchdog limit) while you drag Live Digital TX Gain. Click STOP or press Esc anytime.",
+                        )
+                        .on_disabled_hover_text(disabled_tip)
                         .clicked()
                     {
-                        self.ctrl.calibrate_tx(CalibrateMode::BurstG4);
+                        self.cal_started_at = Some(std::time::Instant::now());
+                        self.ctrl.calibrate_tx_with_duration(self.cal_mode, 15.0);
                     }
+
+                    if calibrating_tx {
+                        ui.label(
+                            RichText::new("TX LIVE · Esc to stop")
+                                .strong()
+                                .color(Color32::from_rgb(255, 115, 95)),
+                        );
+                    }
+
                     if let Some(tc) = &tx_check {
                         ui.label(
                             RichText::new(format!(
@@ -2281,6 +2458,51 @@ impl eframe::App for OhfGuiApp {
                 ActiveTab::Setup => self.show_setup_tab(ui),
             }
         });
+
+        // Safety interlocks for momentary / toggled calibration TX:
+        // - Drop momentary hold if operator leaves Setup tab, window loses focus, or primary mouse button is released.
+        // - Pressing Escape anywhere immediately stops any active calibration TX.
+        let cal_active_now = self
+            .ctrl
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.link_status.as_ref().map(|ls| ls.calibrating_tx))
+            .unwrap_or(false);
+        let (focused, primary_down, esc_pressed) = ctx.input(|i| {
+            (
+                i.focused,
+                i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if self.cal_hold_active && (self.tab != ActiveTab::Setup || !focused || !primary_down) {
+            self.cal_hold_active = false;
+            self.cal_started_at = None;
+            self.ctrl.stop_calibrate_tx();
+        } else if (cal_active_now || self.cal_started_at.is_some()) && esc_pressed {
+            self.cal_hold_active = false;
+            self.cal_started_at = None;
+            self.ctrl.stop_calibrate_tx();
+        }
+        if cal_active_now {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let cal_active = self.cal_hold_active
+            || self
+                .ctrl
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.link_status.as_ref().map(|ls| ls.calibrating_tx))
+                .unwrap_or(false);
+        if cal_active {
+            self.cal_hold_active = false;
+            self.ctrl.stop_calibrate_tx_sync();
+        }
     }
 }
 

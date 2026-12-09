@@ -46,9 +46,49 @@ from .regulatory import (
     in_acds_wide_subband,
     is_narrow_gear,
 )
-from .rig_io import BaseRigBackend, RxBurstPacket, busy_levels, format_busy_levels
+from .rig_io import AUDIO_FS_HZ, BaseRigBackend, RxBurstPacket, busy_levels, format_busy_levels
 from .telemetry import FieldTrialLogger
 from .tx_quality import TxQualityMonitor
+
+
+def build_calibration_waveform(
+    mode: str,
+    *,
+    callsign: str,
+    narrow_only: bool,
+    phy: HARQPhyModem | None = None,
+) -> tuple[np.ndarray, str]:
+    """Build a seamless 48 kHz loopable calibration waveform (`burst_g4` or `tone`).
+
+    - `tone`: 1.0 s of clean 1500 Hz sine (exact integer 1500 cycles at 48 kHz -> zero seam click)
+      at 0.50 peak (-6 dBFS peak / -9 dBFS RMS).
+    - `burst_g4`: valid G4 (or N1 if `narrow_only`) OFDM frame carrying `DE <callsign>` with
+      near-zero outer silence trimmed and a 5 ms raised-cosine seam crossfade so continuous
+      looping preserves realistic OFDM PAPR without dead gaps or clicks.
+    """
+    m = str(mode or "burst_g4").strip().lower()
+    cal_gear = "N1" if narrow_only else "G4"
+    if m == "tone":
+        n = int(AUDIO_FS_HZ)  # 48,000 samples = 1500 exact cycles of 1500 Hz
+        t = np.arange(n, dtype=np.float64) / float(AUDIO_FS_HZ)
+        tone = (0.50 * np.sin(2.0 * np.pi * float(USB_CARRIER_HZ) * t)).astype(np.float32)
+        return tone, cal_gear
+    if m != "burst_g4":
+        raise ValueError(f"Unsupported calibration mode: {mode!r} (expected 'burst_g4' or 'tone')")
+    modem = phy if phy is not None else HARQPhyModem()
+    msg_len = 64 if narrow_only else 320
+    msg = (f"DE {callsign.upper()} OPEN-HF-2800 CALIBRATION 73! " * 10).encode("ascii")[:msg_len]
+    tx = modem.encode_harq_burst(msg, gear_id=cal_gear, callsign=callsign.upper(), seq_num=1, rv=0)
+    wav = np.asarray(tx.usb_audio, dtype=np.float32).reshape(-1)
+    nz = np.flatnonzero(np.abs(wav) > 1e-4)
+    if nz.size > 0:
+        wav = wav[int(nz[0]) : int(nz[-1]) + 1].copy()
+    xfade = min(int(0.005 * AUDIO_FS_HZ), wav.size // 4)
+    if xfade >= 8:
+        w = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xfade, dtype=np.float32)))).astype(np.float32)
+        head = wav[:xfade] * w + wav[-xfade:] * (1.0 - w)
+        wav = np.concatenate([head, wav[xfade:-xfade]])
+    return wav.astype(np.float32, copy=False), cal_gear
 
 
 @dataclass
@@ -347,6 +387,9 @@ class OpenHFLinkEngine:
         self._tx_history: list[dict[str, Any]] = []
         self._tx_event_seq: int = 0
         self._active_tx_item: dict[str, Any] | None = None
+        self._calibrating_tx: bool = False
+        self._cal_mode: str | None = None
+        self._cal_thread: threading.Thread | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
         self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
         self.tx_quality = TxQualityMonitor()
@@ -477,6 +520,9 @@ class OpenHFLinkEngine:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._cal_thread is not None and self._cal_thread is not threading.current_thread():
+            self._cal_thread.join(timeout=2.0)
+            self._cal_thread = None
 
     # ------------------------------------------------------------------
     # Upper-Layer Primitives (L2 Link API surface)
@@ -1249,6 +1295,140 @@ class OpenHFLinkEngine:
                         self._trace(f"[TX QUEUE] TX Hold abort failed: {exc}")
         return self.tx_hold
 
+    def is_calibrating_tx(self) -> bool:
+        return bool(self._calibrating_tx)
+
+    def set_tx_gain(self, gain: float) -> float:
+        """Update digital TX gain live on the backend (clamped to 0.05..1.00)."""
+        setter = getattr(self.backend, "set_tx_gain", None)
+        if callable(setter):
+            applied = float(setter(gain))
+        else:
+            applied = max(0.05, min(1.0, float(gain)))
+            self.backend.tx_gain = applied
+        self._trace(f"[TX] Digital TX gain set to {applied:.2f}")
+        self._emit_status()
+        return applied
+
+    def start_calibrate_tx(
+        self,
+        mode: str = "burst_g4",
+        *,
+        duration_sec: float | None = None,
+        gain: float | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Start continuous live TX calibration (`burst_g4` or `tone`) bounded by `PttWatchdog`."""
+        if self.unattended:
+            return False, {"error": "CALIBRATE_TX is disabled in --unattended mode"}
+        if self.tx_hold:
+            return False, {"error": "CALIBRATE_TX is blocked while TX Hold is enabled"}
+        m = str(mode or "burst_g4").strip().lower()
+        if m not in ("burst_g4", "tone"):
+            return False, {"error": f"Unsupported CALIBRATE_TX mode: {mode!r}"}
+        with self._lock:
+            if self._stopping:
+                return False, {"error": "Modem is stopping"}
+            if self._calibrating_tx or self.backend.is_tx_active():
+                return False, {"error": "Transmitter is already active"}
+        cal_gear = "N1" if self.narrow_only else "G4"
+        dec = evaluate_tx_policy(
+            unattended=False,
+            narrow_locked=self.narrow_locked,
+            dial_hz=self.backend.get_dial_freq_hz(),
+            has_live_cat=self.backend.has_live_cat_freq(),
+            gear_id=cal_gear,
+            carrier_hz=float(USB_CARRIER_HZ),
+            tx_kind="dgram",
+            is_interrogation_reply=False,
+        )
+        if not dec.allowed:
+            return False, {"error": dec.reason}
+        if gain is not None:
+            setter = getattr(self.backend, "set_tx_gain", None)
+            if callable(setter):
+                setter(gain)
+            else:
+                self.backend.tx_gain = max(0.05, min(1.0, float(gain)))
+        wd_fn = getattr(self.backend, "get_tx_timeout_sec", None)
+        wd_sec = float(wd_fn()) if callable(wd_fn) else 15.0
+        req_dur = wd_sec if duration_sec is None else float(duration_sec)
+        max_sec = max(1.0, min(req_dur, wd_sec))
+        loop_audio, cal_gear = build_calibration_waveform(
+            m,
+            callsign=self.local_addr.format(),
+            narrow_only=self.narrow_only,
+            phy=self.phy,
+        )
+        with self._lock:
+            if self._stopping or self.tx_hold or self._calibrating_tx or self.backend.is_tx_active():
+                return False, {"error": "Transmitter is already active"}
+            self._calibrating_tx = True
+            self._cal_mode = m
+
+        def _cal_worker() -> None:
+            res: dict[str, Any] = {"keyed": False, "aborted": True, "elapsed_sec": 0.0, "timed_out": False}
+            try:
+                self._trace(
+                    f"[CALIBRATE] Live TX started (mode={m}, gear={cal_gear}, max={max_sec:.1f}s, "
+                    f"tx_gain={float(getattr(self.backend, 'tx_gain', 1.0)):.2f})"
+                )
+                if self.on_ptt_change is not None:
+                    try:
+                        self.on_ptt_change(True)
+                    except Exception:
+                        pass
+                self._emit_status()
+                cont = getattr(self.backend, "transmit_continuous", None)
+                if callable(cont):
+                    res = cont(loop_audio, max_sec=max_sec)
+                else:
+                    self.backend.transmit(np.zeros(1, dtype=np.complex64), loop_audio)
+                    res = {
+                        "keyed": bool(getattr(self.backend, "was_tx_keyed", lambda: True)()),
+                        "aborted": bool(getattr(self.backend, "was_tx_aborted", lambda: False)()),
+                        "elapsed_sec": round(len(loop_audio) / AUDIO_FS_HZ, 2),
+                        "timed_out": False,
+                    }
+            except Exception as exc:
+                self._trace(f"[CALIBRATE] TX error: {exc}")
+            finally:
+                with self._lock:
+                    self._calibrating_tx = False
+                    self._cal_mode = None
+                if self.on_ptt_change is not None:
+                    try:
+                        self.on_ptt_change(False)
+                    except Exception:
+                        pass
+                # § 97.119: any RF emission arms the 10-minute ID timer without crediting an explicit ID.
+                if res.get("keyed"):
+                    self.id_tracker.record_tx(included_explicit_id=False)
+                self._trace(
+                    f"[CALIBRATE] Live TX stopped (mode={m}, elapsed={res.get('elapsed_sec', 0.0):.2f}s, "
+                    f"timed_out={bool(res.get('timed_out', False))})"
+                )
+                self._emit_status()
+
+        th = threading.Thread(target=_cal_worker, name="ohf-calibrate-tx", daemon=True)
+        self._cal_thread = th
+        th.start()
+        return True, {
+            "mode": m,
+            "gear": cal_gear,
+            "duration_sec": round(max_sec, 2),
+            "max_sec": round(max_sec, 2),
+            "tx_gain": round(float(getattr(self.backend, "tx_gain", 1.0)), 3),
+        }
+
+    def stop_calibrate_tx(self) -> None:
+        """Immediately halt live calibration TX (or any active TX) and drop PTT."""
+        abort_fn = getattr(self.backend, "abort_tx", None)
+        if callable(abort_fn):
+            abort_fn()
+        th = self._cal_thread
+        if th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=1.5)
+
     def cancel_pending_tx(self, seq: int | None = None, kind: str | None = None) -> int:
         """Cancel one queued transmission (by seq and optional kind) or every pending transmission."""
         now = time.monotonic()
@@ -1542,6 +1722,8 @@ class OpenHFLinkEngine:
                 "beacon_interval_sec": float(self._beacon_cfg.get("interval_sec", 0.0)),
                 "id_count": self.id_tracker.id_count,
                 "id_due_in_sec": round(self.id_tracker.seconds_until_id_due(), 1),
+                "calibrating_tx": bool(self._calibrating_tx),
+                "tx_gain": round(float(getattr(self.backend, "tx_gain", 1.0)), 3),
             }
 
     def is_tx_idle(self) -> bool:
@@ -2102,8 +2284,8 @@ class OpenHFLinkEngine:
             # Re-service queue after receive/decode so items that expired or became stale during RX never key.
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
 
-            # Operator TX Hold: nothing keys while it is on.
-            if self.tx_hold:
+            # Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
+            if self.tx_hold or self._calibrating_tx:
                 return
 
             # 2. Enforce § 97.119 periodic 10-minute ID timer (with backoff if regulatory-blocked)

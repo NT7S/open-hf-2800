@@ -149,6 +149,9 @@ pub enum ControlCmd {
     PttTest {
         duration_ms: u16,
     },
+    SetTxGain {
+        gain: f32,
+    },
     CalibrateTx {
         mode: CalibrateMode,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -382,6 +385,12 @@ pub struct LinkStatus {
     pub id_count: u64,
     #[serde(default)]
     pub id_due_in_sec: f64,
+    /// True while live/momentary calibration TX (`CALIBRATE_TX`) is keyed.
+    #[serde(default)]
+    pub calibrating_tx: bool,
+    /// Current live digital TX gain (`0.05..=1.00`) applied by the daemon.
+    #[serde(default)]
+    pub tx_gain: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1005,6 +1005,8 @@ mod tests {
             beacon_interval_sec: 0.0,
             id_count: 1,
             id_due_in_sec: 540.0,
+            calibrating_tx: false,
+            tx_gain: Some(0.5),
         });
         st
     }

@@ -47,6 +47,9 @@ jobs:
       - name: Run TX quality & serial safety tests
         run: python modem/tests/test_tx_check.py
 
+      - name: Run live TX calibration & Digital TX Gain tests
+        run: python modem/tests/test_calibrate_tx.py
+
       - name: Run Windows packaging helper unit tests
         run: python packaging/windows/test_packaging_helpers.py
 

@@ -117,6 +117,8 @@ pub fn seed_demo_state(st: &mut AppState) {
         beacon_interval_sec: 0.0,
         id_count: 2,
         id_due_in_sec: 482.0,
+        calibrating_tx: false,
+        tx_gain: Some(0.50),
     });
 
     st.winlink_connected = true;

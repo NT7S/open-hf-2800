@@ -142,11 +142,16 @@ mod tests {
 
         let cal = ControlCmd::CalibrateTx {
             mode: CalibrateMode::BurstG4,
-            duration_sec: Some(5.0),
+            duration_sec: Some(15.0),
             gain: Some(0.45),
         };
         let cal_js = serde_json::to_string(&cal).unwrap();
         assert_eq!(serde_json::from_str::<ControlCmd>(&cal_js).unwrap(), cal);
+
+        let set_gain = ControlCmd::SetTxGain { gain: 0.42 };
+        let gain_js = serde_json::to_string(&set_gain).unwrap();
+        assert!(gain_js.contains(r#""cmd":"SET_TX_GAIN""#));
+        assert_eq!(serde_json::from_str::<ControlCmd>(&gain_js).unwrap(), set_gain);
 
         let cancel_bcn = ControlCmd::TxCancel {
             seq: Some(3),
