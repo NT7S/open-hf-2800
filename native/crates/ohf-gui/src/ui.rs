@@ -66,6 +66,9 @@ pub struct OhfGuiApp {
     last_exported_bundle: Option<ExportedBundle>,
     report_feedback_msg: Option<String>,
     deck_height: f32,
+    // Setup: "Auto-expire pending TX (seconds)" text and its validation message (None = valid).
+    tx_expire_input: String,
+    tx_expire_err: Option<String>,
 }
 
 impl OhfGuiApp {
@@ -81,6 +84,7 @@ impl OhfGuiApp {
             qsl_sel,
             qsl_dir,
             auto_check_updates,
+            tx_expire_text,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -93,6 +97,7 @@ impl OhfGuiApp {
                 st.config.qsl_selected_template.clone(),
                 PathBuf::from(&st.config.qsl_templates_dir),
                 st.config.auto_check_updates,
+                ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -146,6 +151,8 @@ impl OhfGuiApp {
             last_exported_bundle: None,
             report_feedback_msg: None,
             deck_height: 270.0,
+            tx_expire_input: tx_expire_text,
+            tx_expire_err: None,
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -274,7 +281,11 @@ impl OhfGuiApp {
 
                 ui.separator();
 
-                if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
+                let top_cat = link_status.as_ref().map(CatStatus::from);
+                if let Some((text, color)) = cat_problem(top_cat.as_ref()) {
+                    ui.label(RichText::new(text).strong().size(12.5).color(color))
+                        .on_hover_text(cat_problem_help(top_cat.as_ref()));
+                } else if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
                     ui.label(
                         RichText::new(format!("{:.4} MHz", f / 1e6))
                             .monospace()
@@ -419,6 +430,61 @@ impl OhfGuiApp {
                         self.ctrl.set_ignore_busy(ign);
                     }
 
+                    if st.tx_waiting_busy {
+                        let held = st.tx_waiting_sec.map(|t| format!(" for {t:.0}s")).unwrap_or_default();
+                        let desc = st.tx_waiting_desc.as_deref().unwrap_or("queued transmission");
+                        pill(
+                            ui,
+                            &format!("TX waiting: channel busy{held}"),
+                            Color32::from_rgb(120, 60, 10),
+                            Color32::from_rgb(255, 220, 140),
+                        )
+                        .on_hover_text(format!(
+                            "Listen-before-talk is holding: {desc}. Tick Override BUSY to send anyway \
+                             (listen first). Details and detector levels are in the Logs pane ([BUSY] lines)."
+                        ));
+                        if !st.ignore_busy
+                            && !st.unattended
+                            && ui
+                                .small_button("Send anyway (Override BUSY)")
+                                .on_hover_text("Turns the modem's BUSY override on; listen before you transmit.")
+                                .clicked()
+                        {
+                            self.ctrl.set_ignore_busy(true);
+                        }
+                    }
+
+                    let mut hold = st.tx_hold;
+                    let hold_btn = egui::Button::new(
+                        RichText::new(if hold { "⏸ TX HOLD: ON" } else { "TX Hold" })
+                            .strong()
+                            .color(if hold { Color32::BLACK } else { Color32::from_rgb(220, 225, 235) }),
+                    )
+                    .fill(if hold { Color32::from_rgb(255, 170, 40) } else { Color32::from_rgb(45, 52, 66) });
+                    if ui
+                        .add(hold_btn)
+                        .on_hover_text(
+                            "Pause the TX queue: while on, nothing keys and queued items stay pending. \
+                             Turning it on during a burst aborts the burst and drops PTT. Any auto-expire timer keeps running.",
+                        )
+                        .clicked()
+                    {
+                        hold = !hold;
+                        self.ctrl.set_tx_hold(hold);
+                    }
+                    if st.tx_hold {
+                        pill(ui, "TX HOLD", Color32::from_rgb(255, 170, 40), Color32::BLACK);
+                    }
+                    if !st.tx_pending.is_empty() {
+                        pill(
+                            ui,
+                            &format!("Pending TX: {}", st.tx_pending.len()),
+                            Color32::from_rgb(90, 70, 20),
+                            Color32::from_rgb(255, 225, 140),
+                        )
+                        .on_hover_text("Queued or waiting transmissions. See Pending TX in Chat & Files or Rapid QSO.");
+                    }
+
                     let peer_s = st.peer.as_deref().unwrap_or("IDLE");
                     pill(
                         ui,
@@ -493,7 +559,7 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected) = {
+        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.heard.keys().cloned().collect::<Vec<_>>(),
@@ -503,6 +569,7 @@ impl OhfGuiApp {
                 st.active_slot_hz,
                 st.auto_cq.clone(),
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
+                st.link_status.clone(),
             )
         };
 
@@ -770,6 +837,16 @@ impl OhfGuiApp {
                                                 .color(from_col),
                                         );
                                         ui.label(&m.text);
+                                        if m.is_local {
+                                            if let Some((state, reason, left, hover)) =
+                                                m.tx_badge(link_status_for_chat.as_ref())
+                                            {
+                                                let (txt, col) = tx_state_style(&state, &reason);
+                                                let cd = left.map(|s| format!(" ({s:.0}s)")).unwrap_or_default();
+                                                ui.label(RichText::new(format!("[{txt}{cd}]")).small().strong().color(col))
+                                                    .on_hover_text(hover);
+                                            }
+                                        }
                                     });
                                 }
                             });
@@ -777,13 +854,24 @@ impl OhfGuiApp {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    let can_stream_chat = daemon_connected && is_conn;
+                    let resp = ui.add_enabled(
+                        can_stream_chat,
                         egui::TextEdit::singleline(&mut self.chat_input)
                             .desired_width((chat_w - 70.0).max(120.0))
-                            .hint_text("Type UTF-8 / emoji message (URGENT Stream #1)..."),
+                            .hint_text(if can_stream_chat {
+                                "Type UTF-8 / emoji message (URGENT Stream #1)..."
+                            } else {
+                                "Connect to a peer above for Stream #1 chat (or use Send CQ / Rapid QSO)..."
+                            }),
                     );
-                    let send_now = ui.button("Send").clicked()
-                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    let send_now = ui
+                        .add_enabled(can_stream_chat, egui::Button::new("Send"))
+                        .on_disabled_hover_text(
+                            "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)",
+                        )
+                        .clicked()
+                        || (can_stream_chat && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if send_now && !self.chat_input.trim().is_empty() {
                         let msg = std::mem::take(&mut self.chat_input);
                         self.ctrl.send_chat(&msg);
@@ -967,6 +1055,7 @@ impl OhfGuiApp {
                     });
             });
         });
+        self.show_tx_queues_panel(ui, "chat");
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
@@ -1250,6 +1339,7 @@ impl OhfGuiApp {
                     });
             });
         });
+        self.show_tx_queues_panel(ui, "rapid");
     }
 
     fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
@@ -1319,6 +1409,7 @@ impl OhfGuiApp {
             first_run,
             conn_state,
             dial_hz,
+            cat_status,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -1331,6 +1422,7 @@ impl OhfGuiApp {
                 !st.config.first_run_complete,
                 st.conn_state.clone(),
                 st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                st.link_status.as_ref().map(CatStatus::from),
             )
         };
         let is_connected = matches!(conn_state, ConnectionState::Connected { .. });
@@ -1436,45 +1528,120 @@ impl OhfGuiApp {
                 });
                 egui::Grid::new("setup_step2").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("RX Audio Input:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut cfg.audio_in)
-                                .desired_width(210.0)
-                                .hint_text("Default or device name substring"),
+                    let sel_in = ohf_app::audio_select::resolve_audio_selection(&cfg.audio_in, &audio_in_list);
+                    let sel_in_text = ohf_app::audio_select::audio_selection_text(&cfg.audio_in, &audio_in_list);
+                    let missing_in = matches!(sel_in, ohf_app::audio_select::AudioSelection::Missing { .. });
+                    egui::ComboBox::from_id_salt("ain_pick")
+                        .width(420.0)
+                        .selected_text(if missing_in {
+                            RichText::new(sel_in_text).color(Color32::from_rgb(255, 170, 80))
+                        } else {
+                            RichText::new(sel_in_text)
+                        })
+                        .show_ui(ui, |ui| {
+                            let is_default = cfg.audio_in.trim().is_empty();
+                            if ui.selectable_label(is_default, "Default device").clicked() {
+                                cfg.audio_in.clear();
+                            }
+                            for d in &audio_in_list {
+                                let id = ohf_app::audio_select::stable_id_in(d, &audio_in_list);
+                                let selected = matches!(&sel_in, ohf_app::audio_select::AudioSelection::Found { id: sid, .. } if *sid == id);
+                                if ui.selectable_label(selected, ohf_app::audio_select::device_label_in(d, &audio_in_list)).clicked() {
+                                    cfg.audio_in = id;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                    if missing_in {
+                        ui.label("");
+                        ui.label(
+                            RichText::new("The saved device isn't in the list. Pick one above, or click Refresh Devices.")
+                                .color(Color32::from_rgb(255, 170, 80)),
                         );
-                        if !audio_in_list.is_empty() {
-                            egui::ComboBox::from_id_salt("ain_pick")
-                                .width(200.0)
-                                .selected_text("Pick input...")
-                                .show_ui(ui, |ui| {
-                                    for d in &audio_in_list {
-                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_in = pick_stable_audio_device_value(&audio_in_list, d);
-                                        }
-                                    }
-                                });
+                        ui.end_row();
+                    }
+
+                    ui.label("TX Audio Output:");
+                    let sel_out = ohf_app::audio_select::resolve_audio_selection(&cfg.audio_out, &audio_out_list);
+                    let sel_out_text = ohf_app::audio_select::audio_selection_text(&cfg.audio_out, &audio_out_list);
+                    let missing_out = matches!(sel_out, ohf_app::audio_select::AudioSelection::Missing { .. });
+                    egui::ComboBox::from_id_salt("aout_pick")
+                        .width(420.0)
+                        .selected_text(if missing_out {
+                            RichText::new(sel_out_text).color(Color32::from_rgb(255, 170, 80))
+                        } else {
+                            RichText::new(sel_out_text)
+                        })
+                        .show_ui(ui, |ui| {
+                            let is_default = cfg.audio_out.trim().is_empty();
+                            if ui.selectable_label(is_default, "Default device").clicked() {
+                                cfg.audio_out.clear();
+                            }
+                            for d in &audio_out_list {
+                                let id = ohf_app::audio_select::stable_id_in(d, &audio_out_list);
+                                let selected = matches!(&sel_out, ohf_app::audio_select::AudioSelection::Found { id: sid, .. } if *sid == id);
+                                if ui.selectable_label(selected, ohf_app::audio_select::device_label_in(d, &audio_out_list)).clicked() {
+                                    cfg.audio_out = id;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                    if missing_out {
+                        ui.label("");
+                        ui.label(
+                            RichText::new("The saved device isn't in the list. Pick one above, or click Refresh Devices.")
+                                .color(Color32::from_rgb(255, 170, 80)),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("BUSY Sensitivity:");
+                    ui.horizontal(|ui| {
+                        let low = cfg.busy_sensitivity.eq_ignore_ascii_case("low");
+                        if ui.selectable_label(!low, "Normal").clicked() {
+                            cfg.busy_sensitivity = "normal".into();
                         }
+                        if ui
+                            .selectable_label(low, "Low")
+                            .on_hover_text(
+                                "Raises the BUSY wideband/tonal/peak thresholds by 3 dB and needs 7 of 9 hops, \
+                                 so band-noise swells are less likely to hold TX. Real signals still read busy.",
+                            )
+                            .clicked()
+                        {
+                            cfg.busy_sensitivity = "low".into();
+                        }
+                        ui.label("Extra offset (dB):");
+                        ui.add(egui::DragValue::new(&mut cfg.busy_threshold_offset_db).speed(0.5).range(-6.0..=12.0))
+                            .on_hover_text("Advanced: added to the preset's thresholds.");
                     });
                     ui.end_row();
 
-                    ui.label("TX Audio Output:");
+                    ui.label("Auto-expire pending TX (seconds):");
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut cfg.audio_out)
-                                .desired_width(210.0)
-                                .hint_text("Default or device name substring"),
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.tx_expire_input)
+                                .desired_width(70.0)
+                                .hint_text("never"),
                         );
-                        if !audio_out_list.is_empty() {
-                            egui::ComboBox::from_id_salt("aout_pick")
-                                .width(200.0)
-                                .selected_text("Pick output...")
-                                .show_ui(ui, |ui| {
-                                    for d in &audio_out_list {
-                                        if ui.selectable_label(false, format!("[{}] {}", d.id, d.name)).clicked() {
-                                            cfg.audio_out = pick_stable_audio_device_value(&audio_out_list, d);
-                                        }
-                                    }
-                                });
+                        if resp.changed() || self.tx_expire_err.is_some() {
+                            match ohf_app::config::parse_tx_expire_input(&self.tx_expire_input) {
+                                Ok(v) => {
+                                    cfg.tx_expire_sec = v;
+                                    self.tx_expire_err = None;
+                                }
+                                Err(e) => self.tx_expire_err = Some(e),
+                            }
+                        }
+                        if let Some(err) = &self.tx_expire_err {
+                            ui.label(RichText::new(err).color(Color32::from_rgb(255, 120, 110)));
+                        } else if cfg.effective_tx_expire_sec().is_none() {
+                            ui.label(
+                                "Blank = never expire: a waiting message stays queued until the channel clears \
+                                 (use Cancel / TX Hold to drop it).",
+                            );
+                        } else {
+                            ui.label("A message held by BUSY or TX Hold is dropped after this long. Blank or 0 = never.");
                         }
                     });
                     ui.end_row();
@@ -1520,19 +1687,85 @@ impl OhfGuiApp {
                             ui.end_row();
                         }
                         PttKind::Rigctld => {
-                            ui.label("rigctld Host / Port:");
+                            let bundled = bundled_rigctld();
+                            ui.label("rigctld:");
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
-                                ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
-                                if cfg!(windows) {
-                                    ui.label(
-                                        RichText::new("(rigctld.exe is bundled in hamlib\\)")
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(145, 170, 195)),
+                                let resp = ui.add_enabled(
+                                    bundled.is_some(),
+                                    egui::Checkbox::new(&mut cfg.rigctld_managed, "Start rigctld for me"),
+                                );
+                                if bundled.is_none() {
+                                    resp.on_disabled_hover_text(
+                                        "No hamlib/rigctld next to ohf-gui and none on PATH. Run your own rigctld and enter its port below.",
+                                    );
+                                } else {
+                                    resp.on_hover_text(
+                                        "The modem starts Hamlib rigctld with the model and rig path below, restarts it if it \
+                                         dies, and stops it when the modem stops. Off = use a rigctld you run yourself \
+                                         (WSJT-X, a script, a service).",
                                     );
                                 }
                             });
                             ui.end_row();
+
+                            let managed = cfg.rigctld_managed && bundled.is_some();
+                            if managed {
+                                ui.label("Radio preset:");
+                                egui::ComboBox::from_id_salt("rigctld_preset")
+                                    .selected_text(
+                                        ohf_app::config::RIGCTLD_PRESETS
+                                            .iter()
+                                            .find(|p| {
+                                                p.model == cfg.rigctld_model
+                                                    && p.rig_path == cfg.rigctld_rig_path.trim()
+                                                    && p.serial_speed == cfg.rigctld_serial_speed
+                                            })
+                                            .map(|p| p.label)
+                                            .unwrap_or("Custom"),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for p in ohf_app::config::RIGCTLD_PRESETS {
+                                            if ui.selectable_label(false, p.label).clicked() {
+                                                cfg.rigctld_model = p.model;
+                                                cfg.rigctld_rig_path = p.rig_path.into();
+                                                cfg.rigctld_serial_speed = p.serial_speed;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Hamlib Model / Rig Path / Baud:");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_model).range(1..=99999))
+                                        .on_hover_text("Hamlib model number (rigctl -l lists them). 2036 = FlexRadio SmartSDR.");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut cfg.rigctld_rig_path)
+                                            .desired_width(130.0)
+                                            .hint_text("COM3 or 127.0.0.1:60000"),
+                                    );
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_serial_speed).range(0..=460800))
+                                        .on_hover_text("Serial baud rate; 0 = Hamlib default. Ignored for TCP rigs.");
+                                });
+                                ui.end_row();
+                                if cfg.rigctld_model == 1 || cfg.rigctld_model == 6 {
+                                    ui.label("");
+                                    ui.label(
+                                        RichText::new("Model 1/6 is Hamlib's Dummy rig, not a radio.")
+                                            .color(Color32::from_rgb(255, 150, 90)),
+                                    );
+                                    ui.end_row();
+                                }
+                                ui.label("rigctld Listen Port:");
+                                ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                                ui.end_row();
+                            } else {
+                                ui.label("rigctld Host / Port:");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut cfg.rigctld_host).desired_width(130.0));
+                                    ui.add(egui::DragValue::new(&mut cfg.rigctld_port));
+                                });
+                                ui.end_row();
+                            }
                         }
                         PttKind::Civ => {
                             ui.label("CI-V Port / Baud / Addr:");
@@ -1656,8 +1889,10 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
+                let setup_valid = self.tx_expire_err.is_none();
                 if ui
-                    .button(RichText::new("Save & Start / Restart Modem").strong().size(13.0))
+                    .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
+                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
                     .clicked()
                 {
                     {
@@ -1668,12 +1903,19 @@ impl OhfGuiApp {
                     let c = Arc::clone(&self.ctrl);
                     std::thread::spawn(move || c.start_or_connect());
                 }
-                if ui.button("Save Only").clicked() {
+                if ui
+                    .add_enabled(setup_valid, egui::Button::new("Save Only"))
+                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .clicked()
+                {
                     self.ctrl.save_config();
                 }
                 match &conn_state {
                     ConnectionState::Connected { .. } => {
-                        if let Some(f) = dial_hz {
+                        if let Some((text, color)) = cat_problem(cat_status.as_ref()) {
+                            ui.label(RichText::new(format!("Modem live · {text}")).strong().color(color))
+                                .on_hover_text(cat_problem_help(cat_status.as_ref()));
+                        } else if let Some(f) = dial_hz {
                             ui.label(
                                 RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
                                     .monospace()
@@ -2724,28 +2966,111 @@ impl OhfGuiApp {
             });
         self.show_update_modal = open && !close_clicked;
     }
+
+    /// Pending TX queue and Sent TX list, shown in both Chat & Files and Rapid QSO.
+    fn show_tx_queues_panel(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let (pending, history, tx_hold, timeout) = {
+            let st = self.ctrl.state.lock().unwrap();
+            match st.link_status.as_ref() {
+                Some(ls) => (
+                    ls.tx_pending.clone(),
+                    ls.tx_history.clone(),
+                    ls.tx_hold,
+                    ls.tx_expire_sec.unwrap_or(0.0),
+                ),
+                None => (Vec::new(), Vec::new(), false, 0.0),
+            }
+        };
+        let sent_count = history.iter().filter(|h| h.state == "sent").count();
+        let dropped_count = history
+            .iter()
+            .filter(|h| matches!(h.state.as_str(), "expired" | "canceled" | "failed"))
+            .count();
+        let hist_summary = if dropped_count > 0 {
+            format!("Sent ({sent_count})   ·   Dropped/Failed ({dropped_count})")
+        } else {
+            format!("Sent ({sent_count})")
+        };
+        egui::CollapsingHeader::new(
+            RichText::new(format!(
+                "Pending TX ({}){}   ·   {}",
+                pending.len(),
+                if tx_hold { "   ⏸ TX HOLD" } else { "" },
+                hist_summary,
+            ))
+            .strong(),
+        )
+        .id_salt(("tx_queues", id_salt))
+        .default_open(!pending.is_empty() || tx_hold)
+        .show(ui, |ui| {
+            ui.columns(2, |cols| {
+                cols[0].horizontal(|ui| {
+                    ui.label(RichText::new("Pending TX").strong());
+                    if pending.iter().any(|p| p.state != "sending") && ui.small_button("Cancel All").clicked() {
+                        self.ctrl.cancel_pending_tx(None, None);
+                    }
+                    if timeout <= 0.0 {
+                        ui.label(
+                            RichText::new("no auto-expire: waiting messages stay until the channel clears or you Cancel")
+                                .small()
+                                .color(Color32::from_rgb(140, 150, 165)),
+                        );
+                    } else {
+                        ui.label(RichText::new(format!("held items auto-expire after {timeout:.0} s")).small());
+                    }
+                });
+                if pending.is_empty() {
+                    cols[0].label(RichText::new("Nothing pending.").color(Color32::from_rgb(140, 150, 165)));
+                }
+                for item in &pending {
+                    cols[0].horizontal(|ui| {
+                        let (txt, col) = pending_state_style(item);
+                        ui.label(RichText::new(txt).strong().color(col));
+                        let cd = pending_wait_note(item);
+                        ui.label(
+                            RichText::new(format!("{} seq={} {} {} B{}", item.kind, item.seq, item.gear, item.bytes, cd))
+                                .monospace(),
+                        );
+                        if item.state != "sending" && ui.small_button("Cancel").clicked() {
+                            self.ctrl.cancel_pending_tx(Some(item.seq), Some(item.kind.clone()));
+                        }
+                    });
+                }
+
+                cols[1].label(RichText::new("Recent TX log").strong());
+                egui::ScrollArea::vertical()
+                    .id_salt(("tx_history", id_salt))
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(&mut cols[1], |ui| {
+                        let rows: Vec<_> = history
+                            .iter()
+                            .filter(|h| matches!(h.state.as_str(), "sent" | "expired" | "canceled" | "failed"))
+                            .collect();
+                        if rows.is_empty() {
+                            ui.label(RichText::new("Nothing sent yet.").color(Color32::from_rgb(140, 150, 165)));
+                        }
+                        for h in rows {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&h.utc).monospace().size(10.5).color(Color32::from_rgb(105, 120, 140)));
+                                let (txt, col) = tx_state_style(&h.state, &h.reason);
+                                ui.label(RichText::new(txt).strong().color(col));
+                                let dur = h.dur_sec.map(|d| format!(" {d:.2}s")).unwrap_or_default();
+                                let why = if h.reason.is_empty() { String::new() } else { format!(" — {}", h.reason) };
+                                ui.label(RichText::new(format!("{} seq={} {} {} B{}{}", h.kind, h.seq, h.gear, h.bytes, dur, why)).monospace());
+                            });
+                        }
+                    });
+            });
+        });
+    }
+
 }
 
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
     match gear.trim().to_ascii_uppercase().as_str() {
         "G0" | "N1" | "N2" | "N3" => active_slot,
         _ => USB_CARRIER_HZ,
-    }
-}
-
-fn pick_stable_audio_device_value(
-    list: &[ohf_proto::AudioDeviceInfo],
-    chosen: &ohf_proto::AudioDeviceInfo,
-) -> String {
-    let name = chosen.name.trim();
-    if name.is_empty() {
-        return chosen.id.clone();
-    }
-    let count = list.iter().filter(|d| d.name.trim() == name).count();
-    if count == 1 {
-        name.to_owned()
-    } else {
-        chosen.id.clone()
     }
 }
 
@@ -2770,4 +3095,180 @@ fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Respon
             );
         })
         .response
+}
+
+/// CAT health fields copied out of `LinkStatus` for display.
+#[derive(Debug, Clone, PartialEq)]
+struct CatStatus {
+    live: Option<bool>,
+    model: Option<i64>,
+    name: Option<String>,
+}
+
+impl From<&ohf_proto::LinkStatus> for CatStatus {
+    fn from(s: &ohf_proto::LinkStatus) -> Self {
+        Self {
+            live: s.cat_live,
+            model: s.cat_rig_model,
+            name: s.cat_rig_name.clone(),
+        }
+    }
+}
+
+/// A short warning when CAT is down or rigctld is driving Hamlib's Dummy rig; `None` when fine.
+fn cat_problem(cat: Option<&CatStatus>) -> Option<(String, Color32)> {
+    let cat = cat?;
+    if cat.live == Some(false) {
+        return Some(("CAT disconnected".into(), Color32::from_rgb(255, 120, 110)));
+    }
+    if cat.model.is_some_and(ohf_app::config::is_hamlib_dummy_model) {
+        return Some((
+            "CAT: rigctld is running Hamlib's Dummy rig, not your radio".into(),
+            Color32::from_rgb(255, 170, 80),
+        ));
+    }
+    None
+}
+
+fn cat_problem_help(cat: Option<&CatStatus>) -> String {
+    match cat {
+        Some(c) if c.live == Some(false) => "The modem can't read the dial over CAT. Check that rigctld (or FLRIG) \
+             is running and the host/port in Setup match. The frequency is hidden rather than shown stale."
+            .into(),
+        Some(c) if c.model.is_some_and(ohf_app::config::is_hamlib_dummy_model) => format!(
+            "rigctld reports model {} ({}). That is a test rig. Start rigctld with your radio's model, \
+             e.g. -m 2036 -r 127.0.0.1:60000 for FlexRadio SmartSDR CAT, or tick 'Start rigctld for me' in Setup.",
+            c.model.unwrap_or_default(),
+            c.name.as_deref().unwrap_or("Dummy")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Bundled or PATH rigctld, looked up once per GUI run.
+fn bundled_rigctld() -> Option<&'static std::path::Path> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(ohf_app::supervisor::find_rigctld_exe).as_deref()
+}
+
+#[cfg(test)]
+mod pending_tx_ui_tests {
+    use super::*;
+    use ohf_proto::TxQueueItem;
+
+    fn item(state: &str, reason: &str, held: f64, left: Option<f64>) -> TxQueueItem {
+        TxQueueItem {
+            kind: "DGRAM/CHAT".into(),
+            seq: 7,
+            gear: "G4".into(),
+            bytes: 12,
+            state: state.into(),
+            reason: reason.into(),
+            held_sec: held,
+            expires_in_sec: left,
+        }
+    }
+
+    #[test]
+    fn no_expiry_waiting_item_shows_no_countdown_but_elapsed_wait() {
+        let it = item("waiting", "channel busy", 125.0, None);
+        assert_eq!(pending_state_style(&it).0, "⏸ Waiting for clear channel (no expiry)");
+        assert_eq!(pending_wait_note(&it), "  waited 2m 05s");
+        assert!(!pending_wait_note(&it).contains("expires"));
+    }
+
+    #[test]
+    fn tx_hold_item_without_expiry_says_so() {
+        let it = item("waiting", "TX Hold", 8.0, None);
+        assert_eq!(pending_state_style(&it).0, "⏸ Held by TX Hold (no expiry)");
+        assert_eq!(pending_wait_note(&it), "  waited 8s");
+    }
+
+    #[test]
+    fn countdown_shown_only_when_an_expiry_is_set() {
+        let it = item("waiting", "channel busy", 4.0, Some(26.0));
+        assert_eq!(pending_state_style(&it).0, "⏸ Waiting (channel busy)");
+        assert_eq!(pending_wait_note(&it), "  expires in 26s");
+    }
+
+    #[test]
+    fn queued_and_sending_rows_have_no_wait_note() {
+        assert_eq!(pending_wait_note(&item("queued", "", 0.0, None)), "");
+        assert_eq!(pending_wait_note(&item("sending", "", 0.0, None)), "");
+    }
+
+    #[test]
+    fn elapsed_formatting() {
+        assert_eq!(fmt_elapsed(0.0), "0s");
+        assert_eq!(fmt_elapsed(59.4), "59s");
+        assert_eq!(fmt_elapsed(60.0), "1m 00s");
+        assert_eq!(fmt_elapsed(3725.0), "62m 05s");
+    }
+}
+
+#[cfg(test)]
+mod cat_ui_tests {
+    use super::*;
+
+    #[test]
+    fn cat_problem_flags_disconnect_and_dummy_only() {
+        let ok = CatStatus { live: Some(true), model: Some(2036), name: None };
+        assert!(cat_problem(Some(&ok)).is_none());
+        let none = CatStatus { live: None, model: None, name: None };
+        assert!(cat_problem(Some(&none)).is_none());
+        let down = CatStatus { live: Some(false), model: None, name: None };
+        assert_eq!(cat_problem(Some(&down)).unwrap().0, "CAT disconnected");
+        let dummy = CatStatus { live: Some(true), model: Some(1), name: Some("Hamlib Dummy".into()) };
+        assert!(cat_problem(Some(&dummy)).unwrap().0.contains("Dummy"));
+    }
+
+}
+
+/// `45s`, or `2m 05s` once it passes a minute.
+fn fmt_elapsed(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
+    }
+}
+
+/// Label and color for a row in the Pending TX list. A waiting item with no expiry says so.
+fn pending_state_style(item: &ohf_proto::TxQueueItem) -> (String, Color32) {
+    if item.state == "waiting" && item.expires_in_sec.is_none() {
+        let txt = if item.reason == "TX Hold" {
+            "⏸ Held by TX Hold (no expiry)"
+        } else {
+            "⏸ Waiting for clear channel (no expiry)"
+        };
+        return (txt.into(), Color32::from_rgb(255, 200, 90));
+    }
+    tx_state_style(&item.state, &item.reason)
+}
+
+/// Trailing text for a Pending TX row: the expiry countdown when one is set, else the time waited so far.
+fn pending_wait_note(item: &ohf_proto::TxQueueItem) -> String {
+    match (item.expires_in_sec, item.state.as_str()) {
+        (Some(left), _) => format!("  expires in {left:.0}s"),
+        (None, "waiting") => format!("  waited {}", fmt_elapsed(item.held_sec)),
+        _ => String::new(),
+    }
+}
+
+/// Label and color for a TX item state.
+fn tx_state_style(state: &str, reason: &str) -> (String, Color32) {
+    match state {
+        "queued" => ("⏳ Queued".into(), Color32::from_rgb(170, 185, 205)),
+        "waiting" => (
+            if reason == "TX Hold" { "⏸ Waiting (TX Hold)".into() } else { "⏸ Waiting (channel busy)".into() },
+            Color32::from_rgb(255, 200, 90),
+        ),
+        "sending" => ("📡 Sending".into(), Color32::from_rgb(255, 120, 90)),
+        "sent" => ("✔ Sent".into(), Color32::from_rgb(110, 230, 150)),
+        "expired" => ("⌛ Expired".into(), Color32::from_rgb(255, 140, 80)),
+        "canceled" => ("✖ Canceled".into(), Color32::from_rgb(190, 190, 200)),
+        "failed" => ("⚠ Failed".into(), Color32::from_rgb(255, 100, 100)),
+        other => (other.to_string(), Color32::GRAY),
+    }
 }

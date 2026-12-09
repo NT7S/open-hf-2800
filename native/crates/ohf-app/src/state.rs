@@ -45,13 +45,120 @@ pub enum ConnectionState {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatTxStatus {
+    /// Outgoing DGRAM_TX RPC is in flight; daemon has not assigned `seq` yet.
+    Submitting { epoch: u64 },
+    /// Outgoing DGRAM tracked on connection `epoch` by `seq`.
+    Dgram {
+        epoch: u64,
+        seq: u16,
+        state: String,
+        reason: String,
+        expires_in_sec: Option<f64>,
+    },
+    /// Outgoing reliable ARQ Stream #1 message tracked against `stream_tx_acked["1"]`.
+    Stream {
+        epoch: u64,
+        end_offset: u64,
+        state: String,
+        reason: String,
+    },
+    /// Latched terminal state (`sent`, `expired`, `canceled`, `failed`) — immune to history eviction and restarts.
+    Terminal {
+        seq: Option<u16>,
+        state: String,
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
+    pub id: u64,
     pub utc: DateTime<Utc>,
     pub from: String,
     pub text: String,
     pub is_local: bool,
     pub is_system: bool,
+    /// Datagram sequence number of a locally sent message, if applicable.
+    pub tx_seq: Option<u16>,
+    /// Live / latched transmission status for local messages.
+    pub tx_status: Option<ChatTxStatus>,
+}
+
+impl ChatMessage {
+    /// Returns `(state, reason, expires_in_sec, hover_text)` for rendering a TX status badge.
+    pub fn tx_badge(&self, ls: Option<&LinkStatus>) -> Option<(String, String, Option<f64>, String)> {
+        if let Some(st) = &self.tx_status {
+            return Some(match st {
+                ChatTxStatus::Submitting { .. } => (
+                    "queued".into(),
+                    String::new(),
+                    None,
+                    "submitting to modem...".into(),
+                ),
+                ChatTxStatus::Dgram {
+                    seq,
+                    state,
+                    reason,
+                    expires_in_sec,
+                    ..
+                } => {
+                    let hover = if reason.is_empty() {
+                        format!("seq={seq}")
+                    } else {
+                        format!("seq={seq} — {reason}")
+                    };
+                    (state.clone(), reason.clone(), *expires_in_sec, hover)
+                }
+                ChatTxStatus::Stream {
+                    end_offset,
+                    state,
+                    reason,
+                    ..
+                } => {
+                    let hover = if reason.is_empty() {
+                        format!("stream #1 byte={end_offset}")
+                    } else {
+                        format!("stream #1 byte={end_offset} — {reason}")
+                    };
+                    (state.clone(), reason.clone(), None, hover)
+                }
+                ChatTxStatus::Terminal { seq, state, reason } => {
+                    let base = seq
+                        .map(|s| format!("seq={s}"))
+                        .unwrap_or_else(|| "stream #1".into());
+                    let hover = if reason.is_empty() {
+                        base
+                    } else {
+                        format!("{base} — {reason}")
+                    };
+                    (state.clone(), reason.clone(), None, hover)
+                }
+            });
+        }
+        let seq = self.tx_seq?;
+        let (state, reason, left) = dgram_state_from_link_status(ls, seq);
+        let hover = if reason.is_empty() {
+            format!("seq={seq}")
+        } else {
+            format!("seq={seq} — {reason}")
+        };
+        Some((state, reason, left, hover))
+    }
+}
+
+pub fn dgram_state_from_link_status(ls: Option<&LinkStatus>, seq: u16) -> (String, String, Option<f64>) {
+    let Some(ls) = ls else {
+        return ("queued".into(), String::new(), None);
+    };
+    if let Some(p) = ls.tx_pending.iter().find(|p| p.seq == seq && p.kind.starts_with("DGRAM")) {
+        return (p.state.clone(), p.reason.clone(), p.expires_in_sec);
+    }
+    if let Some(h) = ls.tx_history.iter().rev().find(|h| h.seq == seq && h.kind.starts_with("DGRAM")) {
+        return (h.state.clone(), h.reason.clone(), None);
+    }
+    ("queued".into(), String::new(), None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +275,10 @@ pub struct AppState {
     pub auto_cq: AutoCqStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
+    pub conn_epoch: u64,
     next_transfer_id: u64,
+    next_chat_id: u64,
+    stream1_queued_bytes: u64,
 }
 
 impl AppState {
@@ -197,21 +307,127 @@ impl AppState {
             auto_cq: AutoCqStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
+            conn_epoch: 1,
             next_transfer_id: 1,
+            next_chat_id: 1,
+            stream1_queued_bytes: 0,
         }
     }
 
-    pub fn push_chat(&mut self, from: impl Into<String>, text: impl Into<String>, is_local: bool, is_system: bool) {
+    pub fn push_chat(&mut self, from: impl Into<String>, text: impl Into<String>, is_local: bool, is_system: bool) -> u64 {
+        self.push_chat_with_status(from, text, is_local, is_system, None)
+    }
+
+    pub fn push_chat_with_status(
+        &mut self,
+        from: impl Into<String>,
+        text: impl Into<String>,
+        is_local: bool,
+        is_system: bool,
+        tx_status: Option<ChatTxStatus>,
+    ) -> u64 {
         if self.chat.len() >= MAX_CHAT_HISTORY {
             self.chat.pop_front();
         }
+        let id = self.next_chat_id;
+        self.next_chat_id += 1;
         self.chat.push_back(ChatMessage {
+            id,
             utc: Utc::now(),
             from: from.into(),
             text: text.into(),
             is_local,
             is_system,
+            tx_seq: None,
+            tx_status,
         });
+        id
+    }
+
+    pub fn chat_by_id(&self, id: u64) -> Option<&ChatMessage> {
+        self.chat.iter().rev().find(|m| m.id == id)
+    }
+
+    pub fn chat_mut_by_id(&mut self, id: u64) -> Option<&mut ChatMessage> {
+        self.chat.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    pub fn reconcile_dgram_status_for_msg(&mut self, id: u64) {
+        let cur_epoch = self.conn_epoch;
+        let ls = self.link_status.clone();
+        let Some(m) = self.chat_mut_by_id(id) else {
+            return;
+        };
+        if let Some(ChatTxStatus::Dgram { epoch, seq, .. }) = m.tx_status.clone() {
+            if epoch != cur_epoch {
+                return;
+            }
+            if let Some(ls_ref) = ls.as_ref() {
+                if let Some(p) = ls_ref.tx_pending.iter().find(|p| p.seq == seq && p.kind.starts_with("DGRAM")) {
+                    m.tx_status = Some(ChatTxStatus::Dgram {
+                        epoch,
+                        seq,
+                        state: p.state.clone(),
+                        reason: p.reason.clone(),
+                        expires_in_sec: p.expires_in_sec,
+                    });
+                } else if let Some(h) = ls_ref.tx_history.iter().rev().find(|h| h.seq == seq && h.kind.starts_with("DGRAM")) {
+                    if matches!(h.state.as_str(), "sent" | "expired" | "canceled" | "failed") {
+                        m.tx_status = Some(ChatTxStatus::Terminal {
+                            seq: Some(seq),
+                            state: h.state.clone(),
+                            reason: h.reason.clone(),
+                        });
+                    } else {
+                        m.tx_status = Some(ChatTxStatus::Dgram {
+                            epoch,
+                            seq,
+                            state: h.state.clone(),
+                            reason: h.reason.clone(),
+                            expires_in_sec: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_modem_disconnected(&mut self, reason: &str, clear_link_status: bool) {
+        self.conn_epoch += 1;
+        self.stream1_queued_bytes = 0;
+        self.waterfall.state_flags = 0;
+        for m in &mut self.chat {
+            let next = match &m.tx_status {
+                Some(ChatTxStatus::Submitting { .. }) => Some(ChatTxStatus::Terminal {
+                    seq: m.tx_seq,
+                    state: "canceled".into(),
+                    reason: reason.to_owned(),
+                }),
+                Some(ChatTxStatus::Dgram { seq, .. }) => Some(ChatTxStatus::Terminal {
+                    seq: Some(*seq),
+                    state: "canceled".into(),
+                    reason: reason.to_owned(),
+                }),
+                Some(ChatTxStatus::Stream { .. }) => Some(ChatTxStatus::Terminal {
+                    seq: None,
+                    state: "canceled".into(),
+                    reason: reason.to_owned(),
+                }),
+                _ => None,
+            };
+            if let Some(term) = next {
+                m.tx_status = Some(term);
+            }
+        }
+        if clear_link_status {
+            self.link_status = None;
+        } else if let Some(ls) = &mut self.link_status {
+            ls.tx_pending.clear();
+            ls.pending_dgrams = 0;
+            ls.tx_hold = false;
+            ls.channel_busy = false;
+            ls.tx_waiting_busy = false;
+        }
     }
 
     fn flush_chat_utf8(&mut self, peer: String) {
@@ -268,11 +484,106 @@ impl AppState {
                         }
                     }
                 }
+                // Reconcile local Chat TX badges (DGRAM + reliable ARQ Stream #1) and latch terminal states.
+                let cur_epoch = self.conn_epoch;
+                let acked1 = st.stream_tx_acked.get("1").copied().unwrap_or(0);
+                let unacked1 = st.stream_tx_unacked.get("1").copied().unwrap_or(0);
+                let sess_live = matches!(st.state.as_str(), "CONNECTED" | "CONNECTING");
+                if !sess_live {
+                    self.stream1_queued_bytes = 0;
+                } else if acked1 + unacked1 > self.stream1_queued_bytes {
+                    self.stream1_queued_bytes = acked1 + unacked1;
+                }
+                let is_ptt = (self.waterfall.state_flags & state_flags::PTT) != 0;
+                for m in &mut self.chat {
+                    let next = match &m.tx_status {
+                        Some(ChatTxStatus::Dgram { epoch, seq, .. }) if *epoch == cur_epoch => {
+                            let s = *seq;
+                            if let Some(p) = st.tx_pending.iter().find(|p| p.seq == s && p.kind.starts_with("DGRAM")) {
+                                Some(ChatTxStatus::Dgram {
+                                    epoch: cur_epoch,
+                                    seq: s,
+                                    state: p.state.clone(),
+                                    reason: p.reason.clone(),
+                                    expires_in_sec: p.expires_in_sec,
+                                })
+                            } else if let Some(h) = st.tx_history.iter().rev().find(|h| h.seq == s && h.kind.starts_with("DGRAM")) {
+                                if matches!(h.state.as_str(), "sent" | "expired" | "canceled" | "failed") {
+                                    Some(ChatTxStatus::Terminal {
+                                        seq: Some(s),
+                                        state: h.state.clone(),
+                                        reason: h.reason.clone(),
+                                    })
+                                } else {
+                                    Some(ChatTxStatus::Dgram {
+                                        epoch: cur_epoch,
+                                        seq: s,
+                                        state: h.state.clone(),
+                                        reason: h.reason.clone(),
+                                        expires_in_sec: None,
+                                    })
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        Some(ChatTxStatus::Stream { epoch, end_offset, .. }) if *epoch == cur_epoch => {
+                            let end = *end_offset;
+                            if acked1 >= end {
+                                Some(ChatTxStatus::Terminal {
+                                    seq: None,
+                                    state: "sent".into(),
+                                    reason: "ACKed by peer".into(),
+                                })
+                            } else if !sess_live {
+                                Some(ChatTxStatus::Terminal {
+                                    seq: None,
+                                    state: "canceled".into(),
+                                    reason: "session ended before ACK".into(),
+                                })
+                            } else {
+                                let (st_s, rsn) = if st.tx_hold {
+                                    ("waiting".into(), "TX Hold".into())
+                                } else if st.channel_busy && !st.ignore_busy {
+                                    ("waiting".into(), "channel busy".into())
+                                } else if is_ptt {
+                                    ("sending".into(), String::new())
+                                } else {
+                                    ("queued".into(), String::new())
+                                };
+                                Some(ChatTxStatus::Stream {
+                                    epoch: cur_epoch,
+                                    end_offset: end,
+                                    state: st_s,
+                                    reason: rsn,
+                                })
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(updated) = next {
+                        m.tx_status = Some(updated);
+                    }
+                }
                 self.link_status = Some(*st);
             }
             ServerEvent::State { state, peer } => {
                 let p = peer.clone().unwrap_or_else(|| "none".into());
                 self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
+                if state != "CONNECTED" && state != "CONNECTING" {
+                    self.stream1_queued_bytes = 0;
+                    for m in &mut self.chat {
+                        if matches!(m.tx_status, Some(ChatTxStatus::Stream { .. })) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "canceled".into(),
+                                reason: "session ended before ACK".into(),
+                            });
+                        }
+                    }
+                } else if state == "CONNECTING" {
+                    self.stream1_queued_bytes = 0;
+                }
                 if self.auto_cq.active && state != "IDLE" {
                     let reason = format!("Link active: {state} ({p})");
                     self.auto_cq.stop(reason.clone());
@@ -701,6 +1012,7 @@ impl AppController {
         let wake_dc = Arc::clone(&self.wake_ui);
         let on_disconnect = Arc::new(move |reason: String| {
             if let Ok(mut s) = st_dc.lock() {
+                s.on_modem_disconnected("modem disconnected", false);
                 s.conn_state = ConnectionState::Error(reason.clone());
                 s.last_notice = Some(reason);
             }
@@ -720,6 +1032,8 @@ impl AppController {
                 *self.conn.lock().unwrap() = Some(Arc::new(c));
                 {
                     let mut st = self.state.lock().unwrap();
+                    st.conn_epoch += 1;
+                    st.stream1_queued_bytes = 0;
                     st.conn_state = ConnectionState::Connected {
                         host,
                         api_port,
@@ -749,6 +1063,7 @@ impl AppController {
             sup.stop();
         }
         if let Ok(mut st) = self.state.lock() {
+            st.on_modem_disconnected("modem stopped", true);
             st.conn_state = ConnectionState::Disconnected;
         }
         (self.wake_ui)();
@@ -826,6 +1141,7 @@ impl AppController {
                         if let Ok(mut s) = st_c.lock() {
                             s.audio_inputs = inputs;
                             s.audio_outputs = outputs;
+                            migrate_saved_audio_devices(&mut s);
                         }
                     }
                     Ok(resp) => {
@@ -863,6 +1179,7 @@ impl AppController {
                     s.serial_ports = ports;
                     s.devices_probing = false;
                     s.device_probe_error = probe_err;
+                    migrate_saved_audio_devices(&mut s);
                 }
             }
             wake();
@@ -888,24 +1205,129 @@ impl AppController {
             return;
         }
         let payload = format!("{trimmed}\n");
-        let mycall = {
+        let chat_id = {
             let mut st = self.state.lock().unwrap();
+            if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
+                st.last_notice = Some(
+                    "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.".into(),
+                );
+                drop(st);
+                (self.wake_ui)();
+                return;
+            }
+            let is_session = st
+                .link_status
+                .as_ref()
+                .map(|s| matches!(s.state.as_str(), "CONNECTED" | "CONNECTING"))
+                .unwrap_or(false);
+            if !is_session {
+                st.last_notice = Some(
+                    "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)."
+                        .into(),
+                );
+                drop(st);
+                (self.wake_ui)();
+                return;
+            }
             let mc = st
                 .link_status
                 .as_ref()
                 .map(|s| s.callsign.clone())
                 .unwrap_or_else(|| st.config.callsign.clone());
-            st.push_chat(mc.clone(), trimmed.to_owned(), true, false);
-            mc
+            let base = st
+                .link_status
+                .as_ref()
+                .map(|ls| {
+                    ls.stream_tx_acked.get("1").copied().unwrap_or(0)
+                        + ls.stream_tx_unacked.get("1").copied().unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let end_offset = st.stream1_queued_bytes.max(base) + payload.len() as u64;
+            st.stream1_queued_bytes = end_offset;
+            let (init_state, init_reason) = st
+                .link_status
+                .as_ref()
+                .map(|ls| {
+                    if ls.tx_hold {
+                        ("waiting".into(), "TX Hold".into())
+                    } else if ls.channel_busy && !ls.ignore_busy {
+                        ("waiting".into(), "channel busy".into())
+                    } else {
+                        ("queued".into(), String::new())
+                    }
+                })
+                .unwrap_or_else(|| ("queued".into(), String::new()));
+            let epoch = st.conn_epoch;
+            st.push_chat_with_status(
+                mc,
+                trimmed.to_owned(),
+                true,
+                false,
+                Some(ChatTxStatus::Stream {
+                    epoch,
+                    end_offset,
+                    state: init_state,
+                    reason: init_reason,
+                }),
+            )
         };
-        let _ = mycall;
         (self.wake_ui)();
-        self.send_cmd_async(ControlCmd::StreamData {
+        let cmd = ControlCmd::StreamData {
             stream_id: StreamId::Chat as u8,
             data_b64: B64.encode(payload.as_bytes()),
             fin: false,
             urgent: Some(true),
             compressible: Some(true),
+        };
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    if let Some(m) = s.chat_mut_by_id(chat_id) {
+                        m.tx_status = Some(ChatTxStatus::Terminal {
+                            seq: None,
+                            state: "failed".into(),
+                            reason: "modem offline".into(),
+                        });
+                    }
+                    s.last_notice = Some("Modem is offline — message not sent.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) if !resp.ok => {
+                    let err = resp.error.unwrap_or_else(|| "Daemon rejected command".into());
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "failed".into(),
+                                reason: err.clone(),
+                            });
+                        }
+                        s.last_notice = Some(err);
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    let err = e.to_string();
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "failed".into(),
+                                reason: err.clone(),
+                            });
+                        }
+                        s.last_notice = Some(err);
+                    }
+                    wake();
+                }
+                Ok(_) => {}
+            }
         });
     }
 
@@ -914,14 +1336,23 @@ impl AppController {
         if trimmed.is_empty() {
             return;
         }
-        {
+        let dst_norm = dst.trim().to_ascii_uppercase();
+        let (chat_id, submit_epoch) = {
             let mut st = self.state.lock().unwrap();
             let mc = st.config.callsign.clone();
-            st.push_chat(format!("{mc} -> {dst}"), trimmed.to_owned(), true, false);
-        }
+            let epoch = st.conn_epoch;
+            let id = st.push_chat_with_status(
+                format!("{mc} -> {dst_norm}"),
+                trimmed.to_owned(),
+                true,
+                false,
+                Some(ChatTxStatus::Submitting { epoch }),
+            );
+            (id, epoch)
+        };
         (self.wake_ui)();
-        self.send_cmd_async(ControlCmd::DgramTx {
-            dst: dst.trim().to_ascii_uppercase(),
+        let cmd = ControlCmd::DgramTx {
+            dst: dst_norm,
             data_b64: B64.encode(trimmed.as_bytes()),
             gear,
             stream_id,
@@ -930,6 +1361,83 @@ impl AppController {
             ack_req: false,
             carrier_hz,
             backoff_ms: 0.0,
+        };
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    if let Some(m) = s.chat_mut_by_id(chat_id) {
+                        m.tx_status = Some(ChatTxStatus::Terminal {
+                            seq: None,
+                            state: "failed".into(),
+                            reason: "modem offline".into(),
+                        });
+                    }
+                    s.last_notice = Some("Modem is offline — message not sent.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).map(|v| v as u16);
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            if let Some(seq) = seq {
+                                let cur_epoch = s.conn_epoch;
+                                if let Some(m) = s.chat_mut_by_id(chat_id) {
+                                    m.tx_seq = Some(seq);
+                                    if cur_epoch == submit_epoch {
+                                        m.tx_status = Some(ChatTxStatus::Dgram {
+                                            epoch: submit_epoch,
+                                            seq,
+                                            state: "queued".into(),
+                                            reason: String::new(),
+                                            expires_in_sec: None,
+                                        });
+                                    } else {
+                                        m.tx_status = Some(ChatTxStatus::Terminal {
+                                            seq: Some(seq),
+                                            state: "canceled".into(),
+                                            reason: "modem disconnected".into(),
+                                        });
+                                    }
+                                }
+                                if cur_epoch == submit_epoch {
+                                    s.reconcile_dgram_status_for_msg(chat_id);
+                                }
+                            }
+                        } else {
+                            let err = resp.error.unwrap_or_else(|| "Modem rejected the message".into());
+                            if let Some(m) = s.chat_mut_by_id(chat_id) {
+                                m.tx_seq = seq;
+                                m.tx_status = Some(ChatTxStatus::Terminal {
+                                    seq,
+                                    state: "failed".into(),
+                                    reason: err.clone(),
+                                });
+                            }
+                            s.last_notice = Some(err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err = e.to_string();
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "failed".into(),
+                                reason: err.clone(),
+                            });
+                        }
+                        s.last_notice = Some(err);
+                    }
+                }
+            }
+            wake();
         });
     }
 
@@ -1033,6 +1541,10 @@ impl AppController {
         });
     }
 
+    /// Toggle the operator BUSY override and show what the daemon actually did.
+    ///
+    /// The checkbox reads `link_status.ignore_busy`, so it is updated right away and then
+    /// corrected from the daemon's reply (the daemon also pushes a fresh LINK_STATUS).
     pub fn set_ignore_busy(&self, enabled: bool) {
         let prev = {
             let mut st = self.state.lock().unwrap();
@@ -1101,6 +1613,20 @@ impl AppController {
         });
     }
 
+    pub fn set_tx_hold(&self, enabled: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(ls) = s.link_status.as_mut() {
+                ls.tx_hold = enabled;
+            }
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::SetTxHold { enabled });
+    }
+
+    pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<String>) {
+        self.send_cmd_async(ControlCmd::TxCancel { seq, kind });
+    }
+
     pub fn id_now(&self) {
         self.send_cmd_async(ControlCmd::IdNow { text: String::new() });
     }
@@ -1155,6 +1681,10 @@ impl AppController {
     }
 
     pub fn save_config(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            migrate_saved_audio_devices(&mut st);
+        }
         let res = {
             let st = self.state.lock().unwrap();
             st.config.save_profile(st.profile_name.as_deref())
@@ -1293,7 +1823,9 @@ impl AppController {
                                 .link_status
                                 .as_ref()
                                 .map(|s| {
-                                    (s.channel_busy && !s.ignore_busy)
+                                    s.tx_hold
+                                        || (s.channel_busy && !s.ignore_busy)
+                                        || !s.tx_pending.is_empty()
                                         || s.pending_dgrams > 0
                                         || s.tx_queue_bytes > 0
                                 })
@@ -1611,5 +2143,17 @@ impl AppController {
 impl Drop for AppController {
     fn drop(&mut self) {
         self.stop_or_disconnect();
+    }
+}
+
+/// Replace old numeric `audio_in` / `audio_out` settings with the matching device's
+/// stable `"<name>, <host API>"` id, in memory only; the next save writes it to disk.
+fn migrate_saved_audio_devices(s: &mut AppState) {
+    use crate::audio_select::migrate_audio_setting;
+    if let Some(id) = migrate_audio_setting(&s.config.audio_in, &s.audio_inputs) {
+        s.config.audio_in = id;
+    }
+    if let Some(id) = migrate_audio_setting(&s.config.audio_out, &s.audio_outputs) {
+        s.config.audio_out = id;
     }
 }

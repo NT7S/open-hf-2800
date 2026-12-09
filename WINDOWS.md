@@ -51,7 +51,7 @@ Launch **open-hf-2800** from the Start Menu (or double-click `ohf-gui.exe` in th
 
 ### Step 2 — Selecting RX & TX Audio Devices (Sound Card / USB Codec)
 
-Click **Refresh Devices**, then select your radio's audio input and output from **Pick input...** and **Pick output...** (or type a unique substring of the device name so Windows USB re-indexing won't shift your selection):
+Click **Refresh Devices**, then select your radio's audio input and output from the **RX Audio Input** and **TX Audio Output** drop-down pickers (the closed picker shows the selected device's name and Windows audio API, e.g. `DAX Audio RX 1 (FlexRadio DAX Audio) — MME`, and saves the name, not a number, so USB re-indexing won't shift your selection. A setting saved as a number by an older build is matched to its device and shown as the name, and the next save writes the name):
 
 - **Built-in transceiver USB codecs** *(Icom IC-7300 / IC-705 / IC-7610, Yaesu FT-710 / FT-DX10 / FT-991A, Kenwood TS-590SG, etc.)*
   - Look for entries such as `Microphone (USB Audio CODEC)` for **RX Audio Input** and `Speakers (USB Audio CODEC)` for **TX Audio Output** (or type `USB Audio CODEC`).
@@ -68,7 +68,11 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
 
 #### Option A — Hamlib `rigctld` (Bundled — 250+ Transceivers)
 
-`rigctld.exe` is bundled in the `hamlib\` folder inside your install directory. It provides both PTT keying and live dial-frequency readout, and allows multiple ham apps to share CAT cleanly.
+`rigctld.exe` is bundled in the `hamlib\` folder inside your install directory. It provides both PTT keying and live dial-frequency readout, and allows multiple ham apps to share CAT cleanly. `rigctld` needs your radio's model number and CAT port on its command line; started with no arguments it runs Hamlib's **Dummy** test rig, so don't double-click `rigctld.exe`.
+
+**Easiest: let `ohf-gui` start it.** Select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, then pick a **Radio preset** or enter your rig's Hamlib **Model**, **Rig Path** (`COM3` or `host:port`), and **Baud** (`0` = Hamlib default). The modem starts `rigctld` on `127.0.0.1` at the **Listen Port** (default `4532`), restarts it if it exits, and stops it when the modem stops. If something is already listening on that port (for example a `rigctld` you started), the modem uses it instead of starting a second copy.
+
+**Or run it yourself** (leave **Start rigctld for me** unticked):
 
 1. Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** (or open PowerShell in your portable folder and prefix commands with `.\hamlib\`).
 2. Find your rig's Hamlib model number:
@@ -76,21 +80,26 @@ Click **Refresh Devices**, then select your radio's audio input and output from 
    rigctld -l | findstr /i "7300"
    ```
    *(Replace `7300` with your radio model, such as `FT-710`, `TS-590`, `Flex`, or `K3`.)*
-3. Start `rigctld` for your radio and leave that window open while operating:
-   - **Serial / USB CAT transceiver example** (replace `<MODEL>`, `COM3`, and `19200` with your rig's values):
-     ```cmd
-     rigctld -m <MODEL> -r COM3 -s 19200 -t 4532
-     ```
-     *(Example for an Icom IC-7300 on COM3 at 19200 baud: `rigctld -m 3073 -r COM3 -s 19200 -t 4532`.)*
-   - **Worked example — FlexRadio SmartSDR (DAX + CAT):**
-     In **SmartSDR CAT**, note your slice's TCP CAT port (commonly `60000` or your configured port). Start Hamlib using model `2036` (FlexRadio 6xxx/8xxx SmartSDR):
-     ```cmd
-     rigctld -m 2036 -r 127.0.0.1:60000 -t 4534
-     ```
-     In `ohf-gui`, select **PTT Driver → Hamlib rigctld**, set Host `127.0.0.1` and Port `4534` (or `4532` if you used `-t 4532`), and select your SmartSDR `DAX Audio RX` / `DAX Audio TX` devices in Step 2.
+3. Start `rigctld` for your radio and leave that window open while operating (replace `<MODEL>`, `COM3`, and `19200` with your rig's values):
+   ```cmd
+   rigctld -m <MODEL> -r COM3 -s 19200 -t 4532
+   ```
+   *(Example for an Icom IC-7300 on COM3 at 19200 baud: `rigctld -m 3073 -r COM3 -s 19200 -t 4532`.)*
 4. In `ohf-gui`, choose **Hamlib rigctld** and enter the matching host (`127.0.0.1`) and port (default `4532`).
 
 *(Already running `rigctld` via WSJT-X, JTDX, or another logger? Just point `ohf-gui` to its host and port — no need to start a second copy.)*
+
+After the modem connects it asks `rigctld` which rig it is driving. The top bar shows **CAT disconnected** instead of a stale frequency when the dial can't be read, and warns if `rigctld` is running the Dummy rig (model 1 or 6).
+
+#### FlexRadio SmartSDR quick start (DAX + CAT)
+
+1. In **SmartSDR CAT**, make sure a **TCP** port exists for your slice (commonly `60000`). In **SmartSDR DAX**, enable **DAX RX 1** on the slice and **DAX TX**.
+2. In `ohf-gui` **Setup → Step 2**, click **Refresh Devices**, then pick `DAX Audio RX 1` for **RX Audio Input** and `DAX Audio TX` for **TX Audio Output**. The pickers show the Windows audio API next to each name and save the name, not a number, so the choice survives USB devices coming and going.
+3. In **Step 3**, select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, and pick the **FlexRadio SmartSDR CAT (TCP)** preset (model `2036`, rig path `127.0.0.1:60000`; change the port if your SmartSDR CAT port differs). Leave **Listen Port** at `4532`.
+4. **Save & Start / Restart Modem**. The top bar should show your slice frequency within a second or two of a QSY.
+5. WSJT-X or another program on the same SmartSDR CAT port can collide with `rigctld`. Close it, give it its own SmartSDR CAT port, or point it at `rigctld` on `127.0.0.1:4532` as **Hamlib NET rigctl**.
+
+*Fallback:* the install folder also has `start-rigctld-flex.bat`, which runs `hamlib\rigctld.exe -m 2036 -r 127.0.0.1:60000 -t 4532 -T 127.0.0.1` in a window. Use it with **Start rigctld for me** unticked and port `4532`.
 
 #### Option B — FLRIG (XML-RPC)
 - Start **flrig** as usual (default XML-RPC port `12345`).
@@ -158,6 +167,54 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ---
 
+## 6a. Pending TX, TX Hold, and BUSY Sensitivity
+
+**Pending TX / Sent TX.** Chat & Files and Rapid QSO both show a *Pending TX* queue and a *Sent TX* log under the
+conversation. Every outgoing datagram or beacon carries its own status, with the time of each change:
+
+| Status | Meaning |
+|---|---|
+| ⏳ Queued | Accepted by the modem, waiting for its turn (channel clear). |
+| ⏸ Waiting | Held by channel BUSY or by TX Hold. With an auto-expire set it shows a countdown; otherwise it reads "Waiting for clear channel (no expiry)" with the time waited so far. |
+| 📡 Sending | The radio is keyed and this item is on the air. |
+| ✔ Sent | Transmission finished. Nothing is shown as sent before it went out. |
+| ⌛ Expired | Dropped because it stayed held longer than your Auto-expire setting. Only happens if you set one. |
+| ✖ Canceled | You canceled it (row **Cancel** or **Cancel All**), stopped the modem, or changed frequency, mode or the BUSY override while it was held. |
+| ⚠ Failed | The modem tried to send it and the transmit path returned an error. |
+
+Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)]`.
+
+- **Auto-expire pending TX (seconds)** (Setup, default blank = never expire; `tx_expire_sec` in `client.toml`).
+  By default a waiting message keeps waiting while the channel is BUSY (or TX Hold is on) and goes out once the
+  channel clears, even minutes later. That suits long transmissions. If you would rather have stale messages
+  dropped, type a number of seconds (for example `120`). A message held that long is dropped with the notice
+  "TX canceled: channel stayed busy 120 s", and the Pending TX list shows a countdown. Blank or `0` means never
+  expire; text and negative numbers are rejected. The setting applies after **Save & Start / Restart Modem**, and the
+  session log (`tx_item`, `tx_busy_hold` and `startup` events) records the value in use (`expire_sec` is `null` for
+  never). Because nothing times out by default, use **Cancel**, **Cancel All** or **TX Hold** to get rid of a message
+  you no longer want sent.
+  *Upgrading from fix3/fix4:* those builds had a fixed 30 s "Held TX Expiry" stored as `busy_hold_timeout_sec`.
+  That key is ignored now. Messages never expire unless you set Auto-expire.
+- With or without an auto-expire, a held item is also canceled if the dial moves 100 Hz or more, the wide/narrow mode changes, or you turn the
+  BUSY override from ON to OFF while it waits.
+- **Stop Modem** clears the queue. A restart starts with an empty queue.
+
+**TX Hold (top bar).** "TX Hold" is the operator pause for all transmissions.
+- While it is ON, the top bar shows the **TX HOLD** pill, nothing keys, and queued items stay pending. Any auto-expire
+  countdown keeps running.
+- Switching it ON during a transmission stops the burst and drops PTT right away.
+- Switching it OFF lets pending items transmit, as long as they have not expired (if you set an auto-expire) and the channel is clear.
+- Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
+
+**BUSY Sensitivity** (Setup).
+- **Normal** (default) uses the upstream thresholds.
+- **Low** raises the BUSY wideband/tonal/peak thresholds by 3 dB and requires 7 of 9 hops. In synthetic tests this
+  stopped slow band-noise swells of about ±4 to ±6 dB from holding TX, and a CW tone 6 dB over the floor still read
+  busy. Slow swells of about ±8 dB can still trip it.
+- **Extra offset (dB)** is an advanced setting added on top of the preset.
+- The session log records which detector branch tripped (wideband, tonal or peak) and by how much, in the
+  `tx_busy_hold` and `busy_snapshot` events.
+
 ## 7. Uninstall
 
 - **Installed via Setup `.exe`:** Open **Windows Settings → Apps → Installed apps**, search for **open-hf-2800**, and click **Uninstall** (or use **Start Menu → open-hf-2800 → Uninstall open-hf-2800**).
@@ -174,13 +231,13 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 - **RX audio is silent even though the right device is selected:**
   - Open **Windows Settings → Privacy & security → Microphone** and verify both **Microphone access** and **Let desktop apps access your microphone** are turned **On**. Windows treats radio USB audio inputs as microphones and silently mutes them if this is off.
 - **Audio stops working after plugging/unplugging USB devices:**
-  - Numeric PortAudio device indices can shift when USB hardware changes. Instead of a number like `6`, enter a unique substring of the device name (for example `USB Audio CODEC` or `DAX Audio RX 1`) in the Setup tab.
+  - Numeric PortAudio device indices can shift when USB hardware changes. The Setup tab pickers show and save the device name and Windows audio API instead; an older numeric setting is converted to the name automatically. If a saved device is missing, the picker shows it marked `(not found)`.
 - **`Access Denied` on `COMx`:**
   - Only one Windows application can open a serial COM port at a time. Close any other program using that port, or use **FLRIG** or **Hamlib `rigctld`** so multiple programs can share CAT/PTT.
 - **SmartScreen or antivirus blocks `ohf-daemon.exe` or `ohf-gui.exe`:**
   - Unsigned PyInstaller bundles can occasionally trigger heuristic warnings. Confirm the file's SHA-256 matches `SHA256SUMS-windows-x64.txt` from the GitHub Release; if needed, add an exclusion for `%LOCALAPPDATA%\Programs\open-hf-2800` in Windows Security.
 - **`ohf-daemon.exe` is still in Task Manager after the window closes:**
-  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. `ohf-gui` does not start `rigctld`; a Hamlib window you opened yourself keeps running until you close it.
+  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. A `rigctld` started by **Start rigctld for me** stops with the modem; a Hamlib window you opened yourself (or `start-rigctld-flex.bat`) keeps running until you close it.
 - **Testing audio devices or Hamlib from the command line:**
   - Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** and run:
     ```cmd

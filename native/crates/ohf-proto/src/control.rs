@@ -91,6 +91,15 @@ pub enum ControlCmd {
     SetIgnoreBusy {
         enabled: bool,
     },
+    SetTxHold {
+        enabled: bool,
+    },
+    TxCancel {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
     GetHeard {
         #[serde(skip_serializing_if = "Option::is_none")]
         max_age_sec: Option<f64>,
@@ -248,6 +257,42 @@ pub struct TxCheckStatus {
     pub hint: Option<String>,
 }
 
+/// One queued or waiting transmission (datagram or beacon).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TxQueueItem {
+    pub kind: String,
+    pub seq: u16,
+    pub gear: String,
+    pub bytes: u64,
+    /// `queued` or `waiting`.
+    pub state: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub held_sec: f64,
+    #[serde(default)]
+    pub expires_in_sec: Option<f64>,
+}
+
+/// A per-item TX state change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TxHistoryItem {
+    pub utc: String,
+    /// `queued`, `waiting`, `sending`, `sent`, `expired`, `canceled`, `failed`.
+    pub state: String,
+    #[serde(alias = "item_kind")]
+    pub kind: String,
+    pub seq: u16,
+    pub gear: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub held_sec: f64,
+    #[serde(default)]
+    pub dur_sec: Option<f64>,
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Snapshot of `OpenHFLinkEngine.get_status()` (exact parity with Phase 3 Python daemon).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkStatus {
@@ -268,6 +313,35 @@ pub struct LinkStatus {
     pub narrow_slots_hz: Vec<f32>,
     pub monitor_dgrams: bool,
     pub dial_freq_hz: Option<f64>,
+    /// `Some(false)` when the PTT driver has CAT but the last reads failed (rigctld gone, etc.).
+    /// `None` for drivers without CAT (VOX, RTS/DTR) and for older daemons.
+    #[serde(default)]
+    pub cat_live: Option<bool>,
+    /// Hamlib model number reported by rigctld (`1`/`6` are Hamlib's Dummy rigs).
+    #[serde(default)]
+    pub cat_rig_model: Option<i64>,
+    #[serde(default)]
+    pub cat_rig_name: Option<String>,
+    /// Listen-before-talk is holding queued transmissions because the channel is busy.
+    #[serde(default)]
+    pub tx_waiting_busy: bool,
+    /// What is waiting, e.g. `DGRAM/CHAT seq=41529 gear=G4`.
+    #[serde(default)]
+    pub tx_waiting_desc: Option<String>,
+    #[serde(default)]
+    pub tx_waiting_sec: Option<f64>,
+    /// Operator TX Hold (pause queue): while true nothing keys.
+    #[serde(default)]
+    pub tx_hold: bool,
+    /// Auto-expire for a transmission held by BUSY / TX Hold, in seconds. `None` = never expires (the default).
+    #[serde(default)]
+    pub tx_expire_sec: Option<f64>,
+    /// Queued / waiting transmissions.
+    #[serde(default)]
+    pub tx_pending: Vec<TxQueueItem>,
+    /// Recent per-item TX state changes (sent, expired, canceled, failed, ...).
+    #[serde(default)]
+    pub tx_history: Vec<TxHistoryItem>,
     pub rx_snr_db: Option<f32>,
     pub rx_evm_db: Option<f32>,
     pub tx_check: TxCheckStatus,
@@ -312,11 +386,19 @@ pub struct LinkStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
+    /// Value to store in `audio_in` / `audio_out`. Newer daemons send the stable
+    /// `"<name>, <host API>"` form; older ones send the PortAudio index.
     pub id: String,
     pub name: String,
     pub is_default: bool,
     #[serde(default)]
     pub sample_rates: Vec<u32>,
+    /// PortAudio host API (`MME`, `Windows WASAPI`, ...), when the daemon reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostapi: Option<String>,
+    /// Current PortAudio index (informational only; it changes when devices change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

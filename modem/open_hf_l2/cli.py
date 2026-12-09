@@ -21,6 +21,7 @@ from typing import Any
 from open_hf_bench.framing import BeaconCaps, GEAR_ID_TO_IDX
 
 from .api_server import L2ApiClient, L2ApiServer
+from .audio_devices import stable_audio_ids as stable_audio_ids
 from .file_transfer import (
     AutoFileReceiver,
     FILE_STREAM_ID,
@@ -93,6 +94,7 @@ def _parse_audio_dev(val: str | None) -> int | str | None:
         return val
 
 
+
 def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     if args.ptt == "civ":
         return CivPtt(args.civ_port, baud=args.civ_baud, rig_addr=int(args.civ_addr, 0))
@@ -147,6 +149,15 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--rigctld-host", default="127.0.0.1", help="Hamlib rigctld host")
     p.add_argument("--rigctld-port", type=int, default=4532, help="Hamlib rigctld port")
+    p.add_argument(
+        "--rigctld-managed",
+        action="store_true",
+        help="Start and supervise rigctld ourselves on 127.0.0.1:--rigctld-port (needs --rigctld-model)",
+    )
+    p.add_argument("--rigctld-exe", default="", help="rigctld executable (default: bundled hamlib\\rigctld, then PATH)")
+    p.add_argument("--rigctld-model", type=int, default=0, help="Hamlib model for managed rigctld (e.g. 2036 = FlexRadio SmartSDR)")
+    p.add_argument("--rigctld-rig-path", default="", help="Rig path for managed rigctld: COM port, /dev/tty*, or host:port")
+    p.add_argument("--rigctld-serial-speed", type=int, default=0, help="Serial baud for managed rigctld (0 = Hamlib default)")
     p.add_argument("--flrig-host", default="127.0.0.1", help="FLRIG XML-RPC host")
     p.add_argument("--flrig-port", type=int, default=12345, help="FLRIG XML-RPC port")
     p.add_argument("--serial-port", default="/dev/ttyUSB0", help="Serial port for --ptt rts|dtr (e.g. COM4 or /dev/ttyUSB0)")
@@ -206,6 +217,26 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "Listen first! Not allowed with --unattended",
     )
     p.add_argument(
+        "--busy-sensitivity",
+        choices=["normal", "low"],
+        default="normal",
+        help="BUSY detector sensitivity. normal = defaults; low = thresholds +3 dB and 7-of-9 hop persistence",
+    )
+    p.add_argument(
+        "--busy-threshold-offset-db",
+        type=float,
+        default=0.0,
+        help="Advanced: extra dB added to the BUSY wideband/tonal/peak thresholds on top of --busy-sensitivity",
+    )
+    p.add_argument(
+        "--tx-expire-sec",
+        "--busy-hold-timeout",
+        dest="tx_expire_sec",
+        type=float,
+        default=0.0,
+        help="Auto-expire a transmission held by BUSY or TX Hold after this many seconds (default 0 = never expire)",
+    )
+    p.add_argument(
         "--narrow-slots",
         default="",
         help="Enable simultaneous multi-slot 500 Hz RX: 'default' (600,1150,1700,2250 Hz) or comma-separated Hz list",
@@ -261,30 +292,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         return 2
 
     if args.list_devices_json:
-        inputs: list[dict[str, Any]] = []
-        outputs: list[dict[str, Any]] = []
-        ports: list[dict[str, Any]] = []
-        try:
-            import sounddevice as sd
+        from .audio_devices import list_audio_devices
 
-            devs = sd.query_devices()
-            try:
-                def_in, def_out = sd.default.device
-            except Exception:
-                def_in, def_out = (-1, -1)
-            for idx, d in enumerate(devs):
-                entry = {
-                    "id": str(idx),
-                    "name": str(d.get("name", f"dev-{idx}")),
-                    "is_default": False,
-                    "sample_rates": [int(d.get("default_samplerate", 48000))],
-                }
-                if int(d.get("max_input_channels", 0)) > 0:
-                    inputs.append({**entry, "is_default": idx == def_in})
-                if int(d.get("max_output_channels", 0)) > 0:
-                    outputs.append({**entry, "is_default": idx == def_out})
-        except Exception as exc:
-            print(f"[ohf-daemon] Audio device probe failed: {exc}", file=sys.stderr, flush=True)
+        inputs, outputs = list_audio_devices()
+        ports: list[dict[str, Any]] = []
         try:
             from serial.tools import list_ports
 
@@ -304,9 +315,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     if args.list_audio:
         devs = list_sounddevice_devices()
-        print("Available PortAudio devices (use index or unique name substring with --audio-in / --audio-out):")
+        print(
+            "Available PortAudio devices. For --audio-in / --audio-out use the quoted \"name, host API\" "
+            "(stable across restarts), a unique name substring, or the index (can change when USB devices change):"
+        )
         for d in devs:
-            print(f"  [{d['index']:2d}] {d['name']}  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
+            label = f"{d['name']}, {d['hostapi']}" if d.get("hostapi") else d["name"]
+            print(f"  [{d['index']:2d}] \"{label}\"  (in={d['max_in']}, out={d['max_out']}, sr={int(d['default_sr'])} Hz)")
         return 0
 
     if not args.callsign:
@@ -321,39 +336,79 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
     manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
 
-    backend: BaseRigBackend
-    if args.backend == "udp":
-        bh, bp = _parse_host_port(args.udp_bind)
-        ph, pp = _parse_host_port(args.udp_peer)
-        backend = UdpAudioBackend(bh, bp, ph, pp)
-        if manual_freq is not None:
-            backend.set_manual_freq_hz(manual_freq)
-    elif args.backend == "pipewire":
-        if not args.sink or not args.source:
-            raise SystemExit("--sink and --source are required for --backend pipewire")
-        backend = PipeWireCivBackend(
-            args.sink,
-            args.source,
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
+    managed_rigctld = None
+    if args.rigctld_managed and args.ptt == "rigctld":
+        from open_hf_l2.rigctld_manager import ManagedRigctld, find_rigctld
+
+        exe = find_rigctld(args.rigctld_exe)
+        if exe is None:
+            print("[ohf-daemon] --rigctld-managed: rigctld not found (bundled hamlib folder or PATH); not starting it.", flush=True)
+        elif args.rigctld_model <= 0:
+            print("[ohf-daemon] --rigctld-managed needs --rigctld-model; not starting rigctld.", flush=True)
+        else:
+            args.rigctld_host = "127.0.0.1"
+            managed_rigctld = ManagedRigctld(
+                exe,
+                model=args.rigctld_model,
+                rig_path=args.rigctld_rig_path,
+                listen_port=args.rigctld_port,
+                serial_speed=args.rigctld_serial_speed,
+            )
+            if not managed_rigctld.start():
+                print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
+
+    from .rig_io import busy_sensitivity_settings
+
+    busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
+    if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
+        print(
+            f"[ohf-daemon] BUSY sensitivity {args.busy_sensitivity}: thresholds +{busy_sens['offset_db']:.1f} dB, "
+            f"{busy_sens['votes_needed']}-of-{busy_sens['votes_window']} hop persistence",
+            flush=True,
         )
-    else:
-        backend = SoundDeviceBackend(
-            input_device=_parse_audio_dev(args.audio_in),
-            output_device=_parse_audio_dev(args.audio_out),
-            ptt=_build_ptt(args),
-            ptt_lead_ms=args.ptt_lead_ms,
-            ptt_tail_ms=args.ptt_tail_ms,
-            tx_gain=args.tx_gain,
-            tx_timeout_sec=args.tx_timeout,
-            narrow_slots_hz=narrow_slots,
-            manual_freq_hz=manual_freq,
-        )
+
+    backend: BaseRigBackend | None = None
+    try:
+        if args.backend == "udp":
+            bh, bp = _parse_host_port(args.udp_bind)
+            ph, pp = _parse_host_port(args.udp_peer)
+            backend = UdpAudioBackend(bh, bp, ph, pp)
+            if manual_freq is not None:
+                backend.set_manual_freq_hz(manual_freq)
+        elif args.backend == "pipewire":
+            if not args.sink or not args.source:
+                raise SystemExit("--sink and --source are required for --backend pipewire")
+            backend = PipeWireCivBackend(
+                args.sink,
+                args.source,
+                ptt=_build_ptt(args),
+                ptt_lead_ms=args.ptt_lead_ms,
+                ptt_tail_ms=args.ptt_tail_ms,
+                tx_gain=args.tx_gain,
+                tx_timeout_sec=args.tx_timeout,
+                narrow_slots_hz=narrow_slots,
+                manual_freq_hz=manual_freq,
+                busy_sensitivity=busy_sens,
+            )
+        else:
+            backend = SoundDeviceBackend(
+                input_device=_parse_audio_dev(args.audio_in),
+                output_device=_parse_audio_dev(args.audio_out),
+                ptt=_build_ptt(args),
+                ptt_lead_ms=args.ptt_lead_ms,
+                ptt_tail_ms=args.ptt_tail_ms,
+                tx_gain=args.tx_gain,
+                tx_timeout_sec=args.tx_timeout,
+                narrow_slots_hz=narrow_slots,
+                manual_freq_hz=manual_freq,
+                busy_sensitivity=busy_sens,
+            )
+    except BaseException:
+        if backend is not None:
+            backend.close()
+        if managed_rigctld is not None:
+            managed_rigctld.stop()
+        raise
 
     if args.calibrate_tx:
         try:
@@ -394,6 +449,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             return 0
         finally:
             backend.close()
+            if managed_rigctld is not None:
+                managed_rigctld.stop()
 
     log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
     logger: FieldTrialLogger | None = (
@@ -414,6 +471,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ack_timeout=args.ack_timeout,
             tx_timeout=args.tx_timeout,
             save_failed_wavs=args.save_failed_wavs,
+            tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
         )
         if isinstance(backend, SoundDeviceBackend):
             backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
@@ -457,6 +515,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         monitor_dgrams=args.monitor,
         ignore_busy=args.ignore_busy,
         auto_ack_anycast_dgrams=args.auto_ack_anycast,
+        tx_expire_sec=args.tx_expire_sec,
     )
     if args.ignore_busy:
         print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
@@ -656,6 +715,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             telemetry.stop()
         api.stop()
         backend.close()
+        if managed_rigctld is not None:
+            managed_rigctld.stop()
         if logger is not None:
             logger.log_event("shutdown", status=engine.get_status())
             logger.close()

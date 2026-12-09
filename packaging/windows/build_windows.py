@@ -13,6 +13,7 @@ import sys
 import urllib.request
 import zipfile
 
+from build_portaudio import build_info_text, build_portaudio, replace_bundled_dll
 from stage_licenses import stage_all_licenses
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -240,6 +241,11 @@ def main(argv: list[str] | None = None) -> int:
 
     gui_exe = build_gui(crt_static=not args.no_crt_static)
     daemon_dir = build_daemon(work_dir, out_root)
+    # Replace python-sounddevice's stock PortAudio 19.7.0 DLL, which can crash
+    # with 0xC0000374 in Pa_Initialize() on machines with FlexRadio DAX and
+    # similar kernel-streaming drivers (PortAudio issue #1176).
+    portaudio_dll = build_portaudio(work_dir, cache_dir)
+    replace_bundled_dll(daemon_dir, portaudio_dll)
     hamlib_zip = download_hamlib(cache_dir)
 
     # Stage standalone app directory
@@ -250,7 +256,11 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
     shutil.copy2(PACKAGING_DIR / "THIRD_PARTY_NOTICES.txt", stage_dir / "THIRD_PARTY_NOTICES.txt")
     shutil.copy2(REPO_ROOT / "WINDOWS.md", stage_dir / "WINDOWS.md")
+    shutil.copy2(PACKAGING_DIR / "start-rigctld-flex.bat", stage_dir / "start-rigctld-flex.bat")
     stage_all_licenses(stage_dir)
+    (stage_dir / "licenses" / "portaudio" / "BUILD-INFO.txt").write_text(
+        build_info_text(portaudio_dll), encoding="utf-8"
+    )
 
     bundle_stem = f"open-hf-2800-{version}-windows-x64"
     portable_zip = release_dir / f"{bundle_stem}-portable.zip"

@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import select
 import socket
 import struct
@@ -85,6 +86,9 @@ class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
     _manual_freq_hz: float | None = None
+    _tx_inhibited_flag: bool = False
+    _tx_stopped: bool = False
+    _last_tx_aborted: bool = False
     on_audio_tap: Callable[[np.ndarray, bool], None] | None = None
 
     def is_tx_active(self) -> bool:
@@ -95,6 +99,24 @@ class BaseRigBackend:
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
+
+    def set_tx_inhibit(self, enabled: bool) -> None:
+        """Inhibit any new PTT key-up while operator TX Hold is engaged."""
+        self._tx_inhibited_flag = bool(enabled)
+
+    def was_tx_aborted(self) -> bool:
+        """True if the most recent `transmit()` was inhibited or aborted before completion."""
+        return bool(self._last_tx_aborted)
+
+    def stop_tx(self) -> None:
+        """Modem stop/shutdown: inhibit any later key-up and abort a burst in progress."""
+        self._tx_stopped = True
+        self.abort_tx()
+
+    def abort_tx(self) -> None:
+        """Stop a burst in progress and drop PTT as soon as the backend allows (operator TX Hold)."""
+        self._last_tx_aborted = True
+        return None
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         raise NotImplementedError
@@ -126,6 +148,10 @@ class BaseRigBackend:
         """Return transceiver dial frequency in Hz (from CAT if available, else manual fallback)."""
         return self._manual_freq_hz
 
+    def cat_status(self) -> dict[str, Any]:
+        """CAT health for LINK_STATUS: `cat_live` is None when the PTT driver has no CAT."""
+        return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
+
     def get_narrow_slots_hz(self) -> list[float]:
         """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
         return []
@@ -141,6 +167,61 @@ class BaseRigBackend:
 # ---------------------------------------------------------------------------
 # Mode-Independent HF Channel-Busy Detector (CW / FT8 / SSB / Wideband LBT)
 # ---------------------------------------------------------------------------
+
+
+class _StatBaseline:
+    """Rolling noise baseline for one detector statistic (the tonal or the peak excess, in dB).
+
+    On a quiet channel these statistics are maxima over ~30 sub-bands, so their level and spread depend on
+    the receiver audio: FFT size, averaging, and how "lumpy" the noise is (a Flex DAX floor on a dummy load
+    tripped the old fixed +9 / +8 dB thresholds most of the time; white noise sits near +6 / +2 dB).
+
+    The baseline is `p50 + k * (p50 - p10)`: only the lower half of the distribution sets the spread, so
+    traffic present less than about half the window (default 240 s) cannot drag it up. `k` is calibrated
+    on white and lumpy Gaussian noise at FFT sizes 1024-4096 so the baseline lands at or above the
+    per-hop 99th percentile (tonal, k = 2.6) or 99.9th percentile (peak, k = 4.3, the 0.2 s mean is
+    strongly correlated hop to hop, so one exceedance tends to last the 5-of-7 vote).
+    """
+
+    def __init__(self, maxlen: int, min_samples: int, k_spread: float) -> None:
+        self._ring = np.zeros(max(16, int(maxlen)), dtype=np.float32)
+        self._n = 0
+        self._pos = 0
+        self.min_samples = max(8, int(min_samples))
+        self.k_spread = float(k_spread)
+        self.baseline_db: float | None = None
+        self.p50_db: float | None = None
+        self.spread_db: float | None = None
+
+    @property
+    def count(self) -> int:
+        return self._n
+
+    def add(self, v: float) -> None:
+        if not math.isfinite(v):
+            return
+        self._ring[self._pos] = v
+        self._pos = (self._pos + 1) % len(self._ring)
+        if self._n < len(self._ring):
+            self._n += 1
+
+    def recompute(self) -> float | None:
+        if self._n < self.min_samples:
+            self.baseline_db = None
+            return None
+        p10, p50 = (float(v) for v in np.percentile(self._ring[: self._n], [10.0, 50.0]))
+        spread = max(p50 - p10, 0.05)
+        self.baseline_db = p50 + self.k_spread * spread
+        self.p50_db = p50
+        self.spread_db = spread
+        return self.baseline_db
+
+    def reset(self) -> None:
+        self._n = 0
+        self._pos = 0
+        self.baseline_db = None
+        self.p50_db = None
+        self.spread_db = None
 
 
 class ChannelBusyDetector:
@@ -163,6 +244,13 @@ class ChannelBusyDetector:
          after strong bursts or falling edges so slow AGC (1–2 s release) never jams BUSY.
       5. 5-of-7 hop persistence rejects <20 ms QRN impulses, 0.5 s hang bridges CW/SSB gaps, and
          `clear_busy_hang()` releases immediately after a decoded frame from the active session peer.
+      6. Adaptive tonal / peak thresholds (fix6): on plain receiver noise the tonal and peak statistics are
+         maxima over many sub-bands and naturally sit near the old fixed +9 / +8 dB thresholds on some rigs
+         (Flex DAX on a dummy load read BUSY forever). Each statistic's noise distribution is learned over a
+         240 s window from hops whose in-band power is within 3 dB of the floor, fitted robustly (see
+         `_StatBaseline`), and the threshold becomes `learned baseline + adapt_margin_db + sensitivity offset`,
+         clamped to [min, max]. The max clamp means a signal that clears it always trips BUSY, however the
+         baseline was learned. Until `adapt_min_sec` of quiet hops is learned, the fixed thresholds apply.
     """
 
     def __init__(
@@ -183,8 +271,24 @@ class ChannelBusyDetector:
         stopband_db: float = 25.0,
         background_sec: float = 240.0,
         agc_settle_sec: float = 2.50,
+        threshold_offset_db: float = 0.0,
+        votes_needed: int = 5,
+        votes_window: int = 7,
+        adaptive: bool = True,
+        adapt_margin_db: float = 0.5,
+        adapt_min_sec: float = 8.0,
+        adapt_window_sec: float = 240.0,
+        tonal_k_spread: float = 2.6,
+        peak_k_spread: float = 4.3,
+        tonal_min_db: float = 6.0,
+        tonal_max_db: float = 13.0,
+        peak_min_db: float = 4.0,
+        peak_max_db: float = 12.0,
     ) -> None:
         self.fs_audio = float(fs_audio)
+        self.votes_window = max(1, int(votes_window))
+        self.votes_needed = max(1, min(int(votes_needed), self.votes_window))
+        self.threshold_offset_db = float(threshold_offset_db)
         self.n_fft = int(n_fft)
         self.hop = max(256, self.n_fft // 2)
         self.hop_sec = self.hop / self.fs_audio
@@ -192,6 +296,20 @@ class ChannelBusyDetector:
         self.tonal_thresh_db = float(tonal_thresh_db)
         self.startup_tonal_thresh_db = float(startup_tonal_thresh_db)
         self.peak_thresh_db = float(peak_thresh_db)
+        if self.threshold_offset_db:
+            self.wideband_thresh_db += self.threshold_offset_db
+            self.tonal_thresh_db += self.threshold_offset_db
+            self.peak_thresh_db += self.threshold_offset_db
+            self.startup_tonal_thresh_db += self.threshold_offset_db
+        # Fixed (configured + offset) thresholds; used until the adaptive baselines have learned enough.
+        self.tonal_base_db = self.tonal_thresh_db
+        self.peak_base_db = self.peak_thresh_db
+        self.adaptive = bool(adaptive)
+        self.adapt_margin_db = float(adapt_margin_db)
+        self.tonal_min_db = float(tonal_min_db) + self.threshold_offset_db
+        self.tonal_max_db = float(tonal_max_db) + self.threshold_offset_db
+        self.peak_min_db = float(peak_min_db) + self.threshold_offset_db
+        self.peak_max_db = float(peak_max_db) + self.threshold_offset_db
         self.min_signal_db = float(min_signal_db)
         self.hang_sec = float(hang_sec)
         self.stopband_db = float(stopband_db)
@@ -200,6 +318,11 @@ class ChannelBusyDetector:
         self.max_floor_hops = max(64, int(round(floor_window_sec / self.hop_sec)))
         self.birdie_hops = max(20, int(round(birdie_adapt_sec / self.hop_sec)))
         self.agc_settle_sec = float(agc_settle_sec)
+        _adapt_min = max(16, int(round(adapt_min_sec / self.hop_sec)))
+        _adapt_len = max(_adapt_min, int(round(adapt_window_sec / self.hop_sec)))
+        self._tonal_stat = _StatBaseline(_adapt_len, _adapt_min, tonal_k_spread)
+        self._peak_stat = _StatBaseline(_adapt_len, _adapt_min, peak_k_spread)
+        self.adapt_ready = False
 
         self._window = np.hanning(self.n_fft).astype(np.float64)
         self._win_norm = float(np.sum(self._window ** 2)) * float(self.n_fft)
@@ -238,7 +361,10 @@ class ChannelBusyDetector:
         self._last_busy_sec: float = -1e9
         self._busy: bool = False
         self.last_total_db: float = -120.0
+        self.last_branch: str = ""
+        self.last_branch_margins: dict[str, float] = {}
         self.last_tonal_db: float = 0.0
+        self.last_peak_db: float = 0.0
 
     @property
     def is_busy(self) -> bool:
@@ -288,6 +414,47 @@ class ChannelBusyDetector:
         self._shape_acc_n = 0
         self._shape_hist.clear()
         self._background_db.fill(0.0)
+        self._tonal_stat.reset()
+        self._peak_stat.reset()
+        self.tonal_thresh_db = self.tonal_base_db
+        self.peak_thresh_db = self.peak_base_db
+        self.adapt_ready = False
+
+    def _update_adaptive_thresholds(self) -> None:
+        """Move the tonal / peak thresholds to the learned noise baselines (clamped), or back to fixed."""
+        if not self.adaptive:
+            return
+        tb = self._tonal_stat.recompute()
+        pb = self._peak_stat.recompute()
+        if tb is None or pb is None:
+            self.adapt_ready = False
+            self.tonal_thresh_db = self.tonal_base_db
+            self.peak_thresh_db = self.peak_base_db
+            return
+        self.adapt_ready = True
+        off = self.threshold_offset_db + self.adapt_margin_db
+        self.tonal_thresh_db = float(min(max(tb + off, self.tonal_min_db), self.tonal_max_db))
+        self.peak_thresh_db = float(min(max(pb + off, self.peak_min_db), self.peak_max_db))
+
+    def adaptive_levels(self) -> dict[str, Any]:
+        """Learned baselines behind the current tonal / peak thresholds (for logs)."""
+
+        def r(v: float | None) -> float | None:
+            return None if v is None else round(float(v), 1)
+
+        return {
+            "adaptive": bool(self.adaptive),
+            "adapt_ready": bool(self.adapt_ready),
+            "tonal_db": r(self.last_tonal_db),
+            "peak_stat_db": r(self.last_peak_db),
+            "tonal_learned_db": r(self._tonal_stat.baseline_db),
+            "tonal_noise_p50_db": r(self._tonal_stat.p50_db),
+            "peak_learned_db": r(self._peak_stat.baseline_db),
+            "peak_noise_p50_db": r(self._peak_stat.p50_db),
+            "tonal_base_db": r(self.tonal_base_db),
+            "peak_base_db": r(self.peak_base_db),
+            "learned_hops": int(min(self._tonal_stat.count, self._peak_stat.count)),
+        }
 
     def push(self, chunk: np.ndarray) -> bool:
         """Feed 48 kHz mono float64 samples; returns current channel-busy state."""
@@ -357,7 +524,7 @@ class ChannelBusyDetector:
             self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
             self._prev_raw_total_db = None
             self._votes.append(False)
-            if len(self._votes) > 7:
+            if len(self._votes) > self.votes_window:
                 self._votes.pop(0)
             if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
                 self._busy = False
@@ -415,6 +582,7 @@ class ChannelBusyDetector:
             # (500 Hz filter has >=6 flat passband subbands so peak - 5th stays <5 dB; CW/FT8 jumps >10 dB!)
             sorted_sub = np.sort(sub_db)
             tonal_db = float(sorted_sub[-1] - sorted_sub[max(0, len(sorted_sub) - 5)])
+            peak_db = 0.0
             tonal_busy = tonal_db >= self.startup_tonal_thresh_db
             wide_busy = False
         else:
@@ -430,7 +598,17 @@ class ChannelBusyDetector:
             self._recent_pwr.append(sub_pwr)
             if len(self._recent_pwr) > 8:
                 self._recent_pwr.pop(0)
-            avg_db = 10.0 * np.log10(np.mean(self._recent_pwr, axis=0) + 1e-18)  # ~0.2 s mean, steadier than one frame
+            recent = np.asarray(self._recent_pwr)
+            if self.adaptive and len(recent) >= 4:
+                # Leave short impulses (QRN crashes) out of the 0.2 s mean: a frame 6 dB above the median of
+                # its neighbours would otherwise leave a lumpy residue the lower adaptive peak threshold can see.
+                # Steady signals (and keyed ones that are on most of the window) are unaffected; the tonal and
+                # wideband branches still see every frame.
+                tots = recent.sum(axis=1)
+                keep = tots <= 4.0 * float(np.median(tots))
+                if np.any(keep):
+                    recent = recent[keep]
+            avg_db = 10.0 * np.log10(np.mean(recent, axis=0) + 1e-18)  # ~0.2 s mean, steadier than one frame
             shape_db = avg_db - float(np.median(avg_db[non_birdie_active]))
             peak_db = float(np.max((shape_db - self._background_db)[non_birdie_active]))
             self._update_background(shape_db)
@@ -453,9 +631,43 @@ class ChannelBusyDetector:
             if eff_total_db >= (eff_floor_db + 8.0):
                 self._was_strong_until = max(self._was_strong_until, now_s + self.agc_settle_sec)
             agc_ducked = (now_s < self._was_strong_until) and (eff_total_db < (eff_floor_db + 1.0))
+            # Learn the noise distribution of the tonal / peak statistics from hops near the floor.
+            # Hops that trip tonal/peak are included on purpose: the learned baseline is robust to traffic,
+            # and excluding them would freeze a too-low threshold forever on a lumpy noise floor.
+            if (
+                self.adaptive
+                and not wide_busy
+                and not agc_ducked
+                and now_s >= self._agc_settle_until
+                and eff_total_db < (eff_floor_db + 3.0)
+            ):
+                self._tonal_stat.add(tonal_db)
+                self._peak_stat.add(peak_db)
+            if self.adaptive and (self._hop_count % 12 == 0 or not self.adapt_ready):
+                self._update_adaptive_thresholds()
 
         self.last_tonal_db = tonal_db
+        self.last_peak_db = peak_db
         frame_busy = bool(tonal_busy or wide_busy)
+        # Which branch says busy this hop, and by how many dB over its threshold (for logs).
+        branches: list[str] = []
+        margins: dict[str, float] = {}
+        if self._sub_floor_db is None:
+            if tonal_busy:
+                branches.append("startup_tonal")
+                margins["startup_tonal"] = tonal_db - self.startup_tonal_thresh_db
+        else:
+            if wide_busy:
+                branches.append("wideband")
+                margins["wideband"] = eff_total_db - (eff_floor_db + self.wideband_thresh_db)
+            if tonal_db >= self.tonal_thresh_db:
+                branches.append("tonal")
+                margins["tonal"] = tonal_db - self.tonal_thresh_db
+            if peak_db >= self.peak_thresh_db:
+                branches.append("peak")
+                margins["peak"] = peak_db - self.peak_thresh_db
+        self.last_branch = "+".join(branches)
+        self.last_branch_margins = {k: round(float(v), 1) for k, v in margins.items()}
 
         # 4. Update 35 s rolling per-subband floor history (skip post-TX/post-burst AGC ducking!)
         if self._sub_floor_db is None:
@@ -472,10 +684,10 @@ class ChannelBusyDetector:
 
         # 5. Multi-hop persistence (5-of-7 ≈ 107 ms rejects <=20 ms +35 dB QRN spikes at any phase) + hang timer
         self._votes.append(frame_busy)
-        if len(self._votes) > 7:
+        if len(self._votes) > self.votes_window:
             self._votes.pop(0)
 
-        if sum(self._votes) >= 5:
+        if sum(self._votes) >= self.votes_needed:
             self._last_busy_sec = now_s
             self._busy = True
         elif self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
@@ -505,6 +717,7 @@ class StreamingBurstDetector:
         carrier_hz: float = USB_CARRIER_HZ,
         max_cfo_hz: float = 250.0,
         scan_interval_sec: float = 0.25,
+        busy_sensitivity: dict[str, float] | None = None,
         check_narrow_every: int = 2,
         enable_wide: bool = True,
         enable_narrow: bool = True,
@@ -518,8 +731,16 @@ class StreamingBurstDetector:
         self.enable_wide = bool(enable_wide)
         self.enable_narrow = bool(enable_narrow)
         self._bench = BenchModem()
+        bs = busy_sensitivity or {}
         self.busy_detector: ChannelBusyDetector | None = (
-            ChannelBusyDetector(fs_audio=fs_audio) if enable_busy_detector else None
+            ChannelBusyDetector(
+                fs_audio=fs_audio,
+                threshold_offset_db=float(bs.get("offset_db", 0.0)),
+                votes_needed=int(bs.get("votes_needed", 5)),
+                votes_window=int(bs.get("votes_window", 7)),
+            )
+            if enable_busy_detector
+            else None
         )
 
         # Rolling buffer state (all indices relative to self._buf_start_abs)
@@ -762,6 +983,7 @@ class MultiSlotBurstDetector:
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         enable_wide: bool = True,
         scan_interval_sec: float = 0.35,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.wide_carrier_hz = float(wide_carrier_hz)
@@ -771,7 +993,13 @@ class MultiSlotBurstDetector:
         self._shared_buf = np.zeros(0, dtype=np.float64)
         self._shared_start_abs: int = 0
         self._samples_since_scan: int = 0
-        self.busy_detector = ChannelBusyDetector(fs_audio=fs_audio)
+        bs = busy_sensitivity or {}
+        self.busy_detector = ChannelBusyDetector(
+            fs_audio=fs_audio,
+            threshold_offset_db=float(bs.get("offset_db", 0.0)),
+            votes_needed=int(bs.get("votes_needed", 5)),
+            votes_window=int(bs.get("votes_window", 7)),
+        )
         self._detectors: list[StreamingBurstDetector] = []
         if not slots:
             # Classic single-carrier Wide + Narrow detector at 1500 Hz
@@ -1120,12 +1348,19 @@ class UdpAudioBackend(BaseRigBackend):
 
 
 class BasePttDriver:
+    #: True for drivers that can read the dial over CAT (rigctld, FLRIG, CI-V).
+    supports_cat: bool = False
+
     def set_ptt(self, on: bool) -> bool:
         return True
 
     def get_dial_freq_hz(self) -> float | None:
         """Query transceiver dial frequency in Hz via CAT, or None if unsupported."""
         return None
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        """(Hamlib model number, model name) of the rig behind CAT, when the driver can tell."""
+        return (None, None)
 
     def close(self) -> None:
         pass
@@ -1193,9 +1428,18 @@ class PttWatchdog(BasePttDriver):
         with self._lock:
             if on:
                 self._tx_started_at = time.monotonic()
+                try:
+                    return self.inner.set_ptt(True)
+                except Exception:
+                    self._tx_started_at = None
+                    try:
+                        self.inner.set_ptt(False)
+                    except Exception:
+                        pass
+                    raise
             else:
                 self._tx_started_at = None
-            return self.inner.set_ptt(on)
+                return self.inner.set_ptt(False)
 
     def get_dial_freq_hz(self) -> float | None:
         with self._lock:
@@ -1203,10 +1447,23 @@ class PttWatchdog(BasePttDriver):
                 return None
             return self.inner.get_dial_freq_hz()
 
+    @property
+    def supports_cat(self) -> bool:  # type: ignore[override]
+        return bool(getattr(self.inner, "supports_cat", False))
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return self.inner.rig_info()
+
     def close(self) -> None:
         self._closed = True
         with self._lock:
+            was_keyed = self._tx_started_at is not None
             self._tx_started_at = None
+            if was_keyed:
+                try:
+                    self.inner.set_ptt(False)
+                except Exception:
+                    pass
             self.inner.close()
 
 
@@ -1214,44 +1471,328 @@ class VoxPtt(BasePttDriver):
     """No-op PTT driver for VOX / SignaLink USB / DATA-VOX interfaces."""
 
 
+class RigctldError(Exception):
+    """rigctld answered a command with a non-zero `RPRT` code."""
+
+
+_RPRT_LINE = re.compile(rb"(?:^|\n)RPRT (-?\d+)\r?\n")
+
+
+def _set_tcp_nodelay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 class RigctldPtt(BasePttDriver):
-    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS)."""
+    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS).
+
+    PTT uses a fresh short-lived connection per command, so keying never waits on a
+    dial poll. Dial reads use one persistent connection in rigctld's extended
+    response mode (`+f`), and on each (re)connect the driver asks rigctld which
+    Hamlib model it is driving (`+\\dump_caps`) so the UI can flag the Dummy rig.
+    """
+
+    supports_cat = True
 
     def __init__(self, host: str = "127.0.0.1", port: int = 4532, timeout: float = 1.5) -> None:
         self.host = host
         self.port = int(port)
         self.timeout = float(timeout)
+        self._poll_lock = threading.Lock()
+        self._poll_sock: socket.socket | None = None
+        self._poll_buf = b""
+        self._rig_model: int | None = None
+        self._rig_name: str | None = None
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        cmd = b"T 1\n" if on else b"T 0\n"
-        with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-            s.sendall(cmd)
-            resp = s.recv(128)
-            return b"RPRT 0" in resp
+        if on:
+            self._possibly_keyed = True
+            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                _set_tcp_nodelay(s)
+                s.sendall(b"T 1\n")
+                resp = s.recv(128)
+                ok = b"RPRT 0" in resp
+                if not ok:
+                    self._possibly_keyed = False
+                return ok
+
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: OSError | None = None
+        for attempt in range(attempts):
+            try:
+                with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
+                    _set_tcp_nodelay(s)
+                    s.sendall(b"T 0\n")
+                    resp = s.recv(128)
+                    if b"RPRT 0" in resp:
+                        self._possibly_keyed = False
+                        return True
+            except OSError as exc:
+                last_err = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
+
+    def _close_poll(self) -> None:
+        if self._poll_sock is not None:
+            try:
+                self._poll_sock.close()
+            except OSError:
+                pass
+        self._poll_sock = None
+        self._poll_buf = b""
+
+    def _extended(self, cmd: bytes) -> list[str]:
+        """Send one extended-mode command on the poll socket and return its reply lines (minus `RPRT`)."""
+        assert self._poll_sock is not None
+        self._poll_sock.sendall(b"+" + cmd + b"\n")
+        while True:
+            m = _RPRT_LINE.search(self._poll_buf)
+            if m:
+                block = self._poll_buf[: m.start()].decode("ascii", errors="replace")
+                self._poll_buf = self._poll_buf[m.end() :]
+                if m.group(1) != b"0":
+                    raise RigctldError(f"rigctld returned RPRT {m.group(1).decode()} for {cmd!r}")
+                return [line for line in block.splitlines() if line.strip()]
+            chunk = self._poll_sock.recv(4096)
+            if not chunk:
+                raise OSError("rigctld closed the connection")
+            self._poll_buf += chunk
+            if len(self._poll_buf) > 262144:
+                raise OSError("rigctld reply too long")
+
+    def _connect_poll(self) -> None:
+        self._poll_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        _set_tcp_nodelay(self._poll_sock)
+        self._poll_buf = b""
+        self._rig_model, self._rig_name = None, None
+        try:
+            self._rig_model, self._rig_name = parse_rigctld_caps(self._extended(b"\\dump_caps"))
+        except RigctldError:
+            pass  # very old rigctld without dump_caps: keep polling, model unknown
 
     def get_dial_freq_hz(self) -> float | None:
-        try:
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-                s.sendall(b"f\n")
-                resp = s.recv(128).decode("ascii", errors="ignore").strip().splitlines()
-                if resp:
-                    val = float(resp[0].strip())
-                    return val if val > 0 else None
-        except Exception:
+        if not self._poll_lock.acquire(timeout=self.timeout):
             return None
-        return None
+        try:
+            for attempt in range(2):
+                try:
+                    if self._poll_sock is None:
+                        self._connect_poll()
+                    for line in self._extended(b"f"):
+                        key, _, val = line.partition(":")
+                        if key.strip().lower() == "frequency":
+                            hz = float(val.strip())
+                            return hz if hz > 0 else None
+                    return None
+                except (OSError, ValueError, RigctldError):
+                    self._close_poll()
+                    if attempt == 0:
+                        continue
+            self._rig_model, self._rig_name = None, None
+            return None
+        finally:
+            self._poll_lock.release()
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (self._rig_model, self._rig_name)
+
+    def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except OSError:
+                pass
+        with self._poll_lock:
+            self._close_poll()
+
+
+def parse_rigctld_caps(lines: list[str]) -> tuple[int | None, str | None]:
+    """Pull (model number, "Mfg Model") out of rigctld `dump_caps` lines."""
+    model: int | None = None
+    name = mfg = ""
+    for line in lines:
+        key, _, val = line.partition(":")
+        key, val = key.strip().lower(), val.strip()
+        if key == "caps dump for model":
+            try:
+                model = int(val)
+            except ValueError:
+                model = None
+        elif key == "model name":
+            name = val
+        elif key == "mfg name":
+            mfg = val
+    label = " ".join(part for part in (mfg, name) if part) or None
+    return (model, label)
+
+
+#: Hamlib's built-in test rigs: 1 = Dummy, 6 = Dummy without VFO. Neither is a real radio.
+HAMLIB_DUMMY_MODELS = frozenset({1, 6})
+
+
+#: BUSY sensitivity presets. Normal = upstream defaults. Low raises the three detection
+#: thresholds and asks for more persistent hops, so slow band-noise swells and static
+#: crashes are less likely to hold TX. Offsets are dB added on top of the preset.
+BUSY_SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
+    "normal": {"offset_db": 0.0, "votes_needed": 5, "votes_window": 7},
+    "low": {"offset_db": 3.0, "votes_needed": 7, "votes_window": 9},
+}
+
+
+def busy_sensitivity_settings(preset: str, extra_offset_db: float = 0.0) -> dict[str, float]:
+    base = BUSY_SENSITIVITY_PRESETS.get((preset or "normal").strip().lower(), BUSY_SENSITIVITY_PRESETS["normal"])
+    return {
+        "offset_db": float(base["offset_db"]) + float(extra_offset_db),
+        "votes_needed": int(base["votes_needed"]),
+        "votes_window": int(base["votes_window"]),
+    }
+
+
+def busy_levels(backend: Any) -> dict[str, Any]:
+    """Detector levels and thresholds behind the channel-busy decision, for logs and status."""
+    det = getattr(getattr(backend, "_detector", None), "busy_detector", None)
+    if det is None:
+        return {}
+
+    def r(v: Any) -> float | None:
+        return None if v is None else round(float(v), 1)
+
+    return {
+        "in_band_dbfs": r(det.last_total_db),
+        "floor_dbfs": r(det.noise_floor_db),
+        "peak_db": r(det.last_tonal_db),
+        "wideband_thresh_db": r(det.wideband_thresh_db),
+        "tonal_thresh_db": r(det.tonal_thresh_db),
+        "startup_tonal_thresh_db": r(det.startup_tonal_thresh_db),
+        "peak_thresh_db": r(det.peak_thresh_db),
+        "branch": getattr(det, "last_branch", ""),
+        "branch_margins_db": dict(getattr(det, "last_branch_margins", {}) or {}),
+        "votes": f"{sum(getattr(det, '_votes', []))}/{getattr(det, 'votes_window', 7)}",
+        "votes_needed": getattr(det, "votes_needed", 5),
+        **(det.adaptive_levels() if hasattr(det, "adaptive_levels") else {}),
+    }
+
+
+def format_busy_levels(levels: dict[str, Any]) -> str:
+    """One-line summary of `busy_levels()` for the Logs pane."""
+    if not levels:
+        return ""
+
+    def f(v: Any) -> str:
+        return "n/a" if v is None else f"{v:.1f}"
+
+    return (
+        f" (in-band {f(levels.get('in_band_dbfs'))} dBFS, floor {f(levels.get('floor_dbfs'))} dBFS, "
+        f"peak +{f(levels.get('peak_db'))} dB; thresholds wideband +{f(levels.get('wideband_thresh_db'))} dB, "
+        f"tonal +{f(levels.get('tonal_thresh_db'))} dB, peak +{f(levels.get('peak_thresh_db'))} dB)"
+        + (
+            "; branch "
+            + str(levels.get("branch"))
+            + " "
+            + ", ".join(f"{k} {v:+.1f} dB" for k, v in (levels.get("branch_margins_db") or {}).items())
+            if levels.get("branch")
+            else ""
+        )
+        + (f"; votes {levels.get('votes')} (need {levels.get('votes_needed')})" if levels.get("votes") else "")
+        + (
+            f"; learned noise baseline tonal +{f(levels.get('tonal_learned_db'))} dB, "
+            f"peak +{f(levels.get('peak_learned_db'))} dB"
+            if levels.get("adapt_ready")
+            else ("; thresholds still learning (fixed)" if levels.get("adaptive") else "")
+        )
+    )
+
+
+class CatPoller:
+    """Light, rate-limited dial-frequency poll shared by the live audio backends.
+
+    Reads the dial about once a second, never while transmitting, backs off (up to
+    `max_backoff_sec`) while CAT keeps failing, and reports CAT offline after
+    `offline_after` failures in a row so the UI never shows a stale VFO.
+    """
+
+    def __init__(
+        self,
+        ptt: BasePttDriver,
+        interval_sec: float = 1.0,
+        max_backoff_sec: float = 8.0,
+        offline_after: int = 2,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ptt = ptt
+        self.interval_sec = float(interval_sec)
+        self.max_backoff_sec = float(max_backoff_sec)
+        self.offline_after = max(1, int(offline_after))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._freq_hz: float | None = None
+        self._fails = 0
+        self._next_poll = 0.0
+
+    def refresh(self, tx_active: bool) -> float | None:
+        if tx_active or not self._lock.acquire(blocking=False):
+            return self._freq_hz
+        try:
+            now = self._clock()
+            if now < self._next_poll:
+                return self._freq_hz
+            cat_f = self.ptt.get_dial_freq_hz()
+            if cat_f is not None and cat_f > 0:
+                self._freq_hz = float(cat_f)
+                self._fails = 0
+                self._next_poll = now + self.interval_sec
+            else:
+                self._fails += 1
+                if self._fails >= self.offline_after:
+                    self._freq_hz = None
+                backoff = self.interval_sec * (2 ** min(self._fails - 1, 6))
+                self._next_poll = now + min(self.max_backoff_sec, backoff)
+            return self._freq_hz
+        finally:
+            self._lock.release()
+
+    def status(self) -> dict[str, Any]:
+        if not getattr(self.ptt, "supports_cat", False):
+            return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
+        model, name = self.ptt.rig_info()
+        return {"cat_live": self._freq_hz is not None, "cat_rig_model": model, "cat_rig_name": name}
 
 
 class FlrigPtt(BasePttDriver):
     """FLRIG XML-RPC PTT driver (default http://127.0.0.1:12345, zero external deps)."""
 
+    supports_cat = True
+
     def __init__(self, host: str = "127.0.0.1", port: int = 12345) -> None:
         self.url = f"http://{host}:{int(port)}/"
         self._proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
+        self._possibly_keyed: bool = False
 
     def set_ptt(self, on: bool) -> bool:
-        self._proxy.rig.set_ptt(1 if on else 0)
-        return True
+        if on:
+            self._possibly_keyed = True
+            self._proxy.rig.set_ptt(1)
+            return True
+        attempts = 3 if self._possibly_keyed else 1
+        last_err: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                self._proxy.rig.set_ptt(0)
+                self._possibly_keyed = False
+                return True
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return False
 
     def get_dial_freq_hz(self) -> float | None:
         try:
@@ -1259,6 +1800,13 @@ class FlrigPtt(BasePttDriver):
             return val if val > 0 else None
         except Exception:
             return None
+
+    def close(self) -> None:
+        if self._possibly_keyed:
+            try:
+                self.set_ptt(False)
+            except Exception:
+                pass
 
 
 def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
@@ -1316,6 +1864,8 @@ class CivPtt(BasePttDriver):
       - Clears DTR & RTS immediately on open so Icom `USB SEND = DTR/RTS` never accidentally holds TX.
       - Retries PTT-OFF up to 3 times if no CI-V `0xFB` ACK arrives within 150 ms.
     """
+
+    supports_cat = True
 
     def __init__(self, port: str, baud: int = 19200, rig_addr: int = 0x94, pc_addr: int = 0xE0) -> None:
         self.port = port
@@ -1495,6 +2045,8 @@ class KenwoodCatPtt(BasePttDriver):
     (e.g., Flex SmartSDR CAT on one virtual COM port + RTS PTT on another).
     """
 
+    supports_cat = True
+
     def __init__(
         self,
         port: str,
@@ -1516,6 +2068,11 @@ class KenwoodCatPtt(BasePttDriver):
         self._ptt_ser: Any = None
         if self.ptt_mode in ("rts", "dtr") and self.ptt_port and self.ptt_port != self.port:
             self._ptt_ser = _open_serial_lines_low(serial, self.ptt_port, 9600, timeout=0.05)
+        # The dial poll (CatPoller) and PTT share one serial port; never interleave their bytes.
+        self._io_lock = threading.Lock()
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (None, f"Kenwood/Flex CAT ({self.port})")
 
     def _ptt_target_ser(self) -> Any:
         return self._ptt_ser if self._ptt_ser is not None else self._ser
@@ -1531,8 +2088,9 @@ class KenwoodCatPtt(BasePttDriver):
         attempts = 1 if on else 2
         for _ in range(attempts):
             try:
-                self._ser.write(cmd)
-                self._ser.flush()
+                with self._io_lock:
+                    self._ser.write(cmd)
+                    self._ser.flush()
                 if on:
                     return True
                 time.sleep(0.02)
@@ -1544,19 +2102,20 @@ class KenwoodCatPtt(BasePttDriver):
     def get_dial_freq_hz(self) -> float | None:
         """Query VFO-A dial frequency in Hz via Kenwood/Flex/Elecraft `FA;`."""
         try:
-            self._ser.reset_input_buffer()
-            self._ser.write(b"FA;")
-            self._ser.flush()
-            deadline = time.monotonic() + 0.25
-            buf = bytearray()
-            while time.monotonic() < deadline:
-                chunk = self._ser.read(64)
-                if chunk:
-                    buf.extend(chunk)
-                    text = buf.decode("ascii", errors="ignore")
-                    hz = parse_kenwood_fa_response(text)
-                    if hz is not None:
-                        return hz
+            with self._io_lock:
+                self._ser.reset_input_buffer()
+                self._ser.write(b"FA;")
+                self._ser.flush()
+                deadline = time.monotonic() + 0.25
+                buf = bytearray()
+                while time.monotonic() < deadline:
+                    chunk = self._ser.read(64)
+                    if chunk:
+                        buf.extend(chunk)
+                        text = buf.decode("ascii", errors="ignore")
+                        hz = parse_kenwood_fa_response(text)
+                        if hz is not None:
+                            return hz
         except Exception:
             return None
         return None
@@ -1595,12 +2154,15 @@ def list_sounddevice_devices() -> list[dict[str, Any]]:
     except ImportError as exc:
         raise RuntimeError("`python-sounddevice` is required (`pip install sounddevice`).") from exc
     devs = sd.query_devices()
+    hostapis = [str(h.get("name", "")) for h in sd.query_hostapis()]
     out: list[dict[str, Any]] = []
     for idx, d in enumerate(devs):
+        h = int(d.get("hostapi", -1))
         out.append(
             {
                 "index": idx,
                 "name": str(d["name"]),
+                "hostapi": hostapis[h] if 0 <= h < len(hostapis) else "",
                 "max_in": int(d["max_input_channels"]),
                 "max_out": int(d["max_output_channels"]),
                 "default_sr": float(d["default_samplerate"]),
@@ -1623,6 +2185,7 @@ class SoundDeviceBackend(BaseRigBackend):
         tx_timeout_sec: float = 15.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         try:
             import sounddevice as sd  # type: ignore[import-not-found]
@@ -1639,18 +2202,18 @@ class SoundDeviceBackend(BaseRigBackend):
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
-        self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = -10.0
-        self._cached_cat_freq_ok_ts: float = 0.0
+        self._cat = CatPoller(self.ptt)
 
         self._tx_active = threading.Event()
+        self._tx_abort = threading.Event()
+        self._tx_lock = threading.Lock()
         self._closed = False
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
         self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
             if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
@@ -1659,15 +2222,19 @@ class SoundDeviceBackend(BaseRigBackend):
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
-        self._in_stream = sd.InputStream(
-            device=self.input_device,
-            samplerate=int(AUDIO_FS_HZ),
-            channels=1,
-            dtype="float32",
-            blocksize=block_samples,
-            callback=self._audio_callback,
-        )
-        self._in_stream.start()
+        try:
+            self._in_stream = sd.InputStream(
+                device=self.input_device,
+                samplerate=int(AUDIO_FS_HZ),
+                channels=1,
+                dtype="float32",
+                blocksize=block_samples,
+                callback=self._audio_callback,
+            )
+            self._in_stream.start()
+        except Exception:
+            self.ptt.close()
+            raise
         self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
         self._proc_thread.start()
 
@@ -1744,17 +2311,11 @@ class SoundDeviceBackend(BaseRigBackend):
         return []
 
     def _refresh_cat_freq(self) -> float | None:
-        now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
-            self._cached_cat_freq_ts = now
-            cat_f = self.ptt.get_dial_freq_hz()
-            if cat_f is not None and cat_f > 0:
-                self._cached_cat_freq_hz = cat_f
-                self._cached_cat_freq_ok_ts = now
-            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
-                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
-                self._cached_cat_freq_hz = None
-        return self._cached_cat_freq_hz
+        # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
+        return self._cat.refresh(self._tx_active.is_set())
+
+    def cat_status(self) -> dict[str, Any]:
+        return self._cat.status()
 
     def has_live_cat_freq(self) -> bool:
         return self._refresh_cat_freq() is not None
@@ -1766,49 +2327,106 @@ class SoundDeviceBackend(BaseRigBackend):
     def is_tx_active(self) -> bool:
         return bool(self._tx_active.is_set())
 
+    def _get_tx_lock(self) -> threading.Lock:
+        lock = getattr(self, "_tx_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tx_lock = lock
+        return lock
+
+    def abort_tx(self) -> None:
+        """Operator TX Hold: stop playback now; the transmit path then drops PTT in its `finally`."""
+        self._last_tx_aborted = True
+        with self._get_tx_lock():
+            self._tx_abort.set()
+            try:
+                self._sd.stop()
+            finally:
+                try:
+                    self.ptt.set_ptt(False)
+                except Exception:
+                    pass
+
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set():
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_abort.clear()
         self._tx_active.set()
+        ptt_attempted = False
         try:
-            keyed = bool(self.ptt.set_ptt(True))
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    return False
+                ptt_attempted = True
+                keyed = bool(self.ptt.set_ptt(True))
             if keyed:
-                time.sleep(dur)
-            return keyed
+                self._tx_abort.wait(dur)
+            return keyed and not self._tx_abort.is_set()
         finally:
-            self.ptt.set_ptt(False)
+            try:
+                if ptt_attempted:
+                    self.ptt.set_ptt(False)
+            except Exception:
+                pass
             self._tx_active.clear()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
-        self._tx_active.set()
-        self._detector.reset()
-        # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
-        # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
-        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
-        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
-        out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
+        with self._get_tx_lock():
+            self._tx_active.set()
+            # A Stop/close that landed just before this call must not be wiped: keep its abort.
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
         try:
-            self.ptt.set_ptt(True)
-            time.sleep(self.ptt_lead_ms / 1000.0)
-            if self.on_audio_tap is not None:
-                try:
-                    self.on_audio_tap(out, True)
-                except Exception:
-                    pass
-            self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
-            time.sleep(max(self.ptt_tail_ms, 180.0) / 1000.0)
-        finally:
-            self.ptt.set_ptt(False)
-            time.sleep(0.08)
-            # Drain any stale mic chunks captured during TX before re-arming RX
-            while True:
-                try:
-                    self._raw_rx_q.get_nowait()
-                except queue.Empty:
-                    break
             self._detector.reset()
-            self._tx_active.clear()
+            # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
+            # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
+            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
+            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
+            out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    self._last_tx_aborted = True
+                    return
+                ptt_attempted = True
+                self.ptt.set_ptt(True)
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
+            if not self._tx_abort.is_set():
+                # beta.2 TX meter pacing: tap the padded buffer once PTT is keyed, right before playback.
+                if self.on_audio_tap is not None:
+                    try:
+                        self.on_audio_tap(out, True)
+                    except Exception:
+                        pass
+                self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
+            if not self._tx_abort.is_set():
+                self._tx_abort.wait(max(self.ptt_tail_ms, 180.0) / 1000.0)
+        finally:
+            try:
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
+                    time.sleep(0.08)
+                # Drain any stale mic chunks captured during TX before re-arming RX
+                while True:
+                    try:
+                        self._raw_rx_q.get_nowait()
+                    except queue.Empty:
+                        break
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
 
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:
@@ -1818,6 +2436,10 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_stopped = True
+        self._tx_abort.set()
+        if self._tx_active.is_set():
+            self.abort_tx()
         try:
             self._in_stream.stop()
             self._in_stream.close()
@@ -1845,10 +2467,12 @@ class PipeWireCivBackend(BaseRigBackend):
         tx_timeout_sec: float = 15.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         self.sink_name = sink_name
         self.source_name = source_name
         self._play_proc: subprocess.Popen[bytes] | None = None
+        self._tx_abort = threading.Event()
         raw_ptt = ptt or VoxPtt()
 
         def _kill_play() -> None:
@@ -1866,17 +2490,16 @@ class PipeWireCivBackend(BaseRigBackend):
         self.ptt_tail_ms = float(ptt_tail_ms)
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
-        self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = -10.0
-        self._cached_cat_freq_ok_ts: float = 0.0
+        self._cat = CatPoller(self.ptt)
 
         self._tx_active = threading.Event()
+        self._tx_lock = threading.Lock()
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
         self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
             if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
@@ -1895,29 +2518,74 @@ class PipeWireCivBackend(BaseRigBackend):
     def is_tx_active(self) -> bool:
         return bool(self._tx_active.is_set())
 
+    def _get_tx_lock(self) -> threading.Lock:
+        lock = getattr(self, "_tx_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tx_lock = lock
+        return lock
+
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set():
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
+        self._tx_abort.clear()
         self._tx_active.set()
+        ptt_attempted = False
         try:
-            keyed = bool(self.ptt.set_ptt(True))
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    return False
+                ptt_attempted = True
+                keyed = bool(self.ptt.set_ptt(True))
             if keyed:
-                time.sleep(dur)
-            return keyed
+                self._tx_abort.wait(dur)
+            return keyed and not self._tx_abort.is_set()
         finally:
-            self.ptt.set_ptt(False)
+            try:
+                if ptt_attempted:
+                    self.ptt.set_ptt(False)
+            except Exception:
+                pass
             self._tx_active.clear()
 
+    def abort_tx(self) -> None:
+        """Operator TX Hold: kill playback now and drop PTT (Windows uses SoundDeviceBackend)."""
+        self._last_tx_aborted = True
+        with self._get_tx_lock():
+            self._tx_abort.set()
+            proc = self._play_proc
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+            finally:
+                try:
+                    self.ptt.set_ptt(False)
+                except Exception:
+                    pass
+
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
-        self._tx_active.set()
-        self._detector.reset()
-        lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
-        tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
-        scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
-        pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        with self._get_tx_lock():
+            self._tx_active.set()
+            # A Stop/close that landed just before this call must not be wiped: keep its abort.
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
+        wd_before = int(getattr(self.ptt, "trip_count", 0))
+        ptt_attempted = False
         tmp_wav: str | None = None
         try:
+            self._detector.reset()
+            if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                self._last_tx_aborted = True
+                return
+            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
+            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
+            scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
+            pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
             with tempfile.NamedTemporaryFile(prefix="ohf_tx_", suffix=".wav", delete=False) as tf:
                 tmp_wav = tf.name
             with wave.open(tmp_wav, "wb") as wf:
@@ -1925,38 +2593,57 @@ class PipeWireCivBackend(BaseRigBackend):
                 wf.setsampwidth(2)
                 wf.setframerate(int(AUDIO_FS_HZ))
                 wf.writeframes(pcm)
-            self.ptt.set_ptt(True)
-            time.sleep(self.ptt_lead_ms / 1000.0)
-            if self.on_audio_tap is not None:
+            with self._get_tx_lock():
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
+                    self._last_tx_aborted = True
+                    return
+                ptt_attempted = True
+                self.ptt.set_ptt(True)
+            if self.ptt_lead_ms > 0:
+                self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
+            if not self._tx_abort.is_set():
+                if self.on_audio_tap is not None:
+                    try:
+                        self.on_audio_tap(scaled, True)
+                    except Exception:
+                        pass
+                proc = subprocess.Popen(
+                    ["paplay", "-d", self.sink_name, tmp_wav],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._play_proc = proc
+                if self._tx_abort.is_set():
+                    proc.kill()
                 try:
-                    self.on_audio_tap(scaled, True)
-                except Exception:
-                    pass
-            proc = subprocess.Popen(
-                ["paplay", "-d", self.sink_name, tmp_wav],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._play_proc = proc
-            try:
-                proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise
-            self._play_proc = None
-            time.sleep(self.ptt_tail_ms / 1000.0)
+                    proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                self._play_proc = None
+            if not self._tx_abort.is_set():
+                self._tx_abort.wait(self.ptt_tail_ms / 1000.0)
         finally:
-            self._play_proc = None
-            self.ptt.set_ptt(False)
-            if tmp_wav is not None:
-                try:
-                    os.unlink(tmp_wav)
-                except OSError:
-                    pass
-            time.sleep(0.08)
-            self._detector.reset()
-            self._tx_active.clear()
+            try:
+                self._play_proc = None
+                if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
+                    self._last_tx_aborted = True
+                if ptt_attempted:
+                    try:
+                        self.ptt.set_ptt(False)
+                    except Exception:
+                        pass
+                if tmp_wav is not None:
+                    try:
+                        os.unlink(tmp_wav)
+                    except OSError:
+                        pass
+                if ptt_attempted:
+                    time.sleep(0.08)
+                self._detector.reset()
+            finally:
+                self._tx_active.clear()
 
     def _rx_capture_loop(self) -> None:
         block_samples = int(0.05 * AUDIO_FS_HZ)
@@ -2029,17 +2716,11 @@ class PipeWireCivBackend(BaseRigBackend):
         return []
 
     def _refresh_cat_freq(self) -> float | None:
-        now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
-            self._cached_cat_freq_ts = now
-            cat_f = self.ptt.get_dial_freq_hz()
-            if cat_f is not None and cat_f > 0:
-                self._cached_cat_freq_hz = cat_f
-                self._cached_cat_freq_ok_ts = now
-            elif self._cached_cat_freq_hz is not None and (now - self._cached_cat_freq_ok_ts) > 15.0:
-                # CAT went stale/offline — drop cached live frequency rather than trusting stale VFO
-                self._cached_cat_freq_hz = None
-        return self._cached_cat_freq_hz
+        # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
+        return self._cat.refresh(self._tx_active.is_set())
+
+    def cat_status(self) -> dict[str, Any]:
+        return self._cat.status()
 
     def has_live_cat_freq(self) -> bool:
         return self._refresh_cat_freq() is not None
@@ -2056,6 +2737,10 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_stopped = True
+        self._tx_abort.set()
+        if self._tx_active.is_set():
+            self.abort_tx()
         if self._rec_proc is not None:
             try:
                 self._rec_proc.terminate()

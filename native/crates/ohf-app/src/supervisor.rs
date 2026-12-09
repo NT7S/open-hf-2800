@@ -177,6 +177,26 @@ fn read_lossy_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+/// The Hamlib `rigctld` that "managed rigctld" would start: the bundled `hamlib/rigctld[.exe]`
+/// next to the GUI, else `rigctld` on PATH. `None` means the option is unavailable.
+pub fn find_rigctld_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    find_rigctld_exe_with(exe.as_deref(), path_var.as_deref())
+}
+
+fn find_rigctld_exe_with(current_exe: Option<&Path>, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = current_exe.and_then(|e| e.parent()) {
+        for name in ["rigctld.exe", "rigctld"] {
+            let cand = dir.join("hamlib").join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    find_in_path_var("rigctld", path_var)
+}
+
 /// Probe local audio & serial devices even before the daemon is started (first-run Setup Wizard).
 pub fn probe_local_devices(
     cfg: &ClientConfig,
@@ -277,7 +297,7 @@ pub fn probe_local_devices(
     (inputs, outputs, ports, probe_err)
 }
 
-fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
+fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
         "--callsign".into(),
@@ -314,6 +334,19 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
         args.push("--audio-out".into());
         args.push(cfg.audio_out.trim().into());
     }
+    let sens = cfg.busy_sensitivity.trim().to_ascii_lowercase();
+    if sens == "low" {
+        args.push("--busy-sensitivity".into());
+        args.push("low".into());
+    }
+    if cfg.busy_threshold_offset_db.abs() > 0.01 {
+        args.push("--busy-threshold-offset-db".into());
+        args.push(format!("{:.1}", cfg.busy_threshold_offset_db));
+    }
+    if let Some(secs) = cfg.effective_tx_expire_sec() {
+        args.push("--tx-expire-sec".into());
+        args.push(format!("{secs:.1}"));
+    }
     if !cfg.grid.trim().is_empty() {
         args.push("--grid".into());
         args.push(cfg.grid.trim().into());
@@ -324,7 +357,9 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
         args.push("--beacon-interval".into());
         args.push(format!("{:.0}", cfg.beacon_interval_sec));
     }
-    if cfg.manual_freq_hz > 0.0 {
+    let uses_cat = matches!(cfg.ptt_kind, PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood)
+        && cfg.audio_backend != "udp";
+    if !uses_cat && cfg.manual_freq_hz > 0.0 {
         args.push("--freq-hz".into());
         args.push(format!("{:.0}", cfg.manual_freq_hz));
     }
@@ -363,10 +398,30 @@ fn build_daemon_args(cfg: &ClientConfig) -> Vec<String> {
             args.push(cfg.flrig_port.to_string());
         }
         PttKind::Rigctld => {
+            let managed = if cfg.rigctld_managed { rigctld_exe } else { None };
             args.push("--rigctld-host".into());
-            args.push(cfg.rigctld_host.clone());
+            args.push(if managed.is_some() {
+                "127.0.0.1".into()
+            } else {
+                cfg.rigctld_host.clone()
+            });
             args.push("--rigctld-port".into());
             args.push(cfg.rigctld_port.to_string());
+            if let Some(exe) = managed {
+                args.push("--rigctld-managed".into());
+                args.push("--rigctld-exe".into());
+                args.push(exe.to_string_lossy().into_owned());
+                args.push("--rigctld-model".into());
+                args.push(cfg.rigctld_model.to_string());
+                if !cfg.rigctld_rig_path.trim().is_empty() {
+                    args.push("--rigctld-rig-path".into());
+                    args.push(cfg.rigctld_rig_path.trim().into());
+                }
+                if cfg.rigctld_serial_speed > 0 {
+                    args.push("--rigctld-serial-speed".into());
+                    args.push(cfg.rigctld_serial_speed.to_string());
+                }
+            }
         }
         PttKind::Civ => {
             args.push("--civ-port".into());
@@ -417,7 +472,8 @@ impl SupervisedDaemon {
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, SupervisorError> {
         let launch = discover_daemon(cfg)?;
-        let args = build_daemon_args(cfg);
+        let rigctld = find_rigctld_exe();
+        let args = build_daemon_args(cfg, rigctld.as_deref());
 
         let mut cmd = match &launch {
             DaemonLaunch::Direct(bin) => {
@@ -578,7 +634,7 @@ impl SupervisedDaemon {
     pub fn stop(&mut self) {
         // Closing stdin signals `--supervised` daemon to unkey and exit cleanly.
         self.stdin_guard.take();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
@@ -669,6 +725,47 @@ mod tests {
     }
 
     #[test]
+    fn managed_rigctld_args_only_when_enabled_and_found() {
+        let mut cfg = ClientConfig::default();
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.rigctld_host = "192.168.1.50".into();
+        let exe = PathBuf::from("C:/ohf/hamlib/rigctld.exe");
+
+        let external = build_daemon_args(&cfg, Some(&exe));
+        assert!(!external.iter().any(|a| a == "--rigctld-managed"));
+        assert!(external.windows(2).any(|w| w[0] == "--rigctld-host" && w[1] == "192.168.1.50"));
+
+        cfg.rigctld_managed = true;
+        let missing = build_daemon_args(&cfg, None);
+        assert!(!missing.iter().any(|a| a == "--rigctld-managed"));
+
+        let managed = build_daemon_args(&cfg, Some(&exe));
+        let pairs: Vec<(&str, &str)> = managed
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(managed.iter().any(|a| a == "--rigctld-managed"));
+        assert!(pairs.contains(&("--rigctld-host", "127.0.0.1")));
+        assert!(pairs.contains(&("--rigctld-port", "4532")));
+        assert!(pairs.contains(&("--rigctld-model", "2036")));
+        assert!(pairs.contains(&("--rigctld-rig-path", "127.0.0.1:60000")));
+        assert!(!managed.iter().any(|a| a == "--rigctld-serial-speed"));
+    }
+
+    #[test]
+    fn bundled_rigctld_found_next_to_gui() {
+        let root = temp_test_dir("rigctld");
+        let gui = root.join("ohf-gui.exe");
+        let hamlib = root.join("hamlib");
+        fs::create_dir_all(&hamlib).unwrap();
+        fs::write(&gui, b"").unwrap();
+        assert_eq!(find_rigctld_exe_with(Some(&gui), None), None);
+        fs::write(hamlib.join("rigctld.exe"), b"").unwrap();
+        assert_eq!(find_rigctld_exe_with(Some(&gui), None), Some(hamlib.join("rigctld.exe")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn explicit_daemon_cmd_overrides_sibling_and_venv() {
         let root = temp_test_dir("override");
         let gui = root.join("ohf-gui.exe");
@@ -712,11 +809,58 @@ mod tests {
         cfg.kenwood_ptt_mode = "rts".into();
         cfg.kenwood_ptt_port = "COM6".into();
 
-        let args = build_daemon_args(&cfg);
+        let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w == ["--ptt", "kenwood"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-port", "COM5"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-baud", "38400"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-mode", "rts"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-port", "COM6"]));
     }
+    #[test]
+    fn busy_sensitivity_and_tx_expire_flags_only_when_changed() {
+        let mut cfg = ClientConfig::default();
+        let args = build_daemon_args(&cfg, None);
+        assert!(!args.iter().any(|a| a.starts_with("--busy-")));
+        assert!(!args.iter().any(|a| a == "--tx-expire-sec"), "default must not pass an expiry");
+        cfg.busy_sensitivity = "low".into();
+        cfg.busy_threshold_offset_db = 1.5;
+        cfg.tx_expire_sec = Some(120.0);
+        let args = build_daemon_args(&cfg, None);
+        let pos = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(pos("--busy-sensitivity").as_deref(), Some("low"));
+        assert_eq!(pos("--busy-threshold-offset-db").as_deref(), Some("1.5"));
+        assert_eq!(pos("--tx-expire-sec").as_deref(), Some("120.0"));
+        // 0 / negative / unset all mean "never expire": no flag, daemon default (0) applies.
+        for v in [None, Some(0.0), Some(-3.0)] {
+            cfg.tx_expire_sec = v;
+            let args = build_daemon_args(&cfg, None);
+            assert!(!args.iter().any(|a| a == "--tx-expire-sec"), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn manual_freq_flag_omitted_for_cat_modes_and_passed_for_vox_rts_udp() {
+        let mut cfg = ClientConfig::default();
+        cfg.manual_freq_hz = 14_115_000.0;
+
+        for cat_kind in [PttKind::Rigctld, PttKind::Flrig, PttKind::Civ, PttKind::Kenwood] {
+            cfg.ptt_kind = cat_kind;
+            cfg.audio_backend = "sounddevice".into();
+            let args = build_daemon_args(&cfg, None);
+            assert!(!args.iter().any(|a| a == "--freq-hz"), "unexpected --freq-hz for {cat_kind:?}");
+        }
+
+        for non_cat in [PttKind::Vox, PttKind::Rts, PttKind::Dtr] {
+            cfg.ptt_kind = non_cat;
+            cfg.audio_backend = "sounddevice".into();
+            let args = build_daemon_args(&cfg, None);
+            assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+        }
+
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.audio_backend = "udp".into();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+    }
+
 }

@@ -55,6 +55,27 @@ impl PttKind {
     }
 }
 
+/// A one-click starting point for the managed rigctld fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RigctldPreset {
+    pub label: &'static str,
+    pub model: u32,
+    pub rig_path: &'static str,
+    pub serial_speed: u32,
+}
+
+pub const RIGCTLD_PRESETS: [RigctldPreset; 1] = [RigctldPreset {
+    label: "FlexRadio SmartSDR CAT (TCP)",
+    model: 2036,
+    rig_path: "127.0.0.1:60000",
+    serial_speed: 0,
+}];
+
+/// Hamlib's built-in test rigs (1 = Dummy, 6 = Dummy without VFO). Neither is a real radio.
+pub fn is_hamlib_dummy_model(model: i64) -> bool {
+    model == 1 || model == 6
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColormapKind {
@@ -105,6 +126,24 @@ pub struct ClientConfig {
     pub flrig_port: u16,
     pub rigctld_host: String,
     pub rigctld_port: u16,
+    /// Let the daemon start and stop the bundled `hamlib/rigctld` itself (off = use a rigctld you run).
+    pub rigctld_managed: bool,
+    /// Hamlib model for the managed rigctld (2036 = FlexRadio SmartSDR CAT).
+    pub rigctld_model: u32,
+    /// Rig path for the managed rigctld: COM port, /dev/tty*, or host:port (SmartSDR CAT TCP).
+    pub rigctld_rig_path: String,
+    /// Serial baud for the managed rigctld (0 = Hamlib default; unused for TCP rigs).
+    pub rigctld_serial_speed: u32,
+    /// BUSY detector sensitivity: "normal" (defaults) or "low" (+3 dB thresholds, 7-of-9 hops).
+    #[serde(default = "default_busy_sensitivity")]
+    pub busy_sensitivity: String,
+    /// Advanced: extra dB added to the BUSY thresholds on top of the preset.
+    #[serde(default)]
+    pub busy_threshold_offset_db: f32,
+    /// Auto-expire a pending transmission held by BUSY / TX Hold after this many seconds.
+    /// `None` (key absent, blank in Setup, or 0) = never auto-expire. This is the default.
+    #[serde(default)]
+    pub tx_expire_sec: Option<f32>,
     pub serial_port: String,
     pub civ_port: String,
     pub civ_baud: u32,
@@ -190,6 +229,13 @@ impl Default for ClientConfig {
             flrig_port: 12345,
             rigctld_host: "127.0.0.1".into(),
             rigctld_port: 4532,
+            rigctld_managed: false,
+            rigctld_model: RIGCTLD_PRESETS[0].model,
+            rigctld_rig_path: RIGCTLD_PRESETS[0].rig_path.into(),
+            rigctld_serial_speed: 0,
+            busy_sensitivity: default_busy_sensitivity(),
+            busy_threshold_offset_db: 0.0,
+            tx_expire_sec: None,
             serial_port: "/dev/ttyUSB0".into(),
             civ_port: if cfg!(windows) { "COM3".into() } else { "/dev/ttyUSB0".into() },
             civ_baud: 19200,
@@ -246,7 +292,64 @@ fn sanitize_profile(name: &str) -> String {
         .collect()
 }
 
+fn default_busy_sensitivity() -> String {
+    "normal".to_string()
+}
+
+/// Longest auto-expire accepted in Setup (24 hours).
+pub const TX_EXPIRE_MAX_SEC: f32 = 86_400.0;
+
+/// Parse the Setup "Auto-expire pending TX (seconds)" field.
+///
+/// Blank or 0 -> `Ok(None)` (never auto-expire). A positive number of seconds -> `Ok(Some(secs))`.
+/// Anything else (text, negative, NaN/inf, over 24 h) is rejected with a short message for the operator.
+pub fn parse_tx_expire_input(raw: &str) -> Result<Option<f32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let numeric = t.strip_prefix('-').unwrap_or(t);
+    if numeric.is_empty() || !numeric.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("Enter a number of seconds, or leave blank for no expiry.".into());
+    }
+    let v: f32 = t
+        .parse()
+        .map_err(|_| "Enter a number of seconds, or leave blank for no expiry.".to_string())?;
+    if !v.is_finite() {
+        return Err("Enter a number of seconds, or leave blank for no expiry.".into());
+    }
+    if v < 0.0 {
+        return Err("Seconds can't be negative. Leave blank (or 0) for no expiry.".into());
+    }
+    if v == 0.0 {
+        return Ok(None);
+    }
+    if v > TX_EXPIRE_MAX_SEC {
+        return Err("Too long: the limit is 86400 seconds (24 h). Leave blank for no expiry.".into());
+    }
+    Ok(Some(v))
+}
+
+/// Text for the Setup field: empty for "never expire", else the seconds without a trailing `.0`.
+pub fn format_tx_expire_input(v: Option<f32>) -> String {
+    match v {
+        Some(s) if s.is_finite() && s > 0.0 => {
+            if (s - s.round()).abs() < 1e-4 {
+                format!("{}", s.round() as u64)
+            } else {
+                format!("{s}")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
 impl ClientConfig {
+    /// Auto-expire for pending TX in seconds, or `None` = never. Zero, negative and non-finite values count as never.
+    pub fn effective_tx_expire_sec(&self) -> Option<f32> {
+        self.tx_expire_sec.filter(|s| s.is_finite() && *s > 0.0)
+    }
+
     pub fn default_for_profile(profile: Option<&str>) -> Self {
         let mut cfg = Self::default();
         if let Some(raw) = profile {
@@ -306,5 +409,98 @@ impl ClientConfig {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&path, body)?;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_client_toml_without_new_fields_still_loads() {
+        let raw = "ptt_kind = \"rigctld\"\naudio_in = \"13\"\naudio_out = \"51\"\nrigctld_port = 4532\n";
+        let cfg: ClientConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.audio_in, "13");
+        assert!(!cfg.rigctld_managed, "managed rigctld must stay opt-in for existing setups");
+        assert_eq!(cfg.rigctld_model, 2036);
+        assert_eq!(cfg.rigctld_rig_path, "127.0.0.1:60000");
+    }
+
+    #[test]
+    fn tx_expire_defaults_to_never_for_new_and_existing_configs() {
+        assert_eq!(ClientConfig::default().tx_expire_sec, None);
+        assert_eq!(ClientConfig::default().effective_tx_expire_sec(), None);
+        let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\n").unwrap();
+        assert_eq!(old.effective_tx_expire_sec(), None);
+        // fix3/fix4 wrote the old hard-coded 30 s under another key; it must not carry over.
+        let fix4: ClientConfig = toml::from_str("callsign = \"K5PO\"\nbusy_hold_timeout_sec = 30.0\n").unwrap();
+        assert_eq!(fix4.effective_tx_expire_sec(), None);
+    }
+
+    #[test]
+    fn tx_expire_round_trips_through_toml() {
+        let mut cfg = ClientConfig::default();
+        let blank = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!blank.contains("tx_expire_sec"), "unset must stay out of client.toml:\n{blank}");
+        let back: ClientConfig = toml::from_str(&blank).unwrap();
+        assert_eq!(back.tx_expire_sec, None);
+
+        cfg.tx_expire_sec = Some(90.0);
+        let body = toml::to_string_pretty(&cfg).unwrap();
+        assert!(body.contains("tx_expire_sec = 90.0"), "{body}");
+        let back: ClientConfig = toml::from_str(&body).unwrap();
+        assert_eq!(back.effective_tx_expire_sec(), Some(90.0));
+        let parsed: ClientConfig = toml::from_str("tx_expire_sec = 120.0\n").unwrap();
+        assert_eq!(parsed.effective_tx_expire_sec(), Some(120.0));
+    }
+
+    #[test]
+    fn tx_expire_zero_or_negative_in_file_means_never() {
+        for raw in ["tx_expire_sec = 0.0\n", "tx_expire_sec = -5.0\n"] {
+            let cfg: ClientConfig = toml::from_str(raw).unwrap();
+            assert_eq!(cfg.effective_tx_expire_sec(), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn tx_expire_input_blank_and_zero_mean_never() {
+        for raw in ["", "   ", "0", "0.0", " 0 ", "-0"] {
+            assert_eq!(parse_tx_expire_input(raw), Ok(None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tx_expire_input_accepts_positive_seconds() {
+        assert_eq!(parse_tx_expire_input("120"), Ok(Some(120.0)));
+        assert_eq!(parse_tx_expire_input(" 45 "), Ok(Some(45.0)));
+        assert_eq!(parse_tx_expire_input("0.5"), Ok(Some(0.5)));
+        assert_eq!(parse_tx_expire_input("86400"), Ok(Some(86_400.0)));
+    }
+
+    #[test]
+    fn tx_expire_input_rejects_bad_text_negative_and_huge() {
+        for raw in ["abc", "30s", "1e3", "nan", "inf", "-", ".", "1.2.3", "--5", "+5", "1,5", "NaN"] {
+            assert!(parse_tx_expire_input(raw).is_err(), "{raw:?} should be rejected");
+        }
+        let neg = parse_tx_expire_input("-5").unwrap_err();
+        assert!(neg.contains("negative"), "{neg}");
+        assert!(parse_tx_expire_input("86401").is_err());
+        assert!(parse_tx_expire_input("99999999999").is_err());
+    }
+
+    #[test]
+    fn tx_expire_input_formats_cleanly() {
+        assert_eq!(format_tx_expire_input(None), "");
+        assert_eq!(format_tx_expire_input(Some(0.0)), "");
+        assert_eq!(format_tx_expire_input(Some(120.0)), "120");
+        assert_eq!(format_tx_expire_input(Some(2.5)), "2.5");
+        assert_eq!(parse_tx_expire_input(&format_tx_expire_input(Some(75.0))), Ok(Some(75.0)));
+    }
+
+    #[test]
+    fn dummy_models_are_flagged() {
+        assert!(is_hamlib_dummy_model(1));
+        assert!(is_hamlib_dummy_model(6));
+        assert!(!is_hamlib_dummy_model(2036));
     }
 }
