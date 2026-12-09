@@ -7,13 +7,50 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import zipfile
+
+
+class LineReader:
+    """Read a child's text pipe on a daemon thread so callers can wait with a real deadline.
+
+    `for line in proc.stdout` blocks until a newline or EOF, so a hung daemon would defeat
+    any deadline check placed inside such a loop.
+    """
+
+    def __init__(self, stream) -> None:
+        self._q: queue.Queue = queue.Queue()
+        self._eof = False
+        threading.Thread(target=self._pump, args=(stream,), daemon=True).start()
+
+    def _pump(self, stream) -> None:
+        try:
+            for line in stream:
+                self._q.put(line)
+        finally:
+            self._q.put(None)
+
+    def lines_until(self, deadline: float):
+        """Yield lines until EOF or until `deadline` (time.monotonic()) passes."""
+        while not self._eof:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                line = self._q.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if line is None:
+                self._eof = True
+                return
+            yield line
 
 
 def run_checked(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -125,12 +162,10 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         ready_line = None
         deadline = time.monotonic() + 20.0
-        for line in proc.stdout:
+        for line in LineReader(proc.stdout).lines_until(deadline):
             print(line, end="", flush=True)
             if line.startswith("OHF_READY "):
                 ready_line = line
-                break
-            if time.monotonic() > deadline:
                 break
         proc.stdin.close()
         rc = proc.wait(timeout=15)

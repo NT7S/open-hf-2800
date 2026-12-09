@@ -9,7 +9,13 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from build_portaudio import apply_wdmks_free_fix
+from build_portaudio import (
+    CMAKE_OPTIONS,
+    apply_wdmks_free_fix,
+    cmake_configure_cmd,
+    fetch_with_retry,
+    find_built_dll,
+)
 from build_windows import create_portable_zip, to_numeric_version
 from stage_licenses import (
     VENDORED_DIR,
@@ -68,6 +74,10 @@ class PortAudioFixTests(unittest.TestCase):
             text = (root / "src/hostapi/wdmks/pa_win_wdmks.c").read_bytes().decode()
             self.assertNotIn("PaUtil_FreeMemory( ksMultipleItem );", text)
             self.assertEqual(text.count("PaUtil_FreeMemory( *ksMultipleItem );\r\n        *ksMultipleItem = NULL;\r\n"), 2)
+            # PA_USE_WDMKS=OFF still compiles pa_win_wdmks_utils.c (WDM-KS device info), so it must be patched too.
+            utils = (root / "src/os/win/pa_win_wdmks_utils.c").read_bytes().decode()
+            self.assertNotIn("PaUtil_FreeMemory( ksMultipleItem );", utils)
+            self.assertEqual(utils.count("PaUtil_FreeMemory( *ksMultipleItem );\r\n        *ksMultipleItem = NULL;\r\n"), 1)
 
     def test_backport_refuses_unexpected_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +85,79 @@ class PortAudioFixTests(unittest.TestCase):
             self._tree(root, 1, 1)
             with self.assertRaises(RuntimeError):
                 apply_wdmks_free_fix(root)
+
+
+class PortAudioBuildTests(unittest.TestCase):
+    def test_brepro_is_a_cmake_cache_option_not_ldflags(self) -> None:
+        self.assertIn("-DCMAKE_SHARED_LINKER_FLAGS=/Brepro", CMAKE_OPTIONS)
+
+    def test_arch_flag_only_for_visual_studio_generators(self) -> None:
+        src, bld = Path("src"), Path("bld")
+        default = cmake_configure_cmd("cmake", src, bld, {})
+        self.assertIn("-A", default)
+        vs = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR": "Visual Studio 17 2022"})
+        self.assertIn("-A", vs)
+        ninja = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR": "Ninja"})
+        self.assertNotIn("-A", ninja)
+        self.assertIn("-DCMAKE_BUILD_TYPE=Release", ninja)
+        plat = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR_PLATFORM": "x64"})
+        self.assertNotIn("-A", plat)
+
+    def test_find_built_dll_multi_and_single_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bld = Path(tmp)
+            (bld / "portaudio.dll").write_bytes(b"x")
+            self.assertEqual(find_built_dll(bld), bld / "portaudio.dll")
+            (bld / "Release").mkdir()
+            (bld / "Release" / "portaudio.dll").write_bytes(b"y")
+            self.assertEqual(find_built_dll(bld), bld / "Release" / "portaudio.dll")
+
+    def test_download_retries_with_timeout_then_succeeds(self) -> None:
+        import io
+
+        calls: list[float] = []
+
+        def opener(url: str, timeout: float):
+            calls.append(timeout)
+            if len(calls) < 3:
+                raise TimeoutError("stalled")
+            return io.BytesIO(b"payload")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "f.part"
+            fetch_with_retry("https://example.invalid/x", dest, attempts=4, timeout_sec=5.0, opener=opener, sleep=lambda _s: None)
+            self.assertEqual(dest.read_bytes(), b"payload")
+        self.assertEqual(calls, [5.0, 5.0, 5.0])
+
+    def test_download_gives_up_after_attempts(self) -> None:
+        def opener(url: str, timeout: float):
+            raise TimeoutError("stalled")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "f.part"
+            with self.assertRaises(RuntimeError):
+                fetch_with_retry("https://example.invalid/x", dest, attempts=2, opener=opener, sleep=lambda _s: None)
+            self.assertFalse(dest.exists())
+
+
+class SmokeLineReaderTests(unittest.TestCase):
+    def test_deadline_is_respected_when_child_writes_no_newline(self) -> None:
+        import time
+
+        from smoke_test import LineReader
+
+        r_fd, w_fd = os.pipe()
+        reader_stream = os.fdopen(r_fd, "r")
+        writer = os.fdopen(w_fd, "w")
+        try:
+            writer.write("first\npartial-without-newline")
+            writer.flush()
+            start = time.monotonic()
+            got = list(LineReader(reader_stream).lines_until(start + 1.0))
+            self.assertEqual(got, ["first\n"])
+            self.assertLess(time.monotonic() - start, 3.0)
+        finally:
+            writer.close()
 
 
 class LicenseExpressionTests(unittest.TestCase):

@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 
 PORTAUDIO_VERSION = "19.7.0"
@@ -58,7 +59,13 @@ CMAKE_OPTIONS = (
     "-DPA_BUILD_EXAMPLES=OFF",
     # PortAudio 19.7.0 declares cmake_minimum_required(2.8); CMake 4 needs this.
     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+    # Reproducible link (no timestamp in the PE header). Passed as a cache variable rather
+    # than via LDFLAGS so it applies regardless of the caller's environment or generator.
+    "-DCMAKE_SHARED_LINKER_FLAGS=/Brepro",
 )
+
+DOWNLOAD_TIMEOUT_SEC = 60.0
+DOWNLOAD_ATTEMPTS = 4
 
 # Backport of PortAudio commit 17967f32de95f2179e7f7caa9632a79c5d59a2ea.
 # (relative path, buggy text, fixed text, expected occurrences)
@@ -105,15 +112,64 @@ def apply_wdmks_free_fix(source_root: Path) -> None:
             raise RuntimeError(f"{rel}: WDM/KS free bug still present after patching")
 
 
+def fetch_with_retry(
+    url: str,
+    dest: Path,
+    attempts: int = DOWNLOAD_ATTEMPTS,
+    timeout_sec: float = DOWNLOAD_TIMEOUT_SEC,
+    opener=urllib.request.urlopen,
+    sleep=time.sleep,
+) -> None:
+    """Download `url` to `dest` with a per-request socket timeout and exponential back-off.
+
+    `urlretrieve` has no timeout, so a stalled server could hang CI until the job limit.
+    """
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        print(f"Downloading {url} (attempt {attempt}/{attempts})...", flush=True)
+        try:
+            with opener(url, timeout=timeout_sec) as resp, dest.open("wb") as out:
+                shutil.copyfileobj(resp, out, 1024 * 1024)
+            return
+        except Exception as exc:  # URLError, socket timeout, HTTP errors, truncated reads
+            last = exc
+            dest.unlink(missing_ok=True)
+            print(f"  download failed: {exc}", flush=True)
+            if attempt < attempts:
+                sleep(min(30.0, 2.0 ** attempt))
+    raise RuntimeError(f"could not download {url} after {attempts} attempts: {last}")
+
+
+def cmake_configure_cmd(cmake: str, source_root: Path, build_dir: Path, env: dict[str, str]) -> list[str]:
+    """CMake configure command. `-A x64` is only valid for Visual Studio generators, so it is
+    passed only when no other generator was requested via CMAKE_GENERATOR; single-config
+    generators (Ninja, NMake) get CMAKE_BUILD_TYPE=Release instead."""
+    cmd = [cmake, "-S", str(source_root), "-B", str(build_dir)]
+    generator = env.get("CMAKE_GENERATOR", "").strip()
+    if not generator or generator.startswith("Visual Studio"):
+        if not env.get("CMAKE_GENERATOR_PLATFORM", "").strip():
+            cmd += ["-A", "x64"]
+    else:
+        cmd.append("-DCMAKE_BUILD_TYPE=Release")
+    return cmd + list(CMAKE_OPTIONS)
+
+
+def find_built_dll(build_dir: Path) -> Path:
+    """Multi-config generators put the DLL in Release/, single-config ones in the build root."""
+    built = sorted(build_dir.glob("Release/portaudio*.dll")) or sorted(build_dir.glob("portaudio*.dll"))
+    if len(built) != 1:
+        raise FileNotFoundError(f"expected one PortAudio DLL in {build_dir}, found {built}")
+    return built[0]
+
+
 def download_source(cache_dir: Path) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     tgz = cache_dir / PORTAUDIO_TGZ_NAME
     if tgz.is_file() and sha256_file(tgz) == PORTAUDIO_SHA256:
         print(f"Using cached {tgz}", flush=True)
         return tgz
-    print(f"Downloading {PORTAUDIO_URL}...", flush=True)
     part = tgz.with_suffix(".tgz.part")
-    urllib.request.urlretrieve(PORTAUDIO_URL, part)
+    fetch_with_retry(PORTAUDIO_URL, part)
     digest = sha256_file(part)
     if digest != PORTAUDIO_SHA256:
         part.unlink(missing_ok=True)
@@ -146,20 +202,16 @@ def build_portaudio(work_dir: Path, cache_dir: Path) -> Path:
     apply_wdmks_free_fix(source_root)
 
     env = os.environ.copy()
-    env["LDFLAGS"] = (env.get("LDFLAGS", "") + " /Brepro").strip()
     cmake = shutil.which("cmake") or "cmake"
-    cmd = [cmake, "-S", str(source_root), "-B", str(build_dir), "-A", "x64", *CMAKE_OPTIONS]
+    cmd = cmake_configure_cmd(cmake, source_root, build_dir, env)
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=env)
     cmd = [cmake, "--build", str(build_dir), "--config", "Release"]
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=env)
 
-    built = sorted((build_dir / "Release").glob("portaudio*.dll"))
-    if len(built) != 1:
-        raise FileNotFoundError(f"expected one PortAudio DLL in {build_dir / 'Release'}, found {built}")
     out = work_dir / DLL_NAME
-    shutil.copy2(built[0], out)
+    shutil.copy2(find_built_dll(build_dir), out)
     check_dll_host_apis(out)
     print(f"Built {out} sha256={sha256_file(out)}", flush=True)
     return out

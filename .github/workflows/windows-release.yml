@@ -20,6 +20,7 @@ jobs:
   build-windows:
     name: Build & Smoke-Test Windows x64
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -62,6 +63,12 @@ jobs:
         working-directory: native
         run: cargo test --locked --workspace
 
+      - name: Cache downloaded third-party sources (PortAudio, Hamlib)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: dist/windows/cache
+          key: windows-third-party-${{ hashFiles('packaging/windows/build_portaudio.py', 'packaging/windows/build_windows.py') }}
+
       - name: Determine release version
         id: meta
         shell: pwsh
@@ -96,7 +103,7 @@ jobs:
         shell: pwsh
         run: python packaging/windows/build_windows.py --version "${{ steps.meta.outputs.version }}"
 
-      - name: Verify ohf-gui.exe DLL imports (no MSVC redistributable dependency)
+      - name: Verify static MSVC runtime (ohf-gui.exe, bundled PortAudio DLL)
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -106,10 +113,15 @@ jobs:
               Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
               Select-Object -First 1
             if ($dumpbin) {
-              $deps = & $dumpbin.FullName /dependents "dist\windows\stage\ohf-gui.exe"
-              $deps | Out-Host
-              if ($deps -match '(?i)vcruntime140|msvcp140') {
-                throw "ohf-gui.exe unexpectedly depends on dynamic MSVC runtime DLLs!"
+              $pa = @(Get-ChildItem -Path "dist\windows\stage" -Recurse -Filter libportaudio64bit.dll |
+                Where-Object { $_.FullName -match 'portaudio-binaries' })
+              if ($pa.Count -ne 1) { throw "Expected one bundled libportaudio64bit.dll, found $($pa.Count)" }
+              foreach ($bin in @("dist\windows\stage\ohf-gui.exe", $pa[0].FullName)) {
+                $deps = & $dumpbin.FullName /dependents $bin
+                $deps | Out-Host
+                if ($deps -match '(?i)vcruntime140|msvcp140') {
+                  throw "$bin unexpectedly depends on dynamic MSVC runtime DLLs!"
+                }
               }
             }
           }
