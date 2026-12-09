@@ -451,3 +451,120 @@ def test_supervise_backoff_keeps_growing_when_respawn_raises(monkeypatch: pytest
     mgr._supervise()
     # Every failed respawn happens long after the last successful spawn; backoff must still grow.
     assert waits[:4] == [2.0, 4.0, 8.0, 16.0], waits
+
+
+# --- shared serial handle: close() and RTS/DTR PTT must not race a CAT poll --------------------
+
+
+def _fake_serial_module(monkeypatch: pytest.MonkeyPatch):
+    import types
+
+    ports: dict[str, object] = {}
+
+    class FakeSerial:
+        def __init__(self) -> None:
+            self.port = ""
+            self.baudrate = 0
+            self.timeout = 0.0
+            self.rts = False
+            self.dtr = False
+            self.closed = False
+            self.line_writes: list[tuple[str, bool]] = []
+
+        def open(self) -> None:
+            ports[self.port] = self
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def read(self, n: int = 1) -> bytes:
+            return b""
+
+        def close(self) -> None:
+            self.closed = True
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name in ("rts", "dtr"):
+                self.__dict__.setdefault("line_writes", []).append((name, bool(value)))
+            object.__setattr__(self, name, value)
+
+    mod = types.ModuleType("serial")
+    mod.Serial = FakeSerial  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "serial", mod)
+    return ports
+
+
+def _runs_while_locked(lock: threading.Lock, fn) -> tuple[bool, bool]:
+    """Hold `lock`, run `fn` in a thread; return (finished_while_locked, finished_after_release)."""
+    done = threading.Event()
+    lock.acquire()
+    t = threading.Thread(target=lambda: (fn(), done.set()), daemon=True)
+    t.start()
+    finished_while_locked = done.wait(0.3)
+    lock.release()
+    finished_after = done.wait(3.0)
+    t.join(1.0)
+    return finished_while_locked, finished_after
+
+
+def test_kenwood_close_waits_for_inflight_cat_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    from open_hf_l2.rig_io import KenwoodCatPtt
+
+    ports = _fake_serial_module(monkeypatch)
+    # Separate PTT port: set_ptt(False) does not take the CAT lock, so only close() itself is under test.
+    k = KenwoodCatPtt(port="COM10", ptt_mode="rts", ptt_port="COM11")
+    cat_ser = ports["COM10"]
+    during, after = _runs_while_locked(k._io_lock, k.close)
+    assert not during, "close() closed the shared CAT handle while a poll held the I/O lock"
+    assert after and cat_ser.closed and k._ser is None  # type: ignore[attr-defined]
+    assert k.get_dial_freq_hz() is None  # a poll after close fails cleanly instead of raising
+
+
+def test_kenwood_rts_on_shared_port_takes_io_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from open_hf_l2.rig_io import KenwoodCatPtt
+
+    ports = _fake_serial_module(monkeypatch)
+    k = KenwoodCatPtt(port="COM10", ptt_mode="rts")  # PTT line on the same port as CAT
+    during, after = _runs_while_locked(k._io_lock, lambda: k.set_ptt(True))
+    assert not during, "RTS write on the CAT port must wait for an in-flight poll"
+    assert after and ("rts", True) in ports["COM10"].line_writes  # type: ignore[attr-defined]
+    k.close()
+    assert k.set_ptt(True) is False  # closed: refuses instead of raising
+
+
+def test_kenwood_rts_on_separate_port_does_not_wait_for_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    from open_hf_l2.rig_io import KenwoodCatPtt
+
+    ports = _fake_serial_module(monkeypatch)
+    k = KenwoodCatPtt(port="COM10", ptt_mode="rts", ptt_port="COM11")
+    during, after = _runs_while_locked(k._io_lock, lambda: k.set_ptt(True))
+    assert during, "PTT on its own COM port must never wait for a slow CAT poll"
+    assert ("rts", True) in ports["COM11"].line_writes  # type: ignore[attr-defined]
+    k.close()
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "openpty"), reason="needs a pty")
+def test_civ_close_waits_for_inflight_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from open_hf_l2 import rig_io
+
+    if not rig_io._HAS_TERMIOS:
+        pytest.skip("termios CI-V path only")
+    master, slave = os.openpty()
+    try:
+        c = rig_io.CivPtt(port=os.ttyname(slave), baud=19200)
+        monkeypatch.setattr(c, "set_ptt", lambda on: True)  # isolate the handle close from PTT-off retries
+        fd = c._fd
+        during, after = _runs_while_locked(c._io_lock, c.close)
+        assert not during, "close() closed the CI-V fd while a poll held the I/O lock"
+        assert after and c._fd is None and fd is not None
+    finally:
+        os.close(master)
+        os.close(slave)

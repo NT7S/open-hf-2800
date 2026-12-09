@@ -2878,7 +2878,7 @@ fn audio_device_picker(
         });
         if missing {
             ui.label(
-                RichText::new("Not in the device list. Pick one above, fix the name, or click Refresh Devices.")
+                RichText::new(asel::missing_hint(value, list))
                     .size(11.0)
                     .color(warn),
             );

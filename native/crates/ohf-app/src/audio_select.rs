@@ -169,6 +169,17 @@ pub fn resolve_audio_selection(saved: &str, devices: &[AudioDeviceInfo]) -> Audi
     AudioSelection::Missing { text }
 }
 
+/// One-line hint shown under the picker when the saved value doesn't resolve to a device.
+/// A typed name that matches several devices needs a more specific name; it is not "missing".
+pub fn missing_hint(saved: &str, devices: &[AudioDeviceInfo]) -> &'static str {
+    let v = saved.trim();
+    if !v.is_empty() && !is_numeric(v) && find_device(saved, devices).is_none() && substring_matches(v, devices).len() > 1 {
+        "Add more of the name so only one device matches, or pick one above."
+    } else {
+        "Not in the device list. Pick one above, fix the name, or click Refresh Devices."
+    }
+}
+
 /// Text for the closed picker.
 pub fn audio_selection_text(saved: &str, devices: &[AudioDeviceInfo]) -> String {
     match resolve_audio_selection(saved, devices) {
@@ -396,5 +407,16 @@ mod save_tests {
             AudioSelection::Missing { text } => assert!(text.contains("matches 2 devices"), "{text}"),
             other => panic!("expected Missing, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multi_match_hint_does_not_claim_the_device_is_missing() {
+        let devs = vec![dev(2, "USB Audio CODEC: Audio (hw:2,0)", "ALSA"), dev(4, "USB Audio CODEC: Audio (hw:3,0)", "ALSA")];
+        let multi = missing_hint("USB Audio CODEC", &devs);
+        assert!(!multi.contains("Not in the device list"), "{multi}");
+        assert!(multi.contains("more of the name"), "{multi}");
+        // Truly missing names (and stale numeric ids) keep the "not in the list" hint.
+        assert!(missing_hint("Nonexistent Radio", &devs).starts_with("Not in the device list"));
+        assert!(missing_hint("7", &devs).starts_with("Not in the device list"));
     }
 }

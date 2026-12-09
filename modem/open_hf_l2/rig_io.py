@@ -1732,12 +1732,14 @@ class CivPtt(BasePttDriver):
         try:
             self.set_ptt(False)
         finally:
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
-            if self._ser is not None:
-                self._ser.close()
-                self._ser = None
+            # A dial poll may still be using the handle; close it only while holding the I/O lock.
+            with self._io_lock:
+                if self._fd is not None:
+                    os.close(self._fd)
+                    self._fd = None
+                if self._ser is not None:
+                    self._ser.close()
+                    self._ser = None
 
 
 def parse_kenwood_fa_response(text: str) -> float | None:
@@ -1791,16 +1793,24 @@ class KenwoodCatPtt(BasePttDriver):
     def rig_info(self) -> tuple[int | None, str | None]:
         return (None, f"Kenwood/Flex CAT ({self.port})")
 
-    def _ptt_target_ser(self) -> Any:
-        return self._ptt_ser if self._ptt_ser is not None else self._ser
+    def _set_ptt_line(self, on: bool) -> bool:
+        """RTS/DTR PTT. On a dedicated PTT port nothing else uses the handle. When PTT shares the CAT
+        port, the line write goes under `_io_lock` so it can't race a concurrent `FA;` poll or close()."""
+        attr = self.ptt_mode  # "rts" or "dtr"
+        ptt_ser = self._ptt_ser
+        if ptt_ser is not None:
+            setattr(ptt_ser, attr, bool(on))
+            return True
+        with self._io_lock:
+            ser = self._ser
+            if ser is None:
+                return False
+            setattr(ser, attr, bool(on))
+        return True
 
     def set_ptt(self, on: bool) -> bool:
-        if self.ptt_mode == "rts":
-            self._ptt_target_ser().rts = bool(on)
-            return True
-        if self.ptt_mode == "dtr":
-            self._ptt_target_ser().dtr = bool(on)
-            return True
+        if self.ptt_mode in ("rts", "dtr"):
+            return self._set_ptt_line(on)
         cmd = b"TX;" if on else b"RX;"
         attempts = 1 if on else 2
         for _ in range(attempts):
@@ -1849,14 +1859,15 @@ class KenwoodCatPtt(BasePttDriver):
                 except Exception:
                     pass
                 self._ptt_ser = None
-            if self._ser is not None:
-                try:
-                    self._ser.rts = False
-                    self._ser.dtr = False
-                    self._ser.close()
-                except Exception:
-                    pass
-                self._ser = None
+            with self._io_lock:
+                if self._ser is not None:
+                    try:
+                        self._ser.rts = False
+                        self._ser.dtr = False
+                        self._ser.close()
+                    except Exception:
+                        pass
+                    self._ser = None
 
 
 # ---------------------------------------------------------------------------

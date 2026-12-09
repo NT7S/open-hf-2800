@@ -103,7 +103,7 @@ After the modem connects it asks `rigctld` which rig it is driving. The top bar 
 
 *Fallback:* the `hamlib\` folder also has `start-rigctld-flex.bat`, which runs `rigctld.exe -m 2036 -r 127.0.0.1:60000 -t 4532 -T 127.0.0.1` in a window. Use it with **Start rigctld for me** unticked and port `4532`.
 
-*Alternative without rigctld:* SmartSDR CAT can also create a virtual **serial** CAT port (Kenwood protocol) for the slice; use it with **Option F** below.
+*Alternative without rigctld:* SmartSDR CAT can also create a virtual **serial** CAT port (Kenwood protocol) for the slice; use it with **Option D** below.
 
 #### Option B — FLRIG (XML-RPC)
 - Start **flrig** as usual (default XML-RPC port `12345`).
@@ -114,19 +114,16 @@ After the modem connects it asks `rigctld` which rig it is driving. The top bar 
 - **Important:** Turn **USB SEND** and **USB Keying** **OFF** in your Icom's connector settings so opening the COM port never keys TX unintentionally.
 
 #### Option D — Direct Kenwood / Flex / Elecraft CAT (with optional split RTS/DTR PTT)
-- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port and baud rate (commonly `38400` on Flex SmartSDR CAT / Kenwood / Elecraft), and pick **CAT (`TX;`/`RX;`)** or **Serial RTS / DTR**—with an optional separate COM port for RTS/DTR PTT (no `rigctld` or FLRIG required).
+- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port from **Detected...** and the baud rate (commonly `38400` on Flex SmartSDR CAT / Kenwood / Elecraft), and pick **CAT (`TX;`/`RX;`)** or **Serial RTS / DTR**, with an optional separate COM port for RTS/DTR PTT (no `rigctld` or FLRIG required). The modem reads the dial with `FA;` and, with **PTT Method → CAT**, keys with `TX;` / `RX;`.
+- **FlexRadio SmartSDR:** in **SmartSDR CAT** add a serial (virtual COM) port for your slice and choose it here. If you prefer hardware-style PTT, create a separate SmartSDR CAT PTT port and pick **PTT Method → Serial RTS** (or DTR) with that port as the separate PTT port.
+- The top bar shows **CAT disconnected** if the radio stops answering `FA;`.
+- Use either this or **Option A** for a given radio and COM port, not both: only one program can open a serial port at a time.
 
 #### Option E — Serial RTS or DTR
 - For Digirig, SCU-17, or dedicated serial PTT interfaces, select **Serial RTS** or **Serial DTR** and pick the interface COM port from **Detected...**.
 
 #### Option F — VOX / SignaLink / External App (TCP 8300 PTT)
 - Select **VOX / SignaLink / External App (TCP 8300 PTT)** for audio-triggered VOX interfaces (SignaLink USB) **or** when a third-party client (Winlink Express, Pat, BPQ32, VarAC) controls CAT/PTT directly via `PTT ON`/`PTT OFF` over TCP `8300`. Because this mode has no internal CAT connection, enter or select your dial frequency in the Top HUD for spot/ADIF logging.
-
-#### Option F — Direct Kenwood / Flex / Elecraft serial CAT
-- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port from **Detected...**, and set the baud rate (commonly `38400`). The modem reads the dial with `FA;` and, with **PTT Method → CAT**, keys with `TX;` / `RX;`. No `rigctld` is involved.
-- **FlexRadio SmartSDR:** in **SmartSDR CAT** add a serial (virtual COM) port for your slice and choose it here. If you prefer hardware-style PTT, create a separate SmartSDR CAT PTT port and pick **PTT Method → Serial RTS** (or DTR) with that port as the separate PTT port.
-- The top bar shows **CAT disconnected** if the radio stops answering `FA;`.
-- Use either this or **Option A** for a given radio and COM port, not both: only one program can open a serial port at a time.
 
 ---
 
