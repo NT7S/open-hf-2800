@@ -642,3 +642,56 @@ def test_api_watch_past_200_history_and_tx_hold_blocks_ptt_test_and_calibrate() 
         api.stop()
 
 
+
+
+def _fake_sd_backend():
+    import queue as _q
+    import threading
+
+    from open_hf_l2 import rig_io
+
+    class PTT:
+        def __init__(self):
+            self.calls = []
+
+        def set_ptt(self, on):
+            self.calls.append(bool(on))
+            return True
+
+    class SD:
+        def play(self, *_a, **_k):
+            raise AssertionError("playback must not start after modem stop")
+
+        def stop(self):
+            pass
+
+    class Det:
+        def reset(self):
+            pass
+
+    b = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+    b._sd = SD()
+    b.ptt = PTT()
+    b._tx_abort = threading.Event()
+    b._tx_active = threading.Event()
+    b._tx_lock = threading.Lock()
+    b._detector = Det()
+    b.on_audio_tap = None
+    b.tx_gain = 1.0
+    b.output_device = None
+    b.ptt_lead_ms = 0.0
+    b.ptt_tail_ms = 0.0
+    b._raw_rx_q = _q.Queue()
+    return b
+
+
+def test_modem_stop_before_transmit_starts_never_keys() -> None:
+    import numpy as np
+
+    eng, _ = _engine()
+    b = _fake_sd_backend()
+    eng.backend = b
+    eng.stop()  # no burst active yet
+    b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    assert True not in b.ptt.calls
+    assert b.was_tx_aborted()

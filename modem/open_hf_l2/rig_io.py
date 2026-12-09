@@ -87,6 +87,7 @@ class BaseRigBackend:
 
     _manual_freq_hz: float | None = None
     _tx_inhibited_flag: bool = False
+    _tx_stopped: bool = False
     _last_tx_aborted: bool = False
     on_audio_tap: Callable[[np.ndarray, bool], None] | None = None
 
@@ -106,6 +107,11 @@ class BaseRigBackend:
     def was_tx_aborted(self) -> bool:
         """True if the most recent `transmit()` was inhibited or aborted before completion."""
         return bool(self._last_tx_aborted)
+
+    def stop_tx(self) -> None:
+        """Modem stop/shutdown: inhibit any later key-up and abort a burst in progress."""
+        self._tx_stopped = True
+        self.abort_tx()
 
     def abort_tx(self) -> None:
         """Stop a burst in progress and drop PTT as soon as the backend allows (operator TX Hold)."""
@@ -2051,8 +2057,8 @@ class SoundDeviceBackend(BaseRigBackend):
     def abort_tx(self) -> None:
         """Operator TX Hold: stop playback now; the transmit path then drops PTT in its `finally`."""
         self._last_tx_aborted = True
-        self._tx_abort.set()
         with self._get_tx_lock():
+            self._tx_abort.set()
             try:
                 self._sd.stop()
             finally:
@@ -2062,7 +2068,7 @@ class SoundDeviceBackend(BaseRigBackend):
                     pass
 
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
         self._tx_abort.clear()
@@ -2070,7 +2076,7 @@ class SoundDeviceBackend(BaseRigBackend):
         ptt_attempted = False
         try:
             with self._get_tx_lock():
-                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                     return False
                 ptt_attempted = True
                 keyed = bool(self.ptt.set_ptt(True))
@@ -2086,9 +2092,15 @@ class SoundDeviceBackend(BaseRigBackend):
             self._tx_active.clear()
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
-        self._last_tx_aborted = False
-        self._tx_abort.clear()
-        self._tx_active.set()
+        with self._get_tx_lock():
+            self._tx_active.set()
+            # A Stop/close that landed just before this call must not be wiped: keep its abort.
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
         wd_before = int(getattr(self.ptt, "trip_count", 0))
         ptt_attempted = False
         try:
@@ -2104,7 +2116,7 @@ class SoundDeviceBackend(BaseRigBackend):
             tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
             out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
             with self._get_tx_lock():
-                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                     self._last_tx_aborted = True
                     return
                 ptt_attempted = True
@@ -2143,6 +2155,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_stopped = True
         self._tx_abort.set()
         if self._tx_active.is_set():
             self.abort_tx()
@@ -2232,7 +2245,7 @@ class PipeWireCivBackend(BaseRigBackend):
         return lock
 
     def test_ptt(self, duration_ms: int = 500) -> bool:
-        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+        if self._tx_active.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
             return False
         dur = max(0.1, min(1.0, float(duration_ms) / 1000.0))
         self._tx_abort.clear()
@@ -2240,7 +2253,7 @@ class PipeWireCivBackend(BaseRigBackend):
         ptt_attempted = False
         try:
             with self._get_tx_lock():
-                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                     return False
                 ptt_attempted = True
                 keyed = bool(self.ptt.set_ptt(True))
@@ -2258,8 +2271,8 @@ class PipeWireCivBackend(BaseRigBackend):
     def abort_tx(self) -> None:
         """Operator TX Hold: kill playback now and drop PTT (Windows uses SoundDeviceBackend)."""
         self._last_tx_aborted = True
-        self._tx_abort.set()
         with self._get_tx_lock():
+            self._tx_abort.set()
             proc = self._play_proc
             try:
                 if proc is not None and proc.poll() is None:
@@ -2271,9 +2284,15 @@ class PipeWireCivBackend(BaseRigBackend):
                     pass
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
-        self._last_tx_aborted = False
-        self._tx_abort.clear()
-        self._tx_active.set()
+        with self._get_tx_lock():
+            self._tx_active.set()
+            # A Stop/close that landed just before this call must not be wiped: keep its abort.
+            if getattr(self, "_tx_stopped", False):
+                self._tx_abort.set()
+                self._last_tx_aborted = True
+            else:
+                self._tx_abort.clear()
+                self._last_tx_aborted = False
         wd_before = int(getattr(self.ptt, "trip_count", 0))
         ptt_attempted = False
         tmp_wav: str | None = None
@@ -2284,7 +2303,7 @@ class PipeWireCivBackend(BaseRigBackend):
                     self.on_audio_tap(usb_audio * self.tx_gain, True)
                 except Exception:
                     pass
-            if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+            if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                 self._last_tx_aborted = True
                 return
             lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
@@ -2299,7 +2318,7 @@ class PipeWireCivBackend(BaseRigBackend):
                 wf.setframerate(int(AUDIO_FS_HZ))
                 wf.writeframes(pcm)
             with self._get_tx_lock():
-                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False):
+                if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                     self._last_tx_aborted = True
                     return
                 ptt_attempted = True
@@ -2437,6 +2456,7 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def close(self) -> None:
         self._closed = True
+        self._tx_stopped = True
         self._tx_abort.set()
         if self._tx_active.is_set():
             self.abort_tx()

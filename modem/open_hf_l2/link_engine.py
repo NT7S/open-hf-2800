@@ -410,8 +410,11 @@ class OpenHFLinkEngine:
     def stop(self) -> None:
         self._stopping = True
         self._running = False
-        abort = getattr(self.backend, "abort_tx", None)
-        if abort is not None and self.backend.is_tx_active():
+        # Always latch the stop on the backend (not only when a burst is active): a transmit that
+        # starts right after this call must not key, and must not clear the abort at its start.
+        stop_tx = getattr(self.backend, "stop_tx", None)
+        abort = stop_tx if stop_tx is not None else getattr(self.backend, "abort_tx", None)
+        if abort is not None and (stop_tx is not None or self.backend.is_tx_active()):
             try:
                 abort()
             except Exception:
