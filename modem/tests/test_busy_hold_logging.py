@@ -64,3 +64,17 @@ def test_no_log_when_nothing_is_queued() -> None:
     eng._track_busy_hold(1.0, True)
     eng._track_busy_hold(2.0, False)
     assert not [k for k, _ in log.events if k == "tx_busy_hold"]
+
+
+def test_status_push_key_changes_every_second_while_waiting_with_no_expiry() -> None:
+    """GUI showed "TX waiting: channel busy for 0s" forever: the push key ignored the waited seconds."""
+    from open_hf_l2.api_server import L2ApiServer
+
+    def item(held: float) -> dict:
+        return {"kind": "DGRAM/CHAT", "seq": 5, "state": "waiting", "held_sec": held, "expires_in_sec": None}
+
+    k = L2ApiServer._pending_status_key
+    assert k([item(100.2)]) != k([item(101.1)])
+    assert k([item(100.2)]) == k([item(100.7)])
+    queued = {"kind": "DGRAM/CHAT", "seq": 5, "state": "queued", "held_sec": 0.0, "expires_in_sec": None}
+    assert k([queued]) == k([dict(queued)])

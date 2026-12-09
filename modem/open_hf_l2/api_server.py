@@ -121,10 +121,8 @@ class L2ApiServer:
                 self._log_busy_snapshot(busy, busy_levels(backend), "periodic")
             waiting = bool(self.engine.busy_hold_status().get("tx_waiting_busy"))
             tq = self.engine.tx_queue_status()
-            pending_key = tuple(
-                (i["kind"], i["seq"], i["state"], None if i["expires_in_sec"] is None else int(i["expires_in_sec"]))
-                for i in tq["tx_pending"]
-            )
+            pending_key = self._pending_status_key(tq["tx_pending"])
+            waiting_sec = self.engine.busy_hold_status().get("tx_waiting_sec")
             tx_event_seq = int(getattr(self.engine, "_tx_event_seq", len(self.engine._tx_history)))
             key = (
                 dial,
@@ -133,6 +131,9 @@ class L2ApiServer:
                 busy,
                 self.engine.ignore_busy,
                 waiting,
+                # Whole seconds waited: without them nothing in the key changes while an item waits with no
+                # expiry (fix5 default), so the GUI kept showing "waiting ... for 0 s" forever.
+                None if waiting_sec is None else int(waiting_sec),
                 pending_key,
                 tx_event_seq,
                 tq["tx_hold"],
@@ -140,6 +141,20 @@ class L2ApiServer:
             if last is None or key != last:
                 self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()})
             last = key
+
+    @staticmethod
+    def _pending_status_key(pending: list[dict[str, Any]]) -> tuple[Any, ...]:
+        """Change key for the Pending TX list: state, expiry countdown and whole seconds waited per item."""
+        return tuple(
+            (
+                i["kind"],
+                i["seq"],
+                i["state"],
+                None if i.get("expires_in_sec") is None else int(i["expires_in_sec"]),
+                int(i.get("held_sec") or 0.0) if i.get("state") == "waiting" else 0,
+            )
+            for i in pending
+        )
 
     def _log_busy_snapshot(self, busy: bool, levels: dict[str, Any], reason: str) -> None:
         logger = getattr(self.engine, "logger", None)
