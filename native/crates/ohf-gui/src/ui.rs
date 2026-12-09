@@ -286,7 +286,7 @@ impl OhfGuiApp {
                     }
                     if auto_cq.active {
                         let rem = auto_cq.remaining_timeout_sec();
-                        let lbl = format!("⏹ AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
+                        let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -528,7 +528,7 @@ impl OhfGuiApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("⏹ Stop Auto-CQ")
+                            RichText::new("Stop Auto-CQ")
                                 .strong()
                                 .color(Color32::from_rgb(255, 230, 145)),
                         )
@@ -541,7 +541,7 @@ impl OhfGuiApp {
             } else if ui
                 .add_enabled(
                     daemon_connected && !is_conn,
-                    egui::Button::new("🔁 Auto-CQ"),
+                    egui::Button::new("Auto-CQ"),
                 )
                 .on_hover_text(format!(
                     "Periodically transmit CQ every {}s with automatic timeout after {} min",
@@ -565,7 +565,7 @@ impl OhfGuiApp {
                 );
             }
 
-            let timer_lbl = format!("⏱ {}s / {}m", self.auto_cq_interval_sec, self.auto_cq_timeout_min);
+            let timer_lbl = format!("{}s / {}m", self.auto_cq_interval_sec, self.auto_cq_timeout_min);
             ui.menu_button(timer_lbl, |ui| {
                 ui.label(RichText::new("Auto-CQ Timer Settings").strong());
                 ui.separator();
@@ -640,7 +640,7 @@ impl OhfGuiApp {
                             .color(Color32::from_rgb(255, 224, 145)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("⏹ Stop").clicked() {
+                            if ui.small_button("Stop").clicked() {
                                 self.ctrl.stop_auto_cq("Stopped by operator");
                             }
                         });
@@ -756,7 +756,7 @@ impl OhfGuiApp {
                         });
                     }
                     if ui
-                        .button(RichText::new("🪪 Send QSL...").strong())
+                        .button(RichText::new("Send QSL...").strong())
                         .on_hover_text("Preview, customize, or transmit a template-based ASCII QSL card filled live from the modem")
                         .clicked()
                     {
@@ -1944,7 +1944,7 @@ impl OhfGuiApp {
                         self.refresh_qsl_templates();
                     }
                     if ui
-                        .small_button("📥 Import Template...")
+                        .small_button("Import Template...")
                         .on_hover_text("Copy a custom .txt or .qsl template into your QSL templates folder")
                         .clicked()
                     {
@@ -1965,7 +1965,7 @@ impl OhfGuiApp {
                         });
                     }
                     if ui
-                        .small_button("📂 Templates Folder")
+                        .small_button("Templates Folder")
                         .on_hover_text(&templates_dir)
                         .clicked()
                     {
@@ -1973,7 +1973,7 @@ impl OhfGuiApp {
                         open_in_file_manager(&templates_dir);
                     }
                     if ui
-                        .small_button("📖 Agent Guide")
+                        .small_button("Agent Guide")
                         .on_hover_text("Open AGENT_INSTRUCTIONS.md (tag reference & AI QSL design guide)")
                         .clicked()
                     {
@@ -2126,7 +2126,7 @@ impl OhfGuiApp {
                         .add_enabled(
                             is_connected,
                             egui::Button::new(
-                                RichText::new("📡 Send QSL Over HF (Stream #2)")
+                                RichText::new("Send QSL Over HF (Stream #2)")
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -2151,7 +2151,7 @@ impl OhfGuiApp {
                         }
                     }
 
-                    if ui.button("💾 Save .txt Copy").clicked() {
+                    if ui.button("Save .txt Copy").clicked() {
                         match self.ctrl.save_qsl_card_copy(&self.qsl_selected_template, peer_ov, None) {
                             Ok((path, res)) => {
                                 self.qsl_feedback_msg = Some(format!(
@@ -2167,7 +2167,7 @@ impl OhfGuiApp {
                         }
                     }
 
-                    if ui.button("📋 Copy Text").clicked() {
+                    if ui.button("Copy Text").clicked() {
                         ctx.copy_text(preview.text.clone());
                         self.qsl_feedback_msg = Some("Copied rendered QSL card to clipboard.".into());
                     }

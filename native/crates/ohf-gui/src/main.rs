@@ -125,11 +125,12 @@ fn main() -> eframe::Result<()> {
         "open-hf-2800",
         options,
         Box::new(move |cc| {
-            // Crisp dark SDR instrument theme
+            // Lock crisp dark SDR instrument theme (even when Windows/macOS is in Light Mode)
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = egui::Color32::from_rgb(16, 21, 30);
             visuals.window_fill = egui::Color32::from_rgb(20, 26, 36);
-            cc.egui_ctx.set_visuals(visuals);
+            cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
 
             if let Some(wgpu_state) = &cc.wgpu_render_state {
                 WaterfallGpuResources::init(wgpu_state);
