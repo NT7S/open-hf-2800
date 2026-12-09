@@ -170,20 +170,18 @@ def write_inno_script(
 
     script = work_dir / "compile.iss"
     include = iss_path(PACKAGING_DIR / "open-hf-2800.iss")
-    script.write_text(
-        "\n".join(
-            [
-                f'#define AppVersion "{version}"',
-                f'#define NumericVersion "{numeric_version}"',
-                f'#define StageDir "{iss_path(stage_dir)}"',
-                f'#define OutputDir "{iss_path(release_dir)}"',
-                f'#define OutputBaseFilename "{output_base}"',
-                f'#include "{include}"',
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    setup_ico = REPO_ROOT / "native" / "crates" / "ohf-gui" / "assets" / "open-hf-2800.ico"
+    lines = [
+        f'#define AppVersion "{version}"',
+        f'#define NumericVersion "{numeric_version}"',
+        f'#define StageDir "{iss_path(stage_dir)}"',
+        f'#define OutputDir "{iss_path(release_dir)}"',
+        f'#define OutputBaseFilename "{output_base}"',
+    ]
+    if setup_ico.is_file():
+        lines.append(f'#define SetupIcon "{iss_path(setup_ico)}"')
+    lines.extend([f'#include "{include}"', ""])
+    script.write_text("\n".join(lines), encoding="utf-8")
     return script
 
 

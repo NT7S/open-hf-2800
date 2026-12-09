@@ -33,6 +33,7 @@ from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .qso_cli import cli_qso
 from .regulatory import evaluate_tx_policy
+from .rig_io import parse_freq_input_hz
 from .telemetry import FieldTrialLogger
 from .telemetry_stream import (
     FLAG_BUSY,
@@ -845,7 +846,7 @@ def cli_chat(argv: list[str] | None = None) -> int:
     threading.Thread(target=_event_printer, daemon=True).start()
     print(
         f"Connected to ohf-daemon at {args.host}:{args.port}.\n"
-        f"Commands: /connect <CALL>, /cq <msg>, /sendfile <path>, /status, /id, /disconnect, /quit"
+        f"Commands: /connect <CALL>, /cq <msg>, /qsy <freq|band>, /sendfile <path>, /status, /id, /disconnect, /quit"
     )
 
     try:
@@ -876,12 +877,34 @@ def cli_chat(argv: list[str] | None = None) -> int:
                     f"[FILE TX] Queued {fpath.name} ({fpath.stat().st_size:,} B, sha256={digest[:12]}...) "
                     f"on background Stream #2 — keep typing chat anytime!"
                 )
+            elif s == "/qsy" or s.startswith("/qsy "):
+                arg = s[4:].strip()
+                if not arg:
+                    st = cli.get_status()
+                    df = st.get("dial_freq_hz")
+                    cur = f"{float(df) / 1e6:.4f} MHz" if df else "unknown"
+                    print(f"[QSY] Current dial: {cur}. Usage: /qsy <freq|band> (e.g. /qsy 14.115, /qsy 7088, /qsy 20m)")
+                    continue
+                try:
+                    hz = parse_freq_input_hz(arg)
+                except ValueError as exc:
+                    print(f"[QSY] {exc}")
+                    continue
+                res = cli.qsy(hz)
+                if res.get("ok"):
+                    actual = float(res.get("freq_hz") or hz)
+                    src = "via CAT" if res.get("source") == "cat" else "(manual — no CAT)"
+                    print(f"[QSY] Tuned to {actual / 1e6:.4f} MHz {src}")
+                else:
+                    print(f"[QSY] Failed: {res.get('error', 'unknown error')}")
             elif s == "/id":
                 cli.send_cmd({"cmd": "ID_NOW"})
             elif s == "/status":
                 st = cli.get_status()
+                df = st.get("dial_freq_hz")
+                dial_s = f" | Dial={float(df) / 1e6:.4f} MHz" if df else ""
                 print(
-                    f"[STATUS] {st.get('callsign')} -> {st.get('peer')} ({st.get('state')}) | "
+                    f"[STATUS] {st.get('callsign')} -> {st.get('peer')} ({st.get('state')}){dial_s} | "
                     f"Gear={st.get('tx_gear')} ({st.get('tx_bps')} bps) | SNR={st.get('rx_snr_db')} dB | "
                     f"EVM={st.get('rx_evm_db')} dB | HARQ TX/RX={st.get('harq_repairs_tx')}/{st.get('harq_repairs_rx')} | "
                     f"ID due in {st.get('id_due_in_sec')}s"

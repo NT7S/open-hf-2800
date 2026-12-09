@@ -58,14 +58,14 @@ ohf-daemon --list-audio
 If you prefer a full desktop interface with a live **30–144 Hz GPU waterfall**, spectrum scope, constellation, point-and-click audio/CAT setup wizard, Chat & Resumable Files, 4-Slot Rapid QSO, and Winlink bridge (no terminal flags needed), build and launch the native Rust GUI:
 
 ```bash
-# Requires Rust / Cargo 1.78+ (https://rustup.rs/)
+# Requires Rust / Cargo 1.95+ (https://rustup.rs/)
 git clone https://github.com/NT7S/open-hf-2800.git
 cd open-hf-2800
 python -m venv .venv
 # Activate venv, then:
 pip install -e .
 
-cd native && cargo build --release -p ohf-gui && cd ..
+cd native && cargo build --release --locked -p ohf-gui && cd ..
 
 # Launch GUI (auto-discovers .venv/bin/ohf-daemon and opens the Setup & Calibration wizard):
 ./native/target/release/ohf-gui          # Windows: .\native\target\release\ohf-gui.exe

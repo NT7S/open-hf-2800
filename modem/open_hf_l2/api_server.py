@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
 from .callsign import CallsignAddress
-from .rig_io import busy_levels, format_busy_levels
+from .rig_io import busy_levels, format_busy_levels, parse_freq_input_hz
 from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
@@ -472,12 +472,32 @@ class L2ApiServer:
                 )
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "config": cfg}
-            if cmd == "SET_FREQ":
-                f_hz = float(req["freq_hz"]) if req.get("freq_hz") is not None else None
-                self.engine.backend.set_manual_freq_hz(f_hz)
+            if cmd in ("SET_FREQ", "QSY"):
+                raw_hz = req.get("freq_hz")
+                raw_mhz = req.get("freq_mhz")
+                raw_txt = req.get("freq")
+                if cmd == "SET_FREQ" and raw_hz is None and raw_mhz is None and raw_txt is None:
+                    self.engine.backend.set_manual_freq_hz(None)
+                    st = self.engine.get_status()
+                    self._broadcast_status(st)
+                    return {"ok": True, "cmd": cmd, "freq_hz": st.get("dial_freq_hz"), "source": "cleared"}
+                try:
+                    if raw_hz is not None:
+                        f_hz = float(raw_hz)
+                    elif raw_mhz is not None:
+                        f_hz = float(raw_mhz) * 1e6
+                    elif raw_txt is not None:
+                        f_hz = parse_freq_input_hz(str(raw_txt))
+                    else:
+                        return {"ok": False, "cmd": cmd, "error": "Missing freq_hz, freq_mhz, or freq"}
+                except (TypeError, ValueError) as exc:
+                    return {"ok": False, "cmd": cmd, "error": str(exc)}
+                ok, detail, actual_hz = self.engine.set_dial_freq_hz(f_hz)
                 st = self.engine.get_status()
                 self._broadcast_status(st)
-                return {"ok": True, "cmd": cmd, "freq_hz": st.get("dial_freq_hz")}
+                if ok:
+                    return {"ok": True, "cmd": cmd, "freq_hz": actual_hz, "source": detail}
+                return {"ok": False, "cmd": cmd, "error": detail, "freq_hz": actual_hz}
             if cmd == "ID_NOW":
                 self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}
@@ -733,6 +753,9 @@ class L2ApiClient:
 
     def set_freq(self, freq_hz: float | None) -> dict[str, Any]:
         return self.send_cmd({"cmd": "SET_FREQ", "freq_hz": freq_hz})
+
+    def qsy(self, freq_hz: float) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "QSY", "freq_hz": float(freq_hz)})
 
     def get_status(self) -> dict[str, Any]:
         return self.send_cmd({"cmd": "STATUS"})

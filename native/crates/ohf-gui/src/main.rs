@@ -94,6 +94,18 @@ fn parse_cli_args() -> CliArgs {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/open-hf-2800-256.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            eprintln!("[ohf-gui] warning: failed to decode embedded app icon: {err}");
+            None
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let cli = parse_cli_args();
     let title = match &cli.profile {
@@ -103,19 +115,23 @@ fn main() -> eframe::Result<()> {
 
     let wgpu_setup = WgpuSetupCreateNew {
         native_adapter_selector: Some(Arc::new(select_wgpu_adapter)),
-        ..WgpuSetupCreateNew::default()
+        ..WgpuSetupCreateNew::without_display_handle()
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_app_id("open-hf-2800")
+        .with_inner_size([1240.0, 820.0])
+        .with_min_inner_size([920.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([920.0, 620.0]),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(wgpu_setup),
             ..WgpuConfiguration::default()
         },
-        vsync: true,
         ..Default::default()
     };
 
@@ -132,22 +148,44 @@ fn main() -> eframe::Result<()> {
             visuals.window_fill = egui::Color32::from_rgb(20, 26, 36);
             cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
 
+            let mut gpu_adapter_info = None;
+            let mut gpu_is_software = false;
             if let Some(wgpu_state) = &cc.wgpu_render_state {
                 WaterfallGpuResources::init(wgpu_state);
+                let info = wgpu_state.adapter.get_info();
+                gpu_is_software = matches!(info.device_type, wgpu::DeviceType::Cpu);
+                let desc = if gpu_is_software {
+                    format!("{} ({:?}, software CPU)", info.name, info.backend)
+                } else {
+                    format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
+                };
+                eprintln!("[ohf-gui] graphics adapter: {desc}");
+                gpu_adapter_info = Some(desc);
             }
 
             let egui_ctx = cc.egui_ctx.clone();
             let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 egui_ctx.request_repaint();
             });
-            let cfg = if cli.capture_docs.is_some() {
+            let mut cfg = if cli.capture_docs.is_some() {
                 ClientConfig::default()
             } else {
                 ClientConfig::load_profile(cli.profile.as_deref())
             };
+            if gpu_is_software
+                && !cfg.first_run_complete
+                && cfg.waterfall_fps > ohf_app::SOFTWARE_RENDERER_MAX_WAKE_FPS
+            {
+                cfg.waterfall_fps = ohf_app::SOFTWARE_RENDERER_MAX_WAKE_FPS;
+            }
             let ctrl = Arc::new(AppController::with_profile(cfg, cli.profile, wake_ui));
-            if cli.capture_docs.is_some() {
-                demo_seed::seed_demo_state(&mut ctrl.state.lock().unwrap());
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                st.gpu_adapter_info = gpu_adapter_info;
+                st.gpu_is_software = gpu_is_software;
+                if cli.capture_docs.is_some() {
+                    demo_seed::seed_demo_state(&mut st);
+                }
             }
             Ok(Box::new(OhfGuiApp::new(ctrl, cli.capture_docs)))
         }),
@@ -165,4 +203,21 @@ fn main() -> eframe::Result<()> {
         }
     }
     res
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_to_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded open-hf-2800-256.png must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // Verify transparent corners and opaque center badge.
+        assert_eq!(icon.rgba[3], 0, "top-left corner should be transparent");
+        let center_alpha = icon.rgba[(128 * 256 + 128) * 4 + 3];
+        assert_eq!(center_alpha, 255, "center of icon badge should be opaque");
+    }
 }

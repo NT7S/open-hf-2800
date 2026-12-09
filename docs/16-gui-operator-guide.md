@@ -30,11 +30,11 @@ pip install -e .
 *(If you don't want a git clone, `pip install git+https://github.com/NT7S/open-hf-2800.git` inside a venv also installs `ohf-daemon` on your `PATH`.)*
 
 ### Step 2 — Build (or Download) `ohf-gui`
-If a prebuilt binary is not yet attached to GitHub Releases for your OS, compile `ohf-gui` once with the standard [Rust toolchain](https://rustup.rs/) (`rustup` / `cargo` 1.78+):
+If a prebuilt binary is not yet attached to GitHub Releases for your OS, compile `ohf-gui` once with the standard [Rust toolchain](https://rustup.rs/) (`rustup` / `cargo` 1.95+):
 
 ```bash
 cd native
-cargo build --release -p ohf-gui
+cargo build --release --locked -p ohf-gui
 ```
 
 The standalone executable is written to:

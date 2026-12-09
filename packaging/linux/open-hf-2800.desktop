@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=open-hf-2800
+GenericName=HF Digital Transceiver Client
+Comment=Open-source 2.8 kHz high-throughput HF data modem client
+Exec=ohf-gui
+Icon=open-hf-2800
+Terminal=false
+Categories=Network;HamRadio;Utility;
+Keywords=ham;radio;hf;modem;apsk;cat;pota;winlink;
+StartupWMClass=open-hf-2800

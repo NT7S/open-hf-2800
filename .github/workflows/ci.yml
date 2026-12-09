@@ -44,6 +44,9 @@ jobs:
       - name: Run GUI telemetry, CAT, TNC & KISS regression tests
         run: python modem/tests/test_gui_telemetry_and_cat.py
 
+      - name: Run CAT QSY driver, engine & API tests
+        run: python modem/tests/test_cat_qsy.py
+
       - name: Run TX quality & serial safety tests
         run: python modem/tests/test_tx_check.py
 
@@ -61,3 +64,67 @@ jobs:
 
       - name: Run Wave 4 L2 Wire v2 tests
         run: python modem/tests/test_wave4_l2_v2.py
+
+      - name: Run ohf-daemon CPU & RAM resource-budget check
+        run: python modem/tests/test_resource_budget.py --mode daemon
+
+  test-linux-gui:
+    name: Linux Rust Tests & Wayland GUI Resource Budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Wayland headless compositor and graphics libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            weston \
+            mesa-vulkan-drivers \
+            libegl1 \
+            libgles2 \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: native
+
+      - name: Run Rust workspace unit tests
+        working-directory: native
+        run: cargo test --locked --workspace
+
+      - name: Build release ohf-gui
+        working-directory: native
+        run: cargo build --release --locked -p ohf-gui
+
+      - name: Run Linux Wayland ohf-gui CPU & RAM resource-budget check
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d /tmp/ohf-wayland-XXXXXX)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export WAYLAND_DISPLAY="wayland-ci"
+          weston --backend=headless --no-config --socket="$WAYLAND_DISPLAY" --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
+          WESTON_PID=$!
+          trap 'kill "$WESTON_PID" 2>/dev/null || true; rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          for _ in $(seq 1 50); do
+            if [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+            cat "$XDG_RUNTIME_DIR/weston.log"
+            exit 1
+          fi
+          python3 modem/tests/test_resource_budget.py --mode gui --gui-exe native/target/release/ohf-gui

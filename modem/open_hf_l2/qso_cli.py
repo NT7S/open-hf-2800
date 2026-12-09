@@ -25,6 +25,7 @@ from open_hf_bench.framing import BeaconCaps
 
 from .api_server import L2ApiClient
 from .frames import StreamID
+from .rig_io import parse_freq_input_hz
 from .qso import (
     QsoMessage,
     append_adif_log,
@@ -425,7 +426,8 @@ def cli_qso(argv: list[str] | None = None) -> int:
     )
     print(
         "Keys: c=CQ | w <CALL>=Answer CQ | 1..9=Answer caller | t=TU+Log ADIF | n=TU+Next | "
-        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s 1..4|<HZ> | m=Raw/Struct | o=Override busy | >text | /quit"
+        "r=Chase rv=3 repeat | x=Abort TX | b=Beacon | q=Queue/Heard | g <GEAR> | s 1..4|<HZ> | "
+        "f|qsy <FREQ|BAND> | m=Raw/Struct | o=Override busy | >text | /quit"
     )
     # Start from the daemon's state, and on exit only undo an override that was switched on here
     override_at_start = bool(st_snap.get("ignore_busy", False))
@@ -563,19 +565,29 @@ def cli_qso(argv: list[str] | None = None) -> int:
                     print(f"[QSO] {res.get('error', 'Busy override refused')}")
                 else:
                     print(f"[QSO] Busy override {'ON - listen before transmitting! (o = off)' if override_busy else 'OFF'}")
-            elif low.startswith("f "):
-                mhz = float(s.split()[1])
-                hz = mhz * 1e6 if mhz < 1000.0 else mhz
-                cli.set_freq(hz)
-                sess.dial_freq_hz = hz
-                print(f"[QSO] Dial frequency set to {hz / 1e6:.6f} MHz")
+            elif low.startswith("f ") or low.startswith("qsy ") or low.startswith("/qsy "):
+                parts = s.split(maxsplit=1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                try:
+                    hz = parse_freq_input_hz(arg)
+                except ValueError as exc:
+                    print(f"[QSY] {exc}")
+                    continue
+                res = cli.qsy(hz)
+                if res.get("ok"):
+                    actual = float(res.get("freq_hz") or hz)
+                    sess.dial_freq_hz = actual
+                    src = "via CAT" if res.get("source") == "cat" else "(manual — no CAT)"
+                    print(f"[QSY] Tuned to {actual / 1e6:.4f} MHz {src}")
+                else:
+                    print(f"[QSY] Failed: {res.get('error', 'unknown error')}")
             elif s.startswith(">"):
                 txt = s[1:].strip()
                 dst = sess.active_caller.callsign if sess.active_caller else "CQ"
                 c_hz = sess.active_caller.carrier_hz if sess.active_caller else sess.carrier_hz
                 _send_and_record(dst, int(StreamID.RAW_CQ), txt.encode("utf-8"), txt, carrier_hz=c_hz)
             else:
-                print("Unknown command. Try: c, 1..9, t, n, r, x, b, q, g <GEAR>, s <HZ>, m, o, f <MHZ>, >text, /quit")
+                print("Unknown command. Try: c, 1..9, t, n, r, x, b, q, g <GEAR>, s <HZ>, m, o, f|qsy <FREQ|BAND>, >text, /quit")
     except KeyboardInterrupt:
         pass
     finally:

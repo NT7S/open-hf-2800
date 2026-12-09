@@ -15,7 +15,7 @@ version = "0.4.0-beta.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/NT7S/open-hf-2800"
-rust-version = "1.78"
+rust-version = "1.95"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

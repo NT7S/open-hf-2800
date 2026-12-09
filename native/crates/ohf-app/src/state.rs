@@ -275,6 +275,8 @@ pub struct AppState {
     pub auto_cq: AutoCqStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
+    pub gpu_adapter_info: Option<String>,
+    pub gpu_is_software: bool,
     pub conn_epoch: u64,
     next_transfer_id: u64,
     next_chat_id: u64,
@@ -307,6 +309,8 @@ impl AppState {
             auto_cq: AutoCqStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
+            gpu_adapter_info: None,
+            gpu_is_software: false,
             conn_epoch: 1,
             next_transfer_id: 1,
             next_chat_id: 1,
@@ -1034,11 +1038,26 @@ impl AppController {
 
         let st_tel = Arc::clone(&self.state);
         let wake_tel = Arc::clone(&self.wake_ui);
+        let tel_pacer = Arc::new(Mutex::new(TelemetryWakePacer::new()));
         let on_telemetry = Arc::new(move |frame: TelemetryFrame| {
-            if let Ok(mut s) = st_tel.lock() {
+            let urgent = matches!(
+                frame,
+                TelemetryFrame::Constellation(_) | TelemetryFrame::WaterfallTag(_)
+            );
+            let (fps, is_sw) = if let Ok(mut s) = st_tel.lock() {
                 s.apply_telemetry(frame);
+                (s.config.waterfall_fps, s.gpu_is_software)
+            } else {
+                (60, false)
+            };
+            let should_wake = if let Ok(mut pacer) = tel_pacer.lock() {
+                pacer.should_wake(Instant::now(), fps, is_sw, urgent)
+            } else {
+                true
+            };
+            if should_wake {
+                wake_tel();
             }
-            wake_tel();
         });
 
         let st_dc = Arc::clone(&self.state);
@@ -1582,13 +1601,76 @@ impl AppController {
         self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
     }
 
+    /// Tune transceiver via CAT (when live) or update manual dial frequency, surfacing daemon feedback.
     pub fn set_freq_hz(&self, freq_hz: f64) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.config.manual_freq_hz = freq_hz;
+        if !freq_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&freq_hz) {
+            if let Ok(mut s) = self.state.lock() {
+                s.last_notice = Some(format!(
+                    "Invalid QSY frequency ({:.4} MHz — expected 0.1–1500 MHz).",
+                    freq_hz / 1e6
+                ));
+            }
+            (self.wake_ui)();
+            return;
         }
-        self.send_cmd_async(ControlCmd::SetFreq {
-            freq_hz: Some(freq_hz),
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.config.manual_freq_hz = freq_hz;
+                    s.last_notice = Some(
+                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY."
+                            .into(),
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::SetFreq {
+                freq_hz: Some(freq_hz),
+            }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let actual = resp
+                                .extra
+                                .get("freq_hz")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(freq_hz);
+                            let source = resp
+                                .extra
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("manual");
+                            if source != "cat" {
+                                s.config.manual_freq_hz = actual;
+                            }
+                            if let Some(ls) = &mut s.link_status {
+                                ls.dial_freq_hz = Some(actual);
+                            }
+                            s.last_notice = Some(if source == "cat" {
+                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
+                            } else {
+                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
+                            });
+                        } else {
+                            s.last_notice = Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("QSY failed: {e}"));
+                    }
+                    wake();
+                }
+            }
         });
     }
 
@@ -2289,5 +2371,89 @@ fn migrate_saved_audio_devices(s: &mut AppState) {
     }
     if let Some(id) = migrate_audio_setting(&s.config.audio_out, &s.audio_outputs) {
         s.config.audio_out = id;
+    }
+}
+
+/// Cap software-rendered (`llvmpipe` / WARP) UI repaint wakeups so CPU rasterizers stay cool
+/// and leave ample CPU headroom for real-time 48 kHz audio/DSP on RDP, VMs, and older laptops.
+pub const SOFTWARE_RENDERER_MAX_WAKE_FPS: u16 = 10;
+
+/// Compute the minimum interval between telemetry-triggered UI repaint requests.
+pub fn telemetry_wake_interval(waterfall_fps: u16, gpu_is_software: bool) -> Duration {
+    let mut target_fps = waterfall_fps.clamp(5, 240);
+    if gpu_is_software {
+        target_fps = target_fps.min(SOFTWARE_RENDERER_MAX_WAKE_FPS);
+    }
+    // Slight 0.9x headroom so jittery socket arrivals don't skip every other frame.
+    let nanos = (900_000_000u64) / u64::from(target_fps);
+    Duration::from_nanos(nanos)
+}
+
+/// Coalesces rapid back-to-back telemetry frames (e.g. `FftRow` + `AudioMeter` during TX,
+/// or socket burst reads) into at most one UI repaint per target frame interval.
+pub struct TelemetryWakePacer {
+    last_wake: Option<Instant>,
+}
+
+impl TelemetryWakePacer {
+    pub fn new() -> Self {
+        Self { last_wake: None }
+    }
+
+    pub fn should_wake(
+        &mut self,
+        now: Instant,
+        waterfall_fps: u16,
+        gpu_is_software: bool,
+        urgent: bool,
+    ) -> bool {
+        if urgent {
+            self.last_wake = Some(now);
+            return true;
+        }
+        let min_dt = telemetry_wake_interval(waterfall_fps, gpu_is_software);
+        let due = self
+            .last_wake
+            .map(|prev| now.saturating_duration_since(prev) >= min_dt)
+            .unwrap_or(true);
+        if due {
+            self.last_wake = Some(now);
+        }
+        due
+    }
+}
+
+impl Default for TelemetryWakePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wake_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_back_to_back_telemetry_frames() {
+        let mut p = TelemetryWakePacer::new();
+        let t0 = Instant::now();
+        assert!(p.should_wake(t0, 60, false, false));
+        // Back-to-back AudioMeter right after FftRow should coalesce into the same frame.
+        assert!(!p.should_wake(t0 + Duration::from_millis(1), 60, false, false));
+        // Urgent constellation/tag frame wakes immediately.
+        assert!(p.should_wake(t0 + Duration::from_millis(2), 60, false, true));
+        // Next frame due after ~15 ms at 60 Hz.
+        assert!(!p.should_wake(t0 + Duration::from_millis(10), 60, false, false));
+        assert!(p.should_wake(t0 + Duration::from_millis(18), 60, false, false));
+    }
+
+    #[test]
+    fn caps_software_renderer_wake_rate() {
+        let mut p = TelemetryWakePacer::new();
+        let t0 = Instant::now();
+        assert!(p.should_wake(t0, 60, true, false));
+        // Even if configured for 60 Hz, software renderer caps wakes at 10 Hz (~90 ms).
+        assert!(!p.should_wake(t0 + Duration::from_millis(45), 60, true, false));
+        assert!(p.should_wake(t0 + Duration::from_millis(95), 60, true, false));
     }
 }

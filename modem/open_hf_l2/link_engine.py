@@ -1298,6 +1298,30 @@ class OpenHFLinkEngine:
     def is_calibrating_tx(self) -> bool:
         return bool(self._calibrating_tx)
 
+    def set_dial_freq_hz(self, freq_hz: float) -> tuple[bool, str, float | None]:
+        """QSY transceiver via CAT when active, or update manual dial frequency otherwise.
+
+        Refuses while transmitting or calibrating TX so PTT never hot-switches VFO.
+        On success, resets the adaptive busy-detector baseline if QSY >= 100 Hz and
+        drops any stale held queued TX bound to the previous channel.
+        Returns `(ok, detail, current_dial_freq_hz)` where `detail` is `"cat"`,
+        `"manual"`, or a human-readable refusal/error message.
+        """
+        if self._calibrating_tx or self.backend.is_tx_active():
+            return False, "Cannot QSY while transmitting or calibrating TX", self.backend.get_dial_freq_hz()
+        ok, detail = self.backend.set_dial_freq_hz(freq_hz)
+        actual = self.backend.get_dial_freq_hz()
+        if ok:
+            self._check_busy_context()
+            self._service_tx_queue(time.monotonic(), busy_held=False)
+            shown = actual if actual is not None else float(freq_hz)
+            self._trace(f"[QSY] Tuned to {shown / 1e6:.4f} MHz ({detail})")
+            if self.logger is not None:
+                self.logger.log_event("qsy", freq_hz=round(float(shown), 1), source=detail)
+            return True, detail, actual
+        self._trace(f"[QSY] Refused/failed ({float(freq_hz) / 1e6:.4f} MHz): {detail}")
+        return False, detail, actual
+
     def set_tx_gain(self, gain: float) -> float:
         """Update digital TX gain live on the backend (clamped to 0.05..1.00)."""
         setter = getattr(self.backend, "set_tx_gain", None)
