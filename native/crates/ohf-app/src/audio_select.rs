@@ -1,0 +1,246 @@
+//! Resolving saved audio device settings to a picker entry.
+//!
+//! Settings store the stable `"<name>, <host API>"` form (the daemon's device `id`).
+//! Older settings may hold a PortAudio index such as `"66"`; those are mapped to the
+//! matching device here so the user always sees the device's name.
+
+use ohf_proto::AudioDeviceInfo;
+
+/// What the picker should show for a saved `audio_in` / `audio_out` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSelection {
+    /// Empty setting: the system default device.
+    Default,
+    /// Matches a listed device. `id` is what to store; `label` is what to show.
+    Found { id: String, label: String },
+    /// Not in the current list. `text` is the saved value marked "(not found)".
+    Missing { text: String },
+}
+
+fn is_numeric(value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())
+}
+
+fn hostapi_of(d: &AudioDeviceInfo) -> &str {
+    d.hostapi.as_deref().unwrap_or("").trim()
+}
+
+/// The stable value to store for a device: its `id` when the daemon made it stable,
+/// otherwise `"<name>, <host API>"` built from the reported fields.
+pub fn stable_id(d: &AudioDeviceInfo) -> String {
+    if !is_numeric(&d.id) && !d.id.trim().is_empty() {
+        return d.id.clone();
+    }
+    let api = hostapi_of(d);
+    if !api.is_empty() && d.name.trim() != api {
+        format!("{}, {}", d.name.trim(), api)
+    } else {
+        d.name.trim().to_string()
+    }
+}
+
+/// Human-readable picker text: device name and host API.
+pub fn device_label(d: &AudioDeviceInfo) -> String {
+    let api = hostapi_of(d);
+    if api.is_empty() {
+        d.name.trim().to_string()
+    } else {
+        format!("{} — {}", d.name.trim(), api)
+    }
+}
+
+fn find_device<'a>(saved: &str, devices: &'a [AudioDeviceInfo]) -> Option<&'a AudioDeviceInfo> {
+    let v = saved.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Some(d) = devices.iter().find(|d| d.id.trim() == v) {
+        return Some(d);
+    }
+    if is_numeric(v) {
+        let idx: u32 = v.parse().ok()?;
+        return devices.iter().find(|d| d.index == Some(idx));
+    }
+    if let Some(d) = devices.iter().find(|d| stable_id(d) == v) {
+        return Some(d);
+    }
+    // Bare name (substring configs from older docs): only if exactly one device has it.
+    let mut same_name = devices.iter().filter(|d| d.name.trim() == v);
+    match (same_name.next(), same_name.next()) {
+        (Some(d), None) => Some(d),
+        _ => None,
+    }
+}
+
+pub fn resolve_audio_selection(saved: &str, devices: &[AudioDeviceInfo]) -> AudioSelection {
+    let v = saved.trim();
+    if v.is_empty() {
+        return AudioSelection::Default;
+    }
+    if let Some(d) = find_device(v, devices) {
+        return AudioSelection::Found {
+            id: stable_id(d),
+            label: device_label(d),
+        };
+    }
+    let text = if is_numeric(v) {
+        format!("Device #{v} (not found)")
+    } else {
+        format!("{v} (not found)")
+    };
+    AudioSelection::Missing { text }
+}
+
+/// Text for the closed picker.
+pub fn audio_selection_text(saved: &str, devices: &[AudioDeviceInfo]) -> String {
+    match resolve_audio_selection(saved, devices) {
+        AudioSelection::Default => "Default device".to_string(),
+        AudioSelection::Found { label, .. } => label,
+        AudioSelection::Missing { text } => text,
+    }
+}
+
+/// If `saved` is an old numeric index (or other alias) of a listed device, return its
+/// stable id. `None` when nothing should change (already stable, default, or not found).
+pub fn migrate_audio_setting(saved: &str, devices: &[AudioDeviceInfo]) -> Option<String> {
+    match resolve_audio_selection(saved, devices) {
+        AudioSelection::Found { id, .. } if id != saved.trim() && !is_numeric(&id) => Some(id),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(index: u32, name: &str, api: &str) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: format!("{name}, {api}"),
+            name: name.into(),
+            is_default: false,
+            sample_rates: vec![48000],
+            hostapi: Some(api.into()),
+            index: Some(index),
+        }
+    }
+
+    fn dax_devices() -> Vec<AudioDeviceInfo> {
+        vec![
+            dev(13, "DAX Audio RX 1 (FlexRadio DAX)", "MME"),
+            dev(30, "DAX Audio RX 1 (FlexRadio DAX)", "Windows DirectSound"),
+            dev(66, "DAX Audio RX 1 (FlexRadio DAX)", "Windows WASAPI"),
+            dev(67, "DAX Audio TX (FlexRadio DAX)", "Windows WASAPI"),
+        ]
+    }
+
+    #[test]
+    fn legacy_numeric_setting_maps_to_name_and_host_api() {
+        let devs = dax_devices();
+        assert_eq!(
+            migrate_audio_setting("66", &devs).as_deref(),
+            Some("DAX Audio RX 1 (FlexRadio DAX), Windows WASAPI")
+        );
+        assert_eq!(
+            audio_selection_text("66", &devs),
+            "DAX Audio RX 1 (FlexRadio DAX) — Windows WASAPI"
+        );
+    }
+
+    #[test]
+    fn stable_setting_is_left_alone_and_shown_as_text() {
+        let devs = dax_devices();
+        let saved = "DAX Audio RX 1 (FlexRadio DAX), MME";
+        assert_eq!(migrate_audio_setting(saved, &devs), None);
+        assert_eq!(audio_selection_text(saved, &devs), "DAX Audio RX 1 (FlexRadio DAX) — MME");
+    }
+
+    #[test]
+    fn old_daemon_listing_with_numeric_ids_still_yields_stable_id() {
+        // A daemon from before fix2: id is the index, but name/hostapi/index are present.
+        let mut devs = dax_devices();
+        for d in &mut devs {
+            d.id = d.index.unwrap().to_string();
+        }
+        assert_eq!(
+            migrate_audio_setting("67", &devs).as_deref(),
+            Some("DAX Audio TX (FlexRadio DAX), Windows WASAPI")
+        );
+    }
+
+    #[test]
+    fn missing_device_is_marked_not_found_without_bare_number() {
+        let devs = dax_devices();
+        assert_eq!(audio_selection_text("99", &devs), "Device #99 (not found)");
+        assert_eq!(
+            audio_selection_text("Old USB Codec, MME", &devs),
+            "Old USB Codec, MME (not found)"
+        );
+        assert_eq!(migrate_audio_setting("99", &devs), None);
+        assert_eq!(audio_selection_text("", &devs), "Default device");
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::ClientConfig;
+
+    fn dev(index: u32, name: &str, api: &str) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: format!("{name}, {api}"),
+            name: name.into(),
+            is_default: false,
+            sample_rates: vec![48000],
+            hostapi: Some(api.into()),
+            index: Some(index),
+        }
+    }
+
+    /// What the GUI does on save: migrate against the listed devices, then write client.toml.
+    fn save_like_gui(cfg: &mut ClientConfig, inputs: &[AudioDeviceInfo], outputs: &[AudioDeviceInfo], path: &Path) {
+        if let Some(id) = migrate_audio_setting(&cfg.audio_in, inputs) {
+            cfg.audio_in = id;
+        }
+        if let Some(id) = migrate_audio_setting(&cfg.audio_out, outputs) {
+            cfg.audio_out = id;
+        }
+        std::fs::write(path, toml::to_string_pretty(cfg).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn gui_save_round_trip_writes_device_names_not_indices() {
+        let inputs = vec![
+            dev(13, "DAX Audio RX 1 (FlexRadio DAX A", "MME"),
+            dev(66, "DAX Audio RX 1 (FlexRadio DAX Audio)", "Windows WASAPI"),
+        ];
+        let outputs = vec![
+            dev(47, "DAX Audio TX (FlexRadio DAX Audio)", "Windows DirectSound"),
+            dev(67, "DAX Audio TX (FlexRadio DAX Audio)", "Windows WASAPI"),
+        ];
+        let dir = std::env::temp_dir().join(format!("ohf-audio-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+
+        // Legacy numeric config as Andrew had after fix2.
+        let mut cfg: ClientConfig = toml::from_str("audio_in = \"66\"\naudio_out = \"47\"\n").unwrap();
+        save_like_gui(&mut cfg, &inputs, &outputs, &path);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("audio_in = \"DAX Audio RX 1 (FlexRadio DAX Audio), Windows WASAPI\""), "{raw}");
+        assert!(raw.contains("audio_out = \"DAX Audio TX (FlexRadio DAX Audio), Windows DirectSound\""), "{raw}");
+        assert!(!raw.contains("audio_in = \"66\""), "{raw}");
+
+        // Picking from the list stores the stable id directly.
+        let mut cfg = ClientConfig::default();
+        cfg.audio_in = stable_id(&inputs[0]);
+        cfg.audio_out = stable_id(&outputs[1]);
+        save_like_gui(&mut cfg, &inputs, &outputs, &path);
+        let back: ClientConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.audio_in, "DAX Audio RX 1 (FlexRadio DAX A, MME");
+        assert_eq!(back.audio_out, "DAX Audio TX (FlexRadio DAX Audio), Windows WASAPI");
+        assert_eq!(audio_selection_text(&back.audio_in, &inputs), "DAX Audio RX 1 (FlexRadio DAX A — MME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

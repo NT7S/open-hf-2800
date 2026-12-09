@@ -21,6 +21,7 @@ from typing import Any
 from open_hf_bench.framing import BeaconCaps, GEAR_ID_TO_IDX
 
 from .api_server import L2ApiClient, L2ApiServer
+from .audio_devices import stable_audio_ids as stable_audio_ids
 from .file_transfer import (
     AutoFileReceiver,
     FILE_STREAM_ID,
@@ -91,22 +92,6 @@ def _parse_audio_dev(val: str | None) -> int | str | None:
     except ValueError:
         return val
 
-
-def stable_audio_ids(devs: Any, hostapis: list[str]) -> list[str]:
-    """Device identifiers that survive reboots, USB changes and PortAudio rebuilds.
-
-    Returns `"<name>, <host API>"` for each device. python-sounddevice treats that
-    exact string as a unique match even when the same name appears under MME,
-    DirectSound and WASAPI. Falls back to the numeric index only when two devices
-    share both name and host API.
-    """
-    full: list[str] = []
-    for idx, d in enumerate(devs):
-        h = int(d.get("hostapi", -1))
-        api = hostapis[h] if 0 <= h < len(hostapis) else ""
-        name = str(d.get("name", f"dev-{idx}"))
-        full.append(f"{name}, {api}" if api else name)
-    return [s if full.count(s) == 1 else str(i) for i, s in enumerate(full)]
 
 
 def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
@@ -211,6 +196,24 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "Listen first! Not allowed with --unattended",
     )
     p.add_argument(
+        "--busy-sensitivity",
+        choices=["normal", "low"],
+        default="normal",
+        help="BUSY detector sensitivity. normal = defaults; low = thresholds +3 dB and 7-of-9 hop persistence",
+    )
+    p.add_argument(
+        "--busy-threshold-offset-db",
+        type=float,
+        default=0.0,
+        help="Advanced: extra dB added to the BUSY wideband/tonal/peak thresholds on top of --busy-sensitivity",
+    )
+    p.add_argument(
+        "--busy-hold-timeout",
+        type=float,
+        default=30.0,
+        help="Drop transmissions held by BUSY or TX Hold after this many seconds (default 30; 0 = never, opt-in)",
+    )
+    p.add_argument(
         "--narrow-slots",
         default="",
         help="Enable simultaneous multi-slot 500 Hz RX: 'default' (600,1150,1700,2250 Hz) or comma-separated Hz list",
@@ -257,32 +260,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         return 2
 
     if args.list_devices_json:
-        inputs: list[dict[str, Any]] = []
-        outputs: list[dict[str, Any]] = []
-        ports: list[dict[str, Any]] = []
-        try:
-            import sounddevice as sd
+        from .audio_devices import list_audio_devices
 
-            devs = sd.query_devices()
-            hostapis = [str(h.get("name", "")) for h in sd.query_hostapis()]
-            ids = stable_audio_ids(devs, hostapis)
-            def_in, def_out = sd.default.device
-            for idx, d in enumerate(devs):
-                hostapi_idx = int(d.get("hostapi", -1))
-                entry = {
-                    "id": ids[idx],
-                    "name": str(d.get("name", f"dev-{idx}")),
-                    "hostapi": hostapis[hostapi_idx] if 0 <= hostapi_idx < len(hostapis) else None,
-                    "index": idx,
-                    "is_default": False,
-                    "sample_rates": [int(d.get("default_samplerate", 48000))],
-                }
-                if int(d.get("max_input_channels", 0)) > 0:
-                    inputs.append({**entry, "is_default": idx == def_in})
-                if int(d.get("max_output_channels", 0)) > 0:
-                    outputs.append({**entry, "is_default": idx == def_out})
-        except Exception:
-            pass
+        inputs, outputs = list_audio_devices()
+        ports: list[dict[str, Any]] = []
         try:
             from serial.tools import list_ports
 
@@ -344,6 +325,16 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             if not managed_rigctld.start():
                 print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
 
+    from .rig_io import busy_sensitivity_settings
+
+    busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
+    if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
+        print(
+            f"[ohf-daemon] BUSY sensitivity {args.busy_sensitivity}: thresholds +{busy_sens['offset_db']:.1f} dB, "
+            f"{busy_sens['votes_needed']}-of-{busy_sens['votes_window']} hop persistence",
+            flush=True,
+        )
+
     backend: BaseRigBackend
     if args.backend == "udp":
         bh, bp = _parse_host_port(args.udp_bind)
@@ -364,6 +355,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             tx_timeout_sec=args.tx_timeout,
             narrow_slots_hz=narrow_slots,
             manual_freq_hz=manual_freq,
+            busy_sensitivity=busy_sens,
         )
     else:
         backend = SoundDeviceBackend(
@@ -376,6 +368,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             tx_timeout_sec=args.tx_timeout,
             narrow_slots_hz=narrow_slots,
             manual_freq_hz=manual_freq,
+            busy_sensitivity=busy_sens,
         )
 
     if args.calibrate_tx:
@@ -480,6 +473,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         monitor_dgrams=args.monitor,
         ignore_busy=args.ignore_busy,
         auto_ack_anycast_dgrams=args.auto_ack_anycast,
+        busy_hold_timeout_sec=args.busy_hold_timeout,
     )
     if args.ignore_busy:
         print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)

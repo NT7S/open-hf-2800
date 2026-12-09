@@ -46,7 +46,7 @@ from .regulatory import (
     in_acds_wide_subband,
     is_narrow_gear,
 )
-from .rig_io import BaseRigBackend, RxBurstPacket
+from .rig_io import BaseRigBackend, RxBurstPacket, busy_levels, format_busy_levels
 from .telemetry import FieldTrialLogger
 from .tx_quality import TxQualityMonitor
 
@@ -60,6 +60,11 @@ class PendingDatagram:
     rv: int = 0
     carrier_hz: float = USB_CARRIER_HZ
     ready_at: float = 0.0
+    # Busy-hold bookkeeping (safety: held items expire instead of keying minutes later)
+    held_since: float | None = None
+    ctx_dial_hz: float | None = None
+    ctx_ignore_busy: bool = False
+    ctx_narrow: bool = False
 
 
 @dataclass
@@ -72,6 +77,11 @@ class PendingBeacon:
     seq_num: int = 0
     narrow_mode: bool = True
     carrier_hz: float = USB_CARRIER_HZ
+    held_since: float | None = None
+    ctx_dial_hz: float | None = None
+    ctx_ignore_busy: bool = False
+    ctx_narrow: bool = False
+
 
 
 @dataclass
@@ -232,6 +242,7 @@ class OpenHFLinkEngine:
         ignore_busy: bool = False,
         auto_ack_anycast_dgrams: bool = False,
         dgram_dedup_ttl_sec: float = 120.0,
+        busy_hold_timeout_sec: float = 30.0,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.backend = backend
@@ -292,6 +303,14 @@ class OpenHFLinkEngine:
         self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
         self._pending_control_tx: list[tuple[L2Frame, str, float]] = []
         self._pending_dgrams_tx: list[PendingDatagram] = []
+        self._busy_hold_started = 0.0
+        self._busy_hold_logged = 0.0
+        self._busy_hold_items: list[str] = []
+        # Operator TX Hold (pause the TX queue) and busy-hold expiry.
+        self.tx_hold = False
+        self.busy_hold_timeout_sec = float(busy_hold_timeout_sec)
+        self._tx_history: list[dict[str, Any]] = []
+        self._tx_hold_drop_dial_hz: float | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
         self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
         self.tx_quality = TxQualityMonitor()
@@ -355,6 +374,7 @@ class OpenHFLinkEngine:
 
     def stop(self) -> None:
         self._running = False
+        self._clear_tx_queue_reason("modem stopped")
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -686,6 +706,14 @@ class OpenHFLinkEngine:
             )
             ready_at = time.monotonic() + max(0.0, float(backoff_ms)) / 1000.0
             self._pending_dgrams_tx.append(PendingDatagram(frame=frame, gear_id=g, rv=use_rv, carrier_hz=c_hz, ready_at=ready_at))
+        self._record_tx_item(
+            "queued",
+            kind=f"DGRAM/{self._port_name(stream_id)}",
+            seq=use_seq,
+            gear=g,
+            size=len(payload),
+        )
+        with self._lock:
             if ack_req:
                 self._recent_ack_req_dgrams[use_seq] = (time.monotonic(), g)
             return use_seq
@@ -693,9 +721,12 @@ class OpenHFLinkEngine:
     def cancel_pending_dgrams(self) -> int:
         """Immediately cancel all queued (not-yet-transmitted) datagrams (e.g. Escape key in QSO/contest)."""
         with self._lock:
-            n = len(self._pending_dgrams_tx)
+            removed = list(self._pending_dgrams_tx)
+            n = len(removed)
             self._pending_dgrams_tx.clear()
-            return n
+        for d in removed:
+            self._drop_pending_item(d, "canceled", "canceled by operator", time.monotonic())
+        return n
 
     def set_monitor_dgrams(self, enabled: bool) -> None:
         """Enable/disable promiscuous forwarding of overheard DGRAMs addressed to other stations."""
@@ -721,6 +752,308 @@ class OpenHFLinkEngine:
         if changed and self.logger is not None:
             self.logger.log_event("busy_override", enabled=bool(enabled))
         return True
+
+    def _queued_tx_items(self) -> list[str]:
+        """Human-readable list of transmissions waiting to go out (datagrams, beacons, link data)."""
+        items: list[str] = []
+        with self._lock:
+            for d in self._pending_dgrams_tx:
+                try:
+                    port = StreamID(int(d.frame.stream_id)).name
+                except ValueError:
+                    port = f"port {int(d.frame.stream_id)}"
+                items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
+            for _b in self._pending_beacons_tx:
+                items.append("BEACON")
+            if self.state in ("CONNECTING", "CONNECTED") and (
+                (self._in_flight is not None and not self._in_flight.is_probe)
+                or bool(self._retry_subframes)
+                or any(len(st.tx_buf) > 0 for st in self._streams.values())
+            ):
+                what = self._in_flight.frame.ftype.name if self._in_flight is not None else "DATA"
+                items.append(f"{what} (link with {self.peer_addr.format() if self.peer_addr else 'peer'})")
+        return items
+
+    def _track_busy_hold(self, now: float, held: bool) -> None:
+        """Log when listen-before-talk starts, keeps, or ends holding queued transmissions."""
+        queued = self._queued_tx_items() if held or self._busy_hold_started > 0.0 else []
+        holding = held and bool(queued)
+        levels = busy_levels(self.backend) if holding or self._busy_hold_started > 0.0 else {}
+        if holding and self._busy_hold_started <= 0.0:
+            self._busy_hold_started = now
+            self._busy_hold_logged = now
+            self._busy_hold_items = queued
+            self._busy_hold_log("TX held by BUSY", 0.0, queued, levels)
+        elif holding and now - self._busy_hold_logged >= 5.0:
+            self._busy_hold_logged = now
+            self._busy_hold_items = queued
+            self._busy_hold_log("TX still held by BUSY", now - self._busy_hold_started, queued, levels)
+        elif not holding and self._busy_hold_started > 0.0:
+            held_sec = now - self._busy_hold_started
+            if held:
+                reason = "nothing queued any more"
+            elif self.ignore_busy:
+                reason = "released by operator override"
+            else:
+                reason = "channel clear"
+            items = self._busy_hold_items
+            self._busy_hold_started = 0.0
+            self._busy_hold_items = []
+            self._busy_hold_log(f"TX hold ended ({reason})", held_sec, items, levels)
+
+    def _busy_hold_log(self, what: str, held_sec: float, items: list[str], levels: dict[str, Any]) -> None:
+        desc = "; ".join(items[:4]) + (f"; +{len(items) - 4} more" if len(items) > 4 else "")
+        override = "on" if self.ignore_busy else "off"
+        self._trace(f"[BUSY] {what}: {desc} — held {held_sec:.1f}s, override {override}{format_busy_levels(levels)}")
+        if self.logger is not None:
+            self.logger.log_event(
+                "tx_busy_hold",
+                what=what,
+                queued=items,
+                held_sec=round(held_sec, 2),
+                ignore_busy=bool(self.ignore_busy),
+                **levels,
+            )
+
+    def busy_hold_status(self) -> dict[str, Any]:
+        if self._busy_hold_started <= 0.0:
+            return {"tx_waiting_busy": False, "tx_waiting_desc": None, "tx_waiting_sec": None}
+        queued = self._queued_tx_items()
+        desc = "; ".join(queued[:3]) + (f"; +{len(queued) - 3} more" if len(queued) > 3 else "")
+        return {
+            "tx_waiting_busy": True,
+            "tx_waiting_desc": desc or None,
+            "tx_waiting_sec": round(max(0.0, time.monotonic() - self._busy_hold_started), 1),
+        }
+
+    # ------------------------------------------------------------------
+    # Pending TX queue: busy-hold expiry, stale-context drop, operator TX Hold, per-item status
+    # ------------------------------------------------------------------
+
+    def _dial_cached_hz(self) -> float | None:
+        """Last known CAT dial without touching rigctld (falls back to the manual frequency)."""
+        cat = getattr(self.backend, "_cat", None)
+        f = getattr(cat, "_freq_hz", None) if cat is not None else None
+        if f is None:
+            f = getattr(self.backend, "_manual_freq_hz", None)
+        return float(f) if f else None
+
+    def _tx_context(self) -> tuple[float | None, bool, bool]:
+        return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
+
+    @staticmethod
+    def _port_name(stream_id: int) -> str:
+        try:
+            return StreamID(int(stream_id)).name
+        except ValueError:
+            return f"port {int(stream_id)}"
+
+    def _dgram_label(self, d: PendingDatagram) -> str:
+        return f"DGRAM/{self._port_name(d.frame.stream_id)} seq={d.frame.seq} gear={d.gear_id}"
+
+    def _record_tx_item(
+        self,
+        state: str,
+        *,
+        kind: str,
+        seq: int,
+        gear: str,
+        size: int,
+        reason: str = "",
+        held_sec: float = 0.0,
+        dur_sec: float | None = None,
+    ) -> None:
+        """Record a per-item TX state change for the GUI (status) and the session JSONL."""
+        from datetime import datetime, timezone
+
+        rec = {
+            "utc": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+            "state": state,
+            "item_kind": kind,
+            "seq": int(seq),
+            "gear": gear,
+            "bytes": int(size),
+            "held_sec": round(float(held_sec), 1),
+            "dur_sec": None if dur_sec is None else round(float(dur_sec), 2),
+            "reason": reason,
+        }
+        with self._lock:
+            self._tx_history.append(rec)
+            if len(self._tx_history) > 200:
+                del self._tx_history[: len(self._tx_history) - 200]
+        if self.logger is not None:
+            self.logger.log_event("tx_item", **rec)
+
+    def _drop_pending_item(self, item: PendingDatagram | PendingBeacon, state: str, reason: str, now: float) -> None:
+        held = (now - item.held_since) if item.held_since is not None else 0.0
+        if isinstance(item, PendingDatagram):
+            kind, seq, gear, size = (
+                f"DGRAM/{self._port_name(item.frame.stream_id)}",
+                item.frame.seq,
+                item.gear_id,
+                len(item.frame.payload),
+            )
+        else:
+            kind, seq, gear, size = "BEACON", item.seq_num, "G0" if item.narrow_mode else "G1", 0
+        self._trace(f"[TX QUEUE] {state.upper()}: {kind} seq={seq} — {reason}")
+        self._record_tx_item(state, kind=kind, seq=seq, gear=gear, size=size, reason=reason, held_sec=held)
+
+    def _service_tx_queue(self, now: float, busy_held: bool) -> None:
+        """Expire or drop held queued transmissions; runs every scheduler tick."""
+        blocked = busy_held or self.tx_hold
+        dial = self._dial_cached_hz()
+        drops: list[tuple[PendingDatagram | PendingBeacon, str, str]] = []
+        with self._lock:
+            for queue_ in (self._pending_dgrams_tx, self._pending_beacons_tx):
+                keep = []
+                for item in queue_:
+                    if blocked and item.held_since is None:
+                        item.held_since = now
+                        item.ctx_dial_hz, item.ctx_ignore_busy, item.ctx_narrow = self._tx_context()
+                        if isinstance(item, PendingDatagram):
+                            self._record_tx_item(
+                                "waiting",
+                                kind=f"DGRAM/{self._port_name(item.frame.stream_id)}",
+                                seq=item.frame.seq,
+                                gear=item.gear_id,
+                                size=len(item.frame.payload),
+                                reason="TX Hold" if self.tx_hold else "channel busy",
+                            )
+                    reason = ""
+                    state = ""
+                    if item.held_since is not None:
+                        held = now - item.held_since
+                        timeout = self.busy_hold_timeout_sec
+                        if timeout > 0.0 and held >= timeout:
+                            state = "expired"
+                            reason = f"channel stayed busy {timeout:.0f} s" if not self.tx_hold else f"TX Hold / busy for {timeout:.0f} s"
+                        elif (
+                            item.ctx_dial_hz is not None
+                            and dial is not None
+                            and abs(dial - item.ctx_dial_hz) >= 100.0
+                        ):
+                            state = "canceled"
+                            reason = f"frequency changed ({item.ctx_dial_hz / 1e6:.4f} -> {dial / 1e6:.4f} MHz)"
+                        elif item.ctx_narrow != bool(self.narrow_only):
+                            state = "canceled"
+                            reason = "mode changed (wide/narrow)"
+                        elif item.ctx_ignore_busy and not self.ignore_busy:
+                            state = "canceled"
+                            reason = "BUSY override turned off"
+                    if state:
+                        drops.append((item, state, reason))
+                    else:
+                        keep.append(item)
+                queue_[:] = keep
+        for item, state, reason in drops:
+            self._drop_pending_item(item, state, reason, now)
+            seq = item.frame.seq if isinstance(item, PendingDatagram) else item.seq_num
+            self._trace(f"[TX QUEUE] TX {state}: seq {seq} — {reason}")
+
+    def set_tx_hold(self, enabled: bool) -> bool:
+        """Operator TX Hold: while on, nothing new is keyed and queued items stay pending (expiry keeps running).
+
+        Turning it on during a burst aborts that burst and drops PTT.
+        """
+        enabled = bool(enabled)
+        with self._lock:
+            changed = enabled != self.tx_hold
+            self.tx_hold = enabled
+        if changed:
+            self._trace(f"[TX QUEUE] TX Hold {'ON: nothing will key; queued items stay pending' if enabled else 'OFF'}")
+            if self.logger is not None:
+                self.logger.log_event("tx_hold", enabled=enabled)
+            if enabled:
+                abort = getattr(self.backend, "abort_tx", None)
+                if abort is not None and self.backend.is_tx_active():
+                    try:
+                        abort()
+                        self._trace("[TX QUEUE] TX Hold aborted the burst in progress and dropped PTT")
+                    except Exception as exc:  # never let an abort failure crash the API thread
+                        self._trace(f"[TX QUEUE] TX Hold abort failed: {exc}")
+        return self.tx_hold
+
+    def cancel_pending_tx(self, seq: int | None = None) -> int:
+        """Cancel one queued datagram (by seq) or all queued datagrams and beacons."""
+        now = time.monotonic()
+        removed: list[PendingDatagram | PendingBeacon] = []
+        with self._lock:
+            if seq is None:
+                removed.extend(self._pending_dgrams_tx)
+                removed.extend(self._pending_beacons_tx)
+                self._pending_dgrams_tx.clear()
+                self._pending_beacons_tx.clear()
+            else:
+                keep = []
+                for d in self._pending_dgrams_tx:
+                    if d.frame.seq == int(seq) and not any(isinstance(r, PendingDatagram) for r in removed):
+                        removed.append(d)
+                    else:
+                        keep.append(d)
+                self._pending_dgrams_tx[:] = keep
+        for item in removed:
+            self._drop_pending_item(item, "canceled", "canceled by operator", now)
+        return len(removed)
+
+    def clear_tx_queue(self, reason: str) -> int:
+        return self._clear_tx_queue_reason(reason)
+
+    def _clear_tx_queue_reason(self, reason: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            removed = list(self._pending_dgrams_tx) + list(self._pending_beacons_tx)
+            self._pending_dgrams_tx.clear()
+            self._pending_beacons_tx.clear()
+        for item in removed:
+            self._drop_pending_item(item, "canceled", reason, now)
+        return len(removed)
+
+    def tx_queue_status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        pending: list[dict[str, Any]] = []
+        with self._lock:
+            for d in self._pending_dgrams_tx:
+                held = (now - d.held_since) if d.held_since is not None else 0.0
+                waiting = d.held_since is not None
+                left = None
+                if waiting and self.busy_hold_timeout_sec > 0.0:
+                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                pending.append(
+                    {
+                        "kind": f"DGRAM/{self._port_name(d.frame.stream_id)}",
+                        "seq": int(d.frame.seq),
+                        "gear": d.gear_id,
+                        "bytes": len(d.frame.payload),
+                        "state": "waiting" if waiting else "queued",
+                        "reason": ("TX Hold" if self.tx_hold else "channel busy") if waiting else "",
+                        "held_sec": round(held, 1),
+                        "expires_in_sec": None if left is None else round(left, 1),
+                    }
+                )
+            for b in self._pending_beacons_tx:
+                held = (now - b.held_since) if b.held_since is not None else 0.0
+                left = None
+                if b.held_since is not None and self.busy_hold_timeout_sec > 0.0:
+                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                pending.append(
+                    {
+                        "kind": "BEACON",
+                        "seq": int(b.seq_num),
+                        "gear": "G0" if b.narrow_mode else "G1",
+                        "bytes": 0,
+                        "state": "waiting" if b.held_since is not None else "queued",
+                        "reason": ("TX Hold" if self.tx_hold else "channel busy") if b.held_since is not None else "",
+                        "held_sec": round(held, 1),
+                        "expires_in_sec": None if left is None else round(left, 1),
+                    }
+                )
+            history = list(self._tx_history[-50:])
+        return {
+            "tx_hold": bool(self.tx_hold),
+            "busy_hold_timeout_sec": float(self.busy_hold_timeout_sec),
+            "tx_pending": pending,
+            "tx_history": history,
+        }
 
     def is_tx_held(self) -> bool:
         """True if listen-before-talk is holding back transmissions right now."""
@@ -776,7 +1109,8 @@ class OpenHFLinkEngine:
                     carrier_hz=float(carrier_hz if carrier_hz is not None else self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
                 )
             )
-            return bseq
+        self._record_tx_item("queued", kind="BEACON", seq=bseq, gear="", size=0)
+        return bseq
 
     def get_heard(self, max_age_sec: float | None = None) -> list[dict[str, Any]]:
         """Return passive Heard List sorted by most recently heard."""
@@ -850,6 +1184,8 @@ class OpenHFLinkEngine:
                 "delay_spread_ms": round(self.last_delay_spread_ms, 3),
                 "doppler_coherence": round(self.last_doppler_coherence, 3),
                 "tx_queue_bytes": tx_q_bytes,
+                **self.busy_hold_status(),
+                **self.tx_queue_status(),
                 "pending_dgrams": len(self._pending_dgrams_tx),
                 "pending_beacons": len(self._pending_beacons_tx),
                 "heard_count": len(self._heard),
@@ -1382,6 +1718,8 @@ class OpenHFLinkEngine:
                 time.sleep(0.05)
 
     def _run_tick(self) -> None:
+            self._track_busy_hold(time.monotonic(), self.is_tx_held())
+            self._service_tx_queue(time.monotonic(), self.is_tx_held())
             # 1. Process any incoming RF bursts first (half-duplex courtesy + fast SACK handling)
             pkt = self.backend.receive(timeout_sec=0.05)
             if pkt is not None:
@@ -1396,6 +1734,10 @@ class OpenHFLinkEngine:
                     and not any(f.ftype == FrameType.ID_FRAME for f, _, _ in self._pending_control_tx)
                 ):
                     self.send_station_id()
+
+            # Operator TX Hold: nothing keys while it is on.
+            if self.tx_hold:
+                return
 
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: tuple[L2Frame, str, float] | None = None
@@ -1482,7 +1824,12 @@ class OpenHFLinkEngine:
                     if now >= self._pending_dgrams_tx[0].ready_at:
                         dgram_item = self._pending_dgrams_tx.pop(0)
             if dgram_item is not None:
-                self._transmit_wire(
+                kind = f"DGRAM/{self._port_name(dgram_item.frame.stream_id)}"
+                size = len(dgram_item.frame.payload)
+                held = (time.monotonic() - dgram_item.held_since) if dgram_item.held_since is not None else 0.0
+                self._record_tx_item("sending", kind=kind, seq=dgram_item.frame.seq, gear=dgram_item.gear_id, size=size, held_sec=held)
+                t0 = time.monotonic()
+                sent = self._transmit_wire(
                     pack_l2_frame(dgram_item.frame),
                     gear_id=dgram_item.gear_id,
                     seq_num=dgram_item.frame.seq,
@@ -1491,11 +1838,22 @@ class OpenHFLinkEngine:
                     label="DGRAM",
                     carrier_hz=dgram_item.carrier_hz,
                 )
+                self._record_tx_item(
+                    "sent" if sent else "failed",
+                    kind=kind,
+                    seq=dgram_item.frame.seq,
+                    gear=dgram_item.gear_id,
+                    size=size,
+                    held_sec=held,
+                    dur_sec=time.monotonic() - t0,
+                    reason="" if sent else "TX not allowed (regulatory or aborted)",
+                )
                 return
 
             # 4b. Drain queued or scheduled periodic L1 Header-Only Micro-Beacons (LBT-safe, IDLE-only for periodic)
             beacon_item: PendingBeacon | None = None
             with self._lock:
+                queued_user_beacons = list(self._pending_beacons_tx)
                 if self._in_flight is None and self._pending_beacons_tx:
                     beacon_item = self._pending_beacons_tx.pop(0)
                 elif (
@@ -1517,7 +1875,15 @@ class OpenHFLinkEngine:
                         carrier_hz=float(self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
                     )
             if beacon_item is not None:
+                queued_beacon = any(b is beacon_item for b in queued_user_beacons)
+                if queued_beacon:
+                    self._record_tx_item("sending", kind="BEACON", seq=beacon_item.seq_num)
+                t0 = time.monotonic()
                 self._transmit_beacon(beacon_item)
+                if queued_beacon:
+                    self._record_tx_item(
+                        "sent", kind="BEACON", seq=beacon_item.seq_num, dur_sec=time.monotonic() - t0
+                    )
                 return
 
             # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame

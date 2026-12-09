@@ -131,6 +131,15 @@ pub struct ClientConfig {
     pub rigctld_rig_path: String,
     /// Serial baud for the managed rigctld (0 = Hamlib default; unused for TCP rigs).
     pub rigctld_serial_speed: u32,
+    /// BUSY detector sensitivity: "normal" (defaults) or "low" (+3 dB thresholds, 7-of-9 hops).
+    #[serde(default = "default_busy_sensitivity")]
+    pub busy_sensitivity: String,
+    /// Advanced: extra dB added to the BUSY thresholds on top of the preset.
+    #[serde(default)]
+    pub busy_threshold_offset_db: f32,
+    /// Drop transmissions held by BUSY / TX Hold after this many seconds (0 = never, opt-in).
+    #[serde(default = "default_busy_hold_timeout")]
+    pub busy_hold_timeout_sec: f32,
     pub serial_port: String,
     pub civ_port: String,
     pub civ_baud: u32,
@@ -212,6 +221,9 @@ impl Default for ClientConfig {
             rigctld_model: RIGCTLD_PRESETS[0].model,
             rigctld_rig_path: RIGCTLD_PRESETS[0].rig_path.into(),
             rigctld_serial_speed: 0,
+            busy_sensitivity: default_busy_sensitivity(),
+            busy_threshold_offset_db: 0.0,
+            busy_hold_timeout_sec: default_busy_hold_timeout(),
             serial_port: "/dev/ttyUSB0".into(),
             civ_port: "/dev/ttyUSB0".into(),
             civ_baud: 19200,
@@ -260,6 +272,14 @@ fn sanitize_profile(name: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect()
+}
+
+fn default_busy_sensitivity() -> String {
+    "normal".to_string()
+}
+
+fn default_busy_hold_timeout() -> f32 {
+    30.0
 }
 
 impl ClientConfig {

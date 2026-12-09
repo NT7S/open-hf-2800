@@ -1,0 +1,209 @@
+"""Held transmissions must expire, be cancelable, clear on stop, and respect operator TX Hold."""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (_ROOT / "modem", _ROOT / "bench", _ROOT / "sim"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from open_hf_l2.frames import StreamID  # noqa: E402
+from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
+from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub  # noqa: E402
+
+
+class _Logger:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def log_event(self, kind: str, **fields) -> None:
+        self.events.append((kind, fields))
+
+
+def _engine(**kw):
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=20.0), seed=4)
+    eng = OpenHFLinkEngine("N0CALL", hub.register("N0CALL"), initial_gear="G4", **kw)
+    log = _Logger()
+    eng.logger = log
+    return eng, log
+
+
+def _queue(eng, text=b"hello"):
+    return eng.send_datagram("CQ", text, stream_id=int(StreamID.CHAT))
+
+
+def _states(log, seq):
+    return [f["state"] for k, f in log.events if k == "tx_item" and f["seq"] == seq]
+
+
+def test_busy_held_item_expires_after_timeout() -> None:
+    eng, log = _engine(busy_hold_timeout_sec=30.0)
+    seq = _queue(eng)
+    eng._service_tx_queue(100.0, busy_held=True)
+    assert eng.tx_queue_status()["tx_pending"][0]["state"] == "waiting"
+    eng._service_tx_queue(129.0, busy_held=True)
+    assert len(eng._pending_dgrams_tx) == 1
+    eng._service_tx_queue(130.5, busy_held=False)  # BUSY cleared after the timeout: must not be sent
+    assert eng._pending_dgrams_tx == []
+    assert "expired" in _states(log, seq)
+
+
+def test_zero_timeout_is_opt_in_never_expires() -> None:
+    eng, _ = _engine(busy_hold_timeout_sec=0.0)
+    _queue(eng)
+    eng._service_tx_queue(0.0, busy_held=True)
+    eng._service_tx_queue(10_000.0, busy_held=True)
+    assert len(eng._pending_dgrams_tx) == 1
+
+
+def test_cancel_one_and_cancel_all() -> None:
+    eng, log = _engine()
+    a = _queue(eng, b"a")
+    b = _queue(eng, b"b")
+    assert eng.cancel_pending_tx(a) == 1
+    assert [d.frame.seq for d in eng._pending_dgrams_tx] == [b]
+    assert eng.cancel_pending_tx(None) == 1
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, a)[-1] == "canceled" and _states(log, b)[-1] == "canceled"
+
+
+def test_stop_clears_queue() -> None:
+    eng, log = _engine()
+    seq = _queue(eng)
+    eng.stop()
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "canceled"
+
+
+def test_override_off_and_frequency_change_drop_held_items() -> None:
+    eng, log = _engine()
+    seq = _queue(eng)
+    eng.ignore_busy = True
+    eng._service_tx_queue(10.0, busy_held=True)
+    eng.ignore_busy = False  # operator turned the override off
+    eng._service_tx_queue(11.0, busy_held=True)
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "canceled"
+
+    eng, log = _engine()
+    seq = _queue(eng)
+    eng.backend._manual_freq_hz = 7_074_000.0
+    eng._service_tx_queue(10.0, busy_held=True)
+    eng.backend._manual_freq_hz = 7_088_000.0  # QSY
+    eng._service_tx_queue(11.0, busy_held=True)
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "canceled"
+
+
+def test_tx_hold_keeps_items_pending_until_expiry() -> None:
+    eng, log = _engine(busy_hold_timeout_sec=30.0)
+    seq = _queue(eng)
+    assert eng.set_tx_hold(True) is True
+    eng._service_tx_queue(0.0, busy_held=False)
+    st = eng.tx_queue_status()
+    assert st["tx_hold"] is True and st["tx_pending"][0]["reason"] == "TX Hold"
+    eng._service_tx_queue(31.0, busy_held=False)
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "expired"
+    assert ("tx_hold", {"enabled": True}) in log.events
+
+
+def test_tx_hold_aborts_burst_in_progress_and_drops_ptt() -> None:
+    eng, log = _engine()
+    calls: list[str] = []
+    eng.backend.abort_tx = lambda: calls.append("abort")
+    eng.backend.is_tx_active = lambda: True
+    eng.set_tx_hold(True)
+    assert calls == ["abort"]
+    eng.set_tx_hold(False)
+    assert calls == ["abort"]
+    assert [f["enabled"] for k, f in log.events if k == "tx_hold"] == [True, False]
+
+
+def test_tx_hold_gates_scheduler_before_control_drain() -> None:
+    import inspect
+
+    src = inspect.getsource(OpenHFLinkEngine._run_tick)
+    assert src.index("if self.tx_hold:") < src.index("3. Drain immediate control frames")
+
+
+def test_sounddevice_backend_abort_stops_playback_and_unkeys_immediately() -> None:
+    import queue as _q
+    import threading
+
+    import numpy as np
+
+    from open_hf_l2 import rig_io
+
+    events: list[tuple[str, float]] = []
+    clock = time.monotonic
+
+    class SD:
+        def __init__(self):
+            self.stopped = threading.Event()
+
+        def play(self, *_a, **_k):
+            events.append(("play", clock()))
+            # Block like a long burst until sd.stop() is called.
+            self.stopped.wait(5.0)
+            events.append(("play_end", clock()))
+
+        def stop(self):
+            events.append(("sd.stop", clock()))
+            self.stopped.set()
+
+    class PTT:
+        def set_ptt(self, on):
+            events.append(("ptt_on" if on else "ptt_off", clock()))
+            return True
+
+    class Det:
+        def reset(self):
+            pass
+
+    b = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+    b._sd = SD()
+    b.ptt = PTT()
+    b._tx_abort = threading.Event()
+    b._tx_active = threading.Event()
+    b._detector = Det()
+    b.on_audio_tap = None
+    b.tx_gain = 1.0
+    b.output_device = None
+    b.ptt_lead_ms = 0.0
+    b.ptt_tail_ms = 500.0
+    b._raw_rx_q = _q.Queue()
+    iq = np.zeros(4800, dtype=np.complex64)
+    th = threading.Thread(target=b.transmit, args=(iq, np.zeros(4800, dtype=np.float32)))
+    th.start()
+    time.sleep(0.2)
+    t_abort = clock()
+    b.abort_tx()
+    th.join(3.0)
+    names = [e for e, _ in events]
+    assert names.index("ptt_on") < names.index("play") < names.index("sd.stop") < names.index("ptt_off")
+    t_off = [t for e, t in events if e == "ptt_off"][0]
+    # PTT drops right after the abort, not after the 500 ms tail delay.
+    assert t_off - t_abort < 0.3, t_off - t_abort
+
+
+def test_restart_starts_with_empty_queue_and_hold_off() -> None:
+    eng, _ = _engine()
+    _queue(eng)
+    eng.set_tx_hold(True)
+    eng.stop()
+    fresh, _ = _engine()
+    st = fresh.tx_queue_status()
+    assert st["tx_pending"] == [] and st["tx_hold"] is False
+
+
+def test_per_item_states_logged_in_order() -> None:
+    eng, log = _engine()
+    seq = _queue(eng)
+    eng._service_tx_queue(0.0, busy_held=True)
+    eng.cancel_pending_tx(seq)
+    assert _states(log, seq) == ["queued", "waiting", "canceled"]

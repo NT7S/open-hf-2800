@@ -1,6 +1,7 @@
 //! `ohf-app` — UI-agnostic client controller, daemon supervisor, ADIF logger & waterfall store.
 
 pub mod adif;
+pub mod audio_select;
 pub mod client;
 pub mod config;
 pub mod diagnostics;

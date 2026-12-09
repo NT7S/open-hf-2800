@@ -278,6 +278,19 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
         args.push("--audio-out".into());
         args.push(cfg.audio_out.trim().into());
     }
+    let sens = cfg.busy_sensitivity.trim().to_ascii_lowercase();
+    if sens == "low" {
+        args.push("--busy-sensitivity".into());
+        args.push("low".into());
+    }
+    if cfg.busy_threshold_offset_db.abs() > 0.01 {
+        args.push("--busy-threshold-offset-db".into());
+        args.push(format!("{:.1}", cfg.busy_threshold_offset_db));
+    }
+    if (cfg.busy_hold_timeout_sec - 30.0).abs() > 0.01 {
+        args.push("--busy-hold-timeout".into());
+        args.push(format!("{:.1}", cfg.busy_hold_timeout_sec.max(0.0)));
+    }
     if !cfg.grid.trim().is_empty() {
         args.push("--grid".into());
         args.push(cfg.grid.trim().into());
@@ -655,4 +668,19 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn busy_sensitivity_and_hold_timeout_flags_only_when_changed() {
+        let mut cfg = ClientConfig::default();
+        let args = build_daemon_args(&cfg, None);
+        assert!(!args.iter().any(|a| a.starts_with("--busy-")));
+        cfg.busy_sensitivity = "low".into();
+        cfg.busy_threshold_offset_db = 1.5;
+        cfg.busy_hold_timeout_sec = 0.0;
+        let args = build_daemon_args(&cfg, None);
+        let pos = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(pos("--busy-sensitivity").as_deref(), Some("low"));
+        assert_eq!(pos("--busy-threshold-offset-db").as_deref(), Some("1.5"));
+        assert_eq!(pos("--busy-hold-timeout").as_deref(), Some("0.0"));
+    }
+
 }

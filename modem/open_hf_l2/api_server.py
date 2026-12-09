@@ -19,24 +19,12 @@ from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
 from .callsign import CallsignAddress
+from .rig_io import busy_levels, format_busy_levels
 from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .regulatory import evaluate_tx_policy
 from .telemetry_stream import OhftTelemetryServer, TAG_BEACON, TAG_CRC_OK, TAG_NARROW, TAG_TO_US
-
-
-def _busy_levels(backend: Any) -> str:
-    """Short level summary from the backend's busy detector, for the [BUSY] log line."""
-    det = getattr(getattr(backend, "_detector", None), "busy_detector", None)
-    if det is None:
-        return ""
-    floor = det.noise_floor_db
-    return (
-        f" (in-band {det.last_total_db:.1f} dBFS, floor "
-        + (f"{floor:.1f}" if floor is not None else "learning")
-        + f" dBFS, peak +{det.last_tonal_db:.1f} dB)"
-    )
 
 
 class L2ApiServer:
@@ -112,8 +100,10 @@ class L2ApiServer:
         """
         last: tuple[Any, ...] | None = None
         last_busy: bool | None = None
+        last_snapshot = time.monotonic()
         while self._running:
             time.sleep(0.5)
+            now = time.monotonic()
             try:
                 backend = self.engine.backend
                 dial = backend.get_dial_freq_hz()
@@ -122,12 +112,49 @@ class L2ApiServer:
             except Exception:
                 continue
             if last_busy is not None and busy != last_busy:
-                self.engine._trace(f"[BUSY] Channel {'BUSY' if busy else 'clear'}{_busy_levels(backend)}")
+                levels = busy_levels(backend)
+                self.engine._trace(f"[BUSY] Channel {'BUSY' if busy else 'clear'}{format_busy_levels(levels)}")
+                self._log_busy_snapshot(busy, levels, "busy_change")
             last_busy = busy
-            key = (dial, cat.get("cat_live"), cat.get("cat_rig_model"), busy, self.engine.ignore_busy)
+            if now - last_snapshot >= 30.0:
+                last_snapshot = now
+                self._log_busy_snapshot(busy, busy_levels(backend), "periodic")
+            waiting = bool(self.engine.busy_hold_status().get("tx_waiting_busy"))
+            tq = self.engine.tx_queue_status()
+            pending_key = tuple(
+                (i["seq"], i["state"], None if i["expires_in_sec"] is None else int(i["expires_in_sec"]))
+                for i in tq["tx_pending"]
+            )
+            history_len = len(self.engine._tx_history)
+            key = (
+                dial,
+                cat.get("cat_live"),
+                cat.get("cat_rig_model"),
+                busy,
+                self.engine.ignore_busy,
+                waiting,
+                pending_key,
+                history_len,
+                tq["tx_hold"],
+            )
             if last is not None and key != last:
                 self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()})
             last = key
+
+    def _log_busy_snapshot(self, busy: bool, levels: dict[str, Any], reason: str) -> None:
+        logger = getattr(self.engine, "logger", None)
+        if logger is None:
+            return
+        try:
+            logger.log_event(
+                "busy_snapshot",
+                reason=reason,
+                channel_busy=bool(busy),
+                ignore_busy=bool(self.engine.ignore_busy),
+                **levels,
+            )
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._running = False
@@ -331,6 +358,21 @@ class L2ApiServer:
                 enabled = bool(req.get("enabled", True))
                 self.engine.set_monitor_dgrams(enabled)
                 return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
+            if cmd == "SET_TX_HOLD":
+                hold = self.engine.set_tx_hold(bool(req.get("enabled", True)))
+                threading.Thread(
+                    target=lambda: self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()}),
+                    daemon=True,
+                ).start()
+                return {"ok": True, "cmd": cmd, "tx_hold": hold}
+            if cmd == "TX_CANCEL":
+                seq = req.get("seq")
+                n = self.engine.cancel_pending_tx(None if seq is None else int(seq))
+                threading.Thread(
+                    target=lambda: self._broadcast({"event": "LINK_STATUS", **self.engine.get_status()}),
+                    daemon=True,
+                ).start()
+                return {"ok": True, "cmd": cmd, "cancelled": n}
             if cmd == "SET_IGNORE_BUSY":
                 ok = self.engine.set_ignore_busy(bool(req.get("enabled", True)))
                 resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}
@@ -372,26 +414,9 @@ class L2ApiServer:
                 self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}
             if cmd == "LIST_AUDIO":
-                inputs: list[dict[str, Any]] = []
-                outputs: list[dict[str, Any]] = []
-                try:
-                    import sounddevice as sd
+                from .audio_devices import list_audio_devices
 
-                    devs = sd.query_devices()
-                    def_in, def_out = sd.default.device
-                    for idx, d in enumerate(devs):
-                        entry = {
-                            "id": str(idx),
-                            "name": str(d.get("name", f"dev-{idx}")),
-                            "is_default": False,
-                            "sample_rates": [int(d.get("default_samplerate", 48000))],
-                        }
-                        if int(d.get("max_input_channels", 0)) > 0:
-                            inputs.append({**entry, "is_default": idx == def_in})
-                        if int(d.get("max_output_channels", 0)) > 0:
-                            outputs.append({**entry, "is_default": idx == def_out})
-                except Exception as exc:
-                    return {"ok": False, "cmd": cmd, "error": str(exc)}
+                inputs, outputs = list_audio_devices()
                 return {"ok": True, "cmd": cmd, "inputs": inputs, "outputs": outputs}
             if cmd == "LIST_SERIAL":
                 ports: list[dict[str, Any]] = []

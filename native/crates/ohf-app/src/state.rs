@@ -48,6 +48,8 @@ pub struct ChatMessage {
     pub text: String,
     pub is_local: bool,
     pub is_system: bool,
+    /// Datagram sequence number of a locally sent message, to look up its TX state.
+    pub tx_seq: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +201,7 @@ impl AppState {
             text: text.into(),
             is_local,
             is_system,
+            tx_seq: None,
         });
     }
 
@@ -807,6 +810,7 @@ impl AppController {
                         if let Ok(mut s) = st_c.lock() {
                             s.audio_inputs = inputs;
                             s.audio_outputs = outputs;
+                            migrate_saved_audio_devices(&mut s);
                         }
                     }
                 }
@@ -829,6 +833,7 @@ impl AppController {
                     s.audio_inputs = inputs;
                     s.audio_outputs = outputs;
                     s.serial_ports = ports;
+                    migrate_saved_audio_devices(&mut s);
                 }
             }
             wake();
@@ -880,13 +885,14 @@ impl AppController {
         if trimmed.is_empty() {
             return;
         }
-        {
+        let chat_idx = {
             let mut st = self.state.lock().unwrap();
             let mc = st.config.callsign.clone();
             st.push_chat(format!("{mc} -> {dst}"), trimmed.to_owned(), true, false);
-        }
+            st.chat.len() - 1
+        };
         (self.wake_ui)();
-        self.send_cmd_async(ControlCmd::DgramTx {
+        let cmd = ControlCmd::DgramTx {
             dst: dst.trim().to_ascii_uppercase(),
             data_b64: B64.encode(trimmed.as_bytes()),
             gear,
@@ -896,6 +902,39 @@ impl AppController {
             ack_req: false,
             carrier_hz,
             backoff_ms: 0.0,
+        };
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — message not sent.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).map(|v| v as u16);
+                    if let (Some(seq), Ok(mut s)) = (seq, st_c.lock()) {
+                        if let Some(m) = s.chat.get_mut(chat_idx) {
+                            m.tx_seq = Some(seq);
+                        }
+                    }
+                    if !resp.ok {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.last_notice = Some(resp.error.unwrap_or_else(|| "Modem rejected the message".into()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(e.to_string());
+                    }
+                }
+            }
+            wake();
         });
     }
 
@@ -1041,6 +1080,20 @@ impl AppController {
         });
     }
 
+    pub fn set_tx_hold(&self, enabled: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(ls) = s.link_status.as_mut() {
+                ls.tx_hold = enabled;
+            }
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::SetTxHold { enabled });
+    }
+
+    pub fn cancel_pending_tx(&self, seq: Option<u16>) {
+        self.send_cmd_async(ControlCmd::TxCancel { seq });
+    }
+
     pub fn id_now(&self) {
         self.send_cmd_async(ControlCmd::IdNow { text: String::new() });
     }
@@ -1095,6 +1148,10 @@ impl AppController {
     }
 
     pub fn save_config(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            migrate_saved_audio_devices(&mut st);
+        }
         let res = {
             let st = self.state.lock().unwrap();
             st.config.save_profile(st.profile_name.as_deref())
@@ -1372,5 +1429,17 @@ impl AppController {
 impl Drop for AppController {
     fn drop(&mut self) {
         self.stop_or_disconnect();
+    }
+}
+
+/// Replace old numeric `audio_in` / `audio_out` settings with the matching device's
+/// stable `"<name>, <host API>"` id, in memory only; the next save writes it to disk.
+fn migrate_saved_audio_devices(s: &mut AppState) {
+    use crate::audio_select::migrate_audio_setting;
+    if let Some(id) = migrate_audio_setting(&s.config.audio_in, &s.audio_inputs) {
+        s.config.audio_in = id;
+    }
+    if let Some(id) = migrate_audio_setting(&s.config.audio_out, &s.audio_outputs) {
+        s.config.audio_out = id;
     }
 }

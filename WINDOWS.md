@@ -51,7 +51,7 @@ Launch **open-hf-2800** from the Start Menu (or double-click `ohf-gui.exe` in th
 
 ### Step 2 — Selecting RX & TX Audio Devices (Sound Card / USB Codec)
 
-Click **Refresh Devices**, then select your radio's audio input and output from **Pick input...** and **Pick output...** (the picker saves the device name and Windows audio API, so USB re-indexing won't shift your selection; you can also type a unique substring of the name):
+Click **Refresh Devices**, then select your radio's audio input and output from the **RX Audio Input** and **TX Audio Output** drop-down pickers (the closed picker shows the selected device's name and Windows audio API, e.g. `DAX Audio RX 1 (FlexRadio DAX Audio) — MME`, and saves the name, not a number, so USB re-indexing won't shift your selection. A setting saved as a number by an older build is matched to its device and shown as the name, and the next save writes the name):
 
 - **Built-in transceiver USB codecs** *(Icom IC-7300 / IC-705 / IC-7610, Yaesu FT-710 / FT-DX10 / FT-991A, Kenwood TS-590SG, etc.)*
   - Look for entries such as `Microphone (USB Audio CODEC)` for **RX Audio Input** and `Speakers (USB Audio CODEC)` for **TX Audio Output** (or type `USB Audio CODEC`).
@@ -160,6 +160,46 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ---
 
+## 6a. Pending TX, TX Hold, and BUSY Sensitivity
+
+**Pending TX / Sent TX.** Chat & Files and Rapid QSO both show a *Pending TX* queue and a *Sent TX* log under the
+conversation. Every outgoing datagram or beacon carries its own status, with the time of each change:
+
+| Status | Meaning |
+|---|---|
+| ⏳ Queued | Accepted by the modem, waiting for its turn (channel clear). |
+| ⏸ Waiting | Held by channel BUSY or by TX Hold. Shows a countdown to expiry. |
+| 📡 Sending | The radio is keyed and this item is on the air. |
+| ✔ Sent | Transmission finished. Nothing is shown as sent before it went out. |
+| ⌛ Expired | Dropped because it stayed held longer than the Held TX Expiry. |
+| ✖ Canceled | You canceled it (row **Cancel** or **Cancel All**), stopped the modem, or changed frequency, mode or the BUSY override while it was held. |
+| ⚠ Failed | The modem tried to send it and the transmit path returned an error. |
+
+Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)]`.
+
+- **Held TX Expiry** (Setup, default 30 s). A transmission that has been waiting on BUSY or TX Hold this long is
+  dropped, with the notice "TX canceled: channel stayed busy 30 s". This prevents a message held by a false BUSY
+  from keying minutes later, possibly into an antenna. Setting it to 0 turns expiry off; do that only on purpose.
+- A held item is also canceled if the dial moves 100 Hz or more, the wide/narrow mode changes, or you turn the
+  BUSY override from ON to OFF while it waits.
+- **Stop Modem** clears the queue. A restart starts with an empty queue.
+
+**TX Hold (top bar).** "TX Hold" is the operator pause for all transmissions.
+- While it is ON, the top bar shows the **TX HOLD** pill, nothing keys, and queued items stay pending. Their expiry
+  countdown keeps running.
+- Switching it ON during a transmission stops the burst and drops PTT right away.
+- Switching it OFF lets pending items transmit, as long as they have not expired and the channel is clear.
+- Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
+
+**BUSY Sensitivity** (Setup).
+- **Normal** (default) uses the upstream thresholds.
+- **Low** raises the BUSY wideband/tonal/peak thresholds by 3 dB and requires 7 of 9 hops. In synthetic tests this
+  stopped slow band-noise swells of about ±4 to ±6 dB from holding TX, and a CW tone 6 dB over the floor still read
+  busy. Slow swells of about ±8 dB can still trip it.
+- **Extra offset (dB)** is an advanced setting added on top of the preset.
+- The session log records which detector branch tripped (wideband, tonal or peak) and by how much, in the
+  `tx_busy_hold` and `busy_snapshot` events.
+
 ## 7. Uninstall
 
 - **Installed via Setup `.exe`:** Open **Windows Settings → Apps → Installed apps**, search for **open-hf-2800**, and click **Uninstall** (or use **Start Menu → open-hf-2800 → Uninstall open-hf-2800**).
@@ -173,7 +213,7 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 - **RX audio is silent even though the right device is selected:**
   - Open **Windows Settings → Privacy & security → Microphone** and verify both **Microphone access** and **Let desktop apps access your microphone** are turned **On**. Windows treats radio USB audio inputs as microphones and silently mutes them if this is off.
 - **Audio stops working after plugging/unplugging USB devices:**
-  - Numeric PortAudio device indices can shift when USB hardware changes. Instead of a number like `6`, enter a unique substring of the device name (for example `USB Audio CODEC` or `DAX Audio RX 1`) in the Setup tab.
+  - Numeric PortAudio device indices can shift when USB hardware changes. The Setup tab pickers show and save the device name and Windows audio API instead; an older numeric setting is converted to the name automatically. If a saved device is missing, the picker shows it marked `(not found)`.
 - **`Access Denied` on `COMx`:**
   - Only one Windows application can open a serial COM port at a time. Close any other program using that port, or use **FLRIG** or **Hamlib `rigctld`** so multiple programs can share CAT/PTT.
 - **SmartScreen or antivirus blocks `ohf-daemon.exe` or `ohf-gui.exe`:**

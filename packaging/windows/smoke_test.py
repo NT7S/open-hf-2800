@@ -92,6 +92,9 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         flush=True,
     )
 
+    print("=== LIST_AUDIO over the daemon API (stable device ids) ===", flush=True)
+    check_list_audio_api_stable_ids(app_dir)
+
     print("=== hamlib/rigctld.exe --version ===", flush=True)
     ver_res = run_checked([str(rigctld), "--version"], cwd=app_dir)
     if "Hamlib 4.7.2" not in ver_res.stdout:
@@ -419,6 +422,94 @@ def smoke_test_managed_rigctld(app_dir: Path) -> None:
         time.sleep(0.25)
     subprocess.run(["taskkill", "/F", "/IM", "rigctld.exe"], check=False)
     raise RuntimeError(f"managed rigctld on port {port} kept running after ohf-daemon was killed")
+
+
+def _assert_stable_audio_ids(entries: list, source: str) -> None:
+    for e in entries:
+        api = e.get("hostapi")
+        if api and e.get("id") != f"{e.get('name')}, {api}":
+            # Allowed only when two devices share name and host API.
+            dupes = [x for x in entries if x.get("name") == e.get("name") and x.get("hostapi") == api]
+            if len(dupes) < 2 or not str(e.get("id", "")).isdigit():
+                raise RuntimeError(f"{source}: device id is not '<name>, <host API>': {e}")
+
+
+def check_list_audio_api_stable_ids(app_dir: Path) -> None:
+    """The GUI's Refresh Devices asks the running daemon's LIST_AUDIO; it must return stable ids too.
+
+    UDP loopback backend: no sound device is opened for streaming, no PTT, no COM port.
+    """
+    proc = subprocess.Popen(
+        [
+            str(app_dir / "ohf-daemon.exe"),
+            "--supervised",
+            "--callsign",
+            "N0CALL",
+            "--backend",
+            "udp",
+            "--api-port",
+            "0",
+            "--telemetry-port",
+            "0",
+            "--tnc-ctrl-port",
+            "0",
+            "--rx-dir",
+            "",
+        ],
+        cwd=app_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        ready = None
+        deadline = time.monotonic() + 30.0
+        for line in proc.stdout:
+            if line.startswith("OHF_READY "):
+                ready = json.loads(line.split(" ", 1)[1])
+                break
+            if time.monotonic() > deadline:
+                break
+        if not ready:
+            raise RuntimeError("ohf-daemon did not emit OHF_READY for the LIST_AUDIO check")
+        with socket.create_connection(("127.0.0.1", int(ready["api_port"])), timeout=5.0) as sock:
+            sock.sendall(b'{"cmd":"LIST_AUDIO"}\n')
+            sock.settimeout(10.0)
+            buf = b""
+            resp = None
+            while resp is None:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if not raw.strip():
+                        continue
+                    msg = json.loads(raw)
+                    if "inputs" in msg:
+                        resp = msg
+                        break
+        if not resp or not resp.get("ok"):
+            raise RuntimeError(f"LIST_AUDIO failed: {resp}")
+        _assert_stable_audio_ids(resp.get("inputs", []), "LIST_AUDIO inputs")
+        _assert_stable_audio_ids(resp.get("outputs", []), "LIST_AUDIO outputs")
+        dev_res = run_checked([str(app_dir / "ohf-daemon.exe"), "--list-devices-json"], cwd=app_dir)
+        parsed = json.loads(dev_res.stdout)
+        _assert_stable_audio_ids(parsed.get("inputs", []), "--list-devices-json inputs")
+        _assert_stable_audio_ids(parsed.get("outputs", []), "--list-devices-json outputs")
+        sample = [e.get("id") for e in resp.get("inputs", [])[:3]]
+        print(f"LIST_AUDIO and --list-devices-json return stable ids. Sample inputs: {sample}", flush=True)
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def smoke_test_gui_launch(app_dir: Path) -> None:

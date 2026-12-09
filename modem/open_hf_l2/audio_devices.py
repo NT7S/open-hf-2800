@@ -1,0 +1,61 @@
+"""Audio device lists with identifiers that stay the same across reboots and USB changes.
+
+Both device listings the GUI can use (``ohf-daemon --list-devices-json`` before the
+modem starts, and the ``LIST_AUDIO`` API command once it runs) go through here, so
+the picker always gets the same stable ``id``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def stable_audio_ids(devs: Any, hostapis: list[str]) -> list[str]:
+    """Device identifiers that survive reboots, USB changes and PortAudio rebuilds.
+
+    Returns ``"<name>, <host API>"`` for each device. python-sounddevice treats that
+    exact string as a unique match even when the same name appears under MME,
+    DirectSound and WASAPI. Falls back to the numeric index only when two devices
+    share both name and host API.
+    """
+    full: list[str] = []
+    for idx, d in enumerate(devs):
+        h = int(d.get("hostapi", -1))
+        api = hostapis[h] if 0 <= h < len(hostapis) else ""
+        name = str(d.get("name", f"dev-{idx}"))
+        full.append(f"{name}, {api}" if api else name)
+    return [s if full.count(s) == 1 else str(i) for i, s in enumerate(full)]
+
+
+def audio_device_lists(devs: Any, hostapis: list[str], default_in: int | None, default_out: int | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ids = stable_audio_ids(devs, hostapis)
+    inputs: list[dict[str, Any]] = []
+    outputs: list[dict[str, Any]] = []
+    for idx, d in enumerate(devs):
+        h = int(d.get("hostapi", -1))
+        entry = {
+            "id": ids[idx],
+            "name": str(d.get("name", f"dev-{idx}")),
+            "hostapi": hostapis[h] if 0 <= h < len(hostapis) else None,
+            "index": idx,
+            "is_default": False,
+            "sample_rates": [int(d.get("default_samplerate", 48000))],
+        }
+        if int(d.get("max_input_channels", 0)) > 0:
+            inputs.append({**entry, "is_default": idx == default_in})
+        if int(d.get("max_output_channels", 0)) > 0:
+            outputs.append({**entry, "is_default": idx == default_out})
+    return inputs, outputs
+
+
+def list_audio_devices() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Query PortAudio; empty lists if sounddevice is unavailable or fails."""
+    try:
+        import sounddevice as sd
+
+        devs = sd.query_devices()
+        hostapis = [str(h.get("name", "")) for h in sd.query_hostapis()]
+        default_in, default_out = sd.default.device
+        return audio_device_lists(devs, hostapis, default_in, default_out)
+    except Exception:
+        return [], []
