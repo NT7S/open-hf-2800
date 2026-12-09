@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
-    build_github_issue_url, build_mailto_url, ensure_qsl_templates_seeded,
+    build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, import_qsl_template, list_qsl_templates,
     render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
-    ExportedBundle, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir,
-    AGENT_INSTRUCTIONS_FILENAME, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
+    ExportedBundle, InstallKind, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir,
+    UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL,
+    DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -60,6 +61,7 @@ pub struct OhfGuiApp {
     freq_mhz_input: String,
     show_logs_drawer: bool,
     show_report_modal: bool,
+    show_update_modal: bool,
     report_input: DiagnosticReportInput,
     last_exported_bundle: Option<ExportedBundle>,
     report_feedback_msg: Option<String>,
@@ -69,7 +71,17 @@ pub struct OhfGuiApp {
 impl OhfGuiApp {
     pub fn new(ctrl: Arc<AppController>, capture_dir: Option<PathBuf>) -> Self {
         let is_capture = capture_dir.is_some();
-        let (first_run, freq_mhz, grid, acq_iv, acq_to, acq_stop, qsl_sel, qsl_dir) = {
+        let (
+            first_run,
+            freq_mhz,
+            grid,
+            acq_iv,
+            acq_to,
+            acq_stop,
+            qsl_sel,
+            qsl_dir,
+            auto_check_updates,
+        ) = {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
@@ -80,6 +92,7 @@ impl OhfGuiApp {
                 st.config.auto_cq_stop_on_reply,
                 st.config.qsl_selected_template.clone(),
                 PathBuf::from(&st.config.qsl_templates_dir),
+                st.config.auto_check_updates,
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -128,6 +141,7 @@ impl OhfGuiApp {
             freq_mhz_input: freq_mhz,
             show_logs_drawer: false,
             show_report_modal: false,
+            show_update_modal: false,
             report_input: DiagnosticReportInput::default(),
             last_exported_bundle: None,
             report_feedback_msg: None,
@@ -137,6 +151,9 @@ impl OhfGuiApp {
             // Always populate local audio & serial device lists immediately on startup,
             // and auto-start/connect if setup already completed.
             app.ctrl.refresh_devices();
+            if auto_check_updates {
+                app.ctrl.check_for_updates(false);
+            }
             if !first_run {
                 let c = Arc::clone(&app.ctrl);
                 std::thread::spawn(move || c.start_or_connect());
@@ -146,16 +163,28 @@ impl OhfGuiApp {
     }
 
     fn show_top_hud(&mut self, ctx: &egui::Context) {
-        let (conn_state, link_status, wf_flags, callsign_cfg, narrow_only_cfg, profile_name, auto_cq) = {
+        let (
+            conn_state,
+            link_status,
+            wf_flags,
+            wf_has_rows,
+            callsign_cfg,
+            narrow_only_cfg,
+            profile_name,
+            auto_cq,
+            update_state,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.conn_state.clone(),
                 st.link_status.clone(),
                 st.waterfall.state_flags,
+                st.waterfall.total_rows > 0,
                 st.config.callsign.clone(),
                 st.config.narrow_only,
                 st.profile_name.clone(),
                 st.auto_cq.clone(),
+                st.update_state.clone(),
             )
         };
 
@@ -284,6 +313,47 @@ impl OhfGuiApp {
                         self.show_report_modal = true;
                         self.report_feedback_msg = None;
                     }
+                    match &update_state {
+                        UpdateState::Available(rel) => {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Update v{}", rel.version))
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(220, 255, 235)),
+                                    )
+                                    .fill(Color32::from_rgb(22, 98, 62)),
+                                )
+                                .on_hover_text(format!(
+                                    "New version v{} available (current: v{CURRENT_VERSION}) — click to view & update",
+                                    rel.version
+                                ))
+                                .clicked()
+                            {
+                                self.show_update_modal = true;
+                            }
+                        }
+                        UpdateState::Downloading { version, .. }
+                        | UpdateState::LaunchingInstaller { version } => {
+                            if ui
+                                .small_button(format!("Updating v{version}..."))
+                                .clicked()
+                            {
+                                self.show_update_modal = true;
+                            }
+                        }
+                        UpdateState::DownloadedPortable { version, .. } => {
+                            if ui
+                                .small_button(format!("v{version} ZIP Ready"))
+                                .clicked()
+                            {
+                                self.show_update_modal = true;
+                            }
+                        }
+                        _ => {}
+                    }
                     if auto_cq.active {
                         let rem = auto_cq.remaining_timeout_sec();
                         let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
@@ -314,10 +384,14 @@ impl OhfGuiApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 let is_tx = (wf_flags & state_flags::PTT) != 0;
-                let is_busy = link_status
-                    .as_ref()
-                    .map(|s| s.channel_busy)
-                    .unwrap_or((wf_flags & state_flags::BUSY) != 0);
+                let is_busy = if wf_has_rows {
+                    (wf_flags & state_flags::BUSY) != 0
+                } else {
+                    link_status
+                        .as_ref()
+                        .map(|s| s.channel_busy)
+                        .unwrap_or(false)
+                };
                 if is_tx {
                     pill(ui, "TX", Color32::from_rgb(175, 32, 32), Color32::WHITE);
                 } else if is_busy {
@@ -1540,12 +1614,137 @@ impl OhfGuiApp {
                     }
                 });
             });
+
+            ui.add_space(8.0);
+
+            // STEP 5: Software Updates (GitHub Releases)
+            let (update_state, mut auto_upd, mut include_pre) = {
+                let st = self.ctrl.state.lock().unwrap();
+                (
+                    st.update_state.clone(),
+                    st.config.auto_check_updates,
+                    st.config.update_include_prereleases,
+                )
+            };
+            let install_kind = detect_install_kind();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("5. Software Updates").strong());
+                    ui.label(
+                        RichText::new(format!("v{CURRENT_VERSION} · {}", install_kind.label()))
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(150, 175, 200)),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let mut pref_changed = false;
+                    pref_changed |= ui
+                        .checkbox(&mut auto_upd, "Check for updates on startup")
+                        .changed();
+                    pref_changed |= ui
+                        .checkbox(&mut include_pre, "Include beta / pre-release updates")
+                        .changed();
+                    if pref_changed {
+                        {
+                            let mut st = self.ctrl.state.lock().unwrap();
+                            st.config.auto_check_updates = auto_upd;
+                            st.config.update_include_prereleases = include_pre;
+                        }
+                        self.ctrl.save_config();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let busy = matches!(
+                        update_state,
+                        UpdateState::Checking
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::LaunchingInstaller { .. }
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                        .clicked()
+                    {
+                        self.ctrl.check_for_updates(true);
+                    }
+                    match &update_state {
+                        UpdateState::Idle => {}
+                        UpdateState::Checking => {
+                            ui.label(
+                                RichText::new("Checking GitHub Releases...")
+                                    .color(Color32::from_rgb(165, 200, 235)),
+                            );
+                        }
+                        UpdateState::UpToDate { latest_tag } => {
+                            let msg = match latest_tag {
+                                Some(t) => format!("Up to date (latest: {t})."),
+                                None => "Up to date.".into(),
+                            };
+                            ui.label(RichText::new(msg).color(Color32::from_rgb(130, 240, 175)));
+                        }
+                        UpdateState::Available(rel) => {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("View & Install v{}", rel.version))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(24, 108, 66)),
+                                )
+                                .clicked()
+                            {
+                                self.show_update_modal = true;
+                            }
+                        }
+                        UpdateState::Downloading { version, stage } => {
+                            ui.label(
+                                RichText::new(format!("v{version}: {stage}"))
+                                    .color(Color32::from_rgb(245, 210, 110)),
+                            );
+                        }
+                        UpdateState::DownloadedPortable { version, zip_path } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Verified v{version} portable ZIP saved to {}",
+                                    zip_path.display()
+                                ))
+                                .color(Color32::from_rgb(130, 240, 175)),
+                            );
+                            if ui.small_button("Open Folder").clicked() {
+                                if let Some(p) = zip_path.parent() {
+                                    open_in_file_manager(&p.to_string_lossy());
+                                }
+                            }
+                        }
+                        UpdateState::LaunchingInstaller { version } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Launching verified v{version} installer — closing app..."
+                                ))
+                                .color(Color32::from_rgb(130, 240, 175)),
+                            );
+                        }
+                        UpdateState::Error(err) => {
+                            ui.label(
+                                RichText::new(format!("Update error: {err}"))
+                                    .color(Color32::from_rgb(255, 130, 120)),
+                            );
+                        }
+                    }
+                });
+            });
         });
     }
 }
 
 impl eframe::App for OhfGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.ctrl.state.lock().unwrap().update_restart_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         // Automated docs screenshot capture state machine (`--capture-docs <dir>`)
         if let Some(dir) = self.capture_dir.clone() {
             const STEPS: [(ActiveTab, &str); 4] = [
@@ -1700,6 +1899,9 @@ impl eframe::App for OhfGuiApp {
             }
             if self.show_qsl_modal {
                 self.show_qsl_dialog(ctx);
+            }
+            if self.show_update_modal {
+                self.show_update_dialog(ctx);
             }
 
             // Tab Bar
@@ -2183,6 +2385,214 @@ impl OhfGuiApp {
                 }
             });
         self.show_qsl_modal = open;
+    }
+
+    fn show_update_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_update_modal;
+        let mut close_clicked = false;
+        let update_state = self.ctrl.state.lock().unwrap().update_state.clone();
+        let install_kind = detect_install_kind();
+        egui::Window::new("Software Update — open-hf-2800")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Current version:");
+                    ui.monospace(format!("v{CURRENT_VERSION}"));
+                    ui.separator();
+                    ui.label(
+                        RichText::new(install_kind.label())
+                            .size(11.0)
+                            .color(Color32::from_rgb(155, 180, 205)),
+                    );
+                });
+                ui.add_space(6.0);
+
+                match &update_state {
+                    UpdateState::Available(rel) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("New version available: {}", rel.tag_name))
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(120, 240, 175)),
+                            );
+                            if rel.prerelease {
+                                pill(
+                                    ui,
+                                    "BETA",
+                                    Color32::from_rgb(85, 62, 18),
+                                    Color32::from_rgb(255, 225, 130),
+                                );
+                            }
+                        });
+                        if !rel.published_at.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Published: {}", rel.published_at))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(145, 165, 185)),
+                            );
+                        }
+                        ui.add_space(6.0);
+
+                        if !rel.body.trim().is_empty() {
+                            ui.strong("Release Notes:");
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(11, 15, 22))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("update_notes_scroll")
+                                        .max_height(220.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(rel.body.trim())
+                                                    .monospace()
+                                                    .size(11.0),
+                                            );
+                                        });
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        ui.label(
+                            RichText::new(
+                                "Downloads are verified against SHA256SUMS-windows-x64.txt before launching. \
+                                 The modem will unkey and stop cleanly before upgrading.",
+                            )
+                            .size(11.0)
+                            .color(Color32::from_rgb(165, 185, 205)),
+                        );
+                        ui.add_space(8.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            match &install_kind {
+                                InstallKind::WindowsInstaller { .. } => {
+                                    let can_install =
+                                        rel.setup_exe_url.is_some() && rel.checksums_url.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            can_install,
+                                            egui::Button::new(
+                                                RichText::new("Download & Install Update")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(24, 108, 66)),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Release is missing the Windows installer or SHA256SUMS asset",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ctrl.install_available_update(rel.clone());
+                                    }
+                                }
+                                InstallKind::WindowsPortable { .. } => {
+                                    let can_dl = rel.portable_zip_url.is_some()
+                                        && rel.checksums_url.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            can_dl,
+                                            egui::Button::new(
+                                                RichText::new("Download Verified Portable ZIP")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(24, 108, 66)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ctrl.install_available_update(rel.clone());
+                                    }
+                                }
+                                InstallKind::NonWindows => {}
+                            }
+                            if ui.button("Open Release Page").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
+                            }
+                            if ui.button("Later").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    UpdateState::Downloading { version, stage } => {
+                        ui.label(
+                            RichText::new(format!("Updating to v{version}..."))
+                                .strong()
+                                .color(Color32::from_rgb(245, 210, 110)),
+                        );
+                        ui.label(stage);
+                    }
+                    UpdateState::LaunchingInstaller { version } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "SHA-256 verified! Launching v{version} installer — open-hf-2800 will close and relaunch automatically."
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(120, 240, 175)),
+                        );
+                    }
+                    UpdateState::DownloadedPortable { version, zip_path } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "SHA-256 verified! Portable ZIP for v{version} saved to:"
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(120, 240, 175)),
+                        );
+                        ui.monospace(zip_path.display().to_string());
+                        ui.label("Close open-hf-2800 and extract the ZIP to replace your portable folder.");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Download Folder").clicked() {
+                                if let Some(parent) = zip_path.parent() {
+                                    open_in_file_manager(&parent.to_string_lossy());
+                                }
+                            }
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    UpdateState::Checking => {
+                        ui.label("Checking GitHub Releases...");
+                    }
+                    UpdateState::UpToDate { latest_tag } => {
+                        let msg = match latest_tag {
+                            Some(t) => format!("You are running the latest version (latest: {t})."),
+                            None => "You are running the latest version.".into(),
+                        };
+                        ui.label(RichText::new(msg).color(Color32::from_rgb(130, 240, 175)));
+                        if ui.button("Open Releases Page").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(GITHUB_RELEASES_PAGE));
+                        }
+                    }
+                    UpdateState::Error(err) => {
+                        ui.label(
+                            RichText::new(format!("Update failed: {err}"))
+                                .color(Color32::from_rgb(255, 130, 120)),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry Check").clicked() {
+                                self.ctrl.check_for_updates(true);
+                            }
+                            if ui.button("Open Releases Page").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(GITHUB_RELEASES_PAGE));
+                            }
+                        });
+                    }
+                    UpdateState::Idle => {
+                        if ui.button("Check for Updates Now").clicked() {
+                            self.ctrl.check_for_updates(true);
+                        }
+                    }
+                }
+            });
+        self.show_update_modal = open && !close_clicked;
     }
 }
 

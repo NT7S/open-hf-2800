@@ -1,10 +1,10 @@
 ; Inno Setup 6 script for open-hf-2800 (Windows x64, per-user install, no admin required)
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0-beta.1"
+  #define AppVersion "0.4.0-beta.2"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.4.0.1"
+  #define NumericVersion "0.4.0.2"
 #endif
 #ifndef StageDir
   #error "StageDir preprocessor define is required"
@@ -60,3 +60,10 @@ Name: "{autodesktop}\open-hf-2800"; Filename: "{app}\ohf-gui.exe"; WorkingDir: "
 
 [Run]
 Filename: "{app}\ohf-gui.exe"; Description: "{cm:LaunchProgram,open-hf-2800}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ohf-gui.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterUpdate
+
+[Code]
+function ShouldRelaunchAfterUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

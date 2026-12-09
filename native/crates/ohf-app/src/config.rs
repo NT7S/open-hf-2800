@@ -151,6 +151,10 @@ pub struct ClientConfig {
     pub colormap: ColormapKind,
     pub spectrum_avg: f32,
     pub peak_hold: bool,
+
+    // In-app software update checks (GitHub Releases)
+    pub auto_check_updates: bool,
+    pub update_include_prereleases: bool,
 }
 
 impl Default for ClientConfig {
@@ -218,6 +222,8 @@ impl Default for ClientConfig {
             colormap: ColormapKind::ClassicSdr,
             spectrum_avg: 0.35,
             peak_hold: true,
+            auto_check_updates: true,
+            update_include_prereleases: crate::updater::default_include_prereleases(),
         }
     }
 }

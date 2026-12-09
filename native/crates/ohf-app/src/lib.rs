@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod qsl;
 pub mod state;
 pub mod supervisor;
+pub mod updater;
 pub mod waterfall;
 
 pub use adif::{freq_to_band, QsoLogEntry};
@@ -25,6 +26,10 @@ pub use qsl::{
 pub use state::{
     pack_file_stream_payload, AppController, AppState, AutoCqStatus, ChatMessage, ConnectionState,
     FileTransferItem, HeardEntry, QsoFeedItem, TransferDir,
+};
+pub use updater::{
+    detect_install_kind, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,
+    CURRENT_VERSION, GITHUB_RELEASES_PAGE,
 };
 pub use waterfall::{WaterfallStore, WATERFALL_BINS, WATERFALL_HISTORY_ROWS};
 

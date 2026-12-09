@@ -1530,7 +1530,7 @@ class SoundDeviceBackend(BaseRigBackend):
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
         self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = 0.0
+        self._cached_cat_freq_ts: float = -10.0
         self._cached_cat_freq_ok_ts: float = 0.0
 
         self._tx_active = threading.Event()
@@ -1635,7 +1635,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def _refresh_cat_freq(self) -> float | None:
         now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
+        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
             self._cached_cat_freq_ts = now
             cat_f = self.ptt.get_dial_freq_hz()
             if cat_f is not None and cat_f > 0:
@@ -1673,11 +1673,6 @@ class SoundDeviceBackend(BaseRigBackend):
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
-        if self.on_audio_tap is not None:
-            try:
-                self.on_audio_tap(usb_audio * self.tx_gain, True)
-            except Exception:
-                pass
         # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
         # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
         lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
@@ -1686,6 +1681,11 @@ class SoundDeviceBackend(BaseRigBackend):
         try:
             self.ptt.set_ptt(True)
             time.sleep(self.ptt_lead_ms / 1000.0)
+            if self.on_audio_tap is not None:
+                try:
+                    self.on_audio_tap(out, True)
+                except Exception:
+                    pass
             self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=True)
             time.sleep(max(self.ptt_tail_ms, 180.0) / 1000.0)
         finally:
@@ -1757,7 +1757,7 @@ class PipeWireCivBackend(BaseRigBackend):
         self.tx_gain = float(tx_gain)
         self._manual_freq_hz = float(manual_freq_hz) if (manual_freq_hz and manual_freq_hz > 0) else None
         self._cached_cat_freq_hz: float | None = None
-        self._cached_cat_freq_ts: float = 0.0
+        self._cached_cat_freq_ts: float = -10.0
         self._cached_cat_freq_ok_ts: float = 0.0
 
         self._tx_active = threading.Event()
@@ -1802,11 +1802,6 @@ class PipeWireCivBackend(BaseRigBackend):
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         self._tx_active.set()
         self._detector.reset()
-        if self.on_audio_tap is not None:
-            try:
-                self.on_audio_tap(usb_audio * self.tx_gain, True)
-            except Exception:
-                pass
         lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
         tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
         scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
@@ -1822,6 +1817,11 @@ class PipeWireCivBackend(BaseRigBackend):
                 wf.writeframes(pcm)
             self.ptt.set_ptt(True)
             time.sleep(self.ptt_lead_ms / 1000.0)
+            if self.on_audio_tap is not None:
+                try:
+                    self.on_audio_tap(scaled, True)
+                except Exception:
+                    pass
             proc = subprocess.Popen(
                 ["paplay", "-d", self.sink_name, tmp_wav],
                 stdout=subprocess.DEVNULL,
@@ -1920,7 +1920,7 @@ class PipeWireCivBackend(BaseRigBackend):
 
     def _refresh_cat_freq(self) -> float | None:
         now = time.monotonic()
-        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 2.0:
+        if not self._tx_active.is_set() and (now - self._cached_cat_freq_ts) >= 1.0:
             self._cached_cat_freq_ts = now
             cat_f = self.ptt.get_dial_freq_hz()
             if cat_f is not None and cat_f > 0:

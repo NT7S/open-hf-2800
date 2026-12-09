@@ -14,6 +14,7 @@ from pathlib import Path
 import queue
 import socket
 import threading
+import time
 from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
@@ -47,6 +48,9 @@ class L2ApiServer:
         self._clients_lock = threading.Lock()
         self._running = False
         self._accept_thread: threading.Thread | None = None
+        self._status_thread: threading.Thread | None = None
+        self._last_status_broadcast_mono: float = 0.0
+        self._last_status_key: tuple[Any, ...] | None = None
         self.file_receiver: AutoFileReceiver | None = (
             AutoFileReceiver(Path(rx_dir), on_event=self._broadcast) if rx_dir else None
         )
@@ -87,6 +91,8 @@ class L2ApiServer:
         self._running = True
         self._accept_thread = threading.Thread(target=self._accept_loop, name="ohf-api-accept", daemon=True)
         self._accept_thread.start()
+        self._status_thread = threading.Thread(target=self._status_poll_loop, name="ohf-api-status", daemon=True)
+        self._status_thread.start()
 
     def stop(self) -> None:
         self._running = False
@@ -104,6 +110,8 @@ class L2ApiServer:
             self._clients.clear()
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=1.5)
+        if self._status_thread is not None:
+            self._status_thread.join(timeout=1.5)
 
     def _broadcast(self, msg: dict[str, Any]) -> None:
         raw = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
@@ -174,8 +182,63 @@ class L2ApiServer:
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 
+    @staticmethod
+    def _status_change_key(status: dict[str, Any]) -> tuple[Any, ...]:
+        tx_chk = status.get("tx_check") or {}
+        return (
+            status.get("dial_freq_hz"),
+            status.get("channel_busy"),
+            status.get("ignore_busy"),
+            status.get("monitor_dgrams"),
+            status.get("state"),
+            status.get("peer"),
+            status.get("tx_gear"),
+            status.get("tx_bps"),
+            status.get("frames_tx"),
+            status.get("frames_rx"),
+            status.get("pending_dgrams"),
+            status.get("pending_beacons"),
+            status.get("tx_queue_bytes"),
+            status.get("heard_count"),
+            status.get("regulatory_blocks"),
+            status.get("narrow_only"),
+            status.get("narrow_locked"),
+            status.get("beacon_enabled"),
+            tx_chk.get("state"),
+            tx_chk.get("reports"),
+        )
+
+    def _broadcast_status(self, status: dict[str, Any] | None = None) -> None:
+        st = self.engine.get_status() if status is None else status
+        self._last_status_key = self._status_change_key(st)
+        self._last_status_broadcast_mono = time.monotonic()
+        self._broadcast({"event": "LINK_STATUS", **st})
+
+    def _status_poll_loop(self) -> None:
+        """Periodically refresh CAT dial frequency and dynamic status for connected GUI/CLI clients."""
+        last_poll = 0.0
+        while self._running:
+            time.sleep(0.25)
+            if not self._running:
+                break
+            now = time.monotonic()
+            if (now - last_poll) < 1.0:
+                continue
+            with self._clients_lock:
+                has_clients = bool(self._clients)
+            if not has_clients:
+                continue
+            last_poll = now
+            try:
+                st = self.engine.get_status()
+                key = self._status_change_key(st)
+                if key != self._last_status_key or (now - self._last_status_broadcast_mono) >= 2.0:
+                    self._broadcast_status(st)
+            except Exception:
+                pass
+
     def _on_status_update(self, status: dict[str, Any]) -> None:
-        self._broadcast({"event": "LINK_STATUS", **status})
+        self._broadcast_status(status)
         if self._prev_on_status_update is not None:
             self._prev_on_status_update(status)
 
@@ -317,11 +380,14 @@ class L2ApiServer:
                     narrow_mode=bool(req.get("narrow", True)),
                     carrier_hz=float(req.get("carrier_hz", 1500.0)),
                 )
+                self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "config": cfg}
             if cmd == "SET_FREQ":
                 f_hz = float(req["freq_hz"]) if req.get("freq_hz") is not None else None
                 self.engine.backend.set_manual_freq_hz(f_hz)
-                return {"ok": True, "cmd": cmd, "freq_hz": self.engine.backend.get_dial_freq_hz()}
+                st = self.engine.get_status()
+                self._broadcast_status(st)
+                return {"ok": True, "cmd": cmd, "freq_hz": st.get("dial_freq_hz")}
             if cmd == "ID_NOW":
                 self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}

@@ -699,22 +699,32 @@ class OpenHFLinkEngine:
 
     def set_monitor_dgrams(self, enabled: bool) -> None:
         """Enable/disable promiscuous forwarding of overheard DGRAMs addressed to other stations."""
+        changed = False
         with self._lock:
-            self.monitor_dgrams = bool(enabled)
+            val = bool(enabled)
+            if val != self.monitor_dgrams:
+                self.monitor_dgrams = val
+                changed = True
+        if changed and self.on_status_update is not None:
+            self.on_status_update(self.get_status())
 
     def set_ignore_busy(self, enabled: bool) -> bool:
         """Let the operator transmit although the busy detector reports activity (e.g. heavy local noise).
 
         Returns False and stays off in `--unattended` mode, where no operator is there to listen first.
         """
+        changed = False
         with self._lock:
             if enabled and self.unattended:
                 self._trace("[BUSY] Override refused: not available in --unattended mode.")
                 return False
             if bool(enabled) != self.ignore_busy:
                 self.ignore_busy = bool(enabled)
+                changed = True
                 self._trace(f"[BUSY] Operator override {'ON: listen before transmitting!' if enabled else 'OFF'}")
-            return True
+        if changed and self.on_status_update is not None:
+            self.on_status_update(self.get_status())
+        return True
 
     def is_tx_held(self) -> bool:
         """True if listen-before-talk is holding back transmissions right now."""
@@ -1056,6 +1066,8 @@ class OpenHFLinkEngine:
         finally:
             if self.on_ptt_change is not None:
                 self.on_ptt_change(False)
+        if self.on_status_update is not None:
+            self.on_status_update(self.get_status())
         return True
 
     def _transmit_beacon(self, bcn: PendingBeacon) -> bool:
@@ -1104,6 +1116,8 @@ class OpenHFLinkEngine:
         finally:
             if self.on_ptt_change is not None:
                 self.on_ptt_change(False)
+        if self.on_status_update is not None:
+            self.on_status_update(self.get_status())
         return True
 
     def _compress_subframe(self, sf: SubframeState) -> tuple[bytes, int]:

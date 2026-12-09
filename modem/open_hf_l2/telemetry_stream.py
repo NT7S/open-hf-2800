@@ -68,7 +68,7 @@ def _dbfs_array_to_u8(dbfs: np.ndarray) -> bytes:
 class _Subscriber:
     def __init__(self, conn: socket.socket) -> None:
         self.conn = conn
-        self.q: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=12)
+        self.q: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=32)
         self.subscribe_mask = SUB_ALL
         self.seq = 0
         self.closed = False
@@ -289,11 +289,13 @@ class OhftTelemetryServer:
         rx_rms = -120.0 if is_tx else rms_db
         rx_peak = -120.0 if is_tx else peak_db
         tx_rms = rms_db if is_tx else -120.0
+        tx_peak = peak_db if is_tx else -120.0
+        ts_us = self._now_us()
 
         payload = (
             struct.pack(
                 "<QIHHHBBfff",
-                self._now_us(),
+                ts_us,
                 self.fs_hz,
                 self.fft_size,
                 0,
@@ -307,6 +309,17 @@ class OhftTelemetryServer:
             + bins_b
         )
         self._broadcast(MSG_FFT_ROW, SUB_FFT_ROW, payload)
+        if is_tx:
+            meter_payload = struct.pack(
+                "<QffffB3x",
+                ts_us,
+                rx_rms,
+                rx_peak,
+                tx_rms,
+                tx_peak,
+                flags & 0xFF,
+            )
+            self._broadcast(MSG_AUDIO_METER, SUB_AUDIO_METER, meter_payload)
 
     def _fft_loop(self) -> None:
         idle_bins = np.full(self.n_bins, -110.0, dtype=np.float32)
@@ -348,10 +361,21 @@ class OhftTelemetryServer:
             hop = max(200, int(round(self.fs_hz / float(fps))))
             n_total = len(samples)
             pos = 0
-            # Pace sub-hops smoothly across the chunk duration (capped for burst TX replay)
+            # Pace RX sub-hops within their 50 ms callback window, and pace TX bursts in real time
+            # so the TX level bar and waterfall track actual audio playback instead of flashing in <5 ms.
             n_hops = max(1, (n_total + hop - 1) // hop)
-            pace_dt = min(1.0 / float(fps), 0.05 / float(n_hops)) if n_total <= 4800 else 0.0
+            rx_pace_dt = min(1.0 / float(fps), 0.05 / float(n_hops)) if n_total <= 4800 else 0.0
+            tx_t0 = time.monotonic()
+            if is_tx:
+                with self._pending_lock:
+                    if not self._pending:
+                        self._pending_ev.clear()
             while pos < n_total and self._running:
+                if is_tx:
+                    with self._pending_lock:
+                        if self._pending and not self._pending[0][1]:
+                            # Live RX audio has resumed; yield immediately from TX replay
+                            break
                 end = min(n_total, pos + hop)
                 seg = samples[pos:end]
                 m = len(seg)
@@ -362,10 +386,20 @@ class OhftTelemetryServer:
                     self._ring[-m:] = seg
                 rms = float(np.sqrt(np.mean(seg * seg))) if m else 0.0
                 pk = float(np.max(np.abs(seg))) if m else 0.0
+                self._last_audio_mono = time.monotonic()
                 self._emit_fft_row(self._ring, rms, pk, is_tx)
                 pos = end
-                if pace_dt > 0.001 and pos < n_total:
-                    time.sleep(pace_dt)
+                if pos < n_total:
+                    if is_tx:
+                        target_t = tx_t0 + (float(pos) / float(self.fs_hz))
+                        rem = target_t - time.monotonic()
+                        if rem > 0.001:
+                            self._pending_ev.wait(timeout=rem)
+                            with self._pending_lock:
+                                if not self._pending:
+                                    self._pending_ev.clear()
+                    elif rx_pace_dt > 0.001:
+                        time.sleep(rx_pace_dt)
 
     def _accept_loop(self) -> None:
         assert self._srv is not None

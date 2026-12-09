@@ -23,6 +23,10 @@ use crate::client::OhfConnection;
 use crate::config::{ClientConfig, DaemonMode};
 use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
+use crate::updater::{
+    check_latest_release, detect_install_kind, download_and_verify_release_asset,
+    launch_windows_installer, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,
+};
 use crate::waterfall::WaterfallStore;
 
 pub const MAX_CHAT_HISTORY: usize = 500;
@@ -160,6 +164,8 @@ pub struct AppState {
     pub winlink_connected: bool,
     pub winlink_buffer_bytes: u64,
     pub auto_cq: AutoCqStatus,
+    pub update_state: UpdateState,
+    pub update_restart_requested: bool,
     next_transfer_id: u64,
 }
 
@@ -185,6 +191,8 @@ impl AppState {
             winlink_connected: false,
             winlink_buffer_bytes: 0,
             auto_cq: AutoCqStatus::default(),
+            update_state: UpdateState::Idle,
+            update_restart_requested: false,
             next_transfer_id: 1,
         }
     }
@@ -1000,7 +1008,71 @@ impl AppController {
     }
 
     pub fn set_ignore_busy(&self, enabled: bool) {
-        self.send_cmd_async(ControlCmd::SetIgnoreBusy { enabled });
+        let prev = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(ls) = &mut st.link_status {
+                let old = ls.ignore_busy;
+                if !ls.unattended {
+                    ls.ignore_busy = enabled;
+                }
+                Some(old)
+            } else {
+                None
+            }
+        };
+        (self.wake_ui)();
+
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    if let (Some(ls), Some(old)) = (&mut s.link_status, prev) {
+                        ls.ignore_busy = old;
+                    }
+                    s.last_notice = Some(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
+                            .into(),
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::SetIgnoreBusy { enabled }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(ls) = &mut s.link_status {
+                            if let Some(actual) =
+                                resp.extra.get("ignore_busy").and_then(|v| v.as_bool())
+                            {
+                                ls.ignore_busy = actual;
+                            } else if !resp.ok {
+                                if let Some(old) = prev {
+                                    ls.ignore_busy = old;
+                                }
+                            }
+                        }
+                        if !resp.ok {
+                            s.last_notice = Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon rejected Override BUSY".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let (Some(ls), Some(old)) = (&mut s.link_status, prev) {
+                            ls.ignore_busy = old;
+                        }
+                        s.last_notice = Some(e.to_string());
+                    }
+                    wake();
+                }
+            }
+        });
     }
 
     pub fn id_now(&self) {
@@ -1179,10 +1251,18 @@ impl AppController {
                             should_exit = true;
                             wake_now = true;
                         } else if st.auto_cq.next_tx_at.map(|t| now >= t).unwrap_or(false) {
+                            let ignore_busy = st
+                                .link_status
+                                .as_ref()
+                                .map(|s| s.ignore_busy)
+                                .unwrap_or(false);
                             let wf_flags = st.waterfall.state_flags;
-                            let wf_busy = (wf_flags
-                                & (state_flags::PTT | state_flags::BUSY | state_flags::RX_SYNC))
-                                != 0;
+                            let wf_busy_mask = if ignore_busy {
+                                state_flags::PTT | state_flags::RX_SYNC
+                            } else {
+                                state_flags::PTT | state_flags::BUSY | state_flags::RX_SYNC
+                            };
+                            let wf_busy = (wf_flags & wf_busy_mask) != 0;
                             let ls_busy = st
                                 .link_status
                                 .as_ref()
@@ -1328,6 +1408,177 @@ impl AppController {
         }
         (self.wake_ui)();
         Ok((dest, rendered))
+    }
+
+    /// Check GitHub Releases in a background thread for a newer version of `open-hf-2800`.
+    /// When `manual` is false (startup check), transient network errors remain silent so
+    /// offline / field-day operators are never interrupted.
+    pub fn check_for_updates(self: &Arc<Self>, manual: bool) {
+        let include_pre = {
+            let mut st = self.state.lock().unwrap();
+            if matches!(
+                st.update_state,
+                UpdateState::Checking
+                    | UpdateState::Downloading { .. }
+                    | UpdateState::LaunchingInstaller { .. }
+            ) {
+                return;
+            }
+            if manual {
+                st.update_state = UpdateState::Checking;
+            }
+            st.config.update_include_prereleases
+        };
+        if manual {
+            (self.wake_ui)();
+        }
+
+        let ctrl_c = Arc::clone(self);
+        thread::Builder::new()
+            .name("ohf-update-check".into())
+            .spawn(move || {
+                match check_latest_release(include_pre) {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::Available(info);
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { latest_tag, .. }) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if manual || !matches!(st.update_state, UpdateState::Available(_)) {
+                            st.update_state = UpdateState::UpToDate { latest_tag };
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            let mut st = ctrl_c.state.lock().unwrap();
+                            st.update_state = UpdateState::Error(e);
+                        }
+                    }
+                }
+                (ctrl_c.wake_ui)();
+            })
+            .ok();
+    }
+
+    /// Download, SHA-256 verify, and apply an available release update.
+    ///
+    /// - Windows Installer: verifies `SHA256SUMS-windows-x64.txt`, stops the supervised
+    ///   modem cleanly (unkeying PTT and releasing file locks), launches Inno Setup
+    ///   in silent in-place upgrade mode with `/relaunch=1`, and signals the GUI to close.
+    /// - Windows Portable: downloads and verifies the portable `.zip` into the update
+    ///   staging folder so the user can extract it cleanly.
+    pub fn install_available_update(self: &Arc<Self>, release: ReleaseInfo) {
+        let install_kind = detect_install_kind();
+        let ver = release.version.clone();
+        {
+            let mut st = self.state.lock().unwrap();
+            if matches!(
+                st.update_state,
+                UpdateState::Downloading { .. } | UpdateState::LaunchingInstaller { .. }
+            ) {
+                return;
+            }
+            st.update_state = UpdateState::Downloading {
+                version: ver.clone(),
+                stage: "Fetching SHA-256 checksums & downloading update...".into(),
+            };
+        }
+        (self.wake_ui)();
+
+        let ctrl_c = Arc::clone(self);
+        thread::Builder::new()
+            .name("ohf-update-install".into())
+            .spawn(move || {
+                let stage_root = std::env::temp_dir().join("open-hf-2800-update");
+                match install_kind {
+                    InstallKind::WindowsInstaller { install_dir } => {
+                        let (Some(name), Some(url)) =
+                            (release.setup_exe_name.clone(), release.setup_exe_url.clone())
+                        else {
+                            let mut st = ctrl_c.state.lock().unwrap();
+                            st.update_state = UpdateState::Error(
+                                "This release does not contain a Windows installer asset yet."
+                                    .into(),
+                            );
+                            (ctrl_c.wake_ui)();
+                            return;
+                        };
+                        match download_and_verify_release_asset(&release, &name, &url, &stage_root)
+                        {
+                            Ok(installer_path) => {
+                                {
+                                    let mut st = ctrl_c.state.lock().unwrap();
+                                    st.update_state = UpdateState::LaunchingInstaller {
+                                        version: ver.clone(),
+                                    };
+                                }
+                                (ctrl_c.wake_ui)();
+
+                                // Stop the supervised daemon cleanly first so PTT unkeys and
+                                // ohf-daemon.exe releases all file locks before Inno Setup runs.
+                                ctrl_c.save_config();
+                                ctrl_c.stop_or_disconnect();
+
+                                match launch_windows_installer(&installer_path, &install_dir) {
+                                    Ok(()) => {
+                                        let mut st = ctrl_c.state.lock().unwrap();
+                                        st.update_restart_requested = true;
+                                    }
+                                    Err(e) => {
+                                        let mut st = ctrl_c.state.lock().unwrap();
+                                        st.update_state = UpdateState::Error(e);
+                                    }
+                                }
+                                (ctrl_c.wake_ui)();
+                            }
+                            Err(e) => {
+                                let mut st = ctrl_c.state.lock().unwrap();
+                                st.update_state = UpdateState::Error(e);
+                                (ctrl_c.wake_ui)();
+                            }
+                        }
+                    }
+                    InstallKind::WindowsPortable { .. } => {
+                        let (Some(name), Some(url)) = (
+                            release.portable_zip_name.clone(),
+                            release.portable_zip_url.clone(),
+                        ) else {
+                            let mut st = ctrl_c.state.lock().unwrap();
+                            st.update_state = UpdateState::Error(
+                                "This release does not contain a Windows portable ZIP asset yet."
+                                    .into(),
+                            );
+                            (ctrl_c.wake_ui)();
+                            return;
+                        };
+                        match download_and_verify_release_asset(&release, &name, &url, &stage_root)
+                        {
+                            Ok(zip_path) => {
+                                let mut st = ctrl_c.state.lock().unwrap();
+                                st.update_state = UpdateState::DownloadedPortable {
+                                    version: ver,
+                                    zip_path,
+                                };
+                                (ctrl_c.wake_ui)();
+                            }
+                            Err(e) => {
+                                let mut st = ctrl_c.state.lock().unwrap();
+                                st.update_state = UpdateState::Error(e);
+                                (ctrl_c.wake_ui)();
+                            }
+                        }
+                    }
+                    InstallKind::NonWindows => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::Error(
+                            "In-place installer updates are supported on Windows; open the GitHub Release page to update on Linux/macOS."
+                                .into(),
+                        );
+                        (ctrl_c.wake_ui)();
+                    }
+                }
+            })
+            .ok();
     }
 }
 

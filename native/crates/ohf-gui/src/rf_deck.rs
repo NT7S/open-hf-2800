@@ -403,13 +403,14 @@ fn show_constellation_and_meters(
     width: f32,
     total_h: f32,
 ) {
-    let (constellation, rx_rms, rx_peak, tx_rms, flags) = {
+    let (constellation, rx_rms, rx_peak, tx_rms, tx_peak, flags) = {
         let st = ctrl.state.lock().unwrap();
         (
             st.waterfall.constellation.clone(),
             st.waterfall.rx_rms_dbfs,
             st.waterfall.rx_peak_dbfs,
             st.waterfall.tx_rms_dbfs,
+            st.waterfall.tx_peak_dbfs,
             st.waterfall.state_flags,
         )
     };
@@ -484,7 +485,8 @@ fn show_constellation_and_meters(
             let clip = (flags & state_flags::RX_CLIP) != 0;
             draw_level_bar(ui, "RX", rx_rms, Some(rx_peak), clip);
             ui.add_space(3.0);
-            draw_level_bar(ui, "TX", tx_rms, None, (flags & state_flags::PTT) != 0);
+            let tx_pk = (tx_peak > -115.0).then_some(tx_peak);
+            draw_level_bar(ui, "TX", tx_rms, tx_pk, (flags & state_flags::PTT) != 0);
         });
 }
 

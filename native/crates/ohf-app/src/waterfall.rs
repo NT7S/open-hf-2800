@@ -103,6 +103,9 @@ impl WaterfallStore {
         self.rx_rms_dbfs = row.rx_rms_dbfs;
         self.rx_peak_dbfs = row.rx_peak_dbfs;
         self.tx_rms_dbfs = row.tx_rms_dbfs;
+        if row.tx_rms_dbfs <= -119.0 {
+            self.tx_peak_dbfs = -120.0;
+        }
         self.state_flags = row.state_flags;
 
         if self.last_ts_us > 0 && row.ts_us > self.last_ts_us {
