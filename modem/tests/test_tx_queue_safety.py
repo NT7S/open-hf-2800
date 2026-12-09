@@ -52,6 +52,17 @@ def test_busy_held_item_expires_after_timeout() -> None:
     assert "expired" in _states(log, seq)
 
 
+def test_a_dropped_item_is_traced_exactly_once() -> None:
+    eng, _ = _engine(tx_expire_sec=30.0)
+    traces: list[str] = []
+    eng.on_trace = traces.append
+    seq = _queue(eng)
+    eng._service_tx_queue(100.0, busy_held=True)
+    eng._service_tx_queue(131.0, busy_held=True)  # held past the expiry: dropped
+    drops = [t for t in traces if t.startswith("[TX QUEUE]") and "EXPIRED" in t.upper()]
+    assert len(drops) == 1 and f"seq={seq}" in drops[0], traces
+
+
 def test_zero_timeout_is_opt_in_never_expires() -> None:
     eng, _ = _engine(tx_expire_sec=0.0)
     _queue(eng)
@@ -965,3 +976,98 @@ def test_sounddevice_abort_right_before_play_never_plays() -> None:
     b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
     assert "play" not in events, events
     assert events[-1] == "ptt_off" and b.was_tx_aborted() and b.was_tx_keyed()
+
+
+def _pipewire_backend(events: list[str]):
+    import queue as _q
+    import threading
+
+    from open_hf_l2 import rig_io
+
+    class PTT:
+        trip_count = 0
+
+        def set_ptt(self, on):
+            events.append("ptt_on" if on else "ptt_off")
+            return True
+
+    class Det:
+        def reset(self):
+            pass
+
+    b = rig_io.PipeWireCivBackend.__new__(rig_io.PipeWireCivBackend)  # no paplay/parecord needed
+    b.sink_name = "sink"
+    b._play_proc = None
+    b.ptt = PTT()
+    b._tx_abort = threading.Event()
+    b._tx_active = threading.Event()
+    b._tx_lock = threading.Lock()
+    b._detector = Det()
+    b.tx_gain = 1.0
+    b.ptt_lead_ms = 0.0
+    b.ptt_tail_ms = 0.0
+    b._raw_rx_q = _q.Queue()
+    b.on_audio_tap = None
+    return b
+
+
+def test_pipewire_abort_right_before_play_never_spawns_paplay(monkeypatch) -> None:
+    import numpy as np
+
+    from open_hf_l2 import rig_io
+
+    events: list[str] = []
+    b = _pipewire_backend(events)
+    monkeypatch.setattr(rig_io.subprocess, "Popen", lambda *a, **k: events.append("popen"))
+    # The audio tap runs after PTT is keyed and just before playback: abort there.
+    b.on_audio_tap = lambda *_a: b.abort_tx()
+    b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    assert "popen" not in events, events
+    assert events[-1] == "ptt_off" and b.was_tx_aborted() and b.was_tx_keyed()
+
+
+def test_pipewire_popen_and_play_proc_publish_happen_under_the_tx_lock(monkeypatch) -> None:
+    """abort_tx() takes the same lock, so it either lands before the re-check or sees `_play_proc`."""
+    import threading
+
+    import numpy as np
+
+    from open_hf_l2 import rig_io
+
+    events: list[str] = []
+    b = _pipewire_backend(events)
+    seen: dict[str, object] = {}
+
+    class Proc:
+        killed = False
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def kill(self):
+            self.killed = True
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            seen["abort_thread"].join(2.0)  # type: ignore[union-attr]  # playback "lasts" until the abort lands
+            return 0
+
+    proc = Proc()
+
+    def fake_popen(*_a, **_k):
+        seen["locked_at_popen"] = b._tx_lock.locked()
+        # An abort arriving mid-Popen must wait for the lock, then find `_play_proc` and kill it.
+        t = threading.Thread(target=b.abort_tx, daemon=True)
+        seen["abort_thread"] = t
+        t.start()
+        time.sleep(0.2)
+        seen["aborted_during_popen"] = b._tx_abort.is_set()
+        return proc
+
+    monkeypatch.setattr(rig_io.subprocess, "Popen", fake_popen)
+    b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
+    seen["abort_thread"].join(2.0)  # type: ignore[union-attr]
+    assert seen["locked_at_popen"] is True
+    assert seen["aborted_during_popen"] is False, "abort_tx() got in between Popen and the _play_proc assignment"
+    assert proc.killed, "abort that arrived during Popen must kill the just-started paplay"
+    assert b.was_tx_aborted()

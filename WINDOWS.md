@@ -188,7 +188,7 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ---
 
-## 6a. Pending TX, TX Hold, and BUSY Sensitivity
+## 6a. Pending TX and TX Hold
 
 **Pending TX / Sent TX.** Chat & Files and Rapid QSO both show a *Pending TX* queue and a *Sent TX* log under the
 conversation. Every outgoing datagram or beacon carries its own status, with the time of each change:
@@ -224,15 +224,7 @@ Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)
 - Switching it ON during a transmission stops the burst and drops PTT right away.
 - Switching it OFF lets pending items transmit, as long as they have not expired (if you set an auto-expire) and the channel is clear.
 - Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
-
-**BUSY Sensitivity** (Setup).
-- **Normal** (default) uses the upstream thresholds.
-- **Low** raises the BUSY wideband/tonal/peak thresholds by 3 dB and requires 7 of 9 hops. In synthetic tests this
-  stopped slow band-noise swells of about ±4 to ±6 dB from holding TX, and a CW tone 6 dB over the floor still read
-  busy. Slow swells of about ±8 dB can still trip it.
-- **Extra offset (dB)** is an advanced setting added on top of the preset.
-- The session log records which detector branch tripped (wideband, tonal or peak) and by how much, in the
-  `tx_busy_hold` and `busy_snapshot` events.
+- When BUSY holds a transmission, the session log (`tx_busy_hold`, `busy_snapshot`) records which detector branch tripped (wideband, tonal or peak) and by how much.
 
 ## 7. Uninstall
 

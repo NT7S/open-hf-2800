@@ -535,4 +535,65 @@ winlink_enabled = true
         assert_eq!(st.chat_by_id(sm1).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "sent");
         assert_eq!(st.chat_by_id(sm2).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "canceled");
     }
+
+    fn push_stream1(st: &mut AppState, len: u64) -> u64 {
+        // Same bookkeeping as `AppController::send_chat`.
+        let end_offset = st.stream1_queued_bytes() + len;
+        st.set_stream1_queued_bytes_for_test(end_offset);
+        let epoch = st.conn_epoch;
+        st.push_chat_with_status(
+            "K5PO",
+            "x",
+            true,
+            false,
+            Some(ChatTxStatus::Stream { epoch, end_offset, state: "queued".into(), reason: String::new() }),
+        )
+    }
+
+    fn stream_end(st: &AppState, id: u64) -> u64 {
+        match st.chat_by_id(id).unwrap().tx_status.as_ref() {
+            Some(ChatTxStatus::Stream { end_offset, .. }) => *end_offset,
+            other => panic!("expected Stream status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream1_rollback_handles_consecutive_failures_while_a_later_send_succeeds() {
+        // Rapid sends: D succeeded earlier, then A (10 B) and B (20 B) fail while C (5 B) succeeds.
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let epoch = st.conn_epoch;
+        let d = push_stream1(&mut st, 7);
+        let a = push_stream1(&mut st, 10);
+        let b = push_stream1(&mut st, 20);
+        let c = push_stream1(&mut st, 5);
+        assert_eq!((stream_end(&st, d), stream_end(&st, a), stream_end(&st, b), stream_end(&st, c)), (7, 17, 37, 42));
+        assert_eq!(st.stream1_queued_bytes(), 42);
+
+        st.rollback_stream1_send(epoch, a, 10);
+        assert_eq!((stream_end(&st, d), stream_end(&st, b), stream_end(&st, c)), (7, 27, 32));
+        // B's own recorded offset is stale now; the rollback must still move C.
+        st.rollback_stream1_send(epoch, b, 20);
+        assert_eq!(stream_end(&st, d), 7, "earlier messages never move");
+        assert_eq!(stream_end(&st, c), 12, "C must wait only for D (7) + C (5) bytes");
+        assert_eq!(st.stream1_queued_bytes(), 12);
+    }
+
+    #[test]
+    fn stream1_rollback_in_reverse_order_and_stale_epoch_is_a_noop() {
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let epoch = st.conn_epoch;
+        let a = push_stream1(&mut st, 10);
+        let b = push_stream1(&mut st, 20);
+        let c = push_stream1(&mut st, 5);
+        // B fails first (its RPC returned first), then A.
+        st.rollback_stream1_send(epoch, b, 20);
+        assert_eq!((stream_end(&st, a), stream_end(&st, c)), (10, 15));
+        st.rollback_stream1_send(epoch, a, 10);
+        assert_eq!(stream_end(&st, c), 5);
+        assert_eq!(st.stream1_queued_bytes(), 5);
+
+        // A reply for an old connection must not touch the new one's counters.
+        st.rollback_stream1_send(epoch + 1, c, 5);
+        assert_eq!((stream_end(&st, c), st.stream1_queued_bytes()), (5, 5));
+    }
 }

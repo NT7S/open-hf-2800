@@ -344,7 +344,6 @@ class OpenHFLinkEngine:
         self._tx_history: list[dict[str, Any]] = []
         self._tx_event_seq: int = 0
         self._active_tx_item: dict[str, Any] | None = None
-        self._tx_hold_drop_dial_hz: float | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
         self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
         self.tx_quality = TxQualityMonitor()
@@ -1191,9 +1190,7 @@ class OpenHFLinkEngine:
                         keep.append(item)
                 queue_[:] = keep
         for item, state, reason in drops:
-            self._drop_pending_item(item, state, reason, now)
-            seq = item.seq_num if isinstance(item, PendingBeacon) else item.frame.seq
-            self._trace(f"[TX QUEUE] TX {state}: seq {seq} — {reason}")
+            self._drop_pending_item(item, state, reason, now)  # also traces the drop
         if drops:
             self._emit_status()
 

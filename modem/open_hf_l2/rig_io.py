@@ -2442,20 +2442,26 @@ class PipeWireCivBackend(BaseRigBackend):
                 self.ptt.set_ptt(True)
             if self.ptt_lead_ms > 0:
                 self._tx_abort.wait(self.ptt_lead_ms / 1000.0)
+            proc: subprocess.Popen[bytes] | None = None
             if not self._tx_abort.is_set():
                 if self.on_audio_tap is not None:
                     try:
                         self.on_audio_tap(scaled, True)
                     except Exception:
                         pass
-                proc = subprocess.Popen(
-                    ["paplay", "-d", self.sink_name, tmp_wav],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                self._play_proc = proc
-                if self._tx_abort.is_set():
-                    proc.kill()
+                # Same as SoundDeviceBackend: re-check the abort flag, start paplay and publish
+                # `_play_proc` under the TX lock. abort_tx() takes the same lock to set the flag and kill
+                # the process, so an abort either lands before this check (nothing plays) or after
+                # `_play_proc` is set (it gets killed). Wait for playback outside the lock.
+                with self._get_tx_lock():
+                    if not self._tx_abort.is_set():
+                        proc = subprocess.Popen(
+                            ["paplay", "-d", self.sink_name, tmp_wav],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self._play_proc = proc
+            if proc is not None:
                 try:
                     proc.wait(timeout=max(5.0, len(scaled) / AUDIO_FS_HZ + 4.0))
                 except subprocess.TimeoutExpired:

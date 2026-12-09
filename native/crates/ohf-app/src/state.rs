@@ -349,20 +349,32 @@ impl AppState {
     }
 
     /// A Stream #1 send failed (offline, rejected, RPC error): the daemon never queued its bytes.
-    /// Take them back out of the local queued-bytes counter and shift later messages' offsets,
-    /// otherwise every later message waits for bytes that will never be acknowledged.
-    pub fn rollback_stream1_send(&mut self, epoch: u64, end_offset: u64, len: u64) {
+    /// Take them back out of the local queued-bytes counter and shift every *later* message's
+    /// offset down, otherwise they would wait for bytes that will never be acknowledged.
+    ///
+    /// "Later" is decided by chat id (ids only grow), not by the failed message's end offset: when
+    /// two sends A and B both fail and C succeeds, A's rollback has already moved B's and C's
+    /// offsets, so B's recorded offset is stale and comparing against it would skip C.
+    pub fn rollback_stream1_send(&mut self, epoch: u64, chat_id: u64, len: u64) {
         if self.conn_epoch != epoch {
             return;
         }
         self.stream1_queued_bytes = self.stream1_queued_bytes.saturating_sub(len);
         for m in self.chat.iter_mut() {
+            if m.id <= chat_id {
+                continue;
+            }
             if let Some(ChatTxStatus::Stream { epoch: e, end_offset: off, .. }) = m.tx_status.as_mut() {
-                if *e == epoch && *off > end_offset {
+                if *e == epoch {
                     *off = off.saturating_sub(len);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream1_queued_bytes_for_test(&mut self, v: u64) {
+        self.stream1_queued_bytes = v;
     }
 
     pub fn stream1_queued_bytes(&self) -> u64 {
@@ -1227,7 +1239,7 @@ impl AppController {
         }
         let payload = format!("{trimmed}\n");
         let payload_len = payload.len() as u64;
-        let (chat_id, chat_epoch, chat_end) = {
+        let (chat_id, chat_epoch) = {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
                 st.last_notice = Some(
@@ -1292,7 +1304,7 @@ impl AppController {
                     reason: init_reason,
                 }),
             );
-            (id, epoch, end_offset)
+            (id, epoch)
         };
         (self.wake_ui)();
         let cmd = ControlCmd::StreamData {
@@ -1308,7 +1320,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.rollback_stream1_send(chat_epoch, chat_end, payload_len);
+                    s.rollback_stream1_send(chat_epoch, chat_id, payload_len);
                     if let Some(m) = s.chat_mut_by_id(chat_id) {
                         m.tx_status = Some(ChatTxStatus::Terminal {
                             seq: None,
@@ -1325,7 +1337,7 @@ impl AppController {
                 Ok(resp) if !resp.ok => {
                     let err = resp.error.unwrap_or_else(|| "Daemon rejected command".into());
                     if let Ok(mut s) = st_c.lock() {
-                        s.rollback_stream1_send(chat_epoch, chat_end, payload_len);
+                        s.rollback_stream1_send(chat_epoch, chat_id, payload_len);
                         if let Some(m) = s.chat_mut_by_id(chat_id) {
                             m.tx_status = Some(ChatTxStatus::Terminal {
                                 seq: None,
@@ -1340,7 +1352,7 @@ impl AppController {
                 Err(e) => {
                     let err = e.to_string();
                     if let Ok(mut s) = st_c.lock() {
-                        s.rollback_stream1_send(chat_epoch, chat_end, payload_len);
+                        s.rollback_stream1_send(chat_epoch, chat_id, payload_len);
                         if let Some(m) = s.chat_mut_by_id(chat_id) {
                             m.tx_status = Some(ChatTxStatus::Terminal {
                                 seq: None,
