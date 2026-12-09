@@ -41,7 +41,7 @@ def _states(log, seq):
 
 
 def test_busy_held_item_expires_after_timeout() -> None:
-    eng, log = _engine(busy_hold_timeout_sec=30.0)
+    eng, log = _engine(tx_expire_sec=30.0)
     seq = _queue(eng)
     eng._service_tx_queue(100.0, busy_held=True)
     assert eng.tx_queue_status()["tx_pending"][0]["state"] == "waiting"
@@ -53,7 +53,7 @@ def test_busy_held_item_expires_after_timeout() -> None:
 
 
 def test_zero_timeout_is_opt_in_never_expires() -> None:
-    eng, _ = _engine(busy_hold_timeout_sec=0.0)
+    eng, _ = _engine(tx_expire_sec=0.0)
     _queue(eng)
     eng._service_tx_queue(0.0, busy_held=True)
     eng._service_tx_queue(10_000.0, busy_held=True)
@@ -100,7 +100,7 @@ def test_override_off_and_frequency_change_drop_held_items() -> None:
 
 
 def test_tx_hold_keeps_items_pending_until_expiry() -> None:
-    eng, log = _engine(busy_hold_timeout_sec=30.0)
+    eng, log = _engine(tx_expire_sec=30.0)
     seq = _queue(eng)
     assert eng.set_tx_hold(True) is True
     eng._service_tx_queue(0.0, busy_held=False)
@@ -470,7 +470,7 @@ def test_held_control_frames_expire_drop_on_qsy_and_never_queue_under_tx_hold() 
         eng._handle_rx_packet(RxBurstPacket(sig, True, 19200.0, time.monotonic(), 1500.0, "wide"))
 
     # 1. Under TX Hold, inbound ACK_REQ datagram and inbound CONNECT must not queue SACK / CONN_ACK or enter CONNECTED.
-    eng, _ = _engine(busy_hold_timeout_sec=10.0)
+    eng, _ = _engine(tx_expire_sec=10.0)
     eng.backend.set_manual_freq_hz(14_115_000.0)
     eng.set_tx_hold(True)
     inject_rx(
@@ -501,7 +501,7 @@ def test_held_control_frames_expire_drop_on_qsy_and_never_queue_under_tx_hold() 
     assert eng.state == "IDLE"
 
     # 2. Directed ACK_REQ datagram received while BUSY queues CTRL/SACK, holds on LBT, and expires after timeout.
-    eng2, log2 = _engine(busy_hold_timeout_sec=5.0)
+    eng2, log2 = _engine(tx_expire_sec=5.0)
     eng2.backend.set_manual_freq_hz(14_115_000.0)
     eng2.backend.forced_rx_active = True
     inject_rx(
@@ -524,7 +524,7 @@ def test_held_control_frames_expire_drop_on_qsy_and_never_queue_under_tx_hold() 
     assert any(k == "tx_item" and f["item_kind"] == "CTRL/SACK" and f["state"] == "expired" for k, f in log2.events)
 
     # 3. Held CTRL/ID_FRAME drops on QSY >= 100 Hz.
-    eng3, log3 = _engine(busy_hold_timeout_sec=30.0)
+    eng3, log3 = _engine(tx_expire_sec=30.0)
     eng3.backend.set_manual_freq_hz(14_115_000.0)
     eng3.send_station_id()
     assert len(eng3._pending_control_tx) == 1
@@ -695,3 +695,99 @@ def test_modem_stop_before_transmit_starts_never_keys() -> None:
     b.transmit(np.zeros(480, dtype=np.complex64), np.zeros(480, dtype=np.float32))
     assert True not in b.ptt.calls
     assert b.was_tx_aborted()
+
+
+# --- Auto-expire is optional: the default is "never expire" ---------------------------------------------------------
+
+
+def test_default_engine_never_expires_a_held_message() -> None:
+    eng, log = _engine()  # no tx_expire_sec given
+    assert eng.tx_expire_sec == 0.0
+    seq = _queue(eng)
+    eng._service_tx_queue(0.0, busy_held=True)
+    eng._service_tx_queue(600.0, busy_held=True)  # ten minutes of BUSY
+    assert len(eng._pending_dgrams_tx) == 1
+    item = eng.tx_queue_status()["tx_pending"][0]
+    assert item["state"] == "waiting" and item["expires_in_sec"] is None and item["held_sec"] >= 599.0
+    assert "expired" not in _states(log, seq)
+    eng._service_tx_queue(601.0, busy_held=False)  # channel clears: still pending, free to go out (not dropped)
+    assert len(eng._pending_dgrams_tx) == 1
+
+
+def test_blank_zero_negative_and_junk_expiry_all_mean_never() -> None:
+    for value in (0, 0.0, -5, None, "", "abc", float("nan"), float("inf")):
+        eng, _ = _engine(tx_expire_sec=value)  # type: ignore[arg-type]
+        assert eng.tx_expire_sec == 0.0, value
+        _queue(eng)
+        eng._service_tx_queue(0.0, busy_held=True)
+        eng._service_tx_queue(100_000.0, busy_held=True)
+        assert len(eng._pending_dgrams_tx) == 1, value
+
+
+def test_set_expiry_still_expires_and_shows_countdown() -> None:
+    eng, log = _engine(tx_expire_sec=45.0)
+    seq = _queue(eng)
+    t0 = time.monotonic() - 10.0  # the item has been waiting about 10 s
+    eng._service_tx_queue(t0, busy_held=True)
+    status = eng.tx_queue_status()
+    assert status["tx_expire_sec"] == 45.0
+    assert 30.0 < status["tx_pending"][0]["expires_in_sec"] <= 45.0
+    eng._service_tx_queue(t0 + 44.0, busy_held=True)
+    assert len(eng._pending_dgrams_tx) == 1
+    eng._service_tx_queue(t0 + 46.0, busy_held=True)
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "expired"
+
+
+def test_tx_item_events_record_the_expiry_setting_in_use() -> None:
+    eng, log = _engine()
+    seq = _queue(eng)
+    eng._service_tx_queue(0.0, busy_held=True)
+    eng.cancel_pending_tx(seq=seq)
+    items = [f for k, f in log.events if k == "tx_item" and f["seq"] == seq]
+    assert items and all(f["expire_sec"] is None for f in items)
+    assert eng.tx_queue_status()["tx_expire_sec"] is None
+
+    eng2, log2 = _engine(tx_expire_sec=20.0)
+    seq2 = _queue(eng2)
+    eng2._service_tx_queue(0.0, busy_held=True)
+    eng2._service_tx_queue(21.0, busy_held=True)
+    items2 = [f for k, f in log2.events if k == "tx_item" and f["seq"] == seq2]
+    assert items2 and all(f["expire_sec"] == 20.0 for f in items2)
+    assert items2[-1]["state"] == "expired"
+
+
+def test_no_expiry_does_not_weaken_the_other_stale_guards() -> None:
+    eng, log = _engine()  # never expire
+    seq = _queue(eng)
+    eng.backend._manual_freq_hz = 7_074_000.0
+    eng._service_tx_queue(0.0, busy_held=True)
+    eng.backend._manual_freq_hz = 7_088_000.0  # QSY of 100 Hz or more still drops it
+    eng._service_tx_queue(1.0, busy_held=True)
+    assert eng._pending_dgrams_tx == []
+    assert _states(log, seq)[-1] == "canceled"
+
+    # Cancel All still works with no expiry set.
+    _queue(eng, b"second")
+    _queue(eng, b"third")
+    eng._service_tx_queue(2.0, busy_held=True)
+    assert eng.cancel_pending_tx() == 2
+    assert eng._pending_dgrams_tx == []
+
+    # TX Hold keeps an item pending (never expiring) and it only leaves via cancel.
+    _queue(eng, b"fourth")
+    eng.set_tx_hold(True)
+    eng._service_tx_queue(3.0, busy_held=False)
+    eng._service_tx_queue(50_000.0, busy_held=False)
+    assert len(eng._pending_dgrams_tx) == 1
+    assert eng.tx_queue_status()["tx_pending"][0]["reason"] == "TX Hold"
+    assert eng.cancel_pending_tx() == 1
+
+
+def test_daemon_cli_expiry_default_and_flags() -> None:
+    from open_hf_l2.cli import build_daemon_parser
+
+    p = build_daemon_parser()
+    assert p.parse_args([]).tx_expire_sec == 0.0
+    assert p.parse_args(["--tx-expire-sec", "90"]).tx_expire_sec == 90.0
+    assert p.parse_args(["--busy-hold-timeout", "45"]).tx_expire_sec == 45.0

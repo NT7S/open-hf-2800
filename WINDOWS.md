@@ -168,27 +168,35 @@ conversation. Every outgoing datagram or beacon carries its own status, with the
 | Status | Meaning |
 |---|---|
 | ⏳ Queued | Accepted by the modem, waiting for its turn (channel clear). |
-| ⏸ Waiting | Held by channel BUSY or by TX Hold. Shows a countdown to expiry. |
+| ⏸ Waiting | Held by channel BUSY or by TX Hold. With an auto-expire set it shows a countdown; otherwise it reads "Waiting for clear channel (no expiry)" with the time waited so far. |
 | 📡 Sending | The radio is keyed and this item is on the air. |
 | ✔ Sent | Transmission finished. Nothing is shown as sent before it went out. |
-| ⌛ Expired | Dropped because it stayed held longer than the Held TX Expiry. |
+| ⌛ Expired | Dropped because it stayed held longer than your Auto-expire setting. Only happens if you set one. |
 | ✖ Canceled | You canceled it (row **Cancel** or **Cancel All**), stopped the modem, or changed frequency, mode or the BUSY override while it was held. |
 | ⚠ Failed | The modem tried to send it and the transmit path returned an error. |
 
 Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)]`.
 
-- **Held TX Expiry** (Setup, default 30 s). A transmission that has been waiting on BUSY or TX Hold this long is
-  dropped, with the notice "TX canceled: channel stayed busy 30 s". This prevents a message held by a false BUSY
-  from keying minutes later, possibly into an antenna. Setting it to 0 turns expiry off; do that only on purpose.
-- A held item is also canceled if the dial moves 100 Hz or more, the wide/narrow mode changes, or you turn the
+- **Auto-expire pending TX (seconds)** (Setup, default blank = never expire; `tx_expire_sec` in `client.toml`).
+  By default a waiting message keeps waiting while the channel is BUSY (or TX Hold is on) and goes out once the
+  channel clears, even minutes later. That suits long transmissions. If you would rather have stale messages
+  dropped, type a number of seconds (for example `120`). A message held that long is dropped with the notice
+  "TX canceled: channel stayed busy 120 s", and the Pending TX list shows a countdown. Blank or `0` means never
+  expire; text and negative numbers are rejected. The setting applies after **Save & Start / Restart Modem**, and the
+  session log (`tx_item`, `tx_busy_hold` and `startup` events) records the value in use (`expire_sec` is `null` for
+  never). Because nothing times out by default, use **Cancel**, **Cancel All** or **TX Hold** to get rid of a message
+  you no longer want sent.
+  *Upgrading from fix3/fix4:* those builds had a fixed 30 s "Held TX Expiry" stored as `busy_hold_timeout_sec`.
+  That key is ignored now. Messages never expire unless you set Auto-expire.
+- With or without an auto-expire, a held item is also canceled if the dial moves 100 Hz or more, the wide/narrow mode changes, or you turn the
   BUSY override from ON to OFF while it waits.
 - **Stop Modem** clears the queue. A restart starts with an empty queue.
 
 **TX Hold (top bar).** "TX Hold" is the operator pause for all transmissions.
-- While it is ON, the top bar shows the **TX HOLD** pill, nothing keys, and queued items stay pending. Their expiry
+- While it is ON, the top bar shows the **TX HOLD** pill, nothing keys, and queued items stay pending. Any auto-expire
   countdown keeps running.
 - Switching it ON during a transmission stops the burst and drops PTT right away.
-- Switching it OFF lets pending items transmit, as long as they have not expired and the channel is clear.
+- Switching it OFF lets pending items transmit, as long as they have not expired (if you set an auto-expire) and the channel is clear.
 - Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
 
 **BUSY Sensitivity** (Setup).

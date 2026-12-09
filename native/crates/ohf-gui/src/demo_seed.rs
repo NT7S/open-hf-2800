@@ -76,7 +76,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         tx_waiting_desc: None,
         tx_waiting_sec: None,
         tx_hold: false,
-        busy_hold_timeout_sec: None,
+        tx_expire_sec: None,
         tx_pending: Vec::new(),
         tx_history: Vec::new(),
         rx_snr_db: Some(19.4),

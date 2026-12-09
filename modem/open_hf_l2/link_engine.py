@@ -267,7 +267,7 @@ class OpenHFLinkEngine:
         ignore_busy: bool = False,
         auto_ack_anycast_dgrams: bool = False,
         dgram_dedup_ttl_sec: float = 120.0,
-        busy_hold_timeout_sec: float = 30.0,
+        tx_expire_sec: float = 0.0,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.backend = backend
@@ -331,9 +331,9 @@ class OpenHFLinkEngine:
         self._busy_hold_started = 0.0
         self._busy_hold_logged = 0.0
         self._busy_hold_items: list[str] = []
-        # Operator TX Hold (pause the TX queue) and busy-hold expiry.
+        # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
         self.tx_hold = False
-        self.busy_hold_timeout_sec = float(busy_hold_timeout_sec)
+        self.tx_expire_sec = self._normalize_tx_expire(tx_expire_sec)
         self._tx_history: list[dict[str, Any]] = []
         self._tx_event_seq: int = 0
         self._active_tx_item: dict[str, Any] | None = None
@@ -839,6 +839,24 @@ class OpenHFLinkEngine:
                 items.append(f"{what} (link with {self.peer_addr.format() if self.peer_addr else 'peer'})")
         return items
 
+    @staticmethod
+    def _normalize_tx_expire(value: Any) -> float:
+        """Seconds a held transmission may wait before it is dropped; 0.0 means never expire.
+
+        Blank, negative, zero, NaN and infinite values all mean "never expire".
+        """
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if v != v or v <= 0.0 or v == float("inf"):
+            return 0.0
+        return v
+
+    def _expire_setting(self) -> float | None:
+        """The expiry in use for logs: seconds, or None when messages never auto-expire."""
+        return self.tx_expire_sec if self.tx_expire_sec > 0.0 else None
+
     def _track_busy_hold(self, now: float, held: bool) -> None:
         """Log when listen-before-talk starts, keeps, or ends holding queued transmissions."""
         queued = self._queued_tx_items() if held or self._busy_hold_started > 0.0 else []
@@ -877,6 +895,7 @@ class OpenHFLinkEngine:
                 queued=items,
                 held_sec=round(held_sec, 2),
                 ignore_busy=bool(self.ignore_busy),
+                expire_sec=self._expire_setting(),
                 **levels,
             )
 
@@ -976,6 +995,7 @@ class OpenHFLinkEngine:
             "held_sec": round(float(held_sec), 1),
             "dur_sec": None if dur_sec is None else round(float(dur_sec), 2),
             "reason": reason,
+            "expire_sec": self._expire_setting(),
         }
         with self._lock:
             self._tx_history.append(rec)
@@ -1069,7 +1089,7 @@ class OpenHFLinkEngine:
                     state = ""
                     if item.held_since is not None:
                         held = now - item.held_since
-                        timeout = self.busy_hold_timeout_sec
+                        timeout = self.tx_expire_sec
                         if timeout > 0.0 and held >= timeout:
                             state = "expired"
                             reason = f"channel stayed busy {timeout:.0f} s" if not self.tx_hold else f"TX Hold / busy for {timeout:.0f} s"
@@ -1100,7 +1120,7 @@ class OpenHFLinkEngine:
             self._emit_status()
 
     def set_tx_hold(self, enabled: bool) -> bool:
-        """Operator TX Hold: while on, nothing new is keyed and queued items stay pending (expiry keeps running).
+        """Operator TX Hold: while on, nothing new is keyed and queued items stay pending (any auto-expire timer keeps running).
 
         Turning it on during a burst aborts that burst and drops PTT.
         """
@@ -1203,8 +1223,8 @@ class OpenHFLinkEngine:
                 held = (now - d.held_since) if d.held_since is not None else 0.0
                 waiting = d.held_since is not None
                 left = None
-                if waiting and self.busy_hold_timeout_sec > 0.0:
-                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                if waiting and self.tx_expire_sec > 0.0:
+                    left = max(0.0, self.tx_expire_sec - held)
                 pending.append(
                     {
                         "kind": f"DGRAM/{self._port_name(d.frame.stream_id)}",
@@ -1220,8 +1240,8 @@ class OpenHFLinkEngine:
             for b in self._pending_beacons_tx:
                 held = (now - b.held_since) if b.held_since is not None else 0.0
                 left = None
-                if b.held_since is not None and self.busy_hold_timeout_sec > 0.0:
-                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                if b.held_since is not None and self.tx_expire_sec > 0.0:
+                    left = max(0.0, self.tx_expire_sec - held)
                 pending.append(
                     {
                         "kind": "BEACON",
@@ -1238,8 +1258,8 @@ class OpenHFLinkEngine:
                 held = (now - c.held_since) if c.held_since is not None else 0.0
                 waiting = c.held_since is not None
                 left = None
-                if waiting and self.busy_hold_timeout_sec > 0.0:
-                    left = max(0.0, self.busy_hold_timeout_sec - held)
+                if waiting and self.tx_expire_sec > 0.0:
+                    left = max(0.0, self.tx_expire_sec - held)
                 pending.append(
                     {
                         "kind": self._control_kind(c.frame),
@@ -1255,7 +1275,7 @@ class OpenHFLinkEngine:
             history = list(self._tx_history[-50:])
         return {
             "tx_hold": bool(self.tx_hold),
-            "busy_hold_timeout_sec": float(self.busy_hold_timeout_sec),
+            "tx_expire_sec": self._expire_setting(),
             "tx_pending": pending,
             "tx_history": history,
         }

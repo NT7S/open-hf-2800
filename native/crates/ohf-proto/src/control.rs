@@ -333,9 +333,9 @@ pub struct LinkStatus {
     /// Operator TX Hold (pause queue): while true nothing keys.
     #[serde(default)]
     pub tx_hold: bool,
-    /// Seconds a transmission held by BUSY / TX Hold may wait before it is dropped (0 = no expiry, opt-in).
+    /// Auto-expire for a transmission held by BUSY / TX Hold, in seconds. `None` = never expires (the default).
     #[serde(default)]
-    pub busy_hold_timeout_sec: Option<f64>,
+    pub tx_expire_sec: Option<f64>,
     /// Queued / waiting transmissions.
     #[serde(default)]
     pub tx_pending: Vec<TxQueueItem>,

@@ -212,7 +212,7 @@ mod tests {
                 tx_waiting_desc: None,
                 tx_waiting_sec: None,
                 tx_hold: false,
-                busy_hold_timeout_sec: Some(30.0),
+                tx_expire_sec: None,
                 tx_pending: vec![],
                 tx_history: vec![],
                 rx_snr_db: None,

@@ -64,12 +64,15 @@ pub struct OhfGuiApp {
     last_exported_bundle: Option<ExportedBundle>,
     report_feedback_msg: Option<String>,
     deck_height: f32,
+    // Setup: "Auto-expire pending TX (seconds)" text and its validation message (None = valid).
+    tx_expire_input: String,
+    tx_expire_err: Option<String>,
 }
 
 impl OhfGuiApp {
     pub fn new(ctrl: Arc<AppController>, capture_dir: Option<PathBuf>) -> Self {
         let is_capture = capture_dir.is_some();
-        let (first_run, freq_mhz, grid, acq_iv, acq_to, acq_stop, qsl_sel, qsl_dir) = {
+        let (first_run, freq_mhz, grid, acq_iv, acq_to, acq_stop, qsl_sel, qsl_dir, tx_expire_text) = {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
@@ -80,6 +83,7 @@ impl OhfGuiApp {
                 st.config.auto_cq_stop_on_reply,
                 st.config.qsl_selected_template.clone(),
                 PathBuf::from(&st.config.qsl_templates_dir),
+                ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -132,6 +136,8 @@ impl OhfGuiApp {
             last_exported_bundle: None,
             report_feedback_msg: None,
             deck_height: 270.0,
+            tx_expire_input: tx_expire_text,
+            tx_expire_err: None,
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -384,7 +390,7 @@ impl OhfGuiApp {
                         .add(hold_btn)
                         .on_hover_text(
                             "Pause the TX queue: while on, nothing keys and queued items stay pending. \
-                             Turning it on during a burst aborts the burst and drops PTT. Expiry timers keep running.",
+                             Turning it on during a burst aborts the burst and drops PTT. Any auto-expire timer keeps running.",
                         )
                         .clicked()
                     {
@@ -1497,16 +1503,31 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
-                    ui.label("Held TX Expiry (s):");
+                    ui.label("Auto-expire pending TX (seconds):");
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut cfg.busy_hold_timeout_sec).speed(1.0).range(0.0..=600.0));
-                        if cfg.busy_hold_timeout_sec <= 0.0 {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.tx_expire_input)
+                                .desired_width(70.0)
+                                .hint_text("never"),
+                        );
+                        if resp.changed() || self.tx_expire_err.is_some() {
+                            match ohf_app::config::parse_tx_expire_input(&self.tx_expire_input) {
+                                Ok(v) => {
+                                    cfg.tx_expire_sec = v;
+                                    self.tx_expire_err = None;
+                                }
+                                Err(e) => self.tx_expire_err = Some(e),
+                            }
+                        }
+                        if let Some(err) = &self.tx_expire_err {
+                            ui.label(RichText::new(err).color(Color32::from_rgb(255, 120, 110)));
+                        } else if cfg.effective_tx_expire_sec().is_none() {
                             ui.label(
-                                RichText::new("0 = never expire: a held message can key minutes later. Not recommended.")
-                                    .color(Color32::from_rgb(255, 150, 90)),
+                                "Blank = never expire: a waiting message stays queued until the channel clears \
+                                 (use Cancel / TX Hold to drop it).",
                             );
                         } else {
-                            ui.label("A transmission held by BUSY or TX Hold is dropped after this long.");
+                            ui.label("A message held by BUSY or TX Hold is dropped after this long. Blank or 0 = never.");
                         }
                     });
                     ui.end_row();
@@ -1687,8 +1708,10 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
+                let setup_valid = self.tx_expire_err.is_none();
                 if ui
-                    .button(RichText::new("Save & Start / Restart Modem").strong().size(13.0))
+                    .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
+                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
                     .clicked()
                 {
                     {
@@ -1699,7 +1722,11 @@ impl OhfGuiApp {
                     let c = Arc::clone(&self.ctrl);
                     std::thread::spawn(move || c.start_or_connect());
                 }
-                if ui.button("Save Only").clicked() {
+                if ui
+                    .add_enabled(setup_valid, egui::Button::new("Save Only"))
+                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .clicked()
+                {
                     self.ctrl.save_config();
                 }
                 if is_connected {
@@ -2414,9 +2441,9 @@ impl OhfGuiApp {
                     ls.tx_pending.clone(),
                     ls.tx_history.clone(),
                     ls.tx_hold,
-                    ls.busy_hold_timeout_sec.unwrap_or(30.0),
+                    ls.tx_expire_sec.unwrap_or(0.0),
                 ),
-                None => (Vec::new(), Vec::new(), false, 30.0),
+                None => (Vec::new(), Vec::new(), false, 0.0),
             }
         };
         let sent_count = history.iter().filter(|h| h.state == "sent").count();
@@ -2448,9 +2475,13 @@ impl OhfGuiApp {
                         self.ctrl.cancel_pending_tx(None, None);
                     }
                     if timeout <= 0.0 {
-                        ui.label(RichText::new("no expiry (opt-in)").small().color(Color32::from_rgb(255, 170, 80)));
+                        ui.label(
+                            RichText::new("no auto-expire: waiting messages stay until the channel clears or you Cancel")
+                                .small()
+                                .color(Color32::from_rgb(140, 150, 165)),
+                        );
                     } else {
-                        ui.label(RichText::new(format!("held items expire after {timeout:.0} s")).small());
+                        ui.label(RichText::new(format!("held items auto-expire after {timeout:.0} s")).small());
                     }
                 });
                 if pending.is_empty() {
@@ -2458,12 +2489,9 @@ impl OhfGuiApp {
                 }
                 for item in &pending {
                     cols[0].horizontal(|ui| {
-                        let (txt, col) = tx_state_style(&item.state, &item.reason);
+                        let (txt, col) = pending_state_style(item);
                         ui.label(RichText::new(txt).strong().color(col));
-                        let cd = item
-                            .expires_in_sec
-                            .map(|s| format!("  expires in {s:.0}s"))
-                            .unwrap_or_default();
+                        let cd = pending_wait_note(item);
                         ui.label(
                             RichText::new(format!("{} seq={} {} {} B{}", item.kind, item.seq, item.gear, item.bytes, cd))
                                 .monospace(),
@@ -2582,6 +2610,61 @@ fn bundled_rigctld() -> Option<&'static std::path::Path> {
 }
 
 #[cfg(test)]
+mod pending_tx_ui_tests {
+    use super::*;
+    use ohf_proto::TxQueueItem;
+
+    fn item(state: &str, reason: &str, held: f64, left: Option<f64>) -> TxQueueItem {
+        TxQueueItem {
+            kind: "DGRAM/CHAT".into(),
+            seq: 7,
+            gear: "G4".into(),
+            bytes: 12,
+            state: state.into(),
+            reason: reason.into(),
+            held_sec: held,
+            expires_in_sec: left,
+        }
+    }
+
+    #[test]
+    fn no_expiry_waiting_item_shows_no_countdown_but_elapsed_wait() {
+        let it = item("waiting", "channel busy", 125.0, None);
+        assert_eq!(pending_state_style(&it).0, "⏸ Waiting for clear channel (no expiry)");
+        assert_eq!(pending_wait_note(&it), "  waited 2m 05s");
+        assert!(!pending_wait_note(&it).contains("expires"));
+    }
+
+    #[test]
+    fn tx_hold_item_without_expiry_says_so() {
+        let it = item("waiting", "TX Hold", 8.0, None);
+        assert_eq!(pending_state_style(&it).0, "⏸ Held by TX Hold (no expiry)");
+        assert_eq!(pending_wait_note(&it), "  waited 8s");
+    }
+
+    #[test]
+    fn countdown_shown_only_when_an_expiry_is_set() {
+        let it = item("waiting", "channel busy", 4.0, Some(26.0));
+        assert_eq!(pending_state_style(&it).0, "⏸ Waiting (channel busy)");
+        assert_eq!(pending_wait_note(&it), "  expires in 26s");
+    }
+
+    #[test]
+    fn queued_and_sending_rows_have_no_wait_note() {
+        assert_eq!(pending_wait_note(&item("queued", "", 0.0, None)), "");
+        assert_eq!(pending_wait_note(&item("sending", "", 0.0, None)), "");
+    }
+
+    #[test]
+    fn elapsed_formatting() {
+        assert_eq!(fmt_elapsed(0.0), "0s");
+        assert_eq!(fmt_elapsed(59.4), "59s");
+        assert_eq!(fmt_elapsed(60.0), "1m 00s");
+        assert_eq!(fmt_elapsed(3725.0), "62m 05s");
+    }
+}
+
+#[cfg(test)]
 mod cat_ui_tests {
     use super::*;
 
@@ -2597,6 +2680,38 @@ mod cat_ui_tests {
         assert!(cat_problem(Some(&dummy)).unwrap().0.contains("Dummy"));
     }
 
+}
+
+/// `45s`, or `2m 05s` once it passes a minute.
+fn fmt_elapsed(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
+    }
+}
+
+/// Label and color for a row in the Pending TX list. A waiting item with no expiry says so.
+fn pending_state_style(item: &ohf_proto::TxQueueItem) -> (String, Color32) {
+    if item.state == "waiting" && item.expires_in_sec.is_none() {
+        let txt = if item.reason == "TX Hold" {
+            "⏸ Held by TX Hold (no expiry)"
+        } else {
+            "⏸ Waiting for clear channel (no expiry)"
+        };
+        return (txt.into(), Color32::from_rgb(255, 200, 90));
+    }
+    tx_state_style(&item.state, &item.reason)
+}
+
+/// Trailing text for a Pending TX row: the expiry countdown when one is set, else the time waited so far.
+fn pending_wait_note(item: &ohf_proto::TxQueueItem) -> String {
+    match (item.expires_in_sec, item.state.as_str()) {
+        (Some(left), _) => format!("  expires in {left:.0}s"),
+        (None, "waiting") => format!("  waited {}", fmt_elapsed(item.held_sec)),
+        _ => String::new(),
+    }
 }
 
 /// Label and color for a TX item state.
