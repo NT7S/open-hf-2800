@@ -21,6 +21,29 @@ use crate::AudioTapFn;
 
 const UDP_CHUNK_BYTES: usize = 32_768;
 
+/// Raise UDP socket buffers to 2 MiB on Windows (where the default `SO_RCVBUF` is only 64 KiB,
+/// smaller than a single 2.66 s `G0` burst of ~256 KiB).
+#[cfg(windows)]
+fn tune_udp_socket_buffers(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+    }
+    let sz: i32 = 2 * 1024 * 1024;
+    let raw = sock.as_raw_socket() as usize;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&sz as *const i32).cast::<i8>(), 4);
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&sz as *const i32).cast::<i8>(), 4);
+    }
+}
+
+#[cfg(not(windows))]
+fn tune_udp_socket_buffers(_sock: &UdpSocket) {}
+
 struct UdpRxQueue {
     queue: Mutex<VecDeque<RxBurstPacket>>,
     cv: Condvar,
@@ -74,6 +97,7 @@ pub struct UdpAudioBackend {
 impl UdpAudioBackend {
     pub fn bind(bind_addr: &str, peer_addr: &str) -> std::io::Result<Self> {
         let sock = UdpSocket::bind(bind_addr)?;
+        tune_udp_socket_buffers(&sock);
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
         let sock = Arc::new(sock);
         let rx_q = Arc::new(UdpRxQueue::new());
@@ -96,7 +120,10 @@ impl UdpAudioBackend {
                         Err(e)
                             if matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::Interrupted
                             ) =>
                         {
                             continue;
@@ -233,6 +260,11 @@ impl L2RigBackend for UdpAudioBackend {
             pkt.extend_from_slice(&total.to_be_bytes());
             pkt.extend_from_slice(ch);
             let _ = self.sock.send_to(&pkt, &self.peer_addr);
+            // Gently pace multi-chunk bursts so receivers with default OS UDP buffers (e.g. 64 KiB
+            // on Windows) never drop fragments when a 256 KiB G0 burst is sent in a tight loop.
+            if total > 1 && idx + 1 < (total as usize) {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         self.tx_active.store(false, Ordering::SeqCst);
     }
