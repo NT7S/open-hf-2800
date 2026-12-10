@@ -590,12 +590,29 @@ impl OhfGuiApp {
                     }
 
                     let peer_s = st.peer.as_deref().unwrap_or("IDLE");
-                    pill(
-                        ui,
-                        &format!("{} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
-                        Color32::from_rgb(30, 42, 60),
-                        Color32::from_rgb(190, 225, 250),
-                    );
+                    let (link_lbl, link_bg, link_fg) = match st.state.as_str() {
+                        "CONNECTED" => (
+                            format!("CONNECTED · {} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
+                            Color32::from_rgb(20, 118, 60),
+                            Color32::from_rgb(225, 255, 232),
+                        ),
+                        "CONNECTING" => (
+                            format!("CONNECTING · {} · {}", peer_s, st.tx_gear),
+                            Color32::from_rgb(138, 86, 18),
+                            Color32::from_rgb(255, 238, 175),
+                        ),
+                        "DISCONNECTING" => (
+                            format!("DISCONNECTING · {}", peer_s),
+                            Color32::from_rgb(100, 62, 24),
+                            Color32::from_rgb(255, 224, 180),
+                        ),
+                        _ => (
+                            format!("IDLE · {} ({} bps)", st.tx_gear, st.tx_bps),
+                            Color32::from_rgb(30, 42, 60),
+                            Color32::from_rgb(190, 225, 250),
+                        ),
+                    };
+                    pill(ui, &link_lbl, link_bg, link_fg);
 
                     if ui
                         .small_button(format!("ID {:.0}s", st.id_due_in_sec))
@@ -695,6 +712,76 @@ impl OhfGuiApp {
                     );
                 }
             });
+
+            // Always-visible global session banner across every tab when CONNECTED or CONNECTING (#36)
+            if let Some(st) = &link_status {
+                if let Some((badge, detail, is_connected)) = session_banner_spec(
+                    &st.state,
+                    st.peer.as_deref(),
+                    &st.tx_gear,
+                    st.tx_bps,
+                    st.rx_snr_db,
+                ) {
+                    let (banner_bg, border_col, badge_bg, text_col) = if is_connected {
+                        (
+                            Color32::from_rgb(18, 74, 42),
+                            Color32::from_rgb(56, 196, 108),
+                            Color32::from_rgb(30, 148, 76),
+                            Color32::from_rgb(220, 255, 230),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(66, 44, 14),
+                            Color32::from_rgb(220, 155, 45),
+                            Color32::from_rgb(165, 102, 20),
+                            Color32::from_rgb(255, 236, 175),
+                        )
+                    };
+                    ui.add_space(2.0);
+                    egui::Frame::group(ui.style())
+                        .fill(banner_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, border_col))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, badge, badge_bg, Color32::WHITE);
+                                ui.label(
+                                    RichText::new(detail)
+                                        .monospace()
+                                        .strong()
+                                        .size(12.0)
+                                        .color(text_col),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let abort_btn = egui::Button::new(
+                                        RichText::new("Abort")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(255, 225, 225)),
+                                    )
+                                    .fill(Color32::from_rgb(145, 36, 36));
+                                    if ui
+                                        .add(abort_btn)
+                                        .on_hover_text("Immediately abort session/TX and return to IDLE")
+                                        .clicked()
+                                    {
+                                        self.ctrl.abort_link();
+                                    }
+                                    if is_connected && ui.small_button("Disconnect").clicked() {
+                                        self.ctrl.disconnect_peer();
+                                    }
+                                    if self.tab != ActiveTab::ChatFiles
+                                        && ui
+                                            .small_button("Open Chat")
+                                            .on_hover_text("Switch to Chat & Files for this active session")
+                                            .clicked()
+                                    {
+                                        self.tab = ActiveTab::ChatFiles;
+                                    }
+                                });
+                            });
+                        });
+                }
+            }
             ui.add_space(2.0);
         });
     }
@@ -3817,6 +3904,50 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("abc"), None);
         assert_eq!(parse_qsy_input_hz("-7.088"), None);
         assert_eq!(parse_qsy_input_hz("2000 MHz"), None);
+    }
+
+    #[test]
+    fn session_banner_spec_only_shows_for_active_sessions() {
+        assert!(session_banner_spec("IDLE", None, "G2", 1800, Some(10.0)).is_none());
+        assert!(session_banner_spec("DISCONNECTING", Some("K5MMI"), "G2", 1800, None).is_none());
+
+        let (badge_c, detail_c, conn_c) =
+            session_banner_spec("CONNECTING", Some("K5MMI"), "G2", 1800, None).unwrap();
+        assert_eq!(badge_c, "CONNECTING");
+        assert!(!conn_c);
+        assert!(detail_c.contains("K5MMI"));
+
+        let (badge_ok, detail_ok, conn_ok) =
+            session_banner_spec("CONNECTED", Some("K5MMI"), "G4", 5400, Some(14.2)).unwrap();
+        assert_eq!(badge_ok, "CONNECTED");
+        assert!(conn_ok);
+        assert!(detail_ok.contains("K5MMI") && detail_ok.contains("G4") && detail_ok.contains("+14.2 dB"));
+    }
+}
+
+/// Build the global Top HUD session banner `(badge, detail_text, is_connected)` when in a session (#36).
+fn session_banner_spec(
+    state: &str,
+    peer: Option<&str>,
+    gear: &str,
+    bps: u32,
+    snr_db: Option<f32>,
+) -> Option<(&'static str, String, bool)> {
+    let p = peer.unwrap_or("PEER");
+    match state {
+        "CONNECTED" => {
+            let mut detail = format!("In session with {p}  |  {gear} ({bps} bps)");
+            if let Some(snr) = snr_db {
+                detail.push_str(&format!("  |  RX SNR {snr:+.1} dB"));
+            }
+            Some(("CONNECTED", detail, true))
+        }
+        "CONNECTING" => Some((
+            "CONNECTING",
+            format!("Calling {p} ({gear}) — waiting for CONN_ACK..."),
+            false,
+        )),
+        _ => None,
     }
 }
 

@@ -122,7 +122,7 @@ Choose your PTT driver:
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
   - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
-  - **Active Link pill:** Shows `IDLE · G2 (1800 bps)` when idle, or `<PEER> · G4 (5400 bps)` with live ACM gear and PHY burst rate when connected.
+  - **Active Link pill & Global `CONNECTED` Session Banner:** Shows `IDLE · G2 (1800 bps)` when idle, or turns bright green (`CONNECTED · <PEER> · G4 (5400 bps)`) alongside an always-visible full-width green **`CONNECTED`** banner across every tab (with peer callsign, live gear/bps, RX SNR, quick **`Open Chat`** jump when on another tab, **`Disconnect`**, and **`Abort`**).
   - **`ID XXs` button:** Counts down to the next automatic **FCC § 97.119** 10-minute station ID; click anytime to transmit an explicit ID frame on demand.
   - **`TX CHECK` badge:** Live transmitter-cleanliness self-check from peer EVM reports (hover for full details):
     - Grey **`TX CHECK: --`**: No wide-gear peer reports yet.
