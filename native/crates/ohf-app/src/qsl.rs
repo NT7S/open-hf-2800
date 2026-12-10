@@ -1010,6 +1010,7 @@ mod tests {
             rx_audio_drops: 0,
             rx_queue_depth: 0,
             rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
         });
         st
     }

@@ -11,7 +11,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 ### PC Requirements (`v0.4.x` Beta)
 
 - **OS:** Windows 10 or Windows 11 (64-bit x64).
-- **CPU & RAM:** 2018+ quad-core (or modern dual-core) and 4+ GB RAM recommended. Older 2015–2017 dual-core laptops and VMs can run `open-hf-2800`, especially if you uncheck **`4-Slot 500 Hz RX`** in Setup and set Waterfall FPS to **30 Hz** whenever the Top HUD shows an amber **`RX CPU LOAD`** or red **`RX DROPS`** badge.
+- **CPU & RAM:** 2018+ quad-core (or modern dual-core) and 4+ GB RAM recommended. Older 2015–2017 dual-core laptops and VMs can run `open-hf-2800`, especially if you keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**, which heavily throttles laptop CPUs), uncheck **`4-Slot 500 Hz RX`** in Setup, and set Waterfall FPS to **30 Hz** whenever the Top HUD shows an amber **`RX CPU LOAD`** or red **`RX DROPS`** badge.
 - **GPU:** DirectX 12 / Vulkan GPU recommended; falls back to Windows WARP software rendering automatically (use 30 Hz waterfall on software rendering).
 - *(Note: `v0.4.x` uses a bundled Python/NumPy DSP daemon. A future native Rust PHY/engine + TUI is planned to bring CPU/RAM requirements down dramatically for older shack laptops and Raspberry Pi–class hardware.)*
 
@@ -265,8 +265,8 @@ It is built to err on the side of reading BUSY:
 ## 8. Troubleshooting
 
 - **Top HUD shows amber `RX CPU LOAD` / `RX CPU LAG` or red `RX DROPS` (or bursts visible on the waterfall fail to decode):**
-  - Your CPU or audio driver fell behind real-time 48 kHz RX scanning. Hover the badge for exact queue depth and drop counts.
-  - **Fix:** In **Setup**, uncheck **`4-Slot 500 Hz RX`** (cuts RX CPU by keeping single-carrier 1500 Hz Wide + Narrow RX), lower the Waterfall rate selector below the waterfall to **30 Hz** (or **15 Hz**), and close heavy background apps (such as 3D panadapters) if running on a modest dual-core CPU.
+  - Your CPU or audio driver fell behind real-time 48 kHz RX scanning. Hover the badge for exact queue depth, shed-block counts (last 30 s / session), and drop counts. Amber `RX CPU LOAD` clears automatically after 30 s of healthy RX; red `RX DROPS` stays visible for the session so lost audio blocks are never missed.
+  - **Fix:** Switch Windows off **Battery Saver / Best power efficiency** (use **Balanced** or **Best performance**, ideally plugged in on older dual-core laptops), uncheck **`4-Slot 500 Hz RX`** in **Setup** (cuts RX CPU by keeping single-carrier 1500 Hz Wide + Narrow RX), lower the Waterfall rate selector below the waterfall to **30 Hz** (or **15 Hz**), and close heavy background apps (such as 3D panadapters) if running on a modest dual-core CPU.
 - **Waterfall looks very hot, `BUSY` stays on, or RX level jumps back up right after transmitting:**
   - `open-hf-2800` has no software RX gain or waterfall auto-scaling; a sudden jump in the `RX -XX dB` meter or waterfall brightness after a transmission is Windows re-normalizing the `USB Audio CODEC` input when TX playback opens.
   - Press **Win+R** → `mmsys.cpl` → **Recording** → **`Microphone (USB Audio CODEC)` → Properties**, turn **Audio Enhancements OFF**, set **Levels** near **`0.0 dB`** (~40–55% on PCM2901 rigs like the IC-7300), and set the **Communications** tab to **Do nothing**. Then adjust your radio's USB AF Output Level so idle noise sits around `-45` to `-30 dB` on the app's `RX` meter.

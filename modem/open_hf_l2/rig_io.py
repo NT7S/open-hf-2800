@@ -18,6 +18,7 @@ Universal PTT Drivers (Windows, Linux, macOS):
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import atexit
 import math
@@ -329,8 +330,13 @@ class BaseRigBackend:
         return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
 
     def rx_health(self) -> dict[str, Any]:
-        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed scans)."""
-        return {"rx_audio_drops": 0, "rx_queue_depth": 0, "rx_scans_shed": 0}
+        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed 50 ms blocks)."""
+        return {
+            "rx_audio_drops": 0,
+            "rx_queue_depth": 0,
+            "rx_scans_shed": 0,
+            "rx_scans_shed_recent": 0,
+        }
 
     def get_narrow_slots_hz(self) -> list[float]:
         """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
@@ -2701,6 +2707,7 @@ class _RxHealthMixin:
     """
 
     _RX_EVENT_MIN_GAP_SEC: dict[str, float] = {"audio_overflow": 1.0, "rx_queue_overflow": 1.0, "rx_scans_shed": 5.0}
+    _RX_SHED_RECENT_WINDOW_SEC: float = 30.0
 
     def _init_rx_health(self) -> None:
         self.input_overflows: int = 0
@@ -2708,6 +2715,7 @@ class _RxHealthMixin:
         self.rx_scans_shed: int = 0
         self._rx_backlog_blocks: int = 0
         self._last_overflow_status: str = ""
+        self._shed_times: deque[float] = deque()
         self._rx_reported: dict[str, int] = {k: 0 for k in self._RX_EVENT_MIN_GAP_SEC}
         self._rx_reported_mono: dict[str, float] = {k: 0.0 for k in self._RX_EVENT_MIN_GAP_SEC}
         self._rx_report_lock = threading.Lock()
@@ -2720,6 +2728,12 @@ class _RxHealthMixin:
         if depth_blocks < shed_at_blocks:
             return False
         self.rx_scans_shed += 1
+        now_m = time.monotonic()
+        cutoff = now_m - self._RX_SHED_RECENT_WINDOW_SEC
+        with self._rx_report_lock:
+            while self._shed_times and self._shed_times[0] < cutoff:
+                self._shed_times.popleft()
+            self._shed_times.append(now_m)
         if self.rx_scans_shed == 1 or (self.rx_scans_shed % 100 == 0):
             print(
                 f"[ohf-rx] Backpressure: shedding idle preamble scans to drain RX backlog "
@@ -2727,6 +2741,22 @@ class _RxHealthMixin:
                 flush=True,
             )
         return True
+
+    def _rx_scans_shed_recent_now(self) -> int:
+        """Number of 50 ms RX blocks shed in the last `_RX_SHED_RECENT_WINDOW_SEC` seconds."""
+        times = getattr(self, "_shed_times", None)
+        if not times:
+            return 0
+        cutoff = time.monotonic() - self._RX_SHED_RECENT_WINDOW_SEC
+        lock = getattr(self, "_rx_report_lock", None)
+        if lock is not None:
+            with lock:
+                while times and times[0] < cutoff:
+                    times.popleft()
+                return len(times)
+        while times and times[0] < cutoff:
+            times.popleft()
+        return len(times)
 
     def _rx_backlog_now(self) -> int:
         return int(getattr(self, "_rx_backlog_blocks", 0))
@@ -2767,12 +2797,13 @@ class _RxHealthMixin:
                     pass
 
     def rx_health(self) -> dict[str, Any]:
-        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed scan blocks)."""
+        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed 50 ms blocks)."""
         # getattr: some tests build backends via __new__() without running __init__
         return {
             "rx_audio_drops": int(getattr(self, "input_overflows", 0) + getattr(self, "rx_queue_drops", 0)),
             "rx_queue_depth": self._rx_backlog_now(),
             "rx_scans_shed": int(getattr(self, "rx_scans_shed", 0)),
+            "rx_scans_shed_recent": self._rx_scans_shed_recent_now(),
         }
 
 

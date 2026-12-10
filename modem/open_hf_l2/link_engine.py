@@ -1694,7 +1694,12 @@ class OpenHFLinkEngine:
         rx_health = (
             rx_health_fn()
             if callable(rx_health_fn)
-            else {"rx_audio_drops": 0, "rx_queue_depth": 0, "rx_scans_shed": 0}
+            else {
+                "rx_audio_drops": 0,
+                "rx_queue_depth": 0,
+                "rx_scans_shed": 0,
+                "rx_scans_shed_recent": 0,
+            }
         )
         with self._lock:
             tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values()) + sum(

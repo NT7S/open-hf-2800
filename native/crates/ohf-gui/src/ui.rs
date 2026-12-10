@@ -607,9 +607,9 @@ impl OhfGuiApp {
                         let drop_lbl = format!("RX DROPS: {}", st.rx_audio_drops);
                         let drop_tip = format!(
                             "Dropped {} RX audio block(s) because CPU or audio capture fell behind real time \
-                             (queue depth: {} blk, scans deferred: {}). Decoding will fail while drops occur. \
-                             Uncheck '4-Slot 500 Hz RX' in Setup, lower Waterfall FPS to 30, or close heavy apps.",
-                            st.rx_audio_drops, st.rx_queue_depth, st.rx_scans_shed
+                             (queue depth: {} blk, shed blocks: {} recent / {} session). Decoding will fail while drops occur. \
+                             Uncheck '4-Slot 500 Hz RX' in Setup, lower Waterfall FPS to 30, disable Windows Battery Saver, or close heavy apps.",
+                            st.rx_audio_drops, st.rx_queue_depth, st.rx_scans_shed_recent, st.rx_scans_shed
                         );
                         pill(
                             ui,
@@ -618,17 +618,18 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 220, 220),
                         )
                         .on_hover_text(drop_tip);
-                    } else if st.rx_queue_depth >= 8 || st.rx_scans_shed > 0 {
+                    } else if st.rx_queue_depth >= 8 || st.rx_scans_shed_recent > 0 {
                         let lag_lbl = if st.rx_queue_depth >= 8 {
                             format!("RX CPU LAG ({} blk)", st.rx_queue_depth)
                         } else {
-                            format!("RX CPU LOAD ({} shed)", st.rx_scans_shed)
+                            format!("RX CPU LOAD ({} blk)", st.rx_scans_shed_recent)
                         };
                         let lag_tip = format!(
                             "RX audio scanning is near this CPU's real-time limit (queue depth: {} blk, \
-                             idle scans deferred: {}). Backpressure prevented audio drops, but for more headroom \
-                             on modest PCs, uncheck '4-Slot 500 Hz RX' in Setup or lower Waterfall FPS to 30.",
-                            st.rx_queue_depth, st.rx_scans_shed
+                             shed blocks: {} in last 30s / {} session). Backpressure prevented audio drops, and this warning \
+                             clears automatically after 30 s of healthy RX. For more headroom on modest PCs, uncheck \
+                             '4-Slot 500 Hz RX' in Setup, lower Waterfall FPS to 30, or switch Windows off Battery Saver.",
+                            st.rx_queue_depth, st.rx_scans_shed_recent, st.rx_scans_shed
                         );
                         pill(
                             ui,

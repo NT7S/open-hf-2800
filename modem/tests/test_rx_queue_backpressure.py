@@ -369,8 +369,35 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
         self.assertEqual(max(depths), n_blocks, "full pipe backlog not reported at full depth")
         health = be.rx_health()
         self.assertGreater(health["rx_scans_shed"], 0)
+        self.assertEqual(health["rx_scans_shed_recent"], health["rx_scans_shed"])
         self.assertEqual(health["rx_audio_drops"], 0, "a backed-up pipe is latency, not proven audio loss")
         self.assertIn("rx_scans_shed", events)
+
+    def test_rx_scans_shed_recent_window_clears_after_30s(self) -> None:
+        """HUD CPU-load counter must clear after 30 s of healthy RX while cumulative rx_scans_shed stays intact."""
+        be = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+        be._init_rx_health()
+        clock = [100.0]
+        with mock.patch.object(rig_io.time, "monotonic", lambda: clock[0]):
+            self.assertTrue(be._note_rx_backlog(14, 12))
+            clock[0] = 105.0
+            self.assertTrue(be._note_rx_backlog(15, 12))
+            self.assertFalse(be._note_rx_backlog(0, 12))
+            h1 = be.rx_health()
+            self.assertEqual(h1["rx_scans_shed"], 2)
+            self.assertEqual(h1["rx_scans_shed_recent"], 2)
+
+            # 31 s after first shed, 26 s after second: only the second remains in the 30 s window.
+            clock[0] = 131.0
+            h2 = be.rx_health()
+            self.assertEqual(h2["rx_scans_shed"], 2)
+            self.assertEqual(h2["rx_scans_shed_recent"], 1)
+
+            # >30 s after both sheds: recent window clears to 0 while cumulative session total remains 2.
+            clock[0] = 136.0
+            h3 = be.rx_health()
+            self.assertEqual(h3["rx_scans_shed"], 2)
+            self.assertEqual(h3["rx_scans_shed_recent"], 0)
 
     def test_low_amplitude_snr_scale_invariance(self) -> None:
         """Quiet USB audio (-75 dBFS at 20 dB SNR) must report true SNR, not collapse to +0.0 dB."""

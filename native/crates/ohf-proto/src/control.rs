@@ -397,9 +397,12 @@ pub struct LinkStatus {
     /// Current buffered 50 ms RX audio blocks waiting in the daemon's detector queue.
     #[serde(default)]
     pub rx_queue_depth: u32,
-    /// Number of idle preamble scans deferred by backpressure shedding to keep RX real-time.
+    /// Cumulative 50 ms RX blocks where idle preamble scans were shed by backpressure.
     #[serde(default)]
     pub rx_scans_shed: u64,
+    /// 50 ms RX blocks shed by backpressure in the last 30 seconds (used for non-sticky HUD warning).
+    #[serde(default)]
+    pub rx_scans_shed_recent: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
