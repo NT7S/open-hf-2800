@@ -33,6 +33,10 @@ rustfft = "6"
 realfft = "3"
 flate2 = "1"
 zstd = "0.13"
+cpal = "0.15"
+serialport = "4"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
 ohf-proto = { path = "crates/ohf-proto" }
 ohf-phy = { path = "crates/ohf-phy" }
 ohf-l2 = { path = "crates/ohf-l2" }

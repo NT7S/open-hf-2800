@@ -2857,6 +2857,87 @@ impl OpenHFLinkEngine {
     pub fn current_tx_gear(&self) -> GearId {
         self.core.state.lock().unwrap().acm.current_gear().gear_id
     }
+
+    /// Local station callsign string.
+    pub fn local_callsign(&self) -> String {
+        self.core.state.lock().unwrap().local_addr.format_call()
+    }
+
+    /// Active called station alias (if different from primary callsign) or primary callsign.
+    pub fn active_called_callsign(&self) -> String {
+        let st = self.core.state.lock().unwrap();
+        st.active_called_addr
+            .as_ref()
+            .unwrap_or(&st.local_addr)
+            .format_call()
+    }
+
+    /// `"local"` or `"remote"` depending on who initiated the active session.
+    pub fn connect_originator(&self) -> String {
+        self.core.state.lock().unwrap().connect_originator.clone()
+    }
+
+    /// Active connected peer callsign, if any.
+    pub fn peer_callsign(&self) -> Option<String> {
+        self.core
+            .state
+            .lock()
+            .unwrap()
+            .peer_addr
+            .as_ref()
+            .map(CallsignAddress::format_call)
+    }
+
+    /// Most recent decoded RX SNR (dB), if any.
+    pub fn last_rx_snr_db(&self) -> Option<f64> {
+        self.core.state.lock().unwrap().last_rx_snr_db
+    }
+
+    /// Current ACM gear net bitrate (bps).
+    pub fn current_tx_bps(&self) -> u32 {
+        self.core.state.lock().unwrap().acm.current_gear().net_bps
+    }
+
+    pub fn is_unattended(&self) -> bool {
+        self.core.state.lock().unwrap().unattended
+    }
+
+    pub fn is_tx_hold(&self) -> bool {
+        self.core.state.lock().unwrap().tx_hold
+    }
+
+    pub fn is_ignore_busy(&self) -> bool {
+        self.core.state.lock().unwrap().ignore_busy
+    }
+
+    pub fn is_narrow_only(&self) -> bool {
+        self.core.state.lock().unwrap().narrow_only
+    }
+
+    /// Register an upper-layer capability string (e.g. `"winlink"`, `"kiss"`) advertised on connect.
+    pub fn add_capability(&self, cap: &str) {
+        let mut st = self.core.state.lock().unwrap();
+        if !st.capabilities.iter().any(|c| c == cap) {
+            st.capabilities.push(cap.to_owned());
+        }
+    }
+
+    /// Emit a trace line through the engine's registered `on_trace` callback.
+    pub fn trace_line(&self, msg: &str) {
+        self.core.trace(msg);
+    }
+
+    /// Write a structured JSONL event to the attached `FieldTrialLogger`, if configured.
+    pub fn log_event(&self, kind: &str, fields: JsonMap<String, JsonValue>) {
+        if let Some(ref logger) = self.core.logger {
+            logger.log_event(kind, fields);
+        }
+    }
+
+    /// Access the underlying rig backend.
+    pub fn backend(&self) -> &Arc<dyn L2RigBackend> {
+        &self.core.backend
+    }
 }
 
 impl Drop for OpenHFLinkEngine {

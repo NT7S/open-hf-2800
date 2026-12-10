@@ -34,6 +34,7 @@ pub use framing::{
 };
 pub use harq::{get_ir_harq_codec, HarqSoftEntry, IrHarqCodec};
 pub use ldpc::{get_ldpc_code, LdpcDecodeResult, QcLdpcCode};
+pub use linalg::sample_symbols_fractional;
 pub use modem::{DecodeMode, HarqPhyModem, HarqRxResult, PhyError, TxBurst};
 pub use ohf_proto::GearId;
 pub use sync::{

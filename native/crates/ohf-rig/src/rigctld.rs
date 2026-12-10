@@ -1,0 +1,317 @@
+//! Optional managed Hamlib `rigctld` child process (`--rigctld-managed`).
+//!
+//! Port of `modem/open_hf_l2/rigctld_manager.py`: spawns `rigctld` with explicit model, rig path,
+//! and listen port, logs stdout/stderr, auto-restarts with exponential backoff (2..30 s), reuses
+//! an already-listening `rigctld` on the target port, and cleanly terminates the child on drop.
+
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Locate `rigctld` (explicit path, sibling `hamlib/rigctld[.exe]`, or `PATH`).
+pub fn find_rigctld(explicit: &str) -> Option<PathBuf> {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        return p.is_file().then_some(p);
+    }
+    let exe_name = if cfg!(windows) {
+        "rigctld.exe"
+    } else {
+        "rigctld"
+    };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let cand = dir.join("hamlib").join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Build the `rigctld` command-line arguments (matching `rigctld_manager.py`).
+pub fn build_rigctld_args(
+    model: u32,
+    rig_path: &str,
+    listen_port: u16,
+    serial_speed: u32,
+    listen_host: &str,
+) -> Vec<String> {
+    let mut args = vec!["-m".into(), model.to_string()];
+    if !rig_path.trim().is_empty() {
+        args.push("-r".into());
+        args.push(rig_path.trim().to_owned());
+    }
+    if serial_speed > 0 {
+        args.push("-s".into());
+        args.push(serial_speed.to_string());
+    }
+    args.push("-t".into());
+    args.push(listen_port.to_string());
+    args.push("-T".into());
+    args.push(listen_host.to_owned());
+    args
+}
+
+/// Return `true` if a TCP server is accepting connections on `host:port`.
+pub fn port_is_listening(host: &str, port: u16, timeout: Duration) -> bool {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let list: Vec<SocketAddr> = addrs.collect();
+    for addr in list {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn configure_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn configure_no_window(_cmd: &mut Command) {}
+
+pub struct ManagedRigctld {
+    exe: PathBuf,
+    args: Vec<String>,
+    listen_host: String,
+    listen_port: u16,
+    stopping: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    log: Arc<dyn Fn(String) + Send + Sync>,
+    pub external: bool,
+}
+
+impl ManagedRigctld {
+    pub fn new(
+        exe: impl AsRef<Path>,
+        model: u32,
+        rig_path: &str,
+        listen_port: u16,
+        serial_speed: u32,
+        listen_host: &str,
+        log: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Self {
+        let log_fn = log.unwrap_or_else(|| Arc::new(|line: String| println!("{line}")));
+        Self {
+            exe: exe.as_ref().to_path_buf(),
+            args: build_rigctld_args(model, rig_path, listen_port, serial_speed, listen_host),
+            listen_host: listen_host.to_owned(),
+            listen_port,
+            stopping: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            log: log_fn,
+            external: false,
+        }
+    }
+
+    fn spawn_once(
+        exe: &Path,
+        args: &[String],
+        log: &Arc<dyn Fn(String) + Send + Sync>,
+    ) -> std::io::Result<Child> {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_no_window(&mut cmd);
+        let mut child = cmd.spawn()?;
+        if let Some(stdout) = child.stdout.take() {
+            let log_c = Arc::clone(log);
+            let _ = thread::Builder::new()
+                .name("ohf-rigctld-out".into())
+                .spawn(move || {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        let t = line.trim_end();
+                        if !t.is_empty() {
+                            log_c(format!("[rigctld] {t}"));
+                        }
+                    }
+                });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let log_c = Arc::clone(log);
+            let _ = thread::Builder::new()
+                .name("ohf-rigctld-err".into())
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let t = line.trim_end();
+                        if !t.is_empty() {
+                            log_c(format!("[rigctld] {t}"));
+                        }
+                    }
+                });
+        }
+        Ok(child)
+    }
+
+    /// Start `rigctld` (or reuse an external listener on `listen_port`). Waits up to `wait_sec`.
+    pub fn start(&mut self, wait_sec: f64) -> bool {
+        if port_is_listening(&self.listen_host, self.listen_port, Duration::from_millis(300)) {
+            self.external = true;
+            (self.log)(format!(
+                "[rigctld] Port {} is already in use; using the rigctld that is already running instead of starting one.",
+                self.listen_port
+            ));
+            return true;
+        }
+        (self.log)(format!(
+            "[rigctld] Starting: {} {}",
+            self.exe.display(),
+            self.args.join(" ")
+        ));
+        {
+            let mut g = self.child.lock().unwrap();
+            if self.stopping.load(Ordering::SeqCst) {
+                return false;
+            }
+            match Self::spawn_once(&self.exe, &self.args, &self.log) {
+                Ok(c) => *g = Some(c),
+                Err(e) => {
+                    (self.log)(format!("[rigctld] Failed to start: {e}"));
+                    return false;
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(wait_sec.max(0.1));
+        let mut ready = false;
+        while Instant::now() < deadline && !self.stopping.load(Ordering::SeqCst) {
+            if port_is_listening(&self.listen_host, self.listen_port, Duration::from_millis(200)) {
+                (self.log)(format!(
+                    "[rigctld] Listening on {}:{}",
+                    self.listen_host, self.listen_port
+                ));
+                ready = true;
+                break;
+            }
+            let exited = {
+                let mut g = self.child.lock().unwrap();
+                if let Some(ref mut c) = *g {
+                    match c.try_wait() {
+                        Ok(Some(st)) => Some(st),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(st) = exited {
+                (self.log)(format!("[rigctld] Exited during start-up with {st}"));
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        if !self.stopping.load(Ordering::SeqCst) {
+            let exe = self.exe.clone();
+            let args = self.args.clone();
+            let host = self.listen_host.clone();
+            let port = self.listen_port;
+            let stopping = Arc::clone(&self.stopping);
+            let child = Arc::clone(&self.child);
+            let log = Arc::clone(&self.log);
+            let _ = thread::Builder::new()
+                .name("ohf-rigctld-supervisor".into())
+                .spawn(move || {
+                    let mut backoff = 2.0_f64;
+                    let mut started: Option<Instant> = Some(Instant::now());
+                    while !stopping.load(Ordering::SeqCst) {
+                        let exited = {
+                            let mut g = child.lock().unwrap();
+                            match g.as_mut() {
+                                Some(c) => match c.try_wait() {
+                                    Ok(Some(st)) => Some(st),
+                                    _ => None,
+                                },
+                                None => return,
+                            }
+                        };
+                        let Some(st) = exited else {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        };
+                        if let Some(t0) = started {
+                            if t0.elapsed() > Duration::from_secs(30) {
+                                backoff = 2.0;
+                            }
+                        }
+                        started = None;
+                        if stopping.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        log(format!(
+                            "[rigctld] Exited with {st}; restarting in {backoff:.0} s"
+                        ));
+                        let wake = Instant::now() + Duration::from_secs_f64(backoff);
+                        while Instant::now() < wake {
+                            if stopping.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        backoff = (backoff * 2.0).min(30.0);
+                        let mut g = child.lock().unwrap();
+                        if stopping.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if port_is_listening(&host, port, Duration::from_millis(300)) {
+                            log(format!(
+                                "[rigctld] Port {port} is now served externally; stopping managed restarts."
+                            ));
+                            return;
+                        }
+                        match Self::spawn_once(&exe, &args, &log) {
+                            Ok(c) => {
+                                *g = Some(c);
+                                started = Some(Instant::now());
+                            }
+                            Err(e) => {
+                                log(format!("[rigctld] Restart failed: {e}"));
+                            }
+                        }
+                    }
+                });
+        }
+        ready
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let mut g = self.child.lock().unwrap();
+        if let Some(mut c) = g.take() {
+            if c.try_wait().ok().flatten().is_none() {
+                let _ = c.kill();
+                let _ = c.wait();
+                (self.log)("[rigctld] Stopped".into());
+            }
+        }
+    }
+}
+
+impl Drop for ManagedRigctld {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

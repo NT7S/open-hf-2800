@@ -271,6 +271,24 @@ pub trait L2RigBackend: Send + Sync {
     fn busy_levels(&self) -> BusyLevelsSnapshot {
         BusyLevelsSnapshot::default()
     }
+
+    /// Take and reset periodic BUSY statistics (busy share, flips, hot share by branch) for 30 s snapshots.
+    fn take_busy_period_stats(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Momentarily key PTT for `duration_ms` (100..=1000 ms) without audio for hardware verification.
+    fn test_ptt(&self, _duration_ms: u16) -> bool {
+        false
+    }
+
+    /// Update or clear the manual fallback dial frequency (Hz).
+    fn set_manual_freq_hz(&self, _freq_hz: Option<f64>) {}
+
+    /// Sample live RX audio for `duration` and return `(peak, rms)`, or `None` if not a live audio backend.
+    fn probe_rx_level(&self, _duration: Duration) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------

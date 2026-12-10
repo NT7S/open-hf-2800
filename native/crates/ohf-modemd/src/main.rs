@@ -1,12 +1,1111 @@
-//! `ohf-modemd` — Native Layer 2 modem daemon binary (Milestone 4.3).
+//! `ohf-modemd` — Native Rust Layer 2 modem daemon & Winlink/KISS gateway binary.
+//!
+//! Drop-in compiled replacement for Python `ohf-daemon` with 100% over-the-air (`L1 0x42`,
+//! `L2 0x32`), IPC (`:7350` JSON-lines, `:7351` `OHFT`, `:8300/:8301` Winlink TNC, `:8100` KISS),
+//! and CLI/supervisor (`--supervised`, `OHF_READY`, `--list-*-json`, `--busy-replay`) parity.
 
-fn main() {
-    println!(
-        "ohf-modemd {} (L1=0x{:02x}, L2=0x{:02x}, API=:{}, OHFT=:{})",
-        env!("CARGO_PKG_VERSION"),
-        ohf_phy::L1_HEADER_MAGIC_VER,
-        ohf_l2::L2_MAGIC_VER,
-        ohf_proto::DEFAULT_API_PORT,
-        ohf_proto::DEFAULT_TELEMETRY_PORT,
+mod api_srv;
+mod kiss;
+mod telemetry_srv;
+mod winlink;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use clap::{ArgAction, Parser};
+use ohf_l2::{
+    busy_sensitivity_settings, evaluate_tx_policy, EngineConfig, FieldTrialLogger, L2RigBackend,
+    OpenHFLinkEngine, TxPolicyInput,
+};
+use ohf_phy::HarqPhyModem;
+use ohf_proto::telemetry::{state_flags, tag_flags};
+use ohf_proto::{GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+use ohf_rig::{
+    find_rigctld, list_serial_ports, probe_audio_devices, read_wav_mono, replay_busy, CivPtt,
+    FlrigPtt, KenwoodCatPtt, KenwoodPttMode, ManagedRigctld, PttDriver, RigctldPtt, SerialPin,
+    SerialPtt, SoundcardConfig, SoundcardRigBackend, UdpAudioBackend, VoxPtt,
+};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+
+use crate::api_srv::L2ApiServer;
+use crate::kiss::KissTncServer;
+use crate::telemetry_srv::OhftTelemetryServer;
+use crate::winlink::WinlinkTncShim;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ohf-modemd",
+    version,
+    about = "open-hf-2800 Native Layer 2 Modem Daemon"
+)]
+struct Cli {
+    #[arg(long)]
+    list_audio: bool,
+    #[arg(long)]
+    list_devices_json: bool,
+    #[arg(long)]
+    list_audio_json: bool,
+    #[arg(long)]
+    list_serial_json: bool,
+
+    /// Offline BUSY detector WAV replay mode (receive-only forensic tool).
+    #[arg(long, value_name = "WAV")]
+    busy_replay: Option<PathBuf>,
+    #[arg(long, default_value = "normal")]
+    sensitivity: String,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    offset: f64,
+    #[arg(long)]
+    band: Option<String>,
+    #[arg(long)]
+    csv: Option<PathBuf>,
+    #[arg(long, default_value_t = 0.0)]
+    every: f64,
+
+    #[arg(long, default_value = "")]
+    callsign: String,
+    #[arg(long, default_value = "sounddevice")]
+    backend: String,
+    #[arg(long, default_value = "")]
+    audio_in: String,
+    #[arg(long, default_value = "")]
+    audio_out: String,
+    #[arg(long, default_value_t = 0.5)]
+    tx_gain: f64,
+    #[arg(long, default_value_t = 120.0)]
+    ptt_lead_ms: f64,
+    #[arg(long, default_value_t = 120.0)]
+    ptt_tail_ms: f64,
+    #[arg(long, default_value_t = 25.0)]
+    tx_timeout: f64,
+    #[arg(long, default_value_t = 3)]
+    max_link_timeouts: u32,
+    #[arg(long, default_value = "")]
+    sink: String,
+    #[arg(long, default_value = "")]
+    source: String,
+    #[arg(long, default_value = "127.0.0.1:9100")]
+    udp_bind: String,
+    #[arg(long, default_value = "127.0.0.1:9101")]
+    udp_peer: String,
+
+    #[arg(long, default_value = "vox")]
+    ptt: String,
+    #[arg(long, default_value = "127.0.0.1")]
+    rigctld_host: String,
+    #[arg(long, default_value_t = 4532)]
+    rigctld_port: u16,
+    #[arg(long)]
+    rigctld_managed: bool,
+    #[arg(long, default_value = "")]
+    rigctld_exe: String,
+    #[arg(long, default_value_t = 0)]
+    rigctld_model: u32,
+    #[arg(long, default_value = "")]
+    rigctld_rig_path: String,
+    #[arg(long, default_value_t = 0)]
+    rigctld_serial_speed: u32,
+    #[arg(long, default_value = "127.0.0.1")]
+    flrig_host: String,
+    #[arg(long, default_value_t = 12345)]
+    flrig_port: u16,
+    #[arg(long, default_value = "/dev/ttyUSB0")]
+    serial_port: String,
+    #[arg(long, default_value = "/dev/ttyUSB0")]
+    civ_port: String,
+    #[arg(long, default_value_t = 19200)]
+    civ_baud: u32,
+    #[arg(long, default_value = "0x94")]
+    civ_addr: String,
+    #[arg(long, default_value = "/dev/ttyUSB0")]
+    kenwood_port: String,
+    #[arg(long, default_value_t = 38400)]
+    kenwood_baud: u32,
+    #[arg(long, default_value = "cat")]
+    kenwood_ptt_mode: String,
+    #[arg(long, default_value = "")]
+    kenwood_ptt_port: String,
+
+    #[arg(long)]
+    calibrate_tx: bool,
+    #[arg(long, default_value = "./ohf_inbox")]
+    rx_dir: String,
+    #[arg(long, default_value = "")]
+    log_dir: String,
+    #[arg(long)]
+    save_failed_wavs: bool,
+    #[arg(long, default_value = "G2")]
+    initial_gear: String,
+    #[arg(long, default_value = "G0")]
+    min_gear: String,
+    #[arg(long, default_value = "G7")]
+    max_gear: String,
+    #[arg(long)]
+    narrow_only: bool,
+    #[arg(long)]
+    unattended: bool,
+    #[arg(long)]
+    ignore_busy: bool,
+    #[arg(long, default_value = "normal")]
+    busy_sensitivity: String,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    busy_threshold_offset_db: f64,
+    #[arg(long, alias = "busy-hold-timeout", default_value_t = 0.0)]
+    tx_expire_sec: f64,
+
+    #[arg(long = "cw-id", action = ArgAction::SetTrue, overrides_with = "no_cw_id")]
+    cw_id: bool,
+    #[arg(long = "no-cw-id", action = ArgAction::SetTrue, overrides_with = "cw_id")]
+    no_cw_id: bool,
+    #[arg(long, default_value_t = 18.0)]
+    cw_id_wpm: f64,
+    #[arg(long, default_value_t = 750.0)]
+    cw_id_tone_hz: f64,
+
+    #[arg(long, default_value = "")]
+    narrow_slots: String,
+    #[arg(long)]
+    monitor: bool,
+    #[arg(long)]
+    auto_ack_anycast: bool,
+    #[arg(long, default_value_t = 0.0)]
+    freq_hz: f64,
+    #[arg(long, default_value = "")]
+    grid: String,
+    #[arg(long, default_value_t = 37)]
+    pwr_dbm: u8,
+    #[arg(long, default_value_t = 0.0)]
+    beacon_interval: f64,
+    #[arg(long, default_value = "")]
+    beacon_caps: String,
+    #[arg(long, default_value_t = 6.0)]
+    ack_timeout: f64,
+
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 7350)]
+    api_port: u16,
+    #[arg(long, default_value_t = 7351, allow_hyphen_values = true)]
+    telemetry_port: i32,
+    #[arg(long, default_value_t = 30)]
+    waterfall_fps: u16,
+    #[arg(long)]
+    supervised: bool,
+    #[arg(long, default_value_t = 8300)]
+    tnc_ctrl_port: u16,
+    #[arg(long, default_value_t = 8301)]
+    tnc_data_port: u16,
+    #[arg(long, default_value_t = 0)]
+    kiss_port: u16,
+}
+
+fn parse_hex_u8(s: &str, default: u8) -> u8 {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).unwrap_or(default)
+    } else {
+        t.parse::<u8>().unwrap_or(default)
+    }
+}
+
+fn parse_beacon_caps(s: &str) -> u8 {
+    let mut caps = 0u8;
+    for tok in s.split(',') {
+        match tok.trim().to_ascii_uppercase().as_str() {
+            "QRP" => caps |= 1 << 0,
+            "POTA" => caps |= 1 << 1,
+            "SOTA" => caps |= 1 << 2,
+            "IGATE" => caps |= 1 << 3,
+            "BBS" => caps |= 1 << 4,
+            "WINLINK" => caps |= 1 << 5,
+            "WIDE" => caps |= 1 << 6,
+            "SPOTTER" => caps |= 1 << 7,
+            _ => {}
+        }
+    }
+    caps
+}
+
+fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String> {
+    match cli.ptt.trim().to_ascii_lowercase().as_str() {
+        "civ" => {
+            let addr = parse_hex_u8(&cli.civ_addr, 0x94);
+            CivPtt::open(&cli.civ_port, cli.civ_baud, addr, 0xE0)
+                .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+                .map_err(|e| format!("CI-V open failed: {e}"))
+        }
+        "kenwood" => {
+            let mode = match cli.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
+                "rts" => KenwoodPttMode::Rts,
+                "dtr" => KenwoodPttMode::Dtr,
+                _ => KenwoodPttMode::Cat,
+            };
+            KenwoodCatPtt::open(&cli.kenwood_port, cli.kenwood_baud, mode, &cli.kenwood_ptt_port)
+                .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+                .map_err(|e| format!("Kenwood CAT open failed: {e}"))
+        }
+        "rigctld" => Ok(Arc::new(RigctldPtt::new(
+            rigctld_host,
+            cli.rigctld_port,
+            1.5,
+        ))),
+        "flrig" => Ok(Arc::new(FlrigPtt::new(&cli.flrig_host, cli.flrig_port))),
+        "rts" => SerialPtt::open(&cli.serial_port, SerialPin::Rts)
+            .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+            .map_err(|e| format!("Serial RTS open failed: {e}")),
+        "dtr" => SerialPtt::open(&cli.serial_port, SerialPin::Dtr)
+            .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+            .map_err(|e| format!("Serial DTR open failed: {e}")),
+        _ => Ok(Arc::new(VoxPtt)),
+    }
+}
+
+fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
+    if !cli.offset.is_finite() {
+        eprintln!("--offset must be a finite number");
+        return ExitCode::from(2);
+    }
+    let (samples, rate) = match read_wav_mono(wav) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[ohf-modemd] {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (summary, rows) = replay_busy(
+        &samples,
+        rate,
+        &cli.sensitivity,
+        cli.offset,
+        cli.band.as_deref(),
+        cli.every,
     );
+    if let Some(ref csv_path) = cli.csv {
+        if !rows.is_empty() {
+            let mut keys: Vec<String> = Vec::new();
+            for r in &rows {
+                for k in r.keys() {
+                    if !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            match File::create(csv_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", keys.join(","));
+                    for r in &rows {
+                        let vals: Vec<String> = keys
+                            .iter()
+                            .map(|k| match r.get(k) {
+                                None | Some(JsonValue::Null) => String::new(),
+                                Some(JsonValue::String(s)) => s.clone(),
+                                Some(v) => v.to_string(),
+                            })
+                            .collect();
+                        let _ = writeln!(f, "{}", vals.join(","));
+                    }
+                    println!("wrote {} rows to {}", rows.len(), csv_path.display());
+                }
+                Err(e) => {
+                    eprintln!("[ohf-modemd] Failed to write CSV {}: {e}", csv_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    println!(
+        "file {}: {} s at {} Hz, sensitivity {} (offset {:+.1} dB)",
+        wav.display(),
+        summary.duration_sec,
+        rate,
+        summary.sensitivity,
+        summary.offset_db
+    );
+    let fmt_opt = |v: Option<f64>| v.map_or_else(|| "None".to_owned(), |x| format!("{x}"));
+    println!(
+        "BUSY {:.1}% of the time, {} flips, {} busy stretches (median {} s), median clear {} s, longest clear {} s",
+        100.0 * summary.busy_share,
+        summary.flips,
+        summary.busy_stretches,
+        fmt_opt(summary.busy_stretch_median_sec),
+        fmt_opt(summary.clear_stretch_median_sec),
+        fmt_opt(summary.longest_clear_sec),
+    );
+    let branches = if summary.hot_share_by_branch.is_empty() {
+        "none".to_owned()
+    } else {
+        summary
+            .hot_share_by_branch
+            .iter()
+            .map(|(k, v)| format!("{k} {:.1}%", 100.0 * v))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("hot hops by branch: {branches}");
+    println!(
+        "final thresholds: tonal +{} dB, peak +{} dB, slow +{} dB (learned: {})",
+        summary.final_tonal_thresh_db,
+        summary.final_peak_thresh_db,
+        summary.final_slow_thresh_db,
+        if summary.adapt_ready { "yes" } else { "no" },
+    );
+    let per_min = summary
+        .busy_share_per_minute
+        .iter()
+        .map(|v| format!("{:.0}", 100.0 * v))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("busy % per minute: {per_min}");
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if let Some(ref wav) = cli.busy_replay {
+        return run_busy_replay(wav, &cli);
+    }
+
+    if cli.ignore_busy && cli.unattended {
+        println!(
+            "[ohf-modemd] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended."
+        );
+        return ExitCode::from(2);
+    }
+
+    if cli.list_devices_json || cli.list_audio_json || cli.list_serial_json {
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut ports = Vec::new();
+        if cli.list_devices_json || cli.list_audio_json {
+            match probe_audio_devices() {
+                Ok((ins, outs)) => {
+                    inputs = ins;
+                    outputs = outs;
+                }
+                Err(e) => {
+                    eprintln!("[ohf-modemd] Audio device probe failed: {e}");
+                }
+            }
+        }
+        if cli.list_devices_json || cli.list_serial_json {
+            ports = list_serial_ports();
+        }
+        let payload = json!({"inputs": inputs, "outputs": outputs, "ports": ports});
+        println!("{payload}");
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.list_audio {
+        match probe_audio_devices() {
+            Ok((inputs, outputs)) => {
+                println!(
+                    "Available audio devices. Use the quoted \"name, host API\" for --audio-in / --audio-out:"
+                );
+                println!("Inputs:");
+                for d in inputs {
+                    let sr = d.sample_rates.first().copied().unwrap_or(48000);
+                    println!(
+                        "  [{:2}] \"{}\" (default={}, sr={} Hz)",
+                        d.index.unwrap_or(0),
+                        d.id,
+                        d.is_default,
+                        sr
+                    );
+                }
+                println!("Outputs:");
+                for d in outputs {
+                    let sr = d.sample_rates.first().copied().unwrap_or(48000);
+                    println!(
+                        "  [{:2}] \"{}\" (default={}, sr={} Hz)",
+                        d.index.unwrap_or(0),
+                        d.id,
+                        d.is_default,
+                        sr
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Audio device probe failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if cli.callsign.trim().is_empty() {
+        eprintln!("--callsign is required (e.g. --callsign NT7S)");
+        return ExitCode::from(2);
+    }
+
+    let narrow_slots: Vec<f64> = {
+        let ns = cli.narrow_slots.trim().to_ascii_lowercase();
+        if ns.is_empty() {
+            Vec::new()
+        } else if matches!(ns.as_str(), "default" | "auto" | "4") {
+            DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect()
+        } else {
+            ns.split(',')
+                .filter_map(|t| t.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .collect()
+        }
+    };
+    let manual_freq = (cli.freq_hz.is_finite() && cli.freq_hz > 0.0).then_some(cli.freq_hz);
+
+    // Optional managed rigctld
+    let mut rigctld_host = cli.rigctld_host.clone();
+    let mut managed_rigctld: Option<ManagedRigctld> = None;
+    if cli.rigctld_managed && cli.ptt.eq_ignore_ascii_case("rigctld") {
+        match find_rigctld(&cli.rigctld_exe) {
+            None => {
+                println!(
+                    "[ohf-modemd] --rigctld-managed: rigctld not found (bundled hamlib folder or PATH); not starting it."
+                );
+            }
+            Some(_) if cli.rigctld_model == 0 => {
+                println!(
+                    "[ohf-modemd] --rigctld-managed needs --rigctld-model; not starting rigctld."
+                );
+            }
+            Some(exe) => {
+                rigctld_host = "127.0.0.1".to_owned();
+                let mut mgr = ManagedRigctld::new(
+                    exe,
+                    cli.rigctld_model,
+                    &cli.rigctld_rig_path,
+                    cli.rigctld_port,
+                    cli.rigctld_serial_speed,
+                    &rigctld_host,
+                    None,
+                );
+                if !mgr.start(2.0) {
+                    println!(
+                        "[ohf-modemd] rigctld is not answering yet; CAT will show as disconnected until it does."
+                    );
+                }
+                managed_rigctld = Some(mgr);
+            }
+        }
+    }
+
+    let busy_preset = match cli.busy_sensitivity.trim().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        _ => "normal",
+    };
+    let busy_extra = if cli.busy_threshold_offset_db.is_finite() {
+        (cli.busy_threshold_offset_db * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let busy_sens = busy_sensitivity_settings(busy_preset, busy_extra)
+        .unwrap_or_else(|| busy_sensitivity_settings("normal", 0.0).unwrap());
+    if busy_preset != "normal" || busy_extra.abs() > 1e-6 {
+        println!(
+            "[ohf-modemd] BUSY sensitivity {busy_preset}: thresholds {:+.1} dB, {}-of-{} hop persistence",
+            busy_sens.offset_db, busy_sens.votes_needed, busy_sens.votes_window
+        );
+    }
+
+    // Build rig backend (UDP or cross-platform cpal soundcard)
+    let udp_backend: Option<Arc<UdpAudioBackend>>;
+    let soundcard_backend: Option<Arc<SoundcardRigBackend>>;
+    let backend: Arc<dyn L2RigBackend> = if cli.backend.eq_ignore_ascii_case("udp") {
+        match UdpAudioBackend::bind(&cli.udp_bind, &cli.udp_peer) {
+            Ok(b) => {
+                let arc = Arc::new(b);
+                if let Some(f) = manual_freq {
+                    arc.set_manual_freq_hz(Some(f));
+                }
+                arc.set_tx_gain(cli.tx_gain);
+                udp_backend = Some(Arc::clone(&arc));
+                soundcard_backend = None;
+                arc
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to bind UDP backend {}: {e}", cli.udp_bind);
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let ptt = match build_ptt(&cli, &rigctld_host) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ohf-modemd] {e}");
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        let in_dev = if !cli.audio_in.trim().is_empty() {
+            Some(cli.audio_in.trim().to_owned())
+        } else if !cli.source.trim().is_empty() {
+            Some(cli.source.trim().to_owned())
+        } else {
+            None
+        };
+        let out_dev = if !cli.audio_out.trim().is_empty() {
+            Some(cli.audio_out.trim().to_owned())
+        } else if !cli.sink.trim().is_empty() {
+            Some(cli.sink.trim().to_owned())
+        } else {
+            None
+        };
+        let scfg = SoundcardConfig {
+            input_device: in_dev,
+            output_device: out_dev,
+            ptt: Some(ptt),
+            ptt_lead_ms: cli.ptt_lead_ms,
+            ptt_tail_ms: cli.ptt_tail_ms,
+            tx_gain: cli.tx_gain,
+            tx_timeout_sec: cli.tx_timeout,
+            narrow_slots_hz: narrow_slots,
+            manual_freq_hz: manual_freq,
+            busy_sensitivity: Some(busy_sens),
+        };
+        match SoundcardRigBackend::open(scfg) {
+            Ok(b) => {
+                let arc = Arc::new(b);
+                udp_backend = None;
+                soundcard_backend = Some(Arc::clone(&arc));
+                arc
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Audio backend init failed: {e}");
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    // One-shot CLI `--calibrate-tx` mode
+    if cli.calibrate_tx {
+        if cli.unattended {
+            println!(
+                "[ohf-modemd] REFUSED: --calibrate-tx is a manual attended dummy-load procedure and cannot run with --unattended."
+            );
+            return ExitCode::from(2);
+        }
+        let cal_gear = if cli.narrow_only {
+            GearId::N1
+        } else {
+            GearId::G4
+        };
+        let dec = evaluate_tx_policy(TxPolicyInput {
+            unattended: false,
+            narrow_locked: cli.narrow_only,
+            dial_hz: backend.get_dial_freq_hz(),
+            has_live_cat: backend.has_live_cat_freq(),
+            gear: cal_gear,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            tx_kind: "dgram",
+            stream_id: None,
+            is_interrogation_reply: false,
+        });
+        if !dec.allowed {
+            println!("[ohf-modemd] REFUSED --calibrate-tx: {}", dec.reason);
+            return ExitCode::from(2);
+        }
+        let phy = HarqPhyModem::default();
+        let msg_len = if cli.narrow_only { 96 } else { 900 };
+        let unit = format!(
+            "DE {} OPEN-HF-2800 TX ALC CALIBRATION BURST (SET 0-1 BAR ALC) 73! ",
+            cli.callsign.trim().to_ascii_uppercase()
+        );
+        let mut msg = Vec::with_capacity(msg_len);
+        while msg.len() < msg_len {
+            let rem = msg_len - msg.len();
+            let b = unit.as_bytes();
+            msg.extend_from_slice(&b[..rem.min(b.len())]);
+        }
+        match phy.encode_harq_burst(
+            &msg,
+            cal_gear,
+            &cli.callsign.trim().to_ascii_uppercase(),
+            1,
+            0,
+            USB_CARRIER_HZ as f64,
+            -1.5,
+        ) {
+            Ok(tx) => {
+                println!(
+                    "[ohf-modemd] Sending {:.2}s {} calibration burst (tx_gain={:.2})...",
+                    tx.duration_sec,
+                    cal_gear.as_str(),
+                    cli.tx_gain
+                );
+                backend.transmit(&tx.baseband_iq, &tx.usb_audio);
+                println!(
+                    "[ohf-modemd] Calibration burst complete. Keep OS mixer near 100% and adjust rig USB MOD / RF POWER for 0-1 bar ALC."
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to encode calibration burst: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Optional UTC JSONL field-trial logger
+    let log_dir_str = if !cli.log_dir.trim().is_empty() {
+        cli.log_dir.trim().to_owned()
+    } else if cli.save_failed_wavs {
+        "./ohf_logs".to_owned()
+    } else {
+        String::new()
+    };
+    let logger: Option<Arc<FieldTrialLogger>> = if !log_dir_str.is_empty() {
+        match FieldTrialLogger::new(&log_dir_str, &cli.callsign, cli.save_failed_wavs, 20) {
+            Ok(l) => {
+                let l = Arc::new(l);
+                let mut fields = JsonMap::new();
+                fields.insert("backend".into(), json!(cli.backend));
+                fields.insert("ptt".into(), json!(cli.ptt));
+                fields.insert(
+                    "audio_in".into(),
+                    json!(if !cli.audio_in.is_empty() {
+                        &cli.audio_in
+                    } else {
+                        &cli.source
+                    }),
+                );
+                fields.insert(
+                    "audio_out".into(),
+                    json!(if !cli.audio_out.is_empty() {
+                        &cli.audio_out
+                    } else {
+                        &cli.sink
+                    }),
+                );
+                fields.insert("tx_gain".into(), json!(cli.tx_gain));
+                fields.insert("initial_gear".into(), json!(cli.initial_gear));
+                fields.insert("min_gear".into(), json!(cli.min_gear));
+                fields.insert("max_gear".into(), json!(cli.max_gear));
+                fields.insert("ack_timeout".into(), json!(cli.ack_timeout));
+                fields.insert("tx_timeout".into(), json!(cli.tx_timeout));
+                fields.insert("save_failed_wavs".into(), json!(cli.save_failed_wavs));
+                fields.insert(
+                    "tx_expire_sec".into(),
+                    if cli.tx_expire_sec > 0.0 {
+                        json!(cli.tx_expire_sec)
+                    } else {
+                        JsonValue::Null
+                    },
+                );
+                fields.insert("busy_sensitivity".into(), json!(busy_preset));
+                fields.insert("busy_threshold_offset_db".into(), json!(busy_extra));
+                l.log_event("startup", fields);
+                if let Some(ref sc) = soundcard_backend {
+                    let l_warn = Arc::clone(&l);
+                    sc.set_audio_warning(Some(Arc::new(move |kind, info| {
+                        l_warn.log_event(kind, info);
+                    })));
+                }
+                Some(l)
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to initialize logger in {log_dir_str}: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Startup 0.5 s live RX audio check
+    if let Some((pk, rm)) = backend.probe_rx_level(Duration::from_millis(500)) {
+        let rx_status = if pk < 0.0002 {
+            println!(
+                "[ohf-modemd] WARNING: RX audio appears SILENT (peak={pk:.4}, rms={rm:.4})! Check rig USB AF Output or --audio-in."
+            );
+            "silent"
+        } else if pk > 0.95 {
+            println!(
+                "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
+            );
+            "clipping"
+        } else {
+            println!(
+                "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} (OK — live audio detected)"
+            );
+            "ok"
+        };
+        if let Some(ref l) = logger {
+            let mut fields = JsonMap::new();
+            fields.insert("status".into(), json!(rx_status));
+            fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
+            fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
+            l.log_event("rx_audio_check", fields);
+        }
+    }
+
+    let cw_id_enabled = !cli.no_cw_id;
+    let mut ecfg = EngineConfig::new(&cli.callsign);
+    ecfg.initial_gear = GearId::from_str_id(&cli.initial_gear).unwrap_or(GearId::G2);
+    ecfg.min_gear = GearId::from_str_id(&cli.min_gear).unwrap_or(GearId::G0);
+    ecfg.max_gear = GearId::from_str_id(&cli.max_gear).unwrap_or(GearId::G7);
+    ecfg.ack_timeout_sec = cli.ack_timeout;
+    ecfg.max_link_timeouts = cli.max_link_timeouts;
+    ecfg.narrow_only = cli.narrow_only;
+    ecfg.narrow_locked = Some(cli.narrow_only);
+    ecfg.unattended = cli.unattended;
+    ecfg.monitor_dgrams = cli.monitor;
+    ecfg.ignore_busy = cli.ignore_busy;
+    ecfg.auto_ack_anycast_dgrams = cli.auto_ack_anycast;
+    ecfg.tx_expire_sec = cli.tx_expire_sec;
+    ecfg.cw_id_enabled = cw_id_enabled;
+    ecfg.cw_id_wpm = cli.cw_id_wpm;
+    ecfg.cw_id_tone_hz = cli.cw_id_tone_hz;
+
+    let engine = match OpenHFLinkEngine::new(ecfg, Arc::clone(&backend), None, logger.clone()) {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            eprintln!("[ohf-modemd] Failed to initialize L2 engine: {e}");
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = engine.set_busy_settings(Some(busy_preset), Some(busy_extra), "startup");
+
+    if cli.ignore_busy {
+        println!(
+            "[ohf-modemd] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!"
+        );
+    }
+    if cli.unattended {
+        let cat_ok = backend.has_live_cat_freq();
+        let dial_f = backend.get_dial_freq_hz();
+        if !cat_ok || dial_f.is_none() {
+            println!(
+                "[ohf-modemd] --unattended ACTIVE: live CAT dial frequency is currently UNKNOWN — all RF transmissions will be BLOCKED until CAT reports an authorized frequency (§ 97.221 / § 97.203)."
+            );
+        } else if let Some(df) = dial_f {
+            println!(
+                "[ohf-modemd] --unattended ACTIVE: live CAT dial={:.4} MHz (enforcing § 97.221(b)/(c)(2), § 97.203(d), and § 97.305(c) centrally).",
+                df / 1e6
+            );
+        }
+    }
+
+    let bcn_caps = parse_beacon_caps(&cli.beacon_caps);
+    if !cli.grid.trim().is_empty() || cli.beacon_interval > 0.0 {
+        engine.configure_beacon(
+            cli.grid.trim(),
+            cli.pwr_dbm,
+            cli.beacon_interval,
+            bcn_caps,
+            true,
+            USB_CARRIER_HZ as f64,
+        );
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_reason: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let request_stop: Arc<dyn Fn(&str) + Send + Sync> = {
+        let sf = Arc::clone(&stop_flag);
+        let sr = Arc::clone(&stop_reason);
+        Arc::new(move |reason: &str| {
+            let mut g = sr.lock().unwrap();
+            if g.is_empty() {
+                *g = reason.to_owned();
+            }
+            sf.store(true, Ordering::SeqCst);
+        })
+    };
+
+    // Optional OHFT binary telemetry server (:7351)
+    let telemetry: Option<Arc<OhftTelemetryServer>> = if cli.telemetry_port >= 0 {
+        let be_flags = Arc::clone(&backend);
+        let eng_flags = Arc::clone(&engine);
+        let flags_fn = Arc::new(move || -> u8 {
+            let mut f = 0u8;
+            if be_flags.is_tx_active() {
+                f |= state_flags::PTT;
+            }
+            if be_flags.is_channel_busy() {
+                f |= state_flags::BUSY;
+            }
+            if be_flags.is_burst_active() {
+                f |= state_flags::RX_SYNC;
+            }
+            if eng_flags.is_narrow_only() {
+                f |= state_flags::NARROW_ONLY;
+            }
+            if eng_flags.is_calibrating_tx() {
+                f |= state_flags::TX_CALIBRATE;
+            }
+            f
+        });
+        match OhftTelemetryServer::start(
+            &cli.host,
+            cli.telemetry_port as u16,
+            cli.waterfall_fps,
+            Some(flags_fn),
+        ) {
+            Ok(srv) => Some(Arc::new(srv)),
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to bind OHFT telemetry server: {e}");
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref telem) = telemetry {
+        let t_tap = Arc::clone(telem);
+        let tap_cb: ohf_rig::AudioTapFn = Arc::new(move |samples: &[f64], is_tx: bool| {
+            t_tap.push_audio(samples, is_tx);
+        });
+        if let Some(ref sc) = soundcard_backend {
+            sc.set_audio_tap(Some(Arc::clone(&tap_cb)));
+        }
+        if let Some(ref ub) = udp_backend {
+            ub.set_audio_tap(Some(tap_cb));
+        }
+
+        let t_burst = Arc::clone(telem);
+        let local_cs = engine.local_callsign();
+        engine.update_callbacks(|cbs| {
+            cbs.on_burst_telemetry = Some(Arc::new(move |rx, spot| {
+                let gear_s = spot
+                    .get("gear")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("G2")
+                    .to_ascii_uppercase();
+                let g_idx = GearId::from_str_id(&gear_s).map_or(2, |g| g as u8);
+                let carrier_hz = spot
+                    .get("carrier_hz")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(1500.0) as f32;
+                let snr_db = spot.get("snr_db").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                let evm_db = spot.get("evm_db").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                if !rx.eq_symbols.is_empty() {
+                    t_burst.emit_constellation(
+                        g_idx,
+                        rx.rv,
+                        carrier_hz,
+                        snr_db,
+                        evm_db,
+                        &rx.eq_symbols,
+                    );
+                }
+                let is_narrow = rx
+                    .header
+                    .as_ref()
+                    .map_or_else(|| spot.get("mode").and_then(JsonValue::as_str) == Some("OHF500"), |h| h.narrow_mode);
+                let is_bcn = rx
+                    .header
+                    .as_ref()
+                    .map_or_else(|| spot.get("ftype").and_then(JsonValue::as_str) == Some("BEACON"), |h| h.is_beacon);
+                let mut tflags = tag_flags::CRC_OK;
+                if is_narrow {
+                    tflags |= tag_flags::NARROW;
+                }
+                if is_bcn {
+                    tflags |= tag_flags::BEACON;
+                }
+                let dst = spot.get("dst").and_then(JsonValue::as_str).unwrap_or("");
+                if dst.eq_ignore_ascii_case(&local_cs) {
+                    tflags |= tag_flags::TO_US;
+                }
+                let grid = spot.get("tx_grid").and_then(JsonValue::as_str).unwrap_or("");
+                let lbl = if grid.is_empty() {
+                    format!("{gear_s} {snr_db:+.0}dB")
+                } else {
+                    format!("{gear_s} {snr_db:+.0}dB {grid}")
+                };
+                let src = spot.get("src").and_then(JsonValue::as_str).unwrap_or("");
+                t_burst.emit_waterfall_tag(
+                    if is_narrow { 1.5 } else { 0.8 },
+                    carrier_hz,
+                    if is_narrow { 450.0 } else { 2600.0 },
+                    snr_db,
+                    g_idx,
+                    tflags,
+                    src,
+                    &lbl,
+                );
+            }));
+        });
+    }
+
+    engine.update_callbacks(|cbs| {
+        cbs.on_trace = Some(Arc::new(|line| println!("{line}")));
+    });
+
+    let rx_dir = (!cli.rx_dir.trim().is_empty()).then(|| PathBuf::from(cli.rx_dir.trim()));
+    let api = match L2ApiServer::start(
+        Arc::clone(&engine),
+        &cli.host,
+        cli.api_port,
+        rx_dir.clone(),
+        telemetry.clone(),
+        Some(Arc::clone(&request_stop)),
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[ohf-modemd] Failed to bind L2 API server: {e}");
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let tnc = if cli.tnc_ctrl_port > 0 {
+        match WinlinkTncShim::start(
+            Arc::clone(&engine),
+            &cli.host,
+            cli.tnc_ctrl_port,
+            cli.tnc_data_port,
+        ) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to bind Winlink TNC shim: {e}");
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let kiss = if cli.kiss_port > 0 {
+        match KissTncServer::start(Arc::clone(&engine), &cli.host, cli.kiss_port) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to bind KISS TNC server: {e}");
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    engine.start();
+
+    let mut banner = format!(
+        "[ohf-modemd] Callsign={} | Backend={} | PTT={} | Gear={}..{} | L2-API={}:{}",
+        engine.local_callsign(),
+        cli.backend,
+        cli.ptt,
+        cli.initial_gear,
+        cli.max_gear,
+        cli.host,
+        api.bound_port()
+    );
+    if let Some(ref t) = telemetry {
+        banner.push_str(&format!(" | OHFT={}:{}@{}Hz", cli.host, t.bound_port(), t.fps()));
+    }
+    if let Some(ref w) = tnc {
+        banner.push_str(&format!(
+            " | Winlink-TNC={}:{}/{}",
+            cli.host,
+            w.bound_ctrl_port(),
+            w.bound_data_port()
+        ));
+    }
+    if let Some(ref k) = kiss {
+        banner.push_str(&format!(" | KISS={}:{}", cli.host, k.bound_port()));
+    }
+    if let Some(ref d) = rx_dir {
+        banner.push_str(&format!(" | Inbox={}", d.display()));
+    }
+    if let Some(ref l) = logger {
+        banner.push_str(&format!(" | Log={}", l.log_path.display()));
+    }
+    println!("{banner}");
+
+    if cli.supervised {
+        let ready = json!({
+            "api_port": api.bound_port(),
+            "telemetry_port": telemetry.as_ref().map_or(0, |t| t.bound_port()),
+            "winlink_ctrl_port": tnc.as_ref().map(|w| w.bound_ctrl_port()),
+            "winlink_data_port": tnc.as_ref().map(|w| w.bound_data_port()),
+            "kiss_port": kiss.as_ref().map(|k| k.bound_port()),
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        println!("OHF_READY {ready}");
+        let _ = io::stdout().flush();
+
+        let req_stop_stdin = Arc::clone(&request_stop);
+        let _ = thread::Builder::new()
+            .name("ohf-supervised-stdin".into())
+            .spawn(move || {
+                let mut stdin = io::stdin();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                req_stop_stdin("GUI closed (stdin EOF)");
+            });
+    }
+
+    let req_stop_sig = Arc::clone(&request_stop);
+    let _ = ctrlc::set_handler(move || {
+        req_stop_sig("signal SIGINT/SIGTERM");
+    });
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let reason = {
+        let g = stop_reason.lock().unwrap();
+        if g.is_empty() {
+            "shutdown".to_owned()
+        } else {
+            g.clone()
+        }
+    };
+    println!("[ohf-modemd] Shutting down ({reason})...");
+    engine.stop();
+    api.stop();
+    if let Some(ref k) = kiss {
+        k.stop();
+    }
+    if let Some(ref w) = tnc {
+        w.stop();
+    }
+    if let Some(ref t) = telemetry {
+        t.stop();
+    }
+    if let Some(ref sc) = soundcard_backend {
+        sc.close();
+    }
+    if let Some(ref ub) = udp_backend {
+        ub.close();
+    }
+    if let Some(ref m) = managed_rigctld {
+        m.stop();
+    }
+    ExitCode::SUCCESS
 }

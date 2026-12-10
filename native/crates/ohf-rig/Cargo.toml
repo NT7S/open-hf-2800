@@ -3,8 +3,17 @@ name = "ohf-rig"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform 48 kHz audio, high-refresh sliding FFT tap, universal CAT/PTT & TOT watchdog"
+description = "Cross-platform 48 kHz audio, fix11 BUSY detector, streaming ZC RX, universal CAT/PTT & TOT watchdog"
 
 [dependencies]
 ohf-proto.workspace = true
+ohf-phy.workspace = true
+ohf-l2.workspace = true
+num-complex.workspace = true
+realfft.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+cpal.workspace = true
+serialport.workspace = true
