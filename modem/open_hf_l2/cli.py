@@ -741,7 +741,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
                 "kiss_port": kiss.bound_port if kiss is not None else None,
                 "pid": os.getpid(),
-                "version": "0.4.0-beta.8",
+                "version": "0.4.0-beta.9",
             }
             print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
 
