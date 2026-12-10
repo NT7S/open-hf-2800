@@ -614,6 +614,160 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
             f"G0 CONNECT ({tx.duration_sec:.2f}s + 0.60s pad) too close to default PttWatchdog ({default_tot:.1f}s)",
         )
 
+    def test_asymmetric_path_sack_respects_acm_and_nack_feedback(self) -> None:
+        """Issue #39: on asymmetric HF paths (+11 dB RX, +4 dB return), SACK must not stay stuck at G2."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+        from open_hf_l2.link_engine import OpenHFLinkEngine
+        from open_hf_l2.rig_io import BaseRigBackend, RxBurstPacket
+
+        class _DummyBackend(BaseRigBackend):
+            def transmit(self, baseband_iq, usb_audio) -> None:
+                pass
+
+            def receive(self, timeout_sec: float = 0.05):
+                return None
+
+        eng = OpenHFLinkEngine("K5MMI", _DummyBackend(), initial_gear="G2", min_gear="G0", max_gear="G7")
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5CG")
+        eng.session_id = 0x2B1F
+
+        # Strong incoming burst (+11 dB) while our own TX ACM is still G2 -> fast G2 SACK is allowed
+        rx_loud = types.SimpleNamespace(
+            est_snr_db=11.0,
+            evm_db=-10.0,
+            header=types.SimpleNamespace(narrow_mode=False),
+        )
+        eng._send_sack(eng.peer_addr, ack_seq=10, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
+        self.assertEqual(eng._pending_control_tx[-1].gear_id, "G2")
+        eng._pending_control_tx.clear()
+
+        # Peer NACKs that G2 SACK (not in _in_flight!) reporting +4.0 dB / rec_gear=G1 on the return path.
+        nack = L2Frame(
+            ftype=FrameType.SACK,
+            src=CallsignAddress.parse("K5CG"),
+            dst=CallsignAddress.parse("K5MMI"),
+            seq=99,
+            session_id=eng.session_id,
+            meta={"ack_seq": 10, "ok": False, "next_rv": 1, "snr": 4.0, "evm": -0.5, "rec_gear": "G1"},
+        )
+        rx_nack = types.SimpleNamespace(
+            detected=True,
+            header_ok=True,
+            payload_ok=True,
+            payload=pack_l2_frame(nack),
+            est_snr_db=10.5,
+            evm_db=-8.0,
+            delay_spread_ms=0.1,
+            doppler_coherence=0.95,
+            total_cfo_hz=0.0,
+            hum_freq_hz=0.0,
+            hum_gain_db=0.0,
+            sro_ppm=0.0,
+            rv=0,
+            harq_combined=False,
+            harq_rvs_used=1,
+            header=types.SimpleNamespace(
+                narrow_mode=False,
+                is_beacon=False,
+                beacon=None,
+                gear_id="G1",
+                callsign="K5CG",
+                seq_num=99,
+                rv=0,
+            ),
+        )
+        pkt = RxBurstPacket(samples=np.zeros(480, dtype=np.float64), is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=0.0)
+        with mock.patch.object(eng.phy, "decode_harq_usb_audio", return_value=rx_nack):
+            eng._handle_rx_packet(pkt)
+
+        # ACM must have stepped down to G1, so the next SACK (even to a +11 dB incoming burst) uses G1!
+        self.assertEqual(eng.acm.current_gear.gear_id, "G1")
+        eng._send_sack(eng.peer_addr, ack_seq=11, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
+        self.assertEqual(eng._pending_control_tx[-1].gear_id, "G1")
+
+    def test_idle_replies_disconnect_to_recently_disconnected_stale_data(self) -> None:
+        """Issue #39: if our DISCONNECT collided in half-duplex, re-reply DISCONNECT to stale DATA from that session."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+        from open_hf_l2.link_engine import OpenHFLinkEngine
+        from open_hf_l2.rig_io import BaseRigBackend, RxBurstPacket
+
+        class _DummyBackend(BaseRigBackend):
+            def transmit(self, baseband_iq, usb_audio) -> None:
+                pass
+
+            def receive(self, timeout_sec: float = 0.05):
+                return None
+
+        eng = OpenHFLinkEngine("K5MMI", _DummyBackend(), initial_gear="G2", min_gear="G0", max_gear="G7")
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5CG")
+        eng.session_id = 0x2B1F
+        eng.disconnect()
+        # Simulate DISCONNECT sent and link now IDLE
+        eng._pending_control_tx.clear()
+        eng.state = "IDLE"
+        eng.peer_addr = None
+        eng.session_id = 0
+
+        def _deliver_data(src_call: str, sid: int, seq: int) -> None:
+            frm = L2Frame(
+                ftype=FrameType.DATA,
+                src=CallsignAddress.parse(src_call),
+                dst=CallsignAddress.parse("K5MMI"),
+                seq=seq,
+                session_id=sid,
+                stream_id=1,
+                stream_offset=0,
+                payload=b"hello again",
+            )
+            rx_obj = types.SimpleNamespace(
+                detected=True,
+                header_ok=True,
+                payload_ok=True,
+                payload=pack_l2_frame(frm),
+                est_snr_db=14.0,
+                evm_db=-12.0,
+                delay_spread_ms=0.0,
+                doppler_coherence=0.98,
+                total_cfo_hz=0.0,
+                hum_freq_hz=0.0,
+                hum_gain_db=0.0,
+                sro_ppm=0.0,
+                rv=0,
+                harq_combined=False,
+                harq_rvs_used=1,
+                header=types.SimpleNamespace(
+                    narrow_mode=False,
+                    is_beacon=False,
+                    beacon=None,
+                    gear_id="G1",
+                    callsign=src_call,
+                    seq_num=seq,
+                    rv=0,
+                ),
+            )
+            pkt = RxBurstPacket(samples=np.zeros(480, dtype=np.float64), is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=0.0)
+            with mock.patch.object(eng.phy, "decode_harq_usb_audio", return_value=rx_obj):
+                eng._handle_rx_packet(pkt)
+
+        # Unrelated station or wrong session_id -> silently ignored (Issue #3 isolation preserved)
+        _deliver_data("W1AW", 0x2B1F, 1)
+        _deliver_data("K5CG", 0x9999, 2)
+        self.assertEqual(len(eng._pending_control_tx), 0)
+
+        # Matching recently disconnected (K5CG, 0x2B1F) -> queues one DISCONNECT re-reply
+        _deliver_data("K5CG", 0x2B1F, 3)
+        self.assertEqual(len(eng._pending_control_tx), 1)
+        self.assertEqual(eng._pending_control_tx[0].frame.ftype, FrameType.DISCONNECT)
+        self.assertEqual(eng._pending_control_tx[0].frame.session_id, 0x2B1F)
+
+        # Immediate duplicate within 6 s cooldown -> rate-limited (no second DISCONNECT queued)
+        _deliver_data("K5CG", 0x2B1F, 4)
+        self.assertEqual(len(eng._pending_control_tx), 1)
+
     def test_low_amplitude_snr_scale_invariance(self) -> None:
         """Quiet USB audio (-75 dBFS at 20 dB SNR) must report true SNR, not collapse to +0.0 dB."""
         rng = np.random.default_rng(303)
