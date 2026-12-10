@@ -257,6 +257,7 @@ class BaseRigBackend:
     def clear_tx_stop(self) -> None:
         """Modem (re)start: lift the stop latch set by `stop_tx()` so an in-process restart can transmit."""
         self._tx_stopped = False
+        self._last_tx_aborted = False
 
     def reset_busy_baseline(self) -> None:
         """QSY / band / mode change: make the channel-busy detector relearn its adaptive baselines."""
@@ -1134,6 +1135,7 @@ class StreamingBurstDetector:
         shared_bb_1500: np.ndarray | None = None,
         shared_bb_start_abs: int = 0,
         shared_carrier_hz: float = USB_CARRIER_HZ,
+        skip_idle_scan: bool = False,
     ) -> list[RxBurstPacket]:
         """Feed a contiguous 48 kHz mono float64 audio chunk; returns any completed RxBurstPackets."""
         c = np.asarray(chunk, dtype=np.float64)
@@ -1145,9 +1147,9 @@ class StreamingBurstDetector:
         self._samples_since_scan += len(c)
         emitted: list[RxBurstPacket] = []
 
-        # Cap idle rolling buffer to 1.8 s so memory stays tiny
+        # Cap idle rolling buffer to 1.85 s so memory stays tiny while preserving narrow-scan margin
         if not self._active:
-            max_idle = int(1.8 * self.fs_audio)
+            max_idle = int(1.85 * self.fs_audio)
             if len(self._buf) > max_idle:
                 drop = len(self._buf) - max_idle
                 self._buf = self._buf[drop:]
@@ -1186,26 +1188,42 @@ class StreamingBurstDetector:
             return emitted
 
         # Idle scan: run fast FFT ZC preamble acquisition every scan_interval_sec
+        if skip_idle_scan:
+            if self._samples_since_scan >= self.scan_step_samples:
+                self._samples_since_scan = 0
+            return emitted
+
         min_scan_samples = int(0.45 * self.fs_audio)
         if self._samples_since_scan < self.scan_step_samples or len(self._buf) < min_scan_samples:
             return emitted
 
         self._samples_since_scan = 0
         self._scan_count += 1
+        do_narrow = self.enable_narrow and (self._scan_count % self.check_narrow_every == 0)
+        if (not self.enable_wide) and (not do_narrow):
+            return emitted
+        # Wide preamble is only 107 ms: scanning a 0.75 s tail halves FFT size vs 1.55 s with >0.6 s margin
+        wide_only_tick = self.enable_wide and not do_narrow
+        target_sec = 0.75 if wide_only_tick else 1.55
         if shared_bb_1500 is not None and len(shared_bb_1500) > 0:
+            bb_src = shared_bb_1500
+            if wide_only_tick:
+                max_bb = int(round(target_sec * BASEBAND_FS_HZ))
+                if len(bb_src) > max_bb:
+                    bb_src = bb_src[-max_bb:]
             # Reuse the single shared Hilbert baseband (19.2 kHz @ shared_carrier_hz) via a cheap frequency shift!
             shift_hz = self.carrier_hz - float(shared_carrier_hz)
             if abs(shift_hz) < 1e-6:
-                bb = shared_bb_1500
+                bb = bb_src
             else:
-                t_bb = np.arange(len(shared_bb_1500), dtype=np.float64) / BASEBAND_FS_HZ
-                bb = shared_bb_1500 * np.exp(-2j * np.pi * shift_hz * t_bb)
+                t_bb = np.arange(len(bb_src), dtype=np.float64) / BASEBAND_FS_HZ
+                bb = bb_src * np.exp(-2j * np.pi * shift_hz * t_bb)
             # Always anchor shared_bb to the tail of THIS detector's own buffer coordinate frame so
             # post-TX reset() or per-slot buffer trims can NEVER desynchronize sample offsets!
             seg_len_audio = int(round(len(bb) * (self.fs_audio / BASEBAND_FS_HZ)))
             scan_start_abs = (self._buf_start_abs + len(self._buf)) - seg_len_audio
         else:
-            scan_len = min(len(self._buf), int(1.5 * self.fs_audio))
+            scan_len = min(len(self._buf), int(target_sec * self.fs_audio))
             scan_offset = len(self._buf) - scan_len
             seg = self._buf[scan_offset:]
             bb = usb_audio_to_baseband(seg, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
@@ -1214,14 +1232,22 @@ class StreamingBurstDetector:
 
         sync = None
         if self.enable_wide:
-            sync_w = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
+            # Even when narrow is also due on this tick, slice the 0.75 s tail for wide acquisition
+            max_w_bb = int(round(0.75 * BASEBAND_FS_HZ))
+            if len(bb) > max_w_bb:
+                bb_w = bb[-max_w_bb:]
+                w_trim_audio = int(round((len(bb) - len(bb_w)) * (self.fs_audio / BASEBAND_FS_HZ)))
+            else:
+                bb_w = bb
+                w_trim_audio = 0
+            sync_w = acquire_preamble(bb_w, fs_hz=BASEBAND_FS_HZ, narrow_mode=False, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
             if sync_w.detected:
                 sync = sync_w
-        if sync is None and self.enable_narrow and seg_len_audio >= int(1.1 * self.fs_audio):
-            if (not self.enable_wide) or (self._scan_count % self.check_narrow_every == 0):
-                sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
-                if sync_n.detected:
-                    sync = sync_n
+                scan_start_abs += w_trim_audio
+        if sync is None and do_narrow and seg_len_audio >= int(1.1 * self.fs_audio):
+            sync_n = acquire_preamble(bb, fs_hz=BASEBAND_FS_HZ, narrow_mode=True, max_cfo_hz=self.max_cfo_hz, threshold_z=28.0)
+            if sync_n.detected:
+                sync = sync_n
 
         if sync is not None and sync.detected:
             scale = self.fs_audio / BASEBAND_FS_HZ
@@ -1234,6 +1260,10 @@ class StreamingBurstDetector:
             # (A partial ZC chirp triggers early with a false time/CFO slope offset!)
             edge_margin = int((0.08 if sync.narrow_mode else 0.03) * self.fs_audio)
             if pay_start_abs > cur_end_abs - edge_margin:
+                # Retry on the very next scan tick (even when check_narrow_every > 1) so an edge-deferred
+                # narrow preamble never waits an extra staggered interval.
+                if sync.narrow_mode and self.check_narrow_every > 1:
+                    self._scan_count -= 1
                 return emitted
             if pre_start_abs >= self._ignore_before_abs:
                 self._active = True
@@ -1308,34 +1338,38 @@ class MultiSlotBurstDetector:
                         enable_busy_detector=False,
                     )
                 )
+            narrow_idx = 0
             for slot_hz in slots:
-                self._detectors.append(
-                    StreamingBurstDetector(
-                        fs_audio=fs_audio,
-                        carrier_hz=slot_hz,
-                        max_cfo_hz=120.0,
-                        scan_interval_sec=scan_interval_sec,
-                        check_narrow_every=1,
-                        enable_wide=False,
-                        enable_narrow=True,
-                        enable_busy_detector=False,
-                    )
+                nd = StreamingBurstDetector(
+                    fs_audio=fs_audio,
+                    carrier_hz=slot_hz,
+                    max_cfo_hz=120.0,
+                    scan_interval_sec=scan_interval_sec,
+                    check_narrow_every=2,
+                    enable_wide=False,
+                    enable_narrow=True,
+                    enable_busy_detector=False,
                 )
+                # Stagger narrow slots across even/odd scan ticks (0.70 s per slot inside 1.55 s window)
+                # so peak per-tick CPU drops by ~2x while catching 100% of 0.64 s narrow preambles.
+                nd._scan_count = narrow_idx % 2
+                narrow_idx += 1
+                self._detectors.append(nd)
             # Issue #6: Always keep a narrow detector at 1500 Hz (wide_carrier_hz) unless a slot already covers it,
             # so default 1500 Hz narrow CONNECTs and wide-mode G0 fade fallbacks never go deaf under --narrow-slots!
             if not any(abs(s - wide_carrier_hz) <= 50.0 for s in slots):
-                self._detectors.append(
-                    StreamingBurstDetector(
-                        fs_audio=fs_audio,
-                        carrier_hz=wide_carrier_hz,
-                        max_cfo_hz=120.0,
-                        scan_interval_sec=scan_interval_sec,
-                        check_narrow_every=1,
-                        enable_wide=False,
-                        enable_narrow=True,
-                        enable_busy_detector=False,
-                    )
+                nd = StreamingBurstDetector(
+                    fs_audio=fs_audio,
+                    carrier_hz=wide_carrier_hz,
+                    max_cfo_hz=120.0,
+                    scan_interval_sec=scan_interval_sec,
+                    check_narrow_every=2,
+                    enable_wide=False,
+                    enable_narrow=True,
+                    enable_busy_detector=False,
                 )
+                nd._scan_count = narrow_idx % 2
+                self._detectors.append(nd)
 
     @property
     def _active(self) -> bool:
@@ -1363,46 +1397,63 @@ class MultiSlotBurstDetector:
             d._buf_start_abs = 0
             d._ignore_before_abs = 0
 
-    def push(self, chunk: np.ndarray) -> list[RxBurstPacket]:
+    def push(self, chunk: np.ndarray, skip_idle_scan: bool = False) -> list[RxBurstPacket]:
         c = np.asarray(chunk, dtype=np.float64)
         if len(c) == 0:
             return []
         self.busy_detector.push(c)
         self._shared_buf = np.concatenate([self._shared_buf, c]) if len(self._shared_buf) else c.copy()
-        max_keep = int(1.8 * self.fs_audio)
+        max_keep = int(1.85 * self.fs_audio)
         if len(self._shared_buf) > max_keep:
             drop = len(self._shared_buf) - max_keep
             self._shared_buf = self._shared_buf[drop:]
             self._shared_start_abs += drop
         self._samples_since_scan += len(c)
 
-        # Compute ONE shared 19.2 kHz analytic baseband only when a scan tick is due AND at least one slot is idle!
+        # Pause idle narrow-slot scans while a Wide burst is actively capturing so CPU stays
+        # completely clear during the active burst (prevents mid-burst audio queue stalls, #36).
+        wide_active = any(d._active and d.enable_wide for d in self._detectors)
+
+        # Compute ONE shared 19.2 kHz analytic baseband only when a scan tick is due AND at least one slot will scan!
         shared_bb: np.ndarray | None = None
         shared_start = 0
-        any_idle_due = any(
-            (not d._active) and (d._samples_since_scan + len(c) >= d.scan_step_samples)
-            for d in self._detectors
-        )
-        if any_idle_due and len(self._shared_buf) >= int(0.45 * self.fs_audio):
-            scan_len = min(len(self._shared_buf), int(1.5 * self.fs_audio))
-            scan_off = len(self._shared_buf) - scan_len
-            shared_bb = usb_audio_to_baseband(
-                self._shared_buf[scan_off:],
-                fs_audio=self.fs_audio,
-                fs_bb=BASEBAND_FS_HZ,
-                carrier_hz=self.wide_carrier_hz,
-            )
-            shared_start = self._shared_start_abs + scan_off
-            self._samples_since_scan = 0
+        if not skip_idle_scan and len(self._shared_buf) >= int(0.45 * self.fs_audio):
+            any_narrow_due = False
+            any_wide_due = False
+            for d in self._detectors:
+                if d._active or (d._samples_since_scan + len(c) < d.scan_step_samples):
+                    continue
+                if d.enable_wide:
+                    any_wide_due = True
+                if d.enable_narrow and not wide_active:
+                    if (not d.enable_wide) and ((d._scan_count + 1) % d.check_narrow_every != 0):
+                        continue
+                    if d.enable_wide and ((d._scan_count + 1) % d.check_narrow_every != 0):
+                        continue
+                    any_narrow_due = True
+            if any_wide_due or any_narrow_due:
+                target_sec = 1.55 if any_narrow_due else 0.75
+                scan_len = min(len(self._shared_buf), int(target_sec * self.fs_audio))
+                scan_off = len(self._shared_buf) - scan_len
+                shared_bb = usb_audio_to_baseband(
+                    self._shared_buf[scan_off:],
+                    fs_audio=self.fs_audio,
+                    fs_bb=BASEBAND_FS_HZ,
+                    carrier_hz=self.wide_carrier_hz,
+                )
+                shared_start = self._shared_start_abs + scan_off
+                self._samples_since_scan = 0
 
         out: list[RxBurstPacket] = []
         for d in self._detectors:
+            d_skip = skip_idle_scan or (wide_active and not d.enable_wide)
             out.extend(
                 d.push(
                     c,
                     shared_bb_1500=shared_bb,
                     shared_bb_start_abs=shared_start,
                     shared_carrier_hz=self.wide_carrier_hz,
+                    skip_idle_scan=d_skip,
                 )
             )
         # In multi-slot mode, suppress harmless Wide-on-Narrow and adjacent-slot Narrow-on-Narrow Hdr=FAIL
@@ -2680,6 +2731,8 @@ class SoundDeviceBackend(BaseRigBackend):
         self._recent_peaks: list[float] = []
         self._recent_rms: list[float] = []
         self.input_overflows: int = 0
+        self.rx_queue_drops: int = 0
+        self.rx_scans_shed: int = 0
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
@@ -2702,6 +2755,11 @@ class SoundDeviceBackend(BaseRigBackend):
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
         if _status and getattr(_status, "input_overflow", False):
             self.input_overflows += 1
+            if self.input_overflows == 1 or (self.input_overflows % 20 == 0):
+                print(
+                    f"[ohf-rx] WARNING: PortAudio input overflow (count={self.input_overflows}, status={_status})",
+                    flush=True,
+                )
             if self.on_audio_warning is not None:
                 try:
                     self.on_audio_warning("audio_overflow", {"count": self.input_overflows, "status": str(_status)})
@@ -2726,7 +2784,18 @@ class SoundDeviceBackend(BaseRigBackend):
         try:
             self._raw_rx_q.put_nowait(blk)
         except queue.Full:
-            pass
+            self.rx_queue_drops += 1
+            if self.rx_queue_drops == 1 or (self.rx_queue_drops % 20 == 0):
+                print(
+                    f"[ohf-rx] WARNING: RX audio queue overflow — dropped 50 ms block (count={self.rx_queue_drops})! "
+                    "CPU cannot keep up with RX scanning.",
+                    flush=True,
+                )
+            if self.on_audio_warning is not None:
+                try:
+                    self.on_audio_warning("rx_queue_overflow", {"count": self.rx_queue_drops, "qsize": self._raw_rx_q.qsize()})
+                except Exception:
+                    pass
 
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         time.sleep(max(0.15, float(duration_sec)))
@@ -2744,8 +2813,20 @@ class SoundDeviceBackend(BaseRigBackend):
             if self._tx_active.is_set():
                 self._detector.reset()
                 continue
+            # Backpressure shedding (#36): if RX audio backlog exceeds ~600 ms (12 x 50 ms blocks),
+            # defer heavy idle preamble FFT scans while still appending every audio sample and
+            # completing any active burst capture—preventing _raw_rx_q from ever overflowing.
+            q_depth = self._raw_rx_q.qsize()
+            shed = q_depth >= 12
+            if shed:
+                self.rx_scans_shed += 1
+                if self.rx_scans_shed == 1 or (self.rx_scans_shed % 100 == 0):
+                    print(
+                        f"[ohf-rx] Backpressure: shedding idle preamble scans to drain RX queue (depth={q_depth}, total_shed={self.rx_scans_shed})",
+                        flush=True,
+                    )
             try:
-                for pkt in self._detector.push(blk):
+                for pkt in self._detector.push(blk, skip_idle_scan=shed):
                     try:
                         self._rx_q.put_nowait(pkt)
                     except queue.Full:

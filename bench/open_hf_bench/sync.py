@@ -97,6 +97,56 @@ def _cached_decim_lpf(cutoff_norm: float, n_taps: int, beta: float) -> np.ndarra
     return _kaiser_lpf(cutoff_norm, n_taps=n_taps, beta=beta)
 
 
+@lru_cache(maxsize=32)
+def _cached_decim_lpf_fft(cutoff_norm: float, n_taps: int, beta: float, n_fft_in: int) -> tuple[np.ndarray, float]:
+    """Cached complex64 FFT of the Kaiser decimation LPF and its ENBW ratio sum(h^2)/sum(h)^2."""
+    h_lp = _cached_decim_lpf(cutoff_norm, n_taps, beta)
+    enbw_ratio = float(np.sum(h_lp ** 2)) / max(float(np.sum(h_lp)) ** 2, 1e-18)
+    h_fft = np.fft.fft(h_lp, n=n_fft_in).astype(np.complex64)
+    h_fft.setflags(write=False)
+    return h_fft, enbw_ratio
+
+
+@lru_cache(maxsize=4)
+def _cached_preamble_2x(narrow_mode: bool) -> tuple[np.ndarray, float]:
+    """Cached 2x-oversampled RRC-shaped preamble template and its energy."""
+    alpha = 0.18 if narrow_mode else 0.15
+    pre_syms = get_preamble_symbols(narrow_mode)
+    pre_2x = rrc_upsample_filter(pre_syms, sps=2, alpha=alpha, span_symbols=12)
+    trim = 12 * 2
+    pre_2x = pre_2x[trim:-trim].copy()  # exact length 2 * n_pre
+    pre_2x.setflags(write=False)
+    e_pre = float(np.sum(pre_2x.real ** 2 + pre_2x.imag ** 2))
+    return pre_2x, e_pre
+
+
+@lru_cache(maxsize=16)
+def _cached_preamble_fft_c64(narrow_mode: bool, n_fft: int) -> np.ndarray:
+    """Cached doubled conj(FFT(pre_2x)) in complex64 for zero-roll batched frequency-shift correlation."""
+    pre_2x, _ = _cached_preamble_2x(narrow_mode)
+    pf_conj = np.conj(np.fft.fft(pre_2x, n=n_fft)).astype(np.complex64)
+    doubled = np.concatenate([pf_conj, pf_conj])
+    doubled.setflags(write=False)
+    return doubled
+
+
+@lru_cache(maxsize=16)
+def _cached_seg_ffts_c64(narrow_mode: bool, n_fft: int, n_segs: int = 4) -> tuple[tuple[np.ndarray, ...], tuple[float, ...]]:
+    """Cached doubled conj(FFT(seg)) arrays in complex64 and energies for segmented fading fallback."""
+    pre_2x, _ = _cached_preamble_2x(narrow_mode)
+    seg_len = len(pre_2x) // n_segs
+    segs_doubled: list[np.ndarray] = []
+    segs_e: list[float] = []
+    for s in range(n_segs):
+        seg = pre_2x[s * seg_len : (s + 1) * seg_len]
+        sf_conj = np.conj(np.fft.fft(seg, n=n_fft)).astype(np.complex64)
+        doubled = np.concatenate([sf_conj, sf_conj])
+        doubled.setflags(write=False)
+        segs_doubled.append(doubled)
+        segs_e.append(max(float(np.sum(seg.real ** 2 + seg.imag ** 2)), 1e-18))
+    return tuple(segs_doubled), tuple(segs_e)
+
+
 def acquire_preamble(
     rx_bb: np.ndarray,
     fs_hz: float = BASEBAND_FS_HZ,
@@ -123,12 +173,8 @@ def acquire_preamble(
     # Pre-filter softly so out-of-band noise beyond +-1.6 kHz (or +-400 Hz) doesn't dilute CFAR energy
     decim = sps // 2
     fs_2x = fs_hz / float(decim)
-    # Build 2x-oversampled RRC-shaped preamble template
-    pre_2x = rrc_upsample_filter(pre_syms, sps=2, alpha=alpha, span_symbols=12)
-    trim = 12 * 2
-    pre_2x = pre_2x[trim:-trim]  # exact length 2 * n_pre
+    pre_2x, e_pre = _cached_preamble_2x(narrow_mode)
     L_2x = len(pre_2x)
-    e_pre = float(np.sum(pre_2x.real ** 2 + pre_2x.imag ** 2))
 
     # Decimate RX cleanly via FFT brick-wall anti-aliasing filter at fs_2x / 2
     n_in = len(sig)
@@ -141,13 +187,13 @@ def acquire_preamble(
     bw_keep = min((0.41 if narrow_mode else 0.45) * fs_2x, (0.55 if narrow_mode else 0.60) * baud + max_cfo_hz + (0.0 if narrow_mode else 150.0))
     n_taps_lp = 513 if narrow_mode else 65
     beta_lp = 9.0 if narrow_mode else 8.0
-    h_lp = _cached_decim_lpf(round(bw_keep / fs_hz, 6), n_taps_lp, beta_lp)
     out_len = n_in + n_taps_lp - 1
     n_fft_in = 1 << (out_len - 1).bit_length()
-    sig_lp = np.fft.ifft(np.fft.fft(sig, n=n_fft_in) * np.fft.fft(h_lp, n=n_fft_in))[:out_len]
+    h_lp_fft, enbw_ratio = _cached_decim_lpf_fft(round(bw_keep / fs_hz, 6), n_taps_lp, beta_lp, n_fft_in)
+    sig_c64 = sig.astype(np.complex64, copy=False)
+    sig_lp = np.fft.ifft(np.fft.fft(sig_c64, n=n_fft_in) * h_lp_fft)[:out_len]
     half_lp = (n_taps_lp - 1) // 2
-    sig_lp = sig_lp[half_lp : half_lp + n_in]
-    rx_2x = sig_lp[::decim][:n_2x]
+    rx_2x = sig_lp[half_lp : half_lp + n_in : decim][:n_2x].astype(np.complex128)
 
     # Sliding signal energy over window L_2x for exact CFAR normalization.
     # Floor at -60 dB of mean capture energy so exact digital-zero silence padding never blows up 0/0.
@@ -160,25 +206,11 @@ def acquire_preamble(
     e_floor = max(1e-12, 1e-6 * float(np.mean(pwr_2x)) * float(L_2x), 1e-4 * in_pwr * float(L_2x))
     win_energy = np.maximum(csum[L_2x : L_2x + valid_len] - csum[:valid_len], e_floor)
 
-    # Effective independent complex degrees of freedom in L_2x samples after anti-aliasing LPF:
-    # Under white complex noise bandlimited to 2*bw_keep inside fs_2x, E[|corr|^2] = N0 * (e_pre / 2) * ...
-    # Actually measure exact empirical noise-floor scale directly from median of |corr|^2 / win_energy?
-    # Even better: theoretical exact ratio for unit-power template correlated with bandlimited noise:
-    # E[|sum r[n+k] p*[k]|^2] = (E_r / L_2x) * (fs_2x / (2 * bw_keep)) * e_pre (noise PSD boosted by fs_2x / 2*bw_keep inside band!)
-    # Check: if bw_keep == fs_2x / 2 (white), factor = 1.0, and E[|c|^2] = (E_r / L_2x) * e_pre => Z = L_2x * |c|^2 / (E_r * e_pre) ~ Exp(1)!
-    # Wait: with RRC template (BW = Rs) vs noise filtered to 2*bw_keep:
-    # Noise power in rx_2x is N0 * (2 * bw_keep), so E_r = L_2x * N0 * (2 * bw_keep).
-    # Template captures N0 * e_pre * (1/2) ... wait: sum |p[k]|^2 = e_pre, and matched filter output variance for white N0 is N0 * fs_2x * (e_pre / fs_2x) = N0 * e_pre!
-    # Check: E[|sum w[k] p*[k]|^2] where Var(w[k]) = N0 * fs_2x (white) is N0 * fs_2x * e_pre.
-    # For bandlimited noise with same N0 inside +-bw_keep, Var(w_lp[k]) = N0 * 2 * bw_keep,
-    # while template p[k] lies ENTIRELY inside +-bw_keep, so E[|sum w_lp[k] p*[k]|^2] is STILL N0 * fs_2x * e_pre!
-    # Therefore E[|c|^2] / (E_r * e_pre) = (N0 * fs_2x * e_pre) / (L_2x * N0 * 2 * bw_keep * e_pre) = fs_2x / (2 * bw_keep * L_2x)!
-    # So Z = (2 * bw_keep / fs_2x) * L_2x * |c|^2 / (E_r * e_pre) has EXACT mean 1.0 under H0!
     # Exact equivalent noise bandwidth of the Kaiser anti-aliasing FIR (so E[Z] == 1.000 under H0)
-    enbw_hz = fs_hz * float(np.sum(h_lp ** 2)) / max(float(np.sum(h_lp)) ** 2, 1e-18)
+    enbw_hz = fs_hz * enbw_ratio
     norm_factor = (enbw_hz / fs_2x) * float(L_2x) / max(e_pre, 1e-18)
 
-    # 2D FFT delay-frequency bank
+    # 2D FFT delay-frequency bank (batched complex64 IFFTs for >10x faster real-time RX scanning)
     n_fft = 1 << int(math.ceil(math.log2(n_2x + L_2x)))
     df_fft = fs_2x / float(n_fft)
     # Frequency step <= 0.35 / T_preamble (guarantees < 1.2 dB scalloping loss)
@@ -188,25 +220,33 @@ def acquire_preamble(
     max_bins = int(math.ceil(max_cfo_hz / df_fft))
     bin_shifts = np.arange(-max_bins, max_bins + 1, step_bins, dtype=np.int32)
 
-    RX_F = np.fft.fft(rx_2x, n=n_fft)
-    PRE_F = np.fft.fft(pre_2x, n=n_fft)
+    RX_F_c64 = np.fft.fft(rx_2x, n=n_fft).astype(np.complex64)
+    pre_doubled = _cached_preamble_fft_c64(narrow_mode, n_fft)
+    pre_views = np.lib.stride_tricks.sliding_window_view(pre_doubled, n_fft)
+    inv_win_energy_f32 = (norm_factor / win_energy).astype(np.float32)
 
     best_z = -1.0
     best_idx_2x = 0
     best_cfo_coarse = 0.0
     best_profile = np.zeros(valid_len, dtype=np.float64)
 
-    for b_sh in bin_shifts:
-        # Shifting template in frequency by +b_sh matches RX shifted by +b_sh * df_fft
-        corr = np.fft.ifft(RX_F * np.conj(np.roll(PRE_F, int(b_sh))))[:valid_len]
-        z_curve = norm_factor * (corr.real ** 2 + corr.imag ** 2) / win_energy
-        idx_max = int(np.argmax(z_curve))
-        val_max = float(z_curve[idx_max])
+    batch_size = 64
+    starts_all = (n_fft - (bin_shifts % n_fft)) % n_fft
+    for b0 in range(0, len(bin_shifts), batch_size):
+        b1 = min(len(bin_shifts), b0 + batch_size)
+        # pre_views[starts] is exact equivalent of np.roll(conj(PRE_F), b_sh) without per-bin Python loops
+        prod = pre_views[starts_all[b0:b1]] * RX_F_c64[None, :]
+        corr = np.fft.ifft(prod, axis=-1)[:, :valid_len]
+        mag2 = corr.real * corr.real + corr.imag * corr.imag
+        z_batch = mag2 * inv_win_energy_f32[None, :]
+        flat_idx = int(np.argmax(z_batch))
+        row_i, col_i = divmod(flat_idx, valid_len)
+        val_max = float(z_batch[row_i, col_i])
         if val_max > best_z:
             best_z = val_max
-            best_idx_2x = idx_max
-            best_cfo_coarse = float(b_sh) * df_fft
-            best_profile = z_curve
+            best_idx_2x = col_i
+            best_cfo_coarse = float(bin_shifts[b0 + row_i]) * df_fft
+            best_profile = z_batch[row_i].astype(np.float64)
 
     use_segmented = False
     n_segs = 4
@@ -220,33 +260,44 @@ def acquire_preamble(
         step_hz_s = max(df_fft, min(3.5, 0.35 / t_seg))
         step_bins_s = max(1, int(round(step_hz_s / df_fft)))
         bin_shifts_s = np.arange(-max_bins, max_bins + 1, step_bins_s, dtype=np.int32)
-        seg_F = [np.fft.fft(pre_2x[s * seg_len : (s + 1) * seg_len], n=n_fft) for s in range(n_segs)]
-        seg_e = [
-            max(float(np.sum(pre_2x[s * seg_len : (s + 1) * seg_len].real ** 2 + pre_2x[s * seg_len : (s + 1) * seg_len].imag ** 2)), 1e-18)
+        segs_doubled, seg_e = _cached_seg_ffts_c64(narrow_mode, n_fft, n_segs)
+        seg_views = [np.lib.stride_tricks.sliding_window_view(sd, n_fft) for sd in segs_doubled]
+        norm_s = (enbw_hz / fs_2x) * float(seg_len)
+        inv_seg_e_f32 = [
+            (
+                norm_s
+                / (
+                    np.maximum(
+                        csum[(s + 1) * seg_len : (s + 1) * seg_len + valid_len]
+                        - csum[s * seg_len : s * seg_len + valid_len],
+                        e_floor / float(n_segs),
+                    )
+                    * seg_e[s]
+                )
+            ).astype(np.float32)
             for s in range(n_segs)
         ]
-        norm_s = (enbw_hz / fs_2x) * float(seg_len)
+        starts_s = (n_fft - (bin_shifts_s % n_fft)) % n_fft
         best_zs = -1.0
         best_idx_s = 0
         best_cfo_s = 0.0
         best_prof_s = best_profile
-        for b_sh in bin_shifts_s:
-            z_sum = np.zeros(valid_len, dtype=np.float64)
+        for b0 in range(0, len(bin_shifts_s), batch_size):
+            b1 = min(len(bin_shifts_s), b0 + batch_size)
+            st = starts_s[b0:b1]
+            z_sum = np.zeros((b1 - b0, valid_len), dtype=np.float32)
             for s in range(n_segs):
-                c_s = np.fft.ifft(RX_F * np.conj(np.roll(seg_F[s], int(b_sh))))[s * seg_len : s * seg_len + valid_len]
-                e_s = np.maximum(
-                    csum[(s + 1) * seg_len : (s + 1) * seg_len + valid_len]
-                    - csum[s * seg_len : s * seg_len + valid_len],
-                    e_floor / float(n_segs),
-                )
-                z_sum += norm_s * (c_s.real ** 2 + c_s.imag ** 2) / (e_s * seg_e[s])
-            idx_max = int(np.argmax(z_sum))
-            val_max = float(z_sum[idx_max])
+                prod_s = seg_views[s][st] * RX_F_c64[None, :]
+                c_s = np.fft.ifft(prod_s, axis=-1)[:, s * seg_len : s * seg_len + valid_len]
+                z_sum += (c_s.real * c_s.real + c_s.imag * c_s.imag) * inv_seg_e_f32[s][None, :]
+            flat_idx = int(np.argmax(z_sum))
+            row_i, col_i = divmod(flat_idx, valid_len)
+            val_max = float(z_sum[row_i, col_i])
             if val_max > best_zs:
                 best_zs = val_max
-                best_idx_s = idx_max
-                best_cfo_s = float(b_sh) * df_fft
-                best_prof_s = z_sum
+                best_idx_s = col_i
+                best_cfo_s = float(bin_shifts_s[b0 + row_i]) * df_fft
+                best_prof_s = z_sum[row_i].astype(np.float64)
         if best_zs >= seg_threshold_z:
             best_z = best_zs
             best_idx_2x = best_idx_s
