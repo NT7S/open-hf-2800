@@ -902,3 +902,53 @@ fn busy_replay_matches_python_golden() {
         &mismatches[..mismatches.len().min(10)]
     );
 }
+
+/// Numeric API fields are strict: wrong-typed or out-of-range numbers must be rejected instead of falling back
+/// to defaults (and bad SET_FREQ must never silently clear the manual dial frequency).
+#[test]
+fn api_rejects_non_numeric_fields_instead_of_defaulting() {
+    let tmp = std::env::temp_dir().join(format!("ohf_modemd_num_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let d = RunningDaemon::spawn(
+        "N0NUM",
+        &format!("127.0.0.1:{}", free_udp_port()),
+        &format!("127.0.0.1:{}", free_udp_port()),
+        tmp.to_str().unwrap(),
+        free_tcp_port(),
+        free_tcp_port(),
+        free_tcp_port(),
+    );
+    let mut api = ApiClient::connect(d.ready.api_port);
+
+    // Set a known manual dial frequency and confirm a bad SET_FREQ errors without clearing it
+    let r = api.send_cmd(&json!({"cmd": "SET_FREQ", "freq_hz": 14_115_000.0}));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let r = api.send_cmd(&json!({"cmd": "SET_FREQ", "freq_hz": "bad"}));
+    assert_eq!(r["ok"], json!(false), "bad freq_hz must be rejected: {r}");
+    let st = api.send_cmd(&json!({"cmd": "STATUS"}));
+    assert_eq!(
+        st["dial_freq_hz"],
+        json!(14_115_000.0),
+        "bad SET_FREQ must not clear manual dial_freq_hz: {st}"
+    );
+
+    // Wrong types and out-of-range integers across numeric commands
+    for req in [
+        json!({"cmd": "SET_WATERFALL_FPS", "fps": "fast"}),
+        json!({"cmd": "SET_WATERFALL_FPS", "fps": -5}),
+        json!({"cmd": "SET_TX_EXPIRE", "tx_expire_sec": "never"}),
+        json!({"cmd": "SET_TX_GAIN", "gain": "half"}),
+        json!({"cmd": "SET_BUSY_SETTINGS", "extra_offset_db": "2.0"}),
+        json!({"cmd": "STREAM_OPEN", "stream_id": 300}),
+        json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "seq": 70_000}),
+        json!({"cmd": "BEACON_CONFIG", "interval_sec": "300"}),
+    ] {
+        let r = api.send_cmd(&req);
+        assert_eq!(r["ok"], json!(false), "expected error for {req}: {r}");
+    }
+
+    drop(api);
+    d.shutdown_via_stdin_eof();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

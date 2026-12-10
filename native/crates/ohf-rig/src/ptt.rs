@@ -1173,3 +1173,117 @@ pub fn list_serial_ports() -> Vec<SerialPortInfo> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rigctld_caps_handles_full_partial_dummy_and_malformed() {
+        let full: Vec<String> = [
+            "Caps dump for model: 3073",
+            "Model name:\tIC-7300",
+            "Mfg name:\tIcom",
+            "Backend version:\t20230101.0",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(parse_rigctld_caps(&full), (Some(3073), Some("Icom IC-7300".into())));
+
+        // Dummy model 1 with model name only
+        let dummy: Vec<String> = [
+            "Caps dump for model: 1",
+            "Model name: Dummy",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (model, label) = parse_rigctld_caps(&dummy);
+        assert_eq!(model, Some(1));
+        assert!(HAMLIB_DUMMY_MODELS.contains(&model.unwrap()));
+        assert_eq!(label, Some("Dummy".into()));
+
+        // Mfg only + malformed model number
+        let partial: Vec<String> = [
+            "Caps dump for model: notanumber",
+            "Mfg name: Elecraft",
+            "line without colon",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(parse_rigctld_caps(&partial), (None, Some("Elecraft".into())));
+
+        // Empty
+        assert_eq!(parse_rigctld_caps(&[]), (None, None));
+    }
+
+    #[test]
+    fn civ_bcd_freq_roundtrip_boundaries_and_invalid_inputs() {
+        // Known Icom CI-V byte layout for 14.115000 MHz (0014115000 Hz):
+        // LSB-first BCD pairs: 00, 50, 11, 14, 00
+        let bcd_20m = encode_civ_bcd_freq(14_115_000.0).unwrap();
+        assert_eq!(bcd_20m, [0x00, 0x50, 0x11, 0x14, 0x00]);
+        assert_eq!(decode_civ_bcd_freq(&bcd_20m), Some(14_115_000.0));
+
+        for hz in [
+            100_000.0,
+            1_842_000.0,
+            3_581_000.0,
+            5_330_500.0,
+            7_088_000.0,
+            14_115_000.0,
+            50_320_000.0,
+            144_390_000.0,
+            1_500_000_000.0,
+        ] {
+            let bcd = encode_civ_bcd_freq(hz).unwrap_or_else(|e| panic!("{hz}: {e}"));
+            assert_eq!(decode_civ_bcd_freq(&bcd), Some(hz), "round-trip failed for {hz}");
+        }
+
+        // Out-of-range / non-finite rejected
+        for bad in [0.0, -7_000_000.0, 99_999.0, 1_500_000_001.0, f64::NAN, f64::INFINITY] {
+            assert!(encode_civ_bcd_freq(bad).is_err(), "expected error for {bad}");
+        }
+
+        // Invalid BCD nibbles (>9) and all-zero rejected on decode
+        assert_eq!(decode_civ_bcd_freq(&[0x00, 0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(decode_civ_bcd_freq(&[0x0A, 0x50, 0x11, 0x14, 0x00]), None);
+        assert_eq!(decode_civ_bcd_freq(&[0x00, 0xF0, 0x11, 0x14, 0x00]), None);
+    }
+
+    #[test]
+    fn kenwood_fa_format_and_parse_roundtrip_and_edge_cases() {
+        assert_eq!(
+            format_kenwood_fa_set(14_115_000.0).unwrap(),
+            b"FA00014115000;"
+        );
+        for hz in [100_000.0, 3_581_000.0, 5_330_500.0, 7_088_000.0, 1_500_000_000.0] {
+            let cmd = format_kenwood_fa_set(hz).unwrap();
+            let text = std::str::from_utf8(&cmd).unwrap();
+            assert_eq!(parse_kenwood_fa_response(text), Some(hz));
+        }
+
+        // Multiple responses in buffer -> returns the latest valid FA frame
+        assert_eq!(
+            parse_kenwood_fa_response("FA00007088000;AI0;FA00014115000;"),
+            Some(14_115_000.0)
+        );
+        // Trailing incomplete/malformed FA -> falls back to earlier valid FA
+        assert_eq!(
+            parse_kenwood_fa_response("FA00007088000;FA00000000000;FA123"),
+            Some(7_088_000.0)
+        );
+        // Zero, non-digit, unterminated, or absent -> None
+        assert_eq!(parse_kenwood_fa_response("FA00000000000;"), None);
+        assert_eq!(parse_kenwood_fa_response("FA0001411500X;"), None);
+        assert_eq!(parse_kenwood_fa_response("FA00014115000"), None);
+        assert_eq!(parse_kenwood_fa_response("IF00014115000;"), None);
+
+        // Out-of-range rejected on format
+        for bad in [0.0, 99_999.0, 1_500_000_001.0, f64::NAN] {
+            assert!(format_kenwood_fa_set(bad).is_err(), "expected error for {bad}");
+        }
+    }
+}

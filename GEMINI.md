@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3)
 
-Last updated 2026-12-10, after Claude's review of Milestone 3 (`feat/v0.5-ohf-rig-modemd`, commit `d10302f`) and the fixes committed with this file.
+Last updated 2026-12-10, after closing the Milestone 3 polish items on `feat/v0.5-ohf-rig-modemd` (following Claude's M3 review in `4571e55`).
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-ohf-rig-modemd`.
 
@@ -68,12 +68,19 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
    - Tests: `api_and_winlink_ctrl_line_buffers_are_capped` (Rust), `test_m3_review_hardening.py` (Python).
 5. **Test coverage.** M3 had 11 tests for ~10,000 lines. Added: the BUSY golden parity test `busy_replay_matches_python_golden` (293 rows, exercising the tonal/peak/wideband branches; a 0.5 dB threshold shift causes 589 mismatches) and the tests listed above.
 
-**Status:** all 155 workspace Rust tests pass on `random`; workspace clippy is clean; `Cargo.lock` passes `--locked`. Python: the standard suites plus `test_m2_review_hardening.py` and `test_m3_review_hardening.py` pass in the venv, and the 11 API/Winlink-related pytest files pass under pytest on Python 3.12 (99 passed, 1 skipped).
+6. **Strict numeric API parsing in Rust (`api_srv.rs`).**
+   - Added `parse_opt_u64`, `parse_opt_u16`, `parse_opt_u8`, `parse_opt_f64` and `req_*!` macros covering every numeric command field (`CONNECT`, `STREAM_OPEN`, `STREAM_DATA`, `STREAM_RESUME`, `DGRAM_TX`, `TX_CANCEL`, `SET_BUSY_SETTINGS`, `SET_TX_EXPIRE`, `GET_HEARD`, `BEACON_TX`, `BEACON_CONFIG`, `SET_FREQ`/`QSY`, `SET_WATERFALL_FPS`, `PTT_TEST`, `SET_TX_GAIN`, `CALIBRATE_TX`).
+   - Also prevented a latent bug where `{"cmd":"SET_FREQ","freq_hz":"bad"}` silently cleared the manual dial frequency (`source: "cleared"`, `ok: true`) instead of returning an error, and kept numeric `"freq"` accepted like Python's `parse_freq_input_hz(str(raw_txt))`.
+   - Tests: `parse_opt_numeric_helpers_enforce_types_and_ranges`, `handle_cmd_rejects_non_numeric_fields_and_preserves_state` (unit), `api_rejects_non_numeric_fields_instead_of_defaulting` (integration). Verified the test fails when `parse_opt_f64` is reverted to lenient parsing.
+7. **Unit tests inside `ohf-rig/src` and `ohf-modemd/src` (+ `SincResampler` phase-drift fix).**
+   - Added 8 unit tests in `ohf-modemd/src` (`api_srv.rs`, `kiss.rs`, `winlink.rs`) and 5 unit tests in `ohf-rig/src` (`ptt.rs`, `audio.rs`, `lib.rs`) covering `kiss_decode_stream` edge cases (split chunks, `FESC` at boundaries, `KISS_CMD_RETURN`, oversized frames & incomplete buffer cap), Winlink `exec_cmd` (all commands + narrow-locked `BW2300`/`BW2750` refusal), `parse_rigctld_caps`, CI-V BCD and Kenwood `FA` round-trips, `parse_freq_input_hz`, and `SincResampler`.
+   - The new `SincResampler` streaming test caught floating-point phase drift (`2.2e-4` discrepancy between chunked and single-shot resampling across integer-sample boundaries) plus an asymmetric `+ht` endpoint tap; fixed in `ohf-rig/src/audio.rs` with exact integer rational phase tracking (`hist_idx` + `phase_num / fs_out`) and `-ht..=(ht + 1)` window bounds, making streaming bit-identical to single-shot with zero long-session drift.
+
+**Status:** all 169 workspace Rust tests pass on `random` (`--release --locked`); workspace clippy is clean (`--all-targets --locked -- -D warnings`); `Cargo.lock` passes `--locked`. Python: all 7 local suites (`test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py`, `test_m3_review_hardening.py`) pass in the venv.
 
 ### Open items for M3
 
-1. **Unit tests inside `ohf-rig/src` and `ohf-modemd/src`.** There are none; coverage is all integration tests. Good first targets: `kiss_decode_stream` edge cases (split frames, FESC at a buffer end, oversized frames), the Winlink `exec_cmd` parser, `parse_rigctld_caps`, CI-V/Kenwood frequency encode/decode round trips, `SincResampler`.
-2. **Strict numeric API parsing in Rust** (see fixed item 2), so wrong-typed numbers error like Python instead of falling back to defaults.
+None — Milestone 3 is complete and ready for Milestone 4 (packaging & release pipeline).
 
 ## Ground rules that apply to all of the above
 

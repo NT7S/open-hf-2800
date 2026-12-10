@@ -105,3 +105,37 @@ pub fn parse_freq_input_hz(text: &str) -> Result<f64, String> {
     }
     Ok(hz)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_freq_input_hz_presets_units_bare_and_errors() {
+        // Band presets (including beta.9 80m = 3.581 MHz and US 60m Ch 1-5)
+        assert_eq!(parse_freq_input_hz("80m"), Ok(3_581_000.0));
+        assert_eq!(parse_freq_input_hz(" 40M "), Ok(7_088_000.0));
+        assert_eq!(parse_freq_input_hz("20m"), Ok(14_115_000.0));
+        assert_eq!(parse_freq_input_hz("60m1"), Ok(5_330_500.0));
+        assert_eq!(parse_freq_input_hz("60mch2"), Ok(5_346_500.0));
+        assert_eq!(parse_freq_input_hz("60m3"), Ok(5_357_000.0));
+        assert_eq!(parse_freq_input_hz("60m4"), Ok(5_371_500.0));
+        assert_eq!(parse_freq_input_hz("60mch5"), Ok(5_403_500.0));
+        assert_eq!(parse_freq_input_hz("6m"), Ok(50_320_000.0));
+
+        // Explicit units with whitespace and commas
+        assert_eq!(parse_freq_input_hz("14.115 MHz"), Ok(14_115_000.0));
+        assert_eq!(parse_freq_input_hz("7,088 kHz"), Ok(7_088_000.0));
+        assert_eq!(parse_freq_input_hz("3,581,000 Hz"), Ok(3_581_000.0));
+
+        // Bare number heuristics (<1500 -> MHz, <1.5e6 -> kHz, else Hz)
+        assert_eq!(parse_freq_input_hz("14.115"), Ok(14_115_000.0));
+        assert_eq!(parse_freq_input_hz("7088"), Ok(7_088_000.0));
+        assert_eq!(parse_freq_input_hz("14115000"), Ok(14_115_000.0));
+
+        // Invalid / empty / out-of-range
+        for bad in ["", "   ", "notafreq", "0", "-7.088", "NaN", "50kHz", "2000MHz"] {
+            assert!(parse_freq_input_hz(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+}

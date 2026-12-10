@@ -317,33 +317,43 @@ fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, 
 
 /// Streaming Kaiser-windowed sinc resampler for non-48 kHz devices (e.g. 44.1 kHz <-> 48 kHz).
 pub struct SincResampler {
+    fs_in: u64,
+    fs_out: u64,
     ratio_in_per_out: f64,
     cutoff: f64,
     half_taps: usize,
     beta: f64,
     inv_i0_beta: f64,
     hist: Vec<f64>,
-    pos: f64,
+    /// Exact rational input position: `hist_idx + phase_num / fs_out`, preventing float phase drift
+    /// across chunk drains and long sessions.
+    hist_idx: usize,
+    phase_num: u64,
 }
 
 impl SincResampler {
     pub fn new(fs_in: u32, fs_out: u32) -> Self {
-        let ratio = (fs_in as f64) / (fs_out as f64);
+        let fs_in_u = (fs_in.max(1)) as u64;
+        let fs_out_u = (fs_out.max(1)) as u64;
+        let ratio = (fs_in_u as f64) / (fs_out_u as f64);
         let cutoff = if ratio > 1.0 { 0.92 / ratio } else { 0.92 };
         let beta = 6.5;
         Self {
+            fs_in: fs_in_u,
+            fs_out: fs_out_u,
             ratio_in_per_out: ratio,
             cutoff,
             half_taps: 16,
             beta,
             inv_i0_beta: 1.0 / bessel_i0(beta),
             hist: Vec::new(),
-            pos: 0.0,
+            hist_idx: 0,
+            phase_num: 0,
         }
     }
 
     pub fn process(&mut self, input: &[f64]) -> Vec<f64> {
-        if (self.ratio_in_per_out - 1.0).abs() < 1e-9 {
+        if self.fs_in == self.fs_out {
             return input.to_vec();
         }
         if input.is_empty() {
@@ -355,14 +365,15 @@ impl SincResampler {
         if limit <= 0 {
             return Vec::new();
         }
-        let est_out = (((limit as f64) - self.pos) / self.ratio_in_per_out).max(0.0) as usize + 2;
+        let pos_f = (self.hist_idx as f64) + (self.phase_num as f64) / (self.fs_out as f64);
+        let est_out = (((limit as f64) - pos_f) / self.ratio_in_per_out).max(0.0) as usize + 2;
         let mut out = Vec::with_capacity(est_out);
-        while (self.pos as isize) < limit {
-            let center = self.pos.floor() as isize;
-            let frac = self.pos - (center as f64);
+        while (self.hist_idx as isize) < limit {
+            let center = self.hist_idx as isize;
+            let frac = (self.phase_num as f64) / (self.fs_out as f64);
             let mut acc = 0.0_f64;
             let mut wsum = 0.0_f64;
-            for k in -ht..=ht {
+            for k in -ht..=(ht + 1) {
                 let idx = center + k;
                 if idx >= 0 && (idx as usize) < self.hist.len() {
                     let x = (k as f64) - frac;
@@ -377,12 +388,14 @@ impl SincResampler {
                 }
             }
             out.push(if wsum.abs() > 1e-9 { acc / wsum } else { acc });
-            self.pos += self.ratio_in_per_out;
+            self.phase_num += self.fs_in;
+            self.hist_idx += (self.phase_num / self.fs_out) as usize;
+            self.phase_num %= self.fs_out;
         }
-        let consumed = (self.pos.floor() as isize - ht - 1).max(0) as usize;
+        let consumed = (self.hist_idx as isize - ht - 1).max(0) as usize;
         if consumed > 0 && consumed <= self.hist.len() {
             self.hist.drain(..consumed);
-            self.pos -= consumed as f64;
+            self.hist_idx -= consumed;
         }
         out
     }
@@ -1741,5 +1754,105 @@ impl L2RigBackend for SoundcardRigBackend {
             .fold(0.0_f64, |acc, v| acc.max(v));
         let rm = lv.1.iter().sum::<f64>() / (lv.1.len() as f64);
         Some((pk, rm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    fn sine_wave(fs: u32, freq_hz: f64, n_samples: usize) -> Vec<f64> {
+        (0..n_samples)
+            .map(|i| (TAU * freq_hz * (i as f64) / (fs as f64)).sin())
+            .collect()
+    }
+
+    fn measure_tone_hz(samples: &[f64], fs: u32) -> f64 {
+        // Rising zero-crossing count over interior steady-state region
+        let skip = samples.len() / 5;
+        let slice = &samples[skip..samples.len() - skip];
+        let mut crossings = Vec::new();
+        for i in 1..slice.len() {
+            if slice[i - 1] <= 0.0 && slice[i] > 0.0 {
+                let frac = -slice[i - 1] / (slice[i] - slice[i - 1]);
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 10, "too few zero crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        let cycles = (crossings.len() - 1) as f64;
+        (cycles / span) * (fs as f64)
+    }
+
+    fn steady_rms(samples: &[f64]) -> f64 {
+        let skip = samples.len() / 5;
+        let slice = &samples[skip..samples.len() - skip];
+        let mean_sq = slice.iter().map(|&x| x * x).sum::<f64>() / (slice.len() as f64);
+        mean_sq.sqrt()
+    }
+
+    #[test]
+    fn sinc_resampler_identity_empty_upsample_downsample_and_streaming() {
+        // 1. Identity (48k -> 48k) returns exact input
+        let mut id = SincResampler::new(48_000, 48_000);
+        let inp = vec![0.1, -0.25, 0.5, -0.75];
+        assert_eq!(id.process(&inp), inp);
+        assert!(id.process(&[]).is_empty());
+
+        // 2. Upsample 44.1 kHz -> 48 kHz preserves 1 kHz sine tone frequency and RMS
+        let tone_44k = sine_wave(44_100, 1000.0, 4410); // 100 ms
+        let mut up = SincResampler::new(44_100, 48_000);
+        assert!(up.process(&[]).is_empty());
+        let out_up = up.process(&tone_44k);
+        assert!(
+            (out_up.len() as isize - 4800).abs() < 40,
+            "unexpected upsampled length: {}",
+            out_up.len()
+        );
+        let freq_up = measure_tone_hz(&out_up, 48_000);
+        assert!(
+            (freq_up - 1000.0).abs() < 2.0,
+            "upsampled tone freq {freq_up:.2} Hz != 1000 Hz"
+        );
+        let rms_up = steady_rms(&out_up);
+        assert!(
+            (rms_up - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "upsampled RMS {rms_up:.4} drifted from 1/sqrt(2)"
+        );
+
+        // 3. Streaming chunk-by-chunk matches single-shot bit-for-bit
+        let mut up_stream = SincResampler::new(44_100, 48_000);
+        let mut out_stream = Vec::new();
+        for chunk in tone_44k.chunks(257) {
+            out_stream.extend(up_stream.process(chunk));
+        }
+        assert_eq!(out_stream.len(), out_up.len());
+        let max_diff = out_stream
+            .iter()
+            .zip(&out_up)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-12, "streaming diverged from single-shot by {max_diff}");
+
+        // 4. Downsample 96 kHz -> 48 kHz preserves 1.5 kHz sine tone frequency and RMS
+        let tone_96k = sine_wave(96_000, 1500.0, 9600); // 100 ms
+        let mut down = SincResampler::new(96_000, 48_000);
+        let out_down = down.process(&tone_96k);
+        assert!(
+            (out_down.len() as isize - 4800).abs() < 40,
+            "unexpected downsampled length: {}",
+            out_down.len()
+        );
+        let freq_down = measure_tone_hz(&out_down, 48_000);
+        assert!(
+            (freq_down - 1500.0).abs() < 2.0,
+            "downsampled tone freq {freq_down:.2} Hz != 1500 Hz"
+        );
+        let rms_down = steady_rms(&out_down);
+        assert!(
+            (rms_down - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "downsampled RMS {rms_down:.4} drifted from 1/sqrt(2)"
+        );
     }
 }

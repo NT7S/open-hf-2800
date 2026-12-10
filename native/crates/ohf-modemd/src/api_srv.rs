@@ -269,6 +269,56 @@ impl ApiInner {
                 req_opt_bool!($key).unwrap_or($default)
             };
         }
+        // Strict numeric fields: missing/null -> default/None, valid JSON number in range accepted,
+        // anything else (strings, booleans, arrays, objects, out-of-range integers) is an error
+        // rather than silently falling back to a default or clearing state (e.g. SET_FREQ).
+        macro_rules! req_opt_u64 {
+            ($key:literal) => {
+                match parse_opt_u64(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_u64 {
+            ($key:literal, $default:expr) => {
+                req_opt_u64!($key).unwrap_or($default)
+            };
+        }
+        macro_rules! req_opt_u16 {
+            ($key:literal) => {
+                match parse_opt_u16(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_opt_u8 {
+            ($key:literal) => {
+                match parse_opt_u8(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_u8 {
+            ($key:literal, $default:expr) => {
+                req_opt_u8!($key).unwrap_or($default)
+            };
+        }
+        macro_rules! req_opt_f64 {
+            ($key:literal) => {
+                match parse_opt_f64(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_f64 {
+            ($key:literal, $default:expr) => {
+                req_opt_f64!($key).unwrap_or($default)
+            };
+        }
 
         match cmd.as_str() {
             "STATUS" => {
@@ -288,7 +338,7 @@ impl ApiInner {
                     .get("gear")
                     .and_then(JsonValue::as_str)
                     .and_then(GearId::from_str_id);
-                let carrier_hz = req.get("carrier_hz").and_then(JsonValue::as_f64);
+                let carrier_hz = req_opt_f64!("carrier_hz");
                 match self.engine.connect(peer, gear, carrier_hz) {
                     Ok(()) => json!({"ok": true, "cmd": cmd}),
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
@@ -310,17 +360,11 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "cw_id_enabled": applied})
             }
             "STREAM_OPEN" => {
-                let stream_id = req
-                    .get("stream_id")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(1) as u8;
+                let stream_id = req_u8!("stream_id", 1);
                 let name = req.get("name").and_then(JsonValue::as_str).unwrap_or("");
                 let compressible = req_bool!("compressible", true);
                 let urgent = req_bool!("urgent", false);
-                let resume_offset = req
-                    .get("resume_offset")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0);
+                let resume_offset = req_u64!("resume_offset", 0);
                 self.engine
                     .open_stream(stream_id, name, compressible, urgent, resume_offset);
                 json!({"ok": true, "cmd": cmd})
@@ -333,10 +377,7 @@ impl ApiInner {
                     Ok(v) => v,
                     Err(e) => return json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
                 };
-                let stream_id = req
-                    .get("stream_id")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(1) as u8;
+                let stream_id = req_u8!("stream_id", 1);
                 let fin = req_bool!("fin", false);
                 let urgent = req_opt_bool!("urgent");
                 let compressible = req_opt_bool!("compressible");
@@ -349,14 +390,8 @@ impl ApiInner {
                 }
             }
             "STREAM_RESUME" => {
-                let stream_id = req
-                    .get("stream_id")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(1) as u8;
-                let rx_offset = req
-                    .get("rx_offset")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0);
+                let stream_id = req_u8!("stream_id", 1);
+                let rx_offset = req_u64!("rx_offset", 0);
                 self.engine.request_stream_resume(stream_id, rx_offset);
                 json!({"ok": true, "cmd": cmd})
             }
@@ -373,21 +408,12 @@ impl ApiInner {
                     .get("gear")
                     .and_then(JsonValue::as_str)
                     .and_then(GearId::from_str_id);
-                let stream_id = req
-                    .get("stream_id")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0) as u8;
-                let seq = req
-                    .get("seq")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as u16);
-                let rv = req.get("rv").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
+                let stream_id = req_u8!("stream_id", 0);
+                let seq = req_opt_u16!("seq");
+                let rv = req_u8!("rv", 0);
                 let ack_req = req_bool!("ack_req", false);
-                let carrier_hz = req.get("carrier_hz").and_then(JsonValue::as_f64);
-                let backoff_ms = req
-                    .get("backoff_ms")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(0.0);
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                let backoff_ms = req_f64!("backoff_ms", 0.0);
                 match self.engine.send_datagram(
                     dst, &raw, gear, stream_id, seq, rv, ack_req, carrier_hz, backoff_ms,
                 ) {
@@ -411,18 +437,25 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "tx_hold": hold})
             }
             "TX_CANCEL" => {
-                let seq = req
-                    .get("seq")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as u16);
+                let seq = req_opt_u16!("seq");
                 let kind = req.get("kind").and_then(JsonValue::as_str);
                 let n = self.engine.cancel_pending_tx(seq, kind);
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "cancelled": n})
             }
             "SET_BUSY_SETTINGS" => {
-                let sens = req.get("sensitivity").and_then(JsonValue::as_str);
-                let extra = req.get("extra_offset_db").and_then(JsonValue::as_f64);
+                let sens = match req.get("sensitivity") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'sensitivity' must be a string, got {other}")
+                        });
+                    }
+                };
+                let extra = req_opt_f64!("extra_offset_db");
                 let res = self.engine.set_busy_settings(sens, extra, "api");
                 let (cur_preset, cur_offset) = self.engine.busy_settings();
                 self.broadcast_status(None);
@@ -442,7 +475,7 @@ impl ApiInner {
                 JsonValue::Object(obj)
             }
             "SET_TX_EXPIRE" => {
-                let secs = req.get("tx_expire_sec").and_then(JsonValue::as_f64);
+                let secs = req_opt_f64!("tx_expire_sec");
                 let applied = self.engine.set_tx_expire(secs, "api");
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "tx_expire_sec": applied})
@@ -464,18 +497,15 @@ impl ApiInner {
                 JsonValue::Object(obj)
             }
             "GET_HEARD" => {
-                let max_age = req.get("max_age_sec").and_then(JsonValue::as_f64);
+                let max_age = req_opt_f64!("max_age_sec");
                 json!({"ok": true, "cmd": cmd, "heard": self.engine.get_heard(max_age)})
             }
             "BEACON_TX" => {
                 let grid = req.get("grid").and_then(JsonValue::as_str);
-                let pwr_dbm = req
-                    .get("pwr_dbm")
-                    .and_then(JsonValue::as_u64)
-                    .map(|v| v as u8);
-                let caps = req.get("caps").and_then(JsonValue::as_u64).map(|v| v as u8);
+                let pwr_dbm = req_opt_u8!("pwr_dbm");
+                let caps = req_opt_u8!("caps");
                 let narrow = req_opt_bool!("narrow");
-                let carrier_hz = req.get("carrier_hz").and_then(JsonValue::as_f64);
+                let carrier_hz = req_opt_f64!("carrier_hz");
                 let bseq = self
                     .engine
                     .send_beacon_now(grid, pwr_dbm, caps, narrow, carrier_hz);
@@ -483,20 +513,11 @@ impl ApiInner {
             }
             "BEACON_CONFIG" => {
                 let grid = req.get("grid").and_then(JsonValue::as_str).unwrap_or("");
-                let pwr_dbm = req
-                    .get("pwr_dbm")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(37) as u8;
-                let interval_sec = req
-                    .get("interval_sec")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(0.0);
-                let caps = req.get("caps").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
+                let pwr_dbm = req_u8!("pwr_dbm", 37);
+                let interval_sec = req_f64!("interval_sec", 0.0);
+                let caps = req_u8!("caps", 0);
                 let narrow = req_bool!("narrow", true);
-                let carrier_hz = req
-                    .get("carrier_hz")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(1500.0);
+                let carrier_hz = req_f64!("carrier_hz", 1500.0);
                 let cfg = self.engine.configure_beacon(
                     grid,
                     pwr_dbm,
@@ -521,9 +542,20 @@ impl ApiInner {
                 })
             }
             "SET_FREQ" | "QSY" => {
-                let raw_hz = req.get("freq_hz").and_then(JsonValue::as_f64);
-                let raw_mhz = req.get("freq_mhz").and_then(JsonValue::as_f64);
-                let raw_txt = req.get("freq").and_then(JsonValue::as_str);
+                let raw_hz = req_opt_f64!("freq_hz");
+                let raw_mhz = req_opt_f64!("freq_mhz");
+                let raw_txt = match req.get("freq") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.clone()),
+                    Some(JsonValue::Number(n)) => Some(n.to_string()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'freq' must be a frequency string or number, got {other}")
+                        });
+                    }
+                };
                 if cmd == "SET_FREQ" && raw_hz.is_none() && raw_mhz.is_none() && raw_txt.is_none() {
                     self.engine.backend().set_manual_freq_hz(None);
                     let st = self.engine.get_status();
@@ -535,7 +567,7 @@ impl ApiInner {
                     hz
                 } else if let Some(mhz) = raw_mhz {
                     mhz * 1e6
-                } else if let Some(txt) = raw_txt {
+                } else if let Some(ref txt) = raw_txt {
                     match parse_freq_input_hz(txt) {
                         Ok(hz) => hz,
                         Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
@@ -579,10 +611,10 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "ports": ports})
             }
             "SET_WATERFALL_FPS" => {
-                let fps = req.get("fps").and_then(JsonValue::as_u64).unwrap_or(60) as u16;
+                let fps = req_u64!("fps", 60).clamp(15, 240) as u16;
                 let applied = match &self.telemetry {
                     Some(t) => t.set_fps(fps),
-                    None => fps.clamp(15, 240),
+                    None => fps,
                 };
                 json!({"ok": true, "cmd": cmd, "fps": applied})
             }
@@ -596,11 +628,7 @@ impl ApiInner {
                 if self.engine.backend().is_tx_active() {
                     return json!({"ok": false, "cmd": cmd, "error": "Transmitter is already active"});
                 }
-                let dur_ms = req
-                    .get("duration_ms")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(500)
-                    .clamp(100, 1000) as u16;
+                let dur_ms = req_u64!("duration_ms", 500).clamp(100, 1000) as u16;
                 let ok = self.engine.backend().test_ptt(dur_ms);
                 if ok {
                     json!({"ok": true, "cmd": cmd, "duration_ms": dur_ms})
@@ -614,7 +642,7 @@ impl ApiInner {
                 }
             }
             "SET_TX_GAIN" => {
-                let Some(gain) = req.get("gain").and_then(JsonValue::as_f64) else {
+                let Some(gain) = req_opt_f64!("gain") else {
                     return json!({"ok": false, "cmd": cmd, "error": "SET_TX_GAIN requires 'gain'"});
                 };
                 let applied = self.engine.set_tx_gain(gain);
@@ -637,8 +665,8 @@ impl ApiInner {
                     self.broadcast_status(None);
                     return json!({"ok": true, "cmd": cmd, "mode": "stop"});
                 }
-                let dur = req.get("duration_sec").and_then(JsonValue::as_f64);
-                let gain = req.get("gain").and_then(JsonValue::as_f64);
+                let dur = req_opt_f64!("duration_sec");
+                let gain = req_opt_f64!("gain");
                 match self.engine.start_calibrate_tx(&mode, dur, gain) {
                     Ok(info) => {
                         *self.cal_owner_id.lock().unwrap() = Some(client_id);
@@ -671,6 +699,54 @@ pub fn parse_opt_bool(req: &JsonValue, key: &str) -> Result<Option<bool>, String
         Some(JsonValue::Number(n)) if n.as_u64() == Some(0) => Ok(Some(false)),
         Some(JsonValue::Number(n)) if n.as_u64() == Some(1) => Ok(Some(true)),
         Some(other) => Err(format!("'{key}' must be a boolean (true/false), got {other}")),
+    }
+}
+
+/// Strict unsigned integer request field: `Ok(None)` if missing or null, `Ok(Some(_))` for a non-negative JSON
+/// integer, otherwise an error message naming the field.
+pub fn parse_opt_u64(req: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(n)) => match n.as_u64() {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!("'{key}' must be a non-negative integer, got {n}")),
+        },
+        Some(other) => Err(format!(
+            "'{key}' must be a non-negative integer, got {other}"
+        )),
+    }
+}
+
+/// Strict `u16` request field (`0..=65535`).
+pub fn parse_opt_u16(req: &JsonValue, key: &str) -> Result<Option<u16>, String> {
+    match parse_opt_u64(req, key)? {
+        None => Ok(None),
+        Some(v) => u16::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("'{key}' out of range (0..=65535), got {v}")),
+    }
+}
+
+/// Strict `u8` request field (`0..=255`).
+pub fn parse_opt_u8(req: &JsonValue, key: &str) -> Result<Option<u8>, String> {
+    match parse_opt_u64(req, key)? {
+        None => Ok(None),
+        Some(v) => u8::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("'{key}' out of range (0..=255), got {v}")),
+    }
+}
+
+/// Strict finite floating-point request field: `Ok(None)` if missing or null, `Ok(Some(_))` for any finite JSON
+/// number, otherwise an error message naming the field.
+pub fn parse_opt_f64(req: &JsonValue, key: &str) -> Result<Option<f64>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(format!("'{key}' must be a finite number, got {n}")),
+        },
+        Some(other) => Err(format!("'{key}' must be a number, got {other}")),
     }
 }
 
@@ -1050,5 +1126,159 @@ impl L2ApiServer {
 impl Drop for L2ApiServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_l2::{EngineConfig, SimChannelHub};
+
+    fn make_test_api(unattended: bool) -> (ApiInner, Arc<OpenHFLinkEngine>) {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("N0UNIT");
+        let mut cfg = EngineConfig::new("N0UNIT");
+        cfg.unattended = unattended;
+        let engine = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
+        let api = ApiInner {
+            engine: Arc::clone(&engine),
+            telemetry: None,
+            on_shutdown: None,
+            file_receiver: None,
+            running: AtomicBool::new(false),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now())),
+            busy_watch: Mutex::new((None, Instant::now())),
+        };
+        (api, engine)
+    }
+
+    #[test]
+    fn parse_opt_bool_accepts_bool_and_01_and_rejects_other() {
+        assert_eq!(parse_opt_bool(&json!({}), "enabled"), Ok(None));
+        assert_eq!(parse_opt_bool(&json!({"enabled": null}), "enabled"), Ok(None));
+        assert_eq!(parse_opt_bool(&json!({"enabled": true}), "enabled"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": false}), "enabled"), Ok(Some(false)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": 1}), "enabled"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": 0}), "enabled"), Ok(Some(false)));
+        for bad in [json!("false"), json!("true"), json!(2), json!(-1), json!(0.0), json!([]), json!({})] {
+            let err = parse_opt_bool(&json!({"enabled": bad}), "enabled").unwrap_err();
+            assert!(err.contains("'enabled'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_opt_numeric_helpers_enforce_types_and_ranges() {
+        // u64
+        assert_eq!(parse_opt_u64(&json!({}), "n"), Ok(None));
+        assert_eq!(parse_opt_u64(&json!({"n": null}), "n"), Ok(None));
+        assert_eq!(parse_opt_u64(&json!({"n": 0}), "n"), Ok(Some(0)));
+        assert_eq!(parse_opt_u64(&json!({"n": 123_456}), "n"), Ok(Some(123_456)));
+        for bad in [json!(-1), json!(1.5), json!(1.0), json!("5"), json!(true), json!([]), json!({})] {
+            assert!(parse_opt_u64(&json!({"n": bad}), "n").is_err(), "u64 should reject {bad}");
+        }
+
+        // u16
+        assert_eq!(parse_opt_u16(&json!({"seq": 65535}), "seq"), Ok(Some(65535)));
+        let err = parse_opt_u16(&json!({"seq": 65536}), "seq").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+
+        // u8
+        assert_eq!(parse_opt_u8(&json!({"id": 255}), "id"), Ok(Some(255)));
+        let err = parse_opt_u8(&json!({"id": 256}), "id").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+
+        // f64
+        assert_eq!(parse_opt_f64(&json!({}), "x"), Ok(None));
+        assert_eq!(parse_opt_f64(&json!({"x": null}), "x"), Ok(None));
+        assert_eq!(parse_opt_f64(&json!({"x": -3.5}), "x"), Ok(Some(-3.5)));
+        assert_eq!(parse_opt_f64(&json!({"x": 42}), "x"), Ok(Some(42.0)));
+        for bad in [json!("1.5"), json!(true), json!(false), json!([]), json!({})] {
+            assert!(parse_opt_f64(&json!({"x": bad}), "x").is_err(), "f64 should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn handle_cmd_rejects_non_numeric_fields_and_preserves_state() {
+        let (api, engine) = make_test_api(false);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        // Set a valid manual dial frequency first
+        let r = call(json!({"cmd": "SET_FREQ", "freq_hz": 14_115_000.0}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(engine.get_status().dial_freq_hz, Some(14_115_000.0));
+
+        // Wrong-typed freq_hz / freq_mhz / freq must error and NOT clear dial_freq_hz
+        for bad_req in [
+            json!({"cmd": "SET_FREQ", "freq_hz": "bad"}),
+            json!({"cmd": "SET_FREQ", "freq_hz": true}),
+            json!({"cmd": "SET_FREQ", "freq_mhz": "14.115"}),
+            json!({"cmd": "SET_FREQ", "freq": []}),
+            json!({"cmd": "QSY", "freq_hz": "14115000"}),
+        ] {
+            let r = call(bad_req.clone());
+            assert_eq!(r["ok"], json!(false), "must reject {bad_req}: {r}");
+            assert_eq!(
+                engine.get_status().dial_freq_hz,
+                Some(14_115_000.0),
+                "bad SET_FREQ must preserve existing dial freq"
+            );
+        }
+
+        // Numeric `freq` (matching Python `parse_freq_input_hz(str(raw_txt))`) still works
+        let r = call(json!({"cmd": "SET_FREQ", "freq": 7_088_000}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(engine.get_status().dial_freq_hz, Some(7_088_000.0));
+
+        // Explicit clear (no freq fields) still clears manual dial frequency
+        let r = call(json!({"cmd": "SET_FREQ"}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["source"], json!("cleared"), "{r}");
+
+        // Reject wrong types and out-of-range ints across all numeric commands
+        let bad_cmds = [
+            (json!({"cmd": "CONNECT", "peer": "W1AW", "carrier_hz": "1500"}), "'carrier_hz'"),
+            (json!({"cmd": "STREAM_OPEN", "stream_id": "1"}), "'stream_id'"),
+            (json!({"cmd": "STREAM_OPEN", "stream_id": 300}), "'stream_id'"),
+            (json!({"cmd": "STREAM_OPEN", "resume_offset": -5}), "'resume_offset'"),
+            (json!({"cmd": "STREAM_DATA", "data_b64": "QQ==", "stream_id": true}), "'stream_id'"),
+            (json!({"cmd": "STREAM_RESUME", "stream_id": 999}), "'stream_id'"),
+            (json!({"cmd": "STREAM_RESUME", "rx_offset": "0"}), "'rx_offset'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "seq": 70_000}), "'seq'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "rv": 256}), "'rv'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "backoff_ms": "10"}), "'backoff_ms'"),
+            (json!({"cmd": "TX_CANCEL", "seq": "12"}), "'seq'"),
+            (json!({"cmd": "SET_BUSY_SETTINGS", "extra_offset_db": "2.0"}), "'extra_offset_db'"),
+            (json!({"cmd": "SET_BUSY_SETTINGS", "sensitivity": 123}), "'sensitivity'"),
+            (json!({"cmd": "SET_TX_EXPIRE", "tx_expire_sec": "30"}), "'tx_expire_sec'"),
+            (json!({"cmd": "GET_HEARD", "max_age_sec": "60"}), "'max_age_sec'"),
+            (json!({"cmd": "BEACON_TX", "pwr_dbm": 300}), "'pwr_dbm'"),
+            (json!({"cmd": "BEACON_TX", "caps": "1"}), "'caps'"),
+            (json!({"cmd": "BEACON_CONFIG", "interval_sec": "300"}), "'interval_sec'"),
+            (json!({"cmd": "SET_WATERFALL_FPS", "fps": "60"}), "'fps'"),
+            (json!({"cmd": "SET_WATERFALL_FPS", "fps": -10}), "'fps'"),
+            (json!({"cmd": "PTT_TEST", "duration_ms": "500"}), "'duration_ms'"),
+            (json!({"cmd": "SET_TX_GAIN", "gain": "0.5"}), "'gain'"),
+            (json!({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "duration_sec": "5"}), "'duration_sec'"),
+            (json!({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "gain": true}), "'gain'"),
+        ];
+        for (req, expected_field) in bad_cmds {
+            let r = call(req.clone());
+            assert_eq!(r["ok"], json!(false), "expected error for {req}: {r}");
+            assert!(
+                r["error"].as_str().unwrap_or("").contains(expected_field),
+                "expected {expected_field} in error for {req}: {r}"
+            );
+        }
+
+        // Valid clamping still works for SET_WATERFALL_FPS and SET_TX_GAIN
+        let r = call(json!({"cmd": "SET_WATERFALL_FPS", "fps": 5}));
+        assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(15)));
+        let r = call(json!({"cmd": "SET_WATERFALL_FPS", "fps": 500}));
+        assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(240)));
+        let r = call(json!({"cmd": "SET_TX_GAIN", "gain": 0.42}));
+        assert_eq!((r["ok"].clone(), r["gain"].clone()), (json!(true), json!(0.42)));
     }
 }

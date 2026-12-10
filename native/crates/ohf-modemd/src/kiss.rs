@@ -243,3 +243,81 @@ impl Drop for KissTncServer {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kiss_encode_decode_roundtrip_with_escapes_and_port_cmd() {
+        let payload = vec![0x00, FEND, 0x41, FESC, TFEND, TFESC, FEND, FESC, 0xFF];
+        let wire = kiss_encode(&payload, 3, 2);
+        assert_eq!(wire.first().copied(), Some(FEND));
+        assert_eq!(wire.last().copied(), Some(FEND));
+        // Neither FEND nor raw unescaped FESC may appear unescaped inside the body
+        assert!(!wire[1..wire.len() - 1].contains(&FEND));
+
+        let mut buf = wire;
+        let frames = kiss_decode_stream(&mut buf);
+        assert_eq!(frames, vec![(3, 2, payload)]);
+        // Trailing closing FEND remains as potential next-frame delimiter
+        assert_eq!(buf, vec![FEND]);
+    }
+
+    #[test]
+    fn kiss_decode_stream_handles_split_chunks_and_fesc_at_boundaries() {
+        let p1 = vec![0x11, FEND, FESC, 0x22];
+        let p2 = vec![0x33, FESC, FEND, 0x44];
+        let mut wire = Vec::new();
+        // Leading noise before first FEND + repeated FENDs
+        wire.extend_from_slice(&[0xAA, 0xBB, FEND, FEND]);
+        wire.extend_from_slice(&kiss_encode(&p1, 0, KISS_CMD_DATA));
+        // KISS_CMD_RETURN (0xFF) frame
+        wire.extend_from_slice(&[FEND, KISS_CMD_RETURN, FEND]);
+        // Second frame with FESC split across byte-by-byte delivery
+        wire.extend_from_slice(&kiss_encode(&p2, 5, 1));
+        // Frame with dangling FESC right before closing FEND, plus unknown escape (FESC + 0x55 -> 0x55)
+        wire.extend_from_slice(&[FEND, 0x00, FESC, 0x55, FESC, FEND]);
+
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        for &byte in &wire {
+            buf.push(byte);
+            out.extend(kiss_decode_stream(&mut buf));
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                (0, KISS_CMD_DATA, p1),
+                (0, KISS_CMD_RETURN, Vec::new()),
+                (5, 1, p2),
+                (0, KISS_CMD_DATA, vec![0x55, FESC]),
+            ]
+        );
+    }
+
+    #[test]
+    fn kiss_decode_stream_drops_oversized_frames_and_bounds_incomplete_buffer() {
+        // Exact limit accepted
+        let exact = vec![0x42; MAX_KISS_FRAME_BYTES];
+        let mut buf = kiss_encode(&exact, 0, KISS_CMD_DATA);
+        let frames = kiss_decode_stream(&mut buf);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].2.len(), MAX_KISS_FRAME_BYTES);
+
+        // One byte over limit silently dropped
+        let over = vec![0x42; MAX_KISS_FRAME_BYTES + 1];
+        let mut buf = kiss_encode(&over, 0, KISS_CMD_DATA);
+        assert!(kiss_decode_stream(&mut buf).is_empty());
+
+        // Unterminated flood over 2 * MAX_KISS_FRAME_BYTES clears buffer so later valid frames still decode
+        let mut flood = vec![FEND, 0x00];
+        flood.resize(MAX_KISS_FRAME_BYTES * 2 + 16, 0x55);
+        assert!(kiss_decode_stream(&mut flood).is_empty());
+        assert!(flood.is_empty(), "oversized incomplete buffer must be cleared");
+
+        flood.extend_from_slice(&kiss_encode(b"OK", 1, KISS_CMD_DATA));
+        assert_eq!(kiss_decode_stream(&mut flood), vec![(1, KISS_CMD_DATA, b"OK".to_vec())]);
+    }
+}

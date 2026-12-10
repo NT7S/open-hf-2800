@@ -592,3 +592,128 @@ impl Drop for WinlinkTncShim {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_l2::{EngineConfig, SimChannelHub};
+
+    fn make_winlink_fixture(narrow_only: bool) -> (Arc<OpenHFLinkEngine>, Arc<Mutex<WinlinkState>>) {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.narrow_only = narrow_only;
+        let engine = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
+        let state = Arc::new(Mutex::new(WinlinkState {
+            bw_mode: if narrow_only { 500 } else { 2750 },
+            listen_enabled: true,
+            compression_enabled: true,
+            last_buffer_sent: None,
+            last_busy: false,
+            last_state: engine.link_state().as_str().to_owned(),
+            last_snr_sent: None,
+            last_bps_sent: None,
+            pending_ping_seqs: HashSet::new(),
+            ctrl_clients: Vec::new(),
+            data_clients: Vec::new(),
+        }));
+        (engine, state)
+    }
+
+    #[test]
+    fn winlink_exec_cmd_parses_all_commands_and_edge_cases() {
+        let (eng, st) = make_winlink_fixture(false);
+
+        // Blank / whitespace returns empty response
+        assert_eq!(WinlinkTncShim::exec_cmd("   ", &eng, &st).0, "");
+
+        // Identity / version / registered
+        assert_eq!(
+            WinlinkTncShim::exec_cmd("version", &eng, &st).0,
+            "VERSION VARA HF 4.8.0 (open-hf-2800)"
+        );
+        assert_eq!(
+            WinlinkTncShim::exec_cmd("REGISTERED", &eng, &st).0,
+            "REGISTERED NT7S"
+        );
+
+        // MYCALL valid, multiple, missing, invalid
+        assert_eq!(WinlinkTncShim::exec_cmd("MYCALL", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("MYCALL !!!", &eng, &st).0, "WRONG");
+        assert_eq!(
+            WinlinkTncShim::exec_cmd("MYCALL NT7S-10 NT7S", &eng, &st).0,
+            "OK"
+        );
+        assert_eq!(
+            WinlinkTncShim::exec_cmd("REGISTERED", &eng, &st).0,
+            "REGISTERED NT7S-10"
+        );
+
+        // LISTEN ON / OFF / CQ
+        assert_eq!(WinlinkTncShim::exec_cmd("LISTEN OFF", &eng, &st).0, "OK");
+        assert!(!st.lock().unwrap().listen_enabled);
+        assert_eq!(WinlinkTncShim::exec_cmd("LISTEN CQ", &eng, &st).0, "OK");
+        assert!(st.lock().unwrap().listen_enabled);
+        assert!(eng.get_status().monitor_dgrams);
+
+        // COMPRESSION OFF / FILES
+        assert_eq!(WinlinkTncShim::exec_cmd("COMPRESSION OFF", &eng, &st).0, "OK");
+        assert!(!st.lock().unwrap().compression_enabled);
+        assert_eq!(WinlinkTncShim::exec_cmd("COMPRESSION FILES", &eng, &st).0, "OK");
+        assert!(st.lock().unwrap().compression_enabled);
+
+        // SN / BITRATE / STATUS
+        assert_eq!(WinlinkTncShim::exec_cmd("SN", &eng, &st).0, "OK");
+        assert!(WinlinkTncShim::exec_cmd("BITRATE", &eng, &st).0.starts_with("BITRATE "));
+        let status_line = WinlinkTncShim::exec_cmd("STATUS", &eng, &st).0;
+        assert!(status_line.starts_with("STATUS IDLE GEAR="), "{status_line}");
+        assert!(status_line.contains("BUFFER=0"), "{status_line}");
+
+        // PING missing / 1-arg / 2-arg
+        assert_eq!(WinlinkTncShim::exec_cmd("PING", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("PING W1AW", &eng, &st).0, "OK");
+        assert_eq!(WinlinkTncShim::exec_cmd("PING NT7S W1AW-10", &eng, &st).0, "OK");
+        assert_eq!(st.lock().unwrap().pending_ping_seqs.len(), 2);
+
+        // Bandwidth switches when unlocked
+        assert_eq!(WinlinkTncShim::exec_cmd("BW500", &eng, &st).0, "OK");
+        assert_eq!(st.lock().unwrap().bw_mode, 500);
+        assert!(eng.is_narrow_only());
+        assert_eq!(WinlinkTncShim::exec_cmd("BW2300", &eng, &st).0, "OK");
+        assert_eq!(st.lock().unwrap().bw_mode, 2300);
+        assert!(!eng.is_narrow_only());
+        assert_eq!(WinlinkTncShim::exec_cmd("BW2750", &eng, &st).0, "OK");
+        assert_eq!(st.lock().unwrap().bw_mode, 2750);
+
+        // No-op compatibility commands and unknown command
+        for noop in ["CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "TUNE", "CQFRAME"] {
+            assert_eq!(WinlinkTncShim::exec_cmd(noop, &eng, &st).0, "OK", "{noop}");
+        }
+        assert_eq!(WinlinkTncShim::exec_cmd("BOGUSCMD", &eng, &st).0, "WRONG");
+
+        // CONNECT missing / 1-arg / 2-arg + deferred post-actions for DISCONNECT/ABORT/ID
+        assert_eq!(WinlinkTncShim::exec_cmd("CONNECT", &eng, &st).0, "WRONG");
+        let (resp, post) = WinlinkTncShim::exec_cmd("CONNECT NT7S W1AW-10", &eng, &st);
+        assert_eq!(resp, "OK");
+        assert!(post.is_some());
+        let (resp, post) = WinlinkTncShim::exec_cmd("DISCONNECT", &eng, &st);
+        assert_eq!(resp, "OK");
+        assert!(post.is_some());
+        let (resp, post) = WinlinkTncShim::exec_cmd("ABORT", &eng, &st);
+        assert_eq!(resp, "OK");
+        assert!(post.is_some());
+        let (resp, post) = WinlinkTncShim::exec_cmd("ID", &eng, &st);
+        assert_eq!(resp, "OK");
+        assert!(post.is_some());
+    }
+
+    #[test]
+    fn winlink_bw_widen_rejected_when_narrow_locked() {
+        let (eng, st) = make_winlink_fixture(true);
+        assert_eq!(WinlinkTncShim::exec_cmd("BW2300", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("BW2750", &eng, &st).0, "WRONG");
+        assert_eq!(st.lock().unwrap().bw_mode, 500);
+        assert!(eng.is_narrow_only());
+        assert_eq!(WinlinkTncShim::exec_cmd("BW500", &eng, &st).0, "OK");
+    }
+}
