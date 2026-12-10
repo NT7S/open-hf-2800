@@ -139,7 +139,7 @@ def test_tx_hold_gates_scheduler_before_control_drain() -> None:
     import inspect
 
     src = inspect.getsource(OpenHFLinkEngine._run_tick)
-    assert src.index("if self.tx_hold:") < src.index("3. Drain immediate control frames")
+    assert src.index("if self.tx_hold") < src.index("3. Drain immediate control frames")
 
 
 def test_sounddevice_backend_abort_stops_playback_and_unkeys_immediately() -> None:

@@ -68,6 +68,9 @@ jobs:
       - name: Run RX real-time backpressure & preamble scanner tests (#35/#36)
         run: python modem/tests/test_rx_queue_backpressure.py
 
+      - name: Run beta.9 UX, CW ID & 160m-6m band tests (#34/#39)
+        run: python modem/tests/test_beta9_ux_and_bands.py
+
       - name: Run bench PHY, Wave 2 L2 reliability & Wave 3 L1 v2 tests
         run: |
           python bench/tests/test_bench.py

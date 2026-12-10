@@ -66,6 +66,20 @@ HF_AUTO_BEACON_SEGMENTS_HZ: tuple[tuple[float, float], ...] = (
     (28_200_000.0, 28_300_000.0), # 10m auto beacon subband (<= 100 W PEP)
 )
 
+# 47 CFR § 97.303(h) — US 60m discrete 2.8 kHz channels (edges = center +/- 1.4 kHz; no ACDS)
+US_60M_CHANNELS_HZ: tuple[tuple[float, float], ...] = (
+    (5_330_600.0, 5_333_400.0),   # Ch 1: center 5332.0 kHz (USB dial 5330.5 kHz)
+    (5_346_600.0, 5_349_400.0),   # Ch 2: center 5348.0 kHz (USB dial 5346.5 kHz)
+    (5_357_100.0, 5_359_900.0),   # Ch 3: center 5358.5 kHz (USB dial 5357.0 kHz)
+    (5_371_600.0, 5_374_400.0),   # Ch 4: center 5373.0 kHz (USB dial 5371.5 kHz)
+    (5_403_600.0, 5_406_400.0),   # Ch 5: center 5405.0 kHz (USB dial 5403.5 kHz)
+)
+
+# 47 CFR § 97.305(c) — US 6m CW-only segment (data/phone/image authorized 50.100–54.000 MHz)
+VHF_6M_CW_ONLY_SEGMENTS_HZ: tuple[tuple[float, float], ...] = (
+    (50_000_000.0, 50_100_000.0),
+)
+
 NARROW_GEARS: frozenset[str] = frozenset({"G0", "N1", "N2", "N3"})
 
 
@@ -93,9 +107,9 @@ def _overlaps_any(lo_hz: float, hi_hz: float, segments: tuple[tuple[float, float
 
 
 def in_acds_wide_subband(dial_hz: float, carrier_hz: float = 1500.0, gear_id: str = "G1") -> bool:
-    """True if full emission fits inside a 47 CFR § 97.221(b) wide ACDS subband (or >=50 MHz)."""
+    """True if full emission fits inside a 47 CFR § 97.221(b) wide ACDS subband (or >=50.1 MHz)."""
     lo, hi = rf_edges_hz(dial_hz, carrier_hz, gear_id)
-    if lo >= 50_000_000.0:
+    if lo >= 50_100_000.0:
         return True
     return _contained_in_any(lo, hi, ACDS_WIDE_HF_SEGMENTS_HZ)
 
@@ -105,17 +119,29 @@ def in_acds_narrow_subband(dial_hz: float, carrier_hz: float = 1500.0, gear_id: 
     if not is_narrow_gear(gear_id):
         return False
     lo, hi = rf_edges_hz(dial_hz, carrier_hz, gear_id)
-    if lo >= 50_000_000.0:
+    if lo >= 50_100_000.0:
         return True
     return _contained_in_any(lo, hi, HF_ACDS_NARROW_SEGMENTS_HZ)
 
 
 def in_auto_beacon_subband(dial_hz: float, carrier_hz: float = 1500.0, gear_id: str = "G0") -> bool:
-    """True if full emission fits inside 28.200–28.300 MHz (§ 97.203(d)) or >=50 MHz."""
+    """True if full emission fits inside 28.200–28.300 MHz (§ 97.203(d)) or >=50.1 MHz."""
     lo, hi = rf_edges_hz(dial_hz, carrier_hz, gear_id)
-    if lo >= 50_000_000.0:
+    if lo >= 50_100_000.0:
         return True
     return _contained_in_any(lo, hi, HF_AUTO_BEACON_SEGMENTS_HZ)
+
+
+def in_us_60m_channel(dial_hz: float, carrier_hz: float = 1500.0, gear_id: str = "G1") -> bool:
+    """True if full emission fits inside one of the five 2.8 kHz US 60m channels (§ 97.303(h))."""
+    lo, hi = rf_edges_hz(dial_hz, carrier_hz, gear_id)
+    return any(lo >= (seg_lo - 10.0) and hi <= (seg_hi + 10.0) for seg_lo, seg_hi in US_60M_CHANNELS_HZ)
+
+
+def in_6m_cw_only_segment(dial_hz: float, carrier_hz: float = 1500.0, gear_id: str = "G1") -> bool:
+    """True if emission overlaps the 50.000–50.100 MHz CW-only subband (§ 97.305(c))."""
+    lo, hi = rf_edges_hz(dial_hz, carrier_hz, gear_id)
+    return _overlaps_any(lo, hi, VHF_6M_CW_ONLY_SEGMENTS_HZ)
 
 
 def in_hf_data_no_phone_segment(dial_hz: float, carrier_hz: float = 1500.0, gear_id: str = "G1") -> bool:
@@ -200,6 +226,26 @@ def evaluate_tx_policy(
                 "US HF phone/image subband does not authorize RTTY/data emissions (§ 97.305(c))."
             ),
         )
+
+    # 2b. US 6m CW-only segment (50.000–50.100 MHz) & 60m channelized 2.8 kHz enforcement (§ 97.303(h))
+    if dial_hz is not None and dial_hz > 0:
+        if in_6m_cw_only_segment(dial_hz, carrier_hz, gear_id):
+            return TxPolicyDecision(
+                allowed=False,
+                reason=(
+                    f"Emission ({tx_kind}) blocked at {dial_hz / 1e6:.4f} MHz: "
+                    "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.320 MHz)."
+                ),
+            )
+        if 5_300_000.0 <= dial_hz <= 5_410_000.0 and not in_us_60m_channel(dial_hz, carrier_hz, gear_id):
+            return TxPolicyDecision(
+                allowed=False,
+                reason=(
+                    f"60m emission ({tx_kind}) blocked at {dial_hz / 1e6:.4f} MHz: "
+                    "must stay inside one of the five 2.8 kHz US 60m channels (§ 97.303(h); "
+                    "USB dial 5.3305, 5.3465, 5.3570, 5.3715, or 5.4035 MHz)."
+                ),
+            )
 
     # 3. Attended / local-control mode: no automatic-control subband lock beyond hard locks above
     if not unattended:

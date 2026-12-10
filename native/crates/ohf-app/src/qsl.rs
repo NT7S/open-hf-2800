@@ -1005,6 +1005,8 @@ mod tests {
             beacon_interval_sec: 0.0,
             id_count: 1,
             id_due_in_sec: 540.0,
+            cw_id_enabled: true,
+            cw_id_tx_count: 0,
             calibrating_tx: false,
             tx_gain: Some(0.5),
             rx_audio_drops: 0,

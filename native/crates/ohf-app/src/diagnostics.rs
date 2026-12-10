@@ -186,6 +186,7 @@ pub fn export_diagnostics_bundle_to(
             "tx_gain": state.config.tx_gain,
             "narrow_only": state.config.narrow_only,
             "narrow_slots_enabled": state.config.narrow_slots_enabled,
+            "cw_id_enabled": state.config.cw_id_enabled,
             "waterfall_fps": state.config.waterfall_fps,
             "winlink_enabled": state.config.winlink_enabled,
         },
