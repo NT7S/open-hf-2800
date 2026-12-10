@@ -497,8 +497,11 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 tx_timeout=args.tx_timeout,
                 save_failed_wavs=args.save_failed_wavs,
                 tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
+                openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"),
+                omp_threads=os.environ.get("OMP_NUM_THREADS"),
+                mkl_threads=os.environ.get("MKL_NUM_THREADS"),
             )
-            if isinstance(backend, SoundDeviceBackend):
+            if isinstance(backend, (SoundDeviceBackend, PipeWireCivBackend)):
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
 
         # 0.5-second live RX audio health check on startup (immediately catches silent/muted/clipping rigs!)
@@ -704,7 +707,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             + (f" | Winlink-TNC={args.host}:{tnc.bound_ctrl_port}/{tnc.bound_data_port}" if tnc else "")
             + (f" | KISS={args.host}:{kiss.bound_port}" if kiss else "")
             + (f" | Inbox={rx_dir}" if rx_dir else "")
-            + (f" | Log={logger.log_path}" if logger else ""),
+            + (f" | Log={logger.log_path}" if logger else "")
+            + f" | BLAS={os.environ.get('OPENBLAS_NUM_THREADS', '?')}",
             flush=True,
         )
 

@@ -119,6 +119,10 @@ pub fn seed_demo_state(st: &mut AppState) {
         id_due_in_sec: 482.0,
         calibrating_tx: false,
         tx_gain: Some(0.50),
+        rx_audio_drops: 0,
+        rx_queue_depth: 0,
+        rx_scans_shed: 0,
+        rx_scans_shed_recent: 0,
     });
 
     st.winlink_connected = true;

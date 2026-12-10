@@ -501,11 +501,11 @@ class BenchModem:
             resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
             sig_pwrs.append(float(np.sum(hk.real ** 2 + hk.imag ** 2)))
 
-        est_noise_var = max(float(np.median(resid_pwrs)), 1e-7)
-        est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-7)
+        est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-18)
+        est_noise_var = max(float(np.median(resid_pwrs)), est_sig_pwr * 1e-6, 1e-18)
         est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
 
-        tap_prior = max(est_sig_pwr / float(n_taps), 1e-6)
+        tap_prior = max(est_sig_pwr / float(n_taps), 1e-18)
         reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
         pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
 

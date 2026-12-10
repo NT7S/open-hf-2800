@@ -1690,6 +1690,17 @@ class OpenHFLinkEngine:
         dial_hz = self.backend.get_dial_freq_hz()
         cat_status = getattr(self.backend, "cat_status", None)
         cat = cat_status() if cat_status is not None else {}
+        rx_health_fn = getattr(self.backend, "rx_health", None)
+        rx_health = (
+            rx_health_fn()
+            if callable(rx_health_fn)
+            else {
+                "rx_audio_drops": 0,
+                "rx_queue_depth": 0,
+                "rx_scans_shed": 0,
+                "rx_scans_shed_recent": 0,
+            }
+        )
         with self._lock:
             tx_q_bytes = sum(len(s.tx_buf) for s in self._streams.values()) + sum(
                 len(sf.raw_data) for sf in self._retry_subframes
@@ -1714,6 +1725,7 @@ class OpenHFLinkEngine:
                 "monitor_dgrams": self.monitor_dgrams,
                 "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
                 **cat,
+                **rx_health,
                 "rx_snr_db": round(self.last_rx_snr_db, 2) if self.last_rx_snr_db is not None else None,
                 "rx_evm_db": round(self.last_rx_evm_db, 2) if self.last_rx_evm_db is not None else None,
                 "tx_check": self.tx_quality.status(),

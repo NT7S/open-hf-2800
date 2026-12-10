@@ -249,6 +249,10 @@ class L2ApiServer:
             status.get("tx_hold"),
             status.get("calibrating_tx"),
             status.get("tx_gain"),
+            status.get("rx_audio_drops"),
+            status.get("rx_scans_shed"),
+            bool(status.get("rx_scans_shed_recent")),
+            (int(status.get("rx_queue_depth") or 0) >= 8),
             tuple((h.get("seq"), h.get("state"), h.get("utc")) for h in (status.get("tx_history") or [])[-3:]),
         )
 

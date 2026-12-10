@@ -305,6 +305,10 @@ winlink_enabled = true
             id_due_in_sec: 540.0,
             calibrating_tx: false,
             tx_gain: Some(0.5),
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -413,6 +417,10 @@ winlink_enabled = true
                 id_due_in_sec: 540.0,
                 calibrating_tx: false,
                 tx_gain: None,
+                rx_audio_drops: 0,
+                rx_queue_depth: 0,
+                rx_scans_shed: 0,
+                rx_scans_shed_recent: 0,
             }
         }
 
