@@ -26,8 +26,9 @@ pub use callsign::{
     CallsignAddress, CallsignError, StationIdTracker, ANYCAST_DESTINATIONS, CALLSIGN_MAX_CHARS,
 };
 pub use cbor::{
-    cbor_dumps, cbor_loads, compress_payload, decompress_payload, supported_comp_names, CodecError,
-    COMP_NONE, COMP_ZLIB, COMP_ZSTD,
+    cbor_dumps, cbor_loads, compress_payload, decompress_payload, decompress_payload_bounded,
+    supported_comp_names, CodecError, COMP_NONE, COMP_ZLIB, COMP_ZSTD,
+    MAX_DECOMPRESSED_PAYLOAD_BYTES,
 };
 pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,

@@ -134,6 +134,7 @@ class PendingControl:
     gear_id: str
     carrier_hz: float = USB_CARRIER_HZ
     session_bound: bool = False
+    is_interrogation_reply: bool = False
     held_since: float | None = None
     ctx_dial_hz: float | None = None
     ctx_ignore_busy: bool = False
@@ -218,6 +219,11 @@ ID_DROP_RETRY_SEC = 15.0
 DISCONNECT_MAX_HOLD_SEC = 30.0
 # Dial moves of at least this much make the busy detector relearn its adaptive noise baselines.
 BUSY_RELEARN_QSY_HZ = 100.0
+# Passive Heard List and per-stream out-of-order RX bounds (shared with Rust `engine.rs`).
+MAX_HEARD_STATIONS = 256
+HEARD_TTL_SEC = 86_400.0
+MAX_RX_OOO_BYTES_PER_STREAM = 1_048_576
+_VALID_GEAR_IDS = frozenset({"G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"})
 
 
 _BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
@@ -1285,7 +1291,15 @@ class OpenHFLinkEngine:
     def _control_kind(frame: L2Frame) -> str:
         return f"CTRL/{frame.ftype.name}"
 
-    def _queue_control_tx(self, frame: L2Frame, gear_id: str, carrier_hz: float, *, session_bound: bool = False) -> None:
+    def _queue_control_tx(
+        self,
+        frame: L2Frame,
+        gear_id: str,
+        carrier_hz: float,
+        *,
+        session_bound: bool = False,
+        is_interrogation_reply: bool = False,
+    ) -> None:
         with self._lock:
             ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
             self._pending_control_tx.append(
@@ -1294,6 +1308,7 @@ class OpenHFLinkEngine:
                     gear_id=gear_id,
                     carrier_hz=float(carrier_hz),
                     session_bound=session_bound,
+                    is_interrogation_reply=is_interrogation_reply,
                     ctx_dial_hz=ctx_dial,
                     ctx_ignore_busy=ctx_ignore,
                     ctx_narrow=ctx_narrow,
@@ -2090,12 +2105,13 @@ class OpenHFLinkEngine:
         carrier_hz: float = USB_CARRIER_HZ,
         stream_id: int | None = None,
         pre_tx_gate: Callable[[], bool] | None = None,
+        is_interrogation_reply: bool = False,
     ) -> bool:
         if not is_narrow_gear(gear_id):
             carrier_hz = USB_CARRIER_HZ
         lbl = label.upper()
         tx_kind = lbl.lower()
-        if lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
+        if is_interrogation_reply or lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
             is_reply = True
         elif lbl in ("DATA", "DATA_BURST", "DISCONNECT", "STREAM_RESUME"):
             is_reply = self.connect_originator == "remote"
@@ -2649,6 +2665,7 @@ class OpenHFLinkEngine:
                     label=frm.ftype.name,
                     carrier_hz=c_hz,
                     pre_tx_gate=_ctrl_gate,
+                    is_interrogation_reply=ctrl_item.is_interrogation_reply,
                 )
                 held_mid_encode = (
                     not sent_ctrl and not ctrl_held_or_gone and (self.tx_hold or self._stopping)
@@ -3202,7 +3219,13 @@ class OpenHFLinkEngine:
         self._trace(
             f"[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({reply_gear})"
         )
-        self._queue_control_tx(disc, reply_gear, reply_slot, session_bound=False)
+        self._queue_control_tx(
+            disc,
+            reply_gear,
+            reply_slot,
+            session_bound=False,
+            is_interrogation_reply=True,
+        )
 
     def _deliver_stream_subframe_locked(
         self,
@@ -3258,7 +3281,10 @@ class OpenHFLinkEngine:
             off = st.rx_offset
         if off >= st.rx_offset and (raw_data or is_fin):  # empty frames without FIN are liveness probes
             if off not in st.rx_ooo or len(raw_data) > len(st.rx_ooo[off]):
-                st.rx_ooo[off] = raw_data
+                prev_len = len(st.rx_ooo.get(off, b""))
+                cur_total = sum(len(v) for v in st.rx_ooo.values())
+                if off == st.rx_offset or (cur_total - prev_len + len(raw_data)) <= MAX_RX_OOO_BYTES_PER_STREAM:
+                    st.rx_ooo[off] = raw_data
 
         delivered: list[tuple[int, int, bytes, bool]] = []
         # Deliver contiguous in-order chunks starting at st.rx_offset
@@ -3331,6 +3357,13 @@ class OpenHFLinkEngine:
                 last_dst=dst_str,
                 rx_count=(prev.rx_count + 1) if prev is not None else 1,
             )
+            cutoff_heard = now_mono - HEARD_TTL_SEC
+            stale_keys = [k for k, h in self._heard.items() if h.last_seen_mono < cutoff_heard]
+            for k in stale_keys:
+                del self._heard[k]
+            while len(self._heard) > MAX_HEARD_STATIONS:
+                oldest_key = min(self._heard.items(), key=lambda kv: kv[1].last_seen_mono)[0]
+                del self._heard[oldest_key]
 
         spot = {
             "ts_utc": now_utc,
@@ -4073,6 +4106,9 @@ class OpenHFLinkEngine:
             peer_snr = frame.meta.get("snr")
             peer_evm = frame.meta.get("evm")
             rec_gear = frame.meta.get("rec_gear")
+            if isinstance(rec_gear, str) and rec_gear and rec_gear.upper() not in _VALID_GEAR_IDS:
+                self._trace(f"[L2] Ignoring unparseable SACK rec_gear={rec_gear!r} from {frame.src.format()}")
+                rec_gear = None
             dgram_ack_evt: dict[str, Any] | None = None
             tx_check_gear: str | None = None
             with self._lock:

@@ -113,9 +113,11 @@ mod tests {
         .unwrap();
         std::fs::write(wav_dir.join("fail_001.wav"), b"RIFF0000WAVE").unwrap();
 
-        let mut cfg = ClientConfig::default();
-        cfg.callsign = "NT7S-1".into();
-        cfg.log_dir = log_dir.to_string_lossy().into_owned();
+        let cfg = ClientConfig {
+            callsign: "NT7S-1".into(),
+            log_dir: log_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let st = AppState::new(cfg, Some("test".into()));
         let mut dlogs = std::collections::VecDeque::new();
         dlogs.push_back("[ohf-daemon] ready".into());

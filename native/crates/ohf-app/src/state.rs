@@ -2646,6 +2646,24 @@ impl Default for TelemetryWakePacer {
     }
 }
 
+/// fix11: serializes live Setup saves + daemon commands, newest edit wins (rapid edits can't land out of order).
+static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
+/// a worker thread, never with the state mutex held).
+fn persist_settings_fields(
+    profile: Option<&str>,
+    fallback: &ClientConfig,
+    edit: &dyn Fn(&mut ClientConfig),
+) -> Result<PathBuf, std::io::Error> {
+    let path = ClientConfig::config_path_for(profile);
+    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
+    edit(&mut to_save);
+    to_save.save_profile(profile)
+}
+
 #[cfg(test)]
 mod wake_pacer_tests {
     use super::*;
@@ -2673,23 +2691,4 @@ mod wake_pacer_tests {
         assert!(!p.should_wake(t0 + Duration::from_millis(45), 60, true, false));
         assert!(p.should_wake(t0 + Duration::from_millis(95), 60, true, false));
     }
-}
-
-
-/// fix11: serializes live Setup saves + daemon commands, newest edit wins (rapid edits can't land out of order).
-static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
-static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
-static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
-/// a worker thread, never with the state mutex held).
-fn persist_settings_fields(
-    profile: Option<&str>,
-    fallback: &ClientConfig,
-    edit: &dyn Fn(&mut ClientConfig),
-) -> Result<PathBuf, std::io::Error> {
-    let path = ClientConfig::config_path_for(profile);
-    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
-    edit(&mut to_save);
-    to_save.save_profile(profile)
 }

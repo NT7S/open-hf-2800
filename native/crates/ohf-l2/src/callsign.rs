@@ -262,3 +262,47 @@ impl StationIdTracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn callsign_parse_talkgroups_anycast_and_6b_limits() {
+        let tg = CallsignAddress::parse("#pota").unwrap();
+        assert!(tg.broadcast);
+        assert_eq!(tg.format_call(), "#POTA");
+        assert_eq!(unpack_callsign_8b(&pack_callsign_8b(&tg)).unwrap(), tg);
+
+        let long_cs = CallsignAddress::parse("VP2E/W1AB/P-15").unwrap();
+        assert_eq!(long_cs.ssid, 15);
+        assert!(pack_callsign_6b(&long_cs).is_err());
+        assert_eq!(
+            unpack_callsign_8b(&pack_callsign_8b(&long_cs)).unwrap(),
+            long_cs
+        );
+
+        let short_cs = CallsignAddress::parse("NT7S-7").unwrap();
+        let p6 = pack_callsign_6b(&short_cs).unwrap();
+        assert_eq!(unpack_callsign_6b(&p6).unwrap(), short_cs);
+    }
+
+    #[test]
+    fn station_id_tracker_enforces_periodic_and_eot_rules() {
+        let mut tr = StationIdTracker::new("NT7S", 540.0).unwrap();
+        let t0 = Instant::now();
+        assert!(!tr.id_due_eot());
+        assert!(!tr.id_due_periodic(t0));
+
+        tr.record_tx(t0, false);
+        assert!(tr.id_due_eot());
+        assert!(!tr.id_due_periodic(t0 + Duration::from_secs(100)));
+        assert!(tr.id_due_periodic(t0 + Duration::from_secs(541)));
+
+        tr.record_id_sent(t0 + Duration::from_secs(541));
+        assert!(!tr.id_due_eot());
+        assert!(!tr.id_due_periodic(t0 + Duration::from_secs(1000)));
+        assert_eq!(tr.id_count, 1);
+    }
+}

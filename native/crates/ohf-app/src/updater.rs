@@ -62,8 +62,9 @@ pub enum UpdateCheckOutcome {
     UpdateAvailable(ReleaseInfo),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum UpdateState {
+    #[default]
     Idle,
     Checking,
     UpToDate {
@@ -82,12 +83,6 @@ pub enum UpdateState {
         version: String,
     },
     Error(String),
-}
-
-impl Default for UpdateState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

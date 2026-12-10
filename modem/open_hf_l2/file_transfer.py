@@ -20,6 +20,31 @@ from .frames import StreamID
 
 
 FILE_STREAM_ID = int(StreamID.FILE)
+MAX_FILE_META_BYTES = 16_384
+MAX_FILE_SIZE_BYTES = 16 * 1024 * 1024
+
+
+def _unique_dest_path(out_dir: Path, safe_name: str) -> Path:
+    """Return a non-colliding destination path inside `out_dir`, appending `_1`, `_2`, ... if needed."""
+    first = out_dir / safe_name
+    if not first.exists():
+        return first
+    p = Path(safe_name)
+    stem = p.stem
+    suffix = p.suffix
+    n = 1
+    while True:
+        candidate = out_dir / (f"{stem}_{n}{suffix}" if suffix else f"{stem}_{n}")
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def _append_part_bytes(part_path: Path, data: bytes | bytearray | memoryview) -> None:
+    if not data:
+        return
+    with part_path.open("ab") as fp:
+        fp.write(data)
 
 
 def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:
@@ -35,7 +60,7 @@ def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None
     if len(buf) < 4:
         return None
     meta_len = struct.unpack_from(">I", buf, 0)[0]
-    if meta_len <= 0 or meta_len > 16384:
+    if meta_len <= 0 or meta_len > MAX_FILE_META_BYTES:
         return None
     if len(buf) < 4 + meta_len:
         return None
@@ -45,7 +70,10 @@ def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None
         return None
     if not isinstance(meta, dict) or "name" not in meta or "size" not in meta or "sha256" not in meta:
         return None
-    return str(meta["name"]), int(meta["size"]), str(meta["sha256"]), 4 + meta_len
+    size = int(meta["size"])
+    if size < 0 or size > MAX_FILE_SIZE_BYTES:
+        return None
+    return str(meta["name"]), size, str(meta["sha256"]), 4 + meta_len
 
 
 def unpack_file_stream_payload(stream_bytes: bytes) -> tuple[str, int, str, bytes, bool]:
@@ -121,19 +149,43 @@ class AutoFileReceiver:
             self._hdr = None
             self._announced_start = False
             self._set_partial_peer(None)
+            self.part_path.unlink(missing_ok=True)
         if peer:
             self._set_partial_peer(peer)
 
         if offset == len(self._buf):
-            self._buf.extend(chunk)
-            self.part_path.write_bytes(self._buf)
+            new_slice = chunk
         elif offset < len(self._buf) and offset + len(chunk) > len(self._buf):
-            # Partial overlap
             overlap = len(self._buf) - offset
-            self._buf.extend(chunk[overlap:])
-            self.part_path.write_bytes(self._buf)
+            new_slice = chunk[overlap:]
         elif offset > len(self._buf):
             return None
+        else:
+            new_slice = b""
+
+        if new_slice:
+            prev_len = len(self._buf)
+            cap_total = (
+                self._hdr[3] + self._hdr[1]
+                if self._hdr is not None
+                else (4 + MAX_FILE_META_BYTES + MAX_FILE_SIZE_BYTES)
+            )
+            allow = max(0, cap_total - prev_len)
+            to_take = min(len(new_slice), allow)
+            if to_take > 0:
+                self._buf.extend(new_slice[:to_take])
+                if self._hdr is None:
+                    self._hdr = peek_file_header(self._buf)
+                    if self._hdr is not None:
+                        max_total = self._hdr[3] + self._hdr[1]
+                        if len(self._buf) > max_total:
+                            del self._buf[max_total:]
+                            to_take = max(0, len(self._buf) - prev_len)
+                    elif len(self._buf) > 4 + MAX_FILE_META_BYTES:
+                        del self._buf[prev_len:]
+                        to_take = 0
+                if to_take > 0:
+                    _append_part_bytes(self.part_path, memoryview(self._buf)[prev_len : prev_len + to_take])
 
         if self._hdr is None:
             self._hdr = peek_file_header(self._buf)
@@ -185,13 +237,14 @@ class AutoFileReceiver:
         try:
             name, size, sha, body, sha_ok = unpack_file_stream_payload(bytes(self._buf))
             safe_name = Path(name).name or "received_file.bin"
-            dest = self.out_dir / safe_name
+            target_name = safe_name if sha_ok else f"{safe_name}.corrupt"
+            dest = _unique_dest_path(self.out_dir, target_name)
             dest.write_bytes(body)
             self.part_path.unlink(missing_ok=True)
             rec = {
                 "event": "FILE_RX",
                 "phase": "complete",
-                "name": safe_name,
+                "name": dest.name,
                 "path": str(dest),
                 "size": size,
                 "sha256": sha,

@@ -14,10 +14,16 @@ pub const COMP_NONE: u8 = 0;
 pub const COMP_ZSTD: u8 = 1;
 pub const COMP_ZLIB: u8 = 2;
 
+/// Maximum decompressed size accepted for any single over-the-air L2 subframe (shared with Python `cbor_codec.py`).
+/// Largest legal G7 subframe is 1,080 bytes; 16 KiB leaves ample headroom while blocking decompression bombs.
+pub const MAX_DECOMPRESSED_PAYLOAD_BYTES: usize = 16_384;
+
 #[derive(Debug, Error)]
 pub enum CodecError {
     #[error("unknown compression algorithm tag: {0}")]
     UnknownCompAlg(u8),
+    #[error("decompressed payload exceeds {limit}-byte safety cap")]
+    DecompressedTooLarge { limit: usize },
     #[error("compression/decompression failed: {0}")]
     Compression(String),
     #[error("CBOR decode error: {0}")]
@@ -54,17 +60,47 @@ pub fn compress_payload(data: &[u8], prefer_zstd: bool, min_gain_bytes: usize) -
     (data.to_vec(), COMP_NONE)
 }
 
-/// Decompress payload according to algorithm tag (`COMP_NONE`, `COMP_ZSTD`, `COMP_ZLIB`).
+/// Decompress payload according to algorithm tag (`COMP_NONE`, `COMP_ZSTD`, `COMP_ZLIB`),
+/// rejecting outputs larger than `MAX_DECOMPRESSED_PAYLOAD_BYTES`.
 pub fn decompress_payload(data: &[u8], alg: u8) -> Result<Vec<u8>, CodecError> {
+    decompress_payload_bounded(data, alg, MAX_DECOMPRESSED_PAYLOAD_BYTES)
+}
+
+/// Decompress payload with an explicit upper bound on output bytes (blocks decompression bombs).
+pub fn decompress_payload_bounded(
+    data: &[u8],
+    alg: u8,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    let read_limit = (max_bytes as u64).saturating_add(1);
     match alg {
-        COMP_NONE => Ok(data.to_vec()),
-        COMP_ZSTD => zstd::stream::decode_all(data)
-            .map_err(|e| CodecError::Compression(format!("zstd: {e}"))),
-        COMP_ZLIB => {
-            let mut dec = ZlibDecoder::new(data);
+        COMP_NONE => {
+            if data.len() > max_bytes {
+                return Err(CodecError::DecompressedTooLarge { limit: max_bytes });
+            }
+            Ok(data.to_vec())
+        }
+        COMP_ZSTD => {
+            let dec = zstd::stream::read::Decoder::new(data)
+                .map_err(|e| CodecError::Compression(format!("zstd: {e}")))?;
             let mut out = Vec::new();
-            dec.read_to_end(&mut out)
+            dec.take(read_limit)
+                .read_to_end(&mut out)
+                .map_err(|e| CodecError::Compression(format!("zstd: {e}")))?;
+            if out.len() > max_bytes {
+                return Err(CodecError::DecompressedTooLarge { limit: max_bytes });
+            }
+            Ok(out)
+        }
+        COMP_ZLIB => {
+            let dec = ZlibDecoder::new(data);
+            let mut out = Vec::new();
+            dec.take(read_limit)
+                .read_to_end(&mut out)
                 .map_err(|e| CodecError::Compression(format!("zlib: {e}")))?;
+            if out.len() > max_bytes {
+                return Err(CodecError::DecompressedTooLarge { limit: max_bytes });
+            }
             Ok(out)
         }
         other => Err(CodecError::UnknownCompAlg(other)),
@@ -235,5 +271,50 @@ pub fn cbor_as_str_vec(v: &CborValue) -> Option<Vec<String>> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompress_rejects_zstd_and_zlib_bombs_without_large_allocation() {
+        // 1 MiB of zeros compresses to < 1.2 KiB in both zstd and zlib
+        let raw_bomb = vec![0u8; 1024 * 1024];
+        let (zstd_bomb, alg_z) = compress_payload(&raw_bomb, true, 4);
+        assert_eq!(alg_z, COMP_ZSTD);
+        assert!(zstd_bomb.len() < 2048);
+        let err_z = decompress_payload(&zstd_bomb, COMP_ZSTD).unwrap_err();
+        assert!(matches!(
+            err_z,
+            CodecError::DecompressedTooLarge {
+                limit: MAX_DECOMPRESSED_PAYLOAD_BYTES
+            }
+        ));
+
+        let (zlib_bomb, alg_zl) = compress_payload(&raw_bomb, false, 4);
+        assert_eq!(alg_zl, COMP_ZLIB);
+        assert!(zlib_bomb.len() < 2048);
+        let err_zl = decompress_payload(&zlib_bomb, COMP_ZLIB).unwrap_err();
+        assert!(matches!(
+            err_zl,
+            CodecError::DecompressedTooLarge {
+                limit: MAX_DECOMPRESSED_PAYLOAD_BYTES
+            }
+        ));
+
+        // Exact boundary passes; boundary + 1 fails
+        let exact = vec![0x42u8; MAX_DECOMPRESSED_PAYLOAD_BYTES];
+        let (cz, az) = compress_payload(&exact, true, 4);
+        assert_eq!(decompress_payload(&cz, az).unwrap().len(), exact.len());
+        let (czl, azl) = compress_payload(&exact, false, 4);
+        assert_eq!(decompress_payload(&czl, azl).unwrap().len(), exact.len());
+
+        let over = vec![0x42u8; MAX_DECOMPRESSED_PAYLOAD_BYTES + 1];
+        let (oz, _) = compress_payload(&over, true, 4);
+        assert!(decompress_payload(&oz, COMP_ZSTD).is_err());
+        let (ozl, _) = compress_payload(&over, false, 4);
+        assert!(decompress_payload(&ozl, COMP_ZLIB).is_err());
     }
 }

@@ -30,33 +30,27 @@ Branches: `feat/v0.5-ohf-phy` (M1) sits under `feat/v0.5-ohf-l2` (M2), both reba
 
 `handle_rx_packet` decoded with `max_cfo_hz=120` and `turbo_passes=2`; Python's engine uses the PHY defaults, 250 Hz and 3 passes (rig_io.py's 120 Hz applies only to the narrow streaming detectors). Rust missed bursts 120–250 Hz off frequency. `DEFAULT_MAX_CFO_HZ` / `DEFAULT_TURBO_PASSES` in `native/crates/ohf-l2/src/engine.rs` are now 250.0 / 3, with a comment. Test: `engine_decodes_burst_with_180hz_frequency_offset` in `tests/l2_engine_tests.rs` (fails at 120 Hz).
 
-### Open items (not done) — in priority order
+### Open items — all 5 resolved on `feat/v0.5-ohf-l2`
 
-1. **Unbounded decompression of over-the-air data (Rust and Python).**
-   - Where: `decompress_payload` in `native/crates/ohf-l2/src/cbor.rs` (`zstd::stream::decode_all`, zlib `read_to_end`), called from `deliver_stream_subframe_locked` in `engine.rs`; Python `decompress_payload` in `modem/open_hf_l2/cbor_codec.py` (`zlib.decompress`, `_zstd_decompress`).
-   - Problem: a crafted subframe of a few kilobytes can expand to gigabytes, so any station that passes the session checks can exhaust the gateway's memory.
-   - Fix: cap the decompressed size (e.g. the largest legal stream chunk times a safety margin, as a named constant shared by both languages). Rust: `zstd::bulk::decompress(data, cap)` or a `Read::take(cap + 1)` wrapper on both decoders, failing if the output exceeds `cap`. Python: `zlib.decompressobj().decompress(data, cap + 1)` and the zstd equivalent with `max_output_size`.
-   - Done when: a test in each language feeds a small zstd and a small zlib bomb and gets an error (not a huge allocation), and normal compressed traffic still round-trips.
+1. **Bounded decompression of over-the-air data (Rust and Python) — DONE.**
+   - Added shared constant `MAX_DECOMPRESSED_PAYLOAD_BYTES = 16_384` in both `native/crates/ohf-l2/src/cbor.rs` (`Read::take(max_bytes + 1)` on zstd and zlib decoders) and `modem/open_hf_l2/cbor_codec.py` (`zlib.decompressobj().decompress(..., max_bytes + 1)`, `compression.zstd.ZstdDecompressor.decompress(..., max_length=max_bytes + 1)` / `zstandard` `stream_reader.read(max_bytes + 1)`).
+   - Tests: `cbor::tests::decompress_rejects_zstd_and_zlib_bombs_without_large_allocation` (Rust) and `test_decompress_rejects_zstd_and_zlib_bombs` in `modem/tests/test_m2_review_hardening.py` (Python).
 
-2. **The issue #39 stale-DISCONNECT exemption exists only in Rust, and is timer-based.**
-   - Where: `transmit_wire` in `engine.rs` treats a DISCONNECT sent from idle within 10 s of `stale_disc_reply_mono` as an interrogation reply. Python's `_transmit_wire` in `modem/open_hf_l2/link_engine.py` (around the `is_reply` logic) still treats it as unsolicited, so Python unattended gateways outside the § 97.221(b) wide subbands still block it.
-   - Problem with the timer: if BUSY holds the queued DISCONNECT for more than 10 s, it loses reply status and is blocked.
-   - Fix: mark the queued control frame itself as an interrogation reply when `maybe_reply_stale_disconnect_locked` / `_maybe_reply_stale_disconnect_locked` queues it, and use that flag in `transmit_wire`, instead of the 10 s window. Do it the same way in both languages.
-   - Done when: Rust and Python behave the same, and a test covers an unattended gateway outside the wide subbands replying to stale DATA, including the case where the reply is held more than 10 s.
+2. **Flag-based stale-DISCONNECT interrogation reply (Rust and Python) — DONE.**
+   - Added `is_interrogation_reply: bool` to `PendingControl` in both `native/crates/ohf-l2/src/engine.rs` and `modem/open_hf_l2/link_engine.py`, set when `maybe_reply_stale_disconnect_locked` / `_maybe_reply_stale_disconnect_locked` queues a stale-`DATA` `DISCONNECT` reply, and forwarded directly into `transmit_wire` / `_transmit_wire` (removing the fragile 10 s timer in Rust).
+   - Tests: `engine::tests::unattended_stale_disconnect_survives_busy_hold_longer_than_10s` (Rust) and `test_unattended_stale_disconnect_survives_busy_hold_over_10s` in `modem/tests/test_m2_review_hardening.py` (Python).
 
-3. **The engine has far fewer tests than Python.**
-   - Rust `ohf-l2` has 7 large end-to-end tests plus 4 golden tests, and no unit tests in `src/`. Python covers the same engine with about 90 tests; `modem/tests/test_tx_queue_safety.py` alone has 35.
-   - Fix: port `test_tx_queue_safety.py` first (TX queue expiry and ordering, URGENT preemption, hold/abort), then the engine parts of `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py` (`STREAM_RESUME`, partial resume), and datagram dedup. Prefer small focused tests over more end-to-end tests, so a failure points at one behaviour.
+3. **Focused `ohf-l2` unit and integration tests — DONE.**
+   - `ohf-l2` now has **36 tests** (up from 11): 13 unit tests inside `src/` (`acm`, `callsign`, `cbor`, `file_transfer`, `engine`), 4 golden parity tests, 7 end-to-end engine tests, and 12 focused tests in `native/crates/ohf-l2/tests/tx_queue_and_reliability_tests.rs` (TX queue expiry/cancel/hold/abort/restart/override/history, datagram dedup & monitor mode, back-to-back stream epoch flip, third-station `DISCONNECT` rejection, lost-SACK downshift re-chunking).
 
-4. **Workspace-wide clippy fails on newer toolchains.**
-   - `native/build_on_random.sh clippy --workspace --all-targets -- -D warnings` fails with 17 errors in `ohf-app` (`supervisor.rs`, `qsl.rs`, `config.rs`, `audio_select.rs`, `lib.rs`, `state.rs`, `diagnostics.rs`, `updater.rs`) and one in `ohf-proto` (`lib.rs`, "items after a test module"). Random reports clippy version 1.99, so these are probably newer lints. M2 didn't cause them, but the M2 commit message says "clippy -D warnings clean", which isn't true for the whole workspace.
-   - Fix: clean them up (mostly `field_reassign_with_default`), or pin the toolchain with `rust-toolchain.toml` so results are reproducible.
+4. **Workspace-wide `clippy --workspace --all-targets -- -D warnings` — DONE.**
+   - Resolved all 17 lints across `ohf-app` (`diagnostics.rs`, `qsl.rs`, `updater.rs`, `audio_select.rs`, `config.rs`, `state.rs`, `supervisor.rs`, `lib.rs`), 1 in `ohf-proto` (`lib.rs`), and 2 in `ohf-gui` (`ui.rs`). Full `clippy --locked --workspace --all-targets -- -D warnings` passes with 0 warnings on `random` (clippy 1.99).
 
-5. **Minor (same in Python unless noted):**
-   - `AutoFileReceiver` (`file_transfer.rs` / `file_transfer.py`) rewrites the whole `.part` file on every chunk, so disk writes grow quadratically with file size. It never checks received bytes against `hdr.size`, so the buffer can grow without limit. It silently overwrites an existing file with the same name. It keeps a file whose SHA-256 doesn't match (only flags `sha_ok=false`). Suggested: append to the `.part` file, cap at `hdr.size`, add a numeric suffix on name collisions, and save bad-hash files under a distinct name or not at all.
-   - The `heard` station map and each stream's `rx_ooo` out-of-order buffer are never pruned, so a long-running gateway keeps growing. Suggested: prune `heard` by age/size and cap `rx_ooo` bytes per stream.
-   - `recent_ack_req_dgrams` is never pruned (bounded by the 16-bit seq space, so low priority) and accepts a datagram SACK from any source. Python behaves the same.
-   - A SACK whose `rec_gear` doesn't parse (e.g. `N4`–`N7` from the narrow flag with gear bits 4–7) is ignored safely but not logged.
+5. **Minor hardening (Rust and Python parity) — DONE.**
+   - `AutoFileReceiver` (`file_transfer.rs` / `file_transfer.py`): appends only new bytes to `.part`, caps received bytes against `hdr.size` (with 16 MiB ceiling), appends `_1`/`_2` on filename collisions, and saves bad SHA-256 files under `<name>.corrupt`.
+   - Passive `heard` map pruned by age (`HEARD_TTL_SEC = 86_400 s`) and capped at `MAX_HEARD_STATIONS = 256`; per-stream `rx_ooo` capped at `MAX_RX_OOO_BYTES_PER_STREAM = 1_048_576` bytes.
+   - Unparseable SACK `rec_gear` values (e.g. `N4`–`N7`) are traced and safely ignored in both engines.
+   - Verified: **135/135** workspace Rust tests (`ohf-app` 58, `ohf-gui` 12, `ohf-l2` 36, `ohf-phy` 21, `ohf-proto` 8), workspace-wide `clippy -D warnings` 0 warnings, and local Python suites `test_phase3.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py` all PASS.
 
 ## Ground rules that apply to all of the above
 

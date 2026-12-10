@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn telemetry_constellation_tag_meter_hello_roundtrip() {
-        let frames = vec![
+        let frames = [
             TelemetryFrame::ClientHello(ClientHello {
                 requested_fps: 144,
                 subscribe_mask: subscribe_mask::ALL,

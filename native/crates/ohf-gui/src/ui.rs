@@ -452,13 +452,12 @@ impl OhfGuiApp {
                                 self.show_update_modal = true;
                             }
                         }
-                        UpdateState::DownloadedPortable { version, .. } => {
+                        UpdateState::DownloadedPortable { version, .. }
                             if ui
                                 .small_button(format!("v{version} ZIP Ready"))
-                                .clicked()
-                            {
-                                self.show_update_modal = true;
-                            }
+                                .clicked() =>
+                        {
+                            self.show_update_modal = true;
                         }
                         _ => {}
                     }
@@ -2891,11 +2890,9 @@ impl eframe::App for OhfGuiApp {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if self.cal_hold_active && (self.tab != ActiveTab::Setup || !focused || !primary_down) {
-            self.cal_hold_active = false;
-            self.cal_started_at = None;
-            self.ctrl.stop_calibrate_tx();
-        } else if (cal_active_now || self.cal_started_at.is_some()) && esc_pressed {
+        if (self.cal_hold_active && (self.tab != ActiveTab::Setup || !focused || !primary_down))
+            || ((cal_active_now || self.cal_started_at.is_some()) && esc_pressed)
+        {
             self.cal_hold_active = false;
             self.cal_started_at = None;
             self.ctrl.stop_calibrate_tx();

@@ -2,7 +2,8 @@
 //!
 //! Direct port of `modem/open_hf_l2/file_transfer.py`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ciborium::Value as CborValue;
@@ -13,6 +14,8 @@ use thiserror::Error;
 use crate::cbor::{cbor_as_str, cbor_as_u64, cbor_dumps, cbor_kv, cbor_loads, cbor_map_get};
 
 pub const FILE_STREAM_ID: u8 = StreamId::File as u8;
+pub const MAX_FILE_META_BYTES: usize = 16_384;
+pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FileTransferError {
@@ -86,7 +89,7 @@ pub fn peek_file_header(buf: &[u8]) -> Option<FileHeader> {
         return None;
     }
     let meta_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if meta_len == 0 || meta_len > 16_384 || buf.len() < 4 + meta_len {
+    if meta_len == 0 || meta_len > MAX_FILE_META_BYTES || buf.len() < 4 + meta_len {
         return None;
     }
     let val = cbor_loads(&buf[4..4 + meta_len]).ok()?;
@@ -94,7 +97,11 @@ pub fn peek_file_header(buf: &[u8]) -> Option<FileHeader> {
         return None;
     };
     let name = cbor_map_get(&entries, "name").and_then(cbor_as_str)?;
-    let size = cbor_map_get(&entries, "size").and_then(cbor_as_u64)? as usize;
+    let size_u64 = cbor_map_get(&entries, "size").and_then(cbor_as_u64)?;
+    if size_u64 > MAX_FILE_SIZE_BYTES as u64 {
+        return None;
+    }
+    let size = size_u64 as usize;
     let sha256 = cbor_map_get(&entries, "sha256").and_then(cbor_as_str)?;
     Some(FileHeader {
         name: name.to_owned(),
@@ -123,6 +130,39 @@ fn sanitize_filename(name: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("received_file.bin")
         .to_owned()
+}
+
+fn unique_dest_path(out_dir: &Path, safe_name: &str) -> PathBuf {
+    let first = out_dir.join(safe_name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(safe_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(safe_name);
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1u32.. {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+            _ => format!("{stem}_{n}"),
+        };
+        let candidate = out_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn append_part_bytes(path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut fp) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = fp.write_all(bytes);
+    }
 }
 
 /// Stateful Stream #2 file receiver with chunk-#1 header parsing, `.part` resume, and back-to-back support.
@@ -217,20 +257,52 @@ impl AutoFileReceiver {
             self.hdr = None;
             self.announced_start = false;
             self.set_partial_peer(None);
+            let _ = fs::remove_file(&self.part_path);
         }
         if let Some(p) = peer {
             self.set_partial_peer(Some(p));
         }
 
-        if offset == self.buf.len() {
-            self.buf.extend_from_slice(chunk);
-            let _ = fs::write(&self.part_path, &self.buf);
+        let new_slice: &[u8] = if offset == self.buf.len() {
+            chunk
         } else if offset < self.buf.len() && offset + chunk.len() > self.buf.len() {
             let overlap = self.buf.len() - offset;
-            self.buf.extend_from_slice(&chunk[overlap..]);
-            let _ = fs::write(&self.part_path, &self.buf);
+            &chunk[overlap..]
         } else if offset > self.buf.len() {
             return (events, None);
+        } else {
+            &[]
+        };
+
+        if !new_slice.is_empty() {
+            let prev_len = self.buf.len();
+            // Cap against declared hdr.size once header is known (or max header size before it is parsed)
+            let cap_total = match &self.hdr {
+                Some(h) => h.header_total_bytes.saturating_add(h.size),
+                None => (4 + MAX_FILE_META_BYTES).saturating_add(MAX_FILE_SIZE_BYTES),
+            };
+            let allow = cap_total.saturating_sub(prev_len);
+            let mut to_take = new_slice.len().min(allow);
+            if to_take > 0 {
+                self.buf.extend_from_slice(&new_slice[..to_take]);
+                if self.hdr.is_none() {
+                    self.hdr = peek_file_header(&self.buf);
+                    if let Some(h) = &self.hdr {
+                        let max_total = h.header_total_bytes.saturating_add(h.size);
+                        if self.buf.len() > max_total {
+                            self.buf.truncate(max_total);
+                            to_take = self.buf.len().saturating_sub(prev_len);
+                        }
+                    } else if self.buf.len() > 4 + MAX_FILE_META_BYTES {
+                        // Oversize or corrupt header before any valid CBOR metadata
+                        self.buf.truncate(prev_len);
+                        to_take = 0;
+                    }
+                }
+                if to_take > 0 {
+                    append_part_bytes(&self.part_path, &self.buf[prev_len..prev_len + to_take]);
+                }
+            }
         }
 
         if self.hdr.is_none() {
@@ -299,12 +371,22 @@ impl AutoFileReceiver {
         let completion = match unpack_file_stream_payload(&self.buf) {
             Ok((name, size, sha, body, sha_ok)) => {
                 let safe_name = sanitize_filename(&name);
-                let dest = self.out_dir.join(&safe_name);
+                let target_name = if sha_ok {
+                    safe_name.clone()
+                } else {
+                    format!("{safe_name}.corrupt")
+                };
+                let dest = unique_dest_path(&self.out_dir, &target_name);
+                let final_name = dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&target_name)
+                    .to_owned();
                 let _ = fs::write(&dest, &body);
                 let _ = fs::remove_file(&self.part_path);
                 let rec = FileRxEvent {
                     phase: "complete".to_owned(),
-                    name: safe_name,
+                    name: final_name,
                     size: Some(size as u64),
                     sha256: Some(sha),
                     bytes_rx: Some(size as u64),
@@ -326,5 +408,59 @@ impl AutoFileReceiver {
         self.announced_start = false;
         self.set_partial_peer(None);
         (events, completion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_file_receiver_caps_size_avoids_overwrite_and_marks_corrupt_hash() {
+        let dir = std::env::temp_dir().join(format!("ohf_ft_hardening_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut rx = AutoFileReceiver::new(&dir).unwrap();
+
+        let body1 = b"first payload bytes";
+        let (mut framed1, _) = pack_file_bytes_payload("note.txt", body1);
+        // Append extra garbage beyond hdr.size — must be capped, not stored unboundedly!
+        framed1.extend_from_slice(&[b'X'; 4096]);
+        let (_, done1) = rx.feed_chunk(0, &framed1, true, Some(18.0), Some("NT7S"));
+        let d1 = done1.expect("first completion");
+        assert_eq!(d1.sha_ok, Some(true));
+        assert_eq!(d1.name, "note.txt");
+        assert_eq!(fs::read(d1.path.as_deref().unwrap()).unwrap(), body1);
+
+        // Second file with same filename must NOT overwrite note.txt; gets note_1.txt
+        let body2 = b"second payload bytes";
+        let (framed2, _) = pack_file_bytes_payload("note.txt", body2);
+        let (_, done2) = rx.feed_chunk(0, &framed2, true, Some(18.0), Some("NT7S"));
+        let d2 = done2.expect("second completion");
+        assert_eq!(d2.sha_ok, Some(true));
+        assert_eq!(d2.name, "note_1.txt");
+        assert_eq!(fs::read(dir.join("note.txt")).unwrap(), body1);
+        assert_eq!(fs::read(dir.join("note_1.txt")).unwrap(), body2);
+
+        // Corrupt SHA-256 must be saved under a distinct .corrupt name
+        let (mut framed_bad, _) = pack_file_bytes_payload("bad.bin", b"good body");
+        let last = framed_bad.len() - 1;
+        framed_bad[last] ^= 0xFF;
+        let (_, done_bad) = rx.feed_chunk(0, &framed_bad, true, Some(12.0), Some("NT7S"));
+        let db = done_bad.expect("bad completion");
+        assert_eq!(db.sha_ok, Some(false));
+        assert_eq!(db.name, "bad.bin.corrupt");
+        assert!(!dir.join("bad.bin").exists());
+        assert!(dir.join("bad.bin.corrupt").exists());
+
+        // Partial file only resumes from its original sender
+        let (framed_part, _) = pack_file_bytes_payload("resume.bin", b"0123456789abcdef");
+        rx.feed_chunk(0, &framed_part[..12], false, Some(15.0), Some("W1AAA"));
+        assert!(rx.partial_bytes() > 0);
+        let rx_reloaded = AutoFileReceiver::new(&dir).unwrap();
+        assert!(rx_reloaded.can_resume_from(Some("W1AAA")));
+        assert!(!rx_reloaded.can_resume_from(Some("K2BBB")));
+        assert!(!rx_reloaded.can_resume_from(None));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

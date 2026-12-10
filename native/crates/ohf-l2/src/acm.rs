@@ -271,3 +271,42 @@ impl AcmController {
         self.current_gear().gear_id
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acm_upshifts_after_consecutive_clean_acks_and_downshifts_immediately_on_failure() {
+        let mut acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
+        assert_eq!(acm.current_gear().gear_id, GearId::G2);
+
+        // First clean ACK with high SNR recommendation should not jump immediately (hysteresis = 2)
+        let g1 = acm.update_from_feedback(Some(22.0), Some(-28.0), Some(GearId::G6), true, 0);
+        assert_eq!(g1, GearId::G2);
+        // Second consecutive clean ACK climbs
+        let g2 = acm.update_from_feedback(Some(22.0), Some(-28.0), Some(GearId::G6), true, 0);
+        assert!(g2 as u8 > GearId::G2 as u8);
+
+        // Single timeout failure steps down immediately
+        let before = acm.current_idx;
+        let g_fail = acm.update_from_feedback(None, None, None, false, 0);
+        assert!(acm.current_idx < before);
+        assert_eq!(g_fail, acm.current_gear().gear_id);
+    }
+
+    #[test]
+    fn narrow_acm_stays_within_narrow_ladder_and_evm_caps_recommendation() {
+        let mut acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert!(acm.current_gear().gear_id.is_narrow());
+        // Wide gear recommendations are ignored on narrow ladder
+        acm.update_from_feedback(Some(25.0), Some(-28.0), Some(GearId::G7), true, 0);
+        acm.update_from_feedback(Some(25.0), Some(-28.0), Some(GearId::G7), true, 0);
+        assert!(acm.current_gear().gear_id.is_narrow());
+
+        // High SNR but poor EVM (-10 dB) must cap narrow recommendation below N3
+        let rec = recommend_narrow_gear_for_snr(24.0, Some(-10.0));
+        assert_ne!(rec, GearId::N3);
+        assert_eq!(recommend_narrow_gear_for_snr(24.0, Some(-28.0)), GearId::N3);
+    }
+}

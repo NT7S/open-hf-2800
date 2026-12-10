@@ -515,8 +515,10 @@ mod tests {
             let err = parse_tx_expire_input(raw).unwrap_err();
             assert!(err.contains("at least 1 second"), "{raw}: {err}");
         }
-        let mut cfg = ClientConfig::default();
-        cfg.tx_expire_sec = Some(0.04);
+        let cfg = ClientConfig {
+            tx_expire_sec: Some(0.04),
+            ..Default::default()
+        };
         assert_eq!(cfg.effective_tx_expire_sec(), Some(TX_EXPIRE_MIN_SEC));
     }
 

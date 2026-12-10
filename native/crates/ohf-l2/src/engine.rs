@@ -56,6 +56,11 @@ pub const CONN_BUSY_COOLDOWN_SEC: f64 = 4.0;
 pub const ID_DROP_RETRY_SEC: f64 = 15.0;
 pub const DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
 pub const BUSY_RELEARN_QSY_HZ: f64 = 100.0;
+/// Maximum passive Heard List entries retained (oldest evicted beyond this cap or after `HEARD_TTL_SEC`).
+pub const MAX_HEARD_STATIONS: usize = 256;
+pub const HEARD_TTL_SEC: f64 = 86_400.0;
+/// Maximum out-of-order RX bytes buffered per stream before rejecting further future-offset chunks.
+pub const MAX_RX_OOO_BYTES_PER_STREAM: usize = 1_048_576;
 
 const BUSY_BAND_EDGES_HZ: &[(&str, f64, f64)] = &[
     ("160m", 1_800_000.0, 2_000_000.0),
@@ -466,6 +471,8 @@ struct PendingControl {
     gear_id: GearId,
     carrier_hz: f64,
     session_bound: bool,
+    /// True when this queued frame is an explicit interrogation reply (e.g. stale-DATA DISCONNECT #39).
+    is_interrogation_reply: bool,
     held_since: Option<Instant>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
@@ -889,6 +896,25 @@ impl EngineState {
         session_bound: bool,
         dial_hz: Option<f64>,
     ) {
+        self.queue_control_tx_with_reply_locked(
+            frame,
+            gear_id,
+            carrier_hz,
+            session_bound,
+            false,
+            dial_hz,
+        );
+    }
+
+    fn queue_control_tx_with_reply_locked(
+        &mut self,
+        frame: L2Frame,
+        gear_id: GearId,
+        carrier_hz: f64,
+        session_bound: bool,
+        is_interrogation_reply: bool,
+        dial_hz: Option<f64>,
+    ) {
         let id = self.alloc_item_id();
         let item = PendingControl {
             id,
@@ -896,6 +922,7 @@ impl EngineState {
             gear_id,
             carrier_hz,
             session_bound,
+            is_interrogation_reply,
             held_since: None,
             ctx_dial_hz: dial_hz,
             ctx_ignore_busy: self.ignore_busy,
@@ -1325,7 +1352,12 @@ impl EngineState {
                 .get(&off)
                 .is_none_or(|prev| raw_data.len() > prev.len());
             if replace {
-                st.rx_ooo.insert(off, raw_data);
+                let prev_bytes = st.rx_ooo.get(&off).map_or(0, Vec::len);
+                let cur_total: usize = st.rx_ooo.values().map(Vec::len).sum();
+                let new_total = cur_total.saturating_sub(prev_bytes).saturating_add(raw_data.len());
+                if off == st.rx_offset || new_total <= MAX_RX_OOO_BYTES_PER_STREAM {
+                    st.rx_ooo.insert(off, raw_data);
+                }
             }
         }
 
@@ -3545,6 +3577,7 @@ impl EngineCore {
         label: &str,
         mut carrier_hz: f64,
         stream_id: Option<u8>,
+        force_interrogation_reply: bool,
         pre_tx_gate: Option<F>,
     ) -> bool
     where
@@ -3557,24 +3590,20 @@ impl EngineCore {
         let tx_kind = lbl.to_ascii_lowercase();
         let (is_reply, local_call) = {
             let st = self.state.lock().unwrap();
-            let rep = match lbl.as_str() {
-                "CONN_ACK" | "CONN_BUSY" | "SACK" => true,
-                "DISCONNECT" => {
-                    st.connect_originator == "remote"
-                        || (st.link_state == LinkState::Idle
-                            && st
-                                .stale_disc_reply_mono
-                                .is_some_and(|t| t.elapsed().as_secs_f64() <= 10.0))
-                }
-                "DATA" | "DATA_BURST" | "STREAM_RESUME" => st.connect_originator == "remote",
-                "ID_FRAME" => {
-                    st.connect_originator == "remote"
-                        || st
-                            .last_interrogation_mono
-                            .is_some_and(|t| t.elapsed().as_secs_f64() <= 600.0)
-                }
-                _ => false,
-            };
+            let rep = force_interrogation_reply
+                || match lbl.as_str() {
+                    "CONN_ACK" | "CONN_BUSY" | "SACK" => true,
+                    "DATA" | "DATA_BURST" | "DISCONNECT" | "STREAM_RESUME" => {
+                        st.connect_originator == "remote"
+                    }
+                    "ID_FRAME" => {
+                        st.connect_originator == "remote"
+                            || st
+                                .last_interrogation_mono
+                                .is_some_and(|t| t.elapsed().as_secs_f64() <= 600.0)
+                    }
+                    _ => false,
+                };
             (rep, st.local_addr.format_call())
         };
         let eff_stream_id = stream_id.or_else(|| {
@@ -3961,7 +3990,7 @@ impl EngineCore {
             "id",
             CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
         )];
-        st.queue_control_tx_locked(disc, reply_gear, reply_slot, false, dial_hz);
+        st.queue_control_tx_with_reply_locked(disc, reply_gear, reply_slot, false, true, dial_hz);
         Some(format!(
             "[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({})",
             reply_gear.as_str()
@@ -4058,6 +4087,20 @@ impl EngineCore {
                     rx_count: prev.as_ref().map_or(1, |p| p.rx_count + 1),
                 },
             );
+            st.heard
+                .retain(|_, h| now_mono.saturating_duration_since(h.last_seen_mono).as_secs_f64() <= HEARD_TTL_SEC);
+            while st.heard.len() > MAX_HEARD_STATIONS {
+                if let Some(oldest_key) = st
+                    .heard
+                    .iter()
+                    .min_by_key(|(_, h)| h.last_seen_mono)
+                    .map(|(k, _)| k.clone())
+                {
+                    st.heard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
             st.local_addr.format_call()
         };
 
@@ -4203,6 +4246,7 @@ impl EngineCore {
                 ftype_name(frm.ftype),
                 c_hz,
                 None,
+                ctrl_item.is_interrogation_reply,
                 Some(|| {
                     let h = self.is_tx_held();
                     self.service_tx_queue(Instant::now(), h);
@@ -4403,6 +4447,7 @@ impl EngineCore {
                 "DGRAM",
                 dgram_item.carrier_hz,
                 Some(dgram_item.frame.stream_id),
+                false,
                 Some(|| {
                     let h = self.is_tx_held();
                     self.service_tx_queue(Instant::now(), h);
@@ -4858,6 +4903,7 @@ impl EngineCore {
                 tx.label,
                 tx.carrier_hz,
                 None,
+                false,
                 None,
             );
             let mut reg_abort_trace: Option<String> = None;
@@ -6014,6 +6060,14 @@ impl EngineCore {
         let peer_evm = frame.meta_get("evm").and_then(cbor_as_f64);
         let rec_gear_str = frame.meta_get("rec_gear").and_then(cbor_as_str).map(ToOwned::to_owned);
         let rec_gear = rec_gear_str.as_deref().and_then(GearId::from_str_id);
+        if let Some(raw_rg) = rec_gear_str.as_deref() {
+            if !raw_rg.is_empty() && rec_gear.is_none() {
+                self.trace(&format!(
+                    "[L2] Ignoring unparseable SACK rec_gear={raw_rg:?} from {}",
+                    frame.src.format_call()
+                ));
+            }
+        }
 
         let mut dgram_ack_evt: Option<DgramAckInfo> = None;
         let mut tx_check_gear: Option<GearId> = None;
@@ -6405,4 +6459,327 @@ fn beacon_caps_names(caps: u8) -> Vec<String> {
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::SimChannelHub;
+    use ohf_phy::BurstHeader;
+
+    fn make_engine(callsign: &str, unattended: bool) -> (OpenHFLinkEngine, Arc<crate::backend::SimRigBackend>) {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach(callsign);
+        rig.set_cat_freq(Some(14_105_000.0), true);
+        let mut cfg = EngineConfig::new(callsign);
+        cfg.unattended = unattended;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
+        (eng, rig)
+    }
+
+    #[test]
+    fn normalize_tx_expire_treats_zero_negative_nan_inf_as_never_and_clamps_subsecond() {
+        assert_eq!(normalize_tx_expire(0.0), 0.0);
+        assert_eq!(normalize_tx_expire(-5.0), 0.0);
+        assert_eq!(normalize_tx_expire(f64::NAN), 0.0);
+        assert_eq!(normalize_tx_expire(f64::INFINITY), 0.0);
+        assert_eq!(normalize_tx_expire(f64::NEG_INFINITY), 0.0);
+        assert_eq!(normalize_tx_expire(0.2), 1.0);
+        assert_eq!(normalize_tx_expire(30.0), 30.0);
+    }
+
+    #[test]
+    fn unattended_stale_disconnect_survives_busy_hold_longer_than_10s() {
+        let (gw, rig) = make_engine("W7AW-10", true);
+        // 14.070 MHz is outside § 97.221(b) wide ACDS; only <=500 Hz interrogation replies are legal.
+        rig.set_cat_freq(Some(14_070_000.0), true);
+
+        let mut stale_data = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("NT7S").unwrap(),
+            CallsignAddress::parse("W7AW-10").unwrap(),
+        );
+        stale_data.seq = 55;
+        stale_data.stream_id = 1;
+        stale_data.session_id = 0x3344;
+        stale_data.payload = b"stale".to_vec();
+        let wire = pack_l2_frame(&stale_data).unwrap();
+        let rx = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: GearId::N1,
+                narrow_mode: true,
+                n_payload_blocks: 1,
+                payload_len: wire.len() as u16,
+                callsign: "NT7S".to_owned(),
+                seq_num: 55,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: wire,
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 15.0,
+            evm_db: -20.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 1.0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pkt = RxBurstPacket::from_baseband(Vec::new(), 1500.0, ohf_phy::DecodeMode::Auto);
+
+        rig.set_busy(true);
+        {
+            let mut st = gw.core.state.lock().unwrap();
+            st.last_disconnected_session = Some(("NT7S".to_owned(), 0x3344, Instant::now()));
+            let msg = EngineCore::maybe_reply_stale_disconnect_locked(
+                &mut st,
+                &stale_data,
+                &rx,
+                &pkt,
+                Some(14_070_000.0),
+            );
+            assert!(msg.is_some());
+            assert_eq!(st.pending_control_tx.len(), 1);
+            assert!(st.pending_control_tx[0].is_interrogation_reply);
+            // Backdate both stale_disc_reply_mono and held_since by 15 s (> old 10 s timer, < 30 s max hold)
+            let past = Instant::now() - Duration::from_secs(15);
+            st.stale_disc_reply_mono = Some(past);
+            st.pending_control_tx[0].held_since = Some(past);
+        }
+
+        // Channel clears -> flag-based stale DISCONNECT must transmit cleanly with 0 regulatory blocks
+        rig.set_busy(false);
+        gw.run_tick(Duration::from_millis(5));
+        assert_eq!(gw.get_status().regulatory_blocks, 0);
+        assert_eq!(rig.tx_burst_count(), 1);
+        assert!(gw.core.state.lock().unwrap().pending_control_tx.is_empty());
+    }
+
+    #[test]
+    fn disconnect_held_by_busy_expires_at_max_hold_even_when_auto_expire_disabled() {
+        let (eng, rig) = make_engine("NT7S", false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+            st.session_id = 0x1234;
+            st.tx_expire_sec = 0.0; // auto-expire OFF
+        }
+        rig.set_busy(true);
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+
+        // First service stamps held_since; backdate it past DISCONNECT_MAX_HOLD_SEC (30 s)
+        eng.core.service_tx_queue(Instant::now(), true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(st.pending_control_tx.len(), 1);
+            st.pending_control_tx[0].held_since =
+                Some(Instant::now() - Duration::from_secs_f64(DISCONNECT_MAX_HOLD_SEC + 1.0));
+        }
+        eng.core.service_tx_queue(Instant::now(), true);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
+    }
+
+    #[test]
+    fn dropped_id_frame_keeps_id_timer_armed_and_schedules_retry() {
+        let (eng, rig) = make_engine("NT7S", false);
+        eng.force_periodic_id_due();
+        rig.set_busy(true);
+        eng.send_station_id("DE NT7S");
+        eng.core.service_tx_queue(Instant::now(), true);
+        // Cancel the queued ID_FRAME via QSY
+        rig.set_cat_freq(Some(7_102_000.0), true);
+        eng.core.service_tx_queue(Instant::now(), true);
+
+        let st = eng.core.state.lock().unwrap();
+        assert!(st.pending_control_tx.is_empty());
+        assert!(st.id_tracker.id_due_eot(), "dropped ID_FRAME must not clear tx_since_last_id");
+        assert!(st.id_retry_after.is_some(), "dropped ID_FRAME must arm retry backoff");
+    }
+
+    #[test]
+    fn solo_streams_never_share_data_burst_and_urgent_preempts_bulk() {
+        let (eng, _rig) = make_engine("NT7S", false);
+        let mut st = eng.core.state.lock().unwrap();
+        st.link_state = LinkState::Connected;
+        st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+        st.session_id = 0x2222;
+        st.acm = AcmController::new(GearId::G4, GearId::G0, GearId::G7, true, false, 0.35);
+
+        // Queue bulk File (Stream #2) + Voice solo stream (Stream #6) + Urgent Chat (Stream #1)
+        st.open_stream_locked(StreamId::File as u8, "file", false, false, 0)
+            .tx_buf
+            .extend_from_slice(&[b'F'; 200]);
+        st.open_stream_locked(StreamId::Voice as u8, "voice", false, false, 0)
+            .tx_buf
+            .extend_from_slice(&[b'V'; 200]);
+        st.open_stream_locked(StreamId::Chat as u8, "chat", false, true, 0)
+            .tx_buf
+            .extend_from_slice(b"URGENT");
+
+        // 1. URGENT Chat goes out first as a single DATA frame
+        let (f1, _, subs1) = st.pick_next_data_frame_locked().unwrap();
+        assert_eq!(f1.ftype, FrameType::Data);
+        assert_eq!(f1.stream_id, StreamId::Chat as u8);
+        assert_eq!(subs1.len(), 1);
+
+        // 2. Bulk File goes out alone without mixing Voice (solo stream) into the same burst
+        let (f2, _, subs2) = st.pick_next_data_frame_locked().unwrap();
+        assert!(subs2.iter().all(|s| s.stream_id == StreamId::File as u8));
+        assert_eq!(f2.stream_id, StreamId::File as u8);
+
+        // 3. Voice goes out in its own burst
+        let (f3, _, subs3) = st.pick_next_data_frame_locked().unwrap();
+        assert_eq!(f3.stream_id, StreamId::Voice as u8);
+        assert_eq!(subs3.len(), 1);
+    }
+
+    #[test]
+    fn rechunk_splits_oversized_in_flight_data_for_lower_gear() {
+        let (eng, _rig) = make_engine("NT7S", false);
+        let mut st = eng.core.state.lock().unwrap();
+        st.link_state = LinkState::Connected;
+        st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+        st.session_id = 0x3333;
+        st.acm = AcmController::new(GearId::G4, GearId::G0, GearId::G7, true, false, 0.35);
+
+        let data: Vec<u8> = (0..300).map(|i| (i & 0xFF) as u8).collect();
+        st.open_stream_locked(StreamId::File as u8, "file", false, false, 0)
+            .tx_buf
+            .extend_from_slice(&data);
+        let (f, g, subs) = st.pick_next_data_frame_locked().unwrap();
+        assert_eq!(g, GearId::G4);
+        assert_eq!(subs[0].raw_data.len(), 300);
+        st.set_in_flight_locked(f, g, 0, Vec::new(), false, Some(subs));
+
+        // Step down to G0 (max_chunk_bytes = 48) and re-chunk
+        st.acm.set_gear(GearId::G0);
+        assert!(st.rechunk_in_flight_for_current_gear_locked());
+        let inf = st.in_flight.as_ref().unwrap();
+        assert_eq!(inf.gear_id, GearId::G0);
+        assert_eq!(inf.subframes.len(), 1);
+        assert_eq!(inf.subframes[0].raw_data.len(), 48);
+        assert_eq!(inf.subframes[0].stream_offset, 0);
+        // Remaining 252 bytes stay queued at exact offset 48
+        assert_eq!(st.retry_subframes.len(), 1);
+        assert_eq!(st.retry_subframes[0].stream_offset, 48);
+        assert_eq!(st.retry_subframes[0].raw_data.len(), 252);
+    }
+
+    #[test]
+    fn rx_ooo_and_heard_maps_enforce_memory_caps_and_bad_sack_rec_gear_is_logged() {
+        let (eng, _rig) = make_engine("W7AW", false);
+        let traces = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tr_c = Arc::clone(&traces);
+        eng.set_callbacks(EngineCallbacks {
+            on_trace: Some(Arc::new(move |s| tr_c.lock().unwrap().push(s))),
+            ..Default::default()
+        });
+
+        // 1. rx_ooo per-stream cap
+        let chunk = vec![0x5Au8; 8192];
+        let n_chunks = (MAX_RX_OOO_BYTES_PER_STREAM / chunk.len()) + 12;
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            for i in 0..n_chunks {
+                st.deliver_stream_subframe_locked(
+                    (i + 1) as u16,
+                    -1,
+                    2,
+                    1000 + (i * chunk.len()) as u64,
+                    &chunk,
+                    COMP_NONE,
+                    false,
+                    false,
+                    0,
+                );
+            }
+            let total: usize = st.streams[&2].rx_ooo.values().map(Vec::len).sum();
+            assert!(total <= MAX_RX_OOO_BYTES_PER_STREAM);
+        }
+
+        // 2. heard map cap
+        let rx_dummy = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 12.0,
+            evm_db: -18.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 1.0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pkt_dummy = RxBurstPacket::from_baseband(Vec::new(), 1500.0, ohf_phy::DecodeMode::Auto);
+        for i in 0..(MAX_HEARD_STATIONS + 25) {
+            eng.core.record_heard_and_spot(
+                &format!("W1A{i:03}"),
+                &rx_dummy,
+                &pkt_dummy,
+                "BEACON",
+                "",
+                "",
+                None,
+                0,
+                None,
+                false,
+            );
+        }
+        assert!(eng.core.state.lock().unwrap().heard.len() <= MAX_HEARD_STATIONS);
+
+        // 3. Unparseable SACK rec_gear ("N7") is logged safely
+        let mut bad_sack = L2Frame::new(
+            FrameType::Sack,
+            CallsignAddress::parse("NT7S").unwrap(),
+            CallsignAddress::parse("W7AW").unwrap(),
+        );
+        bad_sack.seq = 12;
+        bad_sack.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        bad_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(1.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("rec_gear", CborValue::Text("N7".to_owned())),
+        ];
+        eng.core.handle_sack(&bad_sack);
+        assert!(traces
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("unparseable SACK rec_gear=\"N7\"")));
+    }
 }
