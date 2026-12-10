@@ -1,5 +1,24 @@
 """open-hf-2800 Phase 3 — Layer 2 IR-HARQ, ACM, Link API & Profile 1 Clients."""
 
+import os as _os
+
+
+def _cap_native_math_threads() -> None:
+    """#36: pin OpenBLAS/OpenMP/MKL to one thread before NumPy loads its BLAS.
+
+    Every daemon BLAS/LAPACK call is tiny (<= 96x96 TV-MMSE blocks), so a multi-threaded
+    OpenBLAS only adds spin-waiting worker threads: on a 2-core/4-thread laptop one faded
+    Wide decode burned ~2x its CPU time plus ~100 ms of idle spin, starving the real-time
+    RX scanner thread. `OHF_BLAS_THREADS` overrides; explicit *_NUM_THREADS always win.
+    This only has an effect if it runs before the first `import numpy` in the process.
+    """
+    n = (_os.environ.get("OHF_BLAS_THREADS") or "1").strip() or "1"
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        _os.environ.setdefault(var, n)
+
+
+_cap_native_math_threads()
+
 from .callsign import CallsignAddress, StationIDTracker, pack_callsign_6b, pack_callsign_8b, unpack_callsign_6b, unpack_callsign_8b
 from .cbor_codec import cbor_dumps, cbor_loads, compress_payload, decompress_payload
 from .frames import (

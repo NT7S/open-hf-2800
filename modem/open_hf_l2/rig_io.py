@@ -984,6 +984,11 @@ class ChannelBusyDetector:
 # Continuous Sliding-Window ZC Preamble RX Segmenter (Works Down to -12 dB SNR!)
 # ---------------------------------------------------------------------------
 
+# A 0.64 s Narrow preamble sits fully inside the 1.55 s narrow scan window and clear of the 0.08 s edge
+# guard for ~0.83 s, so the narrow cadence (check_narrow_every * scan_interval) must stay below that with
+# margin for chunk-boundary jitter. Staggering at scan_interval_sec=0.50 (1.0 s cadence) missed bursts.
+_NARROW_MAX_CADENCE_SEC = 0.75
+
 
 class StreamingBurstDetector:
     """Continuous 48 kHz audio burst detector driven by ZC preamble correlation + header length.
@@ -1016,6 +1021,11 @@ class StreamingBurstDetector:
         self.check_narrow_every = max(1, int(check_narrow_every))
         self.enable_wide = bool(enable_wide)
         self.enable_narrow = bool(enable_narrow)
+        if self.enable_narrow:
+            # Never let staggering open a narrow coverage gap, whatever scan interval a caller picks.
+            interval_sec = self.scan_step_samples / self.fs_audio
+            max_every = max(1, int(math.floor(_NARROW_MAX_CADENCE_SEC / interval_sec + 1e-9)))
+            self.check_narrow_every = min(self.check_narrow_every, max_every)
         self._bench = BenchModem()
         bs = busy_sensitivity or {}
         self.busy_detector: ChannelBusyDetector | None = (
@@ -1191,7 +1201,11 @@ class StreamingBurstDetector:
                 self._samples_since_scan = 0
             return emitted
 
-        # Idle scan: run fast FFT ZC preamble acquisition every scan_interval_sec
+        # Idle scan: run fast FFT ZC preamble acquisition every scan_interval_sec.
+        # skip_idle_scan CONSUMES a due tick (RX backpressure, or narrow slots paused under an active Wide burst).
+        # Deferring it instead (keep the tick pending, scan on the first un-shed chunk) was measured for #36 and
+        # rejected: under sustained overload every postponed scan fires together the moment the backlog dips under
+        # the threshold, pinning the queue ~50% higher (more RX latency) with no gain in decoded bursts.
         if skip_idle_scan:
             if self._samples_since_scan >= self.scan_step_samples:
                 self._samples_since_scan = 0
@@ -1356,7 +1370,7 @@ class MultiSlotBurstDetector:
                 )
                 # Stagger narrow slots across even/odd scan ticks (0.70 s per slot inside 1.55 s window)
                 # so peak per-tick CPU drops by ~2x while catching 100% of 0.64 s narrow preambles.
-                nd._scan_count = narrow_idx % 2
+                nd._scan_count = narrow_idx % nd.check_narrow_every
                 narrow_idx += 1
                 self._detectors.append(nd)
             # Issue #6: Always keep a narrow detector at 1500 Hz (wide_carrier_hz) unless a slot already covers it,
@@ -1372,7 +1386,7 @@ class MultiSlotBurstDetector:
                     enable_narrow=True,
                     enable_busy_detector=False,
                 )
-                nd._scan_count = narrow_idx % 2
+                nd._scan_count = narrow_idx % nd.check_narrow_every
                 self._detectors.append(nd)
 
     @property
@@ -2672,7 +2686,97 @@ def list_sounddevice_devices() -> list[dict[str, Any]]:
     return out
 
 
-class SoundDeviceBackend(BaseRigBackend):
+# RX backlog (in 50 ms blocks) at which idle preamble scans are shed so capture catches up (#36).
+_RX_SHED_BLOCKS_SOUNDDEVICE = 12  # _raw_rx_q holds 256 blocks; 12 = ~600 ms of latency
+_RX_SHED_BLOCKS_PIPEWIRE = 8  # the parecord pipe holds ~13 blocks (64 KiB); beyond that the backlog hides in the server
+
+
+class _RxHealthMixin:
+    """RX audio-path health counters (#36) shared by the live audio backends.
+
+    Real-time producers (the PortAudio callback, the parecord capture loop) only bump integer counters.
+    Warnings go to stdout and `on_audio_warning` (the JSONL field logger: a lock plus write and flush)
+    from the RX worker thread in `_report_rx_health_events()`, aggregated and rate-limited, so warning
+    I/O can never stall real-time capture and turn one dropped block into a cascade.
+    """
+
+    _RX_EVENT_MIN_GAP_SEC: dict[str, float] = {"audio_overflow": 1.0, "rx_queue_overflow": 1.0, "rx_scans_shed": 5.0}
+
+    def _init_rx_health(self) -> None:
+        self.input_overflows: int = 0
+        self.rx_queue_drops: int = 0
+        self.rx_scans_shed: int = 0
+        self._rx_backlog_blocks: int = 0
+        self._last_overflow_status: str = ""
+        self._rx_reported: dict[str, int] = {k: 0 for k in self._RX_EVENT_MIN_GAP_SEC}
+        self._rx_reported_mono: dict[str, float] = {k: 0.0 for k in self._RX_EVENT_MIN_GAP_SEC}
+        self._rx_report_lock = threading.Lock()
+        if not hasattr(self, "on_audio_warning"):
+            self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
+
+    def _note_rx_backlog(self, depth_blocks: int, shed_at_blocks: int) -> bool:
+        """Record the RX backlog; True when idle scans should be shed so capture can catch up."""
+        self._rx_backlog_blocks = int(depth_blocks)
+        if depth_blocks < shed_at_blocks:
+            return False
+        self.rx_scans_shed += 1
+        if self.rx_scans_shed == 1 or (self.rx_scans_shed % 100 == 0):
+            print(
+                f"[ohf-rx] Backpressure: shedding idle preamble scans to drain RX backlog "
+                f"(depth={depth_blocks} x 50 ms, total_shed={self.rx_scans_shed})",
+                flush=True,
+            )
+        return True
+
+    def _rx_backlog_now(self) -> int:
+        return int(getattr(self, "_rx_backlog_blocks", 0))
+
+    def _report_rx_health_events(self) -> None:
+        """Emit pending overflow/drop/shed warnings. Call from the RX worker thread, never from audio callbacks."""
+        now = time.monotonic()
+        on_warn = getattr(self, "on_audio_warning", None)
+        with self._rx_report_lock:
+            for kind, count in (
+                ("audio_overflow", int(self.input_overflows)),
+                ("rx_queue_overflow", int(self.rx_queue_drops)),
+                ("rx_scans_shed", int(self.rx_scans_shed)),
+            ):
+                prev = self._rx_reported[kind]
+                if count == prev:
+                    continue
+                if prev != 0 and (now - self._rx_reported_mono[kind]) < self._RX_EVENT_MIN_GAP_SEC[kind]:
+                    continue
+                self._rx_reported[kind] = count
+                self._rx_reported_mono[kind] = now
+                if kind == "audio_overflow" and (prev == 0 or count // 20 != prev // 20):
+                    print(f"[ohf-rx] WARNING: audio input overflow (count={count}, status={self._last_overflow_status})", flush=True)
+                elif kind == "rx_queue_overflow" and (prev == 0 or count // 20 != prev // 20):
+                    print(
+                        f"[ohf-rx] WARNING: RX audio backlog overflow — lost 50 ms audio block(s) (count={count})! "
+                        "CPU cannot keep up with RX scanning.",
+                        flush=True,
+                    )
+                if on_warn is None:
+                    continue
+                info: dict[str, Any] = {"count": count, "new": count - prev, "backlog_blocks": self._rx_backlog_now()}
+                if kind == "audio_overflow":
+                    info["status"] = self._last_overflow_status
+                try:
+                    on_warn(kind, info)
+                except Exception:
+                    pass
+
+    def rx_health(self) -> dict[str, Any]:
+        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed scan blocks)."""
+        # getattr: some tests build backends via __new__() without running __init__
+        return {
+            "rx_audio_drops": int(getattr(self, "input_overflows", 0) + getattr(self, "rx_queue_drops", 0)),
+            "rx_queue_depth": self._rx_backlog_now(),
+            "rx_scans_shed": int(getattr(self, "rx_scans_shed", 0)),
+        }
+
+
+class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
     """Cross-platform live 48 kHz audio backend (Windows WASAPI/MME, Linux ALSA/PipeWire, macOS CoreAudio)."""
 
     def __init__(
@@ -2734,10 +2838,8 @@ class SoundDeviceBackend(BaseRigBackend):
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
         self._recent_rms: list[float] = []
-        self.input_overflows: int = 0
-        self.rx_queue_drops: int = 0
-        self.rx_scans_shed: int = 0
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
+        self._init_rx_health()
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
         try:
@@ -2757,18 +2859,10 @@ class SoundDeviceBackend(BaseRigBackend):
         self._proc_thread.start()
 
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+        # Real-time PortAudio thread: only count problems here; the RX thread reports them (#36).
         if _status and getattr(_status, "input_overflow", False):
             self.input_overflows += 1
-            if self.input_overflows == 1 or (self.input_overflows % 20 == 0):
-                print(
-                    f"[ohf-rx] WARNING: PortAudio input overflow (count={self.input_overflows}, status={_status})",
-                    flush=True,
-                )
-            if self.on_audio_warning is not None:
-                try:
-                    self.on_audio_warning("audio_overflow", {"count": self.input_overflows, "status": str(_status)})
-                except Exception:
-                    pass
+            self._last_overflow_status = str(_status)
         if self._tx_active.is_set() or self._closed:
             return
         blk = indata[:, 0].astype(np.float64, copy=True)
@@ -2789,17 +2883,10 @@ class SoundDeviceBackend(BaseRigBackend):
             self._raw_rx_q.put_nowait(blk)
         except queue.Full:
             self.rx_queue_drops += 1
-            if self.rx_queue_drops == 1 or (self.rx_queue_drops % 20 == 0):
-                print(
-                    f"[ohf-rx] WARNING: RX audio queue overflow — dropped 50 ms block (count={self.rx_queue_drops})! "
-                    "CPU cannot keep up with RX scanning.",
-                    flush=True,
-                )
-            if self.on_audio_warning is not None:
-                try:
-                    self.on_audio_warning("rx_queue_overflow", {"count": self.rx_queue_drops, "qsize": self._raw_rx_q.qsize()})
-                except Exception:
-                    pass
+
+    def _rx_backlog_now(self) -> int:
+        q = getattr(self, "_raw_rx_q", None)
+        return int(q.qsize()) if q is not None else 0
 
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         time.sleep(max(0.15, float(duration_sec)))
@@ -2810,6 +2897,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def _detector_loop(self) -> None:
         while not self._closed:
+            self._report_rx_health_events()
             try:
                 blk = self._raw_rx_q.get(timeout=0.1)
             except queue.Empty:
@@ -2817,18 +2905,10 @@ class SoundDeviceBackend(BaseRigBackend):
             if self._tx_active.is_set():
                 self._detector.reset()
                 continue
-            # Backpressure shedding (#36): if RX audio backlog exceeds ~600 ms (12 x 50 ms blocks),
-            # defer heavy idle preamble FFT scans while still appending every audio sample and
-            # completing any active burst capture—preventing _raw_rx_q from ever overflowing.
-            q_depth = self._raw_rx_q.qsize()
-            shed = q_depth >= 12
-            if shed:
-                self.rx_scans_shed += 1
-                if self.rx_scans_shed == 1 or (self.rx_scans_shed % 100 == 0):
-                    print(
-                        f"[ohf-rx] Backpressure: shedding idle preamble scans to drain RX queue (depth={q_depth}, total_shed={self.rx_scans_shed})",
-                        flush=True,
-                    )
+            # Backpressure (#36): if the RX audio backlog exceeds ~600 ms (12 x 50 ms blocks), shed heavy
+            # idle preamble FFT scans while still appending every audio sample and completing any active
+            # burst capture, so _raw_rx_q never overflows.
+            shed = self._note_rx_backlog(self._raw_rx_q.qsize(), _RX_SHED_BLOCKS_SOUNDDEVICE)
             try:
                 for pkt in self._detector.push(blk, skip_idle_scan=shed):
                     try:
@@ -2838,13 +2918,6 @@ class SoundDeviceBackend(BaseRigBackend):
             except Exception as exc:
                 print(f"[ohf-rx] Detector error (recovered): {exc}", flush=True)
                 self._detector.reset()
-
-    def rx_health(self) -> dict[str, Any]:
-        return {
-            "rx_audio_drops": int(self.input_overflows + self.rx_queue_drops),
-            "rx_queue_depth": int(self._raw_rx_q.qsize()),
-            "rx_scans_shed": int(self.rx_scans_shed),
-        }
 
     def is_channel_busy(self) -> bool:
         return bool(self._detector.is_channel_busy)
@@ -3216,7 +3289,28 @@ class SoundDeviceBackend(BaseRigBackend):
 # ---------------------------------------------------------------------------
 
 
-class PipeWireCivBackend(BaseRigBackend):
+def _pipe_backlog_bytes(stream: Any) -> int:
+    """Bytes waiting unread in a capture pipe (Linux FIONREAD); 0 when unknown (#36 RX backlog)."""
+    try:
+        import fcntl
+        import termios
+
+        return max(0, int(struct.unpack("i", fcntl.ioctl(stream.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0]))
+    except Exception:
+        return 0
+
+
+def _pipe_capacity_bytes(stream: Any) -> int:
+    """Kernel buffer size of a pipe (Linux F_GETPIPE_SZ); 0 when unknown."""
+    try:
+        import fcntl
+
+        return int(fcntl.fcntl(stream.fileno(), getattr(fcntl, "F_GETPIPE_SZ", 1032)))
+    except Exception:
+        return 0
+
+
+class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
     """Zero-pip-dependency Linux PipeWire (`paplay`/`parecord`) 48 kHz mono audio + ZC preamble RX."""
 
     def __init__(
@@ -3269,6 +3363,8 @@ class PipeWireCivBackend(BaseRigBackend):
         self._recent_peaks: list[float] = []
         self._recent_rms: list[float] = []
         self._rec_proc: subprocess.Popen[bytes] | None = None
+        self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
+        self._init_rx_health()
         self._rx_thread = threading.Thread(target=self._rx_capture_loop, name="ohf-pw-rx", daemon=True)
         self._rx_thread.start()
 
@@ -3568,14 +3664,26 @@ class PipeWireCivBackend(BaseRigBackend):
         except OSError:
             return
         assert self._rec_proc.stdout is not None
+        rec_out = self._rec_proc.stdout
+        pipe_cap = _pipe_capacity_bytes(rec_out)
 
         while not self._closed:
-            raw = self._rec_proc.stdout.read(block_bytes)
+            self._report_rx_health_events()
+            raw = rec_out.read(block_bytes)
             if len(raw) < block_bytes:
                 break
             if self._tx_active.is_set():
                 self._detector.reset()
                 continue
+            # RX backlog (#36): detection runs inline here, so a slow scan backs audio up in the parecord pipe
+            # (~13 blocks / 64 KiB), then in the PipeWire/Pulse server's record buffer, which this process cannot
+            # see. Shed idle scans past ~400 ms of pipe backlog so the server-side buffer never has to absorb it.
+            # A full pipe only proves we are >= ~0.68 s behind, not that audio was lost, so it is reported as
+            # backlog depth (not as rx_audio_drops; parecord gives no overrun signal for this backend).
+            backlog_bytes = _pipe_backlog_bytes(rec_out)
+            if pipe_cap > 0 and backlog_bytes >= pipe_cap - block_bytes:
+                backlog_bytes = pipe_cap
+            shed = self._note_rx_backlog(backlog_bytes // block_bytes, _RX_SHED_BLOCKS_PIPEWIRE)
             blk = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
             if self.on_audio_tap is not None:
                 try:
@@ -3591,7 +3699,7 @@ class PipeWireCivBackend(BaseRigBackend):
                     self._recent_peaks.pop(0)
                     self._recent_rms.pop(0)
             try:
-                for pkt in self._detector.push(blk):
+                for pkt in self._detector.push(blk, skip_idle_scan=shed):
                     try:
                         self._rx_q.put_nowait(pkt)
                     except queue.Full:

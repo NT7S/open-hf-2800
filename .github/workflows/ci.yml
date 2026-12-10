@@ -65,6 +65,15 @@ jobs:
       - name: Run Wave 4 L2 Wire v2 tests
         run: python modem/tests/test_wave4_l2_v2.py
 
+      - name: Run RX real-time backpressure & preamble scanner tests (#35/#36)
+        run: python modem/tests/test_rx_queue_backpressure.py
+
+      - name: Run bench PHY, Wave 2 L2 reliability & Wave 3 L1 v2 tests
+        run: |
+          python bench/tests/test_bench.py
+          python modem/tests/test_wave2_l2_reliability.py
+          python bench/tests/test_wave3_l1_v2.py
+
       - name: Run ohf-daemon CPU & RAM resource-budget check
         run: python modem/tests/test_resource_budget.py --mode daemon
 

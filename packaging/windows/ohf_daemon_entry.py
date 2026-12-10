@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import sys
+
+# #36: cap OpenBLAS/OpenMP/MKL worker threads before anything can import NumPy. The daemon's
+# matrices are tiny, and spinning BLAS workers starve the RX scanner on 2-core Windows laptops.
+# (open_hf_l2/__init__.py applies the same defaults; this keeps the frozen exe explicit.)
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, (os.environ.get("OHF_BLAS_THREADS") or "1").strip() or "1")
 
 
 def main() -> int:
