@@ -139,7 +139,7 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ptt-lead-ms", type=float, default=120.0, help="PTT key-up lead time before audio (ms)")
     p.add_argument("--ptt-tail-ms", type=float, default=120.0, help="PTT release tail time after audio (ms)")
-    p.add_argument("--tx-timeout", type=float, default=15.0, help="Independent hardware-style PTT watchdog TOT in seconds (default 15.0)")
+    p.add_argument("--tx-timeout", type=float, default=25.0, help="Independent hardware-style PTT watchdog TOT in seconds (default 25.0)")
     p.add_argument("--max-link-timeouts", type=int, default=3, help="Dead-peer retry cycles before auto-disconnecting to IDLE (default 3)")
     p.add_argument("--sink", default="", help="PipeWire TX sink name (for --backend pipewire)")
     p.add_argument("--source", default="", help="PipeWire RX source name (for --backend pipewire)")

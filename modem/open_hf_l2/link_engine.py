@@ -1374,8 +1374,8 @@ class OpenHFLinkEngine:
             else:
                 self.backend.tx_gain = max(0.05, min(1.0, float(gain)))
         wd_fn = getattr(self.backend, "get_tx_timeout_sec", None)
-        wd_sec = float(wd_fn()) if callable(wd_fn) else 15.0
-        req_dur = wd_sec if duration_sec is None else float(duration_sec)
+        wd_sec = float(wd_fn()) if callable(wd_fn) else 25.0
+        req_dur = min(15.0, wd_sec) if duration_sec is None else float(duration_sec)
         max_sec = max(1.0, min(req_dur, wd_sec))
         loop_audio, cal_gear = build_calibration_waveform(
             m,

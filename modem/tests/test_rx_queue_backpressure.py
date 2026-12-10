@@ -455,6 +455,165 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
         self.assertEqual(len(srv._pending), 0)
         self.assertEqual(len(emitted), 30)
 
+    def test_sounddevice_transmit_output_stream_and_watchdog_never_deadlocks(self) -> None:
+        """Issue #38: SoundDeviceBackend.transmit() uses an explicit OutputStream, never calls cross-thread
+        sd.stop()/stream.abort() from the PTT watchdog, and always clears _tx_active so RX/waterfall recover."""
+        import time as _t
+
+        cross_thread_calls: list[str] = []
+        tx_tid: list[int] = []
+        rendered: list[np.ndarray] = []
+
+        class _FakeCallbackStop(Exception):
+            pass
+
+        class _FakeOutStream:
+            def __init__(self, *, callback, finished_callback=None, blocksize=1024, **_kw):
+                self.callback = callback
+                self.finished_callback = finished_callback
+                self.blocksize = blocksize
+                self._stop = threading.Event()
+                self._th: threading.Thread | None = None
+                self.stopped = False
+                self.aborted = False
+                self.closed = False
+
+            def start(self) -> None:
+                def _run() -> None:
+                    while not self._stop.is_set():
+                        buf = np.zeros((self.blocksize, 1), dtype=np.float32)
+                        try:
+                            self.callback(buf, self.blocksize, None, None)
+                        except _FakeCallbackStop:
+                            rendered.append(buf[:, 0].copy())
+                            break
+                        rendered.append(buf[:, 0].copy())
+                        _t.sleep(0.005)
+                    if self.finished_callback is not None:
+                        self.finished_callback()
+
+                self._th = threading.Thread(target=_run, daemon=True)
+                self._th.start()
+
+            def stop(self) -> None:
+                if tx_tid and threading.get_ident() != tx_tid[0]:
+                    cross_thread_calls.append("stream.stop")
+                self.stopped = True
+                self._stop.set()
+
+            def abort(self) -> None:
+                if tx_tid and threading.get_ident() != tx_tid[0]:
+                    cross_thread_calls.append("stream.abort")
+                self.aborted = True
+                self._stop.set()
+
+            def close(self) -> None:
+                self.closed = True
+                self._stop.set()
+                if self._th is not None:
+                    self._th.join(timeout=1.0)
+
+        class _FakeSD:
+            CallbackStop = _FakeCallbackStop
+            OutputStream = _FakeOutStream
+
+            def stop(self) -> None:
+                cross_thread_calls.append("sd.stop")
+
+        class _RecPtt(rig_io.BasePttDriver):
+            def __init__(self) -> None:
+                self.events: list[bool] = []
+
+            def set_ptt(self, on: bool) -> bool:
+                self.events.append(bool(on))
+                return True
+
+        # 1. Normal completion through OutputStream
+        be = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+        be._sd = _FakeSD()
+        be.output_device = None
+        be._out_stream = None
+        be._tx_active = threading.Event()
+        be._tx_abort = threading.Event()
+        be._tx_lock = threading.Lock()
+        be._closed = False
+        be._raw_rx_q = queue.Queue(maxsize=16)
+        be._detector = types.SimpleNamespace(reset=lambda: None)
+        be.on_audio_tap = None
+        be.tx_gain = 0.5
+        be.ptt_lead_ms = 0.0
+        be.ptt_tail_ms = 0.0
+        raw_ptt = _RecPtt()
+        be.ptt = rig_io.PttWatchdog(raw_ptt, max_tx_sec=5.0, on_timeout=lambda: be._tx_abort.set())
+        tx_tid[:] = [threading.get_ident()]
+        try:
+            be.transmit(np.zeros(100, dtype=np.complex64), np.full(2400, 0.4, dtype=np.float32))
+            self.assertFalse(be.is_tx_active())
+            self.assertFalse(be.was_tx_aborted())
+            self.assertEqual(raw_ptt.events, [True, False])
+            self.assertEqual(cross_thread_calls, [])
+            self.assertGreater(len(rendered), 0)
+        finally:
+            be.ptt.close()
+
+        # 2. Watchdog trip mid-TX (simulated 2.0 s burst under 0.12 s watchdog): must wake immediately,
+        # never call cross-thread sd.stop()/stream.abort(), unkey PTT, and clear _tx_active!
+        raw_ptt2 = _RecPtt()
+
+        def _wd_cb() -> None:
+            be._tx_abort.set()
+            if getattr(be, "_out_stream", None) is None:
+                be._sd.stop()
+
+        be.ptt = rig_io.PttWatchdog(raw_ptt2, max_tx_sec=0.12, on_timeout=_wd_cb)
+        done = threading.Event()
+
+        def _run_long_tx() -> None:
+            tx_tid[:] = [threading.get_ident()]
+            be.transmit(np.zeros(100, dtype=np.complex64), np.full(int(2.0 * AUDIO_FS_HZ), 0.2, dtype=np.float32))
+            done.set()
+
+        th = threading.Thread(target=_run_long_tx, daemon=True)
+        t0 = _t.monotonic()
+        th.start()
+        try:
+            self.assertTrue(done.wait(timeout=2.0), "transmit() hung after PttWatchdog fired (#38)")
+            self.assertLess(_t.monotonic() - t0, 1.0, "transmit() did not abort promptly on watchdog trip")
+            self.assertFalse(be.is_tx_active(), "_tx_active stayed stuck True (would freeze RX/waterfall)")
+            self.assertTrue(be.was_tx_aborted())
+            self.assertEqual(raw_ptt2.events[-1], False)
+            self.assertEqual(cross_thread_calls, [], f"unsafe cross-thread PortAudio calls: {cross_thread_calls}")
+        finally:
+            be.ptt.close()
+
+    def test_g0_connect_burst_fits_inside_default_ptt_watchdog(self) -> None:
+        """Issue #38: a full-metadata G0 CONNECT burst + lead/tail padding must stay well under default PttWatchdog."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.cbor_codec import supported_comp_names
+        from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
+
+        frame = L2Frame(
+            ftype=FrameType.CONNECT,
+            src=CallsignAddress.parse("K5CG"),
+            dst=CallsignAddress.parse("K5MMI"),
+            seq=1,
+            session_id=8187,
+            flags=make_flags(eot_id=True),
+            meta={
+                "gear": "G2",
+                "proto": "ohf2800-l2-v3.2",
+                "comp": supported_comp_names(),
+                "caps": ["chat", "file", "qso", "winlink", "kiss"],
+            },
+        )
+        tx = HARQPhyModem().encode_harq_burst(pack_l2_frame(frame), gear_id="G0", callsign="K5CG", seq_num=1)
+        default_tot = rig_io.PttWatchdog(rig_io.VoxPtt()).max_tx_sec
+        self.assertLess(
+            tx.duration_sec + 0.60,
+            default_tot - 5.0,
+            f"G0 CONNECT ({tx.duration_sec:.2f}s + 0.60s pad) too close to default PttWatchdog ({default_tot:.1f}s)",
+        )
+
     def test_low_amplitude_snr_scale_invariance(self) -> None:
         """Quiet USB audio (-75 dBFS at 20 dB SNR) must report true SNR, not collapse to +0.0 dB."""
         rng = np.random.default_rng(303)

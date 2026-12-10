@@ -170,7 +170,7 @@ class BaseRigBackend:
         ptt = getattr(self, "ptt", None)
         if ptt is not None and hasattr(ptt, "max_tx_sec"):
             return max(1.0, float(ptt.max_tx_sec))
-        return 15.0
+        return 25.0
 
     def test_ptt(self, duration_ms: int = 500) -> bool:
         return False
@@ -1753,7 +1753,7 @@ class PttWatchdog(BasePttDriver):
     def __init__(
         self,
         inner: BasePttDriver,
-        max_tx_sec: float = 15.0,
+        max_tx_sec: float = 25.0,
         on_timeout: Callable[[], None] | None = None,
     ) -> None:
         self.inner = inner
@@ -2818,7 +2818,7 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         ptt_lead_ms: float = 120.0,
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
-        tx_timeout_sec: float = 15.0,
+        tx_timeout_sec: float = 25.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
         busy_sensitivity: dict[str, float] | None = None,
@@ -2837,17 +2837,16 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         self._tx_lock = threading.Lock()
 
         def _on_wd_timeout() -> None:
+            # #38: never call PortAudio's global sd.stop() or cross-thread stream.abort() while an
+            # explicit OutputStream is active — on Windows DirectSound, cross-thread sd.stop() while
+            # another thread waits on playback can deadlock transmit() and freeze RX + the waterfall.
+            # Setting _tx_abort wakes the owning TX thread immediately (<1 ms) to stop/close cleanly.
             self._tx_abort.set()
-            st = self._out_stream
-            if st is not None:
+            if getattr(self, "_out_stream", None) is None:
                 try:
-                    st.abort()
+                    sd.stop()
                 except Exception:
                     pass
-            try:
-                sd.stop()
-            except Exception:
-                pass
 
         self.ptt: BasePttDriver = (
             raw_ptt if isinstance(raw_ptt, PttWatchdog) else PttWatchdog(raw_ptt, max_tx_sec=tx_timeout_sec, on_timeout=_on_wd_timeout)
@@ -3011,12 +3010,11 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
             self._tx_abort.set()
             st = getattr(self, "_out_stream", None)
             try:
-                if st is not None:
-                    try:
-                        st.abort()
-                    except Exception:
-                        pass
-                self._sd.stop()
+                # #38: when an explicit OutputStream is active, setting _tx_abort halts audio in the
+                # callback and wakes the owning TX thread to close the stream cleanly (avoiding
+                # Windows DirectSound cross-thread sd.stop()/stream.abort() deadlocks).
+                if st is None:
+                    self._sd.stop()
             finally:
                 try:
                     self.ptt.set_ptt(False)
@@ -3083,17 +3081,81 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
                         self.on_audio_tap(out, True)
                     except Exception:
                         pass
-            # Start playback under the TX lock: abort_tx() takes the same lock to set the abort flag and
-            # call sd.stop(), so an abort either lands before this check (no playback) or after play()
-            # has started (stop() cuts it). Then wait outside the lock.
-            with self._get_tx_lock():
-                playing = not self._tx_abort.is_set()
+            # Start playback under the TX lock. Prefer an explicit OutputStream + bounded wait (#38)
+            # over global sd.play()/sd.wait(), because cross-thread sd.stop() on Windows DirectSound
+            # can deadlock sd.wait() forever and leave _tx_active stuck True (freezing RX + waterfall).
+            out_stream_cls = getattr(self._sd, "OutputStream", None)
+            if out_stream_cls is not None and not self._tx_abort.is_set():
+                callback_stop = getattr(self._sd, "CallbackStop", StopIteration)
+                done_ev = threading.Event()
+                pos_box = [0]
+                n_out = int(out.size)
+
+                def _tx_cb(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+                    if self._tx_abort.is_set() or getattr(self, "_closed", False):
+                        outdata.fill(0.0)
+                        done_ev.set()
+                        raise callback_stop()
+                    p0 = pos_box[0]
+                    if p0 >= n_out:
+                        outdata.fill(0.0)
+                        raise callback_stop()
+                    p1 = min(n_out, p0 + frames)
+                    n_copy = p1 - p0
+                    outdata[:n_copy, 0] = out[p0:p1]
+                    if n_copy < frames:
+                        outdata[n_copy:, 0] = 0.0
+                        pos_box[0] = n_out
+                        raise callback_stop()
+                    pos_box[0] = p1
+
+                stream = out_stream_cls(
+                    device=self.output_device,
+                    samplerate=int(AUDIO_FS_HZ),
+                    channels=1,
+                    dtype="float32",
+                    blocksize=1024,
+                    callback=_tx_cb,
+                    finished_callback=done_ev.set,
+                )
+                hard_deadline = time.monotonic() + (float(n_out) / float(AUDIO_FS_HZ)) + 3.0
+                try:
+                    with self._get_tx_lock():
+                        if not self._tx_abort.is_set():
+                            self._out_stream = stream
+                            stream.start()
+                        else:
+                            done_ev.set()
+                    while not done_ev.is_set() and not self._tx_abort.is_set():
+                        rem = hard_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            print("[ohf-tx] WARNING: TX OutputStream wait timed out; forcing clean TX recovery.", flush=True)
+                            break
+                        self._tx_abort.wait(min(0.05, rem))
+                finally:
+                    with self._get_tx_lock():
+                        self._out_stream = None
+                    try:
+                        if self._tx_abort.is_set() or not done_ev.is_set():
+                            stream.abort()
+                        else:
+                            stream.stop()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            elif not self._tx_abort.is_set():
+                # Fallback for unit-test mocks exposing sd.play()/sd.wait() without OutputStream.
+                with self._get_tx_lock():
+                    playing = not self._tx_abort.is_set()
+                    if playing:
+                        self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=False)
                 if playing:
-                    self._sd.play(out, samplerate=int(AUDIO_FS_HZ), device=self.output_device, blocking=False)
-            if playing:
-                wait = getattr(self._sd, "wait", None)
-                if callable(wait):
-                    wait()
+                    wait = getattr(self._sd, "wait", None)
+                    if callable(wait):
+                        wait()
             if not self._tx_abort.is_set():
                 self._tx_abort.wait(max(self.ptt_tail_ms, 180.0) / 1000.0)
         finally:
@@ -3352,7 +3414,7 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         ptt_lead_ms: float = 120.0,
         ptt_tail_ms: float = 120.0,
         tx_gain: float = 1.0,
-        tx_timeout_sec: float = 15.0,
+        tx_timeout_sec: float = 25.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
         busy_sensitivity: dict[str, float] | None = None,
