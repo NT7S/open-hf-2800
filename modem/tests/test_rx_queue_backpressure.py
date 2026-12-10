@@ -174,6 +174,19 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
 
             self.assertEqual(backend.rx_queue_drops, 1)
             self.assertTrue(any(k == "rx_queue_overflow" for k, _ in warnings))
+            health = backend.rx_health()
+            self.assertEqual(health["rx_audio_drops"], 1)
+            self.assertIn("rx_queue_depth", health)
+            self.assertIn("rx_scans_shed", health)
+
+            # Verify OpenHFLinkEngine.get_status() propagates rx_health fields for the GUI HUD
+            from open_hf_l2.link_engine import OpenHFLinkEngine
+
+            eng = OpenHFLinkEngine("NT7S", backend)
+            st = eng.get_status()
+            self.assertEqual(st["rx_audio_drops"], 1)
+            self.assertIn("rx_queue_depth", st)
+            self.assertIn("rx_scans_shed", st)
 
             # Verify skip_idle_scan=True still preserves active burst capture without dropping samples
             det = StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)

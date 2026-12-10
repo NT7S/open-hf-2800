@@ -328,6 +328,10 @@ class BaseRigBackend:
         """CAT health for LINK_STATUS: `cat_live` is None when the PTT driver has no CAT."""
         return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
 
+    def rx_health(self) -> dict[str, Any]:
+        """RX audio/CPU buffering health for LINK_STATUS (drops, queued 50 ms blocks, shed scans)."""
+        return {"rx_audio_drops": 0, "rx_queue_depth": 0, "rx_scans_shed": 0}
+
     def get_narrow_slots_hz(self) -> list[float]:
         """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
         return []
@@ -2834,6 +2838,13 @@ class SoundDeviceBackend(BaseRigBackend):
             except Exception as exc:
                 print(f"[ohf-rx] Detector error (recovered): {exc}", flush=True)
                 self._detector.reset()
+
+    def rx_health(self) -> dict[str, Any]:
+        return {
+            "rx_audio_drops": int(self.input_overflows + self.rx_queue_drops),
+            "rx_queue_depth": int(self._raw_rx_q.qsize()),
+            "rx_scans_shed": int(self.rx_scans_shed),
+        }
 
     def is_channel_busy(self) -> bool:
         return bool(self._detector.is_channel_busy)

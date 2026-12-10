@@ -602,6 +602,42 @@ impl OhfGuiApp {
                         .clone()
                         .unwrap_or_else(|| "Peer-reported EVM <= -26 dB confirms clean <2.8 kHz TX".into());
                     pill(ui, &lbl, bg, fg).on_hover_text(tip);
+
+                    if st.rx_audio_drops > 0 {
+                        let drop_lbl = format!("RX DROPS: {}", st.rx_audio_drops);
+                        let drop_tip = format!(
+                            "Dropped {} RX audio block(s) because CPU or audio capture fell behind real time \
+                             (queue depth: {} blk, scans deferred: {}). Decoding will fail while drops occur. \
+                             Uncheck '4-Slot 500 Hz RX' in Setup, lower Waterfall FPS to 30, or close heavy apps.",
+                            st.rx_audio_drops, st.rx_queue_depth, st.rx_scans_shed
+                        );
+                        pill(
+                            ui,
+                            &drop_lbl,
+                            Color32::from_rgb(155, 28, 28),
+                            Color32::from_rgb(255, 220, 220),
+                        )
+                        .on_hover_text(drop_tip);
+                    } else if st.rx_queue_depth >= 8 || st.rx_scans_shed > 0 {
+                        let lag_lbl = if st.rx_queue_depth >= 8 {
+                            format!("RX CPU LAG ({} blk)", st.rx_queue_depth)
+                        } else {
+                            format!("RX CPU LOAD ({} shed)", st.rx_scans_shed)
+                        };
+                        let lag_tip = format!(
+                            "RX audio scanning is near this CPU's real-time limit (queue depth: {} blk, \
+                             idle scans deferred: {}). Backpressure prevented audio drops, but for more headroom \
+                             on modest PCs, uncheck '4-Slot 500 Hz RX' in Setup or lower Waterfall FPS to 30.",
+                            st.rx_queue_depth, st.rx_scans_shed
+                        );
+                        pill(
+                            ui,
+                            &lag_lbl,
+                            Color32::from_rgb(130, 82, 16),
+                            Color32::from_rgb(255, 234, 160),
+                        )
+                        .on_hover_text(lag_tip);
+                    }
                 } else if narrow_only_cfg {
                     pill(
                         ui,

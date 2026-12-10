@@ -391,6 +391,15 @@ pub struct LinkStatus {
     /// Current live digital TX gain (`0.05..=1.00`) applied by the daemon.
     #[serde(default)]
     pub tx_gain: Option<f32>,
+    /// Cumulative RX audio drops (PortAudio input overflows + RX queue overflows).
+    #[serde(default)]
+    pub rx_audio_drops: u64,
+    /// Current buffered 50 ms RX audio blocks waiting in the daemon's detector queue.
+    #[serde(default)]
+    pub rx_queue_depth: u32,
+    /// Number of idle preamble scans deferred by backpressure shedding to keep RX real-time.
+    #[serde(default)]
+    pub rx_scans_shed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

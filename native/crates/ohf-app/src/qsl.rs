@@ -1007,6 +1007,9 @@ mod tests {
             id_due_in_sec: 540.0,
             calibrating_tx: false,
             tx_gain: Some(0.5),
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
         });
         st
     }
