@@ -24,6 +24,7 @@ for _p in (REPO_ROOT / "sim", REPO_ROOT / "bench", REPO_ROOT / "modem"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from open_hf_sim.constellations import get_constellation  # noqa: E402
 from open_hf_sim.fec import get_ldpc_code  # noqa: E402
 from open_hf_sim.l1_tables import (  # noqa: E402
     L1_WIRE_VERSION,
@@ -31,6 +32,7 @@ from open_hf_sim.l1_tables import (  # noqa: E402
     lfsr_filler_bits,
     lfsr_preamble_symbols,
 )
+from open_hf_bench.audio_io import BASEBAND_FS_HZ, write_cf32  # noqa: E402
 from open_hf_bench.framing import (  # noqa: E402
     HEADER_BYTES,
     BeaconCaps,
@@ -38,7 +40,9 @@ from open_hf_bench.framing import (  # noqa: E402
     BurstHeader,
     pack_header,
 )
+from open_hf_bench.impairments import apply_cfo_and_sro  # noqa: E402
 from open_hf_l2.callsign import CallsignAddress, pack_callsign_8b  # noqa: E402
+from open_hf_l2.cw_id import cw_callsign_text, generate_cw_audio  # noqa: E402
 from open_hf_l2.frames import (  # noqa: E402
     DGRAM_HDR_BYTES,
     L2_HDR_BYTES,
@@ -56,6 +60,11 @@ from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
 
 def _sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
+
+def _sha256_real(arr: np.ndarray) -> str:
+    q = np.round(np.asarray(arr, dtype=np.float64) * 1e6).astype(np.int64)
+    return _sha256_bytes(q.tobytes())
 
 
 def _sha256_complex(arr: np.ndarray) -> str:
@@ -235,19 +244,210 @@ def export_all() -> dict:
         "narrow_sha256": _sha256_complex(lfsr_preamble_symbols(True)),
     }
 
+    # 4b. Operational constellations (exact unit-energy points & labeling)
+    out["constellations"] = {}
+    for cname in ("pi2_bpsk", "qpsk", "8psk", "16apsk", "32apsk", "64apsk", "128apsk"):
+        c = get_constellation(cname)
+        out["constellations"][cname] = {
+            "bits_per_symbol": int(c.bits_per_symbol),
+            "pi2_rotate": bool(c.pi2_rotate),
+            "points": [[float(p.real), float(p.imag)] for p in c.points],
+        }
+
     # 5. All 11 gears (G0..G7, N1..N3) end-to-end L1 bursts (rv=0 + rv=1)
     phy = HARQPhyModem()
     sample_msg = b"CQ CQ DE NT7S OPEN-HF-2800 L1 V2 GOLDEN VECTOR 73"
     out["bursts"] = {}
+    usb_check_keys = {"G0_rv0", "G4_rv0", "N2_rv0"}
     for gid in ("G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"):
         for rv in (0, 1):
             tx = phy.encode_harq_burst(sample_msg, gear_id=gid, callsign="NT7S-7", seq_num=1234, rv=rv)
-            out["bursts"][f"{gid}_rv{rv}"] = {
+            key = f"{gid}_rv{rv}"
+            entry = {
                 "header_hex": pack_header(tx.header).hex(),
                 "n_payload_blocks": tx.header.n_payload_blocks,
                 "n_bb_samples": int(len(tx.baseband_iq)),
                 "bb_sha256": _sha256_complex(tx.baseband_iq),
             }
+            if key in usb_check_keys:
+                entry["n_usb_samples"] = int(len(tx.usb_audio))
+                entry["usb_sha256"] = _sha256_real(tx.usb_audio)
+            out["bursts"][key] = entry
+
+    # 5b. Full Header-Only Micro-Beacons (narrow & wide)
+    out["beacons"] = {}
+    for bname, bkwargs in (
+        (
+            "narrow_6char",
+            dict(
+                callsign="NT7S",
+                grid="CN85kc",
+                pwr_dbm=40,
+                caps=int(BeaconCaps.POTA | BeaconCaps.WIDE | BeaconCaps.SPOTTER),
+                seq_num=173,
+                narrow_mode=True,
+            ),
+        ),
+        (
+            "wide_4char",
+            dict(
+                callsign="VP2E/W1AB/P",
+                grid="FK88",
+                pwr_dbm=37,
+                caps=int(BeaconCaps.QRP | BeaconCaps.SOTA),
+                seq_num=7,
+                narrow_mode=False,
+            ),
+        ),
+    ):
+        btx = phy.encode_beacon(**bkwargs)
+        out["beacons"][bname] = {
+            "header_hex": pack_header(btx.header).hex(),
+            "n_bb_samples": int(len(btx.baseband_iq)),
+            "bb_sha256": _sha256_complex(btx.baseband_iq),
+            "n_usb_samples": int(len(btx.usb_audio)),
+            "usb_sha256": _sha256_real(btx.usb_audio),
+        }
+
+    # 5c. Raised-cosine CW ID (§ 97.119(b)(1)) golden vectors
+    cw_wav = generate_cw_audio("DE NT7S")
+    out["cw_id"] = {
+        "callsign_texts": {
+            "NT7S-1": cw_callsign_text("NT7S-1"),
+            "KH6/W1ABC-7": cw_callsign_text("KH6/W1ABC-7"),
+            "VP2E/W1AB/P": cw_callsign_text("VP2E/W1AB/P"),
+        },
+        "de_nt7s_default": {
+            "text": "DE NT7S",
+            "n_samples": int(len(cw_wav)),
+            "rms": float(np.sqrt(np.mean(cw_wav ** 2))),
+            "sha256": _sha256_real(cw_wav),
+        },
+    }
+
+    # 5d. Python-TX -> Rust-RX impaired baseband fixtures (.cf32)
+    rx_dir = NATIVE_DIR / "test_vectors" / "rx_fixtures"
+    rx_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(20261210)
+    out["rx_fixtures"] = {}
+
+    def _add_awgn_bb(sig: np.ndarray, snr_db: float, rng_obj: np.random.Generator) -> np.ndarray:
+        # Reference SNR in 2.5 kHz noise BW at 19.2 kHz baseband sample rate
+        sig_pwr = 1.0
+        n0_per_hz = sig_pwr / (10.0 ** (snr_db / 10.0) * 2500.0)
+        var_samp = n0_per_hz * BASEBAND_FS_HZ
+        sigma = np.sqrt(var_samp / 2.0)
+        noise = sigma * (rng_obj.standard_normal(len(sig)) + 1j * rng_obj.standard_normal(len(sig)))
+        return sig + noise
+
+    # Case 1: G4 rv=0 with +87.5 Hz CFO, +55 ppm SRO, 2-tap multipath (0 & 1.67 ms), AWGN +18 dB
+    tx_g4 = phy.encode_harq_burst(sample_msg, gear_id="G4", callsign="NT7S-7", seq_num=1234, rv=0)
+    lead = np.zeros(2400, dtype=np.complex128)
+    tail = np.zeros(2400, dtype=np.complex128)
+    bb_g4 = np.concatenate([lead, tx_g4.baseband_iq, tail])
+    h_mp = np.zeros(33, dtype=np.complex128)
+    h_mp[0] = 0.8944 + 0.0j
+    h_mp[32] = 0.35 - 0.28j  # 1.67 ms delayed path
+    bb_g4 = np.convolve(bb_g4, h_mp, mode="same")
+    bb_g4 = apply_cfo_and_sro(bb_g4, fs_hz=BASEBAND_FS_HZ, cfo_hz=87.5, sro_ppm=55.0, sub_sample_delay=0.33)
+    bb_g4 = _add_awgn_bb(bb_g4, 18.0, rng)
+    write_cf32(rx_dir / "g4_hostile.cf32", bb_g4)
+    rx_check = HARQPhyModem().decode_harq_baseband(bb_g4.astype(np.complex64).astype(np.complex128), mode="wide")
+    assert rx_check.payload_ok and rx_check.payload == sample_msg, f"g4_hostile failed Python self-check: {rx_check}"
+    out["rx_fixtures"]["g4_hostile"] = {
+        "file": "rx_fixtures/g4_hostile.cf32",
+        "mode": "wide",
+        "expected_gear": "G4",
+        "expected_callsign": "NT7S-7",
+        "expected_seq": 1234,
+        "expected_rv": 0,
+        "expected_payload_hex": sample_msg.hex(),
+        "py_cfo_hz": float(rx_check.total_cfo_hz),
+        "py_sro_ppm": float(rx_check.sro_ppm),
+        "py_est_snr_db": float(rx_check.est_snr_db),
+    }
+
+    # Case 2: G7 rv=0 with 120 Hz PSU hum (4.5 deg PM + 1.2% AM) + +28 dB AWGN
+    tx_g7 = phy.encode_harq_burst(sample_msg, gear_id="G7", callsign="NT7S-7", seq_num=4321, rv=0)
+    bb_g7 = np.concatenate([np.zeros(1600, dtype=np.complex128), tx_g7.baseband_iq, np.zeros(1600, dtype=np.complex128)])
+    t_g7 = np.arange(len(bb_g7), dtype=np.float64) / BASEBAND_FS_HZ
+    hum_am = 1.0 + 0.012 * np.cos(2.0 * np.pi * 120.0 * t_g7 + 0.4)
+    hum_pm = np.exp(1j * np.deg2rad(4.5) * np.sin(2.0 * np.pi * 120.0 * t_g7 + 0.2))
+    bb_g7 = _add_awgn_bb(bb_g7 * hum_am * hum_pm, 28.0, rng)
+    write_cf32(rx_dir / "g7_hum120.cf32", bb_g7)
+    rx_g7 = HARQPhyModem().decode_harq_baseband(bb_g7.astype(np.complex64).astype(np.complex128), mode="wide")
+    assert rx_g7.payload_ok and rx_g7.payload == sample_msg, f"g7_hum120 failed Python self-check: {rx_g7}"
+    out["rx_fixtures"]["g7_hum120"] = {
+        "file": "rx_fixtures/g7_hum120.cf32",
+        "mode": "wide",
+        "expected_gear": "G7",
+        "expected_callsign": "NT7S-7",
+        "expected_seq": 4321,
+        "expected_rv": 0,
+        "expected_payload_hex": sample_msg.hex(),
+        "py_hum_freq_hz": float(rx_g7.hum_freq_hz),
+        "py_hum_gain_db": float(rx_g7.hum_gain_db),
+    }
+
+    # Case 3: Wide micro-beacon with +45 Hz CFO + +8 dB AWGN
+    tx_bw = phy.encode_beacon(
+        callsign="VP2E/W1AB/P",
+        grid="FK88",
+        pwr_dbm=37,
+        caps=int(BeaconCaps.QRP | BeaconCaps.SOTA),
+        seq_num=7,
+        narrow_mode=False,
+    )
+    bb_bw = np.concatenate([np.zeros(1600, dtype=np.complex128), tx_bw.baseband_iq, np.zeros(1600, dtype=np.complex128)])
+    bb_bw = apply_cfo_and_sro(bb_bw, fs_hz=BASEBAND_FS_HZ, cfo_hz=45.0)
+    bb_bw = _add_awgn_bb(bb_bw, 8.0, rng)
+    write_cf32(rx_dir / "beacon_wide.cf32", bb_bw)
+    rx_bw = HARQPhyModem().decode_harq_baseband(bb_bw.astype(np.complex64).astype(np.complex128), mode="wide")
+    assert rx_bw.header_ok and rx_bw.header is not None and rx_bw.header.is_beacon and rx_bw.header.beacon is not None
+    assert rx_bw.header.beacon.grid == "FK88"
+    out["rx_fixtures"]["beacon_wide"] = {
+        "file": "rx_fixtures/beacon_wide.cf32",
+        "mode": "wide",
+        "expected_callsign": "VP2E/W1AB/P",
+        "expected_grid": "FK88",
+        "expected_pwr_dbm": 37,
+        "expected_caps": int(BeaconCaps.QRP | BeaconCaps.SOTA),
+        "expected_beacon_seq": 7,
+    }
+
+    # Case 4: HARQ RV0 fails CRC-32 alone, RV0 + RV1 jointly passes CRC-32!
+    harq_msg = b"TYPE-II IR-HARQ GOLDEN REPAIR TEST NT7S 73"
+    tx_h0 = phy.encode_harq_burst(harq_msg, gear_id="G4", callsign="NT7S-7", seq_num=777, rv=0)
+    tx_h1 = phy.encode_harq_burst(harq_msg, gear_id="G4", callsign="NT7S-7", seq_num=777, rv=1)
+    bb_h0_clean = np.concatenate([np.zeros(1200, dtype=np.complex128), tx_h0.baseband_iq, np.zeros(1200, dtype=np.complex128)])
+    bb_h1_clean = np.concatenate([np.zeros(1200, dtype=np.complex128), tx_h1.baseband_iq, np.zeros(1200, dtype=np.complex128)])
+    harq_found = False
+    for snr_try in (10.5, 10.0, 9.5, 9.0, 8.5, 8.0):
+        for _ in range(8):
+            b0 = _add_awgn_bb(bb_h0_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
+            b1 = _add_awgn_bb(bb_h1_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
+            m_try = HARQPhyModem()
+            r0 = m_try.decode_harq_baseband(b0, mode="wide")
+            if r0.header_ok and not r0.payload_ok:
+                r1 = m_try.decode_harq_baseband(b1, mode="wide")
+                if r1.header_ok and r1.payload_ok and r1.harq_combined and r1.payload == harq_msg:
+                    write_cf32(rx_dir / "g4_harq_rv0.cf32", b0)
+                    write_cf32(rx_dir / "g4_harq_rv1.cf32", b1)
+                    out["rx_fixtures"]["g4_harq_pair"] = {
+                        "file_rv0": "rx_fixtures/g4_harq_rv0.cf32",
+                        "file_rv1": "rx_fixtures/g4_harq_rv1.cf32",
+                        "mode": "wide",
+                        "expected_gear": "G4",
+                        "expected_callsign": "NT7S-7",
+                        "expected_seq": 777,
+                        "expected_payload_hex": harq_msg.hex(),
+                        "snr_db": snr_try,
+                    }
+                    harq_found = True
+                    break
+        if harq_found:
+            break
+    assert harq_found, "Could not synthesize a deterministic RV0-fail / RV0+RV1-pass HARQ fixture"
 
     # 6. L2 Wire v2 (0x32) frames
     src = CallsignAddress.parse("NT7S-1")

@@ -1,8 +1,47 @@
-//! `ohf-phy` — Frozen L1 Wire v2 (`0x42`) physical layer (Milestone 4.2).
+//! `ohf-phy` — Frozen L1 Wire v2 (`0x42`) physical layer for `open-hf-2800`.
+//!
+//! Bit-exact Rust port of `UW-SC-FDE`, `APSK`, `N=576` QC-LDPC, Type-II IR-HARQ (`RV0`–`RV3`),
+//! asynchronous LFSR preamble sync, adaptive TV-MMSE/Turbo-FDE equalization, blind UW mains-hum
+//! cancellation, Header-Only Micro-Beacons, and § 97.119(b)(1) raised-cosine CW ID.
 
+pub mod blanker;
+pub mod constellations;
+pub mod cw_id;
+pub mod equalizer;
+pub mod filters;
+pub mod framing;
+pub mod harq;
+pub mod hum;
+pub mod ldpc;
+mod linalg;
+pub mod modem;
+pub mod sync;
+pub mod tables;
+
+pub use blanker::{apply_qrn_blanker, BlankerConfig, BlankerMode};
+pub use constellations::{
+    demap_hard, demap_llr_max_log, get_constellation, map_bits, soft_symbols_from_llrs,
+    Constellation,
+};
+pub use cw_id::{
+    cw_callsign_text, generate_cw_audio, CwAudioParams, CwIdError, CW_ID_DEFAULT_AMPLITUDE,
+    CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, CW_ID_MAX_WPM, CW_ID_MIN_WPM,
+};
+pub use framing::{
+    bits_to_bytes, bytes_to_bits, crc16_ccitt, crc24q, crc32_ieee, pack_beacon_48b, pack_header,
+    pack_maidenhead_grid, pack_payload_with_crc32, unpack_beacon_48b, unpack_header,
+    unpack_maidenhead_grid, unpack_payload_with_crc32, BeaconInfo, BurstHeader, FramingError,
+};
+pub use harq::{get_ir_harq_codec, HarqSoftEntry, IrHarqCodec};
+pub use ldpc::{get_ldpc_code, LdpcDecodeResult, QcLdpcCode};
+pub use modem::{DecodeMode, HarqPhyModem, HarqRxResult, PhyError, TxBurst};
 pub use ohf_proto::GearId;
-
-/// L1 wire magic+version byte (`0x42`).
-pub const L1_HEADER_MAGIC_VER: u8 = 0x42;
-/// Fixed L1 v2 burst header length (18 bytes = 144 bits = K of N=576 R=1/4 QC-LDPC).
-pub const L1_HEADER_BYTES: usize = 18;
+pub use sync::{
+    acquire_preamble, refine_earliest_path_from_uws, track_fine_cfo_and_sro_from_uws,
+    SyncAcquisition, TrackingEstimate,
+};
+pub use tables::{
+    closed_form_interleaver, gear_spec, interleaver_tag_for_rv, lfsr_filler_bits,
+    lfsr_preamble_symbols, mode_geom, zadoff_chu_sequence, CodeRate, ConstellationId, GearSpec,
+    ModeGeom, L1_HEADER_BYTES, L1_HEADER_MAGIC_VER, L1_WIRE_VERSION,
+};

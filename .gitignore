@@ -16,6 +16,7 @@ native/target/
 *.iq
 *.raw
 *.cf32
+!native/test_vectors/rx_fixtures/*.cf32
 *.fc32
 *.npy
 *.npz
