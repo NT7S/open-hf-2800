@@ -161,6 +161,9 @@ pub struct ClientConfig {
     pub narrow_only: bool,
     pub narrow_slots_enabled: bool,
     pub monitor_dgrams: bool,
+    /// Send raised-cosine audio CW ID (<=20 WPM) after QSO disconnect and on 10-min periodic ID expiry.
+    #[serde(default = "default_true")]
+    pub cw_id_enabled: bool,
 
     // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
@@ -253,6 +256,7 @@ impl Default for ClientConfig {
             narrow_only: false,
             narrow_slots_enabled: false,
             monitor_dgrams: true,
+            cw_id_enabled: true,
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
@@ -299,6 +303,10 @@ fn sanitize_profile(name: &str) -> String {
 
 fn default_busy_sensitivity() -> String {
     "normal".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Longest auto-expire accepted in Setup (24 hours).
@@ -437,6 +445,7 @@ mod tests {
         assert!(!cfg.rigctld_managed, "managed rigctld must stay opt-in for existing setups");
         assert_eq!(cfg.rigctld_model, 2036);
         assert_eq!(cfg.rigctld_rig_path, "127.0.0.1:60000");
+        assert!(cfg.cw_id_enabled, "CW ID should default to enabled on existing configs too");
     }
 
     #[test]
@@ -444,6 +453,7 @@ mod tests {
         let cfg = ClientConfig::default();
         assert_eq!(cfg.waterfall_fps, 30);
         assert!(!cfg.narrow_slots_enabled);
+        assert!(cfg.cw_id_enabled);
     }
 
     #[test]

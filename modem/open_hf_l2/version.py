@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-__version__ = "0.4.0-beta.8"
+__version__ = "0.4.0-beta.9"
 
 BUILD_VERSION_FILE = "BUILD-VERSION.txt"
 

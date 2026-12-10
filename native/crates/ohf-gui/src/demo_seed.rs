@@ -119,6 +119,8 @@ pub fn seed_demo_state(st: &mut AppState) {
         beacon_interval_sec: 0.0,
         id_count: 2,
         id_due_in_sec: 482.0,
+        cw_id_enabled: true,
+        cw_id_tx_count: 0,
         calibrating_tx: false,
         tx_gain: Some(0.50),
         rx_audio_drops: 0,

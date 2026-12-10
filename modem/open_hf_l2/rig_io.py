@@ -93,6 +93,17 @@ class RxBurstPacket:
 BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "160m": 1_842_000.0,
     "80m": 3_581_000.0,  # fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
+    "60m": 5_357_000.0,       # US 60m Ch 3 USB dial (center 5358.5 kHz)
+    "60m1": 5_330_500.0,      # US 60m Ch 1 USB dial (center 5332.0 kHz)
+    "60mch1": 5_330_500.0,
+    "60m2": 5_346_500.0,      # US 60m Ch 2 USB dial (center 5348.0 kHz)
+    "60mch2": 5_346_500.0,
+    "60m3": 5_357_000.0,      # US 60m Ch 3 USB dial (center 5358.5 kHz)
+    "60mch3": 5_357_000.0,
+    "60m4": 5_371_500.0,      # US 60m Ch 4 USB dial (center 5373.0 kHz)
+    "60mch4": 5_371_500.0,
+    "60m5": 5_403_500.0,      # US 60m Ch 5 USB dial (center 5405.0 kHz)
+    "60mch5": 5_403_500.0,
     "40m": 7_088_000.0,
     "30m": 10_133_000.0,
     "20m": 14_115_000.0,
@@ -184,6 +195,11 @@ class BaseRigBackend:
 
     def transmit(self, baseband_iq: np.ndarray, usb_audio: np.ndarray) -> None:
         raise NotImplementedError
+
+    def transmit_cw(self, usb_audio: np.ndarray) -> bool:
+        """Transmit an audio-only CW ID waveform (48 kHz mono float64). Returns True if completed."""
+        self.transmit(np.empty(0, dtype=np.complex128), usb_audio)
+        return not bool(getattr(self, "was_tx_aborted", lambda: False)())
 
     def transmit_continuous(self, loop_audio: np.ndarray, *, max_sec: float = 15.0) -> dict[str, Any]:
         """Loop `loop_audio` continuously with live `self.tx_gain` scaling until `abort_tx()` or `max_sec`."""
@@ -2229,6 +2245,8 @@ class SimRigBackend(BaseRigBackend):
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
         self.forced_rx_active: bool = False
         self.simulated_cat_freq_hz: float | None = None
+        self.cw_id_count: int = 0
+        self.last_cw_audio: np.ndarray | None = None
 
     def is_channel_busy(self) -> bool:
         return bool(self.forced_rx_active)
@@ -2259,6 +2277,13 @@ class SimRigBackend(BaseRigBackend):
             return
         self.hub.broadcast(self.callsign, baseband_iq)
 
+    def transmit_cw(self, usb_audio: np.ndarray) -> bool:
+        if not self._begin_simple_tx():
+            return False
+        self.cw_id_count += 1
+        self.last_cw_audio = np.asarray(usb_audio, dtype=np.float64).copy()
+        return True
+
     def receive(self, timeout_sec: float = 0.25) -> RxBurstPacket | None:
         try:
             return self._rx_q.get(timeout=timeout_sec)
@@ -2285,6 +2310,8 @@ class UdpAudioBackend(BaseRigBackend):
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
         self._closed = False
         self._tx_id = 0
+        self.cw_id_count: int = 0
+        self.last_cw_audio: np.ndarray | None = None
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._rx_thread.start()
 
@@ -2303,6 +2330,19 @@ class UdpAudioBackend(BaseRigBackend):
         for idx, ch in enumerate(chunks):
             pkt = struct.pack(">HHH", self._tx_id, idx, total) + ch
             self._sock.sendto(pkt, self.peer)
+
+    def transmit_cw(self, usb_audio: np.ndarray) -> bool:
+        if not self._begin_simple_tx():
+            return False
+        arr = np.asarray(usb_audio, dtype=np.float64)
+        if self.on_audio_tap is not None:
+            try:
+                self.on_audio_tap(arr, True)
+            except Exception:
+                pass
+        self.cw_id_count += 1
+        self.last_cw_audio = arr.copy()
+        return True
 
     def _rx_loop(self) -> None:
         assemblies: dict[int, dict[int, bytes]] = {}

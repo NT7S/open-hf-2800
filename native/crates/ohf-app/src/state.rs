@@ -84,6 +84,10 @@ pub struct ChatMessage {
     pub tx_seq: Option<u16>,
     /// Live / latched transmission status for local messages.
     pub tx_status: Option<ChatTxStatus>,
+    /// Source callsign of an incoming CQ / datagram that the operator can click to Connect.
+    pub reply_callsign: Option<String>,
+    /// Audio carrier frequency (Hz) where the incoming CQ / datagram was received.
+    pub reply_carrier_hz: Option<f32>,
 }
 
 impl ChatMessage {
@@ -344,6 +348,8 @@ impl AppState {
             is_system,
             tx_seq: None,
             tx_status,
+            reply_callsign: None,
+            reply_carrier_hz: None,
         });
         id
     }
@@ -684,6 +690,12 @@ impl AppState {
                         false,
                         false,
                     );
+                    if !src.trim().is_empty() {
+                        if let Some(last) = self.chat.back_mut() {
+                            last.reply_callsign = Some(src.clone());
+                            last.reply_carrier_hz = carrier_hz;
+                        }
+                    }
                 }
                 if self.auto_cq.active && self.auto_cq.stop_on_reply && addressed_to_us {
                     let reason = format!("Reply received from {src}");
@@ -1334,6 +1346,16 @@ impl AppController {
         self.send_cmd_async(ControlCmd::Disconnect);
     }
 
+    pub fn abort_link(&self) {
+        self.stop_auto_cq("Aborted by operator");
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some("Aborted active session / TX queue.".into());
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::Abort);
+    }
+
     pub fn send_chat(&self, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1877,7 +1899,17 @@ impl AppController {
     }
 
     pub fn id_now(&self) {
-        self.send_cmd_async(ControlCmd::IdNow { text: String::new() });
+        let cw = {
+            let st = self.state.lock().unwrap();
+            st.link_status
+                .as_ref()
+                .map(|ls| ls.cw_id_enabled)
+                .unwrap_or(st.config.cw_id_enabled)
+        };
+        self.send_cmd_async(ControlCmd::IdNow {
+            text: String::new(),
+            cw,
+        });
     }
 
     pub fn send_beacon_now(&self) {

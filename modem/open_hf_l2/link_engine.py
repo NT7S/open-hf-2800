@@ -28,6 +28,7 @@ from open_hf_bench.framing import BeaconCaps, BeaconInfo
 
 from .acm import ACMController, GEAR_LADDER, recommend_narrow_gear_for_snr
 from .callsign import CallsignAddress, StationIDTracker
+from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, generate_cw_audio
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import (
     MAX_BURST_SUBFRAMES,
@@ -220,10 +221,10 @@ BUSY_RELEARN_QSY_HZ = 100.0
 
 
 _BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
-    ("160m", 1_800_000.0, 2_000_000.0), ("80m", 3_500_000.0, 4_000_000.0), ("60m", 5_330_000.0, 5_410_000.0),
+    ("160m", 1_800_000.0, 2_000_000.0), ("80m", 3_500_000.0, 4_000_000.0), ("60m", 5_300_000.0, 5_410_000.0),
     ("40m", 7_000_000.0, 7_300_000.0), ("30m", 10_100_000.0, 10_150_000.0), ("20m", 14_000_000.0, 14_350_000.0),
     ("17m", 18_068_000.0, 18_168_000.0), ("15m", 21_000_000.0, 21_450_000.0), ("12m", 24_890_000.0, 24_990_000.0),
-    ("10m", 28_000_000.0, 29_700_000.0),
+    ("10m", 28_000_000.0, 29_700_000.0), ("6m", 50_000_000.0, 54_000_000.0),
 )
 
 
@@ -335,6 +336,9 @@ class OpenHFLinkEngine:
         auto_ack_anycast_dgrams: bool = False,
         dgram_dedup_ttl_sec: float = 120.0,
         tx_expire_sec: float = 0.0,
+        cw_id_enabled: bool = True,
+        cw_id_wpm: float = CW_ID_DEFAULT_WPM,
+        cw_id_tone_hz: float = CW_ID_DEFAULT_TONE_HZ,
     ) -> None:
         self.local_addr = CallsignAddress.parse(callsign)
         self.local_aliases: list[CallsignAddress] = []
@@ -373,6 +377,12 @@ class OpenHFLinkEngine:
         self.max_harq_attempts = int(max_harq_attempts)
         self.max_link_timeouts = max(1, int(max_link_timeouts))
         self.id_tracker = StationIDTracker(self.local_addr.format(), max_interval_sec=id_interval_sec)
+        self.cw_id_enabled: bool = bool(cw_id_enabled)
+        self.cw_id_wpm: float = float(cw_id_wpm)
+        self.cw_id_tone_hz: float = float(cw_id_tone_hz)
+        self.cw_id_tx_count: int = 0
+        self._session_had_tx: bool = False
+        self._pending_cw_id: tuple[str, str, float, float] | None = None  # (reason, text, not_before, expires)
         self.monitor_dgrams = bool(monitor_dgrams)
         self.auto_ack_anycast_dgrams = bool(auto_ack_anycast_dgrams)
         self.dgram_dedup_ttl_sec = float(dgram_dedup_ttl_sec)
@@ -566,6 +576,7 @@ class OpenHFLinkEngine:
         self._rx_delivered_seqs.clear()
         self._consecutive_link_timeouts = 0
         self._busy_tx_wait_since = 0.0
+        self._session_had_tx = False
         self.session_id = 0
         self.peer_capabilities = []
         self.peer_supports_zstd = False
@@ -588,6 +599,8 @@ class OpenHFLinkEngine:
 
     def connect(self, peer_callsign: str, initial_gear: str | None = None, carrier_hz: float | None = None) -> None:
         with self._lock:
+            if self._pending_cw_id is not None and self._pending_cw_id[0] in ("disconnect", "peer_disconnect"):
+                self._pending_cw_id = None
             self._restore_base_narrow_mode()
             # Data queued while IDLE is meant for this peer; data left from another session is not
             self._reset_session_state(keep_queued=self.peer_addr is None)
@@ -631,7 +644,12 @@ class OpenHFLinkEngine:
             self._emit_state()
 
     def abort(self) -> None:
-        """Immediately abort any active link/TX queue and return to IDLE (used by TNC ABORT)."""
+        """Immediately abort any active link/TX queue/calibration and return to IDLE (TNC ABORT / GUI Abort)."""
+        if self._calibrating_tx:
+            try:
+                self.stop_calibrate_tx()
+            except Exception:
+                pass
         abort = getattr(self.backend, "abort_tx", None)
         if abort is not None and self.backend.is_tx_active():
             try:
@@ -640,14 +658,48 @@ class OpenHFLinkEngine:
                 pass
         with self._lock:
             self._pending_control_tx.clear()
+            self._pending_dgrams_tx.clear()
+            self._pending_beacons_tx.clear()
+            self._pending_cw_id = None
             self._reset_session_state()
+            self.last_disconnect_reason = "aborted"
             self.state = "IDLE"
             self.peer_addr = None
             self.active_called_addr = None
             self.connect_originator = ""
             self.session_carrier_hz = USB_CARRIER_HZ
             self._restore_base_narrow_mode()
+            self._tx_event_seq += 1
+            self._trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE")
             self._emit_state()
+
+    def set_cw_id_enabled(self, enabled: bool) -> bool:
+        """Enable or disable audio CW ID after disconnect and on periodic § 97.119 expiry."""
+        with self._lock:
+            self.cw_id_enabled = bool(enabled)
+            if not self.cw_id_enabled and self._pending_cw_id is not None and self._pending_cw_id[0] != "manual":
+                self._pending_cw_id = None
+            self._trace(f"[ID] Audio CW ID {'enabled' if self.cw_id_enabled else 'disabled'}")
+            return self.cw_id_enabled
+
+    def _queue_cw_id_locked(
+        self,
+        reason: str,
+        text: str = "",
+        *,
+        delay_sec: float = 0.0,
+        ttl_sec: float = 20.0,
+    ) -> None:
+        now = time.monotonic()
+        msg = text.strip().upper() if text.strip() else cw_callsign_text(self.local_addr.format())
+        not_before = now + max(0.0, float(delay_sec))
+        expires = not_before + max(2.0, float(ttl_sec))
+        self._pending_cw_id = (reason, msg, not_before, expires)
+
+    def send_cw_id_now(self, text: str = "") -> None:
+        """Queue an immediate raised-cosine audio CW station ID (§ 97.119(b)(1))."""
+        with self._lock:
+            self._queue_cw_id_locked("manual", text, delay_sec=0.0, ttl_sec=30.0)
 
     def set_narrow_only(self, enabled: bool) -> bool:
         """Switch ACM between 500 Hz Narrowband ladder (G0, N1..N3) and Wideband ladder (G0..G7).
@@ -1900,6 +1952,8 @@ class OpenHFLinkEngine:
                 "beacon_interval_sec": float(self._beacon_cfg.get("interval_sec", 0.0)),
                 "id_count": self.id_tracker.id_count,
                 "id_due_in_sec": round(self.id_tracker.seconds_until_id_due(), 1),
+                "cw_id_enabled": bool(self.cw_id_enabled),
+                "cw_id_tx_count": int(self.cw_id_tx_count),
                 "calibrating_tx": bool(self._calibrating_tx),
                 "tx_gain": round(float(getattr(self.backend, "tx_gain", 1.0)), 3),
             }
@@ -2125,12 +2179,76 @@ class OpenHFLinkEngine:
         was_aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
         if not was_aborted:
             self.frames_tx += 1
+            if self.state in ("CONNECTING", "CONNECTED", "DISCONNECTING"):
+                self._session_had_tx = True
             self.id_tracker.record_tx(included_explicit_id=explicit_id)
             return False
         keyed = bool(getattr(self.backend, "was_tx_keyed", lambda: False)())
         if keyed:
+            if self.state in ("CONNECTING", "CONNECTED", "DISCONNECTING"):
+                self._session_had_tx = True
             self.id_tracker.record_tx(included_explicit_id=False)
         return True
+
+    def _transmit_cw_id(self, reason: str, text: str) -> bool:
+        """Synthesize and transmit a raised-cosine audio CW station ID (§ 97.119(b)(1))."""
+        if self._stopping or self.tx_hold or self._calibrating_tx:
+            return False
+        if self.unattended:
+            dial_hz = self.backend.get_dial_freq_hz()
+            if not self.backend.has_live_cat_freq() or dial_hz is None or dial_hz <= 0:
+                self.regulatory_blocks += 1
+                self._trace("[REGULATORY] CW ID blocked in --unattended mode: live CAT dial frequency is unknown.")
+                return False
+        try:
+            cw_audio = generate_cw_audio(
+                text,
+                fs_hz=AUDIO_FS_HZ,
+                tone_hz=self.cw_id_tone_hz,
+                wpm=self.cw_id_wpm,
+            )
+        except Exception as exc:
+            self._trace(f"[ID] CW ID synthesis failed for {text!r}: {exc}")
+            return False
+
+        self._trace(
+            f"[ID] Sending CW ID '{text}' ({self.cw_id_wpm:.0f} WPM @ {self.cw_id_tone_hz:.0f} Hz, reason={reason})"
+        )
+        if self.on_ptt_change is not None:
+            self.on_ptt_change(True)
+        completed = False
+        try:
+            tx_cw = getattr(self.backend, "transmit_cw", None)
+            if callable(tx_cw):
+                completed = bool(tx_cw(cw_audio))
+            else:
+                self.backend.transmit(np.empty(0, dtype=np.complex128), cw_audio)
+                completed = not bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+        finally:
+            if self.on_ptt_change is not None:
+                self.on_ptt_change(False)
+
+        if completed:
+            with self._lock:
+                self.id_tracker.record_id_sent()
+                self.cw_id_tx_count += 1
+            if self.logger is not None:
+                self.logger.log_event(
+                    "cw_id_tx",
+                    text=text,
+                    reason=reason,
+                    wpm=round(self.cw_id_wpm, 1),
+                    tone_hz=round(self.cw_id_tone_hz, 1),
+                    duration_sec=round(len(cw_audio) / float(AUDIO_FS_HZ), 2),
+                )
+        else:
+            keyed = bool(getattr(self.backend, "was_tx_keyed", lambda: False)())
+            if keyed:
+                with self._lock:
+                    self.id_tracker.record_tx(included_explicit_id=False)
+        if self.on_status_update is not None:
+            self.on_status_update(self.get_status())
+        return completed
 
     def _transmit_beacon(self, bcn: PendingBeacon, pre_tx_gate: Callable[[], bool] | None = None) -> bool:
         bcn_gear = "G0" if bcn.narrow_mode else "G1"
@@ -2479,12 +2597,12 @@ class OpenHFLinkEngine:
             # 2. Enforce § 97.119 periodic 10-minute ID timer (with backoff if regulatory-blocked)
             now = time.monotonic()
             with self._lock:
-                if (
-                    self.id_tracker.id_due_periodic()
-                    and now >= self._id_retry_after
-                    and not any(c.frame.ftype == FrameType.ID_FRAME for c in self._pending_control_tx)
-                ):
-                    self.send_station_id()
+                if self.id_tracker.id_due_periodic() and now >= self._id_retry_after:
+                    if self.cw_id_enabled:
+                        if self._pending_cw_id is None:
+                            self._queue_cw_id_locked("periodic", delay_sec=0.0, ttl_sec=30.0)
+                    elif not any(c.frame.ftype == FrameType.ID_FRAME for c in self._pending_control_tx):
+                        self.send_station_id()
 
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: PendingControl | None = None
@@ -2560,7 +2678,28 @@ class OpenHFLinkEngine:
                             self.connect_originator = ""
                             self.session_carrier_hz = USB_CARRIER_HZ
                             self._restore_base_narrow_mode()
+                            if self.cw_id_enabled and sent_ctrl and not self._stopping and not self.tx_hold:
+                                self._queue_cw_id_locked("disconnect", delay_sec=0.0, ttl_sec=15.0)
                             self._emit_state()
+                return
+
+            # 3a. Drain queued audio CW ID (disconnect EOT, 10-min periodic expiry, or manual CW ID)
+            cw_job: tuple[str, str, float, float] | None = None
+            now_cw = time.monotonic()
+            with self._lock:
+                if self._pending_cw_id is not None:
+                    cw_reason, cw_text, cw_not_before, cw_expires = self._pending_cw_id
+                    if now_cw > cw_expires:
+                        self._pending_cw_id = None
+                    elif now_cw >= cw_not_before:
+                        if cw_reason != "peer_disconnect" or not self.is_tx_held():
+                            cw_job = self._pending_cw_id
+                            self._pending_cw_id = None
+            if cw_job is not None:
+                sent_cw = self._transmit_cw_id(cw_job[0], cw_job[1])
+                if not sent_cw and cw_job[0] == "periodic" and not self.tx_hold:
+                    with self._lock:
+                        self._id_retry_after = time.monotonic() + 5.0
                 return
 
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
@@ -3879,7 +4018,11 @@ class OpenHFLinkEngine:
                         f"[L2] Ignored DISCONNECT from {frame.src.format()} (sid=0x{frame.session_id:04x}, active=0x{self.session_id:04x})"
                     )
                     return
-                if self.id_tracker.id_due_eot():
+                had_tx = self._session_had_tx or self.id_tracker.id_due_eot()
+                if self.cw_id_enabled:
+                    if had_tx:
+                        self._queue_cw_id_locked("peer_disconnect", delay_sec=0.15, ttl_sec=15.0)
+                elif self.id_tracker.id_due_eot():
                     self.send_station_id(f"DE {self.local_addr.format()} 73")
                 self._reset_session_state()
                 self.last_disconnect_reason = "peer_disconnect"

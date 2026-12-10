@@ -38,7 +38,7 @@ jobs:
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "setuptools>=68" "numpy==2.5.5" "pyserial==3.5" "zstandard>=0.22"
+          pip install "setuptools>=68" "numpy==2.5.5" "pyserial==3.5" "zstandard>=0.22" "pytest>=8"
           pip install --no-build-isolation --no-deps .
 
       - name: Run GUI telemetry, CAT, TNC & KISS regression tests
@@ -67,6 +67,13 @@ jobs:
 
       - name: Run RX real-time backpressure & preamble scanner tests (#35/#36)
         run: python modem/tests/test_rx_queue_backpressure.py
+
+      - name: Run beta.9 UX, CW ID & 160m-6m band tests (#34/#39)
+        run: python modem/tests/test_beta9_ux_and_bands.py
+
+      - name: Run K5PO BUSY detector & live settings tests (fix10/fix11, #42)
+        run: |
+          python -m pytest modem/tests/test_busy_fix10.py modem/tests/test_fix11_busy_tuning.py modem/tests/test_fix11_live_busy_settings.py modem/tests/test_session_log_fix10.py modem/tests/test_busy_adaptive.py modem/tests/test_busy_occupied_channel.py
 
       - name: Run bench PHY, Wave 2 L2 reliability & Wave 3 L1 v2 tests
         run: |

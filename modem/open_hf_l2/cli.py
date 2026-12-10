@@ -229,6 +229,24 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         help="BUSY detector sensitivity. normal = defaults; low = thresholds +3 dB and 7-of-9 hop persistence",
     )
     p.add_argument(
+        "--cw-id",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Send raised-cosine audio CW ID (<=20 WPM) after QSO disconnect and on 10-min periodic § 97.119 expiry (default: enabled)",
+    )
+    p.add_argument(
+        "--cw-id-wpm",
+        type=float,
+        default=18.0,
+        help="Audio CW ID speed in WPM (clamped to 5..20 WPM per 47 CFR § 97.119(b)(1); default: 18)",
+    )
+    p.add_argument(
+        "--cw-id-tone-hz",
+        type=float,
+        default=750.0,
+        help="Audio CW ID tone frequency in Hz (default: 750)",
+    )
+    p.add_argument(
         "--busy-threshold-offset-db",
         type=float,
         default=0.0,
@@ -564,6 +582,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             ignore_busy=args.ignore_busy,
             auto_ack_anycast_dgrams=args.auto_ack_anycast,
             tx_expire_sec=args.tx_expire_sec,
+            cw_id_enabled=args.cw_id,
+            cw_id_wpm=args.cw_id_wpm,
+            cw_id_tone_hz=args.cw_id_tone_hz,
         )
         engine.busy_sensitivity = engine_busy_preset
         engine.busy_threshold_offset_db = engine_busy_extra

@@ -117,12 +117,12 @@ Choose your PTT driver:
   - **Callsign pill** (plus a purple `[profile]` pill if launched with `--profile`).
   - **Daemon pill:** Green `LOCAL :<api>/:<ohft>` or `REMOTE :<api>`, yellow `STARTING...`, red `ERROR` (hover for details), or `OFFLINE`, paired with **Start / Stop**.
   - **Dial Frequency:** Live yellow CAT readout (`14.1150 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
-  - **Quick Trial Presets (`40m`, `30m N`, `20m`, `10m`):** Sets the logged/manual frequency to the suggested trial channels (`7.088`, `10.133`, `14.115`, `28.110 MHz`). *(Does not QSY your rig's VFO automatically—tune your rig to match.)*
+  - **Compact Band QSY Dropdown (`160m`–`6m`):** One-click calling presets for `160m`, `80m`, `60m Ch 1–5` (US 2.8 kHz USB channels), `40m`, `30m N`, `20m`, `17m`, `15m`, `12m`, `10m`, and `6m` — tunes your rig via CAT when live CAT is connected, or updates the logged/manual dial frequency otherwise, while keeping the Top HUD uncrowded on narrow windows.
   - **`Report` button & `Logs` toggle (far right):** **Report** opens the 1-click Diagnostics & Feedback dialog (exports a privacy-safe `ohf-report-*.zip` bundle containing `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional failed-burst WAVs, with buttons to open a pre-filled GitHub Issue, open your email client, or copy a plain-text summary). **Logs** toggles the live bottom daemon diagnostics drawer.
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
   - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
-  - **Active Link pill:** Shows `IDLE · G2 (1800 bps)` when idle, or `<PEER> · G4 (5400 bps)` with live ACM gear and PHY burst rate when connected.
+  - **Active Link pill & Global `CONNECTED` Session Banner:** Shows `IDLE · G2 (1800 bps)` when idle, or turns bright green (`CONNECTED · <PEER> · G4 (5400 bps)`) alongside an always-visible full-width green **`CONNECTED`** banner across every tab (with peer callsign, live gear/bps, RX SNR, quick **`Open Chat`** jump when on another tab, **`Disconnect`**, and **`Abort`**).
   - **`ID XXs` button:** Counts down to the next automatic **FCC § 97.119** 10-minute station ID; click anytime to transmit an explicit ID frame on demand.
   - **`TX CHECK` badge:** Live transmitter-cleanliness self-check from peer EVM reports (hover for full details):
     - Grey **`TX CHECK: --`**: No wide-gear peer reports yet.
@@ -156,7 +156,8 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
   - **`IDLE` / `CONNECTED` pill** + **`Peer:`** field (automatically fills and locks when another station connects to you, and clears automatically when the link disconnects).
   - **`Heard...` dropdown:** Quick-pick any recently heard callsign.
   - **Initial Gear dropdown (`G0`–`G7`, `N1`–`N3`):** Starting gear for `CONNECT` or `Send CQ` (once connected, ACM automatically climbs up to `G7` or drops down to `G0` as SNR changes).
-  - **`Connect` / `Disconnect` button:** Opens a 1-RTT L2 link or gracefully closes the session (sending an automatic § 97.119 EOT ID).
+  - **`Connect` / `Disconnect` / `Abort` buttons:** Opens a 1-RTT L2 link, gracefully closes the session (sending an automatic § 97.119 EOT ID — plus raised-cosine audio CW ID at 18 WPM / 750 Hz when **CW ID (EOT / 10m)** is enabled in Setup), or immediately cancels any active TX / connect / retry loop via the red **`Abort`** button (also available in the Top HUD).
+  - **One-Click CQ Connect:** Incoming `CQ` / datagram rows in the Chat pane include an inline **`Connect <CALL>`** button when `IDLE` so you can answer a CQ in one click without re-typing the callsign.
   - **`CQ` box + `Send CQ` button:** Transmits a single-shot FEC-protected `CQ` datagram on the active slot (`Stream #0`, zero ARQ turnaround).
   - **`🔁 Auto-CQ` + `⏱ 45s / 30m` Timer Settings:** Periodically calls CQ at your chosen interval (`15–600 s`, presets `30/45/60/90/120 s`) with an automatic **safety timeout** (`1–240 min`, presets `10/15/30/60/120 m`) so you can drum up activity without ever leaving your rig calling indefinitely. Defers automatically if the channel is busy/RX-synced, displays a live countdown strip (and a clickable `⏹ AUTO-CQ MM:SS` stop badge in the Top HUD across all tabs), and **automatically stops** the moment a peer connects or sends a reply addressed to your callsign.
 - **Left Pane — Interactive Chat (`URGENT` Stream `#1`):**
