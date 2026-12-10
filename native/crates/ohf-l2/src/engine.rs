@@ -677,6 +677,8 @@ struct EngineState {
     busy_hold_started: Option<Instant>,
     busy_hold_logged: Option<Instant>,
     busy_hold_items: Vec<String>,
+    /// Trace lines produced while the state lock is held; `EngineCore::flush_deferred_traces` emits them.
+    deferred_traces: Vec<String>,
 
     tx_hold: bool,
     tx_expire_sec: f64,
@@ -1357,6 +1359,14 @@ impl EngineState {
                 let new_total = cur_total.saturating_sub(prev_bytes).saturating_add(raw_data.len());
                 if off == st.rx_offset || new_total <= MAX_RX_OOO_BYTES_PER_STREAM {
                     st.rx_ooo.insert(off, raw_data);
+                } else {
+                    // Already SACKed, so the sender will not resend it: make the loss visible.
+                    let msg = format!(
+                        "[L2] Stream #{stream_id} out-of-order buffer full ({cur_total} B, cap {MAX_RX_OOO_BYTES_PER_STREAM} B): dropped {} B at offset {off} (expecting {})",
+                        raw_data.len(),
+                        st.rx_offset
+                    );
+                    self.deferred_traces.push(msg);
                 }
             }
         }
@@ -1711,6 +1721,7 @@ impl OpenHFLinkEngine {
             busy_hold_started: None,
             busy_hold_logged: None,
             busy_hold_items: Vec::new(),
+            deferred_traces: Vec::new(),
 
             tx_hold: false,
             tx_expire_sec,
@@ -2872,6 +2883,14 @@ impl EngineCore {
         let cb = self.callbacks.lock().unwrap().on_trace.clone();
         if let Some(f) = cb {
             f(msg.to_owned());
+        }
+    }
+
+    /// Emit trace lines queued by `EngineState` while the state lock was held. Call with the lock released.
+    fn flush_deferred_traces(&self) {
+        let msgs = std::mem::take(&mut self.state.lock().unwrap().deferred_traces);
+        for m in msgs {
+            self.trace(&m);
         }
     }
 
@@ -5157,6 +5176,7 @@ impl EngineCore {
                                 }
                             }
                         }
+                        self.flush_deferred_traces();
                         if salvaged_ok {
                             self.backend.notify_peer_frame_decoded();
                             self.phy
@@ -6239,6 +6259,7 @@ impl EngineCore {
                 frame.tx_epoch(),
             )
         };
+        self.flush_deferred_traces();
         let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
         if let Some(f) = cb {
             for (sid, off, chunk, fin) in delivered {
@@ -6304,6 +6325,7 @@ impl EngineCore {
                 ));
             }
         }
+        self.flush_deferred_traces();
         let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
         if let Some(f) = cb {
             for (sid, off, chunk, fin) in delivered_b {
@@ -6714,6 +6736,16 @@ mod tests {
             let total: usize = st.streams[&2].rx_ooo.values().map(Vec::len).sum();
             assert!(total <= MAX_RX_OOO_BYTES_PER_STREAM);
         }
+        // Chunks dropped by the cap were already SACKed: each drop must reach the trace callback
+        eng.core.flush_deferred_traces();
+        let n_dropped = traces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains("Stream #2 out-of-order buffer full"))
+            .count();
+        assert_eq!(n_dropped, n_chunks - MAX_RX_OOO_BYTES_PER_STREAM / chunk.len());
+        assert!(eng.core.state.lock().unwrap().deferred_traces.is_empty());
 
         // 2. heard map cap
         let rx_dummy = HarqRxResult {

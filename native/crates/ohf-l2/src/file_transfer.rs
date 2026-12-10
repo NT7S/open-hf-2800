@@ -15,7 +15,7 @@ use crate::cbor::{cbor_as_str, cbor_as_u64, cbor_dumps, cbor_kv, cbor_loads, cbo
 
 pub const FILE_STREAM_ID: u8 = StreamId::File as u8;
 pub const MAX_FILE_META_BYTES: usize = 16_384;
-pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;
+pub use ohf_proto::MAX_FILE_SIZE_BYTES;
 
 #[derive(Debug, Error)]
 pub enum FileTransferError {
@@ -23,6 +23,8 @@ pub enum FileTransferError {
     Io(#[from] std::io::Error),
     #[error("invalid file stream header or metadata")]
     InvalidHeader,
+    #[error("file is {size} bytes, over the {limit}-byte file transfer limit")]
+    TooLarge { size: u64, limit: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub struct FileRxEvent {
     pub sha_ok: Option<bool>,
     pub snr_db: Option<f32>,
     pub peer: Option<String>,
+    /// Set on `phase == "error"` events (e.g. a header declaring a file over `MAX_FILE_SIZE_BYTES`).
+    pub error: Option<String>,
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -75,6 +79,13 @@ pub fn pack_file_bytes_payload(file_name: &str, raw: &[u8]) -> (Vec<u8>, String)
 
 /// Pack a file on disk into `[4B meta_len][CBOR {name, size, sha256}][raw bytes]`.
 pub fn pack_file_stream_payload(file_path: &Path) -> Result<(Vec<u8>, String), FileTransferError> {
+    let size = fs::metadata(file_path)?.len();
+    if size > MAX_FILE_SIZE_BYTES as u64 {
+        return Err(FileTransferError::TooLarge {
+            size,
+            limit: MAX_FILE_SIZE_BYTES,
+        });
+    }
     let raw = fs::read(file_path)?;
     let name = file_path
         .file_name()
@@ -85,6 +96,20 @@ pub fn pack_file_stream_payload(file_path: &Path) -> Result<(Vec<u8>, String), F
 
 /// If enough leading bytes have arrived, parse `FileHeader`.
 pub fn peek_file_header(buf: &[u8]) -> Option<FileHeader> {
+    let (name, size, sha256, header_total_bytes) = parse_header_fields(buf)?;
+    if size > MAX_FILE_SIZE_BYTES as u64 {
+        return None;
+    }
+    Some(FileHeader {
+        name,
+        size: size as usize,
+        sha256,
+        header_total_bytes,
+    })
+}
+
+/// Parse `(name, declared_size, sha256, header_total_bytes)` without applying `MAX_FILE_SIZE_BYTES`.
+fn parse_header_fields(buf: &[u8]) -> Option<(String, u64, String, usize)> {
     if buf.len() < 4 {
         return None;
     }
@@ -97,18 +122,9 @@ pub fn peek_file_header(buf: &[u8]) -> Option<FileHeader> {
         return None;
     };
     let name = cbor_map_get(&entries, "name").and_then(cbor_as_str)?;
-    let size_u64 = cbor_map_get(&entries, "size").and_then(cbor_as_u64)?;
-    if size_u64 > MAX_FILE_SIZE_BYTES as u64 {
-        return None;
-    }
-    let size = size_u64 as usize;
+    let size = cbor_map_get(&entries, "size").and_then(cbor_as_u64)?;
     let sha256 = cbor_map_get(&entries, "sha256").and_then(cbor_as_str)?;
-    Some(FileHeader {
-        name: name.to_owned(),
-        size,
-        sha256: sha256.to_owned(),
-        header_total_bytes: 4 + meta_len,
-    })
+    Some((name.to_owned(), size, sha256.to_owned(), 4 + meta_len))
 }
 
 /// Unpack completed file stream and verify SHA-256 integrity.
@@ -173,6 +189,8 @@ pub struct AutoFileReceiver {
     buf: Vec<u8>,
     hdr: Option<FileHeader>,
     announced_start: bool,
+    /// True after a header declared a file over `MAX_FILE_SIZE_BYTES`: the rest of that transfer is ignored.
+    rejected: bool,
     pub partial_peer: Option<String>,
     pub completed_files: Vec<FileRxEvent>,
 }
@@ -214,6 +232,7 @@ impl AutoFileReceiver {
             buf,
             hdr,
             announced_start: false,
+            rejected: false,
             partial_peer,
             completed_files: Vec::new(),
         })
@@ -241,6 +260,49 @@ impl AutoFileReceiver {
         }
     }
 
+    /// Announce and reject a transfer whose header declares more than `MAX_FILE_SIZE_BYTES`, discarding
+    /// what was buffered. Emits `start` then `error`, so clients that track transfers by `start` show it.
+    fn reject_oversized(
+        &mut self,
+        name: &str,
+        size: u64,
+        sha256: &str,
+        fin: bool,
+        snr_db: Option<f32>,
+        peer: Option<&str>,
+    ) -> Vec<FileRxEvent> {
+        let safe_name = sanitize_filename(name);
+        let msg = format!(
+            "'{safe_name}' declares {size} bytes, over the {MAX_FILE_SIZE_BYTES}-byte file transfer limit; transfer ignored"
+        );
+        self.buf.clear();
+        self.hdr = None;
+        self.announced_start = false;
+        self.set_partial_peer(None);
+        let _ = fs::remove_file(&self.part_path);
+        self.rejected = !fin;
+        let base = FileRxEvent {
+            phase: "start".to_owned(),
+            name: safe_name,
+            size: Some(size),
+            sha256: Some(sha256.to_owned()),
+            bytes_rx: Some(0),
+            pct: Some(0.0),
+            path: None,
+            sha_ok: None,
+            snr_db,
+            peer: peer.map(ToOwned::to_owned),
+            error: None,
+        };
+        let err = FileRxEvent {
+            phase: "error".to_owned(),
+            pct: None,
+            error: Some(msg),
+            ..base.clone()
+        };
+        vec![base, err]
+    }
+
     /// Feed an in-order Stream #2 chunk; returns `(emitted_events, optional_completion)`.
     pub fn feed_chunk(
         &mut self,
@@ -258,6 +320,16 @@ impl AutoFileReceiver {
             self.announced_start = false;
             self.set_partial_peer(None);
             let _ = fs::remove_file(&self.part_path);
+        }
+        if offset == 0 {
+            self.rejected = false;
+        }
+        if self.rejected {
+            // Oversized transfer already rejected: drop its remaining chunks until the next one starts.
+            if fin {
+                self.rejected = false;
+            }
+            return (events, None);
         }
         if let Some(p) = peer {
             self.set_partial_peer(Some(p));
@@ -286,6 +358,11 @@ impl AutoFileReceiver {
             if to_take > 0 {
                 self.buf.extend_from_slice(&new_slice[..to_take]);
                 if self.hdr.is_none() {
+                    if let Some((name, size, sha256, _)) = parse_header_fields(&self.buf) {
+                        if size > MAX_FILE_SIZE_BYTES as u64 {
+                            return (self.reject_oversized(&name, size, &sha256, fin, snr_db, peer), None);
+                        }
+                    }
                     self.hdr = peek_file_header(&self.buf);
                     if let Some(h) = &self.hdr {
                         let max_total = h.header_total_bytes.saturating_add(h.size);
@@ -335,6 +412,7 @@ impl AutoFileReceiver {
                     sha_ok: None,
                     snr_db,
                     peer: peer.map(ToOwned::to_owned),
+                    error: None,
                 });
             }
             events.push(FileRxEvent {
@@ -348,6 +426,7 @@ impl AutoFileReceiver {
                 sha_ok: None,
                 snr_db,
                 peer: peer.map(ToOwned::to_owned),
+                error: None,
             });
         } else {
             events.push(FileRxEvent {
@@ -361,6 +440,7 @@ impl AutoFileReceiver {
                 sha_ok: None,
                 snr_db,
                 peer: peer.map(ToOwned::to_owned),
+                error: None,
             });
         }
 
@@ -395,6 +475,7 @@ impl AutoFileReceiver {
                     sha_ok: Some(sha_ok),
                     snr_db,
                     peer: peer.map(ToOwned::to_owned),
+                    error: None,
                 };
                 self.completed_files.push(rec.clone());
                 events.push(rec.clone());
@@ -461,6 +542,78 @@ mod tests {
         assert!(!rx_reloaded.can_resume_from(Some("K2BBB")));
         assert!(!rx_reloaded.can_resume_from(None));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Header frame declaring `declared_size` bytes, followed by `body` (the body may be shorter).
+    fn framed_with_declared_size(name: &str, declared_size: u64, body: &[u8]) -> Vec<u8> {
+        let meta = cbor_dumps(&CborValue::Map(vec![
+            cbor_kv("name", CborValue::Text(name.to_owned())),
+            cbor_kv("size", CborValue::Integer(declared_size.into())),
+            cbor_kv("sha256", CborValue::Text("00".repeat(32))),
+        ]))
+        .unwrap();
+        let mut out = (meta.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn oversized_declared_file_is_rejected_with_error_event_and_receiver_recovers() {
+        let dir = std::env::temp_dir().join(format!("ohf_ft_oversize_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut rx = AutoFileReceiver::new(&dir).unwrap();
+
+        let declared = MAX_FILE_SIZE_BYTES as u64 + 1;
+        let first = framed_with_declared_size("huge.iso", declared, &[0xAB; 200]);
+        let (events, done) = rx.feed_chunk(0, &first, false, Some(10.0), Some("NT7S"));
+        assert!(done.is_none());
+        let phases: Vec<&str> = events.iter().map(|e| e.phase.as_str()).collect();
+        assert_eq!(phases, ["start", "error"]);
+        assert_eq!(events[0].name, "huge.iso");
+        assert_eq!(events[0].size, Some(declared));
+        let msg = events[1].error.as_deref().unwrap();
+        assert!(msg.contains("huge.iso") && msg.contains("limit"), "{msg}");
+        assert_eq!(rx.partial_bytes(), 0);
+        assert!(!rx.part_path.exists(), "rejected transfer must not leave a .part file");
+
+        // Later chunks of the rejected transfer are ignored silently, including its FIN
+        let (ev2, _) = rx.feed_chunk(first.len(), &[0xCD; 500], false, Some(10.0), Some("NT7S"));
+        assert!(ev2.is_empty());
+        let (ev3, done3) = rx.feed_chunk(first.len() + 500, &[0xEF; 10], true, Some(10.0), Some("NT7S"));
+        assert!(ev3.is_empty() && done3.is_none());
+        assert_eq!(rx.partial_bytes(), 0);
+
+        // The next transfer is received normally
+        let (ok_framed, _) = pack_file_bytes_payload("small.txt", b"fits fine");
+        let (_, done_ok) = rx.feed_chunk(0, &ok_framed, true, Some(10.0), Some("NT7S"));
+        let d = done_ok.expect("small file completes after a rejected one");
+        assert_eq!(d.sha_ok, Some(true));
+        assert_eq!(fs::read(dir.join("small.txt")).unwrap(), b"fits fine");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_file_stream_payload_refuses_files_over_limit_before_reading() {
+        let dir = std::env::temp_dir().join(format!("ohf_ft_pack_limit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        // Sparse file: reports MAX + 1 bytes without writing them
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FILE_SIZE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(matches!(
+            pack_file_stream_payload(&big),
+            Err(FileTransferError::TooLarge { size, limit: MAX_FILE_SIZE_BYTES })
+                if size == MAX_FILE_SIZE_BYTES as u64 + 1
+        ));
+        let ok = dir.join("ok.bin");
+        fs::File::create(&ok).unwrap().set_len(1024).unwrap();
+        assert!(pack_file_stream_payload(&ok).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

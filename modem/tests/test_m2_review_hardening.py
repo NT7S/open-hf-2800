@@ -5,6 +5,8 @@ Covers:
   2. Flag-based stale-DISCONNECT interrogation reply in link_engine.py (survives >10 s BUSY hold).
   3. AutoFileReceiver append-only `.part`, hdr.size cap, collision suffix, and `.corrupt` bad hash.
   4. Heard list cap, per-stream rx_ooo byte cap, and logging of unparseable SACK rec_gear.
+  Follow-ups: senders refuse files over MAX_FILE_SIZE_BYTES, receivers report (not stall on) such a header,
+  truncated zstd frames are rejected on every backend, and out-of-order cap drops are traced.
 """
 
 from __future__ import annotations
@@ -29,7 +31,12 @@ from open_hf_l2.cbor_codec import (
     decompress_payload,
     has_zstd,
 )
-from open_hf_l2.file_transfer import AutoFileReceiver, pack_file_stream_payload
+from open_hf_l2.file_transfer import (
+    MAX_FILE_SIZE_BYTES,
+    AutoFileReceiver,
+    FileTooLargeError,
+    pack_file_stream_payload,
+)
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
 from open_hf_l2.link_engine import (
     MAX_HEARD_STATIONS,
@@ -98,6 +105,38 @@ def test_decompress_rejects_zstd_and_zlib_bombs() -> None:
             raise AssertionError("zstd boundary+1 should have been rejected")
         except ValueError:
             pass
+
+
+def test_truncated_zstd_frame_is_rejected_on_every_backend() -> None:
+    """A truncated zstd frame must raise, not decode to partial (or empty) data, on stdlib and PyPI zstd."""
+    import open_hf_l2.cbor_codec as codec
+
+    backends = []
+    if codec._stdlib_zstd is not None:
+        backends.append(("stdlib", codec._stdlib_zstd, codec._pypi_zstd))
+    if codec._pypi_zstd is not None:
+        backends.append(("zstandard", None, codec._pypi_zstd))  # hide stdlib so the PyPI branch runs
+    if not backends:
+        print("[SKIP] no zstd backend installed")
+        return
+
+    raw = bytes(range(256)) * 16  # 4 KiB, compresses but not to nothing
+    saved = (codec._stdlib_zstd, codec._pypi_zstd)
+    try:
+        for label, stdlib_mod, pypi_mod in backends:
+            codec._stdlib_zstd, codec._pypi_zstd = stdlib_mod, pypi_mod
+            frame, alg = codec.compress_payload(raw, prefer_zstd=True)
+            assert alg == COMP_ZSTD, label
+            assert decompress_payload(frame, COMP_ZSTD) == raw, label
+            for cut in (1, len(frame) // 2, len(frame) - 1):
+                try:
+                    out = decompress_payload(frame[:cut], COMP_ZSTD)
+                except ValueError:
+                    continue
+                raise AssertionError(f"{label}: truncated frame ({cut}/{len(frame)} B) decoded to {len(out)} B")
+            print(f"[PASS] truncated zstd frames rejected ({label})")
+    finally:
+        codec._stdlib_zstd, codec._pypi_zstd = saved
 
 
 def test_unattended_stale_disconnect_survives_busy_hold_over_10s() -> None:
@@ -202,6 +241,55 @@ def test_auto_file_receiver_caps_size_avoids_overwrite_and_marks_corrupt() -> No
         assert (inbox / "bad.bin.corrupt").exists()
 
 
+def test_oversized_file_refused_by_sender_and_reported_by_receiver() -> None:
+    import struct
+
+    from open_hf_l2.cbor_codec import cbor_dumps
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        # Sender: sparse file reporting MAX + 1 bytes is refused before being read; 1 KiB is fine
+        big = tdp / "big.bin"
+        with big.open("wb") as fp:
+            fp.truncate(MAX_FILE_SIZE_BYTES + 1)
+        try:
+            pack_file_stream_payload(big)
+            raise AssertionError("oversized file should have been refused")
+        except FileTooLargeError as exc:
+            assert "16 MiB" in str(exc)
+        ok = tdp / "ok.bin"
+        with ok.open("wb") as fp:
+            fp.truncate(1024)
+        pack_file_stream_payload(ok)
+
+        # Receiver: header declaring MAX + 1 bytes -> start + error events, nothing buffered, next file works
+        events: list[dict] = []
+        rx = AutoFileReceiver(tdp / "inbox", on_event=events.append)
+        declared = MAX_FILE_SIZE_BYTES + 1
+        meta = cbor_dumps({"name": "huge.iso", "size": declared, "sha256": "00" * 32})
+        first = struct.pack(">I", len(meta)) + meta + b"\xab" * 200
+        assert rx.feed_chunk(0, first, fin=False, snr_db=10.0, peer="NT7S") is None
+        assert [e["phase"] for e in events] == ["start", "error"], events
+        assert events[0]["name"] == "huge.iso" and events[0]["size"] == declared
+        assert "huge.iso" in events[1]["error"] and "limit" in events[1]["error"]
+        assert rx.partial_bytes == 0 and not rx.part_path.exists()
+
+        # Remaining chunks of the rejected transfer, including its FIN, are ignored silently
+        events.clear()
+        assert rx.feed_chunk(len(first), b"\xcd" * 500, fin=False, peer="NT7S") is None
+        assert rx.feed_chunk(len(first) + 500, b"\xef" * 10, fin=True, peer="NT7S") is None
+        assert events == [] and rx.partial_bytes == 0
+
+        # The next transfer is received normally
+        small = tdp / "small.txt"
+        small.write_bytes(b"fits fine")
+        framed, _ = pack_file_stream_payload(small)
+        rec = rx.feed_chunk(0, framed, fin=True, peer="NT7S")
+        assert rec is not None and rec["sha_ok"] is True
+        assert (tdp / "inbox" / "small.txt").read_bytes() == b"fits fine"
+    print("[PASS] oversized files refused by sender and reported by receiver")
+
+
 def test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged() -> None:
     be = _CatSimBackend(14_105_000.0)
     gw = OpenHFLinkEngine("W7AW", be, cw_id_enabled=False)
@@ -228,6 +316,11 @@ def test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged() -> None:
         st2 = gw._streams[2]
         total_ooo = sum(len(v) for v in st2.rx_ooo.values())
     assert total_ooo <= MAX_RX_OOO_BYTES_PER_STREAM
+    # Chunks dropped by the cap were already SACKed: each drop must reach the trace callback
+    gw._flush_deferred_traces()
+    n_dropped = sum("Stream #2 out-of-order buffer full" in t for t in traces)
+    assert n_dropped == n_needed - MAX_RX_OOO_BYTES_PER_STREAM // len(chunk), (n_dropped, traces[-3:])
+    assert gw._deferred_traces == []
 
     # 2. heard map capped at MAX_HEARD_STATIONS
     rx_dummy = HARQRxResult(
@@ -268,7 +361,9 @@ def test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged() -> None:
 
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
+    test_truncated_zstd_frame_is_rejected_on_every_backend()
     test_unattended_stale_disconnect_survives_busy_hold_over_10s()
     test_auto_file_receiver_caps_size_avoids_overwrite_and_marks_corrupt()
+    test_oversized_file_refused_by_sender_and_reported_by_receiver()
     test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged()
     print("[PASS] All M2 review hardening tests passed!")

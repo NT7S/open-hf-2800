@@ -53,15 +53,26 @@ def _zstd_decompress(data: bytes, max_bytes: int = MAX_DECOMPRESSED_PAYLOAD_BYTE
     if _stdlib_zstd is not None:
         dobj = _stdlib_zstd.ZstdDecompressor()
         out = dobj.decompress(data, max_length=max_bytes + 1)
-        if len(out) > max_bytes or not dobj.eof:
+        if len(out) > max_bytes:
             raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        if not dobj.eof:
+            raise ValueError("Truncated zstd frame")
         return out
     if _pypi_zstd is not None:
         dobj = _pypi_zstd.ZstdDecompressor()
+        # Bounded read first: caps memory before anything is fully decoded.
         with dobj.stream_reader(data) as reader:
             out = reader.read(max_bytes + 1)
         if len(out) > max_bytes:
             raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        # stream_reader returns partial (even empty) output for a truncated frame without raising. The first
+        # frame is now known to fit the cap, so decode it again with decompressobj, which reports `eof`.
+        dobj2 = _pypi_zstd.ZstdDecompressor().decompressobj()
+        out = dobj2.decompress(data)
+        if len(out) > max_bytes:
+            raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        if not dobj2.eof:
+            raise ValueError("Truncated zstd frame")
         return out
     raise RuntimeError("Payload requires zstd (Python 3.14+ or `pip install zstandard`)")
 

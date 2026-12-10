@@ -47,8 +47,23 @@ def _append_part_bytes(part_path: Path, data: bytes | bytearray | memoryview) ->
         fp.write(data)
 
 
+class FileTooLargeError(ValueError):
+    """File is over `MAX_FILE_SIZE_BYTES`; receivers would reject its header and the transfer would stall."""
+
+
+def check_file_size_limit(size: int) -> None:
+    if size > MAX_FILE_SIZE_BYTES:
+        raise FileTooLargeError(
+            f"file is {size:,} bytes, over the {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MiB file transfer limit"
+        )
+
+
 def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:
-    """Pack file into [4B meta_len][CBOR {name, size, sha256}][raw bytes] -> (stream_bytes, sha256_hex)."""
+    """Pack file into [4B meta_len][CBOR {name, size, sha256}][raw bytes] -> (stream_bytes, sha256_hex).
+
+    Raises `FileTooLargeError` (checked before reading) for files over `MAX_FILE_SIZE_BYTES`.
+    """
+    check_file_size_limit(file_path.stat().st_size)
     raw = file_path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     meta = cbor_dumps({"name": file_path.name, "size": len(raw), "sha256": digest})
@@ -57,6 +72,14 @@ def pack_file_stream_payload(file_path: Path) -> tuple[bytes, str]:
 
 def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None:
     """If enough leading bytes have arrived, parse (name, body_size, sha256, header_total_bytes)."""
+    fields = _parse_header_fields(buf)
+    if fields is None or fields[1] > MAX_FILE_SIZE_BYTES:
+        return None
+    return fields
+
+
+def _parse_header_fields(buf: bytes | bytearray) -> tuple[str, int, str, int] | None:
+    """Parse (name, declared_size, sha256, header_total_bytes) without applying `MAX_FILE_SIZE_BYTES`."""
     if len(buf) < 4:
         return None
     meta_len = struct.unpack_from(">I", buf, 0)[0]
@@ -71,7 +94,7 @@ def peek_file_header(buf: bytes | bytearray) -> tuple[str, int, str, int] | None
     if not isinstance(meta, dict) or "name" not in meta or "size" not in meta or "sha256" not in meta:
         return None
     size = int(meta["size"])
-    if size < 0 or size > MAX_FILE_SIZE_BYTES:
+    if size < 0:
         return None
     return str(meta["name"]), size, str(meta["sha256"]), 4 + meta_len
 
@@ -108,6 +131,8 @@ class AutoFileReceiver:
             self._buf.clear()
             self.part_path.unlink(missing_ok=True)
         self._announced_start: bool = False
+        # True after a header declared a file over MAX_FILE_SIZE_BYTES: the rest of that transfer is ignored.
+        self._rejected: bool = False
         self.partial_peer: str | None = None
         if self._buf and self.part_peer_path.exists():
             self.partial_peer = self.part_peer_path.read_text(encoding="utf-8").strip() or None
@@ -134,6 +159,34 @@ class AutoFileReceiver:
         if self.on_event is not None:
             self.on_event(ev)
 
+    def _reject_oversized(self, fields: tuple[str, int, str, int], fin: bool, snr_db: float | None) -> None:
+        """Announce and reject a transfer declaring more than MAX_FILE_SIZE_BYTES, discarding what was buffered.
+
+        Emits `start` then `error`, so clients that track transfers by `start` show it.
+        """
+        name, size, sha, _ = fields
+        safe_name = Path(name).name or "received_file.bin"
+        self._buf.clear()
+        self._hdr = None
+        self._announced_start = False
+        self._set_partial_peer(None)
+        self.part_path.unlink(missing_ok=True)
+        self._rejected = not fin
+        self._emit({"event": "FILE_RX", "phase": "start", "name": safe_name, "size": size, "sha256": sha, "snr_db": snr_db})
+        self._emit(
+            {
+                "event": "FILE_RX",
+                "phase": "error",
+                "name": safe_name,
+                "size": size,
+                "error": (
+                    f"'{safe_name}' declares {size:,} bytes, over the {MAX_FILE_SIZE_BYTES:,}-byte "
+                    "file transfer limit; transfer ignored"
+                ),
+                "snr_db": snr_db,
+            }
+        )
+
     def feed_chunk(
         self,
         offset: int,
@@ -150,6 +203,13 @@ class AutoFileReceiver:
             self._announced_start = False
             self._set_partial_peer(None)
             self.part_path.unlink(missing_ok=True)
+        if offset == 0:
+            self._rejected = False
+        if self._rejected:
+            # Oversized transfer already rejected: drop its remaining chunks until the next one starts.
+            if fin:
+                self._rejected = False
+            return None
         if peer:
             self._set_partial_peer(peer)
 
@@ -175,6 +235,10 @@ class AutoFileReceiver:
             if to_take > 0:
                 self._buf.extend(new_slice[:to_take])
                 if self._hdr is None:
+                    fields = _parse_header_fields(self._buf)
+                    if fields is not None and fields[1] > MAX_FILE_SIZE_BYTES:
+                        self._reject_oversized(fields, fin, snr_db)
+                        return None
                     self._hdr = peek_file_header(self._buf)
                     if self._hdr is not None:
                         max_total = self._hdr[3] + self._hdr[1]

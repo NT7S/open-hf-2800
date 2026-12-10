@@ -394,6 +394,8 @@ class OpenHFLinkEngine:
         self.dgram_dedup_ttl_sec = float(dgram_dedup_ttl_sec)
 
         self._lock = threading.RLock()
+        # Trace lines produced while `_lock` is held; `_flush_deferred_traces()` emits them after release.
+        self._deferred_traces: list[str] = []
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
         self.session_id: int = 0  # 16-bit per-session nonce (1..65535 when active; #3)
@@ -2059,6 +2061,13 @@ class OpenHFLinkEngine:
         if self.on_trace is not None:
             self.on_trace(msg)
 
+    def _flush_deferred_traces(self) -> None:
+        """Emit trace lines queued while `_lock` was held. Call with the lock released."""
+        with self._lock:
+            msgs, self._deferred_traces = self._deferred_traces, []
+        for m in msgs:
+            self._trace(m)
+
     def _check_tx_allowed(
         self,
         *,
@@ -3285,6 +3294,13 @@ class OpenHFLinkEngine:
                 cur_total = sum(len(v) for v in st.rx_ooo.values())
                 if off == st.rx_offset or (cur_total - prev_len + len(raw_data)) <= MAX_RX_OOO_BYTES_PER_STREAM:
                     st.rx_ooo[off] = raw_data
+                else:
+                    # Already SACKed, so the sender will not resend it: make the loss visible.
+                    self._deferred_traces.append(
+                        f"[L2] Stream #{stream_id} out-of-order buffer full ({cur_total} B, cap "
+                        f"{MAX_RX_OOO_BYTES_PER_STREAM} B): dropped {len(raw_data)} B at offset {off} "
+                        f"(expecting {st.rx_offset})"
+                    )
 
         delivered: list[tuple[int, int, bytes, bool]] = []
         # Deliver contiguous in-order chunks starting at st.rx_offset
@@ -3538,6 +3554,7 @@ class OpenHFLinkEngine:
                                         tx_epoch=sf.tx_epoch,
                                     )
                                 )
+                    self._flush_deferred_traces()
                     if salvaged_ok:
                         self.backend.notify_peer_frame_decoded()
                         # Clear PHY HARQ buffer entry: selective SACK moves sender to fresh seq for missing subframes
@@ -4252,6 +4269,7 @@ class OpenHFLinkEngine:
                     is_urgent=frame.is_urgent,
                     tx_epoch=frame.tx_epoch,
                 )
+            self._flush_deferred_traces()
             for sid, off, chunk, fin in delivered:
                 if self.on_stream_data is not None:
                     self.on_stream_data(sid, off, chunk, fin)
@@ -4298,6 +4316,7 @@ class OpenHFLinkEngine:
                             tx_epoch=sf.tx_epoch,
                         )
                     )
+            self._flush_deferred_traces()
             for sid, off, chunk, fin in delivered_b:
                 if self.on_stream_data is not None:
                     self.on_stream_data(sid, off, chunk, fin)

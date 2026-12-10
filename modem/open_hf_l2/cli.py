@@ -26,6 +26,7 @@ from .audio_devices import stable_audio_ids as stable_audio_ids
 from .file_transfer import (
     AutoFileReceiver,
     FILE_STREAM_ID,
+    FileTooLargeError,
     pack_file_stream_payload,
     unpack_file_stream_payload,
 )
@@ -710,6 +711,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 phase = ev.get("phase")
                 if phase == "start":
                     print(f"[ohf-daemon] Incoming file: {ev.get('name')} ({ev.get('size')} B)...", flush=True)
+                elif phase == "error":
+                    print(f"[ohf-daemon] File RX error: {ev.get('error')}", flush=True)
                 elif phase == "complete":
                     tag = "PASS" if ev.get("sha_ok") else "FAIL"
                     print(f"[ohf-daemon] Saved {ev.get('path')} ({ev.get('size')} B, SHA-256 {tag})", flush=True)
@@ -871,6 +874,8 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 if phase == "start":
                     last_rx_pct = 0.0
                     print(f"\r[FILE RX] Incoming {ev.get('name')} ({ev.get('size'):,} B)...\n> ", end="", flush=True)
+                elif phase == "error":
+                    print(f"\r[FILE RX] Error: {ev.get('error')}\n> ", end="", flush=True)
                 elif phase == "progress":
                     pct = float(ev.get("pct", 0.0))
                     if pct - last_rx_pct >= 20.0 and pct < 100.0:
@@ -935,7 +940,11 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 if not fpath.is_file():
                     print(f"[FILE TX] File not found: {fpath}")
                     continue
-                stream_bytes, digest = pack_file_stream_payload(fpath)
+                try:
+                    stream_bytes, digest = pack_file_stream_payload(fpath)
+                except FileTooLargeError as exc:
+                    print(f"[FILE TX] Cannot send {fpath.name}: {exc}")
+                    continue
                 active_send.update({"name": fpath.name, "total": len(stream_bytes), "last_acked": -1})
                 cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=True, urgent=False, resume_offset=0)
                 cli.send_stream_data(FILE_STREAM_ID, stream_bytes, fin=True)
@@ -999,7 +1008,10 @@ def cli_chat(argv: list[str] | None = None) -> int:
 
 def _file_send(args: argparse.Namespace) -> int:
     fpath = Path(args.file)
-    stream_bytes, digest = pack_file_stream_payload(fpath)
+    try:
+        stream_bytes, digest = pack_file_stream_payload(fpath)
+    except FileTooLargeError as exc:
+        raise SystemExit(f"Cannot send {fpath.name}: {exc}") from None
     total_stream = len(stream_bytes)
     cli = L2ApiClient(args.host, args.port)
     try:
@@ -1076,6 +1088,8 @@ def _file_recv(args: argparse.Namespace) -> int:
         snr_s = f" | SNR={snr:+.1f} dB" if snr is not None else ""
         if phase == "start":
             print(f"[RECV] Incoming: {ev.get('name')} ({ev.get('size'):,} B, sha256={str(ev.get('sha256'))[:12]}...){snr_s}", flush=True)
+        elif phase == "error":
+            print(f"[RECV] Error: {ev.get('error')}", flush=True)
         elif phase == "progress" and ev.get("total", 0) > 0:
             print(
                 f"[RECV] {ev.get('name')}  {ev.get('received'):,} / {ev.get('total'):,} B ({ev.get('pct'):5.1f}%){snr_s}",

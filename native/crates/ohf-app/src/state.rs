@@ -929,8 +929,24 @@ impl AppState {
     }
 }
 
+/// Refuse files over `MAX_FILE_SIZE_BYTES`: receivers reject a header declaring more, so sending one would
+/// only stall the transfer.
+pub fn check_file_size_limit(size: u64) -> Result<(), std::io::Error> {
+    if size > ohf_proto::MAX_FILE_SIZE_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "file is {size} bytes, over the {} MiB file transfer limit",
+                ohf_proto::MAX_FILE_SIZE_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Wire-compatible Profile 1 file stream payload packer (`[4B len][CBOR {name,size,sha256}][raw]`).
 pub fn pack_file_bytes_payload(name: &str, raw: &[u8]) -> Result<(Vec<u8>, String, u64), std::io::Error> {
+    check_file_size_limit(raw.len() as u64)?;
     #[derive(Serialize)]
     struct FileMeta<'a> {
         name: &'a str,
@@ -960,6 +976,7 @@ pub fn pack_file_bytes_payload(name: &str, raw: &[u8]) -> Result<(Vec<u8>, Strin
 }
 
 pub fn pack_file_stream_payload(path: &Path) -> Result<(Vec<u8>, String, String, u64), std::io::Error> {
+    check_file_size_limit(fs::metadata(path)?.len())?;
     let raw = fs::read(path)?;
     let name = path
         .file_name()
@@ -1604,6 +1621,14 @@ impl AppController {
     }
 
     pub fn send_file(&self, path: &Path) {
+        // Check the size before reading a possibly huge file; a missing file falls through to `fs::read`.
+        let size_check = fs::metadata(path).map(|m| check_file_size_limit(m.len()));
+        if let Ok(Err(e)) = size_check {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some(format!("Cannot send file: {e}"));
+            (self.wake_ui)();
+            return;
+        }
         match fs::read(path) {
             Ok(raw) => {
                 let name = path
