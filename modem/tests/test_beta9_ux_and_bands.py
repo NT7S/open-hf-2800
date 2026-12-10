@@ -160,7 +160,7 @@ def test_api_abort_set_cw_id_and_cw_id_now() -> None:
 def test_160m_to_6m_qsy_presets_adif_and_part97_60m_6m() -> None:
     expected_presets = {
         "160m": (1_842_000.0, "160m"),
-        "80m": (3_585_000.0, "80m"),
+        "80m": (3_581_000.0, "80m"),
         "60m": (5_357_000.0, "60m"),
         "60m1": (5_330_500.0, "60m"),
         "60mch2": (5_346_500.0, "60m"),

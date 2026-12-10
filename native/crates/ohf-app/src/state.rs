@@ -1011,6 +1011,7 @@ impl AppController {
 
         let (host, api_port, tel_port, managed) = match cfg.daemon_mode {
             DaemonMode::ManagedLocal => {
+                let cfg = self.migrate_legacy_audio_before_launch(cfg.clone());
                 match SupervisedDaemon::spawn(
                     &cfg,
                     Arc::clone(&self.daemon_logs),
@@ -1114,6 +1115,75 @@ impl AppController {
                 st.last_notice = Some(e.to_string());
                 (self.wake_ui)();
             }
+        }
+    }
+
+    /// fix10: an old numeric `audio_in` / `audio_out` (a PortAudio index such as `"66"`) is resolved to the
+    /// device's name before the daemon opens audio, using the isolated device probe, and saved. Before, the
+    /// first start after an update opened audio by the old index (which can point at a different or silent
+    /// device) and the names were only filled in after the daemon was already running.
+    fn migrate_legacy_audio_before_launch(&self, mut cfg: ClientConfig) -> ClientConfig {
+        use crate::audio_select::{has_legacy_numeric_audio, is_numeric, migrate_legacy_audio};
+        if !has_legacy_numeric_audio(&cfg.audio_in, &cfg.audio_out) {
+            return cfg;
+        }
+        let (orig_in, orig_out) = (cfg.audio_in.clone(), cfg.audio_out.clone());
+        let (inputs, outputs, _ports, probe_err) = probe_local_devices(&cfg);
+        let changed = migrate_legacy_audio(&mut cfg.audio_in, &mut cfg.audio_out, &inputs, &outputs);
+        let still_numeric: Vec<&str> = [("in", &cfg.audio_in), ("out", &cfg.audio_out)]
+            .into_iter()
+            .filter(|(_, v)| is_numeric(v))
+            .map(|(k, _)| k)
+            .collect();
+        let mut st = self.state.lock().unwrap();
+        // Only replace a field the user has not changed since this start began (the probe takes a moment).
+        let mut applied = false;
+        if cfg.audio_in != orig_in && st.config.audio_in == orig_in {
+            st.config.audio_in = cfg.audio_in.clone();
+            applied = true;
+        }
+        if cfg.audio_out != orig_out && st.config.audio_out == orig_out {
+            st.config.audio_out = cfg.audio_out.clone();
+            applied = true;
+        }
+        if st.audio_inputs.is_empty() && st.audio_outputs.is_empty() {
+            st.audio_inputs = inputs;
+            st.audio_outputs = outputs;
+        }
+        let mut notice = String::new();
+        if changed && applied {
+            // Saved under the state lock like every other profile save here, so saves cannot land out of order.
+            notice = match st.config.save_profile(st.profile_name.as_deref()) {
+                Ok(_) => format!(
+                    "Audio devices saved by name: in \"{}\", out \"{}\"",
+                    st.config.audio_in, st.config.audio_out
+                ),
+                Err(e) => format!("Config save failed: {e}"),
+            };
+        }
+        if !still_numeric.is_empty() {
+            let which = still_numeric.join(" and ");
+            let why = probe_err.as_deref().map(|e| format!(" (device probe: {e})")).unwrap_or_default();
+            let msg = format!(
+                "Audio {which} is still an old device number that no longer matches a device{why}; pick it again in Settings"
+            );
+            notice = if notice.is_empty() { msg } else { format!("{notice}. {msg}") };
+        }
+        if !notice.is_empty() {
+            st.last_notice = Some(notice);
+        }
+        drop(st);
+        (self.wake_ui)();
+        cfg
+    }
+
+    /// fix10: on GUI exit, stop a managed daemon right away (Shutdown command, then close its stdin and wait)
+    /// so it logs its shutdown event and closes the session log, instead of relying on `Drop`, which does not
+    /// run while other threads still hold the controller. A remote daemon is left running.
+    pub fn shutdown_managed_daemon_on_exit(&self) {
+        let managed = self.supervisor.lock().map(|s| s.is_some()).unwrap_or(false);
+        if managed {
+            self.stop_or_disconnect();
         }
     }
 
@@ -1862,6 +1932,121 @@ impl AppController {
         });
     }
 
+    /// fix11: change a few Setup fields in memory now; returns what the background save needs.
+    ///
+    /// The Setup tab edits `st.config` directly, so saving all of it would also write other edits the operator
+    /// has not saved yet. Instead only the edited fields are copied into the profile file as it is on disk
+    /// (see `persist_settings_fields`, run off the UI thread and without the state lock held).
+    fn stage_settings_fields(&self, edit: &dyn Fn(&mut ClientConfig)) -> (Option<String>, ClientConfig) {
+        let mut st = self.state.lock().unwrap();
+        edit(&mut st.config);
+        (st.profile_name.clone(), st.config.clone())
+    }
+
+    /// fix11: apply BUSY sensitivity / extra offset to the running daemon now, and save them to client.toml.
+    /// The status shows the daemon's actual settings, so the Setup tab can flag a daemon that didn't take them.
+    pub fn set_busy_settings_live(&self, sensitivity: String, extra_offset_db: f32) {
+        let sens_c = sensitivity.clone();
+        let edit = move |cfg: &mut ClientConfig| {
+            cfg.busy_sensitivity = sens_c.clone();
+            cfg.busy_threshold_offset_db = extra_offset_db;
+        };
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_BUSY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_BUSY_SEQ.load(Ordering::SeqCst) != seq {
+                return; // a newer live edit is queued; it carries the latest values
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = format!(
+                "BUSY sensitivity {} ({:+.1} dB extra)",
+                sensitivity, extra_offset_db
+            );
+            let saved_note = match &saved {
+                Ok(_) => "",
+                Err(_) => " (saving client.toml failed)",
+            };
+            let notice = match conn {
+                None => format!("{label} saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetBusySettings {
+                    sensitivity: sensitivity.clone(),
+                    extra_offset_db,
+                }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                if let Some(v) = resp.extra.get("busy_sensitivity").and_then(|v| v.as_str()) {
+                                    ls.busy_sensitivity = Some(v.to_string());
+                                }
+                                if let Some(v) = resp.extra.get("busy_threshold_offset_db").and_then(|v| v.as_f64()) {
+                                    ls.busy_threshold_offset_db = Some(v);
+                                }
+                            }
+                        }
+                        format!("{label} applied to the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} saved{saved_note}, but the modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!("{label} saved{saved_note}, but the modem did not answer ({e}); restart the modem to apply."),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
+    /// fix11: apply the pending-TX auto-expire to the running daemon now, and save it to client.toml.
+    pub fn set_tx_expire_live(&self, tx_expire_sec: Option<f32>) {
+        let edit = move |cfg: &mut ClientConfig| cfg.tx_expire_sec = tx_expire_sec;
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_EXPIRE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_EXPIRE_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = match tx_expire_sec {
+                Some(v) => format!("Auto-expire pending TX {v:.0} s"),
+                None => "Auto-expire pending TX: never".to_string(),
+            };
+            let saved_note = if saved.is_ok() { "" } else { " (saving client.toml failed)" };
+            let notice = match conn {
+                None => format!("{label} saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetTxExpire { tx_expire_sec }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.tx_expire_sec = resp.extra.get("tx_expire_sec").and_then(|v| v.as_f64());
+                            }
+                        }
+                        format!("{label} applied to the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} saved{saved_note}, but the modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!("{label} saved{saved_note}, but the modem did not answer ({e}); restart the modem to apply."),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
     pub fn ptt_test(&self, duration_ms: u16) {
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
     }
@@ -2488,4 +2673,23 @@ mod wake_pacer_tests {
         assert!(!p.should_wake(t0 + Duration::from_millis(45), 60, true, false));
         assert!(p.should_wake(t0 + Duration::from_millis(95), 60, true, false));
     }
+}
+
+
+/// fix11: serializes live Setup saves + daemon commands, newest edit wins (rapid edits can't land out of order).
+static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
+/// a worker thread, never with the state mutex held).
+fn persist_settings_fields(
+    profile: Option<&str>,
+    fallback: &ClientConfig,
+    edit: &dyn Fn(&mut ClientConfig),
+) -> Result<PathBuf, std::io::Error> {
+    let path = ClientConfig::config_path_for(profile);
+    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
+    edit(&mut to_save);
+    to_save.save_profile(profile)
 }

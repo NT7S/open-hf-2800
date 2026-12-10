@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import math
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ from .qso_cli import cli_qso
 from .regulatory import evaluate_tx_policy
 from .rig_io import parse_freq_input_hz
 from .telemetry import FieldTrialLogger
+from .version import __version__ as OHF_VERSION
 from .telemetry_stream import (
     FLAG_BUSY,
     FLAG_NARROW_ONLY,
@@ -299,6 +301,20 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _busy_startup_fields(args: argparse.Namespace) -> dict[str, Any]:
+    """fix11: BUSY sensitivity preset and extra offset for the startup event and the engine's live settings."""
+    preset = (getattr(args, "busy_sensitivity", None) or "normal").strip().lower()
+    if preset not in ("normal", "low"):
+        preset = "normal"
+    try:
+        extra = float(getattr(args, "busy_threshold_offset_db", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        extra = 0.0
+    if not math.isfinite(extra):
+        extra = 0.0
+    return {"busy_sensitivity": preset, "busy_threshold_offset_db": round(extra, 2)}
+
+
 def cli_daemon(argv: list[str] | None = None) -> int:
     # Ensure redirected stdout/stderr pipes always emit valid UTF-8 on Windows venv installs
     # (prevents cp1252 em-dash/symbol bytes from closing ohf-gui's pipe and raising Errno 22).
@@ -411,6 +427,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         from .rig_io import busy_sensitivity_settings, busy_sensitivity_summary
 
         busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
+        _busy_fields = _busy_startup_fields(args)
+        engine_busy_preset = _busy_fields["busy_sensitivity"]
+        engine_busy_extra = _busy_fields["busy_threshold_offset_db"]
         if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
             print(f"[ohf-daemon] {busy_sensitivity_summary(args.busy_sensitivity, busy_sens)}", flush=True)
 
@@ -518,6 +537,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"),
                 omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 mkl_threads=os.environ.get("MKL_NUM_THREADS"),
+                **_busy_startup_fields(args),
             )
             if isinstance(backend, (SoundDeviceBackend, PipeWireCivBackend)):
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
@@ -566,6 +586,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             cw_id_wpm=args.cw_id_wpm,
             cw_id_tone_hz=args.cw_id_tone_hz,
         )
+        engine.busy_sensitivity = engine_busy_preset
+        engine.busy_threshold_offset_db = engine_busy_extra
         if args.ignore_busy:
             print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
         if args.unattended:
@@ -598,9 +620,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 narrow_mode=True,
             )
         stop_flag = False
+        stop_reason = ""
 
-        def _request_stop() -> None:
-            nonlocal stop_flag
+        def _request_stop(reason: str = "shutdown command") -> None:
+            nonlocal stop_flag, stop_reason
+            if not stop_reason:
+                stop_reason = reason
             stop_flag = True
 
         def _telemetry_flags() -> int:
@@ -741,7 +766,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
                 "kiss_port": kiss.bound_port if kiss is not None else None,
                 "pid": os.getpid(),
-                "version": "0.4.0-beta.9",
+                "version": OHF_VERSION,
             }
             print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
 
@@ -751,12 +776,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                         pass
                 except Exception:
                     pass
-                _request_stop()
+                _request_stop("GUI closed (stdin EOF)")
 
             threading.Thread(target=_watch_stdin, name="ohf-supervised-stdin", daemon=True).start()
 
-        def _sig(_signum: int, _frame: object) -> None:
-            _request_stop()
+        def _sig(signum: int, _frame: object) -> None:
+            _request_stop(f"signal {signal.Signals(signum).name}")
 
         signal.signal(signal.SIGINT, _sig)
         if hasattr(signal, "SIGTERM"):
@@ -765,8 +790,22 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         try:
             while not stop_flag:
                 time.sleep(0.25)
+        except BaseException as exc:
+            if not stop_reason:
+                stop_reason = f"error: {type(exc).__name__}: {exc}"[:200]
+            raise
         finally:
             print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
+            # Log first: the GUI kills a daemon that is still closing after 4 s, so an event written only
+            # after teardown (audio, CAT, rigctld) could be lost and a normal exit would look like a crash.
+            if logger is not None:
+                try:
+                    logger.log_event("shutdown", reason=stop_reason or "stopped", status=engine.get_status())
+                except Exception:
+                    try:
+                        logger.log_event("shutdown", reason=stop_reason or "stopped")
+                    except Exception:
+                        pass  # logging must never block teardown
             engine.stop()
             if kiss is not None:
                 kiss.stop()
@@ -777,8 +816,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             api.stop()
             backend.close()
             if logger is not None:
-                logger.log_event("shutdown", status=engine.get_status())
-                logger.close()
+                try:
+                    logger.log_event("shutdown_complete")
+                finally:
+                    logger.close()
         return 0
     finally:
         if managed_rigctld is not None:
