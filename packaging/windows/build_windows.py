@@ -1,4 +1,9 @@
-"""Build and package standalone Windows x64 installer and portable zip for open-hf-2800."""
+"""Build and package standalone Windows x64 installer and portable zip for open-hf-2800.
+
+Ships pure-Rust `ohf-gui.exe` + `ohf-modemd.exe` (statically linked against the MSVC CRT)
+alongside official Hamlib 4.7.2 (`rigctld.exe` / `rigctl.exe`) — no Python, PyInstaller,
+NumPy, or PortAudio DLL required.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +14,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import urllib.request
 import zipfile
 
-from build_portaudio import build_info_text, build_portaudio, replace_bundled_dll
 from stage_licenses import stage_all_licenses
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,19 +45,19 @@ HAMLIB_LICENSE_FILES = (
 )
 
 
-def read_pyproject_version() -> str:
-    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+def read_workspace_version() -> str:
+    text = (REPO_ROOT / "native" / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
     if not m:
-        raise RuntimeError("Could not parse project version from pyproject.toml")
+        raise RuntimeError("Could not parse workspace version from native/Cargo.toml")
     return m.group(1)
 
 
 def to_numeric_version(version: str) -> str:
     """Map a release string to a four-part Windows file version.
 
-    `0.3.2`, `0.3.2-beta` and `0.3.2-dev.abc1234` become `0.3.2.0`, while
-    numbered pre-releases like `0.4.0-beta.1` or `0.4.0b1` become `0.4.0.1`
+    `0.5.0`, `0.5.0-beta` and `0.5.0-dev.abc1234` become `0.5.0.0`, while
+    numbered pre-releases like `0.5.0-beta.1` or `0.5.0b1` become `0.5.0.1`
     so Windows/Inno Setup compares subsequent betas cleanly as upgrades.
     """
     m_base = re.match(r"^\s*v?(\d+(?:\.\d+)*)", version)
@@ -82,39 +85,25 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def build_gui(crt_static: bool = True) -> Path:
+def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path]:
     env = os.environ.copy()
     if crt_static:
         existing = env.get("RUSTFLAGS", "").strip()
         flag = "-C target-feature=+crt-static"
         env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
-    run(["cargo", "build", "--locked", "--release", "-p", "ohf-gui"], cwd=REPO_ROOT / "native", env=env)
-    gui_exe = REPO_ROOT / "native" / "target" / "release" / "ohf-gui.exe"
+    run(
+        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-modemd"],
+        cwd=REPO_ROOT / "native",
+        env=env,
+    )
+    release_dir = REPO_ROOT / "native" / "target" / "release"
+    gui_exe = release_dir / "ohf-gui.exe"
+    daemon_exe = release_dir / "ohf-modemd.exe"
     if not gui_exe.is_file():
         raise FileNotFoundError(f"Expected built GUI executable at {gui_exe}")
-    return gui_exe
-
-
-def build_daemon(work_dir: Path, dist_dir: Path) -> Path:
-    run(
-        [
-            sys.executable,
-            "-m",
-            "PyInstaller",
-            "--noconfirm",
-            "--clean",
-            "--workpath",
-            str(work_dir / "pyinstaller-work"),
-            "--distpath",
-            str(dist_dir / "pyinstaller-dist"),
-            str(PACKAGING_DIR / "ohf-daemon.spec"),
-        ],
-        cwd=REPO_ROOT,
-    )
-    daemon_dir = dist_dir / "pyinstaller-dist" / "ohf-daemon"
-    if not (daemon_dir / "ohf-daemon.exe").is_file():
-        raise FileNotFoundError(f"Expected frozen daemon at {daemon_dir / 'ohf-daemon.exe'}")
-    return daemon_dir
+    if not daemon_exe.is_file():
+        raise FileNotFoundError(f"Expected built modem daemon executable at {daemon_exe}")
+    return gui_exe, daemon_exe
 
 
 def download_hamlib(cache_dir: Path) -> Path:
@@ -217,13 +206,13 @@ def create_portable_zip(stage_dir: Path, folder_name: str, out_zip: Path) -> Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build standalone Windows x64 packages for open-hf-2800")
-    parser.add_argument("--version", default="", help="Release version string (default: pyproject.toml version)")
+    parser.add_argument("--version", default="", help="Release version string (default: native/Cargo.toml version)")
     parser.add_argument("--out-dir", default="dist/windows", help="Build and release output directory")
     parser.add_argument("--skip-installer", action="store_true", help="Build stage and portable zip only")
     parser.add_argument("--no-crt-static", action="store_true", help="Do not pass -C target-feature=+crt-static to cargo")
     args = parser.parse_args(argv)
 
-    version = args.version.strip().lstrip("v") or read_pyproject_version()
+    version = args.version.strip().lstrip("v") or read_workspace_version()
     numeric_version = to_numeric_version(version)
 
     out_root = (REPO_ROOT / args.out_dir).resolve()
@@ -237,30 +226,21 @@ def main(argv: list[str] | None = None) -> int:
     stage_dir.mkdir(parents=True, exist_ok=True)
     release_dir.mkdir(parents=True, exist_ok=True)
 
-    gui_exe = build_gui(crt_static=not args.no_crt_static)
-    daemon_dir = build_daemon(work_dir, out_root)
-    # Replace python-sounddevice's stock PortAudio 19.7.0 DLL, which can crash
-    # with 0xC0000374 in Pa_Initialize() on machines with FlexRadio DAX and
-    # similar kernel-streaming drivers (PortAudio issue #1176).
-    portaudio_dll = build_portaudio(work_dir, cache_dir)
-    replace_bundled_dll(daemon_dir, portaudio_dll)
+    gui_exe, daemon_exe = build_native_binaries(crt_static=not args.no_crt_static)
     hamlib_zip = download_hamlib(cache_dir)
 
-    # Stage standalone app directory
+    # Stage standalone native app directory
     shutil.copy2(gui_exe, stage_dir / "ohf-gui.exe")
-    shutil.copytree(daemon_dir, stage_dir, dirs_exist_ok=True)
+    shutil.copy2(daemon_exe, stage_dir / "ohf-modemd.exe")
     stage_hamlib(hamlib_zip, stage_dir)
 
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
-    # The daemon logs this label in its session-log startup event (open_hf_l2.version.build_version).
+    # ohf-modemd logs this label in its session-log startup event.
     (stage_dir / "BUILD-VERSION.txt").write_text(version + "\n", encoding="utf-8")
     shutil.copy2(PACKAGING_DIR / "THIRD_PARTY_NOTICES.txt", stage_dir / "THIRD_PARTY_NOTICES.txt")
     shutil.copy2(REPO_ROOT / "WINDOWS.md", stage_dir / "WINDOWS.md")
     shutil.copy2(PACKAGING_DIR / "start-rigctld-flex.bat", stage_dir / "hamlib" / "start-rigctld-flex.bat")
     stage_all_licenses(stage_dir)
-    (stage_dir / "licenses" / "portaudio" / "BUILD-INFO.txt").write_text(
-        build_info_text(portaudio_dll), encoding="utf-8"
-    )
 
     bundle_stem = f"open-hf-2800-{version}-windows-x64"
     portable_zip = release_dir / f"{bundle_stem}-portable.zip"

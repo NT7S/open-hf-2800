@@ -1,8 +1,8 @@
-# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3)
+# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4)
 
-Last updated 2026-12-10, after closing the Milestone 3 polish items on `feat/v0.5-ohf-rig-modemd` (following Claude's M3 review in `4571e55`).
+Last updated 2026-12-10, after completing Milestone 4 (`feat/v0.5-packaging`) on top of M3 (`91be0de`).
 
-Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-ohf-rig-modemd`.
+Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
 ## How to build and test
 
@@ -78,9 +78,25 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
 
 **Status:** all 169 workspace Rust tests pass on `random` (`--release --locked`); workspace clippy is clean (`--all-targets --locked -- -D warnings`); `Cargo.lock` passes `--locked`. Python: all 7 local suites (`test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py`, `test_m3_review_hardening.py`) pass in the venv.
 
-### Open items for M3
+## M4 (Packaging, Bundling & Cross-Platform Release Pipeline) — done on `feat/v0.5-packaging`
 
-None — Milestone 3 is complete and ready for Milestone 4 (packaging & release pipeline).
+- **Version bump:** `native/Cargo.toml` (`0.5.0-beta.1`), `pyproject.toml` (`0.5.0b1`), `packaging/windows/open-hf-2800.iss`, and synced `native/Cargo.lock` (verified with `--locked`).
+- **Runtime packaging hardening:**
+  - `ohf-rig/src/rigctld.rs`: added Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG(SIGTERM)` so hard-killing `ohf-modemd` automatically reaps managed `rigctld`.
+  - `ohf-modemd/src/main.rs`: reads sibling `BUILD-VERSION.txt` (falling back to `CARGO_PKG_VERSION`) and logs `version` + `daemon_core: "native-rust"` in startup events.
+  - `ohf-app/src/supervisor.rs` + `diagnostics.rs`: records `daemon_core` (`native-rust (ohf-modemd)` vs `python (ohf-daemon)`) in `ohf-report-*.zip`.
+  - `ohf-modemd/src/telemetry_srv.rs` + `modem/tests/test_resource_budget.py`: fixed 6-byte `<HI` `ClientHello` typo in `test_resource_budget.py` (`<HH`) and aligned Rust `sub_reader_loop` with Python's tolerant handling of `MalformedPayload`/`UnknownMsgType` (`telemetry_server_tolerates_non_4b_client_hello_like_python`). Live resource check on compiled `ohf-modemd`: **0.4% avg CPU, 6.9 MiB RSS, 0.0 MiB growth, 181 OHFT frames**.
+- **Windows packaging (`packaging/windows/`):** pure-Rust `ohf-gui.exe` + `ohf-modemd.exe` (`+crt-static` verified on both binaries via `dumpbin`) + Hamlib 4.7.2. Dropped PyInstaller, Python runtime, `build_portaudio.py`, `ohf-daemon.spec`, and `ohf_daemon_entry.py`. `[InstallDelete]` in `open-hf-2800.iss` cleans up legacy v0.4.x `ohf-daemon.exe` and `_internal\`. License audit verified 554 external crates with 0 copyleft-only crates (`option-ext` and `serialport` MPL-2.0 sources auto-bundled by `stage_licenses.py`).
+- **Linux, Arch/Omarchy, ARM64 & macOS packaging:**
+  - `packaging/linux/build_linux.py` + `ohf-modemd.service` + `modemd.env.example` (`.tar.gz`, `.deb`, `.AppImage` on x86_64; `.tar.gz`, `.deb` on ARM64 Pi 4/5).
+  - `packaging/arch/PKGBUILD` + `packaging/arch/build_arch.py` (native `.pkg.tar.zst` with `SupplementaryGroups=audio uucp`, `vercmp`-clean `pkgver=0.5.0beta1`).
+  - `packaging/macos/build_macos.py` (ad-hoc signed `open-hf-2800.app`, `.dmg`, `.tar.gz`).
+- **CI & release workflows:** updated `.github/workflows/ci.yml` (added `libasound2-dev`/`libudev-dev`/`pkg-config`, workspace clippy, `--release` tests, native `ohf-modemd` resource-budget check, and live `modem/tests/test_rust_python_interop.py` UDP interop gate) and replaced `windows-release.yml` with unified 5-target `.github/workflows/release.yml` (`windows-x64`, `linux-x86_64`, `arch-x86_64`, `linux-arm64`, `macos-arm64`).
+- **Status:** 170/170 workspace Rust tests pass on `random` (`--release --locked`), clippy clean, 15/15 packaging unit tests pass, live Rust ↔ Python UDP interop passes, live `ohf-modemd` resource budget passes, and all 7 Python suites pass locally. Ready for final Claude review before merging to `main` and tagging `v0.5.0-beta.1`.
+
+### Open items for M4
+
+None — ready for Claude review.
 
 ## Ground rules that apply to all of the above
 

@@ -170,6 +170,7 @@ pub fn export_diagnostics_bundle_to(
         "schema_version": 1,
         "generated_utc": now.to_rfc3339(),
         "app_version": env!("CARGO_PKG_VERSION"),
+        "daemon_core": crate::supervisor::detected_daemon_core(&state.config),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": state.profile_name,

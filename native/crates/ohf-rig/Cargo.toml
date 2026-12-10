@@ -17,3 +17,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 cpal.workspace = true
 serialport.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

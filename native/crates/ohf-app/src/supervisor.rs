@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ohf_proto::{AudioDeviceInfo, ReadyHandshake, SerialPortInfo};
 use thiserror::Error;
 
-use crate::config::{ClientConfig, PttKind};
+use crate::config::{ClientConfig, DaemonMode, PttKind};
 
 pub const MAX_DAEMON_LOG_LINES: usize = 400;
 
@@ -67,6 +67,29 @@ fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> 
     let cwd = std::env::current_dir().ok();
     let path_var = std::env::var_os("PATH");
     discover_daemon_with(cfg, exe.as_deref(), cwd.as_deref(), path_var.as_deref())
+}
+
+/// Human-readable label for the daemon core that will be (or is being) used, for diagnostics bundles.
+pub fn detected_daemon_core(cfg: &ClientConfig) -> &'static str {
+    if cfg.daemon_mode == DaemonMode::Remote {
+        return "remote";
+    }
+    match discover_daemon(cfg) {
+        Ok(DaemonLaunch::Direct(p)) => {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.starts_with("ohf-modemd") {
+                "native-rust (ohf-modemd)"
+            } else {
+                "python (ohf-daemon)"
+            }
+        }
+        Ok(DaemonLaunch::PythonScript { .. }) => "python (ohf-daemon)",
+        Err(_) => "unknown",
+    }
 }
 
 fn discover_daemon_with(

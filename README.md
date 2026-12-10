@@ -4,9 +4,9 @@
 
 > **Try it in your browser first:** Watch and listen to `UW-SC-FDE` vs. `W-OFDM` through a 100 W Class AB amplifier, HF multipath fading, and lightning QRN in the live **[Interactive DSP Sandbox](https://nt7s.github.io/open-hf-2800/)**.
 >
-> **Looking for on-air alpha/beta testers (`v0.4.0-beta.1`):**
-> - **Windows 10/11 (easiest):** Download the one-click installer from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — no Python, Rust, or Hamlib setup needed (see **[WINDOWS.md](WINDOWS.md)**).
-> - **Linux / macOS / from source:** Jump to [Quick Start](#quick-start--install-from-source-linux--macos--developers) or the **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
+> **Looking for on-air beta testers (`v0.5.0-beta.1` — Native Rust Core):**
+> - **Prebuilt packages (Windows x64, Linux `.deb`/`.AppImage`/`.tar.gz`, Arch/Omarchy `.pkg.tar.zst`, Raspberry Pi ARM64, macOS Apple Silicon `.dmg`):** Download directly from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — no Python, NumPy, or Rust toolchain needed!
+> - **Build from source / developers:** Jump to [Quick Start](#quick-start--install-from-source-linux--macos--developers) or the **[Desktop GUI Operator Guide](docs/16-gui-operator-guide.md)**.
 
 ![open-hf-2800 native desktop GUI with 120 Hz GPU waterfall, 16-APSK constellation, and Chat & Files](docs/images/gui_01_overview_chat_files.png)
 
@@ -21,8 +21,8 @@ When the FCC lifted the 300-baud HF symbol-rate cap in January 2024 and replaced
 - **Single-Carrier `UW-SC-FDE` + APSK instead of OFDM:** Multi-carrier OFDM has high Peak-to-Average Power Ratio (PAPR), forcing a stock Class AB SSB amplifier to back way down or splatter outside 2.8 kHz. Unique-Word Single-Carrier Frequency-Domain Equalization (`UW-SC-FDE`) with concentric **APSK** constellations keeps PAPR low (~2× more clean average RF watts on a 100 W Class AB rig) while still equalizing HF multipath notches in the frequency domain—plus kurtosis-gated QRN blanking and automatic blind 50/60 Hz mains-hum cancellation.
 - **Closed-Loop Adaptive Gearbox + Type-II IR-HARQ:** Frozen QC-LDPC codes with incremental redundancy smoothly shift from **`G7` (10,500 bps PHY burst, 128-APSK)** down to **`G0` (80 bps in 500 Hz)** below the noise floor, plus three higher-speed 500 Hz narrowband gears (**`N1`–`N3`**, 240–720 bps) for 30 m, crowded bands, and § 97.221(c)(2) automatic control. Multi-subframe `DATA_BURST` aggregation (L2 Wire v2 `0x32`) sustains **~60–75% of PHY burst rate** on bulk transfers.
 - **Built for Real Ham Workflows (Linux, macOS, Windows):**
-  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `tx_check` traffic-light HUD, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files (with native file picker and double-click inbox), **Auto-CQ with safety timeout timer** (LBT busy deferral + auto-stop on reply/connect), **Template-Based ASCII QSL Card Studio** (auto-filled live from modem telemetry, custom drop-in `.txt`/`.qsl` templates + `AGENT_INSTRUCTIONS.md` for AI-designed cards, sent straight over HF Stream `#2`), 4-slot Rapid QSO / ADIF logging, Winlink/Pat bridge toggle, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-daemon` with zero terminal commands.
-  - **`ohf-daemon`:** Background modem daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS/VOX), mode-independent listen-before-talk busy detector, `--unattended` Part 97 subband enforcement, `:7351` `OHFT` binary waterfall telemetry, and a built-in **VARA-HF-compatible TCP TNC shim (`8300`/`8301`)** for **Pat / Winlink P2P** email.
+  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `tx_check` traffic-light HUD, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files (with native file picker and double-click inbox), **Auto-CQ with safety timeout timer** (LBT busy deferral + auto-stop on reply/connect), **Template-Based ASCII QSL Card Studio** (auto-filled live from modem telemetry, custom drop-in `.txt`/`.qsl` templates + `AGENT_INSTRUCTIONS.md` for AI-designed cards, sent straight over HF Stream `#2`), 4-slot Rapid QSO / ADIF logging, Winlink/Pat bridge toggle, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-modemd` with zero terminal commands.
+  - **`ohf-modemd` (Native Rust Modem Daemon):** Compiled zero-runtime-dependency background daemon (`cpal` native audio + `flrig`/`rigctld`/CI-V/Kenwood/RTS/DTR/VOX), mode-independent `fix11` listen-before-talk busy detector, `--unattended` Part 97 subband enforcement, `:7351` `OHFT` binary waterfall telemetry, `:8100` KISS-over-TCP, and a built-in **VARA-HF-compatible TCP TNC shim (`8300`/`8301`)** for **Pat / Winlink P2P** email (100% over-the-air compatible with the reference Python `ohf-daemon`).
   - **`ohf-chat`, `ohf-file`, `ohf-qso` & `ohf_qsl.py` (CLI clients):** Lightweight terminal clients for SSH/headless rigs, interactive UTF-8 chat (`URGENT` Stream `#1`), resumable SHA-256 file transfer, 4-slot async POTA/SOTA/contest QSOs, and template-based live ASCII QSL card generation/transmission.
 
 ---
@@ -37,59 +37,49 @@ Before inviting stations on the air, `open-hf-2800` was measured on real transce
 
 ---
 
-## Download for Windows (Standalone Installer & Portable ZIP)
+## Prebuilt Downloads (Windows, Linux, Arch/Omarchy, Raspberry Pi, macOS)
 
-If you are on **Windows 10 or Windows 11 (64-bit)** and just want to get on the air without installing Python, Rust, or developer tools:
+Download the latest release from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — no Python, NumPy, or Rust installation required:
 
-1. Download the latest Windows release from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**:
-   - **Installer (recommended):** `open-hf-2800-<version>-windows-x64-setup.exe` — per-user install (no admin rights needed), Start Menu shortcuts, and standard Windows uninstaller.
-   - **Portable ZIP:** `open-hf-2800-<version>-windows-x64-portable.zip` — extract anywhere and launch `ohf-gui.exe`.
-2. Both packages bundle `ohf-gui.exe`, the frozen `ohf-daemon.exe` modem daemon, and **Hamlib `rigctld`** (LGPL/GPL; licenses and source pointer included) for CAT/PTT across 250+ rigs — alongside upstream `flrig`, Icom CI-V, Serial RTS/DTR, and VOX/SignaLink support.
-3. Because these open-source builds are unsigned, Windows SmartScreen will show **"Windows protected your PC"** on first run — click **More info → Run anyway** (and optionally verify the SHA-256 checksum).
+- **Windows 10/11 (x64):** `open-hf-2800-<version>-windows-x64-setup.exe` (per-user installer, no admin required, upgrades cleanly over `v0.4.x`) or `-portable.zip`. Bundles `ohf-gui.exe`, `ohf-modemd.exe`, and Hamlib 4.7.2 `rigctld.exe`. Unsigned open-source build: click **More info → Run anyway** in SmartScreen. See **[WINDOWS.md](WINDOWS.md)**.
+- **Debian / Ubuntu (x86_64) & Raspberry Pi 4/5 (ARM64):** Install the `.deb` with `sudo apt install ./open-hf-2800-<version>-linux-<arch>.deb` (or run the portable `.AppImage` / `.tar.gz`). Includes `ohf-gui`, `ohf-modemd`, desktop entry, and `/lib/systemd/system/ohf-modemd.service` for headless operation (`/etc/open-hf-2800/modemd.env`).
+- **Arch Linux / Omarchy (x86_64):** Install the native package with `sudo pacman -U open-hf-2800-*.pkg.tar.zst` (or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) with `makepkg -si`).
+- **macOS Apple Silicon (ARM64):** Open `open-hf-2800-<version>-macos-arm64.dmg` and drag `open-hf-2800.app` to Applications. Ad-hoc signed: on first run right-click **open-hf-2800.app → Open** (or run `xattr -dr com.apple.quarantine /Applications/open-hf-2800.app`).
 
-**Full Windows install, audio/ALC, CAT/PTT, and troubleshooting guide:** **[WINDOWS.md](WINDOWS.md)**
+### System Requirements (`v0.5.0` Native Rust Core)
 
-### System Requirements (`v0.4.x` Beta)
+Both the desktop GUI (`ohf-gui`) and the Layer 1/Layer 2 DSP modem daemon (`ohf-modemd`) are compiled native Rust binaries:
 
-During the `v0.4.x` beta, the modem DSP engine (`ohf-daemon`) runs in **Python + NumPy** alongside the native Rust GUI (`ohf-gui`).
-
-- **Recommended:** 64-bit x86_64 or ARM64 PC (2018+ quad-core, or modern dual-core with AVX2/NEON), 4+ GB RAM, hardware GPU (DirectX 12 / Vulkan / Metal) or software renderer at 30 Hz waterfall.
-- **Modest / older shack PCs & VMs** *(e.g. 2015–2017 dual-core/quad-core laptops & desktops, budget mini-PCs, virtual machines)*: Supported out of the box with the default **30 Hz** waterfall and single-carrier 1500 Hz Wide + Narrow RX (`4-Slot 500 Hz RX` is opt-in in Setup for faster 2018+ quad-core CPUs). Watch the Top HUD for the **`RX CPU LOAD`** (amber — auto-clears after 30 s once load subsides) or **`RX DROPS`** (red — stays visible for the session if audio blocks were lost) indicator. If either appears, switch Windows off **Battery Saver / Best power efficiency** (use **Balanced** or **Best performance**), keep **`4-Slot 500 Hz RX`** unchecked, and keep the waterfall at **30 Hz** (or **15 Hz**).
-- **Single-board computers (Raspberry Pi 3/4/Zero 2 W) & legacy Atom/Celeron hardware:** Not yet recommended for `v0.4.x` full 4-slot Python RX. Porting the L1 PHY + audio engine to native Rust (alongside a lightweight TUI) is on the post-beta roadmap specifically so Raspberry Pi–class SBCs and decade-old field laptops can run the modem at single-digit CPU and ~15 MB RAM.
+- **Desktop / Field Laptops (Windows, Linux, macOS):** Any 64-bit x86_64 or ARM64 machine with 2+ GB RAM; hardware GPU (DirectX 12 / Vulkan / Metal) or software renderer at 30 Hz waterfall.
+- **Single-Board Computers (Raspberry Pi 4 / 5, Linux ARM64):** Supported natively via the `.deb` and `.tar.gz` ARM64 builds, including headless `systemd` daemon operation (`sudo systemctl enable --now ohf-modemd`).
 
 ---
 
-## Quick Start — Install from Source (Linux / macOS / Developers)
+## Quick Start — Build from Source (Linux / macOS / Developers)
 
-### 1. Install the Modem Daemon (`ohf-daemon`)
-Requires **Python 3.10+** (prebuilt binary wheels for `numpy`, `sounddevice`, and `pyserial` — **no C/C++ compiler needed**):
+### 1. Build & Launch Native Rust `ohf-modemd` + `ohf-gui`
+Requires the standard [Rust toolchain](https://rustup.rs/) (`cargo` 1.95+; on Debian/Ubuntu install `pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev`; on Arch install `rust pkgconf alsa-lib fontconfig libglvnd libxkbcommon wayland`):
 
 ```bash
 git clone https://github.com/NT7S/open-hf-2800.git
-cd open-hf-2800
-
-python -m venv .venv
-# Activate:  source .venv/bin/activate   (Windows PowerShell: .\.venv\Scripts\Activate.ps1)
-
-pip install -e .
-ohf-daemon --list-audio
-```
-
-*(For CLI-only installs without cloning: `pip install git+https://github.com/NT7S/open-hf-2800.git` inside a venv.)*
-
-### 2. Build & Launch the Native Desktop GUI (`ohf-gui`)
-Requires the standard [Rust toolchain](https://rustup.rs/) (`cargo` 1.95+):
-
-```bash
-cd native
-cargo build --release --locked -p ohf-gui
+cd open-hf-2800/native
+cargo build --release --locked -p ohf-gui -p ohf-modemd
 cd ..
 
-# Launch GUI (auto-discovers .venv/bin/ohf-daemon and opens the Setup Wizard on first run):
+# Launch GUI (auto-discovers sibling native/target/release/ohf-modemd):
 ./native/target/release/ohf-gui          # Windows: .\native\target\release\ohf-gui.exe
 
 # Optional second rig / profile window (independent config, inbox & logs):
 ./native/target/release/ohf-gui --profile ic705
+```
+
+### 2. Optional Python Reference CLI Tools (`ohf-chat`, `ohf-file`, `ohf-qso`, `ohf-daemon`)
+Requires **Python 3.10+** (prebuilt binary wheels for `numpy`, `sounddevice`, and `pyserial`):
+
+```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -e .
 ```
 
 ### 3. Standalone / Headless TNC Mode (Pat, Winlink Express, BPQ32, KISS)

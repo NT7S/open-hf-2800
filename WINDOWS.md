@@ -5,15 +5,14 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 `open-hf-2800` is created by **Jason Milldrum (NT7S)** under the MIT License ([NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800)). This Windows package bundles:
 
 - **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and Setup Wizard)
-- **`ohf-daemon.exe`** — the bundled modem daemon (launched and supervised automatically by `ohf-gui.exe`)
+- **`ohf-modemd.exe`** — the native Rust Layer 1/Layer 2 modem daemon (launched and supervised automatically by `ohf-gui.exe` — no Python, NumPy, or PortAudio DLL required)
 - **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#licenses--credits) below)
 
-### PC Requirements (`v0.4.x` Beta)
+### PC Requirements (`v0.5.0` Native Rust Core)
 
 - **OS:** Windows 10 or Windows 11 (64-bit x64).
-- **CPU & RAM:** 2018+ quad-core (or modern dual-core) and 4+ GB RAM recommended (especially for opt-in **`4-Slot 500 Hz RX`** or 60+ Hz waterfall). Older 2015–2017 shack PCs and VMs run well with the default **30 Hz** waterfall and single-carrier RX—keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**, which heavily throttles laptop CPUs), and lower Waterfall FPS to **30 Hz** / **15 Hz** or uncheck **`4-Slot 500 Hz RX`** if the Top HUD ever shows an amber **`RX CPU LOAD`** or red **`RX DROPS`** badge.
+- **CPU & RAM:** Any modern 64-bit dual-core or quad-core PC with 2+ GB RAM (older 2015–2017 shack laptops and VMs run comfortably with the native Rust `ohf-modemd` engine and default **30 Hz** waterfall). Keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**), and lower Waterfall FPS to **30 Hz** / **15 Hz** if needed.
 - **GPU:** DirectX 12 / Vulkan GPU recommended; falls back to Windows WARP software rendering automatically (use 30 Hz waterfall on software rendering).
-- *(Note: `v0.4.x` uses a bundled Python/NumPy DSP daemon. A future native Rust PHY/engine + TUI is planned to bring CPU/RAM requirements down dramatically for older shack laptops and Raspberry Pi–class hardware.)*
 
 ---
 
@@ -54,7 +53,7 @@ Launch **open-hf-2800** from the Start Menu (or double-click `ohf-gui.exe` in th
 
 ### Step 1 — Station Identity & Daemon Mode
 - Enter your **Callsign** (with optional `-SSID`) and optional 4- or 6-character **Maidenhead Grid**.
-- Leave **Daemon Connection Mode** on **Managed Local (Auto-Start)** and leave **Daemon Binary Override** blank — `ohf-gui.exe` automatically finds and runs the bundled `ohf-daemon.exe` right next to it.
+- Leave **Daemon Connection Mode** on **Managed Local (Auto-Start)** and leave **Daemon Binary Override** blank — `ohf-gui.exe` automatically finds and runs the bundled `ohf-modemd.exe` right next to it.
 
 ### Step 2 — Selecting RX & TX Audio Devices (Sound Card / USB Codec)
 

@@ -303,7 +303,9 @@ impl OhftTelemetryServer {
                     sub.subscribe_mask
                         .store(h.subscribe_mask, Ordering::Relaxed);
                 }
-                Ok(_) => {}
+                Ok(_)
+                | Err(ohf_proto::TelemetryError::MalformedPayload(_))
+                | Err(ohf_proto::TelemetryError::UnknownMsgType(_)) => {}
                 Err(ohf_proto::TelemetryError::Io(ref e))
                     if matches!(
                         e.kind(),
@@ -538,5 +540,40 @@ impl OhftTelemetryServer {
 impl Drop for OhftTelemetryServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_proto::telemetry::{OHFT_MAGIC, OHFT_VERSION};
+
+    #[test]
+    fn telemetry_server_tolerates_non_4b_client_hello_like_python() {
+        let srv = OhftTelemetryServer::start("127.0.0.1", 0, 30, None).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", srv.bound_port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Send a 6-byte ClientHello (as older/buggy clients might) and confirm the server keeps
+        // streaming idle FftRow frames instead of closing the subscriber.
+        let mut bad_hello = Vec::new();
+        bad_hello.extend_from_slice(&OHFT_MAGIC);
+        bad_hello.push(OHFT_VERSION);
+        bad_hello.push(0x10); // ClientHello
+        bad_hello.extend_from_slice(&0u16.to_le_bytes());
+        bad_hello.extend_from_slice(&1u32.to_le_bytes());
+        bad_hello.extend_from_slice(&6u32.to_le_bytes());
+        bad_hello.extend_from_slice(&[60, 0, 0x0F, 0, 0, 0]);
+        s.write_all(&bad_hello).unwrap();
+
+        let mut received = 0usize;
+        for _ in 0..3 {
+            let (_seq, _flags, frame) = TelemetryFrame::read_from(&mut s).expect("must keep streaming");
+            if matches!(frame, TelemetryFrame::FftRow(_)) {
+                received += 1;
+            }
+        }
+        assert_eq!(received, 3);
+        drop(s);
+        srv.stop();
     }
 }

@@ -83,14 +83,154 @@ pub fn port_is_listening(host: &str, port: u16, timeout: Duration) -> bool {
 }
 
 #[cfg(windows)]
-fn configure_no_window(cmd: &mut Command) {
+fn configure_child_platform(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+#[cfg(target_os = "linux")]
+fn configure_child_platform(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Ask the kernel to send SIGTERM to rigctld if the parent daemon dies unexpectedly (e.g. SIGKILL).
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and takes no heap allocations.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn configure_child_platform(_cmd: &mut Command) {}
+
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so managed `rigctld.exe` exits
+/// automatically if `ohf-modemd.exe` is hard-killed or crashes (matches `rigctld_manager.py`).
+#[cfg(windows)]
+struct WinJobGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WinJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobGuard {}
+
+#[cfg(windows)]
+impl WinJobGuard {
+    fn create_kill_on_close() -> Option<Self> {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        struct BasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct ExtendedLimitInfo {
+            basic_limit_information: BasicLimitInfo,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *const c_void,
+                len: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: ExtendedLimitInfo = zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const ExtendedLimitInfo).cast::<c_void>(),
+                size_of::<ExtendedLimitInfo>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn assign_child(&self, child: &Child) {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        extern "system" {
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        unsafe {
+            let _ = AssignProcessToJobObject(self.handle, child.as_raw_handle().cast::<c_void>());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        extern "system" {
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(not(windows))]
-fn configure_no_window(_cmd: &mut Command) {}
+struct WinJobGuard;
+
+#[cfg(not(windows))]
+impl WinJobGuard {
+    fn create_kill_on_close() -> Option<Self> {
+        None
+    }
+
+    fn assign_child(&self, _child: &Child) {}
+}
 
 pub struct ManagedRigctld {
     exe: PathBuf,
@@ -99,6 +239,7 @@ pub struct ManagedRigctld {
     listen_port: u16,
     stopping: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    win_job: Arc<Mutex<Option<WinJobGuard>>>,
     log: Arc<dyn Fn(String) + Send + Sync>,
     pub external: bool,
 }
@@ -121,6 +262,7 @@ impl ManagedRigctld {
             listen_port,
             stopping: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
+            win_job: Arc::new(Mutex::new(WinJobGuard::create_kill_on_close())),
             log: log_fn,
             external: false,
         }
@@ -129,6 +271,7 @@ impl ManagedRigctld {
     fn spawn_once(
         exe: &Path,
         args: &[String],
+        win_job: &Arc<Mutex<Option<WinJobGuard>>>,
         log: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> std::io::Result<Child> {
         let mut cmd = Command::new(exe);
@@ -136,8 +279,11 @@ impl ManagedRigctld {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        configure_no_window(&mut cmd);
+        configure_child_platform(&mut cmd);
         let mut child = cmd.spawn()?;
+        if let Some(ref job) = *win_job.lock().unwrap() {
+            job.assign_child(&child);
+        }
         if let Some(stdout) = child.stdout.take() {
             let log_c = Arc::clone(log);
             let _ = thread::Builder::new()
@@ -187,7 +333,7 @@ impl ManagedRigctld {
             if self.stopping.load(Ordering::SeqCst) {
                 return false;
             }
-            match Self::spawn_once(&self.exe, &self.args, &self.log) {
+            match Self::spawn_once(&self.exe, &self.args, &self.win_job, &self.log) {
                 Ok(c) => *g = Some(c),
                 Err(e) => {
                     (self.log)(format!("[rigctld] Failed to start: {e}"));
@@ -231,6 +377,7 @@ impl ManagedRigctld {
             let port = self.listen_port;
             let stopping = Arc::clone(&self.stopping);
             let child = Arc::clone(&self.child);
+            let win_job = Arc::clone(&self.win_job);
             let log = Arc::clone(&self.log);
             let _ = thread::Builder::new()
                 .name("ohf-rigctld-supervisor".into())
@@ -282,7 +429,7 @@ impl ManagedRigctld {
                             ));
                             return;
                         }
-                        match Self::spawn_once(&exe, &args, &log) {
+                        match Self::spawn_once(&exe, &args, &win_job, &log) {
                             Ok(c) => {
                                 *g = Some(c);
                                 started = Some(Instant::now());
@@ -307,6 +454,7 @@ impl ManagedRigctld {
                 (self.log)("[rigctld] Stopped".into());
             }
         }
+        *self.win_job.lock().unwrap() = None;
     }
 }
 

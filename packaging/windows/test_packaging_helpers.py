@@ -1,23 +1,27 @@
-"""Pure checks for Windows packaging helpers. Safe to run outside Windows."""
+"""Pure unit checks for Windows, Linux, and Arch packaging helpers. Safe to run on any OS."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
+import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
 
-from build_portaudio import (
-    CMAKE_OPTIONS,
-    apply_wdmks_free_fix,
-    cmake_configure_cmd,
-    fetch_with_retry,
-    find_built_dll,
-)
-from build_windows import create_portable_zip, to_numeric_version
-from stage_licenses import (
+PACKAGING_ROOT = Path(__file__).resolve().parents[1]
+for sub in ("windows", "linux", "arch"):
+    p = str(PACKAGING_ROOT / sub)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from build_arch import arch_pkgver, render_pkgbuild_for_local_tarball  # noqa: E402
+from build_linux import create_tar_gz, deb_version, normalize_linux_arch, stage_tarball_tree  # noqa: E402
+from build_windows import create_portable_zip, read_workspace_version, to_numeric_version  # noqa: E402
+from smoke_test import LineReader, check_required_files  # noqa: E402
+from stage_licenses import (  # noqa: E402
     VENDORED_DIR,
     VENDORED_SHA256,
     license_is_mpl_only,
@@ -28,16 +32,36 @@ from stage_licenses import (
 
 
 class VersionTests(unittest.TestCase):
-    def test_plain_version_uses_zero_revision(self) -> None:
-        self.assertEqual(to_numeric_version("0.3.2"), "0.3.2.0")
-        self.assertEqual(to_numeric_version("0.3.2-beta"), "0.3.2.0")
-        self.assertEqual(to_numeric_version("0.3.2-dev.abc1234"), "0.3.2.0")
-        self.assertEqual(to_numeric_version("0.4.0-beta.1"), "0.4.0.1")
-        self.assertEqual(to_numeric_version("0.4.0b1"), "0.4.0.1")
-        self.assertEqual(to_numeric_version("0.4.0-beta.2"), "0.4.0.2")
+    def test_windows_numeric_version_mapping(self) -> None:
+        self.assertEqual(to_numeric_version("0.5.0"), "0.5.0.0")
+        self.assertEqual(to_numeric_version("0.5.0-beta"), "0.5.0.0")
+        self.assertEqual(to_numeric_version("0.5.0-dev.abc1234"), "0.5.0.0")
+        self.assertEqual(to_numeric_version("0.5.0-beta.1"), "0.5.0.1")
+        self.assertEqual(to_numeric_version("0.5.0b1"), "0.5.0.1")
+        self.assertEqual(to_numeric_version("0.5.0-rc.2"), "0.5.0.2")
+
+    def test_workspace_version_is_readable(self) -> None:
+        ver = read_workspace_version()
+        self.assertRegex(ver, r"^\d+\.\d+\.\d+")
+
+    def test_debian_and_arch_version_mapping(self) -> None:
+        self.assertEqual(deb_version("0.5.0-beta.1"), "0.5.0~beta.1")
+        self.assertEqual(deb_version("v0.5.0"), "0.5.0")
+        self.assertEqual(arch_pkgver("0.5.0-beta.1"), "0.5.0beta1")
+        self.assertEqual(arch_pkgver("0.5.0-rc.2"), "0.5.0rc2")
+        self.assertEqual(arch_pkgver("0.5.0"), "0.5.0")
+        self.assertNotIn("-", arch_pkgver("0.5.0-dev.abc1234"))
+
+    def test_linux_arch_normalization(self) -> None:
+        self.assertEqual(normalize_linux_arch("x86_64"), ("x86_64", "amd64"))
+        self.assertEqual(normalize_linux_arch("amd64"), ("x86_64", "amd64"))
+        self.assertEqual(normalize_linux_arch("aarch64"), ("arm64", "arm64"))
+        self.assertEqual(normalize_linux_arch("arm64"), ("arm64", "arm64"))
+        with self.assertRaises(ValueError):
+            normalize_linux_arch("riscv64")
 
 
-class PortableZipTests(unittest.TestCase):
+class PortableArchiveTests(unittest.TestCase):
     def test_pre_1980_crate_timestamp_is_clamped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "stage" / "licenses"
@@ -51,100 +75,50 @@ class PortableZipTests(unittest.TestCase):
                 self.assertEqual(zf.read("bundle/licenses/LICENSE"), b"mit\n")
                 self.assertGreaterEqual(zf.getinfo("bundle/licenses/LICENSE").date_time[0], 1980)
 
-
-class PortAudioFixTests(unittest.TestCase):
-    BUGGY = (
-        "    if( result != paNoError )\r\n    {{\r\n        PaUtil_FreeMemory( ksMultipleItem );\r\n    }}\r\n"
-    )
-
-    def _tree(self, root: Path, wdmks_sites: int, utils_sites: int) -> None:
-        for rel, n in (
-            ("src/hostapi/wdmks/pa_win_wdmks.c", wdmks_sites),
-            ("src/os/win/pa_win_wdmks_utils.c", utils_sites),
-        ):
-            path = root / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(("/* x */\r\n" + self.BUGGY.format() * n).encode())
-
-    def test_backport_frees_the_allocation_and_clears_out_param(self) -> None:
+    def test_linux_stage_and_tarball_contains_expected_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._tree(root, 2, 1)
-            apply_wdmks_free_fix(root)
-            text = (root / "src/hostapi/wdmks/pa_win_wdmks.c").read_bytes().decode()
-            self.assertNotIn("PaUtil_FreeMemory( ksMultipleItem );", text)
-            self.assertEqual(text.count("PaUtil_FreeMemory( *ksMultipleItem );\r\n        *ksMultipleItem = NULL;\r\n"), 2)
-            # PA_USE_WDMKS=OFF still compiles pa_win_wdmks_utils.c (WDM-KS device info), so it must be patched too.
-            utils = (root / "src/os/win/pa_win_wdmks_utils.c").read_bytes().decode()
-            self.assertNotIn("PaUtil_FreeMemory( ksMultipleItem );", utils)
-            self.assertEqual(utils.count("PaUtil_FreeMemory( *ksMultipleItem );\r\n        *ksMultipleItem = NULL;\r\n"), 1)
-
-    def test_backport_refuses_unexpected_source(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._tree(root, 1, 1)
-            with self.assertRaises(RuntimeError):
-                apply_wdmks_free_fix(root)
-
-
-class PortAudioBuildTests(unittest.TestCase):
-    def test_brepro_is_a_cmake_cache_option_not_ldflags(self) -> None:
-        self.assertIn("-DCMAKE_SHARED_LINKER_FLAGS=/Brepro", CMAKE_OPTIONS)
-
-    def test_arch_flag_only_for_visual_studio_generators(self) -> None:
-        src, bld = Path("src"), Path("bld")
-        default = cmake_configure_cmd("cmake", src, bld, {})
-        self.assertIn("-A", default)
-        vs = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR": "Visual Studio 17 2022"})
-        self.assertIn("-A", vs)
-        ninja = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR": "Ninja"})
-        self.assertNotIn("-A", ninja)
-        self.assertIn("-DCMAKE_BUILD_TYPE=Release", ninja)
-        plat = cmake_configure_cmd("cmake", src, bld, {"CMAKE_GENERATOR_PLATFORM": "x64"})
-        self.assertNotIn("-A", plat)
-
-    def test_find_built_dll_multi_and_single_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            bld = Path(tmp)
-            (bld / "portaudio.dll").write_bytes(b"x")
-            self.assertEqual(find_built_dll(bld), bld / "portaudio.dll")
-            (bld / "Release").mkdir()
-            (bld / "Release" / "portaudio.dll").write_bytes(b"y")
-            self.assertEqual(find_built_dll(bld), bld / "Release" / "portaudio.dll")
-
-    def test_download_retries_with_timeout_then_succeeds(self) -> None:
-        import io
-
-        calls: list[float] = []
-
-        def opener(url: str, timeout: float):
-            calls.append(timeout)
-            if len(calls) < 3:
-                raise TimeoutError("stalled")
-            return io.BytesIO(b"payload")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "f.part"
-            fetch_with_retry("https://example.invalid/x", dest, attempts=4, timeout_sec=5.0, opener=opener, sleep=lambda _s: None)
-            self.assertEqual(dest.read_bytes(), b"payload")
-        self.assertEqual(calls, [5.0, 5.0, 5.0])
-
-    def test_download_gives_up_after_attempts(self) -> None:
-        def opener(url: str, timeout: float):
-            raise TimeoutError("stalled")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "f.part"
-            with self.assertRaises(RuntimeError):
-                fetch_with_retry("https://example.invalid/x", dest, attempts=2, opener=opener, sleep=lambda _s: None)
-            self.assertFalse(dest.exists())
+            t = Path(tmp)
+            fake_gui = t / "ohf-gui"
+            fake_daemon = t / "ohf-modemd"
+            fake_gui.write_bytes(b"ELF-gui")
+            fake_daemon.write_bytes(b"ELF-modemd")
+            stage = t / "stage"
+            stage_tarball_tree(stage, fake_gui, fake_daemon, "0.5.0-beta.1", include_rust_licenses=False)
+            out_tar = t / "bundle.tar.gz"
+            create_tar_gz(stage, "open-hf-2800-0.5.0-beta.1-linux-x86_64", out_tar)
+            with tarfile.open(out_tar, "r:gz") as tf:
+                names = set(tf.getnames())
+            stem = "open-hf-2800-0.5.0-beta.1-linux-x86_64"
+            for rel in (
+                f"{stem}/ohf-gui",
+                f"{stem}/ohf-modemd",
+                f"{stem}/BUILD-VERSION.txt",
+                f"{stem}/LICENSE",
+                f"{stem}/share/applications/open-hf-2800.desktop",
+                f"{stem}/share/icons/hicolor/256x256/apps/open-hf-2800.png",
+                f"{stem}/systemd/ohf-modemd.service",
+                f"{stem}/systemd/modemd.env.example",
+            ):
+                self.assertIn(rel, names)
 
 
-class SmokeLineReaderTests(unittest.TestCase):
+class ArchPkgbuildTests(unittest.TestCase):
+    def test_render_pkgbuild_updates_version_and_local_source(self) -> None:
+        template = (PACKAGING_ROOT / "arch" / "PKGBUILD").read_text(encoding="utf-8")
+        rendered = render_pkgbuild_for_local_tarball(
+            template, "0.5.0-beta.2", "open-hf-2800-0.5.0-beta.2.tar.gz", "a" * 64
+        )
+        self.assertIn("_tagver=0.5.0-beta.2", rendered)
+        self.assertIn("pkgver=0.5.0beta2", rendered)
+        self.assertIn('source=("open-hf-2800-0.5.0-beta.2.tar.gz")', rendered)
+        self.assertIn(f"sha256sums=('{'a' * 64}')", rendered)
+        # Ensure Arch package uses uucp (not Debian's dialout) for serial ports
+        self.assertIn("SupplementaryGroups=audio uucp", rendered)
+
+
+class SmokeTestHelperTests(unittest.TestCase):
     def test_deadline_is_respected_when_child_writes_no_newline(self) -> None:
         import time
-
-        from smoke_test import LineReader
 
         r_fd, w_fd = os.pipe()
         reader_stream = os.fdopen(r_fd, "r")
@@ -158,6 +132,37 @@ class SmokeLineReaderTests(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 3.0)
         finally:
             writer.close()
+
+    def test_windows_bundle_rejects_legacy_pyinstaller_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            for rel in (
+                "ohf-gui.exe",
+                "ohf-modemd.exe",
+                "hamlib/rigctld.exe",
+                "hamlib/rigctl.exe",
+                "hamlib/libhamlib-4.dll",
+                "LICENSE",
+                "THIRD_PARTY_NOTICES.txt",
+                "WINDOWS.md",
+                "BUILD-VERSION.txt",
+                "hamlib/start-rigctld-flex.bat",
+                "licenses/hamlib/COPYING.txt",
+                "licenses/hamlib/COPYING.LIB.txt",
+                "licenses/hamlib/LICENSE.txt",
+                "licenses/gcc-runtime/COPYING.RUNTIME",
+                "licenses/winpthreads/COPYING",
+                "licenses/libusb/COPYING",
+                "licenses/rust/CRATES.txt",
+            ):
+                p = app / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ok")
+            check_required_files(app)
+            # Adding a legacy PyInstaller artifact must fail the check
+            (app / "_internal").mkdir()
+            with self.assertRaises(RuntimeError):
+                check_required_files(app)
 
 
 class LicenseExpressionTests(unittest.TestCase):
@@ -185,11 +190,11 @@ class LicenseExpressionTests(unittest.TestCase):
         self.assertFalse(license_requires_copyleft("MPL-2.0"))
 
     def test_crlf_checkout_matches_lf_license_hash(self) -> None:
-        rel = "portaudio/LICENSE.txt"
-        path = VENDORED_DIR / rel
-        self.assertEqual(sha256_text_file(path), VENDORED_SHA256[rel])
-        crlf = path.read_bytes().replace(b"\n", b"\r\n")
-        self.assertEqual(hashlib.sha256(normalize_newlines(crlf)).hexdigest(), VENDORED_SHA256[rel])
+        for rel, expected in VENDORED_SHA256.items():
+            path = VENDORED_DIR / rel
+            self.assertEqual(sha256_text_file(path), expected)
+            crlf = path.read_bytes().replace(b"\n", b"\r\n")
+            self.assertEqual(hashlib.sha256(normalize_newlines(crlf)).hexdigest(), expected)
 
 
 if __name__ == "__main__":

@@ -205,6 +205,20 @@ struct Cli {
     kiss_port: u16,
 }
 
+fn build_version() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(text) = std::fs::read_to_string(dir.join("BUILD-VERSION.txt")) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
 fn parse_hex_u8(s: &str, default: u8) -> u8 {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -690,6 +704,8 @@ fn main() -> ExitCode {
             Ok(l) => {
                 let l = Arc::new(l);
                 let mut fields = JsonMap::new();
+                fields.insert("version".into(), json!(build_version()));
+                fields.insert("daemon_core".into(), json!("native-rust"));
                 fields.insert("backend".into(), json!(cli.backend));
                 fields.insert("ptt".into(), json!(cli.ptt));
                 fields.insert(

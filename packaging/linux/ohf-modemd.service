@@ -1,0 +1,35 @@
+[Unit]
+Description=open-hf-2800 Native HF Digital Modem Daemon (ohf-modemd)
+Documentation=https://github.com/NT7S/open-hf-2800
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=audio dialout
+StateDirectory=open-hf-2800
+LogsDirectory=open-hf-2800
+EnvironmentFile=/etc/open-hf-2800/modemd.env
+# Edit /etc/open-hf-2800/modemd.env to set CALLSIGN, AUDIO_IN, AUDIO_OUT, PTT, and extra flags.
+ExecStart=/usr/bin/ohf-modemd \
+  --callsign ${CALLSIGN} \
+  --backend ${BACKEND} \
+  --audio-in "${AUDIO_IN}" \
+  --audio-out "${AUDIO_OUT}" \
+  --ptt ${PTT} \
+  --rigctld-host ${RIGCTLD_HOST} \
+  --rigctld-port ${RIGCTLD_PORT} \
+  --host ${API_HOST} \
+  --api-port ${API_PORT} \
+  --telemetry-port ${TELEMETRY_PORT} \
+  --rx-dir /var/lib/open-hf-2800/inbox \
+  --log-dir /var/log/open-hf-2800 \
+  $EXTRA_ARGS
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
