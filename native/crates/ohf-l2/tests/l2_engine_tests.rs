@@ -675,3 +675,62 @@ fn beta10_live_busy_settings_band_context_dial_changed_and_held_sec_excludes_air
 }
 
 
+
+// ---------------------------------------------------------------------------
+// 7. RX decode CFO range matches Python (max_cfo_hz=250): a burst 180 Hz off still decodes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn engine_decodes_burst_with_180hz_frequency_offset() {
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7AW");
+
+    let mut cfg_a = EngineConfig::new("NT7S");
+    cfg_a.cw_id_enabled = false;
+    let mut cfg_b = EngineConfig::new("W7AW");
+    cfg_b.cw_id_enabled = false;
+    let eng_a = OpenHFLinkEngine::new(cfg_a, rig_a.clone(), None, None).unwrap();
+    let eng_b = OpenHFLinkEngine::new(cfg_b, rig_b.clone(), None, None).unwrap();
+
+    let rx_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_c = Arc::clone(&rx_payloads);
+    eng_b.set_callbacks(EngineCallbacks {
+        on_dgram_rx: Some(Arc::new(move |_src, _sid, payload, _snr| {
+            rx_c.lock().unwrap().push(payload.to_vec());
+        })),
+        ..Default::default()
+    });
+
+    // +180 Hz carrier offset: outside the old 120 Hz search range, inside Python's 250 Hz.
+    const CFO_HZ: f64 = 180.0;
+    let fs = ohf_proto::BASEBAND_FS_HZ as f64;
+    hub.set_impairment(Some(Arc::new(move |_src, _dst, iq| {
+        let w = 2.0 * std::f64::consts::PI * CFO_HZ / fs;
+        Some(
+            iq.iter()
+                .enumerate()
+                .map(|(n, &s)| s * num_complex::Complex64::from_polar(1.0, w * n as f64))
+                .collect(),
+        )
+    })));
+
+    eng_a.start();
+    eng_b.start();
+
+    let payload = b"CFO 180 HZ OFFSET DECODE CHECK DE NT7S";
+    eng_a
+        .send_datagram("W7AW", payload, Some(GearId::G4), StreamId::Chat as u8, None, 0, false, None, 0.0)
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || rx_payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_slice() == payload)),
+        "datagram sent with a +180 Hz offset should decode (engine max_cfo_hz must be 250 like Python)"
+    );
+
+    eng_a.stop();
+    eng_b.stop();
+}

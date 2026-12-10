@@ -120,8 +120,11 @@ pub fn busy_sensitivity_settings(
 
 const SOLO_STREAM_IDS: [u8; 2] = [StreamId::Voice as u8, StreamId::Image as u8];
 const DEFAULT_PEAK_DBFS: f64 = -1.5;
-const DEFAULT_MAX_CFO_HZ: f64 = 120.0;
-const DEFAULT_TURBO_PASSES: usize = 2;
+// RX decode settings: must match the Python engine, which calls HARQPhyModem.decode_harq_baseband /
+// decode_harq_usb_audio with their defaults (max_cfo_hz=250, turbo_passes=3). The 120 Hz figure in
+// rig_io.py applies only to the narrow streaming detectors, not to decoding.
+const DEFAULT_MAX_CFO_HZ: f64 = 250.0;
+const DEFAULT_TURBO_PASSES: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
