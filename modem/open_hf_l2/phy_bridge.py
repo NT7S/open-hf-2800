@@ -47,7 +47,7 @@ from open_hf_bench.framing import (  # noqa: E402
     unpack_header,
     unpack_payload_with_crc32,
 )
-from open_hf_bench.modem import BenchModem, TxResult, _sample_symbols_fractional  # noqa: E402
+from open_hf_bench.modem import BenchModem, TxResult, _sample_symbols_fractional, header_is_consistent  # noqa: E402
 from open_hf_bench.sync import (  # noqa: E402
     SyncAcquisition,
     TrackingEstimate,
@@ -409,6 +409,16 @@ class HARQPhyModem:
                 rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
                 total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=evm_hdr,
                 delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
+                carrier_hz=float(carrier_hz), sync=sync, tracking=trk_hdr,
+            )
+
+        # Reject CRC-valid but self-inconsistent headers (gear/mode mismatch, or n_payload_blocks that
+        # disagrees with payload_len): decoding them would index past the equalized LLR buffer.
+        if not header_is_consistent(hdr, self.gears.get(hdr.gear_id), narrow, n_data):
+            return HARQRxResult(
+                detected=True, header_ok=False, payload_ok=False, header=None, payload=b"",
+                rv=0, harq_combined=False, harq_rv_count=0, next_rv_needed=0,
+                total_cfo_hz=cfo_so_far, sro_ppm=trk_hdr.sro_ppm, est_snr_db=est_snr_hdr, evm_db=evm_hdr,
                 carrier_hz=float(carrier_hz), sync=sync, tracking=trk_hdr,
             )
 

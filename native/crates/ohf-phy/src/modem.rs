@@ -158,10 +158,6 @@ impl HarqPhyModem {
         carrier_hz: f64,
         peak_dbfs: f64,
     ) -> Result<TxBurst, PhyError> {
-        let geom = mode_geom(narrow_mode);
-        let const_hdr = get_constellation(ConstellationId::Pi2Bpsk);
-        let ldpc_hdr = get_ldpc_code(CodeRate::R1_4);
-
         let binfo = BeaconInfo {
             grid: grid.to_owned(),
             pwr_dbm,
@@ -181,40 +177,7 @@ impl HarqPhyModem {
             beacon: Some(binfo),
         };
 
-        let hdr_raw = pack_header(&hdr)?;
-        let hdr_bits = bytes_to_bits(&hdr_raw);
-        let hdr_coded = ldpc_hdr.encode_one(&hdr_bits);
-        let (perm_hdr, _) = closed_form_interleaver(hdr_coded.len(), INTERLEAVER_TAG_HEADER);
-        let hdr_interleaved: Vec<u8> = perm_hdr.iter().map(|&idx| hdr_coded[idx]).collect();
-        let hdr_syms = map_bits(&hdr_interleaved, const_hdr, 0);
-
-        let pre = lfsr_preamble_symbols(narrow_mode);
-        let uw = zadoff_chu_sequence(geom.n_uw, ZC_ROOT);
-        let mut stream = Vec::with_capacity(pre.len() + geom.n_uw + geom.hdr_blocks * geom.n_block());
-        stream.extend_from_slice(&pre);
-        stream.extend_from_slice(&uw);
-        for blk in 0..geom.hdr_blocks {
-            stream.extend_from_slice(&hdr_syms[blk * geom.n_data..(blk + 1) * geom.n_data]);
-            stream.extend_from_slice(&uw);
-        }
-
-        let mut tx_bb = rrc_upsample_filter(&stream, geom.sps, geom.alpha, RRC_SPAN_SYM);
-        let trim = RRC_SPAN_SYM * geom.sps;
-        let steady = &tx_bb[trim..tx_bb.len() - trim];
-        let rms = (steady.iter().map(|v| v.norm_sqr()).sum::<f64>() / (steady.len() as f64))
-            .sqrt()
-            .max(1e-12);
-        for v in &mut tx_bb {
-            *v /= rms;
-        }
-        let usb_audio = baseband_to_usb_audio(&tx_bb, carrier_hz, peak_dbfs);
-        let duration_sec = (tx_bb.len() as f64) / self.fs_bb;
-        Ok(TxBurst {
-            header: hdr,
-            baseband_iq: tx_bb,
-            usb_audio,
-            duration_sec,
-        })
+        self.assemble_burst(hdr, &[], carrier_hz, peak_dbfs)
     }
 
     /// Encode payload into a self-syncing UW-SC-FDE burst for `rv` in `0..=3`.
@@ -235,8 +198,6 @@ impl HarqPhyModem {
         let spec = gear_spec(gear_id);
         let narrow = spec.narrow_mode;
         let geom = mode_geom(narrow);
-        let const_hdr = get_constellation(ConstellationId::Pi2Bpsk);
-        let ldpc_hdr = get_ldpc_code(CodeRate::R1_4);
         let const_pay = get_constellation(spec.modulation);
         let harq_codec = get_ir_harq_codec(spec.code_rate);
 
@@ -285,6 +246,40 @@ impl HarqPhyModem {
             is_beacon: false,
             beacon: None,
         };
+        self.assemble_burst(hdr, &pay_syms, carrier_hz, peak_dbfs)
+    }
+
+    /// Number of payload blocks the encoder emits for (`gear_id`, `payload_len`, `rv`).
+    ///
+    /// The receiver uses this to reject CRC-valid headers whose `n_payload_blocks` disagrees with
+    /// `payload_len`, which would otherwise index past the equalized LLR buffer.
+    pub fn expected_payload_blocks(gear_id: GearId, payload_len: usize, rv: u8) -> usize {
+        let spec = gear_spec(gear_id);
+        let geom = mode_geom(spec.narrow_mode);
+        let harq_codec = get_ir_harq_codec(spec.code_rate);
+        let n_cw = ((payload_len + 4) * 8).div_ceil(harq_codec.k_bits()).max(1);
+        let total_coded_bits = n_cw * harq_codec.rv_bit_length(rv);
+        let m_pay = get_constellation(spec.modulation).bits_per_symbol;
+        total_coded_bits
+            .div_ceil(m_pay)
+            .div_ceil(geom.n_data)
+            .max(1)
+    }
+
+    /// LDPC-encode + interleave the header, then assemble preamble, UWs, header and payload
+    /// blocks into an RRC-shaped, unit-RMS baseband burst plus USB-DATA audio.
+    fn assemble_burst(
+        &self,
+        hdr: BurstHeader,
+        pay_syms: &[Complex64],
+        carrier_hz: f64,
+        peak_dbfs: f64,
+    ) -> Result<TxBurst, PhyError> {
+        let geom = mode_geom(hdr.narrow_mode);
+        debug_assert_eq!(pay_syms.len() % geom.n_data, 0);
+        let const_hdr = get_constellation(ConstellationId::Pi2Bpsk);
+        let ldpc_hdr = get_ldpc_code(CodeRate::R1_4);
+
         let hdr_raw = pack_header(&hdr)?;
         let hdr_bits = bytes_to_bits(&hdr_raw);
         let hdr_coded = ldpc_hdr.encode_one(&hdr_bits);
@@ -292,13 +287,12 @@ impl HarqPhyModem {
         let hdr_interleaved: Vec<u8> = perm_hdr.iter().map(|&idx| hdr_coded[idx]).collect();
         let hdr_syms = map_bits(&hdr_interleaved, const_hdr, 0);
 
-        // 3. Assemble symbol stream + RRC pulse shaping -> unit steady-state RMS
-        let pre = lfsr_preamble_symbols(narrow);
+        let pre = lfsr_preamble_symbols(hdr.narrow_mode);
         let uw = zadoff_chu_sequence(geom.n_uw, ZC_ROOT);
-        let n_total_blocks = geom.hdr_blocks + n_pay_blocks;
+        let n_total_blocks = geom.hdr_blocks + pay_syms.len() / geom.n_data;
         let mut all_data = Vec::with_capacity(n_total_blocks * geom.n_data);
         all_data.extend_from_slice(&hdr_syms);
-        all_data.extend_from_slice(&pay_syms);
+        all_data.extend_from_slice(pay_syms);
 
         let mut stream = Vec::with_capacity(pre.len() + geom.n_uw + n_total_blocks * geom.n_block());
         stream.extend_from_slice(&pre);
@@ -621,6 +615,41 @@ impl HarqPhyModem {
             };
         }
 
+        // Reject CRC-valid but self-inconsistent headers (gear/mode mismatch, or n_payload_blocks
+        // that disagrees with payload_len): decoding them would index past the LLR buffer.
+        let spec = gear_spec(hdr.gear_id);
+        let expected_blocks =
+            Self::expected_payload_blocks(hdr.gear_id, hdr.payload_len as usize, hdr.rv);
+        if spec.narrow_mode != narrow
+            || hdr.narrow_mode != narrow
+            || hdr.n_payload_blocks as usize != expected_blocks
+        {
+            return HarqRxResult {
+                detected: true,
+                header_ok: false,
+                payload_ok: false,
+                header: None,
+                payload: Vec::new(),
+                rv: 0,
+                harq_combined: false,
+                harq_rv_count: 0,
+                next_rv_needed: 0,
+                total_cfo_hz: cfo_so_far,
+                sro_ppm: trk_hdr.sro_ppm,
+                est_snr_db: est_snr_hdr,
+                evm_db: evm_hdr,
+                hum_freq_hz: 0.0,
+                hum_gain_db: 0.0,
+                delay_spread_ms: 0.0,
+                doppler_coherence: 0.0,
+                carrier_hz,
+                sync: Some(sync),
+                tracking: Some(trk_hdr),
+                raw_decoded_bytes: Vec::new(),
+                eq_symbols: Vec::new(),
+            };
+        }
+
         // 3. Full active-burst blanking + earliest-path alignment + CFO/SRO tracking + UW hum cancellation
         let n_pay_blocks = hdr.n_payload_blocks as usize;
         let n_total_blocks = geom.hdr_blocks + n_pay_blocks;
@@ -723,7 +752,6 @@ impl HarqPhyModem {
         let pay_rx_syms = &all_rx_syms[geom.hdr_blocks * n_block..];
 
         // 4. Payload equalization + Type-II IR-HARQ soft-LLR combining
-        let spec = gear_spec(hdr.gear_id);
         let harq_codec = get_ir_harq_codec(spec.code_rate);
         let n_cw = (((hdr.payload_len as usize) + 4) * 8)
             .div_ceil(harq_codec.k_bits())
@@ -890,5 +918,84 @@ impl HarqPhyModem {
             USB_CARRIER_HZ as f64,
             -1.5,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_payload_blocks_matches_encoder_for_all_gears_and_rvs() {
+        let modem = HarqPhyModem::default();
+        for &len in &[0usize, 1, 49, 300, 1500] {
+            let payload = vec![0xA5u8; len];
+            for gear in GearId::ALL {
+                for rv in 0u8..=3 {
+                    let tx = match modem.encode_harq_burst_default(&payload, gear, "NT7S-1", 1, rv) {
+                        Ok(tx) => tx,
+                        Err(PhyError::PayloadTooLarge { .. }) => continue,
+                        Err(e) => panic!("{e}"),
+                    };
+                    assert_eq!(
+                        tx.header.n_payload_blocks as usize,
+                        HarqPhyModem::expected_payload_blocks(gear, len, rv),
+                        "{} rv{rv} len={len}",
+                        gear.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A CRC-valid header whose `payload_len` needs far more blocks than `n_payload_blocks`
+    /// must be rejected, not index past the LLR buffer and panic.
+    #[test]
+    fn inconsistent_header_is_rejected_without_panic() {
+        let modem = HarqPhyModem::default();
+        let gear = GearId::G4;
+        let spec = gear_spec(gear);
+        let geom = mode_geom(spec.narrow_mode);
+        let n_pay_blocks = 2usize;
+        let pts = &get_constellation(spec.modulation).points;
+        // Pseudo-random (non-periodic) payload symbols so the payload doesn't look like sync.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let pay_syms: Vec<Complex64> = (0..n_pay_blocks * geom.n_data)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                pts[((state >> 33) as usize) % pts.len()]
+            })
+            .collect();
+
+        for rv in [0u8, 1] {
+            let hdr = BurstHeader {
+                gear_id: gear,
+                narrow_mode: spec.narrow_mode,
+                n_payload_blocks: n_pay_blocks as u8,
+                payload_len: 2000,
+                callsign: "NT7S-7".to_owned(),
+                seq_num: 42,
+                version: L1_WIRE_VERSION,
+                rv,
+                is_beacon: false,
+                beacon: None,
+            };
+            assert!(HarqPhyModem::expected_payload_blocks(gear, 2000, rv) > n_pay_blocks);
+            let tx = modem
+                .assemble_burst(hdr, &pay_syms, USB_CARRIER_HZ as f64, -1.5)
+                .unwrap();
+            let mut rx = vec![Complex64::new(0.0, 0.0); 2400];
+            rx.extend_from_slice(&tx.baseband_iq);
+            rx.extend(std::iter::repeat_n(Complex64::new(0.0, 0.0), 2400));
+
+            let mut dec = HarqPhyModem::default();
+            let res =
+                dec.decode_harq_baseband(&rx, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+            assert!(res.detected, "rv{rv}: burst not detected");
+            assert!(!res.header_ok && !res.payload_ok && res.header.is_none(), "rv{rv}");
+            assert!(dec.soft_buf.is_empty(), "rv{rv}: malformed header must not touch HARQ buffer");
+        }
     }
 }
