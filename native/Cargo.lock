@@ -2996,6 +2996,7 @@ dependencies = [
  "base64",
  "clap",
  "ctrlc",
+ "libc",
  "num-complex",
  "ohf-l2",
  "ohf-phy",
@@ -3004,6 +3005,7 @@ dependencies = [
  "realfft",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

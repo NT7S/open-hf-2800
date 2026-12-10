@@ -27,6 +27,27 @@ from .regulatory import evaluate_tx_policy
 from .telemetry_stream import OhftTelemetryServer, TAG_BEACON, TAG_CRC_OK, TAG_NARROW, TAG_TO_US
 
 
+#: Longest accepted API command line. Clients send a whole file as one base64 STREAM_DATA line, so this covers a
+#: 16 MiB file (~22.4 MB as base64 + JSON). Shared with Rust `MAX_API_LINE_BYTES` in api_srv.rs.
+MAX_API_LINE_BYTES = 32 * 1024 * 1024
+
+
+def _req_bool(req: dict[str, Any], key: str, default: bool | None) -> bool | None:
+    """Strict boolean request field (same rule as Rust `parse_opt_bool` in api_srv.rs).
+
+    Missing/null -> `default`; true/false or 0/1 accepted; anything else raises, so e.g. `"enabled": "false"`
+    is an error instead of `bool("false") == True` turning the busy override on.
+    """
+    v = req.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    raise ValueError(f"'{key}' must be a boolean (true/false), got {json.dumps(v)}")
+
+
 class L2ApiServer:
     """Multi-client local TCP JSON-lines server exposing OpenHFLinkEngine (with optional auto-receive inbox)."""
 
@@ -346,23 +367,33 @@ class L2ApiServer:
 
     def _client_loop(self, conn: socket.socket) -> None:
         buf = bytearray()
+        # Bytes of `buf` already searched for b"\n": only new data is scanned, so a long STREAM_DATA line (a whole
+        # file as base64) costs O(n), not a full rescan per recv. Same as Rust `client_loop`.
+        scanned = 0
         try:
             while self._running:
                 try:
-                    chunk = conn.recv(4096)
+                    chunk = conn.recv(65536)
                 except socket.timeout:
                     continue
                 if not chunk:
                     break
                 buf.extend(chunk)
-                while b"\n" in buf:
-                    idx = buf.index(b"\n")
+                while (idx := buf.find(b"\n", scanned)) >= 0:
                     line = bytes(buf[:idx]).strip()
                     del buf[: idx + 1]
+                    scanned = 0
                     if not line:
                         continue
                     resp = self._handle_cmd(line, conn=conn)
                     conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+                scanned = len(buf)
+                if len(buf) > MAX_API_LINE_BYTES:
+                    # No newline within the cap: refuse rather than buffer without bound, then hang up
+                    # (the stream cannot be resynchronised mid-line).
+                    err = {"ok": False, "error": f"Command line exceeds {MAX_API_LINE_BYTES}-byte limit; closing connection"}
+                    conn.sendall((json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8"))
+                    break
         except OSError:
             pass
         finally:
@@ -402,15 +433,15 @@ class L2ApiServer:
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd}
             if cmd == "SET_CW_ID":
-                enabled = self.engine.set_cw_id_enabled(bool(req.get("enabled", True)))
+                enabled = self.engine.set_cw_id_enabled(_req_bool(req, "enabled", True))
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "cw_id_enabled": enabled}
             if cmd == "STREAM_OPEN":
                 self.engine.open_stream(
                     stream_id=int(req.get("stream_id", 1)),
                     name=str(req.get("name", "")),
-                    compressible=bool(req.get("compressible", True)),
-                    urgent=bool(req.get("urgent", False)),
+                    compressible=_req_bool(req, "compressible", True),
+                    urgent=_req_bool(req, "urgent", False),
                     resume_offset=int(req.get("resume_offset", 0)),
                 )
                 return {"ok": True, "cmd": cmd}
@@ -419,9 +450,9 @@ class L2ApiServer:
                 q_len = self.engine.send_stream_data(
                     stream_id=int(req.get("stream_id", 1)),
                     data=raw,
-                    fin=bool(req.get("fin", False)),
-                    urgent=req.get("urgent"),
-                    compressible=req.get("compressible"),
+                    fin=_req_bool(req, "fin", False),
+                    urgent=_req_bool(req, "urgent", None),
+                    compressible=_req_bool(req, "compressible", None),
                 )
                 return {"ok": True, "cmd": cmd, "tx_buf_bytes": q_len}
             if cmd == "STREAM_RESUME":
@@ -436,7 +467,7 @@ class L2ApiServer:
                     stream_id=int(req.get("stream_id", 0)),
                     seq=int(req["seq"]) if req.get("seq") is not None else None,
                     rv=int(req.get("rv", 0)),
-                    ack_req=bool(req.get("ack_req", False)),
+                    ack_req=_req_bool(req, "ack_req", False),
                     carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
                     backoff_ms=float(req.get("backoff_ms", 0.0)),
                 )
@@ -445,11 +476,11 @@ class L2ApiServer:
                 n_cancelled = self.engine.cancel_pending_dgrams()
                 return {"ok": True, "cmd": cmd, "cancelled": n_cancelled}
             if cmd == "SET_MONITOR":
-                enabled = bool(req.get("enabled", True))
+                enabled = _req_bool(req, "enabled", True)
                 self.engine.set_monitor_dgrams(enabled)
                 return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
             if cmd == "SET_TX_HOLD":
-                hold = self.engine.set_tx_hold(bool(req.get("enabled", True)))
+                hold = self.engine.set_tx_hold(_req_bool(req, "enabled", True))
                 # Synchronous, in order, through the one status path (no ad-hoc threads racing it).
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "tx_hold": hold}
@@ -476,7 +507,7 @@ class L2ApiServer:
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "tx_expire_sec": applied}
             if cmd == "SET_IGNORE_BUSY":
-                ok = self.engine.set_ignore_busy(bool(req.get("enabled", True)))
+                ok = self.engine.set_ignore_busy(_req_bool(req, "enabled", True))
                 resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}
                 if not ok:
                     resp["error"] = "Busy override is not available in --unattended mode"
@@ -491,7 +522,7 @@ class L2ApiServer:
                     grid=req.get("grid"),
                     pwr_dbm=int(req["pwr_dbm"]) if req.get("pwr_dbm") is not None else None,
                     caps=int(req["caps"]) if req.get("caps") is not None else None,
-                    narrow_mode=bool(req["narrow"]) if req.get("narrow") is not None else None,
+                    narrow_mode=_req_bool(req, "narrow", None),
                     carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
                 )
                 return {"ok": True, "cmd": cmd, "beacon_seq": bseq}
@@ -501,7 +532,7 @@ class L2ApiServer:
                     pwr_dbm=int(req.get("pwr_dbm", 37)),
                     interval_sec=float(req.get("interval_sec", 0.0)),
                     caps=int(req.get("caps", 0)),
-                    narrow_mode=bool(req.get("narrow", True)),
+                    narrow_mode=_req_bool(req, "narrow", True),
                     carrier_hz=float(req.get("carrier_hz", 1500.0)),
                 )
                 self._broadcast_status()
@@ -533,7 +564,7 @@ class L2ApiServer:
                     return {"ok": True, "cmd": cmd, "freq_hz": actual_hz, "source": detail}
                 return {"ok": False, "cmd": cmd, "error": detail, "freq_hz": actual_hz}
             if cmd == "ID_NOW":
-                if bool(req.get("cw", False)):
+                if _req_bool(req, "cw", False):
                     self.engine.send_cw_id_now(str(req.get("text", "")))
                 else:
                     self.engine.send_station_id(str(req.get("text", "")))

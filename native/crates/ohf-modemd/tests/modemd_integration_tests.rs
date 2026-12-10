@@ -481,3 +481,424 @@ fn modemd_cli_list_serial_json_and_busy_replay_work() {
     assert!(stdout.contains("BUSY 0.0%"), "stdout={stdout}");
     assert!(stdout.contains("offset +1.5 dB"), "stdout={stdout}");
 }
+
+/// Supervised UDP-backend daemon for signal tests: stdout lines are collected in the background.
+#[cfg(unix)]
+struct SignalTestDaemon {
+    child: Child,
+    _stdin: ChildStdin,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl SignalTestDaemon {
+    fn spawn(under_nohup: bool) -> Self {
+        let bin = modemd_bin();
+        let mut cmd = if under_nohup {
+            let mut c = Command::new("nohup");
+            c.arg(&bin);
+            c
+        } else {
+            Command::new(&bin)
+        };
+        let (udp_a, udp_b) = (free_udp_port(), free_udp_port());
+        let mut child = cmd
+            .args([
+                "--supervised",
+                "--callsign",
+                "N0SIG",
+                "--backend",
+                "udp",
+                "--udp-bind",
+                &format!("127.0.0.1:{udp_a}"),
+                "--udp-peer",
+                &format!("127.0.0.1:{udp_b}"),
+                "--api-port",
+                "0",
+                "--telemetry-port",
+                "0",
+                "--tnc-ctrl-port",
+                &free_tcp_port().to_string(),
+                "--tnc-data-port",
+                &free_tcp_port().to_string(),
+                "--kiss-port",
+                &free_tcp_port().to_string(),
+                "--no-cw-id",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ohf-modemd");
+        let stdin = child.stdin.take().expect("stdin pipe");
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lines_c = std::sync::Arc::clone(&lines);
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout pipe"));
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                lines_c.lock().unwrap().push(line.trim_end().to_owned());
+                line.clear();
+            }
+        });
+        let d = Self {
+            child,
+            _stdin: stdin,
+            lines,
+        };
+        assert!(
+            d.wait_for_line("OHF_READY", Duration::from_secs(15)),
+            "daemon did not emit OHF_READY"
+        );
+        d
+    }
+
+    fn wait_for_line(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.lines.lock().unwrap().iter().any(|l| l.contains(needle)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn signal(&self, sig: &str) {
+        let ok = Command::new("kill")
+            .args([format!("-{sig}"), self.child.id().to_string()])
+            .status()
+            .expect("run kill")
+            .success();
+        assert!(ok, "kill -{sig} failed");
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(st) = self.child.try_wait().expect("try_wait") {
+                return Some(st);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn assert_clean_shutdown_on(&mut self, sig: &str) {
+        self.signal(sig);
+        let st = self.wait_exit(Duration::from_secs(15));
+        let lines = self.lines.lock().unwrap().clone();
+        let Some(st) = st else {
+            let _ = self.child.kill();
+            panic!("daemon still running 15 s after SIG{sig}");
+        };
+        assert!(
+            st.success(),
+            "SIG{sig} must take the clean shutdown path (exit 0), got {st:?}; stdout: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Shutting down (signal")),
+            "no clean shutdown line after SIG{sig}; stdout: {lines:?}"
+        );
+    }
+}
+
+/// SIGTERM (kill, systemd, OS shutdown) and SIGHUP must run the clean shutdown (engine stop, PTT off) instead of
+/// killing the daemon on the spot, which could leave a CAT/CI-V/rigctld-keyed radio transmitting.
+#[cfg(unix)]
+#[test]
+fn modemd_sigterm_and_sighup_take_the_clean_shutdown_path() {
+    SignalTestDaemon::spawn(false).assert_clean_shutdown_on("TERM");
+    SignalTestDaemon::spawn(false).assert_clean_shutdown_on("HUP");
+    SignalTestDaemon::spawn(false).assert_clean_shutdown_on("INT");
+}
+
+/// Under `nohup` SIGHUP stays ignored (the daemon keeps running when its terminal closes); SIGTERM still stops it
+/// cleanly.
+#[cfg(unix)]
+#[test]
+fn modemd_under_nohup_ignores_sighup_but_stops_cleanly_on_sigterm() {
+    let mut d = SignalTestDaemon::spawn(true);
+    d.signal("HUP");
+    assert!(
+        d.wait_exit(Duration::from_millis(1500)).is_none(),
+        "daemon started under nohup must ignore SIGHUP"
+    );
+    d.assert_clean_shutdown_on("TERM");
+}
+
+/// Boolean API fields are strict: a wrong-typed `enabled` must be rejected, never read as the default (for
+/// SET_IGNORE_BUSY the default `true` would silently turn the busy override on).
+#[test]
+fn api_rejects_non_boolean_flags_instead_of_defaulting() {
+    let tmp = std::env::temp_dir().join(format!("ohf_modemd_bool_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let d = RunningDaemon::spawn(
+        "N0BOOL",
+        &format!("127.0.0.1:{}", free_udp_port()),
+        &format!("127.0.0.1:{}", free_udp_port()),
+        tmp.to_str().unwrap(),
+        free_tcp_port(),
+        free_tcp_port(),
+        free_tcp_port(),
+    );
+    let mut api = ApiClient::connect(d.ready.api_port);
+    let ignore_busy = |api: &mut ApiClient| -> bool {
+        api.send_cmd(&json!({"cmd": "STATUS"}))["ignore_busy"]
+            .as_bool()
+            .expect("STATUS ignore_busy")
+    };
+    assert!(!ignore_busy(&mut api));
+
+    for bad in [json!("false"), json!("true"), json!(0.0), json!(2), json!([]), json!({})] {
+        let r = api.send_cmd(&json!({"cmd": "SET_IGNORE_BUSY", "enabled": bad}));
+        assert_eq!(r["ok"], json!(false), "enabled={bad} must be rejected: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("'enabled' must be a boolean"),
+            "{r}"
+        );
+        assert!(!ignore_busy(&mut api), "enabled={bad} must not change the override");
+    }
+
+    // Real booleans, 0/1, and a missing field (documented default: true) still work
+    let r = api.send_cmd(&json!({"cmd": "SET_IGNORE_BUSY", "enabled": 1}));
+    assert_eq!((r["ok"].clone(), r["ignore_busy"].clone()), (json!(true), json!(true)), "{r}");
+    let r = api.send_cmd(&json!({"cmd": "SET_IGNORE_BUSY", "enabled": 0}));
+    assert_eq!((r["ok"].clone(), r["ignore_busy"].clone()), (json!(true), json!(false)), "{r}");
+    let r = api.send_cmd(&json!({"cmd": "SET_IGNORE_BUSY", "enabled": true}));
+    assert_eq!(r["ignore_busy"], json!(true), "{r}");
+    let r = api.send_cmd(&json!({"cmd": "SET_IGNORE_BUSY", "enabled": false}));
+    assert_eq!(r["ignore_busy"], json!(false), "{r}");
+    let r = api.send_cmd(&json!({"cmd": "SET_TX_HOLD", "enabled": "yes"}));
+    assert_eq!(r["ok"], json!(false), "SET_TX_HOLD must also reject non-booleans: {r}");
+
+    drop(api);
+    d.shutdown_via_stdin_eof();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Send `n_bytes` with no line terminator; return what the server sent before hanging up (FIN or RST).
+fn flood_without_newline(port: u16, n_bytes: usize) -> Vec<u8> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let block = vec![b'x'; 65536];
+    let mut sent = 0usize;
+    while sent < n_bytes {
+        match s.write(&block[..block.len().min(n_bytes - sent)]) {
+            Ok(n) => sent += n,
+            Err(_) => break, // server may hang up before we finish
+        }
+    }
+    let mut got = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return got,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!(
+                    "server did not close the connection; last bytes: {:?}",
+                    String::from_utf8_lossy(&got[got.len().saturating_sub(200)..])
+                )
+            }
+            Err(_) => return got, // RST: closed with our unread flood still queued
+        }
+    }
+}
+
+/// API and Winlink control lines are capped: a client that never sends a newline gets an error and is
+/// disconnected instead of growing the daemon's memory without bound; other clients keep working.
+#[test]
+fn api_and_winlink_ctrl_line_buffers_are_capped() {
+    const MAX_API_LINE_BYTES: usize = 32 * 1024 * 1024; // ohf-modemd api_srv.rs
+    const MAX_TNC_CTRL_LINE_BYTES: usize = 4096; // ohf-modemd winlink.rs
+
+    let tmp = std::env::temp_dir().join(format!("ohf_modemd_caps_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tnc_ctrl = free_tcp_port();
+    let d = RunningDaemon::spawn(
+        "N0CAP",
+        &format!("127.0.0.1:{}", free_udp_port()),
+        &format!("127.0.0.1:{}", free_udp_port()),
+        tmp.to_str().unwrap(),
+        tnc_ctrl,
+        free_tcp_port(),
+        free_tcp_port(),
+    );
+
+    let got = flood_without_newline(d.ready.api_port, MAX_API_LINE_BYTES + 200_000);
+    let text = String::from_utf8_lossy(&got);
+    let last: Value = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .next_back()
+        .expect("an error line before hang-up");
+    assert_eq!(last["ok"], json!(false), "{last}");
+    assert!(last["error"].as_str().unwrap_or("").contains("exceeds"), "{last}");
+
+    let mut api = ApiClient::connect(d.ready.api_port);
+    let st = api.send_cmd(&json!({"cmd": "STATUS"}));
+    assert_eq!(st["ok"], json!(true), "API must keep serving other clients: {st}");
+    drop(api);
+
+    let got = flood_without_newline(tnc_ctrl, MAX_TNC_CTRL_LINE_BYTES * 4);
+    assert!(got.ends_with(b"WRONG\r"), "{:?}", String::from_utf8_lossy(&got));
+
+    d.shutdown_via_stdin_eof();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Mirror of `generate()` in native/scripts/export_busy_golden.py: xorshift64* PRNG, f32 sine tables from the
+/// golden file, and only `+`/`*` in the same order, so the samples are bit-identical to Python's.
+fn busy_golden_samples(golden: &Value) -> Vec<f32> {
+    const FS: usize = 48_000;
+    const SQRT3: f64 = 1.732_050_807_568_877_2;
+    let tab = |key: &str| -> Vec<f64> {
+        golden[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| f64::from(f32::from_bits(b.as_u64().unwrap() as u32)))
+            .collect()
+    };
+    let (tab1500, tab800) = (tab("tab1500_f32_bits"), tab("tab800_f32_bits"));
+    let n_total = golden["duration_sec"].as_u64().unwrap() as usize * FS;
+    let mut state: u64 = golden["seed"].as_u64().unwrap();
+    let mut uniform = move || -> f64 {
+        let mut x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+    };
+    let mut out = Vec::with_capacity(n_total);
+    for n in 0..n_total {
+        let mut u = uniform();
+        u += uniform();
+        u += uniform();
+        u += uniform();
+        let g = (u - 2.0) * SQRT3;
+        let mut x = 0.0056 * g;
+        if (25 * FS..40 * FS).contains(&n) {
+            let m = n - 25 * FS;
+            if m % (15 * FS) < 12 * FS {
+                x += 0.02 * tab1500[m % 32];
+            }
+        } else if (40 * FS..50 * FS).contains(&n) {
+            let m = n - 40 * FS;
+            if (m / (2 * FS)).is_multiple_of(2) {
+                x = 0.0224 * g;
+            }
+        } else if (50 * FS..60 * FS).contains(&n) {
+            let m = n - 50 * FS;
+            if m % 33_600 < 192 {
+                x += 0.12 * g;
+            }
+        } else if n >= 60 * FS {
+            let m = n - 60 * FS;
+            if (m / 6000) % 3 != 2 {
+                x += 0.015 * tab800[m % 60];
+            }
+        }
+        out.push(x as f32);
+    }
+    out
+}
+
+fn write_f32_wav(path: &std::path::Path, samples: &[f32], fs: u32) {
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut w = Vec::with_capacity(44 + data.len());
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&fs.to_le_bytes());
+    w.extend_from_slice(&(fs * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&32u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    std::fs::write(path, w).unwrap();
+}
+
+/// The Rust BUSY detector (ohf-rig busy.rs, via `ohf-modemd --busy-replay`) must make the same decisions as the
+/// Python reference on the golden signal: busy/branch/flags exactly, dB values within one 0.1 dB rounding step.
+#[test]
+fn busy_replay_matches_python_golden() {
+    use sha2::{Digest, Sha256};
+
+    let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_vectors/busy_replay_golden.json");
+    let golden: Value = serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+    let samples = busy_golden_samples(&golden);
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        digest,
+        golden["samples_f32_sha256"].as_str().unwrap(),
+        "generator drifted from export_busy_golden.py (samples differ before the detector runs)"
+    );
+
+    let tmp = std::env::temp_dir().join(format!("ohf_busy_golden_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let wav = tmp.join("golden.wav");
+    let csv = tmp.join("rows.csv");
+    write_f32_wav(&wav, &samples, golden["fs_hz"].as_u64().unwrap() as u32);
+    let out = Command::new(modemd_bin())
+        .args(["--busy-replay", wav.to_str().unwrap(), "--csv", csv.to_str().unwrap()])
+        .args(["--every", &golden["every_sec"].to_string()])
+        .args(["--sensitivity", golden["sensitivity"].as_str().unwrap()])
+        .output()
+        .expect("run --busy-replay");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    let want = golden["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), want.len(), "row count differs from Python");
+
+    let mut mismatches = Vec::new();
+    for (i, (row, exp)) in rows.iter().zip(want).enumerate() {
+        for (key, exp_v) in exp.as_object().unwrap() {
+            let col = header.iter().position(|h| h == key).unwrap_or_else(|| panic!("CSV lacks column {key}"));
+            let got = row[col];
+            let ok = match exp_v {
+                Value::Null => got.is_empty(),
+                Value::Bool(b) => got == if *b { "true" } else { "false" },
+                Value::String(s) => got == s,
+                Value::Number(nv) => match got.parse::<f64>() {
+                    // Decisions exact; dB values may differ by one 0.1 dB rounding step (FFT last-bit noise).
+                    Ok(g) if key == "busy" || key == "frame_busy" => g == nv.as_f64().unwrap(),
+                    Ok(g) => (g - nv.as_f64().unwrap()).abs() <= 0.1 + 1e-9,
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                mismatches.push(format!("row {i} t={}: {key} rust={got:?} python={exp_v}", exp["t_sec"]));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches vs Python golden, first: {:#?}",
+        mismatches.len(),
+        &mismatches[..mismatches.len().min(10)]
+    );
+}

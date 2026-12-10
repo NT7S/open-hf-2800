@@ -253,6 +253,22 @@ impl ApiInner {
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_ascii_uppercase();
+        // Boolean fields: missing/null -> default, true/false or 0/1 accepted, anything else is an error (never
+        // silently the default: for SET_IGNORE_BUSY that would turn the busy override on). Same rule as Python's
+        // `_req_bool` in api_server.py.
+        macro_rules! req_opt_bool {
+            ($key:literal) => {
+                match parse_opt_bool(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_bool {
+            ($key:literal, $default:expr) => {
+                req_opt_bool!($key).unwrap_or($default)
+            };
+        }
 
         match cmd.as_str() {
             "STATUS" => {
@@ -288,10 +304,7 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd})
             }
             "SET_CW_ID" => {
-                let enabled = req
-                    .get("enabled")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
+                let enabled = req_bool!("enabled", true);
                 let applied = self.engine.set_cw_id_enabled(enabled);
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "cw_id_enabled": applied})
@@ -302,14 +315,8 @@ impl ApiInner {
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(1) as u8;
                 let name = req.get("name").and_then(JsonValue::as_str).unwrap_or("");
-                let compressible = req
-                    .get("compressible")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
-                let urgent = req
-                    .get("urgent")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+                let compressible = req_bool!("compressible", true);
+                let urgent = req_bool!("urgent", false);
                 let resume_offset = req
                     .get("resume_offset")
                     .and_then(JsonValue::as_u64)
@@ -330,9 +337,9 @@ impl ApiInner {
                     .get("stream_id")
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(1) as u8;
-                let fin = req.get("fin").and_then(JsonValue::as_bool).unwrap_or(false);
-                let urgent = req.get("urgent").and_then(JsonValue::as_bool);
-                let compressible = req.get("compressible").and_then(JsonValue::as_bool);
+                let fin = req_bool!("fin", false);
+                let urgent = req_opt_bool!("urgent");
+                let compressible = req_opt_bool!("compressible");
                 match self
                     .engine
                     .send_stream_data(stream_id, &raw, fin, urgent, compressible)
@@ -375,10 +382,7 @@ impl ApiInner {
                     .and_then(JsonValue::as_u64)
                     .map(|v| v as u16);
                 let rv = req.get("rv").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
-                let ack_req = req
-                    .get("ack_req")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+                let ack_req = req_bool!("ack_req", false);
                 let carrier_hz = req.get("carrier_hz").and_then(JsonValue::as_f64);
                 let backoff_ms = req
                     .get("backoff_ms")
@@ -396,18 +400,12 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "cancelled": n})
             }
             "SET_MONITOR" => {
-                let enabled = req
-                    .get("enabled")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
+                let enabled = req_bool!("enabled", true);
                 self.engine.set_monitor_dgrams(enabled);
                 json!({"ok": true, "cmd": cmd, "monitor_dgrams": enabled})
             }
             "SET_TX_HOLD" => {
-                let enabled = req
-                    .get("enabled")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
+                let enabled = req_bool!("enabled", true);
                 let hold = self.engine.set_tx_hold(enabled);
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "tx_hold": hold})
@@ -450,10 +448,7 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "tx_expire_sec": applied})
             }
             "SET_IGNORE_BUSY" => {
-                let enabled = req
-                    .get("enabled")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
+                let enabled = req_bool!("enabled", true);
                 let ok = self.engine.set_ignore_busy(enabled);
                 self.broadcast_status(None);
                 let mut obj = JsonMap::new();
@@ -479,7 +474,7 @@ impl ApiInner {
                     .and_then(JsonValue::as_u64)
                     .map(|v| v as u8);
                 let caps = req.get("caps").and_then(JsonValue::as_u64).map(|v| v as u8);
-                let narrow = req.get("narrow").and_then(JsonValue::as_bool);
+                let narrow = req_opt_bool!("narrow");
                 let carrier_hz = req.get("carrier_hz").and_then(JsonValue::as_f64);
                 let bseq = self
                     .engine
@@ -497,10 +492,7 @@ impl ApiInner {
                     .and_then(JsonValue::as_f64)
                     .unwrap_or(0.0);
                 let caps = req.get("caps").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
-                let narrow = req
-                    .get("narrow")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
+                let narrow = req_bool!("narrow", true);
                 let carrier_hz = req
                     .get("carrier_hz")
                     .and_then(JsonValue::as_f64)
@@ -562,7 +554,7 @@ impl ApiInner {
             }
             "ID_NOW" => {
                 let text = req.get("text").and_then(JsonValue::as_str).unwrap_or("");
-                let cw = req.get("cw").and_then(JsonValue::as_bool).unwrap_or(false);
+                let cw = req_bool!("cw", false);
                 if cw {
                     self.engine.send_cw_id_now(text);
                 } else {
@@ -669,6 +661,22 @@ impl ApiInner {
         }
     }
 }
+
+/// Strict boolean request field: `Ok(None)` if missing or null, `Ok(Some(_))` for `true`/`false` or `0`/`1`,
+/// otherwise an error message naming the field.
+pub fn parse_opt_bool(req: &JsonValue, key: &str) -> Result<Option<bool>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(JsonValue::Number(n)) if n.as_u64() == Some(0) => Ok(Some(false)),
+        Some(JsonValue::Number(n)) if n.as_u64() == Some(1) => Ok(Some(true)),
+        Some(other) => Err(format!("'{key}' must be a boolean (true/false), got {other}")),
+    }
+}
+
+/// Longest accepted API command line. Clients send a whole file as one base64 `STREAM_DATA` line, so this must
+/// cover a 16 MiB file (`MAX_FILE_SIZE_BYTES`, ~22.4 MB as base64 + JSON); shared with Python `MAX_API_LINE_BYTES`.
+pub const MAX_API_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct L2ApiServer {
     inner: Arc<ApiInner>,
@@ -927,16 +935,21 @@ impl L2ApiServer {
     }
 
     fn client_loop(mut stream: TcpStream, client_id: u64, inner: Arc<ApiInner>) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        while inner.running.load(Ordering::Relaxed) {
+        let mut buf: Vec<u8> = Vec::new();
+        // Bytes of `buf` already searched for '\n': only new data is scanned, so a long STREAM_DATA line (a whole
+        // file as base64) costs O(n), not O(n^2) rescans per read.
+        let mut scanned = 0usize;
+        let mut tmp = vec![0u8; 64 * 1024];
+        'conn: while inner.running.load(Ordering::Relaxed) {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&tmp[..n]);
-                    while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                    while let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
+                        let idx = scanned + rel;
                         let line = String::from_utf8_lossy(&buf[..idx]).trim().to_owned();
                         buf.drain(..=idx);
+                        scanned = 0;
                         if line.is_empty() {
                             continue;
                         }
@@ -944,9 +957,20 @@ impl L2ApiServer {
                         if let Ok(mut raw) = serde_json::to_string(&resp) {
                             raw.push('\n');
                             if stream.write_all(raw.as_bytes()).is_err() {
-                                break;
+                                break 'conn;
                             }
                         }
+                    }
+                    scanned = buf.len();
+                    if buf.len() > MAX_API_LINE_BYTES {
+                        // No newline within the cap: refuse rather than buffer without bound, then hang up
+                        // (the stream cannot be resynchronised mid-line).
+                        let err = json!({
+                            "ok": false,
+                            "error": format!("Command line exceeds {MAX_API_LINE_BYTES}-byte limit; closing connection"),
+                        });
+                        let _ = stream.write_all(format!("{err}\n").as_bytes());
+                        break;
                     }
                 }
                 Err(e)

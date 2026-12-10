@@ -266,6 +266,24 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
     }
 }
 
+/// True if SIGHUP is currently ignored (e.g. the daemon was started under `nohup`).
+#[cfg(unix)]
+fn sighup_is_ignored() -> bool {
+    // SAFETY: querying the current disposition (null `act`) into a zeroed, caller-owned `sigaction`.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+#[cfg(unix)]
+fn ignore_sighup() {
+    // SAFETY: setting a standard disposition (SIG_IGN) for SIGHUP; no handler code is involved.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+}
+
 fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
     if !cli.offset.is_finite() {
         eprintln!("--offset must be a finite number");
@@ -827,6 +845,24 @@ fn main() -> ExitCode {
             sf.store(true, Ordering::SeqCst);
         })
     };
+    // Install the signal handler before announcing readiness, so a stop request can never arrive unhandled.
+    // `ctrlc` is built with its `termination` feature: SIGINT, SIGTERM and SIGHUP on Unix all take the clean
+    // shutdown path below (engine stop, PTT off), not an immediate exit that could leave the radio keyed.
+    {
+        #[cfg(unix)]
+        let sighup_was_ignored = sighup_is_ignored();
+        let req_stop_sig = Arc::clone(&request_stop);
+        if let Err(e) = ctrlc::set_handler(move || {
+            req_stop_sig("signal SIGINT/SIGTERM/SIGHUP");
+        }) {
+            eprintln!("[ohf-modemd] WARNING: could not install signal handler ({e}); use the SHUTDOWN command to stop cleanly");
+        }
+        // `ctrlc` replaces every disposition: keep SIGHUP ignored when started under `nohup`.
+        #[cfg(unix)]
+        if sighup_was_ignored {
+            ignore_sighup();
+        }
+    }
 
     // Optional OHFT binary telemetry server (:7351)
     let telemetry: Option<Arc<OhftTelemetryServer>> = if cli.telemetry_port >= 0 {
@@ -1068,11 +1104,6 @@ fn main() -> ExitCode {
                 req_stop_stdin("GUI closed (stdin EOF)");
             });
     }
-
-    let req_stop_sig = Arc::clone(&request_stop);
-    let _ = ctrlc::set_handler(move || {
-        req_stop_sig("signal SIGINT/SIGTERM");
-    });
 
     while !stop_flag.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));

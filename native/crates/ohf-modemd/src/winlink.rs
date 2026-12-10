@@ -27,6 +27,9 @@ struct WinlinkState {
     data_clients: Vec<TcpStream>,
 }
 
+/// Longest accepted VARA control-port command line (shared with Python `MAX_TNC_CTRL_LINE_BYTES`).
+pub const MAX_TNC_CTRL_LINE_BYTES: usize = 4096;
+
 pub struct WinlinkTncShim {
     bound_ctrl_port: u16,
     bound_data_port: u16,
@@ -325,6 +328,18 @@ impl WinlinkTncShim {
         st.ctrl_clients.retain_mut(|c| c.write_all(bytes).is_ok());
     }
 
+    /// Drop this connection's writer clone from the broadcast list and close the socket (Python's `finally`):
+    /// otherwise a disconnected or rejected client stays open until a later broadcast write happens to fail.
+    fn forget_client(state: &Arc<Mutex<WinlinkState>>, stream: &TcpStream, data: bool) {
+        let key = (stream.peer_addr().ok(), stream.local_addr().ok());
+        {
+            let mut st = state.lock().unwrap();
+            let list = if data { &mut st.data_clients } else { &mut st.ctrl_clients };
+            list.retain(|c| (c.peer_addr().ok(), c.local_addr().ok()) != key);
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
     fn handle_ctrl_client(
         mut stream: TcpStream,
         engine: Arc<OpenHFLinkEngine>,
@@ -333,7 +348,7 @@ impl WinlinkTncShim {
     ) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 1024];
-        while running.load(Ordering::Relaxed) {
+        'conn: while running.load(Ordering::Relaxed) {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -348,12 +363,17 @@ impl WinlinkTncShim {
                         if !resp.is_empty() {
                             let wire = format!("{resp}\r");
                             if stream.write_all(wire.as_bytes()).is_err() {
-                                return;
+                                break 'conn;
                             }
                         }
                         if let Some(action) = post {
                             action();
                         }
+                    }
+                    if buf.len() > MAX_TNC_CTRL_LINE_BYTES {
+                        // VARA control commands are short: refuse an unterminated flood and hang up.
+                        let _ = stream.write_all(b"WRONG\r");
+                        break 'conn;
                     }
                 }
                 Err(e)
@@ -367,6 +387,7 @@ impl WinlinkTncShim {
                 Err(_) => break,
             }
         }
+        Self::forget_client(&state, &stream, false);
     }
 
     fn exec_cmd(
@@ -549,6 +570,7 @@ impl WinlinkTncShim {
                 Err(_) => break,
             }
         }
+        Self::forget_client(&state, &stream, true);
     }
 
     pub fn stop(&self) {

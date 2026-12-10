@@ -632,15 +632,18 @@ impl SoundcardRigBackend {
         let abort_wd = Arc::clone(&tx_abort);
         let cv_wd = Arc::clone(&tx_abort_cv);
         let raw_ptt = cfg.ptt.unwrap_or_else(|| Arc::new(VoxPtt));
-        let ptt = Arc::new(PttWatchdog::new(
-            raw_ptt,
-            cfg.tx_timeout_sec,
-            Some(Arc::new(move || {
-                abort_wd.store(true, Ordering::SeqCst);
-                let _g = cv_wd.0.lock().unwrap();
-                cv_wd.1.notify_all();
-            })),
-        ));
+        let ptt = Arc::new(
+            PttWatchdog::new(
+                raw_ptt,
+                cfg.tx_timeout_sec,
+                Some(Arc::new(move || {
+                    abort_wd.store(true, Ordering::SeqCst);
+                    let _g = cv_wd.0.lock().unwrap();
+                    cv_wd.1.notify_all();
+                })),
+            )
+            .map_err(|e| AudioError::Stream(format!("PTT watchdog could not start: {e}")))?,
+        );
         let ptt_trait: Arc<dyn PttDriver> = ptt.clone();
         let cat = CatPoller::new(ptt_trait);
 

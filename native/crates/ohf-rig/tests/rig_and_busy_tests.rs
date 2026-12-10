@@ -413,13 +413,69 @@ fn ptt_watchdog_forces_unkey_on_timeout() {
         Some(Arc::new(move || {
             cb_c.store(true, Ordering::SeqCst);
         })),
-    );
+    )
+    .expect("watchdog starts");
     assert!(wd.set_ptt(true).unwrap());
     assert!(mock.keyed.load(Ordering::SeqCst));
     thread::sleep(Duration::from_millis(450));
     assert!(!mock.keyed.load(Ordering::SeqCst), "watchdog failed to unkey");
     assert!(cb_fired.load(Ordering::SeqCst));
     assert_eq!(wd.trip_count(), 1);
+    wd.close();
+}
+
+/// Driver whose PTT-off panics on the first call only (e.g. an `unwrap` on a transient error).
+struct PanicOnFirstUnkeyPtt {
+    keyed: AtomicBool,
+    unkey_calls: AtomicUsize,
+}
+
+impl PttDriver for PanicOnFirstUnkeyPtt {
+    fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
+        if !on && self.unkey_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("simulated driver panic on PTT OFF");
+        }
+        self.keyed.store(on, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+/// A panicking timeout callback or driver must not kill the TOT: later trips still unkey, and `set_ptt`/`close`
+/// keep working afterwards (Python's watchdog swallows the same failures).
+#[test]
+fn ptt_watchdog_survives_panicking_callback_and_driver() {
+    // 1. Callback panics on every trip: PTT is still forced off, twice.
+    let mock = Arc::new(MockPtt {
+        keyed: AtomicBool::new(false),
+        unkey_count: AtomicUsize::new(0),
+    });
+    let wd = PttWatchdog::new(
+        mock.clone(),
+        0.2,
+        Some(Arc::new(|| panic!("simulated on_timeout panic"))),
+    )
+    .expect("watchdog starts");
+    for trip in 1..=2u64 {
+        assert!(wd.set_ptt(true).unwrap());
+        thread::sleep(Duration::from_millis(400));
+        assert!(!mock.keyed.load(Ordering::SeqCst), "trip {trip}: PTT left keyed after callback panic");
+        assert_eq!(wd.trip_count(), trip);
+    }
+    wd.close();
+
+    // 2. Driver panics on the forced PTT-off: the monitor survives and the next trip unkeys.
+    let flaky = Arc::new(PanicOnFirstUnkeyPtt {
+        keyed: AtomicBool::new(false),
+        unkey_calls: AtomicUsize::new(0),
+    });
+    let wd = PttWatchdog::new(flaky.clone(), 0.2, None).expect("watchdog starts");
+    assert!(wd.set_ptt(true).unwrap());
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(wd.trip_count(), 1);
+    assert!(wd.set_ptt(true).unwrap(), "set_ptt must still work after the monitor caught a panic");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(wd.trip_count(), 2, "monitor thread died after the driver panic");
+    assert!(!flaky.keyed.load(Ordering::SeqCst), "second trip must unkey");
     wd.close();
 }
 

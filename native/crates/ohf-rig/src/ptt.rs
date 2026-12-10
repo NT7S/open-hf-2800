@@ -4,7 +4,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,16 @@ impl PttDriver for VoxPtt {
     }
 }
 
+/// Lock that survives a panic elsewhere: the TOT must keep working (and still be able to unkey) even if some
+/// other thread panicked while holding the lock.
+fn lock_tolerant<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Independent hardware-style TX Time-Out Timer (TOT) wrapping any [`PttDriver`].
+///
+/// Like Python's `PttWatchdog`, a failing timeout callback or driver call never stops the monitor: both run under
+/// `catch_unwind`, so a panic is logged and the PTT-off attempt (and later trips) still happen.
 pub struct PttWatchdog {
     inner: Arc<dyn PttDriver>,
     max_tx_sec: f64,
@@ -72,11 +82,12 @@ pub struct PttWatchdog {
 }
 
 impl PttWatchdog {
+    /// Start the watchdog's monitor thread. Fails (rather than running without a TOT) if the thread cannot start.
     pub fn new(
         inner: Arc<dyn PttDriver>,
         max_tx_sec: f64,
         on_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
+    ) -> Result<Self, PttError> {
         let max_tx = max_tx_sec.max(0.2);
         let lock = Arc::new(Mutex::new(None::<Instant>));
         let closed = Arc::new(AtomicBool::new(false));
@@ -94,16 +105,20 @@ impl PttWatchdog {
                     thread::sleep(Duration::from_millis(50));
                     let mut tripped = false;
                     {
-                        let mut guard = lock_bg.lock().unwrap();
+                        let mut guard = lock_tolerant(&lock_bg);
                         if let Some(started) = *guard {
                             if started.elapsed().as_secs_f64() >= max_tx {
                                 *guard = None;
                                 tripped = true;
                                 trips_bg.fetch_add(1, Ordering::SeqCst);
                                 if let Some(ref cb) = on_timeout {
-                                    cb();
+                                    if catch_unwind(AssertUnwindSafe(|| cb())).is_err() {
+                                        eprintln!("[WATCHDOG] on_timeout callback panicked; forcing PTT OFF anyway");
+                                    }
                                 }
-                                let _ = inner_bg.set_ptt(false);
+                                if catch_unwind(AssertUnwindSafe(|| inner_bg.set_ptt(false))).is_err() {
+                                    eprintln!("[WATCHDOG] PTT driver panicked while forcing PTT OFF");
+                                }
                             }
                         }
                     }
@@ -115,17 +130,16 @@ impl PttWatchdog {
                         );
                     }
                 }
-            })
-            .ok();
+            })?;
 
-        Self {
+        Ok(Self {
             inner,
             max_tx_sec: max_tx,
             lock,
             closed,
             trip_count,
-            monitor_thread: Mutex::new(handle),
-        }
+            monitor_thread: Mutex::new(Some(handle)),
+        })
     }
 
     pub fn max_tx_sec(&self) -> f64 {
@@ -143,7 +157,7 @@ impl PttDriver for PttWatchdog {
     }
 
     fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
-        let mut guard = self.lock.lock().unwrap();
+        let mut guard = lock_tolerant(&self.lock);
         if on {
             *guard = Some(Instant::now());
             match self.inner.set_ptt(true) {
@@ -167,7 +181,7 @@ impl PttDriver for PttWatchdog {
 
     fn get_dial_freq_hz(&self) -> Option<f64> {
         {
-            let guard = self.lock.lock().unwrap();
+            let guard = lock_tolerant(&self.lock);
             if guard.is_some() {
                 return None;
             }
@@ -177,7 +191,7 @@ impl PttDriver for PttWatchdog {
 
     fn set_dial_freq_hz(&self, freq_hz: f64) -> bool {
         {
-            let guard = self.lock.lock().unwrap();
+            let guard = lock_tolerant(&self.lock);
             if guard.is_some() {
                 return false;
             }
@@ -192,13 +206,13 @@ impl PttDriver for PttWatchdog {
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         {
-            let mut guard = self.lock.lock().unwrap();
+            let mut guard = lock_tolerant(&self.lock);
             if guard.take().is_some() {
                 let _ = self.inner.set_ptt(false);
             }
         }
         self.inner.close();
-        if let Some(h) = self.monitor_thread.lock().unwrap().take() {
+        if let Some(h) = lock_tolerant(&self.monitor_thread).take() {
             let _ = h.join();
         }
     }
