@@ -631,7 +631,7 @@ winlink_enabled = true
             carrier_hz: Some(1500.0),
             rf_freq_hz: Some(28_111_500.0),
             delay_spread_ms: None,
-            doppler_coherence: None,
+            coherence: None,
             data_b64: "Q1EgQ1EgSzVDRw==".into(),
         });
         let last = st.chat.back().expect("CQ should append a chat entry");
