@@ -1668,7 +1668,12 @@ impl OhfGuiApp {
                     ui.label("Mode Options:");
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX");
+                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                            .on_hover_text(
+                                "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
+                                 Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
+                                 for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                            );
                         ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
                     });
                     ui.end_row();

@@ -84,7 +84,7 @@ class OhftTelemetryServer:
         fs_hz: int = 48_000,
         fft_size: int = 4096,
         n_bins: int = 308,
-        fps: int = 60,
+        fps: int = 30,
         state_flags_fn: Callable[[], int] | None = None,
     ) -> None:
         self.host = host
@@ -328,6 +328,8 @@ class OhftTelemetryServer:
             with self._pending_lock:
                 if self._pending:
                     item = self._pending.popleft()
+                    if not self._pending:
+                        self._pending_ev.clear()
             if item is None:
                 self._pending_ev.wait(timeout=0.05)
                 self._pending_ev.clear()
@@ -361,15 +363,14 @@ class OhftTelemetryServer:
             hop = max(200, int(round(self.fs_hz / float(fps))))
             n_total = len(samples)
             pos = 0
-            # Pace RX sub-hops within their 50 ms callback window, and pace TX bursts in real time
-            # so the TX level bar and waterfall track actual audio playback instead of flashing in <5 ms.
-            n_hops = max(1, (n_total + hop - 1) // hop)
-            rx_pace_dt = min(1.0 / float(fps), 0.05 / float(n_hops)) if n_total <= 4800 else 0.0
-            tx_t0 = time.monotonic()
-            if is_tx:
-                with self._pending_lock:
-                    if not self._pending:
-                        self._pending_ev.clear()
+            # Pace RX sub-hops against the chunk's real-time deadline (and wake immediately if a new
+            # audio block arrives) so coarse OS timer ticks (Windows 15.6 ms) can never oversleep past
+            # 50 ms and accumulate waterfall backlog or GIL pressure. Pace TX bursts in real time so
+            # the TX level bar and waterfall track actual audio playback instead of flashing in <5 ms.
+            pace_rx = (not is_tx) and (n_total <= 4800)
+            chunk_budget_sec = float(n_total) / float(self.fs_hz)
+            chunk_t0 = time.monotonic()
+            tx_t0 = chunk_t0
             while pos < n_total and self._running:
                 if is_tx:
                     with self._pending_lock:
@@ -398,8 +399,17 @@ class OhftTelemetryServer:
                             with self._pending_lock:
                                 if not self._pending:
                                     self._pending_ev.clear()
-                    elif rx_pace_dt > 0.001:
-                        time.sleep(rx_pace_dt)
+                    elif pace_rx:
+                        with self._pending_lock:
+                            has_backlog = bool(self._pending)
+                        if not has_backlog:
+                            target_t = min(
+                                chunk_t0 + (float(pos) / float(self.fs_hz)),
+                                chunk_t0 + max(0.0, chunk_budget_sec - 0.004),
+                            )
+                            rem = target_t - time.monotonic()
+                            if rem > 0.002:
+                                self._pending_ev.wait(timeout=rem)
 
     def _accept_loop(self) -> None:
         assert self._srv is not None

@@ -399,6 +399,62 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
             self.assertEqual(h3["rx_scans_shed"], 2)
             self.assertEqual(h3["rx_scans_shed_recent"], 0)
 
+    def test_ohft_60hz_deadline_pacing_no_backlog_on_coarse_windows_timer(self) -> None:
+        """At 60 Hz, coarse 15.625 ms Windows timer sleeps must not oversleep past 50 ms or back up _pending."""
+        from open_hf_l2 import telemetry_stream as ts
+
+        srv = ts.OhftTelemetryServer(port=0, fps=60)
+        srv._t0_mono = 0.0
+        srv._last_audio_mono = 0.0
+        srv._running = True
+        srv._subs.append(types.SimpleNamespace(closed=False, subscribe_mask=ts.SUB_FFT_ROW))
+        emitted: list[int] = []
+        srv._emit_fft_row = lambda ring, rms, pk, is_tx: emitted.append(len(srv._pending))  # type: ignore[method-assign]
+
+        # Simulate Windows 15.625 ms timer quantization where any wait(t) sleeps ceil(t / 15.625ms) * 15.625ms
+        # unless woken early by a newly arriving 50 ms audio block.
+        sim_t = [0.0]
+        waits: list[float] = []
+        blk = np.zeros(2400, dtype=np.float32)
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            t = 0.0 if timeout is None else float(timeout)
+            waits.append(t)
+            # Coarse 15.625 ms OS timer tick (what broke fixed time.sleep(0.0167) -> 31.25 ms x 2 = 62.5 ms!)
+            tick = 0.015625
+            actual = (int(t / tick) + 1) * tick
+            sim_t[0] += actual
+            return False
+
+        srv._pending_ev.wait = fake_wait  # type: ignore[method-assign]
+        with mock.patch.object(ts.time, "monotonic", lambda: sim_t[0]):
+            for blk_idx in range(10):
+                t_start = sim_t[0]
+                srv._running = True
+                srv.push_audio(blk, is_tx=False)
+                # Run one block iteration of _fft_loop logic (stop when the 3 rows for this 50 ms block emit)
+                orig_emit = srv._emit_fft_row
+                rows_this_blk = [0]
+
+                def _count_emit(ring, rms, pk, is_tx):
+                    rows_this_blk[0] += 1
+                    orig_emit(ring, rms, pk, is_tx)
+                    if rows_this_blk[0] >= 3:
+                        srv._running = False
+
+                srv._emit_fft_row = _count_emit  # type: ignore[method-assign]
+                srv._fft_loop()
+                srv._emit_fft_row = orig_emit  # type: ignore[method-assign]
+                elapsed = sim_t[0] - t_start
+                self.assertEqual(rows_this_blk[0], 3, "60 Hz must emit 3 FFT rows per 50 ms block")
+                self.assertLessEqual(
+                    elapsed,
+                    0.050,
+                    f"block {blk_idx} took {elapsed*1000:.1f} ms > 50 ms on coarse 15.6 ms timer (would pile up _pending!)",
+                )
+        self.assertEqual(len(srv._pending), 0)
+        self.assertEqual(len(emitted), 30)
+
     def test_low_amplitude_snr_scale_invariance(self) -> None:
         """Quiet USB audio (-75 dBFS at 20 dB SNR) must report true SNR, not collapse to +0.0 dB."""
         rng = np.random.default_rng(303)

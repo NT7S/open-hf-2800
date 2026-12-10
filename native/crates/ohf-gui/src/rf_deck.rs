@@ -50,6 +50,7 @@ fn show_spectrum_and_waterfall(
         dyn_db,
         peak_hold,
         narrow_only,
+        slots_active,
         active_slot,
         total_rows,
         tags,
@@ -58,6 +59,10 @@ fn show_spectrum_and_waterfall(
         cmap,
     ) = {
         let st = ctrl.state.lock().unwrap();
+        let slots_active = match st.link_status.as_ref() {
+            Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
+            None => st.config.narrow_only || st.config.narrow_slots_enabled,
+        };
         (
             st.waterfall.spectrum_db.clone(),
             st.waterfall.peak_hold_db.clone(),
@@ -66,6 +71,7 @@ fn show_spectrum_and_waterfall(
             st.config.dyn_range_db,
             st.config.peak_hold,
             st.config.narrow_only,
+            slots_active,
             st.active_slot_hz,
             st.waterfall.total_rows,
             st.waterfall.tags.clone(),
@@ -129,7 +135,7 @@ fn show_spectrum_and_waterfall(
     }
 
     // Passband / 4-Slot overlay on spectrum
-    draw_slot_overlays(&sp, spec_rect, max_hz, narrow_only, active_slot, true);
+    draw_slot_overlays(&sp, spec_rect, max_hz, narrow_only, slots_active, active_slot, true);
 
     // Peak-hold & live spectrum traces
     if spec_db.len() >= 2 {
@@ -184,7 +190,7 @@ fn show_spectrum_and_waterfall(
     ));
 
     let wp = ui.painter_at(wf_rect);
-    draw_slot_overlays(&wp, wf_rect, max_hz, narrow_only, active_slot, false);
+    draw_slot_overlays(&wp, wf_rect, max_hz, narrow_only, slots_active, active_slot, false);
 
     // Draw scrolling decoded callsign tags anchored to `row_seq`
     for stamped in &tags {
@@ -231,7 +237,9 @@ fn show_spectrum_and_waterfall(
                         best = slot;
                     }
                 }
-                let chosen = if narrow_only || best_d < 230.0 {
+                let chosen = if !slots_active {
+                    USB_CARRIER_HZ
+                } else if narrow_only || best_d < 230.0 {
                     best
                 } else {
                     USB_CARRIER_HZ
@@ -331,6 +339,7 @@ fn draw_slot_overlays(
     rect: Rect,
     max_hz: f32,
     narrow_only: bool,
+    slots_active: bool,
     active_slot_hz: f32,
     show_labels: bool,
 ) {
@@ -359,9 +368,13 @@ fn draw_slot_overlays(
         }
     }
 
-    // 4x500 Hz narrowband slots
+    // 4x500 Hz narrowband slots (only draw S1..S4 guides when 4-Slot RX or narrow-only is active,
+    // or if a specific narrow slot is explicitly selected for TX)
     for (idx, &slot_hz) in DEFAULT_NARROW_SLOTS_HZ.iter().enumerate() {
         let selected = (active_slot_hz - slot_hz).abs() < 40.0;
+        if !slots_active && !selected {
+            continue;
+        }
         let x0 = hz_to_x(slot_hz - 225.0);
         let x1 = hz_to_x(slot_hz + 225.0);
         let r = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));

@@ -273,7 +273,7 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1", help="Local bind host for L2 API and Winlink TNC")
     p.add_argument("--api-port", type=int, default=7350, help="Layer 2 Link API TCP port")
     p.add_argument("--telemetry-port", type=int, default=7351, help="OHFT binary waterfall/constellation TCP port (0=ephemeral, -1 to disable)")
-    p.add_argument("--waterfall-fps", type=int, default=60, help="Initial OHFT waterfall FFT refresh rate (30..240 Hz)")
+    p.add_argument("--waterfall-fps", type=int, default=30, help="Initial OHFT waterfall FFT refresh rate (15..240 Hz, default 30)")
     p.add_argument("--supervised", action="store_true", help="Emit OHF_READY handshake on stdout and exit cleanly when stdin closes")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
     p.add_argument("--tnc-data-port", type=int, default=8301, help="Pat/Winlink TNC data TCP port")
