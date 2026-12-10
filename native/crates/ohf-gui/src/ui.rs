@@ -1154,13 +1154,18 @@ impl OhfGuiApp {
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard, feed, qso_log, active_slot, mycall, mygrid, dial_hz) = {
+        let (heard, feed, qso_log, active_slot, slots_active, mycall, mygrid, dial_hz) = {
             let st = self.ctrl.state.lock().unwrap();
+            let slots_active = match st.link_status.as_ref() {
+                Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
+                None => st.config.narrow_only || st.config.narrow_slots_enabled,
+            };
             (
                 st.heard.values().cloned().collect::<Vec<_>>(),
                 st.qso_feed.clone(),
                 st.qso_log.clone(),
                 st.active_slot_hz,
+                slots_active,
                 st.config.callsign.clone(),
                 st.config.grid.clone(),
                 st.link_status
@@ -1191,6 +1196,16 @@ impl OhfGuiApp {
                 self.ctrl.send_beacon_now();
             }
         });
+        if !slots_active {
+            ui.label(
+                RichText::new(
+                    "Note: 4-Slot 500 Hz RX is off in Setup (RX is monitoring 1500 Hz only). \
+                     Enable '4-Slot 500 Hz RX' in Setup to receive replies on S1–S4.",
+                )
+                .size(11.0)
+                .color(Color32::from_rgb(240, 200, 110)),
+            );
+        }
 
         ui.separator();
 
@@ -1668,7 +1683,12 @@ impl OhfGuiApp {
                     ui.label("Mode Options:");
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX");
+                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                            .on_hover_text(
+                                "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
+                                 Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
+                                 for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                            );
                         ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
                     });
                     ui.end_row();

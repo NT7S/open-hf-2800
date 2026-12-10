@@ -251,7 +251,7 @@ impl Default for ClientConfig {
             initial_gear: "G2".into(),
             max_gear: "G7".into(),
             narrow_only: false,
-            narrow_slots_enabled: true,
+            narrow_slots_enabled: false,
             monitor_dgrams: true,
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
@@ -278,7 +278,7 @@ impl Default for ClientConfig {
             auto_cq_interval_sec: 45,
             auto_cq_timeout_min: 30,
             auto_cq_stop_on_reply: true,
-            waterfall_fps: 60,
+            waterfall_fps: 30,
             ref_level_db: -5.0,
             dyn_range_db: 95.0,
             colormap: ColormapKind::ClassicSdr,
@@ -437,6 +437,13 @@ mod tests {
         assert!(!cfg.rigctld_managed, "managed rigctld must stay opt-in for existing setups");
         assert_eq!(cfg.rigctld_model, 2036);
         assert_eq!(cfg.rigctld_rig_path, "127.0.0.1:60000");
+    }
+
+    #[test]
+    fn fresh_defaults_favor_low_cpu_shack_pcs() {
+        let cfg = ClientConfig::default();
+        assert_eq!(cfg.waterfall_fps, 30);
+        assert!(!cfg.narrow_slots_enabled);
     }
 
     #[test]

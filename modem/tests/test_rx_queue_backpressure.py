@@ -399,6 +399,375 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
             self.assertEqual(h3["rx_scans_shed"], 2)
             self.assertEqual(h3["rx_scans_shed_recent"], 0)
 
+    def test_ohft_60hz_deadline_pacing_no_backlog_on_coarse_windows_timer(self) -> None:
+        """At 60 Hz, coarse 15.625 ms Windows timer sleeps must not oversleep past 50 ms or back up _pending."""
+        from open_hf_l2 import telemetry_stream as ts
+
+        srv = ts.OhftTelemetryServer(port=0, fps=60)
+        srv._t0_mono = 0.0
+        srv._last_audio_mono = 0.0
+        srv._running = True
+        srv._subs.append(types.SimpleNamespace(closed=False, subscribe_mask=ts.SUB_FFT_ROW))
+        emitted: list[int] = []
+        srv._emit_fft_row = lambda ring, rms, pk, is_tx: emitted.append(len(srv._pending))  # type: ignore[method-assign]
+
+        # Simulate Windows 15.625 ms timer quantization where any wait(t) sleeps ceil(t / 15.625ms) * 15.625ms
+        # unless woken early by a newly arriving 50 ms audio block.
+        sim_t = [0.0]
+        waits: list[float] = []
+        blk = np.zeros(2400, dtype=np.float32)
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            t = 0.0 if timeout is None else float(timeout)
+            waits.append(t)
+            # Coarse 15.625 ms OS timer tick (what broke fixed time.sleep(0.0167) -> 31.25 ms x 2 = 62.5 ms!)
+            tick = 0.015625
+            actual = (int(t / tick) + 1) * tick
+            sim_t[0] += actual
+            return False
+
+        srv._pending_ev.wait = fake_wait  # type: ignore[method-assign]
+        with mock.patch.object(ts.time, "monotonic", lambda: sim_t[0]):
+            for blk_idx in range(10):
+                t_start = sim_t[0]
+                srv._running = True
+                srv.push_audio(blk, is_tx=False)
+                # Run one block iteration of _fft_loop logic (stop when the 3 rows for this 50 ms block emit)
+                orig_emit = srv._emit_fft_row
+                rows_this_blk = [0]
+
+                def _count_emit(ring, rms, pk, is_tx):
+                    rows_this_blk[0] += 1
+                    orig_emit(ring, rms, pk, is_tx)
+                    if rows_this_blk[0] >= 3:
+                        srv._running = False
+
+                srv._emit_fft_row = _count_emit  # type: ignore[method-assign]
+                srv._fft_loop()
+                srv._emit_fft_row = orig_emit  # type: ignore[method-assign]
+                elapsed = sim_t[0] - t_start
+                self.assertEqual(rows_this_blk[0], 3, "60 Hz must emit 3 FFT rows per 50 ms block")
+                self.assertLessEqual(
+                    elapsed,
+                    0.050,
+                    f"block {blk_idx} took {elapsed*1000:.1f} ms > 50 ms on coarse 15.6 ms timer (would pile up _pending!)",
+                )
+        self.assertEqual(len(srv._pending), 0)
+        self.assertEqual(len(emitted), 30)
+
+    def test_sounddevice_transmit_output_stream_and_watchdog_never_deadlocks(self) -> None:
+        """Issue #38: SoundDeviceBackend.transmit() uses an explicit OutputStream, never calls cross-thread
+        sd.stop()/stream.abort() from the PTT watchdog, and always clears _tx_active so RX/waterfall recover."""
+        import time as _t
+
+        cross_thread_calls: list[str] = []
+        tx_tid: list[int] = []
+        rendered: list[np.ndarray] = []
+
+        class _FakeCallbackStop(Exception):
+            pass
+
+        class _FakeOutStream:
+            def __init__(self, *, callback, finished_callback=None, blocksize=1024, **_kw):
+                self.callback = callback
+                self.finished_callback = finished_callback
+                self.blocksize = blocksize
+                self._stop = threading.Event()
+                self._th: threading.Thread | None = None
+                self.stopped = False
+                self.aborted = False
+                self.closed = False
+
+            def start(self) -> None:
+                def _run() -> None:
+                    while not self._stop.is_set():
+                        buf = np.zeros((self.blocksize, 1), dtype=np.float32)
+                        try:
+                            self.callback(buf, self.blocksize, None, None)
+                        except _FakeCallbackStop:
+                            rendered.append(buf[:, 0].copy())
+                            break
+                        rendered.append(buf[:, 0].copy())
+                        _t.sleep(0.005)
+                    if self.finished_callback is not None:
+                        self.finished_callback()
+
+                self._th = threading.Thread(target=_run, daemon=True)
+                self._th.start()
+
+            def stop(self) -> None:
+                if tx_tid and threading.get_ident() != tx_tid[0]:
+                    cross_thread_calls.append("stream.stop")
+                self.stopped = True
+                self._stop.set()
+
+            def abort(self) -> None:
+                if tx_tid and threading.get_ident() != tx_tid[0]:
+                    cross_thread_calls.append("stream.abort")
+                self.aborted = True
+                self._stop.set()
+
+            def close(self) -> None:
+                self.closed = True
+                self._stop.set()
+                if self._th is not None:
+                    self._th.join(timeout=1.0)
+
+        class _FakeSD:
+            CallbackStop = _FakeCallbackStop
+            OutputStream = _FakeOutStream
+
+            def stop(self) -> None:
+                cross_thread_calls.append("sd.stop")
+
+        class _RecPtt(rig_io.BasePttDriver):
+            def __init__(self) -> None:
+                self.events: list[bool] = []
+
+            def set_ptt(self, on: bool) -> bool:
+                self.events.append(bool(on))
+                return True
+
+        # 1. Normal completion through OutputStream
+        be = rig_io.SoundDeviceBackend.__new__(rig_io.SoundDeviceBackend)
+        be._sd = _FakeSD()
+        be.output_device = None
+        be._out_stream = None
+        be._tx_active = threading.Event()
+        be._tx_abort = threading.Event()
+        be._tx_lock = threading.Lock()
+        be._closed = False
+        be._raw_rx_q = queue.Queue(maxsize=16)
+        be._detector = types.SimpleNamespace(reset=lambda: None)
+        be.on_audio_tap = None
+        be.tx_gain = 0.5
+        be.ptt_lead_ms = 0.0
+        be.ptt_tail_ms = 0.0
+        raw_ptt = _RecPtt()
+        be.ptt = rig_io.PttWatchdog(raw_ptt, max_tx_sec=5.0, on_timeout=lambda: be._tx_abort.set())
+        tx_tid[:] = [threading.get_ident()]
+        try:
+            be.transmit(np.zeros(100, dtype=np.complex64), np.full(2400, 0.4, dtype=np.float32))
+            self.assertFalse(be.is_tx_active())
+            self.assertFalse(be.was_tx_aborted())
+            self.assertEqual(raw_ptt.events, [True, False])
+            self.assertEqual(cross_thread_calls, [])
+            self.assertGreater(len(rendered), 0)
+        finally:
+            be.ptt.close()
+
+        # 2. Watchdog trip mid-TX (simulated 2.0 s burst under 0.12 s watchdog): must wake immediately,
+        # never call cross-thread sd.stop()/stream.abort(), unkey PTT, and clear _tx_active!
+        raw_ptt2 = _RecPtt()
+
+        def _wd_cb() -> None:
+            be._tx_abort.set()
+            if getattr(be, "_out_stream", None) is None:
+                be._sd.stop()
+
+        be.ptt = rig_io.PttWatchdog(raw_ptt2, max_tx_sec=0.12, on_timeout=_wd_cb)
+        done = threading.Event()
+
+        def _run_long_tx() -> None:
+            tx_tid[:] = [threading.get_ident()]
+            be.transmit(np.zeros(100, dtype=np.complex64), np.full(int(2.0 * AUDIO_FS_HZ), 0.2, dtype=np.float32))
+            done.set()
+
+        th = threading.Thread(target=_run_long_tx, daemon=True)
+        t0 = _t.monotonic()
+        th.start()
+        try:
+            self.assertTrue(done.wait(timeout=2.0), "transmit() hung after PttWatchdog fired (#38)")
+            self.assertLess(_t.monotonic() - t0, 1.0, "transmit() did not abort promptly on watchdog trip")
+            self.assertFalse(be.is_tx_active(), "_tx_active stayed stuck True (would freeze RX/waterfall)")
+            self.assertTrue(be.was_tx_aborted())
+            self.assertEqual(raw_ptt2.events[-1], False)
+            self.assertEqual(cross_thread_calls, [], f"unsafe cross-thread PortAudio calls: {cross_thread_calls}")
+        finally:
+            be.ptt.close()
+
+    def test_g0_connect_burst_fits_inside_default_ptt_watchdog(self) -> None:
+        """Issue #38: a full-metadata G0 CONNECT burst + lead/tail padding must stay well under default PttWatchdog."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.cbor_codec import supported_comp_names
+        from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
+
+        frame = L2Frame(
+            ftype=FrameType.CONNECT,
+            src=CallsignAddress.parse("K5CG"),
+            dst=CallsignAddress.parse("K5MMI"),
+            seq=1,
+            session_id=8187,
+            flags=make_flags(eot_id=True),
+            meta={
+                "gear": "G2",
+                "proto": "ohf2800-l2-v3.2",
+                "comp": supported_comp_names(),
+                "caps": ["chat", "file", "qso", "winlink", "kiss"],
+            },
+        )
+        tx = HARQPhyModem().encode_harq_burst(pack_l2_frame(frame), gear_id="G0", callsign="K5CG", seq_num=1)
+        default_tot = rig_io.PttWatchdog(rig_io.VoxPtt()).max_tx_sec
+        self.assertLess(
+            tx.duration_sec + 0.60,
+            default_tot - 5.0,
+            f"G0 CONNECT ({tx.duration_sec:.2f}s + 0.60s pad) too close to default PttWatchdog ({default_tot:.1f}s)",
+        )
+
+    def test_asymmetric_path_sack_respects_acm_and_nack_feedback(self) -> None:
+        """Issue #39: on asymmetric HF paths (+11 dB RX, +4 dB return), SACK must not stay stuck at G2."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+        from open_hf_l2.link_engine import OpenHFLinkEngine
+        from open_hf_l2.rig_io import BaseRigBackend, RxBurstPacket
+
+        class _DummyBackend(BaseRigBackend):
+            def transmit(self, baseband_iq, usb_audio) -> None:
+                pass
+
+            def receive(self, timeout_sec: float = 0.05):
+                return None
+
+        eng = OpenHFLinkEngine("K5MMI", _DummyBackend(), initial_gear="G2", min_gear="G0", max_gear="G7")
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5CG")
+        eng.session_id = 0x2B1F
+
+        # Strong incoming burst (+11 dB) while our own TX ACM is still G2 -> fast G2 SACK is allowed
+        rx_loud = types.SimpleNamespace(
+            est_snr_db=11.0,
+            evm_db=-10.0,
+            header=types.SimpleNamespace(narrow_mode=False),
+        )
+        eng._send_sack(eng.peer_addr, ack_seq=10, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
+        self.assertEqual(eng._pending_control_tx[-1].gear_id, "G2")
+        eng._pending_control_tx.clear()
+
+        # Peer NACKs that G2 SACK (not in _in_flight!) reporting +4.0 dB / rec_gear=G1 on the return path.
+        nack = L2Frame(
+            ftype=FrameType.SACK,
+            src=CallsignAddress.parse("K5CG"),
+            dst=CallsignAddress.parse("K5MMI"),
+            seq=99,
+            session_id=eng.session_id,
+            meta={"ack_seq": 10, "ok": False, "next_rv": 1, "snr": 4.0, "evm": -0.5, "rec_gear": "G1"},
+        )
+        rx_nack = types.SimpleNamespace(
+            detected=True,
+            header_ok=True,
+            payload_ok=True,
+            payload=pack_l2_frame(nack),
+            est_snr_db=10.5,
+            evm_db=-8.0,
+            delay_spread_ms=0.1,
+            doppler_coherence=0.95,
+            total_cfo_hz=0.0,
+            hum_freq_hz=0.0,
+            hum_gain_db=0.0,
+            sro_ppm=0.0,
+            rv=0,
+            harq_combined=False,
+            harq_rvs_used=1,
+            header=types.SimpleNamespace(
+                narrow_mode=False,
+                is_beacon=False,
+                beacon=None,
+                gear_id="G1",
+                callsign="K5CG",
+                seq_num=99,
+                rv=0,
+            ),
+        )
+        pkt = RxBurstPacket(samples=np.zeros(480, dtype=np.float64), is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=0.0)
+        with mock.patch.object(eng.phy, "decode_harq_usb_audio", return_value=rx_nack):
+            eng._handle_rx_packet(pkt)
+
+        # ACM must have stepped down to G1, so the next SACK (even to a +11 dB incoming burst) uses G1!
+        self.assertEqual(eng.acm.current_gear.gear_id, "G1")
+        eng._send_sack(eng.peer_addr, ack_seq=11, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
+        self.assertEqual(eng._pending_control_tx[-1].gear_id, "G1")
+
+    def test_idle_replies_disconnect_to_recently_disconnected_stale_data(self) -> None:
+        """Issue #39: if our DISCONNECT collided in half-duplex, re-reply DISCONNECT to stale DATA from that session."""
+        from open_hf_l2.callsign import CallsignAddress
+        from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+        from open_hf_l2.link_engine import OpenHFLinkEngine
+        from open_hf_l2.rig_io import BaseRigBackend, RxBurstPacket
+
+        class _DummyBackend(BaseRigBackend):
+            def transmit(self, baseband_iq, usb_audio) -> None:
+                pass
+
+            def receive(self, timeout_sec: float = 0.05):
+                return None
+
+        eng = OpenHFLinkEngine("K5MMI", _DummyBackend(), initial_gear="G2", min_gear="G0", max_gear="G7")
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5CG")
+        eng.session_id = 0x2B1F
+        eng.disconnect()
+        # Simulate DISCONNECT sent and link now IDLE
+        eng._pending_control_tx.clear()
+        eng.state = "IDLE"
+        eng.peer_addr = None
+        eng.session_id = 0
+
+        def _deliver_data(src_call: str, sid: int, seq: int) -> None:
+            frm = L2Frame(
+                ftype=FrameType.DATA,
+                src=CallsignAddress.parse(src_call),
+                dst=CallsignAddress.parse("K5MMI"),
+                seq=seq,
+                session_id=sid,
+                stream_id=1,
+                stream_offset=0,
+                payload=b"hello again",
+            )
+            rx_obj = types.SimpleNamespace(
+                detected=True,
+                header_ok=True,
+                payload_ok=True,
+                payload=pack_l2_frame(frm),
+                est_snr_db=14.0,
+                evm_db=-12.0,
+                delay_spread_ms=0.0,
+                doppler_coherence=0.98,
+                total_cfo_hz=0.0,
+                hum_freq_hz=0.0,
+                hum_gain_db=0.0,
+                sro_ppm=0.0,
+                rv=0,
+                harq_combined=False,
+                harq_rvs_used=1,
+                header=types.SimpleNamespace(
+                    narrow_mode=False,
+                    is_beacon=False,
+                    beacon=None,
+                    gear_id="G1",
+                    callsign=src_call,
+                    seq_num=seq,
+                    rv=0,
+                ),
+            )
+            pkt = RxBurstPacket(samples=np.zeros(480, dtype=np.float64), is_baseband=False, fs_hz=AUDIO_FS_HZ, timestamp=0.0)
+            with mock.patch.object(eng.phy, "decode_harq_usb_audio", return_value=rx_obj):
+                eng._handle_rx_packet(pkt)
+
+        # Unrelated station or wrong session_id -> silently ignored (Issue #3 isolation preserved)
+        _deliver_data("W1AW", 0x2B1F, 1)
+        _deliver_data("K5CG", 0x9999, 2)
+        self.assertEqual(len(eng._pending_control_tx), 0)
+
+        # Matching recently disconnected (K5CG, 0x2B1F) -> queues one DISCONNECT re-reply
+        _deliver_data("K5CG", 0x2B1F, 3)
+        self.assertEqual(len(eng._pending_control_tx), 1)
+        self.assertEqual(eng._pending_control_tx[0].frame.ftype, FrameType.DISCONNECT)
+        self.assertEqual(eng._pending_control_tx[0].frame.session_id, 0x2B1F)
+
+        # Immediate duplicate within 6 s cooldown -> rate-limited (no second DISCONNECT queued)
+        _deliver_data("K5CG", 0x2B1F, 4)
+        self.assertEqual(len(eng._pending_control_tx), 1)
+
     def test_low_amplitude_snr_scale_invariance(self) -> None:
         """Quiet USB audio (-75 dBFS at 20 dB SNR) must report true SNR, not collapse to +0.0 dB."""
         rng = np.random.default_rng(303)

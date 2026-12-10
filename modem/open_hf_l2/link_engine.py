@@ -373,6 +373,8 @@ class OpenHFLinkEngine:
         self._in_flight: InFlightFrame | None = None
         self._retry_subframes: list[SubframeState] = []  # Selective-retry / downshift-split subframes (#11)
         self._busy_reply_sent: dict[str, float] = {}  # caller -> last CONN_BUSY mono timestamp (#3)
+        self._last_disconnected_session: tuple[str, int, float] | None = None  # (peer, sid, mono) for lost-DISCONNECT re-reply (#39)
+        self._stale_disc_reply_mono: float = -1e9
         self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
@@ -691,6 +693,8 @@ class OpenHFLinkEngine:
                 self.state = "IDLE"
                 return
             self.state = "DISCONNECTING"
+            if self.session_id != 0:
+                self._last_disconnected_session = (self.peer_addr.format(), int(self.session_id), time.monotonic())
             seq = self._alloc_seq()
             frame = L2Frame(
                 ftype=FrameType.DISCONNECT,
@@ -1374,8 +1378,8 @@ class OpenHFLinkEngine:
             else:
                 self.backend.tx_gain = max(0.05, min(1.0, float(gain)))
         wd_fn = getattr(self.backend, "get_tx_timeout_sec", None)
-        wd_sec = float(wd_fn()) if callable(wd_fn) else 15.0
-        req_dur = wd_sec if duration_sec is None else float(duration_sec)
+        wd_sec = float(wd_fn()) if callable(wd_fn) else 25.0
+        req_dur = min(15.0, wd_sec) if duration_sec is None else float(duration_sec)
         max_sec = max(1.0, min(req_dur, wd_sec))
         loop_audio, cal_gear = build_calibration_waveform(
             m,
@@ -2846,9 +2850,12 @@ class OpenHFLinkEngine:
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
         # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide arrives at +8 dB+
+        # AND our own TX ACM toward this peer is at G2+ (#39: on asymmetric HF paths where we hear the peer
+        # loudly at +10 dB but they only hear us at +4 dB / G1, never transmit SACKs above our own TX gear).
         fast_ok = (
             rx_res.est_snr_db >= 8.0
             and self.acm.max_idx >= 2
+            and self.acm.current_idx >= 2
             and not (rx_res.header is not None and rx_res.header.narrow_mode)
         )
         ack_gear, rec_gear = self._reply_and_rec_gear(rx_res, use_narrow, "G2" if fast_ok else self.control_gear)
@@ -2874,6 +2881,41 @@ class OpenHFLinkEngine:
         )
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
         self._queue_control_tx(sack, ack_gear, float(carrier_hz), session_bound=sess_bound)
+
+    def _maybe_reply_stale_disconnect_locked(self, frame: L2Frame, rx: HARQRxResult, pkt: RxBurstPacket) -> None:
+        """If we recently disconnected from (frame.src, frame.session_id) and our DISCONNECT collided
+        in half-duplex (#39), send one rate-limited DISCONNECT so the peer stops retrying."""
+        if self.state != "IDLE" or self.tx_hold or frame.session_id == 0:
+            return
+        last = getattr(self, "_last_disconnected_session", None)
+        if last is None:
+            return
+        peer_str, disc_sid, disc_mono = last
+        now = time.monotonic()
+        if now - disc_mono > 120.0:
+            self._last_disconnected_session = None
+            return
+        if frame.src.format() != peer_str or frame.session_id != disc_sid:
+            return
+        if now - getattr(self, "_stale_disc_reply_mono", -1e9) < 6.0:
+            return
+        self._stale_disc_reply_mono = now
+        use_narrow = bool((rx.header is not None and rx.header.narrow_mode) or self.narrow_only or self.narrow_locked)
+        reply_gear, _ = self._reply_and_rec_gear(rx, use_narrow, self.control_gear)
+        reply_slot = float(pkt.carrier_hz) if (rx.header is not None and rx.header.narrow_mode) else USB_CARRIER_HZ
+        disc = L2Frame(
+            ftype=FrameType.DISCONNECT,
+            src=self.local_addr,
+            dst=frame.src,
+            seq=self._alloc_seq(),
+            session_id=disc_sid,
+            flags=make_flags(eot_id=True, narrow=use_narrow),
+            meta={"id": f"DE {self.local_addr.format()} SK"},
+        )
+        self._trace(
+            f"[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({reply_gear})"
+        )
+        self._queue_control_tx(disc, reply_gear, reply_slot, session_bound=False)
 
     def _deliver_stream_subframe_locked(
         self,
@@ -3826,6 +3868,22 @@ class OpenHFLinkEngine:
                         "evm_db": peer_evm,
                         "rec_gear": rec_gear,
                     }
+                elif (
+                    self.state == "CONNECTED"
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and sess_ok
+                    and (peer_snr is not None or rec_gear is not None)
+                ):
+                    # Peer sent link-quality feedback for a control frame (e.g. NACK on one of our SACKs
+                    # over an asymmetric HF path, #39): apply ACM downshift so subsequent SACKs step down!
+                    self.acm.update_from_feedback(
+                        rx_snr_db=peer_snr,
+                        rx_evm_db=peer_evm,
+                        peer_recommended_gear=rec_gear,
+                        acked=bool(ok),
+                        rv_used=0 if ok else 3,
+                    )
             if tx_check_gear is not None:
                 self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
@@ -3841,6 +3899,7 @@ class OpenHFLinkEngine:
                 # Issue #3: Ignore DATA from any station other than the active session peer or wrong session_id
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
                 if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                    self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
@@ -3879,6 +3938,7 @@ class OpenHFLinkEngine:
             with self._lock:
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
                 if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                    self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id

@@ -11,7 +11,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 ### PC Requirements (`v0.4.x` Beta)
 
 - **OS:** Windows 10 or Windows 11 (64-bit x64).
-- **CPU & RAM:** 2018+ quad-core (or modern dual-core) and 4+ GB RAM recommended. Older 2015–2017 dual-core laptops and VMs can run `open-hf-2800`, especially if you keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**, which heavily throttles laptop CPUs), uncheck **`4-Slot 500 Hz RX`** in Setup, and set Waterfall FPS to **30 Hz** whenever the Top HUD shows an amber **`RX CPU LOAD`** or red **`RX DROPS`** badge.
+- **CPU & RAM:** 2018+ quad-core (or modern dual-core) and 4+ GB RAM recommended (especially for opt-in **`4-Slot 500 Hz RX`** or 60+ Hz waterfall). Older 2015–2017 shack PCs and VMs run well with the default **30 Hz** waterfall and single-carrier RX—keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**, which heavily throttles laptop CPUs), and lower Waterfall FPS to **30 Hz** / **15 Hz** or uncheck **`4-Slot 500 Hz RX`** if the Top HUD ever shows an amber **`RX CPU LOAD`** or red **`RX DROPS`** badge.
 - **GPU:** DirectX 12 / Vulkan GPU recommended; falls back to Windows WARP software rendering automatically (use 30 Hz waterfall on software rendering).
 - *(Note: `v0.4.x` uses a bundled Python/NumPy DSP daemon. A future native Rust PHY/engine + TUI is planned to bring CPU/RAM requirements down dramatically for older shack laptops and Raspberry Pi–class hardware.)*
 
