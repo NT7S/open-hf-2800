@@ -1,0 +1,6405 @@
+//! Half-duplex Layer 2 ARQ / IR-HARQ / ACM / Multiplexed Stream Engine (`OpenHFLinkEngine`).
+//!
+//! Direct port of `modem/open_hf_l2/link_engine.py` (`v0.4.0-beta.9` parity), including:
+//! - 1-RTT session setup (`CONNECT` <-> `CONN_ACK`), `CONN_BUSY` & silent-peer liveness probe
+//! - Type-II IR-HARQ (`RV0 -> RV1 -> RV2 -> RV3`) and selective multi-subframe `DATA_BURST`
+//! - Closed-loop ACM (`G0..G7` wide / `G0, N1..N3` 500 Hz narrow) with exact-offset downshift re-chunking
+//! - Strict priority multiplexing (`URGENT` Stream #1 chat preempts bulk files)
+//! - Resumable streams (`STREAM_RESUME`), `zstd`/`zlib` compression negotiation, connectionless `DGRAM`s
+//! - Operator TX Hold, held-TX auto-expiry, stale-context QSY drop, `ABORT`, and `CALIBRATE_TX`
+//! - Mandatory 47 CFR § 97.119 Station ID (audio CW ID + `ID_FRAME`) and Part 97 policy enforcement
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Utc;
+use ciborium::Value as CborValue;
+use ohf_phy::{
+    cw_callsign_text, generate_cw_audio, CwAudioParams, HarqPhyModem, HarqRxResult,
+    CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM,
+};
+use ohf_proto::{
+    GearId, LinkStatus, StreamId, TxHistoryItem, TxQueueItem, AUDIO_FS_HZ, USB_CARRIER_HZ,
+};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use thiserror::Error;
+
+use crate::acm::{recommend_narrow_gear_for_snr, AcmController};
+use crate::backend::{L2RigBackend, RxBurstPacket};
+use crate::callsign::{CallsignAddress, CallsignError, StationIdTracker};
+use crate::cbor::{
+    cbor_as_bool, cbor_as_f64, cbor_as_i64, cbor_as_str, cbor_kv, cbor_loads, compress_payload,
+    decompress_payload, supported_comp_names, COMP_NONE,
+};
+use crate::frames::{
+    pack_l2_frame, unpack_l2_frame, unpack_partial_data_burst, FrameFlags, FrameType, L2Frame,
+    SubFrame, MAX_BURST_SUBFRAMES,
+};
+use crate::regulatory::{
+    evaluate_tx_policy, in_acds_narrow_subband, in_acds_wide_subband, TxPolicyDecision,
+    TxPolicyInput,
+};
+use crate::telemetry::FieldTrialLogger;
+use crate::tx_quality::TxQualityMonitor;
+
+pub const NARROW_SNR_OFFSET_DB: f64 = 7.8;
+pub const NARROW_EST_SNR_FOR_G1_DB: f64 = 10.0;
+pub const NARROW_EST_SNR_FOR_N1_DB: f64 = 6.0;
+
+pub const PEER_SILENT_PROBE_SEC: f64 = 30.0;
+pub const PEER_PROBE_ATTEMPTS: u32 = 3;
+pub const CONN_BUSY_COOLDOWN_SEC: f64 = 4.0;
+pub const ID_DROP_RETRY_SEC: f64 = 15.0;
+pub const DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
+pub const BUSY_RELEARN_QSY_HZ: f64 = 100.0;
+
+const BUSY_BAND_EDGES_HZ: &[(&str, f64, f64)] = &[
+    ("160m", 1_800_000.0, 2_000_000.0),
+    ("80m", 3_500_000.0, 4_000_000.0),
+    ("60m", 5_300_000.0, 5_410_000.0),
+    ("40m", 7_000_000.0, 7_300_000.0),
+    ("30m", 10_100_000.0, 10_150_000.0),
+    ("20m", 14_000_000.0, 14_350_000.0),
+    ("17m", 18_068_000.0, 18_168_000.0),
+    ("15m", 21_000_000.0, 21_450_000.0),
+    ("12m", 24_890_000.0, 24_990_000.0),
+    ("10m", 28_000_000.0, 29_700_000.0),
+    ("6m", 50_000_000.0, 54_000_000.0),
+];
+
+/// Amateur band key (`"20m"`, `"40m|narrow"`, etc.) for per-band BUSY noise memory (`fix11`).
+pub fn busy_band_key(dial_hz: Option<f64>, narrow: bool) -> Option<String> {
+    let f = dial_hz?;
+    for &(name, lo, hi) in BUSY_BAND_EDGES_HZ {
+        if (lo..=hi).contains(&f) {
+            return Some(if narrow {
+                format!("{name}|narrow")
+            } else {
+                name.to_owned()
+            });
+        }
+    }
+    None
+}
+
+/// Effective BUSY detector parameters derived from a preset (`"normal"` / `"low"`) + extra dB offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BusySensitivitySettings {
+    pub offset_db: f64,
+    pub votes_needed: usize,
+    pub votes_window: usize,
+}
+
+/// Resolve a BUSY sensitivity preset (`"normal"` or `"low"`) + extra offset dB (`fix11`).
+/// Returns `None` if `preset` is unknown.
+pub fn busy_sensitivity_settings(
+    preset: &str,
+    extra_offset_db: f64,
+) -> Option<BusySensitivitySettings> {
+    let (base_offset, votes_needed, votes_window) = match preset.trim().to_ascii_lowercase().as_str()
+    {
+        "normal" => (0.0, 5, 7),
+        "low" => (3.0, 7, 9),
+        _ => return None,
+    };
+    let extra = if extra_offset_db.is_finite() {
+        extra_offset_db
+    } else {
+        0.0
+    };
+    Some(BusySensitivitySettings {
+        offset_db: base_offset + extra,
+        votes_needed,
+        votes_window,
+    })
+}
+
+const SOLO_STREAM_IDS: [u8; 2] = [StreamId::Voice as u8, StreamId::Image as u8];
+const DEFAULT_PEAK_DBFS: f64 = -1.5;
+const DEFAULT_MAX_CFO_HZ: f64 = 120.0;
+const DEFAULT_TURBO_PASSES: usize = 2;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Callsign(#[from] CallsignError),
+    #[error("regulatory block: {0}")]
+    Regulatory(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("PHY error: {0}")]
+    Phy(String),
+}
+
+/// Link layer FSM state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Idle,
+    Connecting,
+    Connected,
+    Disconnecting,
+}
+
+impl LinkState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Connecting => "CONNECTING",
+            Self::Connected => "CONNECTED",
+            Self::Disconnecting => "DISCONNECTING",
+        }
+    }
+}
+
+/// Build a seamless 48 kHz loopable calibration waveform (`burst_g4` or `tone`).
+pub fn build_calibration_waveform(
+    mode: &str,
+    callsign: &str,
+    narrow_only: bool,
+    phy: Option<&HarqPhyModem>,
+) -> Result<(Vec<f64>, GearId), EngineError> {
+    let m = if mode.trim().is_empty() {
+        "burst_g4".to_owned()
+    } else {
+        mode.trim().to_ascii_lowercase()
+    };
+    let cal_gear = if narrow_only { GearId::N1 } else { GearId::G4 };
+    if m == "tone" {
+        let n = AUDIO_FS_HZ as usize;
+        let fs = AUDIO_FS_HZ as f64;
+        let f_hz = USB_CARRIER_HZ as f64;
+        let tone: Vec<f64> = (0..n)
+            .map(|i| 0.50 * (2.0 * PI * f_hz * (i as f64) / fs).sin())
+            .collect();
+        return Ok((tone, cal_gear));
+    }
+    if m != "burst_g4" {
+        return Err(EngineError::InvalidArgument(format!(
+            "Unsupported calibration mode: {mode:?} (expected 'burst_g4' or 'tone')"
+        )));
+    }
+    let owned_phy;
+    let modem = match phy {
+        Some(p) => p,
+        None => {
+            owned_phy = HarqPhyModem::default();
+            &owned_phy
+        }
+    };
+    let msg_len = if narrow_only { 64 } else { 320 };
+    let unit = format!("DE {} OPEN-HF-2800 CALIBRATION 73! ", callsign.to_ascii_uppercase());
+    let mut msg = Vec::with_capacity(msg_len);
+    while msg.len() < msg_len {
+        let remain = msg_len - msg.len();
+        let bytes = unit.as_bytes();
+        msg.extend_from_slice(&bytes[..remain.min(bytes.len())]);
+    }
+    let tx = modem
+        .encode_harq_burst(
+            &msg,
+            cal_gear,
+            &callsign.to_ascii_uppercase(),
+            1,
+            0,
+            USB_CARRIER_HZ as f64,
+            DEFAULT_PEAK_DBFS,
+        )
+        .map_err(|e| EngineError::Phy(e.to_string()))?;
+    let mut wav = tx.usb_audio;
+    let first_nz = wav.iter().position(|&v| v.abs() > 1e-4);
+    let last_nz = wav.iter().rposition(|&v| v.abs() > 1e-4);
+    if let (Some(s), Some(e)) = (first_nz, last_nz) {
+        wav = wav[s..=e].to_vec();
+    }
+    let xfade = ((0.005 * AUDIO_FS_HZ as f64) as usize).min(wav.len() / 4);
+    if xfade >= 8 {
+        let denom = (xfade - 1) as f64;
+        let len = wav.len();
+        let mut out = Vec::with_capacity(len - xfade);
+        for i in 0..xfade {
+            let w = 0.5 * (1.0 - (PI * (i as f64) / denom).cos());
+            out.push(wav[i] * w + wav[len - xfade + i] * (1.0 - w));
+        }
+        out.extend_from_slice(&wav[xfade..len - xfade]);
+        wav = out;
+    }
+    Ok((wav, cal_gear))
+}
+
+/// Configuration parameters for `OpenHFLinkEngine`.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub callsign: String,
+    pub initial_gear: GearId,
+    pub min_gear: GearId,
+    pub max_gear: GearId,
+    pub control_gear: GearId,
+    pub ack_timeout_sec: f64,
+    pub max_harq_attempts: u32,
+    pub max_link_timeouts: u32,
+    pub id_interval_sec: f64,
+    pub capabilities: Vec<String>,
+    pub narrow_only: bool,
+    pub narrow_locked: Option<bool>,
+    pub unattended: bool,
+    pub monitor_dgrams: bool,
+    pub ignore_busy: bool,
+    pub auto_ack_anycast_dgrams: bool,
+    pub dgram_dedup_ttl_sec: f64,
+    pub tx_expire_sec: f64,
+    pub cw_id_enabled: bool,
+    pub cw_id_wpm: f64,
+    pub cw_id_tone_hz: f64,
+}
+
+impl EngineConfig {
+    pub fn new(callsign: impl Into<String>) -> Self {
+        Self {
+            callsign: callsign.into(),
+            initial_gear: GearId::G2,
+            min_gear: GearId::G0,
+            max_gear: GearId::G7,
+            control_gear: GearId::G1,
+            ack_timeout_sec: 4.0,
+            max_harq_attempts: 5,
+            max_link_timeouts: 3,
+            id_interval_sec: 540.0,
+            capabilities: vec!["chat".to_owned(), "file".to_owned(), "qso".to_owned()],
+            narrow_only: false,
+            narrow_locked: None,
+            unattended: false,
+            monitor_dgrams: false,
+            ignore_busy: false,
+            auto_ack_anycast_dgrams: false,
+            dgram_dedup_ttl_sec: 120.0,
+            tx_expire_sec: 0.0,
+            cw_id_enabled: true,
+            cw_id_wpm: CW_ID_DEFAULT_WPM,
+            cw_id_tone_hz: CW_ID_DEFAULT_TONE_HZ,
+        }
+    }
+}
+
+/// Structured datagram metadata passed to `on_dgram_rx_meta`.
+#[derive(Debug, Clone)]
+pub struct DgramRxMeta {
+    pub src: String,
+    pub dst: String,
+    pub addressed_to_us: bool,
+    pub broadcast: bool,
+    pub stream_id: u8,
+    pub seq: u16,
+    pub gear: GearId,
+    pub rv: u8,
+    pub harq_combined: bool,
+    pub ack_req: bool,
+    pub snr_db: f64,
+    pub evm_db: f64,
+    pub cfo_hz: f64,
+    pub carrier_hz: f64,
+    pub rf_freq_hz: Option<f64>,
+    pub delay_spread_ms: f64,
+    pub coherence: f64,
+    pub ts_utc: String,
+    pub payload: Vec<u8>,
+}
+
+/// Structured 1-shot datagram ACK event passed to `on_dgram_ack`.
+#[derive(Debug, Clone)]
+pub struct DgramAckInfo {
+    pub src: String,
+    pub ack_seq: u16,
+    pub ok: bool,
+    pub snr_db: Option<f64>,
+    pub evm_db: Option<f64>,
+    pub rec_gear: Option<String>,
+}
+
+/// Structured beacon RX event passed to `on_beacon_rx`.
+#[derive(Debug, Clone)]
+pub struct BeaconRxInfo {
+    pub spot: JsonValue,
+    pub beacon_seq: u8,
+    pub caps_names: Vec<String>,
+}
+
+pub type StreamDataCb = Arc<dyn Fn(u8, u64, Vec<u8>, bool) + Send + Sync>;
+pub type DgramRxCb = Arc<dyn Fn(CallsignAddress, u8, Vec<u8>, f64) + Send + Sync>;
+pub type StateChangeCb = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
+/// Upper-layer event callbacks registered on `OpenHFLinkEngine`.
+#[derive(Default, Clone)]
+pub struct EngineCallbacks {
+    pub on_stream_data: Option<StreamDataCb>,
+    pub on_dgram_rx: Option<DgramRxCb>,
+    pub on_dgram_rx_meta: Option<Arc<dyn Fn(DgramRxMeta) + Send + Sync>>,
+    pub on_dgram_ack: Option<Arc<dyn Fn(DgramAckInfo) + Send + Sync>>,
+    pub on_beacon_rx: Option<Arc<dyn Fn(BeaconRxInfo) + Send + Sync>>,
+    pub on_spot_rx: Option<Arc<dyn Fn(JsonValue) + Send + Sync>>,
+    pub on_burst_telemetry: Option<Arc<dyn Fn(HarqRxResult, JsonValue) + Send + Sync>>,
+    pub on_state_change: Option<StateChangeCb>,
+    pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
+    pub on_stream_resume_req: Option<Arc<dyn Fn(u8, u64) + Send + Sync>>,
+    pub on_ptt_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub on_trace: Option<Arc<dyn Fn(String) + Send + Sync>>,
+}
+
+/// Passive link/propagation cache entry updated on every decoded burst.
+#[derive(Debug, Clone)]
+pub struct HeardStation {
+    pub callsign: String,
+    pub last_seen_utc: String,
+    pub last_seen_mono: Instant,
+    pub snr_db: f64,
+    pub evm_db: f64,
+    pub cfo_hz: f64,
+    pub carrier_hz: f64,
+    pub rf_freq_hz: Option<f64>,
+    pub gear_id: GearId,
+    pub rec_wide_gear: GearId,
+    pub rec_narrow_gear: GearId,
+    pub delay_spread_ms: f64,
+    pub doppler_coherence: f64,
+    pub grid: String,
+    pub pwr_dbm: Option<u8>,
+    pub caps: u8,
+    pub last_ftype: String,
+    pub last_dst: String,
+    pub rx_count: u64,
+}
+
+impl HeardStation {
+    pub fn to_json_value(&self, now: Instant) -> JsonValue {
+        let age = now.saturating_duration_since(self.last_seen_mono).as_secs_f64();
+        json!({
+            "callsign": self.callsign,
+            "last_seen_utc": self.last_seen_utc,
+            "age_sec": round1(age.max(0.0)),
+            "snr_db": round2(self.snr_db),
+            "evm_db": round2(self.evm_db),
+            "cfo_hz": round2(self.cfo_hz),
+            "carrier_hz": round1(self.carrier_hz),
+            "rf_freq_hz": self.rf_freq_hz.map(round1),
+            "gear": self.gear_id.as_str(),
+            "rec_wide_gear": self.rec_wide_gear.as_str(),
+            "rec_narrow_gear": self.rec_narrow_gear.as_str(),
+            "delay_spread_ms": round3(self.delay_spread_ms),
+            "coherence": round3(self.doppler_coherence),
+            "grid": self.grid,
+            "pwr_dbm": self.pwr_dbm,
+            "caps": self.caps,
+            "last_ftype": self.last_ftype,
+            "last_dst": self.last_dst,
+            "rx_count": self.rx_count,
+        })
+    }
+}
+
+/// Optional periodic LBT-gated micro-beacon configuration.
+#[derive(Debug, Clone)]
+pub struct BeaconConfig {
+    pub enabled: bool,
+    pub grid: String,
+    pub pwr_dbm: u8,
+    pub caps: u8,
+    pub interval_sec: f64,
+    pub narrow_mode: bool,
+    pub carrier_hz: f64,
+    pub next_tx_mono: Option<Instant>,
+}
+
+impl Default for BeaconConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            grid: String::new(),
+            pwr_dbm: 37,
+            caps: 0,
+            interval_sec: 0.0,
+            narrow_mode: true,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            next_tx_mono: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingDatagram {
+    id: u64,
+    frame: L2Frame,
+    gear_id: GearId,
+    rv: u8,
+    carrier_hz: f64,
+    ready_at: Instant,
+    held_since: Option<Instant>,
+    ctx_dial_hz: Option<f64>,
+    ctx_ignore_busy: bool,
+    ctx_narrow: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBeacon {
+    id: u64,
+    grid: String,
+    pwr_dbm: u8,
+    caps: u8,
+    seq_num: u16,
+    narrow_mode: bool,
+    carrier_hz: f64,
+    held_since: Option<Instant>,
+    ctx_dial_hz: Option<f64>,
+    ctx_ignore_busy: bool,
+    ctx_narrow: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingControl {
+    id: u64,
+    frame: L2Frame,
+    gear_id: GearId,
+    carrier_hz: f64,
+    session_bound: bool,
+    held_since: Option<Instant>,
+    ctx_dial_hz: Option<f64>,
+    ctx_ignore_busy: bool,
+    ctx_narrow: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SubframeState {
+    stream_id: u8,
+    stream_offset: u64,
+    raw_data: Vec<u8>,
+    was_fin: bool,
+    urgent: bool,
+    epoch: u8,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightFrame {
+    seq: u16,
+    frame: L2Frame,
+    wire_bytes: Vec<u8>,
+    gear_id: GearId,
+    rv: u8,
+    attempts: u32,
+    last_tx_time: Option<Instant>,
+    raw_payload_len: usize,
+    raw_data: Vec<u8>,
+    was_fin: bool,
+    subframes: Vec<SubframeState>,
+    nack_ready: bool,
+    peer_has_rv0: bool,
+    had_harq_nack: bool,
+    blocked_until: Option<Instant>,
+    blocked_since: Option<Instant>,
+    is_probe: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamState {
+    pub stream_id: u8,
+    pub name: String,
+    pub compressible: bool,
+    pub urgent: bool,
+    pub tx_offset: u64,
+    pub tx_acked_offset: u64,
+    pub rx_offset: u64,
+    pub rx_closed: bool,
+    pub rx_fin_offset: Option<u64>,
+    pub rx_epoch: u8,
+    pub tx_closed: bool,
+    pub tx_epoch: u8,
+    pub tx_buf: Vec<u8>,
+    pub rx_ooo: BTreeMap<u64, Vec<u8>>,
+}
+
+impl StreamState {
+    fn new(
+        stream_id: u8,
+        name: String,
+        compressible: bool,
+        urgent: bool,
+        resume_offset: u64,
+    ) -> Self {
+        Self {
+            stream_id,
+            name,
+            compressible,
+            urgent,
+            tx_offset: resume_offset,
+            tx_acked_offset: resume_offset,
+            rx_offset: resume_offset,
+            rx_closed: false,
+            rx_fin_offset: None,
+            rx_epoch: 0,
+            tx_closed: false,
+            tx_epoch: 0,
+            tx_buf: Vec::new(),
+            rx_ooo: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingCwId {
+    reason: String,
+    text: String,
+    not_before: Instant,
+    expires: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum DroppedItem {
+    Datagram(PendingDatagram),
+    Beacon(PendingBeacon),
+    Control(PendingControl),
+}
+
+/// Simple deterministic/seeded xorshift64 PRNG (zero extra crate dependencies).
+struct FastRng {
+    state: u64,
+}
+
+impl FastRng {
+    fn from_entropy() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xA5A5_5A5A_1234_5678);
+        let c = COUNTER.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+        let seed = (nanos ^ c ^ 0xD1B5_4A32_D192_ED03).max(1);
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn gen_u16_nonzero(&mut self) -> u16 {
+        let v = (self.next_u64() % 0xFFFF) as u16;
+        v + 1
+    }
+
+    fn gen_uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        let u = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+        lo + (hi - lo) * u
+    }
+}
+
+struct EngineState {
+    local_addr: CallsignAddress,
+    local_aliases: Vec<CallsignAddress>,
+    active_called_addr: Option<CallsignAddress>,
+    capabilities: Vec<String>,
+    peer_capabilities: Vec<String>,
+    narrow_only: bool,
+    base_narrow_only: bool,
+    session_forced_narrow: bool,
+    narrow_locked: bool,
+    unattended: bool,
+    ignore_busy: bool,
+    regulatory_blocks: u64,
+    last_interrogation_mono: Option<Instant>,
+    last_peer_rx_mono: Option<Instant>,
+    busy_tx_wait_since: Option<Instant>,
+    id_retry_after: Option<Instant>,
+    busy_ctx: Option<(Option<f64>, bool)>,
+
+    init_initial_gear: GearId,
+    init_min_gear: GearId,
+    init_max_gear: GearId,
+    init_control_gear: GearId,
+    acm: AcmController,
+    control_gear: GearId,
+
+    ack_timeout_sec: f64,
+    max_harq_attempts: u32,
+    max_link_timeouts: u32,
+    id_tracker: StationIdTracker,
+    cw_id_enabled: bool,
+    cw_id_wpm: f64,
+    cw_id_tone_hz: f64,
+    cw_id_tx_count: u64,
+    session_had_tx: bool,
+    pending_cw_id: Option<PendingCwId>,
+
+    monitor_dgrams: bool,
+    auto_ack_anycast_dgrams: bool,
+    dgram_dedup_ttl_sec: f64,
+
+    link_state: LinkState,
+    peer_addr: Option<CallsignAddress>,
+    session_id: u16,
+    last_disconnect_reason: String,
+    connect_originator: String,
+    session_carrier_hz: f64,
+    last_connect_seq: Option<u16>,
+    accept_inbound_connects: bool,
+    peer_supports_zstd: bool,
+
+    rng: FastRng,
+    next_seq: u16,
+    next_item_id: u64,
+    beacon_seq: u16,
+    in_flight: Option<InFlightFrame>,
+    retry_subframes: Vec<SubframeState>,
+    busy_reply_sent: HashMap<String, Instant>,
+    last_disconnected_session: Option<(String, u16, Instant)>,
+    stale_disc_reply_mono: Option<Instant>,
+    consecutive_link_timeouts: u32,
+    streams: BTreeMap<u8, StreamState>,
+    rx_delivered_seqs: VecDeque<(u16, i16)>,
+    pending_control_tx: Vec<PendingControl>,
+    pending_dgrams_tx: Vec<PendingDatagram>,
+    pending_beacons_tx: Vec<PendingBeacon>,
+
+    busy_hold_started: Option<Instant>,
+    busy_hold_logged: Option<Instant>,
+    busy_hold_items: Vec<String>,
+
+    tx_hold: bool,
+    tx_expire_sec: f64,
+    busy_sensitivity: String,
+    busy_threshold_offset_db: f64,
+    tx_history: Vec<TxHistoryItem>,
+    tx_event_seq: u64,
+    active_tx_item: Option<TxQueueItem>,
+    calibrating_tx: bool,
+    cal_mode: Option<String>,
+
+    recent_ack_req_dgrams: HashMap<u16, (Instant, GearId)>,
+    rx_dgram_dedup: HashMap<(String, u16), Instant>,
+    heard: HashMap<String, HeardStation>,
+    beacon_cfg: BeaconConfig,
+
+    last_rx_snr_db: Option<f64>,
+    last_rx_evm_db: Option<f64>,
+    last_rx_cfo_hz: f64,
+    last_hum_freq_hz: f64,
+    last_delay_spread_ms: f64,
+    last_doppler_coherence: f64,
+    frames_tx: u64,
+    frames_rx: u64,
+    harq_repairs_tx: u64,
+    harq_repairs_rx: u64,
+    bytes_tx_app: u64,
+    bytes_rx_app: u64,
+    bytes_tx_wire: u64,
+}
+
+impl EngineState {
+    fn alloc_seq(&mut self) -> u16 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        s
+    }
+
+    fn alloc_item_id(&mut self) -> u64 {
+        self.next_item_id = self.next_item_id.wrapping_add(1);
+        self.next_item_id
+    }
+
+    fn alloc_session_id(&mut self) -> u16 {
+        self.rng.gen_u16_nonzero()
+    }
+
+    fn is_addressed_to_us(&self, dst: &CallsignAddress) -> bool {
+        if dst.callsign == self.local_addr.callsign && dst.ssid == self.local_addr.ssid {
+            return true;
+        }
+        self.local_aliases
+            .iter()
+            .any(|a| dst.callsign == a.callsign && dst.ssid == a.ssid)
+    }
+
+    fn session_local_addr(&self) -> CallsignAddress {
+        self.active_called_addr
+            .clone()
+            .unwrap_or_else(|| self.local_addr.clone())
+    }
+
+    fn expire_setting(&self) -> Option<f64> {
+        if self.tx_expire_sec > 0.0 {
+            Some(self.tx_expire_sec)
+        } else {
+            None
+        }
+    }
+
+    fn open_stream_locked(
+        &mut self,
+        stream_id: u8,
+        name: &str,
+        compressible: bool,
+        urgent: bool,
+        resume_offset: u64,
+    ) -> &mut StreamState {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.streams.entry(stream_id) {
+            e.insert(StreamState::new(
+                stream_id,
+                name.to_owned(),
+                compressible,
+                urgent,
+                resume_offset,
+            ));
+        } else {
+            let st = self.streams.get_mut(&stream_id).unwrap();
+            if !name.is_empty() {
+                st.name = name.to_owned();
+            }
+            st.compressible = compressible;
+            st.urgent = urgent;
+            if resume_offset > 0 {
+                st.tx_offset = resume_offset;
+                st.tx_acked_offset = resume_offset;
+                st.tx_closed = false;
+            } else if st.tx_closed && st.tx_buf.is_empty() {
+                st.tx_offset = 0;
+                st.tx_acked_offset = 0;
+                st.tx_closed = false;
+                st.tx_epoch ^= 1;
+            }
+        }
+        self.streams.get_mut(&stream_id).unwrap()
+    }
+
+    fn stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
+        let queued = self
+            .streams
+            .get(&stream_id)
+            .map(|s| s.tx_buf.len() as u64)
+            .unwrap_or(0);
+        let retry_b: u64 = self
+            .retry_subframes
+            .iter()
+            .filter(|sf| sf.stream_id == stream_id)
+            .map(|sf| sf.raw_data.len() as u64)
+            .sum();
+        let inflight: u64 = match &self.in_flight {
+            Some(inf) => {
+                if !inf.subframes.is_empty() {
+                    inf.subframes
+                        .iter()
+                        .filter(|sf| sf.stream_id == stream_id)
+                        .map(|sf| sf.raw_data.len() as u64)
+                        .sum()
+                } else if inf.frame.ftype == FrameType::Data && inf.frame.stream_id == stream_id {
+                    inf.raw_payload_len as u64
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        queued + retry_b + inflight
+    }
+
+    fn reset_session_state_locked(&mut self, keep_queued: bool) -> Option<String> {
+        let old_peer = self.peer_addr.as_ref().map(|a| a.callsign.clone());
+        self.in_flight = None;
+        self.retry_subframes.clear();
+        self.rx_delivered_seqs.clear();
+        self.consecutive_link_timeouts = 0;
+        self.busy_tx_wait_since = None;
+        self.session_had_tx = false;
+        self.session_id = 0;
+        self.peer_capabilities.clear();
+        self.peer_supports_zstd = false;
+        self.last_connect_seq = None;
+        for st in self.streams.values_mut() {
+            st.tx_offset = 0;
+            st.tx_acked_offset = 0;
+            st.rx_offset = 0;
+            st.rx_closed = false;
+            st.rx_fin_offset = None;
+            st.rx_epoch = 0;
+            st.tx_epoch = 0;
+            st.rx_ooo.clear();
+            if !keep_queued {
+                st.tx_buf.clear();
+            }
+            if st.tx_buf.is_empty() {
+                st.tx_closed = false;
+            }
+        }
+        old_peer
+    }
+
+    fn restore_base_narrow_mode_locked(&mut self) {
+        if self.session_forced_narrow {
+            self.session_forced_narrow = false;
+            self.narrow_only = self.base_narrow_only;
+            self.acm = AcmController::new(
+                self.init_initial_gear,
+                self.init_min_gear,
+                self.init_max_gear,
+                true,
+                self.narrow_only,
+                0.35,
+            );
+            self.control_gear = if self.narrow_only && !self.init_control_gear.is_narrow() {
+                GearId::N1
+            } else {
+                self.init_control_gear
+            };
+        }
+    }
+
+    fn queue_cw_id_locked(&mut self, reason: &str, text: &str, delay_sec: f64, ttl_sec: f64) {
+        let now = Instant::now();
+        let trimmed = text.trim();
+        let msg = if trimmed.is_empty() {
+            let cs = self.local_addr.format_call();
+            cw_callsign_text(&cs, "DE").unwrap_or(cs)
+        } else {
+            trimmed.to_ascii_uppercase()
+        };
+        let not_before = now + Duration::from_secs_f64(delay_sec.max(0.0));
+        let expires = not_before + Duration::from_secs_f64(ttl_sec.max(2.0));
+        self.pending_cw_id = Some(PendingCwId {
+            reason: reason.to_owned(),
+            text: msg,
+            not_before,
+            expires,
+        });
+    }
+
+    fn queue_control_tx_locked(
+        &mut self,
+        frame: L2Frame,
+        gear_id: GearId,
+        carrier_hz: f64,
+        session_bound: bool,
+        dial_hz: Option<f64>,
+    ) {
+        let id = self.alloc_item_id();
+        let item = PendingControl {
+            id,
+            frame,
+            gear_id,
+            carrier_hz,
+            session_bound,
+            held_since: None,
+            ctx_dial_hz: dial_hz,
+            ctx_ignore_busy: self.ignore_busy,
+            ctx_narrow: self.narrow_only,
+        };
+        self.pending_control_tx.push(item);
+        self.tx_event_seq += 1;
+    }
+
+    fn set_in_flight_locked(
+        &mut self,
+        frame: L2Frame,
+        gear_id: GearId,
+        raw_payload_len: usize,
+        raw_data: Vec<u8>,
+        was_fin: bool,
+        subframes: Option<Vec<SubframeState>>,
+    ) {
+        let wire = pack_l2_frame(&frame).unwrap_or_default();
+        let (subs, total_raw, raw_d, fin_f) = if let Some(s) = subframes {
+            let tot: usize = s.iter().map(|sf| sf.raw_data.len()).sum();
+            let rd = if s.len() == 1 {
+                s[0].raw_data.clone()
+            } else {
+                Vec::new()
+            };
+            let ff = if s.len() == 1 {
+                s[0].was_fin
+            } else {
+                s.iter().any(|sf| sf.was_fin)
+            };
+            (s, tot, rd, ff)
+        } else if frame.ftype == FrameType::Data && !raw_data.is_empty() {
+            let sf = SubframeState {
+                stream_id: frame.stream_id,
+                stream_offset: frame.stream_offset as u64,
+                raw_data: raw_data.clone(),
+                was_fin,
+                urgent: frame.is_urgent(),
+                epoch: frame.tx_epoch(),
+            };
+            let tot = if raw_payload_len > 0 {
+                raw_payload_len
+            } else {
+                raw_data.len()
+            };
+            (vec![sf], tot, raw_data, was_fin)
+        } else {
+            (Vec::new(), raw_payload_len, raw_data, was_fin)
+        };
+
+        self.in_flight = Some(InFlightFrame {
+            seq: frame.seq,
+            frame,
+            wire_bytes: wire,
+            gear_id,
+            rv: 0,
+            attempts: 0,
+            last_tx_time: None,
+            raw_payload_len: total_raw,
+            raw_data: raw_d,
+            was_fin: fin_f,
+            subframes: subs,
+            nack_ready: false,
+            peer_has_rv0: false,
+            had_harq_nack: false,
+            blocked_until: None,
+            blocked_since: None,
+            is_probe: false,
+        });
+    }
+
+    fn compress_subframe_locked(&self, sf: &SubframeState) -> (Vec<u8>, u8) {
+        let compressible = self
+            .streams
+            .get(&sf.stream_id)
+            .map(|s| s.compressible)
+            .unwrap_or(true);
+        if compressible {
+            compress_payload(&sf.raw_data, self.peer_supports_zstd, 4)
+        } else {
+            (sf.raw_data.clone(), COMP_NONE)
+        }
+    }
+
+    fn can_share_burst(chosen: &[SubframeState], stream_id: u8, epoch: u8) -> bool {
+        for sf in chosen {
+            if sf.stream_id == stream_id {
+                if sf.epoch != epoch {
+                    return false;
+                }
+            } else if SOLO_STREAM_IDS.contains(&sf.stream_id)
+                || SOLO_STREAM_IDS.contains(&stream_id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pick_next_data_frame_locked(&mut self) -> Option<(L2Frame, GearId, Vec<SubframeState>)> {
+        if self.link_state != LinkState::Connected {
+            return None;
+        }
+        let peer = self.peer_addr.clone()?;
+        let gear = self.acm.current_gear();
+        let max_raw = gear.max_chunk_bytes;
+        let max_subs = gear.max_subframes.clamp(1, MAX_BURST_SUBFRAMES);
+
+        // 1. Strict preemption: URGENT selective-retry subframe first
+        if let Some(idx) = self.retry_subframes.iter().position(|sf| sf.urgent) {
+            let mut sf = self.retry_subframes.remove(idx);
+            if sf.raw_data.len() > max_raw {
+                let tail = SubframeState {
+                    stream_id: sf.stream_id,
+                    stream_offset: sf.stream_offset + max_raw as u64,
+                    raw_data: sf.raw_data[max_raw..].to_vec(),
+                    was_fin: sf.was_fin,
+                    urgent: true,
+                    epoch: sf.epoch,
+                };
+                sf.raw_data.truncate(max_raw);
+                sf.was_fin = false;
+                self.retry_subframes.insert(idx, tail);
+            }
+            let (comp_bytes, alg) = self.compress_subframe_locked(&sf);
+            let seq = self.alloc_seq();
+            let mut frame = L2Frame::new(FrameType::Data, self.session_local_addr(), peer);
+            frame.seq = seq;
+            frame.stream_id = sf.stream_id;
+            frame.session_id = self.session_id;
+            frame.flags = FrameFlags {
+                comp_alg: alg,
+                fin: sf.was_fin,
+                urgent: true,
+                tx_epoch: sf.epoch,
+                ..Default::default()
+            }
+            .to_u8();
+            frame.stream_offset = sf.stream_offset as u32;
+            frame.payload = comp_bytes;
+            return Some((frame, gear.gear_id, vec![sf]));
+        }
+
+        // 2. Strict preemption: URGENT live stream data -> immediate single DATA
+        let urgent_sid = self
+            .streams
+            .values()
+            .filter(|s| s.urgent && !s.tx_buf.is_empty())
+            .map(|s| s.stream_id)
+            .min();
+        if let Some(sid) = urgent_sid {
+            let (raw_chunk, fin, offset, epoch) = {
+                let st = self.streams.get_mut(&sid).unwrap();
+                let take = st.tx_buf.len().min(max_raw);
+                let chunk: Vec<u8> = st.tx_buf.drain(..take).collect();
+                let fin = st.tx_closed && st.tx_buf.is_empty();
+                let off = st.tx_offset;
+                st.tx_offset += chunk.len() as u64;
+                (chunk, fin, off, st.tx_epoch)
+            };
+            self.bytes_tx_app += raw_chunk.len() as u64;
+            let sf = SubframeState {
+                stream_id: sid,
+                stream_offset: offset,
+                raw_data: raw_chunk,
+                was_fin: fin,
+                urgent: true,
+                epoch,
+            };
+            let (comp_bytes, alg) = self.compress_subframe_locked(&sf);
+            let seq = self.alloc_seq();
+            let mut frame = L2Frame::new(FrameType::Data, self.session_local_addr(), peer);
+            frame.seq = seq;
+            frame.stream_id = sid;
+            frame.session_id = self.session_id;
+            frame.flags = FrameFlags {
+                comp_alg: alg,
+                fin,
+                urgent: true,
+                tx_epoch: epoch,
+                ..Default::default()
+            }
+            .to_u8();
+            frame.stream_offset = offset as u32;
+            frame.payload = comp_bytes;
+            return Some((frame, gear.gear_id, vec![sf]));
+        }
+
+        // 3. Bulk streams + selective retries: pack up to max_subs subframes into DATA or DATA_BURST
+        let mut chosen: Vec<SubframeState> = Vec::new();
+        while chosen.len() < max_subs {
+            if let Some(first) = self.retry_subframes.first() {
+                if !Self::can_share_burst(&chosen, first.stream_id, first.epoch) {
+                    break;
+                }
+                let mut sf = self.retry_subframes.remove(0);
+                if sf.raw_data.len() > max_raw {
+                    let tail = SubframeState {
+                        stream_id: sf.stream_id,
+                        stream_offset: sf.stream_offset + max_raw as u64,
+                        raw_data: sf.raw_data[max_raw..].to_vec(),
+                        was_fin: sf.was_fin,
+                        urgent: sf.urgent,
+                        epoch: sf.epoch,
+                    };
+                    sf.raw_data.truncate(max_raw);
+                    sf.was_fin = false;
+                    self.retry_subframes.insert(0, tail);
+                }
+                chosen.push(sf);
+                continue;
+            }
+
+            let bulk_sid = self
+                .streams
+                .values()
+                .filter(|s| {
+                    !s.urgent
+                        && !s.tx_buf.is_empty()
+                        && Self::can_share_burst(&chosen, s.stream_id, s.tx_epoch)
+                })
+                .map(|s| s.stream_id)
+                .min();
+            let Some(sid) = bulk_sid else {
+                break;
+            };
+            let (raw_chunk, fin, offset, epoch) = {
+                let st = self.streams.get_mut(&sid).unwrap();
+                let take = st.tx_buf.len().min(max_raw);
+                let chunk: Vec<u8> = st.tx_buf.drain(..take).collect();
+                let fin = st.tx_closed && st.tx_buf.is_empty();
+                let off = st.tx_offset;
+                st.tx_offset += chunk.len() as u64;
+                (chunk, fin, off, st.tx_epoch)
+            };
+            self.bytes_tx_app += raw_chunk.len() as u64;
+            chosen.push(SubframeState {
+                stream_id: sid,
+                stream_offset: offset,
+                raw_data: raw_chunk,
+                was_fin: fin,
+                urgent: false,
+                epoch,
+            });
+        }
+
+        if chosen.is_empty() {
+            return None;
+        }
+
+        if chosen.len() == 1 {
+            let sf = &chosen[0];
+            let (comp_bytes, alg) = self.compress_subframe_locked(sf);
+            let seq = self.alloc_seq();
+            let mut frame = L2Frame::new(FrameType::Data, self.session_local_addr(), peer);
+            frame.seq = seq;
+            frame.stream_id = sf.stream_id;
+            frame.session_id = self.session_id;
+            frame.flags = FrameFlags {
+                comp_alg: alg,
+                fin: sf.was_fin,
+                urgent: sf.urgent,
+                tx_epoch: sf.epoch,
+                ..Default::default()
+            }
+            .to_u8();
+            frame.stream_offset = sf.stream_offset as u32;
+            frame.payload = comp_bytes;
+            return Some((frame, gear.gear_id, chosen));
+        }
+
+        let wire_subs: Vec<SubFrame> = chosen
+            .iter()
+            .map(|sf| {
+                let (comp_bytes, alg) = self.compress_subframe_locked(sf);
+                SubFrame {
+                    stream_id: sf.stream_id,
+                    flags: FrameFlags {
+                        comp_alg: alg,
+                        fin: sf.was_fin,
+                        urgent: sf.urgent,
+                        tx_epoch: sf.epoch,
+                        ..Default::default()
+                    }
+                    .to_u8(),
+                    stream_offset: sf.stream_offset as u32,
+                    payload: comp_bytes,
+                }
+            })
+            .collect();
+        let seq = self.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::DataBurst, self.session_local_addr(), peer);
+        frame.seq = seq;
+        frame.stream_id = chosen[0].stream_id;
+        frame.session_id = self.session_id;
+        frame.subframes = wire_subs;
+        Some((frame, gear.gear_id, chosen))
+    }
+
+    fn rechunk_in_flight_for_current_gear_locked(&mut self) -> bool {
+        let Some(inf) = self.in_flight.clone() else {
+            return false;
+        };
+        let mut subs = inf.subframes;
+        if subs.is_empty() && !inf.raw_data.is_empty() && inf.frame.ftype == FrameType::Data {
+            subs.push(SubframeState {
+                stream_id: inf.frame.stream_id,
+                stream_offset: inf.frame.stream_offset as u64,
+                raw_data: inf.raw_data,
+                was_fin: inf.was_fin,
+                urgent: inf.frame.is_urgent(),
+                epoch: inf.frame.tx_epoch(),
+            });
+        }
+        if subs.is_empty() {
+            return false;
+        }
+        subs.append(&mut self.retry_subframes);
+        self.retry_subframes = subs;
+        self.in_flight = None;
+        if let Some((frm, g, chosen)) = self.pick_next_data_frame_locked() {
+            self.set_in_flight_locked(frm, g, 0, Vec::new(), false, Some(chosen));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn probe_silent_peer_locked(&mut self) -> (bool, Option<String>) {
+        if self.link_state != LinkState::Connected {
+            return (false, None);
+        }
+        let Some(peer) = self.peer_addr.clone() else {
+            return (false, None);
+        };
+        if let Some(inf) = &self.in_flight {
+            return (inf.is_probe, None);
+        }
+        let silent_sec = self
+            .last_peer_rx_mono
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        if silent_sec < PEER_SILENT_PROBE_SEC {
+            return (false, None);
+        }
+        if !self.retry_subframes.is_empty() || self.streams.values().any(|s| !s.tx_buf.is_empty()) {
+            return (false, None);
+        }
+        let seq = self.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::Data, self.session_local_addr(), peer.clone());
+        frame.seq = seq;
+        frame.stream_id = StreamId::RawCq as u8;
+        frame.session_id = self.session_id;
+        let ctrl_g = self.control_gear;
+        self.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
+        if let Some(inf) = self.in_flight.as_mut() {
+            inf.is_probe = true;
+        }
+        let msg = format!(
+            "[L2] {} silent — probing before accepting other callers",
+            peer.format_call()
+        );
+        (true, Some(msg))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_stream_subframe_locked(
+        &mut self,
+        seq: u16,
+        sub_idx: i16,
+        stream_id: u8,
+        stream_offset: u64,
+        payload: &[u8],
+        comp_alg: u8,
+        is_fin: bool,
+        is_urgent: bool,
+        tx_epoch: u8,
+    ) -> Vec<(u8, u64, Vec<u8>, bool)> {
+        let dedup_key = (seq, sub_idx);
+        if self.rx_delivered_seqs.contains(&dedup_key) {
+            return Vec::new();
+        }
+        let Ok(mut raw_data) = decompress_payload(payload, comp_alg) else {
+            return Vec::new();
+        };
+        self.rx_delivered_seqs.push_back(dedup_key);
+        if self.rx_delivered_seqs.len() > 1024 {
+            while self.rx_delivered_seqs.len() > 512 {
+                self.rx_delivered_seqs.pop_front();
+            }
+        }
+
+        if !self.streams.contains_key(&stream_id) {
+            self.open_stream_locked(stream_id, "", true, is_urgent, 0);
+        }
+        let st = self.streams.get_mut(&stream_id).unwrap();
+        let mut off = stream_offset;
+        let ep = tx_epoch & 1;
+        if st.rx_closed {
+            if ep == st.rx_epoch {
+                return Vec::new();
+            }
+            st.rx_offset = 0;
+            st.rx_closed = false;
+            st.rx_fin_offset = None;
+            st.rx_ooo.clear();
+            st.rx_epoch = ep;
+        }
+
+        if is_fin {
+            let fin_end = off + raw_data.len() as u64;
+            st.rx_fin_offset = Some(st.rx_fin_offset.map_or(fin_end, |prev| prev.max(fin_end)));
+        }
+
+        if off < st.rx_offset {
+            let skip = (st.rx_offset - off) as usize;
+            if (skip < raw_data.len()) || (skip == raw_data.len() && !raw_data.is_empty() && is_fin && !st.rx_closed) {
+                raw_data.drain(..skip);
+                off = st.rx_offset;
+            }
+        }
+
+        if off >= st.rx_offset && (!raw_data.is_empty() || is_fin) {
+            let replace = st
+                .rx_ooo
+                .get(&off)
+                .is_none_or(|prev| raw_data.len() > prev.len());
+            if replace {
+                st.rx_ooo.insert(off, raw_data);
+            }
+        }
+
+        let mut delivered = Vec::new();
+        let mut bytes_delivered: u64 = 0;
+        while let Some(chunk) = st.rx_ooo.remove(&st.rx_offset) {
+            let cur_off = st.rx_offset;
+            st.rx_offset += chunk.len() as u64;
+            bytes_delivered += chunk.len() as u64;
+
+            let old_keys: Vec<u64> = st
+                .rx_ooo
+                .keys()
+                .copied()
+                .filter(|&o| o < st.rx_offset)
+                .collect();
+            for old_off in old_keys {
+                if let Some(old_buf) = st.rx_ooo.remove(&old_off) {
+                    let cut = (st.rx_offset - old_off) as usize;
+                    if cut < old_buf.len() {
+                        let rest = old_buf[cut..].to_vec();
+                        let replace = st
+                            .rx_ooo
+                            .get(&st.rx_offset)
+                            .is_none_or(|prev| rest.len() > prev.len());
+                        if replace {
+                            st.rx_ooo.insert(st.rx_offset, rest);
+                        }
+                    }
+                }
+            }
+
+            let chunk_fin = st.rx_fin_offset.is_some_and(|fe| st.rx_offset >= fe);
+            if chunk_fin {
+                st.rx_closed = true;
+                st.rx_fin_offset = None;
+            }
+            delivered.push((st.stream_id, cur_off, chunk, chunk_fin));
+        }
+        self.bytes_rx_app += bytes_delivered;
+        delivered
+    }
+
+    fn reply_and_rec_gear_locked(
+        &self,
+        rx: &HarqRxResult,
+        use_narrow: bool,
+        wide_reply: GearId,
+    ) -> (GearId, GearId) {
+        let mut est = rx.est_snr_db;
+        let mut evm = rx.evm_db;
+        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+        if use_narrow {
+            if !heard_narrow {
+                est += NARROW_SNR_OFFSET_DB;
+                evm -= NARROW_SNR_OFFSET_DB;
+            }
+            if est < NARROW_EST_SNR_FOR_N1_DB {
+                return (GearId::G0, GearId::G0);
+            }
+            return (GearId::N1, recommend_narrow_gear_for_snr(est, Some(evm)));
+        }
+        if heard_narrow {
+            if est < NARROW_EST_SNR_FOR_G1_DB {
+                return (GearId::G0, GearId::G0);
+            }
+            est -= NARROW_SNR_OFFSET_DB;
+            evm += NARROW_SNR_OFFSET_DB;
+        }
+        (wide_reply, self.acm.recommend_gear_for_snr(est, Some(evm)))
+    }
+
+    fn queued_tx_items_locked(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        for d in &self.pending_dgrams_tx {
+            items.push(format!(
+                "DGRAM/{} seq={} gear={}",
+                port_name(d.frame.stream_id),
+                d.frame.seq,
+                d.gear_id.as_str()
+            ));
+        }
+        for _ in &self.pending_beacons_tx {
+            items.push("BEACON".to_owned());
+        }
+        for c in &self.pending_control_tx {
+            items.push(format!(
+                "{} seq={} gear={}",
+                control_kind(&c.frame),
+                c.frame.seq,
+                c.gear_id.as_str()
+            ));
+        }
+        if matches!(self.link_state, LinkState::Connecting | LinkState::Connected)
+            && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
+                || !self.retry_subframes.is_empty()
+                || self.streams.values().any(|s| !s.tx_buf.is_empty()))
+        {
+            let what = self
+                .in_flight
+                .as_ref()
+                .map(|inf| ftype_name(inf.frame.ftype))
+                .unwrap_or("DATA");
+            let peer_s = self
+                .peer_addr
+                .as_ref()
+                .map(|p| p.format_call())
+                .unwrap_or_else(|| "peer".to_owned());
+            items.push(format!("{what} (link with {peer_s})"));
+        }
+        items
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_tx_item_locked(
+        &mut self,
+        state: &str,
+        kind: &str,
+        seq: u16,
+        gear: GearId,
+        size: usize,
+        reason: &str,
+        held_sec: f64,
+        dur_sec: Option<f64>,
+    ) -> TxHistoryItem {
+        let rec = TxHistoryItem {
+            utc: Utc::now().format("%H:%M:%SZ").to_string(),
+            state: state.to_owned(),
+            kind: kind.to_owned(),
+            seq,
+            gear: gear.as_str().to_owned(),
+            bytes: size as u64,
+            held_sec: round1(held_sec),
+            dur_sec: dur_sec.map(round2),
+            reason: reason.to_owned(),
+        };
+        self.tx_history.push(rec.clone());
+        if self.tx_history.len() > 200 {
+            let drain = self.tx_history.len() - 200;
+            self.tx_history.drain(..drain);
+        }
+        self.tx_event_seq += 1;
+        rec
+    }
+
+    fn build_tx_pending_locked(&self, now: Instant) -> Vec<TxQueueItem> {
+        let mut pending = Vec::new();
+        if let Some(active) = &self.active_tx_item {
+            pending.push(active.clone());
+        }
+        for d in &self.pending_dgrams_tx {
+            let held = d
+                .held_since
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+            let waiting = d.held_since.is_some();
+            let left = if waiting && self.tx_expire_sec > 0.0 {
+                Some(round1((self.tx_expire_sec - held).max(0.0)))
+            } else {
+                None
+            };
+            pending.push(TxQueueItem {
+                kind: format!("DGRAM/{}", port_name(d.frame.stream_id)),
+                seq: d.frame.seq,
+                gear: d.gear_id.as_str().to_owned(),
+                bytes: d.frame.payload.len() as u64,
+                state: if waiting { "waiting" } else { "queued" }.to_owned(),
+                reason: if waiting {
+                    if self.tx_hold { "TX Hold" } else { "channel busy" }
+                } else {
+                    ""
+                }
+                .to_owned(),
+                held_sec: round1(held),
+                expires_in_sec: left,
+            });
+        }
+        for b in &self.pending_beacons_tx {
+            let held = b
+                .held_since
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+            let waiting = b.held_since.is_some();
+            let left = if waiting && self.tx_expire_sec > 0.0 {
+                Some(round1((self.tx_expire_sec - held).max(0.0)))
+            } else {
+                None
+            };
+            pending.push(TxQueueItem {
+                kind: "BEACON".to_owned(),
+                seq: b.seq_num,
+                gear: if b.narrow_mode { "G0" } else { "G1" }.to_owned(),
+                bytes: 0,
+                state: if waiting { "waiting" } else { "queued" }.to_owned(),
+                reason: if waiting {
+                    if self.tx_hold { "TX Hold" } else { "channel busy" }
+                } else {
+                    ""
+                }
+                .to_owned(),
+                held_sec: round1(held),
+                expires_in_sec: left,
+            });
+        }
+        for c in &self.pending_control_tx {
+            let held = c
+                .held_since
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+            let waiting = c.held_since.is_some();
+            let left = if waiting && self.tx_expire_sec > 0.0 {
+                Some(round1((self.tx_expire_sec - held).max(0.0)))
+            } else {
+                None
+            };
+            pending.push(TxQueueItem {
+                kind: control_kind(&c.frame),
+                seq: c.frame.seq,
+                gear: c.gear_id.as_str().to_owned(),
+                bytes: c.frame.payload.len() as u64,
+                state: if waiting { "waiting" } else { "queued" }.to_owned(),
+                reason: if waiting {
+                    if self.tx_hold { "TX Hold" } else { "channel busy" }
+                } else {
+                    ""
+                }
+                .to_owned(),
+                held_sec: round1(held),
+                expires_in_sec: left,
+            });
+        }
+        pending
+    }
+}
+
+struct EngineCore {
+    backend: Arc<dyn L2RigBackend>,
+    phy: Mutex<HarqPhyModem>,
+    logger: Option<Arc<FieldTrialLogger>>,
+    tx_quality: TxQualityMonitor,
+    state: Mutex<EngineState>,
+    callbacks: Mutex<EngineCallbacks>,
+    running: AtomicBool,
+    stopping: AtomicBool,
+}
+
+/// Full Layer 2 half-duplex HF link engine binding `HarqPhyModem` + `L2RigBackend` + Upper-Layer API.
+pub struct OpenHFLinkEngine {
+    core: Arc<EngineCore>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    cal_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OpenHFLinkEngine {
+    pub fn new(
+        config: EngineConfig,
+        backend: Arc<dyn L2RigBackend>,
+        phy: Option<HarqPhyModem>,
+        logger: Option<Arc<FieldTrialLogger>>,
+    ) -> Result<Self, EngineError> {
+        let local_addr = CallsignAddress::parse(&config.callsign)?;
+        let id_tracker = StationIdTracker::new(&config.callsign, config.id_interval_sec)?;
+        let narrow_only = config.narrow_only;
+        let narrow_locked = config.narrow_locked.unwrap_or(narrow_only);
+        let unattended = config.unattended;
+        let ignore_busy = config.ignore_busy && !unattended;
+        let acm = AcmController::new(
+            config.initial_gear,
+            config.min_gear,
+            config.max_gear,
+            true,
+            narrow_only,
+            0.35,
+        );
+        let control_gear = if narrow_only && !config.control_gear.is_narrow() {
+            GearId::N1
+        } else {
+            config.control_gear
+        };
+        let mut rng = FastRng::from_entropy();
+        let next_seq = rng.gen_u16_nonzero();
+        let tx_expire_sec = normalize_tx_expire(config.tx_expire_sec);
+
+        let st = EngineState {
+            local_addr,
+            local_aliases: Vec::new(),
+            active_called_addr: None,
+            capabilities: config.capabilities,
+            peer_capabilities: Vec::new(),
+            narrow_only,
+            base_narrow_only: narrow_only,
+            session_forced_narrow: false,
+            narrow_locked,
+            unattended,
+            ignore_busy,
+            regulatory_blocks: 0,
+            last_interrogation_mono: None,
+            last_peer_rx_mono: None,
+            busy_tx_wait_since: None,
+            id_retry_after: None,
+            busy_ctx: None,
+
+            init_initial_gear: config.initial_gear,
+            init_min_gear: config.min_gear,
+            init_max_gear: config.max_gear,
+            init_control_gear: config.control_gear,
+            acm,
+            control_gear,
+
+            ack_timeout_sec: config.ack_timeout_sec,
+            max_harq_attempts: config.max_harq_attempts.max(1),
+            max_link_timeouts: config.max_link_timeouts.max(1),
+            id_tracker,
+            cw_id_enabled: config.cw_id_enabled,
+            cw_id_wpm: config.cw_id_wpm,
+            cw_id_tone_hz: config.cw_id_tone_hz,
+            cw_id_tx_count: 0,
+            session_had_tx: false,
+            pending_cw_id: None,
+
+            monitor_dgrams: config.monitor_dgrams,
+            auto_ack_anycast_dgrams: config.auto_ack_anycast_dgrams,
+            dgram_dedup_ttl_sec: config.dgram_dedup_ttl_sec,
+
+            link_state: LinkState::Idle,
+            peer_addr: None,
+            session_id: 0,
+            last_disconnect_reason: String::new(),
+            connect_originator: String::new(),
+            session_carrier_hz: USB_CARRIER_HZ as f64,
+            last_connect_seq: None,
+            accept_inbound_connects: true,
+            peer_supports_zstd: false,
+
+            rng,
+            next_seq,
+            next_item_id: 0,
+            beacon_seq: 0,
+            in_flight: None,
+            retry_subframes: Vec::new(),
+            busy_reply_sent: HashMap::new(),
+            last_disconnected_session: None,
+            stale_disc_reply_mono: None,
+            consecutive_link_timeouts: 0,
+            streams: BTreeMap::new(),
+            rx_delivered_seqs: VecDeque::new(),
+            pending_control_tx: Vec::new(),
+            pending_dgrams_tx: Vec::new(),
+            pending_beacons_tx: Vec::new(),
+
+            busy_hold_started: None,
+            busy_hold_logged: None,
+            busy_hold_items: Vec::new(),
+
+            tx_hold: false,
+            tx_expire_sec,
+            busy_sensitivity: "normal".to_owned(),
+            busy_threshold_offset_db: 0.0,
+            tx_history: Vec::new(),
+            tx_event_seq: 0,
+            active_tx_item: None,
+            calibrating_tx: false,
+            cal_mode: None,
+
+            recent_ack_req_dgrams: HashMap::new(),
+            rx_dgram_dedup: HashMap::new(),
+            heard: HashMap::new(),
+            beacon_cfg: BeaconConfig::default(),
+
+            last_rx_snr_db: None,
+            last_rx_evm_db: None,
+            last_rx_cfo_hz: 0.0,
+            last_hum_freq_hz: 0.0,
+            last_delay_spread_ms: 0.0,
+            last_doppler_coherence: 0.0,
+            frames_tx: 0,
+            frames_rx: 0,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 0,
+            bytes_rx_app: 0,
+            bytes_tx_wire: 0,
+        };
+
+        Ok(Self {
+            core: Arc::new(EngineCore {
+                backend,
+                phy: Mutex::new(phy.unwrap_or_default()),
+                logger,
+                tx_quality: TxQualityMonitor::new(),
+                state: Mutex::new(st),
+                callbacks: Mutex::new(EngineCallbacks::default()),
+                running: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+            }),
+            worker: Mutex::new(None),
+            cal_thread: Mutex::new(None),
+        })
+    }
+
+    pub fn set_callbacks(&self, cbs: EngineCallbacks) {
+        *self.core.callbacks.lock().unwrap() = cbs;
+    }
+
+    pub fn update_callbacks<F: FnOnce(&mut EngineCallbacks)>(&self, f: F) {
+        let mut g = self.core.callbacks.lock().unwrap();
+        f(&mut g);
+    }
+
+    pub fn set_accept_inbound_connects(&self, accept: bool) {
+        self.core.state.lock().unwrap().accept_inbound_connects = accept;
+    }
+
+    pub fn set_tx_expire_sec(&self, sec: f64) {
+        let val = if sec > 0.0 { Some(sec) } else { None };
+        let _ = self.set_tx_expire(val, "api");
+    }
+
+    /// Change the pending-TX auto-expire live (`None` / `<= 0` = never). Returns effective setting (`fix11`).
+    pub fn set_tx_expire(&self, seconds: Option<f64>, source: &str) -> Option<f64> {
+        let (old, new) = {
+            let mut st = self.core.state.lock().unwrap();
+            let old = st.expire_setting();
+            st.tx_expire_sec = normalize_tx_expire(seconds.unwrap_or(0.0));
+            let new = st.expire_setting();
+            (old, new)
+        };
+        if old != new {
+            let fmt_v = |v: Option<f64>| {
+                v.map(|x| format!("{x:.1} s"))
+                    .unwrap_or_else(|| "never".to_owned())
+            };
+            self.core.trace(&format!(
+                "[TX] Auto-expire pending TX: {} -> {}",
+                fmt_v(old),
+                fmt_v(new)
+            ));
+        }
+        if let Some(logger) = &self.core.logger {
+            let mut m = JsonMap::new();
+            m.insert("source".to_owned(), json!(source));
+            m.insert("old".to_owned(), json!(old));
+            m.insert("new".to_owned(), json!(new));
+            m.insert("changed".to_owned(), json!(old != new));
+            logger.log_event("tx_expire_changed", m);
+        }
+        if old != new {
+            self.core.emit_status();
+        }
+        new
+    }
+
+    /// Current live BUSY sensitivity preset and extra threshold offset (`fix11`).
+    pub fn busy_settings(&self) -> (String, f64) {
+        let st = self.core.state.lock().unwrap();
+        (
+            st.busy_sensitivity.clone(),
+            round2(st.busy_threshold_offset_db),
+        )
+    }
+
+    /// Change BUSY sensitivity preset (`"normal"` / `"low"`) and/or extra offset (`-6..=12 dB`) live (`fix11`).
+    pub fn set_busy_settings(
+        &self,
+        sensitivity: Option<&str>,
+        extra_offset_db: Option<f64>,
+        source: &str,
+    ) -> Result<(String, f64), String> {
+        let (old_preset, old_extra, new_preset, new_extra, settings, applied) = {
+            let mut st = self.core.state.lock().unwrap();
+            let preset = match sensitivity {
+                Some(s) => s.trim().to_ascii_lowercase(),
+                None => st.busy_sensitivity.clone(),
+            };
+            if busy_sensitivity_settings(&preset, 0.0).is_none() {
+                return Err(format!(
+                    "unknown BUSY sensitivity {preset:?} (use normal or low)"
+                ));
+            }
+            let extra = match extra_offset_db {
+                Some(v) => {
+                    if !v.is_finite() {
+                        return Err("extra_offset_db must be a finite number".to_owned());
+                    }
+                    v.clamp(-6.0, 12.0)
+                }
+                None => st.busy_threshold_offset_db,
+            };
+            let old_p = st.busy_sensitivity.clone();
+            let old_e = round2(st.busy_threshold_offset_db);
+            st.busy_sensitivity = preset.clone();
+            st.busy_threshold_offset_db = extra;
+            let new_e = round2(extra);
+            let settings = busy_sensitivity_settings(&preset, extra).unwrap();
+            // Inside the lock (fix11 review): concurrent calls reach the detector in the exact order
+            // they updated the engine, so reported settings always match the detector's.
+            let applied = self.core.backend.request_busy_sensitivity(
+                settings.offset_db,
+                settings.votes_needed,
+                settings.votes_window,
+            );
+            (old_p, old_e, preset, new_e, settings, applied)
+        };
+
+        let changed = old_preset != new_preset || (old_extra - new_extra).abs() > 1e-9;
+        if changed {
+            self.core.trace(&format!(
+                "[BUSY] Sensitivity {old_preset} {old_extra:+.1} dB -> {new_preset} {new_extra:+.1} dB \
+                 (thresholds {:+.1} dB, {}-of-{} hops)",
+                settings.offset_db, settings.votes_needed, settings.votes_window
+            ));
+        }
+        if let Some(logger) = &self.core.logger {
+            let mut m = JsonMap::new();
+            m.insert("source".to_owned(), json!(source));
+            m.insert(
+                "old".to_owned(),
+                json!({"busy_sensitivity": old_preset, "busy_threshold_offset_db": old_extra}),
+            );
+            m.insert(
+                "new".to_owned(),
+                json!({"busy_sensitivity": new_preset, "busy_threshold_offset_db": new_extra}),
+            );
+            m.insert("changed".to_owned(), json!(changed));
+            m.insert("applied_to_detector".to_owned(), json!(applied));
+            m.insert("offset_db".to_owned(), json!(round2(settings.offset_db)));
+            m.insert(
+                "votes".to_owned(),
+                json!(format!("{}-of-{}", settings.votes_needed, settings.votes_window)),
+            );
+            logger.log_event("busy_settings_changed", m);
+        }
+        if changed {
+            self.core.emit_status();
+        }
+        Ok((new_preset, new_extra))
+    }
+
+    /// Directly advance one iteration of the L2 event loop (useful for deterministic tests).
+    pub fn run_tick(&self, rx_timeout: Duration) {
+        self.core.run_tick(rx_timeout);
+    }
+
+    pub fn start(&self) {
+        if self.core.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.core.stopping.store(false, Ordering::SeqCst);
+        self.core.backend.clear_tx_stop();
+        let tx_hold = self.core.state.lock().unwrap().tx_hold;
+        self.core.backend.set_tx_inhibit(tx_hold);
+        let core = Arc::clone(&self.core);
+        let name = format!("ohf-l2-{}", core.state.lock().unwrap().local_addr.format_call());
+        let handle = thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                while core.running.load(Ordering::SeqCst) {
+                    core.run_tick(Duration::from_millis(50));
+                }
+            })
+            .expect("spawn ohf-l2 worker");
+        *self.worker.lock().unwrap() = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        self.core.stopping.store(true, Ordering::SeqCst);
+        self.core.running.store(false, Ordering::SeqCst);
+        self.core.backend.stop_tx();
+        self.core.clear_tx_queue_reason("modem stopped");
+        if let Some(h) = self.worker.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.cal_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn set_registered_callsigns(&self, callsigns: &[&str]) -> Vec<String> {
+        let mut parsed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in callsigns {
+            let tok = raw.trim().to_ascii_uppercase();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Ok(addr) = CallsignAddress::parse(&tok) {
+                if addr.broadcast {
+                    continue;
+                }
+                let key = (addr.callsign.clone(), addr.ssid);
+                if seen.insert(key) {
+                    parsed.push(addr);
+                }
+            }
+        }
+        if parsed.is_empty() {
+            return Vec::new();
+        }
+        let out: Vec<String> = {
+            let mut st = self.core.state.lock().unwrap();
+            st.local_addr = parsed[0].clone();
+            st.local_aliases = parsed[1..].to_vec();
+            st.id_tracker.address = st.local_addr.clone();
+            parsed.iter().map(CallsignAddress::format_call).collect()
+        };
+        self.core.emit_status();
+        out
+    }
+
+    pub fn connect(
+        &self,
+        peer_callsign: &str,
+        initial_gear: Option<GearId>,
+        carrier_hz: Option<f64>,
+    ) -> Result<(), EngineError> {
+        let peer_addr = CallsignAddress::parse(peer_callsign)?;
+        let old_peer = {
+            let mut st = self.core.state.lock().unwrap();
+            if let Some(cw) = &st.pending_cw_id {
+                if cw.reason == "disconnect" || cw.reason == "peer_disconnect" {
+                    st.pending_cw_id = None;
+                }
+            }
+            st.restore_base_narrow_mode_locked();
+            let keep_q = st.peer_addr.is_none();
+            let old_p = st.reset_session_state_locked(keep_q);
+            st.peer_addr = Some(peer_addr.clone());
+            st.active_called_addr = Some(st.local_addr.clone());
+            st.session_id = st.alloc_session_id();
+            st.last_disconnect_reason.clear();
+            st.connect_originator = "local".to_owned();
+            st.session_carrier_hz = carrier_hz.unwrap_or(USB_CARRIER_HZ as f64);
+            if (st.session_carrier_hz - USB_CARRIER_HZ as f64).abs() > 50.0 && !st.narrow_only {
+                st.session_forced_narrow = true;
+                st.narrow_only = true;
+                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                st.control_gear = GearId::N1;
+            }
+            st.link_state = LinkState::Connecting;
+            st.last_peer_rx_mono = Some(Instant::now());
+            if let Some(ig) = initial_gear {
+                let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
+                let max_g = st.acm.ladder()[st.acm.max_idx].gear_id;
+                st.acm = AcmController::new(ig, min_g, max_g, true, st.narrow_only, 0.35);
+            }
+            let seq = st.alloc_seq();
+            let comp_vals: Vec<CborValue> = supported_comp_names()
+                .into_iter()
+                .map(|s| CborValue::Text(s.to_owned()))
+                .collect();
+            let cap_vals: Vec<CborValue> = st
+                .capabilities
+                .iter()
+                .map(|s| CborValue::Text(s.clone()))
+                .collect();
+            let mut frame = L2Frame::new(FrameType::Connect, st.local_addr.clone(), peer_addr);
+            frame.seq = seq;
+            frame.session_id = st.session_id;
+            frame.flags = FrameFlags {
+                eot_id: true,
+                narrow: st.narrow_only,
+                ..Default::default()
+            }
+            .to_u8();
+            frame.meta = vec![
+                cbor_kv("gear", CborValue::Text(st.acm.current_gear().gear_id.as_str().to_owned())),
+                cbor_kv("proto", CborValue::Text("ohf2800-l2-v3.2".to_owned())),
+                cbor_kv("comp", CborValue::Array(comp_vals)),
+                cbor_kv("caps", CborValue::Array(cap_vals)),
+            ];
+            let ctrl_g = st.control_gear;
+            st.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
+            old_p
+        };
+        if let Some(old_cs) = old_peer {
+            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        self.core.emit_state();
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        let dial_hz = self.core.backend.cached_dial_freq_hz();
+        let mut st = self.core.state.lock().unwrap();
+        let Some(peer) = st.peer_addr.clone() else {
+            st.link_state = LinkState::Idle;
+            return;
+        };
+        st.link_state = LinkState::Disconnecting;
+        if st.session_id != 0 {
+            st.last_disconnected_session = Some((peer.format_call(), st.session_id, Instant::now()));
+        }
+        let seq = st.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::Disconnect, st.session_local_addr(), peer);
+        frame.seq = seq;
+        frame.session_id = st.session_id;
+        frame.flags = FrameFlags {
+            eot_id: true,
+            ..Default::default()
+        }
+        .to_u8();
+        frame.meta = vec![cbor_kv(
+            "id",
+            CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
+        )];
+        let ctrl_g = st.control_gear;
+        let c_hz = st.session_carrier_hz;
+        st.queue_control_tx_locked(frame, ctrl_g, c_hz, false, dial_hz);
+        st.in_flight = None;
+    }
+
+    pub fn abort(&self) {
+        if self.is_calibrating_tx() {
+            self.stop_calibrate_tx();
+        }
+        if self.core.backend.is_tx_active() {
+            self.core.backend.abort_tx();
+        }
+        let old_peer = {
+            let mut st = self.core.state.lock().unwrap();
+            st.pending_control_tx.clear();
+            st.pending_dgrams_tx.clear();
+            st.pending_beacons_tx.clear();
+            st.pending_cw_id = None;
+            let old_p = st.reset_session_state_locked(false);
+            st.last_disconnect_reason = "aborted".to_owned();
+            st.link_state = LinkState::Idle;
+            st.peer_addr = None;
+            st.active_called_addr = None;
+            st.connect_originator.clear();
+            st.session_carrier_hz = USB_CARRIER_HZ as f64;
+            st.restore_base_narrow_mode_locked();
+            st.tx_event_seq += 1;
+            old_p
+        };
+        if let Some(old_cs) = old_peer {
+            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        self.core
+            .trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE");
+        self.core.emit_state();
+    }
+
+    pub fn set_cw_id_enabled(&self, enabled: bool) -> bool {
+        let cur = {
+            let mut st = self.core.state.lock().unwrap();
+            st.cw_id_enabled = enabled;
+            if !st.cw_id_enabled {
+                if let Some(cw) = &st.pending_cw_id {
+                    if cw.reason != "manual" {
+                        st.pending_cw_id = None;
+                    }
+                }
+            }
+            st.cw_id_enabled
+        };
+        self.core.trace(&format!(
+            "[ID] Audio CW ID {}",
+            if cur { "enabled" } else { "disabled" }
+        ));
+        cur
+    }
+
+    pub fn send_cw_id_now(&self, text: &str) {
+        let mut st = self.core.state.lock().unwrap();
+        st.queue_cw_id_locked("manual", text, 0.0, 30.0);
+    }
+
+    pub fn send_station_id(&self, text: &str) {
+        let dial_hz = self.core.backend.cached_dial_freq_hz();
+        let mut st = self.core.state.lock().unwrap();
+        let dst = st
+            .peer_addr
+            .clone()
+            .unwrap_or_else(|| CallsignAddress::parse("CQ").unwrap());
+        let seq = st.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::IdFrame, st.local_addr.clone(), dst);
+        frame.seq = seq;
+        frame.session_id = if st.link_state == LinkState::Connected {
+            st.session_id
+        } else {
+            0
+        };
+        frame.flags = FrameFlags {
+            eot_id: true,
+            ..Default::default()
+        }
+        .to_u8();
+        let id_str = if text.is_empty() {
+            format!("DE {} OPEN-HF-2800", st.local_addr.format_call())
+        } else {
+            text.to_owned()
+        };
+        frame.meta = vec![cbor_kv("id", CborValue::Text(id_str))];
+        let ctrl_g = st.control_gear;
+        let c_hz = st.session_carrier_hz;
+        st.queue_control_tx_locked(frame, ctrl_g, c_hz, false, dial_hz);
+    }
+
+    pub fn set_narrow_only(&self, enabled: bool) -> bool {
+        let dial_hz = self.core.backend.get_dial_freq_hz();
+        let has_live_cat = self.core.backend.has_live_cat_freq();
+        let mut trace_msg: Option<&'static str> = None;
+        let ok = {
+            let mut st = self.core.state.lock().unwrap();
+            if !enabled {
+                if st.narrow_locked {
+                    st.regulatory_blocks += 1;
+                    trace_msg = Some("[REGULATORY] Wide mode refused: --narrow-only ceiling is locked (<=500 Hz).");
+                    false
+                } else if st.unattended
+                    && (!has_live_cat
+                        || dial_hz.is_none_or(|d| !in_acds_wide_subband(d, USB_CARRIER_HZ as f64, GearId::G1)))
+                {
+                    st.regulatory_blocks += 1;
+                    trace_msg = Some(
+                        "[REGULATORY] Wide mode refused in --unattended mode: live CAT frequency is unknown or outside § 97.221(b) ACDS wide subbands.",
+                    );
+                    false
+                } else {
+                    st.narrow_only = false;
+                    st.base_narrow_only = false;
+                    st.session_forced_narrow = false;
+                    st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
+                    st.control_gear = GearId::G1;
+                    true
+                }
+            } else {
+                st.narrow_only = true;
+                st.base_narrow_only = true;
+                st.session_forced_narrow = false;
+                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                st.control_gear = GearId::N1;
+                true
+            }
+        };
+        if let Some(m) = trace_msg {
+            self.core.trace(m);
+        }
+        ok
+    }
+
+    pub fn open_stream(
+        &self,
+        stream_id: u8,
+        name: &str,
+        compressible: bool,
+        urgent: bool,
+        resume_offset: u64,
+    ) {
+        let mut st = self.core.state.lock().unwrap();
+        st.open_stream_locked(stream_id, name, compressible, urgent, resume_offset);
+    }
+
+    pub fn send_stream_data(
+        &self,
+        stream_id: u8,
+        data: &[u8],
+        fin: bool,
+        urgent: Option<bool>,
+        compressible: Option<bool>,
+    ) -> Result<usize, EngineError> {
+        let dial_hz = self.core.backend.get_dial_freq_hz();
+        let has_live_cat = self.core.backend.has_live_cat_freq();
+        let mut reg_trace: Option<String> = None;
+        let res = {
+            let mut st = self.core.state.lock().unwrap();
+            let dec = evaluate_tx_policy(TxPolicyInput {
+                unattended: st.unattended,
+                narrow_locked: st.narrow_locked,
+                dial_hz,
+                has_live_cat,
+                gear: st.acm.current_gear().gear_id,
+                carrier_hz: USB_CARRIER_HZ as f64,
+                tx_kind: "data",
+                stream_id: Some(stream_id),
+                is_interrogation_reply: st.connect_originator == "remote",
+            });
+            if !dec.allowed && stream_id == StreamId::Voice as u8 {
+                st.regulatory_blocks += 1;
+                reg_trace = Some(format!("[REGULATORY] {}", dec.reason));
+                Err(EngineError::Regulatory(dec.reason))
+            } else {
+                if !st.streams.contains_key(&stream_id) {
+                    st.open_stream_locked(
+                        stream_id,
+                        "",
+                        compressible.unwrap_or(true),
+                        urgent.unwrap_or(false),
+                        0,
+                    );
+                } else {
+                    let unacked = st.stream_tx_unacked_bytes_locked(stream_id);
+                    let s = st.streams.get_mut(&stream_id).unwrap();
+                    if s.tx_closed && s.tx_buf.is_empty() && unacked == 0 {
+                        s.tx_offset = 0;
+                        s.tx_acked_offset = 0;
+                        s.tx_closed = false;
+                        s.tx_epoch ^= 1;
+                    }
+                }
+                let s = st.streams.get_mut(&stream_id).unwrap();
+                if let Some(u) = urgent {
+                    s.urgent = u;
+                }
+                if let Some(c) = compressible {
+                    s.compressible = c;
+                }
+                s.tx_buf.extend_from_slice(data);
+                if fin {
+                    s.tx_closed = true;
+                }
+                Ok(s.tx_buf.len())
+            }
+        };
+        if let Some(m) = reg_trace {
+            self.core.trace(&m);
+        }
+        res
+    }
+
+    pub fn request_stream_resume(&self, stream_id: u8, rx_offset: u64) {
+        let dial_hz = self.core.backend.cached_dial_freq_hz();
+        let mut st = self.core.state.lock().unwrap();
+        let Some(peer) = st.peer_addr.clone() else {
+            return;
+        };
+        st.open_stream_locked(stream_id, "", true, false, 0).rx_offset = rx_offset;
+        let seq = st.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::StreamResume, st.session_local_addr(), peer);
+        frame.seq = seq;
+        frame.stream_id = stream_id;
+        frame.session_id = st.session_id;
+        frame.meta = vec![cbor_kv("rx_offset", CborValue::Integer((rx_offset as i64).into()))];
+        let ctrl_g = st.control_gear;
+        let c_hz = st.session_carrier_hz;
+        st.queue_control_tx_locked(frame, ctrl_g, c_hz, true, dial_hz);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_datagram(
+        &self,
+        dst_callsign: &str,
+        payload: &[u8],
+        gear_id: Option<GearId>,
+        stream_id: u8,
+        seq: Option<u16>,
+        rv: u8,
+        ack_req: bool,
+        carrier_hz: Option<f64>,
+        backoff_ms: f64,
+    ) -> Result<u16, EngineError> {
+        let dial_hz = self.core.backend.get_dial_freq_hz();
+        let cached_dial = self.core.backend.cached_dial_freq_hz();
+        let has_live_cat = self.core.backend.has_live_cat_freq();
+        let dst = CallsignAddress::parse(dst_callsign)?;
+        let mut reg_trace: Option<String> = None;
+        let out = {
+            let mut st = self.core.state.lock().unwrap();
+            let g = gear_id.unwrap_or(st.control_gear);
+            let c_hz = match carrier_hz {
+                Some(hz) if g.is_narrow() => hz,
+                _ => USB_CARRIER_HZ as f64,
+            };
+            let dec = evaluate_tx_policy(TxPolicyInput {
+                unattended: st.unattended,
+                narrow_locked: st.narrow_locked,
+                dial_hz,
+                has_live_cat,
+                gear: g,
+                carrier_hz: c_hz,
+                tx_kind: "dgram",
+                stream_id: Some(stream_id),
+                is_interrogation_reply: false,
+            });
+            if !dec.allowed && (stream_id == StreamId::Voice as u8 || st.narrow_locked) {
+                st.regulatory_blocks += 1;
+                reg_trace = Some(format!("[REGULATORY] {}", dec.reason));
+                Err(EngineError::Regulatory(dec.reason))
+            } else {
+                let use_seq = seq.unwrap_or_else(|| st.alloc_seq());
+                let use_rv = rv.min(3);
+                let mut frame = L2Frame::new(FrameType::Dgram, st.local_addr.clone(), dst);
+                frame.seq = use_seq;
+                frame.stream_id = stream_id;
+                frame.flags = FrameFlags {
+                    eot_id: true,
+                    ack_req,
+                    rv: use_rv,
+                    ..Default::default()
+                }
+                .to_u8();
+                frame.payload = payload.to_vec();
+                let ready_at = Instant::now() + Duration::from_secs_f64(backoff_ms.max(0.0) / 1000.0);
+                let id = st.alloc_item_id();
+                let ctx_ignore = st.ignore_busy;
+                let ctx_narrow = st.narrow_only;
+                st.pending_dgrams_tx.push(PendingDatagram {
+                    id,
+                    frame,
+                    gear_id: g,
+                    rv: use_rv,
+                    carrier_hz: c_hz,
+                    ready_at,
+                    held_since: None,
+                    ctx_dial_hz: cached_dial,
+                    ctx_ignore_busy: ctx_ignore,
+                    ctx_narrow,
+                });
+                if ack_req {
+                    st.recent_ack_req_dgrams.insert(use_seq, (Instant::now(), g));
+                }
+                let kind = format!("DGRAM/{}", port_name(stream_id));
+                let rec = st.record_tx_item_locked("queued", &kind, use_seq, g, payload.len(), "", 0.0, None);
+                Ok((use_seq, rec, st.expire_setting()))
+            }
+        };
+        if let Some(m) = reg_trace {
+            self.core.trace(&m);
+        }
+        let (use_seq, rec, exp) = out?;
+        self.core.log_tx_item(&rec, exp);
+        Ok(use_seq)
+    }
+
+    pub fn cancel_pending_dgrams(&self) -> usize {
+        let now = Instant::now();
+        let removed: Vec<DroppedItem> = {
+            let mut st = self.core.state.lock().unwrap();
+            st.pending_dgrams_tx
+                .drain(..)
+                .map(DroppedItem::Datagram)
+                .collect()
+        };
+        let n = removed.len();
+        for item in removed {
+            self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
+        }
+        n
+    }
+
+    pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<&str>) -> usize {
+        let now = Instant::now();
+        let norm_kind = kind.map(|k| k.trim().to_ascii_uppercase());
+        let mut removed = Vec::new();
+        {
+            let mut st = self.core.state.lock().unwrap();
+            if let Some(target) = seq {
+                if norm_kind.as_deref().is_none_or(|k| k.starts_with("DGRAM")) {
+                    let mut keep = Vec::new();
+                    for d in st.pending_dgrams_tx.drain(..) {
+                        let d_kind = format!("DGRAM/{}", port_name(d.frame.stream_id)).to_ascii_uppercase();
+                        let kind_ok = norm_kind
+                            .as_deref()
+                            .is_none_or(|k| k == "DGRAM" || k == d_kind);
+                        if d.frame.seq == target && kind_ok && removed.is_empty() {
+                            removed.push(DroppedItem::Datagram(d));
+                        } else {
+                            keep.push(d);
+                        }
+                    }
+                    st.pending_dgrams_tx = keep;
+                }
+                if (norm_kind.is_none() && removed.is_empty())
+                    || norm_kind.as_deref() == Some("BEACON")
+                {
+                    let mut keep = Vec::new();
+                    for b in st.pending_beacons_tx.drain(..) {
+                        if b.seq_num == target && removed.is_empty() {
+                            removed.push(DroppedItem::Beacon(b));
+                        } else {
+                            keep.push(b);
+                        }
+                    }
+                    st.pending_beacons_tx = keep;
+                }
+                if (norm_kind.is_none() && removed.is_empty())
+                    || norm_kind
+                        .as_deref()
+                        .is_some_and(|k| k != "BEACON" && !k.starts_with("DGRAM"))
+                {
+                    let mut keep = Vec::new();
+                    for c in st.pending_control_tx.drain(..) {
+                        let c_kind = control_kind(&c.frame).to_ascii_uppercase();
+                        let kind_ok = norm_kind.as_deref().is_none_or(|k| k == c_kind);
+                        if c.frame.seq == target && kind_ok && removed.is_empty() {
+                            removed.push(DroppedItem::Control(c));
+                        } else {
+                            keep.push(c);
+                        }
+                    }
+                    st.pending_control_tx = keep;
+                }
+            } else {
+                removed.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
+                removed.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
+                removed.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
+            }
+        }
+        let n = removed.len();
+        for item in removed {
+            self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
+        }
+        if n > 0 {
+            self.core.emit_status();
+        }
+        n
+    }
+
+    pub fn clear_tx_queue(&self, reason: &str) -> usize {
+        self.core.clear_tx_queue_reason(reason)
+    }
+
+    pub fn set_monitor_dgrams(&self, enabled: bool) {
+        let changed = {
+            let mut st = self.core.state.lock().unwrap();
+            let ch = st.monitor_dgrams != enabled;
+            st.monitor_dgrams = enabled;
+            ch
+        };
+        if changed {
+            self.core.emit_status();
+        }
+    }
+
+    pub fn set_ignore_busy(&self, enabled: bool) -> bool {
+        let (ok, changed) = {
+            let mut st = self.core.state.lock().unwrap();
+            if enabled && st.unattended {
+                (false, false)
+            } else {
+                let ch = st.ignore_busy != enabled;
+                st.ignore_busy = enabled;
+                (true, ch)
+            }
+        };
+        if !ok {
+            self.core
+                .trace("[BUSY] Override refused: not available in --unattended mode.");
+            return false;
+        }
+        self.core.trace(&format!(
+            "[BUSY] Operator override {}{}",
+            if enabled {
+                "ON: listen before transmitting!"
+            } else {
+                "OFF"
+            },
+            if changed { "" } else { " (already set)" }
+        ));
+        if changed {
+            if let Some(logger) = &self.core.logger {
+                let mut m = JsonMap::new();
+                m.insert("enabled".to_owned(), json!(enabled));
+                logger.log_event("busy_override", m);
+            }
+            self.core.emit_status();
+        }
+        true
+    }
+
+    pub fn set_tx_hold(&self, enabled: bool) -> bool {
+        let changed = {
+            let mut st = self.core.state.lock().unwrap();
+            let ch = st.tx_hold != enabled;
+            st.tx_hold = enabled;
+            self.core.backend.set_tx_inhibit(enabled);
+            ch
+        };
+        if changed {
+            self.core.trace(&format!(
+                "[TX QUEUE] TX Hold {}",
+                if enabled {
+                    "ON: nothing will key; queued items stay pending"
+                } else {
+                    "OFF"
+                }
+            ));
+            if let Some(logger) = &self.core.logger {
+                let mut m = JsonMap::new();
+                m.insert("enabled".to_owned(), json!(enabled));
+                logger.log_event("tx_hold", m);
+            }
+            if enabled && self.core.backend.is_tx_active() {
+                self.core.backend.abort_tx();
+                self.core
+                    .trace("[TX QUEUE] TX Hold aborted the burst in progress and dropped PTT");
+            }
+        }
+        enabled
+    }
+
+    pub fn is_calibrating_tx(&self) -> bool {
+        self.core.state.lock().unwrap().calibrating_tx
+    }
+
+    pub fn set_dial_freq_hz(&self, freq_hz: f64) -> (bool, String, Option<f64>) {
+        if self.is_calibrating_tx() || self.core.backend.is_tx_active() {
+            return (
+                false,
+                "Cannot QSY while transmitting or calibrating TX".to_owned(),
+                self.core.backend.get_dial_freq_hz(),
+            );
+        }
+        let (ok, detail) = self.core.backend.set_dial_freq_hz(freq_hz);
+        let actual = self.core.backend.get_dial_freq_hz();
+        if ok {
+            self.core.check_busy_context();
+            self.core.service_tx_queue(Instant::now(), false);
+            let shown = actual.unwrap_or(freq_hz);
+            self.core
+                .trace(&format!("[QSY] Tuned to {:.4} MHz ({detail})", shown / 1e6));
+            if let Some(logger) = &self.core.logger {
+                let mut m = JsonMap::new();
+                m.insert("freq_hz".to_owned(), json!(round1(shown)));
+                m.insert("source".to_owned(), json!(detail));
+                logger.log_event("qsy", m);
+            }
+            return (true, detail, actual);
+        }
+        self.core.trace(&format!(
+            "[QSY] Refused/failed ({:.4} MHz): {detail}",
+            freq_hz / 1e6
+        ));
+        (false, detail, actual)
+    }
+
+    pub fn set_tx_gain(&self, gain: f64) -> f64 {
+        let applied = self.core.backend.set_tx_gain(gain);
+        self.core
+            .trace(&format!("[TX] Digital TX gain set to {applied:.2}"));
+        self.core.emit_status();
+        applied
+    }
+
+    pub fn start_calibrate_tx(
+        &self,
+        mode: &str,
+        duration_sec: Option<f64>,
+        gain: Option<f64>,
+    ) -> Result<JsonValue, String> {
+        let m = if mode.trim().is_empty() {
+            "burst_g4".to_owned()
+        } else {
+            mode.trim().to_ascii_lowercase()
+        };
+        if m != "burst_g4" && m != "tone" {
+            return Err(format!("Unsupported CALIBRATE_TX mode: {mode:?}"));
+        }
+        let (narrow_only, narrow_locked, callsign) = {
+            let st = self.core.state.lock().unwrap();
+            if st.unattended {
+                return Err("CALIBRATE_TX is disabled in --unattended mode".to_owned());
+            }
+            if st.tx_hold {
+                return Err("CALIBRATE_TX is blocked while TX Hold is enabled".to_owned());
+            }
+            if self.core.stopping.load(Ordering::SeqCst) {
+                return Err("Modem is stopping".to_owned());
+            }
+            if st.calibrating_tx || self.core.backend.is_tx_active() {
+                return Err("Transmitter is already active".to_owned());
+            }
+            (st.narrow_only, st.narrow_locked, st.local_addr.format_call())
+        };
+        let cal_gear = if narrow_only { GearId::N1 } else { GearId::G4 };
+        let dec = evaluate_tx_policy(TxPolicyInput {
+            unattended: false,
+            narrow_locked,
+            dial_hz: self.core.backend.get_dial_freq_hz(),
+            has_live_cat: self.core.backend.has_live_cat_freq(),
+            gear: cal_gear,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            tx_kind: "dgram",
+            stream_id: None,
+            is_interrogation_reply: false,
+        });
+        if !dec.allowed {
+            return Err(dec.reason);
+        }
+        if let Some(g) = gain {
+            self.core.backend.set_tx_gain(g);
+        }
+        let wd_sec = self.core.backend.get_tx_timeout_sec();
+        let req_dur = duration_sec.unwrap_or_else(|| wd_sec.min(15.0));
+        let max_sec = req_dur.min(wd_sec).max(1.0);
+        let (loop_audio, cal_gear) = {
+            let phy = self.core.phy.lock().unwrap();
+            build_calibration_waveform(&m, &callsign, narrow_only, Some(&phy))
+                .map_err(|e| e.to_string())?
+        };
+        {
+            let mut st = self.core.state.lock().unwrap();
+            if self.core.stopping.load(Ordering::SeqCst)
+                || st.tx_hold
+                || st.calibrating_tx
+                || self.core.backend.is_tx_active()
+            {
+                return Err("Transmitter is already active".to_owned());
+            }
+            st.calibrating_tx = true;
+            st.cal_mode = Some(m.clone());
+        }
+
+        let core = Arc::clone(&self.core);
+        let m_worker = m.clone();
+        let handle = thread::Builder::new()
+            .name("ohf-calibrate-tx".to_owned())
+            .spawn(move || {
+                core.trace(&format!(
+                    "[CALIBRATE] Live TX started (mode={}, gear={}, max={:.1}s, tx_gain={:.2})",
+                    m_worker,
+                    cal_gear.as_str(),
+                    max_sec,
+                    core.backend.get_tx_gain()
+                ));
+                core.emit_ptt(true);
+                core.emit_status();
+                let res = core.backend.transmit_continuous(&loop_audio, max_sec);
+                {
+                    let mut st = core.state.lock().unwrap();
+                    st.calibrating_tx = false;
+                    st.cal_mode = None;
+                    if res.keyed {
+                        st.id_tracker.record_tx(Instant::now(), false);
+                    }
+                }
+                core.emit_ptt(false);
+                core.trace(&format!(
+                    "[CALIBRATE] Live TX stopped (mode={}, elapsed={:.2}s, timed_out={})",
+                    m_worker, res.elapsed_sec, res.timed_out
+                ));
+                core.emit_status();
+            })
+            .map_err(|e| e.to_string())?;
+        *self.cal_thread.lock().unwrap() = Some(handle);
+
+        Ok(json!({
+            "mode": m,
+            "gear": cal_gear.as_str(),
+            "duration_sec": round2(max_sec),
+            "max_sec": round2(max_sec),
+            "tx_gain": round3(self.core.backend.get_tx_gain()),
+        }))
+    }
+
+    pub fn stop_calibrate_tx(&self) {
+        self.core.backend.abort_tx();
+        if let Some(h) = self.cal_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn configure_beacon(
+        &self,
+        grid: &str,
+        pwr_dbm: u8,
+        interval_sec: f64,
+        caps: u8,
+        narrow_mode: bool,
+        carrier_hz: f64,
+    ) -> BeaconConfig {
+        let mut st = self.core.state.lock().unwrap();
+        let iv = interval_sec.max(0.0);
+        let next_tx_mono = if iv > 0.0 {
+            let jitter = st.rng.gen_uniform(0.9, 1.1);
+            Some(Instant::now() + Duration::from_secs_f64(iv * jitter))
+        } else {
+            None
+        };
+        st.beacon_cfg = BeaconConfig {
+            enabled: iv > 0.0,
+            grid: grid.trim().to_owned(),
+            pwr_dbm: pwr_dbm.min(63),
+            caps,
+            interval_sec: iv,
+            narrow_mode,
+            carrier_hz,
+            next_tx_mono,
+        };
+        st.beacon_cfg.clone()
+    }
+
+    pub fn send_beacon_now(
+        &self,
+        grid: Option<&str>,
+        pwr_dbm: Option<u8>,
+        caps: Option<u8>,
+        narrow_mode: Option<bool>,
+        carrier_hz: Option<f64>,
+    ) -> u16 {
+        let dial_hz = self.core.backend.cached_dial_freq_hz();
+        let (bseq, rec, exp) = {
+            let mut st = self.core.state.lock().unwrap();
+            st.beacon_seq = (st.beacon_seq + 1) & 0xFF;
+            let bseq = st.beacon_seq;
+            let use_narrow = narrow_mode.unwrap_or(st.beacon_cfg.narrow_mode);
+            let b_grid = grid
+                .map(|g| g.trim().to_owned())
+                .unwrap_or_else(|| st.beacon_cfg.grid.clone());
+            let b_pwr = pwr_dbm.unwrap_or(st.beacon_cfg.pwr_dbm).min(63);
+            let b_caps = caps.unwrap_or(st.beacon_cfg.caps);
+            let b_hz = carrier_hz.unwrap_or(st.beacon_cfg.carrier_hz);
+            let id = st.alloc_item_id();
+            let ctx_ignore = st.ignore_busy;
+            let ctx_narrow = st.narrow_only;
+            st.pending_beacons_tx.push(PendingBeacon {
+                id,
+                grid: b_grid,
+                pwr_dbm: b_pwr,
+                caps: b_caps,
+                seq_num: bseq,
+                narrow_mode: use_narrow,
+                carrier_hz: b_hz,
+                held_since: None,
+                ctx_dial_hz: dial_hz,
+                ctx_ignore_busy: ctx_ignore,
+                ctx_narrow,
+            });
+            let gear = if use_narrow { GearId::G0 } else { GearId::G1 };
+            let rec = st.record_tx_item_locked("queued", "BEACON", bseq, gear, 0, "", 0.0, None);
+            (bseq, rec, st.expire_setting())
+        };
+        self.core.log_tx_item(&rec, exp);
+        bseq
+    }
+
+    pub fn get_heard(&self, max_age_sec: Option<f64>) -> Vec<JsonValue> {
+        let now = Instant::now();
+        let mut items: Vec<HeardStation> = self
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .heard
+            .values()
+            .cloned()
+            .collect();
+        if let Some(max_age) = max_age_sec {
+            items.retain(|h| now.saturating_duration_since(h.last_seen_mono).as_secs_f64() <= max_age);
+        }
+        items.sort_by_key(|a| std::cmp::Reverse(a.last_seen_mono));
+        items.iter().map(|h| h.to_json_value(now)).collect()
+    }
+
+    pub fn stream_tx_unacked_bytes(&self, stream_id: u8) -> u64 {
+        self.core
+            .state
+            .lock()
+            .unwrap()
+            .stream_tx_unacked_bytes_locked(stream_id)
+    }
+
+    pub fn is_tx_held(&self) -> bool {
+        self.core.is_tx_held()
+    }
+
+    pub fn is_tx_idle(&self) -> bool {
+        let st = self.core.state.lock().unwrap();
+        st.in_flight.is_none()
+            && st.retry_subframes.is_empty()
+            && st.pending_control_tx.is_empty()
+            && st.pending_dgrams_tx.is_empty()
+            && st.pending_beacons_tx.is_empty()
+            && st.streams.values().all(|s| s.tx_buf.is_empty())
+    }
+
+    pub fn get_status(&self) -> LinkStatus {
+        self.core.get_status()
+    }
+
+    /// Force the § 97.119 periodic ID timer to look overdue (for tests).
+    pub fn force_periodic_id_due(&self) {
+        let mut st = self.core.state.lock().unwrap();
+        st.id_tracker.tx_since_last_id = true;
+        st.id_tracker.last_id_monotonic =
+            Some(Instant::now() - Duration::from_secs_f64(st.id_tracker.max_interval_sec + 10.0));
+    }
+
+    /// Test helper: expose current link state.
+    pub fn link_state(&self) -> LinkState {
+        self.core.state.lock().unwrap().link_state
+    }
+
+    /// Test helper: expose current ACM TX gear.
+    pub fn current_tx_gear(&self) -> GearId {
+        self.core.state.lock().unwrap().acm.current_gear().gear_id
+    }
+}
+
+impl Drop for OpenHFLinkEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EngineCore implementation (protocol state machine & event loop)
+// ---------------------------------------------------------------------------
+
+impl EngineCore {
+    fn is_tx_held(&self) -> bool {
+        let ignore = self.state.lock().unwrap().ignore_busy;
+        if ignore {
+            self.backend.is_burst_active()
+        } else {
+            self.backend.is_rx_active()
+        }
+    }
+
+    fn trace(&self, msg: &str) {
+        let cb = self.callbacks.lock().unwrap().on_trace.clone();
+        if let Some(f) = cb {
+            f(msg.to_owned());
+        }
+    }
+
+    fn emit_ptt(&self, keyed: bool) {
+        let cb = self.callbacks.lock().unwrap().on_ptt_change.clone();
+        if let Some(f) = cb {
+            f(keyed);
+        }
+    }
+
+    fn emit_status(&self) {
+        let cb = self.callbacks.lock().unwrap().on_status_update.clone();
+        if let Some(f) = cb {
+            f(self.get_status());
+        }
+    }
+
+    fn emit_state(&self) {
+        let (state_s, peer_s) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.link_state.as_str(),
+                st.peer_addr.as_ref().map(CallsignAddress::format_call),
+            )
+        };
+        let cb = self.callbacks.lock().unwrap().on_state_change.clone();
+        if let Some(f) = cb {
+            f(state_s, peer_s.as_deref());
+        }
+        self.emit_status();
+    }
+
+    fn log_tx_item(&self, rec: &TxHistoryItem, expire_sec: Option<f64>) {
+        if let Some(logger) = &self.logger {
+            let mut m = JsonMap::new();
+            m.insert("utc".to_owned(), json!(rec.utc));
+            m.insert("state".to_owned(), json!(rec.state));
+            m.insert("item_kind".to_owned(), json!(rec.kind));
+            m.insert("seq".to_owned(), json!(rec.seq));
+            m.insert("gear".to_owned(), json!(rec.gear));
+            m.insert("bytes".to_owned(), json!(rec.bytes));
+            m.insert("held_sec".to_owned(), json!(rec.held_sec));
+            m.insert("dur_sec".to_owned(), json!(rec.dur_sec));
+            m.insert("reason".to_owned(), json!(rec.reason));
+            m.insert("expire_sec".to_owned(), json!(expire_sec));
+            logger.log_event("tx_item", m);
+        }
+    }
+
+    fn get_status(&self) -> LinkStatus {
+        let now = Instant::now();
+        let dial_hz = self.backend.get_dial_freq_hz();
+        let cat = self.backend.cat_status();
+        let rx_health = self.backend.rx_health();
+        let channel_busy = self.backend.is_channel_busy();
+        let narrow_slots_hz = self.backend.get_narrow_slots_hz();
+        let tx_gain = round3(self.backend.get_tx_gain()) as f32;
+        let tx_check = self.tx_quality.status();
+
+        let st = self.state.lock().unwrap();
+        let tx_q_bytes: u64 = st.streams.values().map(|s| s.tx_buf.len() as u64).sum::<u64>()
+            + st.retry_subframes.iter().map(|sf| sf.raw_data.len() as u64).sum::<u64>();
+        let g = st.acm.current_gear();
+
+        let (tx_waiting_busy, tx_waiting_desc, tx_waiting_sec) = match st.busy_hold_started {
+            None => (false, None, None),
+            Some(started) => {
+                let queued = st.queued_tx_items_locked();
+                let desc = if queued.is_empty() {
+                    None
+                } else if queued.len() > 3 {
+                    Some(format!("{}; +{} more", queued[..3].join("; "), queued.len() - 3))
+                } else {
+                    Some(queued.join("; "))
+                };
+                (
+                    true,
+                    desc,
+                    Some(round1(now.saturating_duration_since(started).as_secs_f64())),
+                )
+            }
+        };
+
+        let tx_pending = st.build_tx_pending_locked(now);
+        let hist_start = st.tx_history.len().saturating_sub(50);
+        let tx_history = st.tx_history[hist_start..].to_vec();
+
+        let stream_tx_acked: BTreeMap<String, u64> = st
+            .streams
+            .iter()
+            .map(|(sid, s)| (sid.to_string(), s.tx_acked_offset))
+            .collect();
+        let stream_tx_queued: BTreeMap<String, u64> = st
+            .streams
+            .iter()
+            .map(|(sid, s)| (sid.to_string(), s.tx_buf.len() as u64))
+            .collect();
+        let stream_tx_unacked: BTreeMap<String, u64> = st
+            .streams
+            .keys()
+            .map(|&sid| (sid.to_string(), st.stream_tx_unacked_bytes_locked(sid)))
+            .collect();
+
+        LinkStatus {
+            callsign: st.local_addr.format_call(),
+            state: st.link_state.as_str().to_owned(),
+            peer: st.peer_addr.as_ref().map(CallsignAddress::format_call),
+            session_id: st.session_id,
+            last_disconnect_reason: if st.last_disconnect_reason.is_empty() {
+                None
+            } else {
+                Some(st.last_disconnect_reason.clone())
+            },
+            tx_gear: g.gear_id.as_str().to_owned(),
+            tx_bps: g.net_bps,
+            narrow_only: st.narrow_only,
+            narrow_locked: st.narrow_locked,
+            unattended: st.unattended,
+            regulatory_blocks: st.regulatory_blocks,
+            channel_busy,
+            ignore_busy: st.ignore_busy,
+            session_carrier_hz: round1(st.session_carrier_hz) as f32,
+            narrow_slots_hz,
+            monitor_dgrams: st.monitor_dgrams,
+            dial_freq_hz: dial_hz.map(round1),
+            cat_live: cat.cat_live,
+            cat_rig_model: cat.cat_rig_model,
+            cat_rig_name: cat.cat_rig_name,
+            tx_waiting_busy,
+            tx_waiting_desc,
+            tx_waiting_sec,
+            tx_hold: st.tx_hold,
+            tx_expire_sec: st.expire_setting(),
+            busy_sensitivity: Some(st.busy_sensitivity.clone()),
+            busy_threshold_offset_db: Some(round2(st.busy_threshold_offset_db)),
+            tx_pending,
+            tx_history,
+            rx_snr_db: st.last_rx_snr_db.map(|v| round2(v) as f32),
+            rx_evm_db: st.last_rx_evm_db.map(|v| round2(v) as f32),
+            tx_check,
+            rx_cfo_hz: round2(st.last_rx_cfo_hz) as f32,
+            hum_freq_hz: round2(st.last_hum_freq_hz) as f32,
+            delay_spread_ms: round3(st.last_delay_spread_ms) as f32,
+            doppler_coherence: round3(st.last_doppler_coherence) as f32,
+            tx_queue_bytes: tx_q_bytes,
+            pending_dgrams: st.pending_dgrams_tx.len() as u64,
+            pending_beacons: st.pending_beacons_tx.len() as u64,
+            heard_count: st.heard.len() as u64,
+            in_flight_seq: st.in_flight.as_ref().map(|inf| inf.seq),
+            in_flight_rv: st.in_flight.as_ref().map(|inf| inf.rv),
+            frames_tx: st.frames_tx,
+            frames_rx: st.frames_rx,
+            harq_repairs_tx: st.harq_repairs_tx,
+            harq_repairs_rx: st.harq_repairs_rx,
+            bytes_tx_app: st.bytes_tx_app,
+            bytes_rx_app: st.bytes_rx_app,
+            bytes_tx_wire: st.bytes_tx_wire,
+            stream_tx_acked,
+            stream_tx_queued,
+            stream_tx_unacked,
+            capabilities: st.capabilities.clone(),
+            peer_capabilities: st.peer_capabilities.clone(),
+            beacon_enabled: st.beacon_cfg.enabled,
+            beacon_grid: st.beacon_cfg.grid.clone(),
+            beacon_interval_sec: st.beacon_cfg.interval_sec,
+            id_count: st.id_tracker.id_count,
+            id_due_in_sec: round1(st.id_tracker.seconds_until_id_due(now)),
+            cw_id_enabled: st.cw_id_enabled,
+            cw_id_tx_count: st.cw_id_tx_count,
+            calibrating_tx: st.calibrating_tx,
+            tx_gain: Some(tx_gain),
+            rx_audio_drops: rx_health.rx_audio_drops,
+            rx_queue_depth: rx_health.rx_queue_depth,
+            rx_scans_shed: rx_health.rx_scans_shed,
+            rx_scans_shed_recent: rx_health.rx_scans_shed_recent,
+        }
+    }
+
+    fn check_busy_context(&self) {
+        struct DialChangedLog {
+            old_freq_hz: Option<f64>,
+            new_freq_hz: Option<f64>,
+            old_band: Option<String>,
+            new_band: Option<String>,
+            reason: &'static str,
+        }
+        struct ContextAction {
+            initial_band: Option<String>,
+            reset_band: Option<Option<String>>,
+            trace_msg: Option<String>,
+            dial_log: Option<DialChangedLog>,
+        }
+        let dial = self.backend.cached_dial_freq_hz();
+        let action = {
+            let mut st = self.state.lock().unwrap();
+            let narrow = st.narrow_only;
+            let Some((mut p_dial, p_narrow)) = st.busy_ctx else {
+                st.busy_ctx = Some((dial, narrow));
+                let init_band = busy_band_key(dial, narrow);
+                drop(st);
+                if let Some(key) = init_band {
+                    self.backend.request_busy_band_context(&key, true);
+                }
+                return;
+            };
+            let mut initial_band = None;
+            if p_dial.is_none() && dial.is_some() {
+                p_dial = dial;
+                st.busy_ctx = Some((dial, p_narrow));
+                initial_band = busy_band_key(dial, p_narrow);
+            }
+            let moved = match (dial, p_dial) {
+                (Some(d), Some(pd)) => (d - pd).abs() >= BUSY_RELEARN_QSY_HZ,
+                _ => false,
+            };
+            if moved || narrow != p_narrow {
+                let new_dial = dial.or(p_dial);
+                st.busy_ctx = Some((new_dial, narrow));
+                let old_band = busy_band_key(p_dial, p_narrow);
+                let new_band = busy_band_key(new_dial, narrow);
+                let why = if moved {
+                    format!(
+                        "QSY {:.4} -> {:.4} MHz",
+                        p_dial.unwrap_or(0.0) / 1e6,
+                        dial.unwrap_or(0.0) / 1e6
+                    )
+                } else {
+                    "mode changed (wide/narrow)".to_owned()
+                };
+                ContextAction {
+                    initial_band,
+                    reset_band: Some(new_band.clone()),
+                    trace_msg: Some(format!(
+                        "[BUSY] {why}: relearning the noise baseline (or restoring this band's)"
+                    )),
+                    dial_log: Some(DialChangedLog {
+                        old_freq_hz: p_dial.map(round1),
+                        new_freq_hz: new_dial.map(round1),
+                        old_band,
+                        new_band,
+                        reason: if moved { "qsy" } else { "mode" },
+                    }),
+                }
+            } else {
+                ContextAction {
+                    initial_band,
+                    reset_band: None,
+                    trace_msg: None,
+                    dial_log: None,
+                }
+            }
+        };
+
+        if let Some(key) = action.initial_band {
+            self.backend.request_busy_band_context(&key, true);
+        }
+        if let Some(band_opt) = action.reset_band {
+            self.backend.reset_busy_baseline(band_opt.as_deref());
+        }
+        if let Some(msg) = action.trace_msg {
+            self.trace(&msg);
+        }
+        if let Some(dlog) = action.dial_log {
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("old_freq_hz".to_owned(), json!(dlog.old_freq_hz));
+                m.insert("new_freq_hz".to_owned(), json!(dlog.new_freq_hz));
+                m.insert("old_band".to_owned(), json!(dlog.old_band));
+                m.insert("new_band".to_owned(), json!(dlog.new_band));
+                m.insert("reason".to_owned(), json!(dlog.reason));
+                logger.log_event("dial_changed", m);
+            }
+        }
+    }
+
+    fn track_busy_hold(&self, now: Instant, held: bool) {
+        struct BusyLogAction {
+            what: String,
+            held_sec: f64,
+            items: Vec<String>,
+            ignore_busy: bool,
+            expire_sec: Option<f64>,
+        }
+        let log_action: Option<BusyLogAction> = {
+            let mut st = self.state.lock().unwrap();
+            let queued = if held || st.busy_hold_started.is_some() {
+                st.queued_tx_items_locked()
+            } else {
+                Vec::new()
+            };
+            let holding = held && !queued.is_empty();
+            if holding && st.busy_hold_started.is_none() {
+                st.busy_hold_started = Some(now);
+                st.busy_hold_logged = Some(now);
+                st.busy_hold_items = queued.clone();
+                Some(BusyLogAction {
+                    what: "TX held by BUSY".to_owned(),
+                    held_sec: 0.0,
+                    items: queued,
+                    ignore_busy: st.ignore_busy,
+                    expire_sec: st.expire_setting(),
+                })
+            } else if holding
+                && st
+                    .busy_hold_logged
+                    .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() >= 5.0)
+            {
+                st.busy_hold_logged = Some(now);
+                st.busy_hold_items = queued.clone();
+                let held_sec = st
+                    .busy_hold_started
+                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                Some(BusyLogAction {
+                    what: "TX still held by BUSY".to_owned(),
+                    held_sec,
+                    items: queued,
+                    ignore_busy: st.ignore_busy,
+                    expire_sec: st.expire_setting(),
+                })
+            } else if !holding && st.busy_hold_started.is_some() {
+                let held_sec = st
+                    .busy_hold_started
+                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                let reason = if held {
+                    "nothing queued any more"
+                } else if st.ignore_busy {
+                    "released by operator override"
+                } else {
+                    "channel clear"
+                };
+                let items = std::mem::take(&mut st.busy_hold_items);
+                st.busy_hold_started = None;
+                st.busy_hold_logged = None;
+                Some(BusyLogAction {
+                    what: format!("TX hold ended ({reason})"),
+                    held_sec,
+                    items,
+                    ignore_busy: st.ignore_busy,
+                    expire_sec: st.expire_setting(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(BusyLogAction {
+            what,
+            held_sec,
+            items,
+            ignore_busy,
+            expire_sec,
+        }) = log_action
+        {
+            let levels = self.backend.busy_levels();
+            let desc = if items.len() > 4 {
+                format!("{}; +{} more", items[..4].join("; "), items.len() - 4)
+            } else {
+                items.join("; ")
+            };
+            let ov = if ignore_busy { "on" } else { "off" };
+            self.trace(&format!(
+                "[BUSY] {what}: {desc} — held {held_sec:.1}s, override {ov}{}",
+                levels.format_suffix()
+            ));
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("what".to_owned(), json!(what));
+                m.insert("queued".to_owned(), json!(items));
+                m.insert("held_sec".to_owned(), json!(round2(held_sec)));
+                m.insert("ignore_busy".to_owned(), json!(ignore_busy));
+                m.insert("expire_sec".to_owned(), json!(expire_sec));
+                for (k, v) in levels.fields {
+                    m.insert(k, v);
+                }
+                logger.log_event("tx_busy_hold", m);
+            }
+        }
+    }
+
+    fn drop_pending_item(&self, item: DroppedItem, state: &str, reason: &str, now: Instant) {
+        let (kind, seq, gear, size, held, emit_state, old_peer) = match item {
+            DroppedItem::Datagram(d) => {
+                let held = d
+                    .held_since
+                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                (
+                    format!("DGRAM/{}", port_name(d.frame.stream_id)),
+                    d.frame.seq,
+                    d.gear_id,
+                    d.frame.payload.len(),
+                    held,
+                    false,
+                    None,
+                )
+            }
+            DroppedItem::Beacon(b) => {
+                let held = b
+                    .held_since
+                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                (
+                    "BEACON".to_owned(),
+                    b.seq_num,
+                    if b.narrow_mode { GearId::G0 } else { GearId::G1 },
+                    0,
+                    held,
+                    false,
+                    None,
+                )
+            }
+            DroppedItem::Control(c) => {
+                let held = c
+                    .held_since
+                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                let mut emit_s = false;
+                let mut old_p = None;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if c.frame.ftype == FrameType::IdFrame {
+                        let retry_at = now + Duration::from_secs_f64(ID_DROP_RETRY_SEC);
+                        st.id_retry_after = Some(st.id_retry_after.map_or(retry_at, |p| p.max(retry_at)));
+                    } else if c.frame.ftype == FrameType::Disconnect
+                        && st.link_state == LinkState::Disconnecting
+                    {
+                        old_p = st.reset_session_state_locked(false);
+                        st.link_state = LinkState::Idle;
+                        st.peer_addr = None;
+                        st.connect_originator.clear();
+                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                        st.restore_base_narrow_mode_locked();
+                        emit_s = true;
+                    }
+                }
+                (
+                    control_kind(&c.frame),
+                    c.frame.seq,
+                    c.gear_id,
+                    c.frame.payload.len(),
+                    held,
+                    emit_s,
+                    old_p,
+                )
+            }
+        };
+        if let Some(old_cs) = old_peer {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if emit_state {
+            self.emit_state();
+        }
+        self.trace(&format!(
+            "[TX QUEUE] {}: {kind} seq={seq} — {reason}",
+            state.to_ascii_uppercase()
+        ));
+        let (rec, exp) = {
+            let mut st = self.state.lock().unwrap();
+            let rec = st.record_tx_item_locked(state, &kind, seq, gear, size, reason, held, None);
+            (rec, st.expire_setting())
+        };
+        self.log_tx_item(&rec, exp);
+    }
+
+    fn clear_tx_queue_reason(&self, reason: &str) -> usize {
+        let now = Instant::now();
+        let removed: Vec<DroppedItem> = {
+            let mut st = self.state.lock().unwrap();
+            let mut r = Vec::new();
+            r.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
+            r.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
+            r.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
+            st.active_tx_item = None;
+            r
+        };
+        let n = removed.len();
+        for item in removed {
+            self.drop_pending_item(item, "canceled", reason, now);
+        }
+        n
+    }
+
+    fn service_tx_queue(&self, now: Instant, busy_held: bool) {
+        let dial = self.backend.cached_dial_freq_hz();
+        let mut drops: Vec<(DroppedItem, &'static str, String)> = Vec::new();
+        let mut wait_logs: Vec<(TxHistoryItem, Option<f64>)> = Vec::new();
+
+        {
+            let mut st = self.state.lock().unwrap();
+            let tx_hold = st.tx_hold;
+            let blocked = busy_held || tx_hold;
+            let cur_ignore = st.ignore_busy;
+            let cur_narrow = st.narrow_only;
+            let timeout = st.tx_expire_sec;
+            let exp_set = st.expire_setting();
+
+            // 1. Datagrams
+            let mut keep_d = Vec::new();
+            let dgrams = std::mem::take(&mut st.pending_dgrams_tx);
+            for mut item in dgrams {
+                if item.ctx_dial_hz.is_none() && dial.is_some() && item.held_since.is_none() {
+                    item.ctx_dial_hz = dial;
+                }
+                if cur_ignore && !item.ctx_ignore_busy {
+                    item.ctx_ignore_busy = true;
+                }
+                if blocked && item.held_since.is_none() {
+                    item.held_since = Some(now);
+                    if item.ctx_dial_hz.is_none() {
+                        item.ctx_dial_hz = dial;
+                    }
+                    item.ctx_ignore_busy = item.ctx_ignore_busy || cur_ignore;
+                    item.ctx_narrow = cur_narrow;
+                    let wait_reason = if tx_hold { "TX Hold" } else { "channel busy" };
+                    let kind = format!("DGRAM/{}", port_name(item.frame.stream_id));
+                    let rec = st.record_tx_item_locked(
+                        "waiting",
+                        &kind,
+                        item.frame.seq,
+                        item.gear_id,
+                        item.frame.payload.len(),
+                        wait_reason,
+                        0.0,
+                        None,
+                    );
+                    wait_logs.push((rec, exp_set));
+                }
+                if let Some((drop_st, reason)) = check_drop_condition(
+                    now,
+                    item.held_since,
+                    item.ctx_dial_hz,
+                    dial,
+                    item.ctx_narrow,
+                    cur_narrow,
+                    item.ctx_ignore_busy,
+                    cur_ignore,
+                    timeout,
+                    tx_hold,
+                    false,
+                ) {
+                    drops.push((DroppedItem::Datagram(item), drop_st, reason));
+                } else {
+                    keep_d.push(item);
+                }
+            }
+            st.pending_dgrams_tx = keep_d;
+
+            // 2. Beacons
+            let mut keep_b = Vec::new();
+            let beacons = std::mem::take(&mut st.pending_beacons_tx);
+            for mut item in beacons {
+                if item.ctx_dial_hz.is_none() && dial.is_some() && item.held_since.is_none() {
+                    item.ctx_dial_hz = dial;
+                }
+                if cur_ignore && !item.ctx_ignore_busy {
+                    item.ctx_ignore_busy = true;
+                }
+                if blocked && item.held_since.is_none() {
+                    item.held_since = Some(now);
+                    if item.ctx_dial_hz.is_none() {
+                        item.ctx_dial_hz = dial;
+                    }
+                    item.ctx_ignore_busy = item.ctx_ignore_busy || cur_ignore;
+                    item.ctx_narrow = cur_narrow;
+                    let wait_reason = if tx_hold { "TX Hold" } else { "channel busy" };
+                    let gear = if item.narrow_mode { GearId::G0 } else { GearId::G1 };
+                    let rec = st.record_tx_item_locked(
+                        "waiting",
+                        "BEACON",
+                        item.seq_num,
+                        gear,
+                        0,
+                        wait_reason,
+                        0.0,
+                        None,
+                    );
+                    wait_logs.push((rec, exp_set));
+                }
+                if let Some((drop_st, reason)) = check_drop_condition(
+                    now,
+                    item.held_since,
+                    item.ctx_dial_hz,
+                    dial,
+                    item.ctx_narrow,
+                    cur_narrow,
+                    item.ctx_ignore_busy,
+                    cur_ignore,
+                    timeout,
+                    tx_hold,
+                    false,
+                ) {
+                    drops.push((DroppedItem::Beacon(item), drop_st, reason));
+                } else {
+                    keep_b.push(item);
+                }
+            }
+            st.pending_beacons_tx = keep_b;
+
+            // 3. Control frames
+            let mut keep_c = Vec::new();
+            let ctrls = std::mem::take(&mut st.pending_control_tx);
+            for mut item in ctrls {
+                let item_blocked = tx_hold || (busy_held && !item.session_bound);
+                if item.ctx_dial_hz.is_none() && dial.is_some() && item.held_since.is_none() {
+                    item.ctx_dial_hz = dial;
+                }
+                if cur_ignore && !item.ctx_ignore_busy {
+                    item.ctx_ignore_busy = true;
+                }
+                if item_blocked && item.held_since.is_none() {
+                    item.held_since = Some(now);
+                    if item.ctx_dial_hz.is_none() {
+                        item.ctx_dial_hz = dial;
+                    }
+                    item.ctx_ignore_busy = item.ctx_ignore_busy || cur_ignore;
+                    item.ctx_narrow = cur_narrow;
+                    st.tx_event_seq += 1;
+                }
+                let is_disc = item.frame.ftype == FrameType::Disconnect;
+                if let Some((drop_st, reason)) = check_drop_condition(
+                    now,
+                    item.held_since,
+                    item.ctx_dial_hz,
+                    dial,
+                    item.ctx_narrow,
+                    cur_narrow,
+                    item.ctx_ignore_busy,
+                    cur_ignore,
+                    timeout,
+                    tx_hold,
+                    is_disc,
+                ) {
+                    drops.push((DroppedItem::Control(item), drop_st, reason));
+                } else {
+                    keep_c.push(item);
+                }
+            }
+            st.pending_control_tx = keep_c;
+        }
+
+        for (rec, exp) in wait_logs {
+            self.log_tx_item(&rec, exp);
+        }
+        let had_drops = !drops.is_empty();
+        for (item, drop_st, reason) in drops {
+            self.drop_pending_item(item, drop_st, &reason, now);
+        }
+        if had_drops {
+            self.emit_status();
+        }
+    }
+
+    fn check_tx_allowed(
+        &self,
+        tx_kind: &str,
+        gear_id: GearId,
+        carrier_hz: f64,
+        stream_id: Option<u8>,
+        is_interrogation_reply: bool,
+    ) -> TxPolicyDecision {
+        let dial_hz = self.backend.get_dial_freq_hz();
+        let has_live_cat = self.backend.has_live_cat_freq();
+        let (unattended, narrow_locked) = {
+            let st = self.state.lock().unwrap();
+            (st.unattended, st.narrow_locked)
+        };
+        let dec = evaluate_tx_policy(TxPolicyInput {
+            unattended,
+            narrow_locked,
+            dial_hz,
+            has_live_cat,
+            gear: gear_id,
+            carrier_hz,
+            tx_kind,
+            stream_id,
+            is_interrogation_reply,
+        });
+        if !dec.allowed {
+            self.state.lock().unwrap().regulatory_blocks += 1;
+            self.trace(&format!("[REGULATORY] {}", dec.reason));
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("tx_kind".to_owned(), json!(tx_kind));
+                m.insert("gear".to_owned(), json!(gear_id.as_str()));
+                m.insert("carrier_hz".to_owned(), json!(round1(carrier_hz)));
+                m.insert("dial_freq_hz".to_owned(), json!(dial_hz));
+                m.insert("reason".to_owned(), json!(dec.reason));
+                logger.log_event("regulatory_block", m);
+            }
+        }
+        dec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_wire<F>(
+        &self,
+        wire_bytes: &[u8],
+        gear_id: GearId,
+        seq_num: u16,
+        rv: u8,
+        explicit_id: bool,
+        label: &str,
+        mut carrier_hz: f64,
+        stream_id: Option<u8>,
+        pre_tx_gate: Option<F>,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if !gear_id.is_narrow() {
+            carrier_hz = USB_CARRIER_HZ as f64;
+        }
+        let lbl = label.to_ascii_uppercase();
+        let tx_kind = lbl.to_ascii_lowercase();
+        let (is_reply, local_call) = {
+            let st = self.state.lock().unwrap();
+            let rep = match lbl.as_str() {
+                "CONN_ACK" | "CONN_BUSY" | "SACK" => true,
+                "DISCONNECT" => {
+                    st.connect_originator == "remote"
+                        || (st.link_state == LinkState::Idle
+                            && st
+                                .stale_disc_reply_mono
+                                .is_some_and(|t| t.elapsed().as_secs_f64() <= 10.0))
+                }
+                "DATA" | "DATA_BURST" | "STREAM_RESUME" => st.connect_originator == "remote",
+                "ID_FRAME" => {
+                    st.connect_originator == "remote"
+                        || st
+                            .last_interrogation_mono
+                            .is_some_and(|t| t.elapsed().as_secs_f64() <= 600.0)
+                }
+                _ => false,
+            };
+            (rep, st.local_addr.format_call())
+        };
+        let eff_stream_id = stream_id.or_else(|| {
+            if wire_bytes.len() >= 4 && matches!(lbl.as_str(), "DATA" | "DATA_BURST" | "DGRAM") {
+                Some(wire_bytes[3])
+            } else {
+                None
+            }
+        });
+        let dec = self.check_tx_allowed(&tx_kind, gear_id, carrier_hz, eff_stream_id, is_reply);
+        if !dec.allowed {
+            return false;
+        }
+
+        let tx_res = {
+            let phy = self.phy.lock().unwrap();
+            match phy.encode_harq_burst(
+                wire_bytes,
+                gear_id,
+                &local_call,
+                seq_num,
+                rv,
+                carrier_hz,
+                DEFAULT_PEAK_DBFS,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.trace(&format!("[TX] Encode error for {label}: {e}"));
+                    return false;
+                }
+            }
+        };
+
+        if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
+        let had_gate = pre_tx_gate.is_some();
+        if let Some(gate) = pre_tx_gate {
+            if !gate() {
+                return false;
+            }
+        }
+        if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
+        // fix10: Close any BUSY hold now, as gated sending starts, so "TX hold ended" does not
+        // count the blocking TX air time as held.
+        if had_gate {
+            self.track_busy_hold(Instant::now(), false);
+        }
+
+        let slot_s = if (carrier_hz - USB_CARRIER_HZ as f64).abs() > 1.0 {
+            format!(" @{carrier_hz:.0}Hz")
+        } else {
+            String::new()
+        };
+        self.trace(&format!(
+            "[TX] {label} seq={seq_num} gear={} rv={rv}{slot_s} ({} B, {:.2}s)",
+            gear_id.as_str(),
+            wire_bytes.len(),
+            tx_res.duration_sec
+        ));
+        if let Some(logger) = &self.logger {
+            let mut m = JsonMap::new();
+            m.insert("ftype".to_owned(), json!(label));
+            m.insert("seq".to_owned(), json!(seq_num));
+            m.insert("gear".to_owned(), json!(gear_id.as_str()));
+            m.insert("rv".to_owned(), json!(rv));
+            m.insert("carrier_hz".to_owned(), json!(round1(carrier_hz)));
+            m.insert("wire_bytes".to_owned(), json!(wire_bytes.len()));
+            m.insert("dur_sec".to_owned(), json!(round3(tx_res.duration_sec)));
+            logger.log_event("tx", m);
+        }
+
+        self.emit_ptt(true);
+        self.backend.transmit(&tx_res.baseband_iq, &tx_res.usb_audio);
+        self.emit_ptt(false);
+
+        let was_aborted = self.account_tx(explicit_id);
+        if !was_aborted {
+            let mut st = self.state.lock().unwrap();
+            st.bytes_tx_wire += wire_bytes.len() as u64;
+            if rv > 0 {
+                st.harq_repairs_tx += 1;
+            }
+        }
+        self.emit_status();
+        !was_aborted
+    }
+
+    fn account_tx(&self, explicit_id: bool) -> bool {
+        let was_aborted = self.backend.was_tx_aborted();
+        if !was_aborted {
+            let mut st = self.state.lock().unwrap();
+            st.frames_tx += 1;
+            if matches!(
+                st.link_state,
+                LinkState::Connecting | LinkState::Connected | LinkState::Disconnecting
+            ) {
+                st.session_had_tx = true;
+            }
+            st.id_tracker.record_tx(Instant::now(), explicit_id);
+            return false;
+        }
+        let keyed = self.backend.was_tx_keyed();
+        if keyed {
+            let mut st = self.state.lock().unwrap();
+            if matches!(
+                st.link_state,
+                LinkState::Connecting | LinkState::Connected | LinkState::Disconnecting
+            ) {
+                st.session_had_tx = true;
+            }
+            st.id_tracker.record_tx(Instant::now(), false);
+        }
+        true
+    }
+
+    fn transmit_cw_id(&self, reason: &str, text: &str) -> bool {
+        let (unattended, wpm, tone_hz) = {
+            let st = self.state.lock().unwrap();
+            if self.stopping.load(Ordering::SeqCst) || st.tx_hold || st.calibrating_tx {
+                return false;
+            }
+            (st.unattended, st.cw_id_wpm, st.cw_id_tone_hz)
+        };
+        if unattended {
+            let dial_hz = self.backend.get_dial_freq_hz();
+            if !self.backend.has_live_cat_freq() || dial_hz.is_none_or(|d| d <= 0.0) {
+                self.state.lock().unwrap().regulatory_blocks += 1;
+                self.trace(
+                    "[REGULATORY] CW ID blocked in --unattended mode: live CAT dial frequency is unknown.",
+                );
+                return false;
+            }
+        }
+        let params = CwAudioParams {
+            fs_hz: AUDIO_FS_HZ as f64,
+            tone_hz,
+            wpm,
+            ..Default::default()
+        };
+        let cw_audio = match generate_cw_audio(text, params) {
+            Ok(a) => a,
+            Err(e) => {
+                self.trace(&format!("[ID] CW ID synthesis failed for {text:?}: {e}"));
+                return false;
+            }
+        };
+        self.trace(&format!(
+            "[ID] Sending CW ID '{text}' ({wpm:.0} WPM @ {tone_hz:.0} Hz, reason={reason})"
+        ));
+        self.emit_ptt(true);
+        let completed = self.backend.transmit_cw(&cw_audio);
+        self.emit_ptt(false);
+
+        if completed {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.id_tracker.record_id_sent(Instant::now());
+                st.cw_id_tx_count += 1;
+            }
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("text".to_owned(), json!(text));
+                m.insert("reason".to_owned(), json!(reason));
+                m.insert("wpm".to_owned(), json!(round1(wpm)));
+                m.insert("tone_hz".to_owned(), json!(round1(tone_hz)));
+                m.insert(
+                    "duration_sec".to_owned(),
+                    json!(round2(cw_audio.len() as f64 / AUDIO_FS_HZ as f64)),
+                );
+                logger.log_event("cw_id_tx", m);
+            }
+        } else if self.backend.was_tx_keyed() {
+            self.state
+                .lock()
+                .unwrap()
+                .id_tracker
+                .record_tx(Instant::now(), false);
+        }
+        self.emit_status();
+        completed
+    }
+
+    fn transmit_beacon<F>(&self, bcn: &PendingBeacon, pre_tx_gate: Option<F>) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let bcn_gear = if bcn.narrow_mode { GearId::G0 } else { GearId::G1 };
+        let eff_carrier = if bcn.narrow_mode {
+            bcn.carrier_hz
+        } else {
+            USB_CARRIER_HZ as f64
+        };
+        let dec = self.check_tx_allowed("beacon", bcn_gear, eff_carrier, None, false);
+        if !dec.allowed {
+            return false;
+        }
+        let local_call = self.state.lock().unwrap().local_addr.format_call();
+        let tx_res = {
+            let phy = self.phy.lock().unwrap();
+            match phy.encode_beacon(
+                &local_call,
+                &bcn.grid,
+                bcn.pwr_dbm,
+                bcn.caps,
+                bcn.seq_num,
+                bcn.narrow_mode,
+                eff_carrier,
+                DEFAULT_PEAK_DBFS,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.trace(&format!("[TX] Beacon encode error: {e}"));
+                    return false;
+                }
+            }
+        };
+        if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
+        let had_gate = pre_tx_gate.is_some();
+        if let Some(gate) = pre_tx_gate {
+            if !gate() {
+                return false;
+            }
+        }
+        if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
+        // fix10: Close any BUSY hold now, as gated sending starts, so "TX hold ended" does not
+        // count the blocking TX air time as held.
+        if had_gate {
+            self.track_busy_hold(Instant::now(), false);
+        }
+
+        let mode_s = if bcn.narrow_mode {
+            "G0/500Hz"
+        } else {
+            "G1/Wide"
+        };
+        let grid_s = if bcn.grid.is_empty() { "-" } else { &bcn.grid };
+        self.trace(&format!(
+            "[TX] BEACON seq={} {mode_s} @{eff_carrier:.0}Hz grid={grid_s} pwr={}dBm ({:.2}s)",
+            bcn.seq_num, bcn.pwr_dbm, tx_res.duration_sec
+        ));
+        if let Some(logger) = &self.logger {
+            let mut m = JsonMap::new();
+            m.insert("ftype".to_owned(), json!("BEACON"));
+            m.insert("seq".to_owned(), json!(bcn.seq_num));
+            m.insert("gear".to_owned(), json!(tx_res.header.gear_id.as_str()));
+            m.insert("carrier_hz".to_owned(), json!(round1(eff_carrier)));
+            m.insert("grid".to_owned(), json!(bcn.grid));
+            m.insert("pwr_dbm".to_owned(), json!(bcn.pwr_dbm));
+            m.insert("caps".to_owned(), json!(bcn.caps));
+            m.insert("dur_sec".to_owned(), json!(round3(tx_res.duration_sec)));
+            logger.log_event("tx", m);
+        }
+        self.emit_ptt(true);
+        self.backend.transmit(&tx_res.baseband_iq, &tx_res.usb_audio);
+        self.emit_ptt(false);
+
+        let was_aborted = self.account_tx(true);
+        self.emit_status();
+        !was_aborted
+    }
+
+    fn record_tx_quality(&self, peer_evm: Option<f64>, gear: GearId, peer: &str) {
+        if self.tx_quality.record(peer_evm, gear, Some(peer)) {
+            let st = self.tx_quality.status();
+            self.trace(&format!(
+                "[TX-CHECK] Transmitter confirmed clean: {peer} measured {:?} dB EVM on {} (splatter about -31.5 dBc or better)",
+                st.best_evm_db,
+                gear.as_str()
+            ));
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("peer".to_owned(), json!(peer));
+                m.insert("gear".to_owned(), json!(gear.as_str()));
+                m.insert("evm_db".to_owned(), json!(st.best_evm_db));
+                logger.log_event("tx_check_confirmed", m);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_sack(
+        &self,
+        dst: CallsignAddress,
+        ack_seq: u16,
+        ok: bool,
+        next_rv: u8,
+        rx_res: &HarqRxResult,
+        reply_narrow: Option<bool>,
+        carrier_hz: f64,
+        session_id: u16,
+        ack_bitmap: Option<u16>,
+        sub_count: u8,
+    ) {
+        let dial_hz = self.backend.cached_dial_freq_hz();
+        let mut st = self.state.lock().unwrap();
+        let use_narrow = reply_narrow.unwrap_or(st.narrow_only);
+        let heard_narrow = rx_res.header.as_ref().is_some_and(|h| h.narrow_mode);
+        let fast_ok = rx_res.est_snr_db >= 8.0
+            && st.acm.max_idx >= 2
+            && st.acm.current_idx >= 2
+            && !heard_narrow;
+        let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
+        let (ack_gear, rec_gear) = st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply);
+
+        let mut meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((ack_seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(ok)),
+            cbor_kv("next_rv", CborValue::Integer((next_rv as i64).into())),
+            cbor_kv("sub_count", CborValue::Integer((sub_count as i64).into())),
+            cbor_kv("snr", CborValue::Float(round1(rx_res.est_snr_db))),
+            cbor_kv("evm", CborValue::Float(round1(rx_res.evm_db))),
+            cbor_kv("rec_gear", CborValue::Text(rec_gear.as_str().to_owned())),
+        ];
+        if let Some(bm) = ack_bitmap {
+            meta.push(cbor_kv("ack_bitmap", CborValue::Integer((bm as i64).into())));
+        }
+        let seq = st.alloc_seq();
+        let mut sack = L2Frame::new(FrameType::Sack, st.session_local_addr(), dst.clone());
+        sack.seq = seq;
+        sack.session_id = session_id;
+        sack.flags = FrameFlags {
+            narrow: use_narrow,
+            ..Default::default()
+        }
+        .to_u8();
+        sack.meta = meta;
+        let sess_bound = session_id != 0
+            || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
+        st.queue_control_tx_locked(sack, ack_gear, carrier_hz, sess_bound, dial_hz);
+    }
+
+    fn maybe_reply_stale_disconnect_locked(
+        st: &mut EngineState,
+        frame: &L2Frame,
+        rx: &HarqRxResult,
+        pkt: &RxBurstPacket,
+        dial_hz: Option<f64>,
+    ) -> Option<String> {
+        if st.link_state != LinkState::Idle || st.tx_hold || frame.session_id == 0 {
+            return None;
+        }
+        let (peer_str, disc_sid, disc_mono) = st.last_disconnected_session.clone()?;
+        let now = Instant::now();
+        if now.saturating_duration_since(disc_mono).as_secs_f64() > 120.0 {
+            st.last_disconnected_session = None;
+            return None;
+        }
+        if frame.src.format_call() != peer_str || frame.session_id != disc_sid {
+            return None;
+        }
+        if st
+            .stale_disc_reply_mono
+            .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < 6.0)
+        {
+            return None;
+        }
+        st.stale_disc_reply_mono = Some(now);
+        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+        let use_narrow = heard_narrow || st.narrow_only || st.narrow_locked;
+        let (reply_gear, _) = st.reply_and_rec_gear_locked(rx, use_narrow, st.control_gear);
+        let reply_slot = if heard_narrow {
+            pkt.carrier_hz
+        } else {
+            USB_CARRIER_HZ as f64
+        };
+        let seq = st.alloc_seq();
+        let mut disc = L2Frame::new(FrameType::Disconnect, st.local_addr.clone(), frame.src.clone());
+        disc.seq = seq;
+        disc.session_id = disc_sid;
+        disc.flags = FrameFlags {
+            eot_id: true,
+            narrow: use_narrow,
+            ..Default::default()
+        }
+        .to_u8();
+        disc.meta = vec![cbor_kv(
+            "id",
+            CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
+        )];
+        st.queue_control_tx_locked(disc, reply_gear, reply_slot, false, dial_hz);
+        Some(format!(
+            "[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({})",
+            reply_gear.as_str()
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_heard_and_spot(
+        &self,
+        src_call: &str,
+        rx: &HarqRxResult,
+        pkt: &RxBurstPacket,
+        ftype_name: &str,
+        dst_str: &str,
+        grid: &str,
+        pwr_dbm: Option<u8>,
+        caps: u8,
+        stream_id: Option<u8>,
+        emit_spot: bool,
+    ) -> JsonValue {
+        let now_mono = Instant::now();
+        let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let dial_hz = self.backend.get_dial_freq_hz();
+        let carrier_hz = pkt.carrier_hz;
+        let rf_freq_hz = dial_hz.and_then(|d| {
+            if d > 0.0 {
+                Some(d + carrier_hz + rx.total_cfo_hz)
+            } else {
+                None
+            }
+        });
+        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+        let wide_est = if heard_narrow {
+            rx.est_snr_db - NARROW_SNR_OFFSET_DB
+        } else {
+            rx.est_snr_db
+        };
+        let wide_evm = if heard_narrow {
+            rx.evm_db + NARROW_SNR_OFFSET_DB
+        } else {
+            rx.evm_db
+        };
+        let narrow_est = if heard_narrow {
+            rx.est_snr_db
+        } else {
+            rx.est_snr_db + NARROW_SNR_OFFSET_DB
+        };
+        let narrow_evm = if heard_narrow {
+            rx.evm_db
+        } else {
+            rx.evm_db - NARROW_SNR_OFFSET_DB
+        };
+        let gear_id = rx.header.as_ref().map_or(GearId::G0, |h| h.gear_id);
+        let cs_key = src_call.trim().to_ascii_uppercase();
+
+        let local_call = {
+            let mut st = self.state.lock().unwrap();
+            let rec_wide = if !st.narrow_only {
+                st.acm.recommend_gear_for_snr(wide_est, Some(wide_evm))
+            } else {
+                GearId::G2
+            };
+            let rec_narrow = recommend_narrow_gear_for_snr(narrow_est, Some(narrow_evm));
+            let prev = st.heard.get(&cs_key).cloned();
+            st.heard.insert(
+                cs_key.clone(),
+                HeardStation {
+                    callsign: cs_key.clone(),
+                    last_seen_utc: now_utc.clone(),
+                    last_seen_mono: now_mono,
+                    snr_db: rx.est_snr_db,
+                    evm_db: rx.evm_db,
+                    cfo_hz: rx.total_cfo_hz,
+                    carrier_hz,
+                    rf_freq_hz,
+                    gear_id,
+                    rec_wide_gear: rec_wide,
+                    rec_narrow_gear: rec_narrow,
+                    delay_spread_ms: rx.delay_spread_ms,
+                    doppler_coherence: rx.doppler_coherence,
+                    grid: if !grid.is_empty() {
+                        grid.to_owned()
+                    } else {
+                        prev.as_ref().map(|p| p.grid.clone()).unwrap_or_default()
+                    },
+                    pwr_dbm: pwr_dbm.or_else(|| prev.as_ref().and_then(|p| p.pwr_dbm)),
+                    caps: if caps != 0 {
+                        caps
+                    } else {
+                        prev.as_ref().map_or(0, |p| p.caps)
+                    },
+                    last_ftype: ftype_name.to_owned(),
+                    last_dst: dst_str.to_owned(),
+                    rx_count: prev.as_ref().map_or(1, |p| p.rx_count + 1),
+                },
+            );
+            st.local_addr.format_call()
+        };
+
+        let spot = json!({
+            "ts_utc": now_utc,
+            "rx_call": local_call,
+            "src": cs_key,
+            "dst": dst_str,
+            "ftype": ftype_name,
+            "stream_id": stream_id,
+            "gear": gear_id.as_str(),
+            "mode": if heard_narrow { "OHF500" } else { "OHF2800" },
+            "rf_freq_hz": rf_freq_hz.map(round1),
+            "dial_freq_hz": dial_hz.map(round1),
+            "carrier_hz": round1(carrier_hz),
+            "cfo_hz": round2(rx.total_cfo_hz),
+            "snr_db": round2(rx.est_snr_db),
+            "evm_db": round2(rx.evm_db),
+            "delay_spread_ms": round3(rx.delay_spread_ms),
+            "coherence": round3(rx.doppler_coherence),
+            "tx_grid": grid,
+            "tx_pwr_dbm": pwr_dbm,
+            "caps": caps,
+        });
+
+        let (spot_cb, telem_cb) = {
+            let cbs = self.callbacks.lock().unwrap();
+            (cbs.on_spot_rx.clone(), cbs.on_burst_telemetry.clone())
+        };
+        if emit_spot {
+            if let Some(f) = spot_cb {
+                f(spot.clone());
+            }
+        }
+        if let Some(f) = telem_cb {
+            f(rx.clone(), spot.clone());
+        }
+        spot
+    }
+
+    fn run_tick(&self, rx_timeout: Duration) {
+        self.check_busy_context();
+        let now = Instant::now();
+        let held = self.is_tx_held();
+        self.track_busy_hold(now, held);
+        self.service_tx_queue(now, held);
+
+        // 1. Process incoming RF bursts first
+        if let Some(pkt) = self.backend.receive(rx_timeout) {
+            self.handle_rx_packet(pkt);
+        }
+
+        self.service_tx_queue(Instant::now(), self.is_tx_held());
+
+        // Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
+        {
+            let st = self.state.lock().unwrap();
+            if st.tx_hold || st.calibrating_tx {
+                return;
+            }
+        }
+
+        // 2. Enforce § 97.119 periodic 10-minute ID timer
+        let now = Instant::now();
+        {
+            let dial_hz = self.backend.cached_dial_freq_hz();
+            let mut st = self.state.lock().unwrap();
+            let retry_ok = st.id_retry_after.is_none_or(|t| now >= t);
+            if st.id_tracker.id_due_periodic(now) && retry_ok {
+                if st.cw_id_enabled {
+                    if st.pending_cw_id.is_none() {
+                        st.queue_cw_id_locked("periodic", "", 0.0, 30.0);
+                    }
+                } else if !st
+                    .pending_control_tx
+                    .iter()
+                    .any(|c| c.frame.ftype == FrameType::IdFrame)
+                {
+                    let dst = st
+                        .peer_addr
+                        .clone()
+                        .unwrap_or_else(|| CallsignAddress::parse("CQ").unwrap());
+                    let seq = st.alloc_seq();
+                    let mut frame = L2Frame::new(FrameType::IdFrame, st.local_addr.clone(), dst);
+                    frame.seq = seq;
+                    frame.session_id = if st.link_state == LinkState::Connected {
+                        st.session_id
+                    } else {
+                        0
+                    };
+                    frame.flags = FrameFlags {
+                        eot_id: true,
+                        ..Default::default()
+                    }
+                    .to_u8();
+                    frame.meta = vec![cbor_kv(
+                        "id",
+                        CborValue::Text(format!("DE {} OPEN-HF-2800", st.local_addr.format_call())),
+                    )];
+                    let ctrl_g = st.control_gear;
+                    let c_hz = st.session_carrier_hz;
+                    st.queue_control_tx_locked(frame, ctrl_g, c_hz, false, dial_hz);
+                }
+            }
+        }
+
+        // 3. Drain immediate control frames
+        let ctrl_cand = {
+            let held_now = self.is_tx_held();
+            let st = self.state.lock().unwrap();
+            st.pending_control_tx
+                .iter()
+                .find(|c| c.session_bound || !held_now)
+                .cloned()
+        };
+        if let Some(ctrl_item) = ctrl_cand {
+            let frm = ctrl_item.frame.clone();
+            let g = ctrl_item.gear_id;
+            let c_hz = ctrl_item.carrier_hz;
+            let item_id = ctrl_item.id;
+            let session_bound = ctrl_item.session_bound;
+            let is_id = matches!(
+                frm.ftype,
+                FrameType::IdFrame
+                    | FrameType::Disconnect
+                    | FrameType::Connect
+                    | FrameType::ConnAck
+                    | FrameType::ConnBusy
+            );
+
+            let gate_passed = Arc::new(AtomicBool::new(false));
+            let held_or_gone = Arc::new(AtomicBool::new(false));
+            let gp = Arc::clone(&gate_passed);
+            let hog = Arc::clone(&held_or_gone);
+
+            let wire = pack_l2_frame(&frm).unwrap_or_default();
+            let sent_ctrl = self.transmit_wire(
+                &wire,
+                g,
+                frm.seq,
+                0,
+                is_id,
+                ftype_name(frm.ftype),
+                c_hz,
+                None,
+                Some(|| {
+                    let h = self.is_tx_held();
+                    self.service_tx_queue(Instant::now(), h);
+                    let mut st = self.state.lock().unwrap();
+                    let Some(pos) = st.pending_control_tx.iter().position(|c| c.id == item_id) else {
+                        hog.store(true, Ordering::SeqCst);
+                        return false;
+                    };
+                    if self.stopping.load(Ordering::SeqCst)
+                        || st.tx_hold
+                        || (!session_bound && h)
+                    {
+                        hog.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    st.pending_control_tx.remove(pos);
+                    st.tx_event_seq += 1;
+                    gp.store(true, Ordering::SeqCst);
+                    true
+                }),
+            );
+
+            let passed = gate_passed.load(Ordering::SeqCst);
+            let deferred = held_or_gone.load(Ordering::SeqCst);
+            let tx_hold_now = self.state.lock().unwrap().tx_hold;
+            let stopping_now = self.stopping.load(Ordering::SeqCst);
+            let held_mid_encode = !sent_ctrl && !deferred && (tx_hold_now || stopping_now);
+
+            if held_mid_encode && passed && !stopping_now {
+                let mut st = self.state.lock().unwrap();
+                if !st.pending_control_tx.iter().any(|c| c.id == item_id) {
+                    st.pending_control_tx.insert(0, ctrl_item);
+                    st.tx_event_seq += 1;
+                }
+            } else if !passed && !deferred && !held_mid_encode {
+                let mut st = self.state.lock().unwrap();
+                if let Some(pos) = st.pending_control_tx.iter().position(|c| c.id == item_id) {
+                    st.pending_control_tx.remove(pos);
+                    st.tx_event_seq += 1;
+                }
+            }
+
+            if !sent_ctrl && frm.ftype == FrameType::IdFrame && !tx_hold_now {
+                self.state.lock().unwrap().id_retry_after =
+                    Some(Instant::now() + Duration::from_secs_f64(5.0));
+            }
+
+            if frm.ftype == FrameType::Disconnect && !held_mid_encode && (passed || !deferred) {
+                let (emit_s, old_p) = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.link_state == LinkState::Disconnecting {
+                        let op = st.reset_session_state_locked(false);
+                        st.link_state = LinkState::Idle;
+                        st.peer_addr = None;
+                        st.connect_originator.clear();
+                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                        st.restore_base_narrow_mode_locked();
+                        if st.cw_id_enabled && sent_ctrl && !stopping_now && !st.tx_hold {
+                            st.queue_cw_id_locked("disconnect", "", 0.0, 15.0);
+                        }
+                        (true, op)
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(old_cs) = old_p {
+                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+                }
+                if emit_s {
+                    self.emit_state();
+                }
+            }
+            return;
+        }
+
+        // 3a. Drain queued audio CW ID
+        let cw_job: Option<PendingCwId> = {
+            let now_cw = Instant::now();
+            let held_cw = self.is_tx_held();
+            let mut st = self.state.lock().unwrap();
+            if let Some(cw) = st.pending_cw_id.clone() {
+                if now_cw > cw.expires {
+                    st.pending_cw_id = None;
+                    None
+                } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !held_cw) {
+                    st.pending_cw_id = None;
+                    Some(cw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(cw) = cw_job {
+            let sent_cw = self.transmit_cw_id(&cw.reason, &cw.text);
+            if !sent_cw && cw.reason == "periodic" && !self.state.lock().unwrap().tx_hold {
+                self.state.lock().unwrap().id_retry_after =
+                    Some(Instant::now() + Duration::from_secs_f64(5.0));
+            }
+            return;
+        }
+
+        // 3b. Dead-peer watchdog while channel is continuously busy (#5)
+        {
+            let now = Instant::now();
+            let held_now = self.is_tx_held();
+            let mut watchdog_fired: Option<(String, f64, Option<String>)> = None;
+            {
+                let mut st = self.state.lock().unwrap();
+                let wants_tx = matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
+                    && (st.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
+                        || !st.retry_subframes.is_empty()
+                        || st.streams.values().any(|s| !s.tx_buf.is_empty()));
+                if wants_tx && held_now {
+                    let since = *st.busy_tx_wait_since.get_or_insert(now);
+                    let busy_dead_sec = (st.max_link_timeouts as f64 * st.ack_timeout_sec * 2.0)
+                        .max(st.ack_timeout_sec * 3.0);
+                    let elapsed = now.saturating_duration_since(since).as_secs_f64();
+                    if elapsed >= busy_dead_sec {
+                        let peer_s = st
+                            .peer_addr
+                            .as_ref()
+                            .map(CallsignAddress::format_call)
+                            .unwrap_or_else(|| "peer".to_owned());
+                        let old_p = st.reset_session_state_locked(false);
+                        st.link_state = LinkState::Idle;
+                        st.peer_addr = None;
+                        st.connect_originator.clear();
+                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                        st.restore_base_narrow_mode_locked();
+                        watchdog_fired = Some((peer_s, elapsed, old_p));
+                    }
+                } else {
+                    st.busy_tx_wait_since = None;
+                }
+            }
+            if let Some((peer_s, elapsed, old_p)) = watchdog_fired {
+                if let Some(old_cs) = old_p {
+                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+                }
+                self.trace(&format!(
+                    "[WATCHDOG] Peer {peer_s} unreachable while channel busy for {elapsed:.1}s — auto-disconnecting to IDLE"
+                ));
+                if let Some(logger) = &self.logger {
+                    let mut m = JsonMap::new();
+                    m.insert("peer".to_owned(), json!(peer_s));
+                    m.insert("silent_sec".to_owned(), json!(round2(elapsed)));
+                    logger.log_event("dead_peer_busy_timeout", m);
+                }
+                self.emit_state();
+                return;
+            }
+        }
+
+        // Listen-Before-Talk (LBT)
+        if self.is_tx_held() {
+            return;
+        }
+
+        // 4. Drain connectionless FEC-only datagrams
+        let dgram_cand = {
+            let now = Instant::now();
+            let st = self.state.lock().unwrap();
+            if st.in_flight.is_none() {
+                st.pending_dgrams_tx
+                    .first()
+                    .filter(|d| now >= d.ready_at)
+                    .cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(dgram_item) = dgram_cand {
+            let kind = format!("DGRAM/{}", port_name(dgram_item.frame.stream_id));
+            let size = dgram_item.frame.payload.len();
+            let item_id = dgram_item.id;
+            let seq = dgram_item.frame.seq;
+            let gear = dgram_item.gear_id;
+
+            let started = Arc::new(AtomicBool::new(false));
+            let deferred = Arc::new(AtomicBool::new(false));
+            let held_out = Arc::new(Mutex::new(0.0_f64));
+            let t0_out = Arc::new(Mutex::new(Instant::now()));
+
+            let s_flag = Arc::clone(&started);
+            let d_flag = Arc::clone(&deferred);
+            let h_ref = Arc::clone(&held_out);
+            let t0_ref = Arc::clone(&t0_out);
+
+            let wire = pack_l2_frame(&dgram_item.frame).unwrap_or_default();
+            let sent = self.transmit_wire(
+                &wire,
+                gear,
+                seq,
+                dgram_item.rv,
+                true,
+                "DGRAM",
+                dgram_item.carrier_hz,
+                Some(dgram_item.frame.stream_id),
+                Some(|| {
+                    let h = self.is_tx_held();
+                    self.service_tx_queue(Instant::now(), h);
+                    let (rec, exp) = {
+                        let mut st = self.state.lock().unwrap();
+                        let Some(pos) = st.pending_dgrams_tx.iter().position(|d| d.id == item_id) else {
+                            d_flag.store(true, Ordering::SeqCst);
+                            return false;
+                        };
+                        if self.stopping.load(Ordering::SeqCst)
+                            || st.tx_hold
+                            || h
+                            || st.in_flight.is_some()
+                        {
+                            d_flag.store(true, Ordering::SeqCst);
+                            return false;
+                        }
+                        let removed = st.pending_dgrams_tx.remove(pos);
+                        let held_sec = removed
+                            .held_since
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .unwrap_or(0.0);
+                        *h_ref.lock().unwrap() = held_sec;
+                        st.active_tx_item = Some(TxQueueItem {
+                            kind: kind.clone(),
+                            seq,
+                            gear: gear.as_str().to_owned(),
+                            bytes: size as u64,
+                            state: "sending".to_owned(),
+                            reason: String::new(),
+                            held_sec: round1(held_sec),
+                            expires_in_sec: None,
+                        });
+                        s_flag.store(true, Ordering::SeqCst);
+                        *t0_ref.lock().unwrap() = Instant::now();
+                        let rec = st.record_tx_item_locked("sending", &kind, seq, gear, size, "", held_sec, None);
+                        (rec, st.expire_setting())
+                    };
+                    self.log_tx_item(&rec, exp);
+                    self.emit_status();
+                    true
+                }),
+            );
+            self.state.lock().unwrap().active_tx_item = None;
+
+            if started.load(Ordering::SeqCst) {
+                let aborted = self.backend.was_tx_aborted();
+                let tx_hold_now = self.state.lock().unwrap().tx_hold;
+                let (end_state, end_reason) = if sent && !aborted {
+                    ("sent", "")
+                } else {
+                    (
+                        "canceled",
+                        if tx_hold_now {
+                            "aborted by TX Hold"
+                        } else if self.stopping.load(Ordering::SeqCst) {
+                            "modem stopped"
+                        } else {
+                            "TX aborted"
+                        },
+                    )
+                };
+                let held_sec = *held_out.lock().unwrap();
+                let dur = t0_out.lock().unwrap().elapsed().as_secs_f64();
+                let (rec, exp) = {
+                    let mut st = self.state.lock().unwrap();
+                    let rec = st.record_tx_item_locked(
+                        end_state,
+                        &kind,
+                        seq,
+                        gear,
+                        size,
+                        end_reason,
+                        held_sec,
+                        Some(dur),
+                    );
+                    (rec, st.expire_setting())
+                };
+                self.log_tx_item(&rec, exp);
+                self.emit_status();
+            } else if !deferred.load(Ordering::SeqCst)
+                && !self.state.lock().unwrap().tx_hold
+                && !self.stopping.load(Ordering::SeqCst)
+            {
+                let removed = {
+                    let mut st = self.state.lock().unwrap();
+                    st.pending_dgrams_tx
+                        .iter()
+                        .position(|d| d.id == item_id)
+                        .map(|pos| {
+                            let d = st.pending_dgrams_tx.remove(pos);
+                            let held_sec = d.held_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                            let rec = st.record_tx_item_locked(
+                                "failed",
+                                &kind,
+                                seq,
+                                gear,
+                                size,
+                                "TX not allowed (regulatory)",
+                                held_sec,
+                                None,
+                            );
+                            (rec, st.expire_setting())
+                        })
+                };
+                if let Some((rec, exp)) = removed {
+                    self.log_tx_item(&rec, exp);
+                    self.emit_status();
+                }
+            }
+            return;
+        }
+
+        // 4b. Drain queued or scheduled periodic micro-beacons
+        let (beacon_cand, queued_beacon) = {
+            let now = Instant::now();
+            let mut st = self.state.lock().unwrap();
+            if st.in_flight.is_none() && !st.pending_beacons_tx.is_empty() {
+                (Some(st.pending_beacons_tx[0].clone()), true)
+            } else if st.link_state == LinkState::Idle
+                && st.in_flight.is_none()
+                && st.beacon_cfg.enabled
+                && st.beacon_cfg.next_tx_mono.is_some_and(|t| now >= t)
+                && !self.backend.is_rx_active()
+            {
+                let iv = st.beacon_cfg.interval_sec;
+                let jitter = st.rng.gen_uniform(0.9, 1.1);
+                st.beacon_cfg.next_tx_mono = Some(now + Duration::from_secs_f64(iv * jitter));
+                st.beacon_seq = (st.beacon_seq + 1) & 0xFF;
+                let bseq = st.beacon_seq;
+                let id = st.alloc_item_id();
+                let b = PendingBeacon {
+                    id,
+                    grid: st.beacon_cfg.grid.clone(),
+                    pwr_dbm: st.beacon_cfg.pwr_dbm,
+                    caps: st.beacon_cfg.caps,
+                    seq_num: bseq,
+                    narrow_mode: st.beacon_cfg.narrow_mode,
+                    carrier_hz: st.beacon_cfg.carrier_hz,
+                    held_since: None,
+                    ctx_dial_hz: None,
+                    ctx_ignore_busy: false,
+                    ctx_narrow: st.narrow_only,
+                };
+                (Some(b), false)
+            } else {
+                (None, false)
+            }
+        };
+        if let Some(bcn_item) = beacon_cand {
+            let bcn_gear = if bcn_item.narrow_mode { GearId::G0 } else { GearId::G1 };
+            let item_id = bcn_item.id;
+            let bseq = bcn_item.seq_num;
+
+            let started = Arc::new(AtomicBool::new(false));
+            let deferred = Arc::new(AtomicBool::new(false));
+            let held_out = Arc::new(Mutex::new(0.0_f64));
+            let t0_out = Arc::new(Mutex::new(Instant::now()));
+
+            let s_flag = Arc::clone(&started);
+            let d_flag = Arc::clone(&deferred);
+            let h_ref = Arc::clone(&held_out);
+            let t0_ref = Arc::clone(&t0_out);
+
+            let sent_bcn = self.transmit_beacon(
+                &bcn_item,
+                Some(|| {
+                    let h = self.is_tx_held();
+                    self.service_tx_queue(Instant::now(), h);
+                    let mut log_rec = None;
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if queued_beacon {
+                            let Some(pos) = st.pending_beacons_tx.iter().position(|b| b.id == item_id) else {
+                                d_flag.store(true, Ordering::SeqCst);
+                                return false;
+                            };
+                            if self.stopping.load(Ordering::SeqCst)
+                                || st.tx_hold
+                                || h
+                                || st.in_flight.is_some()
+                            {
+                                d_flag.store(true, Ordering::SeqCst);
+                                return false;
+                            }
+                            let removed = st.pending_beacons_tx.remove(pos);
+                            let held_sec = removed
+                                .held_since
+                                .map(|t| t.elapsed().as_secs_f64())
+                                .unwrap_or(0.0);
+                            *h_ref.lock().unwrap() = held_sec;
+                            st.active_tx_item = Some(TxQueueItem {
+                                kind: "BEACON".to_owned(),
+                                seq: bseq,
+                                gear: bcn_gear.as_str().to_owned(),
+                                bytes: 0,
+                                state: "sending".to_owned(),
+                                reason: String::new(),
+                                held_sec: round1(held_sec),
+                                expires_in_sec: None,
+                            });
+                            let rec = st.record_tx_item_locked("sending", "BEACON", bseq, bcn_gear, 0, "", held_sec, None);
+                            log_rec = Some((rec, st.expire_setting()));
+                        } else if self.stopping.load(Ordering::SeqCst)
+                            || st.tx_hold
+                            || self.backend.is_rx_active()
+                            || st.in_flight.is_some()
+                        {
+                            d_flag.store(true, Ordering::SeqCst);
+                            return false;
+                        }
+                        s_flag.store(true, Ordering::SeqCst);
+                        *t0_ref.lock().unwrap() = Instant::now();
+                    }
+                    if let Some((rec, exp)) = log_rec {
+                        self.log_tx_item(&rec, exp);
+                        self.emit_status();
+                    }
+                    true
+                }),
+            );
+            self.state.lock().unwrap().active_tx_item = None;
+
+            if queued_beacon {
+                if started.load(Ordering::SeqCst) {
+                    let aborted = self.backend.was_tx_aborted();
+                    let tx_hold_now = self.state.lock().unwrap().tx_hold;
+                    let (end_state, end_reason) = if sent_bcn && !aborted {
+                        ("sent", "")
+                    } else {
+                        (
+                            "canceled",
+                            if tx_hold_now {
+                                "aborted by TX Hold"
+                            } else if self.stopping.load(Ordering::SeqCst) {
+                                "modem stopped"
+                            } else {
+                                "TX aborted"
+                            },
+                        )
+                    };
+                    let held_sec = *held_out.lock().unwrap();
+                    let dur = t0_out.lock().unwrap().elapsed().as_secs_f64();
+                    let (rec, exp) = {
+                        let mut st = self.state.lock().unwrap();
+                        let rec = st.record_tx_item_locked(
+                            end_state,
+                            "BEACON",
+                            bseq,
+                            bcn_gear,
+                            0,
+                            end_reason,
+                            held_sec,
+                            Some(dur),
+                        );
+                        (rec, st.expire_setting())
+                    };
+                    self.log_tx_item(&rec, exp);
+                    self.emit_status();
+                } else if !deferred.load(Ordering::SeqCst)
+                    && !self.state.lock().unwrap().tx_hold
+                    && !self.stopping.load(Ordering::SeqCst)
+                {
+                    let removed = {
+                        let mut st = self.state.lock().unwrap();
+                        st.pending_beacons_tx
+                            .iter()
+                            .position(|b| b.id == item_id)
+                            .map(|pos| {
+                                let b = st.pending_beacons_tx.remove(pos);
+                                let held_sec = b.held_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                                let rec = st.record_tx_item_locked(
+                                    "failed",
+                                    "BEACON",
+                                    bseq,
+                                    bcn_gear,
+                                    0,
+                                    "TX not allowed (regulatory)",
+                                    held_sec,
+                                    None,
+                                );
+                                (rec, st.expire_setting())
+                            })
+                    };
+                    if let Some((rec, exp)) = removed {
+                        self.log_tx_item(&rec, exp);
+                        self.emit_status();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 5. Schedule next reliable DATA / DATA_BURST or retransmit/timeout active in-flight frame
+        struct ScheduledTx {
+            wire_bytes: Vec<u8>,
+            gear_id: GearId,
+            seq: u16,
+            rv: u8,
+            is_id: bool,
+            label: &'static str,
+            carrier_hz: f64,
+        }
+        let mut watchdog_drop: Option<(String, u32, GearId, Option<String>)> = None;
+        let to_tx: Option<ScheduledTx> = {
+            let now = Instant::now();
+            let mut st = self.state.lock().unwrap();
+            if st.in_flight.is_none() {
+                if let Some((frm, g, chosen)) = st.pick_next_data_frame_locked() {
+                    st.set_in_flight_locked(frm, g, 0, Vec::new(), false, Some(chosen));
+                }
+            }
+            let mut out = None;
+            if let Some(inf_snapshot) = st.in_flight.clone() {
+                let blocked = inf_snapshot.blocked_until.is_some_and(|t| now < t);
+                let timed_out = inf_snapshot
+                    .last_tx_time
+                    .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() >= st.ack_timeout_sec);
+                if !blocked && (inf_snapshot.attempts == 0 || inf_snapshot.nack_ready || timed_out) {
+                    let probe_limit = PEER_PROBE_ATTEMPTS.min(st.max_harq_attempts);
+                    let probe_failed = inf_snapshot.is_probe && inf_snapshot.attempts >= probe_limit;
+                    let is_data_like = matches!(
+                        inf_snapshot.frame.ftype,
+                        FrameType::Data | FrameType::DataBurst
+                    );
+                    if probe_failed || inf_snapshot.attempts >= st.max_harq_attempts {
+                        st.consecutive_link_timeouts += 1;
+                        let min_gear_id = st.acm.ladder()[st.acm.min_idx].gear_id;
+                        let at_survival_floor = !is_data_like || inf_snapshot.gear_id == min_gear_id;
+                        if probe_failed
+                            || (at_survival_floor && st.consecutive_link_timeouts >= st.max_link_timeouts)
+                        {
+                            let peer_s = st
+                                .peer_addr
+                                .as_ref()
+                                .map(CallsignAddress::format_call)
+                                .unwrap_or_else(|| "peer".to_owned());
+                            let cycles = st.consecutive_link_timeouts;
+                            let last_g = inf_snapshot.gear_id;
+                            let old_p = st.reset_session_state_locked(false);
+                            st.last_disconnect_reason = "timeout".to_owned();
+                            st.link_state = LinkState::Idle;
+                            st.peer_addr = None;
+                            st.connect_originator.clear();
+                            st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                            st.restore_base_narrow_mode_locked();
+                            watchdog_drop = Some((peer_s, cycles, last_g, old_p));
+                        } else {
+                            let new_gear = st.acm.update_from_feedback(None, None, None, false, 0);
+                            if is_data_like {
+                                if !st.rechunk_in_flight_for_current_gear_locked() {
+                                    let new_seq = st.alloc_seq();
+                                    if let Some(inf) = st.in_flight.as_mut() {
+                                        inf.gear_id = new_gear;
+                                        inf.rv = 0;
+                                        inf.attempts = 0;
+                                        inf.nack_ready = false;
+                                        inf.peer_has_rv0 = false;
+                                        inf.had_harq_nack = false;
+                                        inf.frame.seq = new_seq;
+                                        inf.seq = new_seq;
+                                        inf.wire_bytes = pack_l2_frame(&inf.frame).unwrap_or_default();
+                                    }
+                                }
+                            } else {
+                                let new_seq = st.alloc_seq();
+                                let use_g = if st.consecutive_link_timeouts >= st.max_link_timeouts.saturating_sub(1) {
+                                    min_gear_id
+                                } else {
+                                    st.control_gear
+                                };
+                                if let Some(inf) = st.in_flight.as_mut() {
+                                    inf.gear_id = use_g;
+                                    inf.rv = 0;
+                                    inf.attempts = 0;
+                                    inf.nack_ready = false;
+                                    inf.peer_has_rv0 = false;
+                                    inf.had_harq_nack = false;
+                                    inf.frame.seq = new_seq;
+                                    inf.seq = new_seq;
+                                    inf.wire_bytes = pack_l2_frame(&inf.frame).unwrap_or_default();
+                                }
+                            }
+                        }
+                    } else if let Some(inf) = st.in_flight.as_mut() {
+                        if inf.nack_ready {
+                            inf.nack_ready = false;
+                        } else if inf.attempts > 0 && is_data_like {
+                            if !inf.peer_has_rv0 {
+                                inf.rv = if inf.rv == 0 { 3 } else { 0 };
+                            } else {
+                                inf.rv = if inf.rv >= 2 { 3 } else { inf.rv + 1 };
+                            }
+                        }
+                    }
+
+                    if watchdog_drop.is_none() {
+                        let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
+                        let carrier = st.session_carrier_hz;
+                        if let Some(inf) = st.in_flight.as_mut() {
+                            if inf.is_probe && inf.attempts == probe_limit.saturating_sub(1) {
+                                inf.gear_id = min_g;
+                                inf.rv = 0;
+                            }
+                            inf.attempts += 1;
+                            inf.last_tx_time = Some(now);
+                            let is_id = matches!(
+                                inf.frame.ftype,
+                                FrameType::Connect | FrameType::Disconnect | FrameType::IdFrame
+                            );
+                            out = Some(ScheduledTx {
+                                wire_bytes: inf.wire_bytes.clone(),
+                                gear_id: inf.gear_id,
+                                seq: inf.seq,
+                                rv: inf.rv,
+                                is_id,
+                                label: ftype_name(inf.frame.ftype),
+                                carrier_hz: carrier,
+                            });
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        if let Some((peer_s, cycles, last_g, old_p)) = watchdog_drop {
+            if let Some(old_cs) = old_p {
+                self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+            }
+            self.trace(&format!(
+                "[WATCHDOG] Peer {peer_s} unresponsive after {cycles} cycles (tried {}) — auto-disconnecting to IDLE",
+                last_g.as_str()
+            ));
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("peer".to_owned(), json!(peer_s));
+                m.insert("cycles".to_owned(), json!(cycles));
+                m.insert("last_gear".to_owned(), json!(last_g.as_str()));
+                logger.log_event("dead_peer_timeout", m);
+            }
+            self.emit_state();
+            return;
+        }
+
+        if let Some(tx) = to_tx {
+            let sent = self.transmit_wire::<fn() -> bool>(
+                &tx.wire_bytes,
+                tx.gear_id,
+                tx.seq,
+                tx.rv,
+                tx.is_id,
+                tx.label,
+                tx.carrier_hz,
+                None,
+                None,
+            );
+            let mut reg_abort_trace: Option<String> = None;
+            let mut emit_s = false;
+            let mut old_p = None;
+            {
+                let mut st = self.state.lock().unwrap();
+                let stopping = self.stopping.load(Ordering::SeqCst);
+                let tx_hold = st.tx_hold;
+                let max_block_sec =
+                    (st.max_link_timeouts as f64 * st.ack_timeout_sec * 2.0).max(15.0);
+                if !sent {
+                    let is_same = st.in_flight.as_ref().is_some_and(|inf| inf.seq == tx.seq);
+                    if is_same {
+                        let ftype = st.in_flight.as_ref().unwrap().frame.ftype;
+                        if tx_hold || stopping {
+                            let inf = st.in_flight.as_mut().unwrap();
+                            inf.attempts = inf.attempts.saturating_sub(1);
+                        } else if ftype == FrameType::Connect {
+                            old_p = st.reset_session_state_locked(false);
+                            st.link_state = LinkState::Idle;
+                            st.peer_addr = None;
+                            st.connect_originator.clear();
+                            st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                            st.restore_base_narrow_mode_locked();
+                            emit_s = true;
+                        } else {
+                            let now_b = Instant::now();
+                            let elapsed_b = {
+                                let inf = st.in_flight.as_mut().unwrap();
+                                inf.attempts = inf.attempts.saturating_sub(1);
+                                let since = *inf.blocked_since.get_or_insert(now_b);
+                                inf.blocked_until = Some(now_b + Duration::from_millis(500));
+                                now_b.saturating_duration_since(since).as_secs_f64()
+                            };
+                            if elapsed_b >= max_block_sec {
+                                let peer_s = st
+                                    .peer_addr
+                                    .as_ref()
+                                    .map(CallsignAddress::format_call)
+                                    .unwrap_or_else(|| "peer".to_owned());
+                                reg_abort_trace = Some(format!(
+                                    "[REGULATORY] Session with {peer_s} aborted: TX remained blocked for {elapsed_b:.1}s"
+                                ));
+                                old_p = st.reset_session_state_locked(false);
+                                st.link_state = LinkState::Idle;
+                                st.peer_addr = None;
+                                st.connect_originator.clear();
+                                st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                                st.restore_base_narrow_mode_locked();
+                                emit_s = true;
+                            }
+                        }
+                    }
+                } else if let Some(inf) = st.in_flight.as_mut() {
+                    if inf.seq == tx.seq {
+                        inf.blocked_until = None;
+                        inf.blocked_since = None;
+                        inf.last_tx_time = Some(Instant::now());
+                    }
+                }
+            }
+            if let Some(old_cs) = old_p {
+                self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+            }
+            if let Some(m) = reg_abort_trace {
+                self.trace(&m);
+            }
+            if emit_s {
+                self.emit_state();
+            }
+        }
+    }
+
+    fn handle_rx_packet(&self, pkt: RxBurstPacket) {
+        let (rx_peak, rx_rms) = pkt.peak_and_rms();
+        let mut rx = {
+            let mut phy = self.phy.lock().unwrap();
+            if pkt.is_baseband {
+                let mut r = phy.decode_harq_baseband(
+                    &pkt.baseband_iq,
+                    pkt.mode_hint,
+                    DEFAULT_MAX_CFO_HZ,
+                    None,
+                    DEFAULT_TURBO_PASSES,
+                    pkt.carrier_hz,
+                );
+                r.carrier_hz = pkt.carrier_hz;
+                r
+            } else {
+                phy.decode_harq_usb_audio(
+                    &pkt.audio,
+                    pkt.fs_hz,
+                    pkt.carrier_hz,
+                    pkt.mode_hint,
+                    DEFAULT_MAX_CFO_HZ,
+                    None,
+                    DEFAULT_TURBO_PASSES,
+                )
+            }
+        };
+
+        if !rx.detected || !rx.header_ok || rx.header.is_none() {
+            if rx.detected {
+                let z = rx.sync.as_ref().map_or(0.0, |s| s.metric_z);
+                self.trace(&format!(
+                    "[RX] Preamble Z={z:.1} | Hdr=FAIL | CFO={:+.1}Hz SNR={:+.1}dB peak={rx_peak:.3}",
+                    rx.total_cfo_hz, rx.est_snr_db
+                ));
+                if let Some(logger) = &self.logger {
+                    let wav_p = if !pkt.is_baseband {
+                        logger.maybe_save_failed_wav(&pkt.audio, pkt.fs_hz as u32, false, "hdrfail", "", 0)
+                    } else {
+                        None
+                    };
+                    let mut m = JsonMap::new();
+                    m.insert("detected".to_owned(), json!(true));
+                    m.insert("hdr_ok".to_owned(), json!(false));
+                    m.insert("pay_ok".to_owned(), json!(false));
+                    m.insert("z".to_owned(), json!(round1(z)));
+                    m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+                    m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                    m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
+                    m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+                    m.insert("saved_wav".to_owned(), json!(wav_p));
+                    logger.log_event("rx", m);
+                }
+            }
+            return;
+        }
+        let hdr = rx.header.clone().unwrap();
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_rx_snr_db = Some(rx.est_snr_db);
+            st.last_rx_evm_db = Some(rx.evm_db);
+            st.last_rx_cfo_hz = rx.total_cfo_hz;
+            st.last_delay_spread_ms = rx.delay_spread_ms;
+            st.last_doppler_coherence = rx.doppler_coherence;
+            if rx.hum_freq_hz > 0.0 {
+                st.last_hum_freq_hz = rx.hum_freq_hz;
+            }
+            if rx.harq_combined && rx.payload_ok {
+                st.harq_repairs_rx += 1;
+            }
+        }
+
+        // Case 0: L1 Header-Only Micro-Beacon
+        if hdr.is_beacon {
+            if let Some(binfo) = hdr.beacon.clone() {
+                self.state.lock().unwrap().frames_rx += 1;
+                let caps_names = beacon_caps_names(binfo.caps);
+                let grid_s = if binfo.grid.is_empty() { "-" } else { &binfo.grid };
+                self.trace(&format!(
+                    "[RX] BEACON {} ({} @{:.0}Hz seq={}) | grid={grid_s} pwr={}dBm caps={caps_names:?} | SNR={:+.1}dB tau={:.2}ms coh={:.2}",
+                    hdr.callsign,
+                    hdr.gear_id.as_str(),
+                    pkt.carrier_hz,
+                    binfo.beacon_seq,
+                    binfo.pwr_dbm,
+                    rx.est_snr_db,
+                    rx.delay_spread_ms,
+                    rx.doppler_coherence
+                ));
+                let spot = self.record_heard_and_spot(
+                    &hdr.callsign,
+                    &rx,
+                    &pkt,
+                    "BEACON",
+                    "BEACON",
+                    &binfo.grid,
+                    Some(binfo.pwr_dbm),
+                    binfo.caps,
+                    Some(StreamId::Telemetry as u8),
+                    true,
+                );
+                if let Some(logger) = &self.logger {
+                    let mut m = JsonMap::new();
+                    m.insert("detected".to_owned(), json!(true));
+                    m.insert("hdr_ok".to_owned(), json!(true));
+                    m.insert("pay_ok".to_owned(), json!(true));
+                    m.insert("ftype".to_owned(), json!("BEACON"));
+                    m.insert("src".to_owned(), json!(hdr.callsign));
+                    m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
+                    m.insert("seq".to_owned(), json!(binfo.beacon_seq));
+                    m.insert("grid".to_owned(), json!(binfo.grid));
+                    m.insert("pwr_dbm".to_owned(), json!(binfo.pwr_dbm));
+                    m.insert("caps".to_owned(), json!(binfo.caps));
+                    m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                    m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                    m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
+                    m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+                    m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+                    m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
+                    logger.log_event("rx", m);
+                }
+                let cb = self.callbacks.lock().unwrap().on_beacon_rx.clone();
+                if let Some(f) = cb {
+                    f(BeaconRxInfo {
+                        spot,
+                        beacon_seq: binfo.beacon_seq,
+                        caps_names,
+                    });
+                }
+                self.emit_status();
+                return;
+            }
+        }
+
+        // Case A: Header OK, outer Payload CRC-32 FAILED
+        if !rx.payload_ok {
+            if !rx.raw_decoded_bytes.is_empty() {
+                if let Some(partial) = unpack_partial_data_burst(&rx.raw_decoded_bytes) {
+                    let p_hdr = partial.header_frame;
+                    let p_bm = partial.ack_bitmap;
+                    let p_sc = partial.sub_count;
+                    let p_valid = partial.valid_subframes;
+                    if p_bm != 0 && p_sc > 0 && p_hdr.seq == hdr.seq_num {
+                        let mut delivered_p = Vec::new();
+                        let mut salvaged_ok = false;
+                        let mut reply_slot_p = USB_CARRIER_HZ as f64;
+                        let mut sess_id_p = 0u16;
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            let p_to_us = st.is_addressed_to_us(&p_hdr.dst);
+                            let sess_ok_p = st.session_id == 0 || p_hdr.session_id == st.session_id;
+                            if p_to_us
+                                && st.link_state == LinkState::Connected
+                                && st.peer_addr.as_ref() == Some(&p_hdr.src)
+                                && sess_ok_p
+                            {
+                                salvaged_ok = true;
+                                st.frames_rx += 1;
+                                st.consecutive_link_timeouts = 0;
+                                st.last_peer_rx_mono = Some(Instant::now());
+                                st.busy_tx_wait_since = None;
+                                reply_slot_p = st.session_carrier_hz;
+                                sess_id_p = st.session_id;
+                                for (sub_i, sf) in &p_valid {
+                                    delivered_p.extend(st.deliver_stream_subframe_locked(
+                                        p_hdr.seq,
+                                        *sub_i as i16,
+                                        sf.stream_id,
+                                        sf.stream_offset as u64,
+                                        &sf.payload,
+                                        sf.comp_alg(),
+                                        sf.is_fin(),
+                                        sf.is_urgent(),
+                                        sf.tx_epoch(),
+                                    ));
+                                }
+                            }
+                        }
+                        if salvaged_ok {
+                            self.backend.notify_peer_frame_decoded();
+                            self.phy
+                                .lock()
+                                .unwrap()
+                                .clear_harq_entry(&hdr.callsign, hdr.seq_num);
+                            let all_ok = p_valid.len() == p_sc;
+                            self.record_heard_and_spot(
+                                &p_hdr.src.format_call(),
+                                &rx,
+                                &pkt,
+                                "DATA_BURST",
+                                &p_hdr.dst.format_call(),
+                                "",
+                                None,
+                                0,
+                                Some(p_hdr.stream_id),
+                                true,
+                            );
+                            self.trace(&format!(
+                                "[RX] DATA_BURST PARTIAL {}->{} ({} seq={}) salvaged {}/{} (bitmap=0x{:04x}) -> selective SACK",
+                                p_hdr.src.format_call(),
+                                p_hdr.dst.format_call(),
+                                hdr.gear_id.as_str(),
+                                p_hdr.seq,
+                                p_valid.len(),
+                                p_sc,
+                                p_bm
+                            ));
+                            if let Some(logger) = &self.logger {
+                                let mut m = JsonMap::new();
+                                m.insert("detected".to_owned(), json!(true));
+                                m.insert("hdr_ok".to_owned(), json!(true));
+                                m.insert("pay_ok".to_owned(), json!(all_ok));
+                                m.insert("ftype".to_owned(), json!("DATA_BURST_PARTIAL"));
+                                m.insert("src".to_owned(), json!(p_hdr.src.format_call()));
+                                m.insert("dst".to_owned(), json!(p_hdr.dst.format_call()));
+                                m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
+                                m.insert("seq".to_owned(), json!(p_hdr.seq));
+                                m.insert("salvaged".to_owned(), json!(p_valid.len()));
+                                m.insert("sub_count".to_owned(), json!(p_sc));
+                                m.insert("ack_bitmap".to_owned(), json!(p_bm));
+                                m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                                m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                                logger.log_event("rx", m);
+                            }
+                            self.send_sack(
+                                p_hdr.src,
+                                p_hdr.seq,
+                                all_ok,
+                                0,
+                                &rx,
+                                None,
+                                reply_slot_p,
+                                sess_id_p,
+                                Some(p_bm),
+                                p_sc as u8,
+                            );
+                            let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
+                            if let Some(f) = cb {
+                                for (sid, off, chunk, fin) in delivered_p {
+                                    f(sid, off, chunk, fin);
+                                }
+                            }
+                            self.emit_status();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            self.record_heard_and_spot(&hdr.callsign, &rx, &pkt, "HDR_ONLY", "", "", None, 0, None, false);
+            self.trace(&format!(
+                "[RX] Hdr=OK ({} {} seq={} rv={}) | Pay=CRC_FAIL -> NACK next_rv={} | SNR={:+.1}dB EVM={:.1}dB CFO={:+.1}Hz peak={rx_peak:.3}",
+                hdr.callsign,
+                hdr.gear_id.as_str(),
+                hdr.seq_num,
+                rx.rv,
+                rx.next_rv_needed,
+                rx.est_snr_db,
+                rx.evm_db,
+                rx.total_cfo_hz
+            ));
+            if let Some(logger) = &self.logger {
+                let wav_p = if !pkt.is_baseband {
+                    logger.maybe_save_failed_wav(
+                        &pkt.audio,
+                        pkt.fs_hz as u32,
+                        false,
+                        &format!("crcfail_rv{}", rx.rv),
+                        hdr.gear_id.as_str(),
+                        hdr.seq_num,
+                    )
+                } else {
+                    None
+                };
+                let mut m = JsonMap::new();
+                m.insert("detected".to_owned(), json!(true));
+                m.insert("hdr_ok".to_owned(), json!(true));
+                m.insert("pay_ok".to_owned(), json!(false));
+                m.insert("src".to_owned(), json!(hdr.callsign));
+                m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
+                m.insert("seq".to_owned(), json!(hdr.seq_num));
+                m.insert("rv".to_owned(), json!(rx.rv));
+                m.insert("next_rv".to_owned(), json!(rx.next_rv_needed));
+                m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
+                m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+                m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+                m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
+                m.insert("hum_hz".to_owned(), json!(round2(rx.hum_freq_hz)));
+                m.insert("hum_gain_db".to_owned(), json!(round2(rx.hum_gain_db)));
+                m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
+                m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+                m.insert("saved_wav".to_owned(), json!(wav_p));
+                logger.log_event("rx", m);
+            }
+            let (peer_opt, reply_slot, sess_id) = {
+                let st = self.state.lock().unwrap();
+                let p = if st.link_state == LinkState::Connected {
+                    st.peer_addr.clone()
+                } else {
+                    None
+                };
+                (p, st.session_carrier_hz, st.session_id)
+            };
+            if let Some(peer) = peer_opt {
+                if hdr.callsign.eq_ignore_ascii_case(&peer.callsign) {
+                    self.send_sack(
+                        peer,
+                        hdr.seq_num,
+                        false,
+                        rx.next_rv_needed,
+                        &rx,
+                        None,
+                        reply_slot,
+                        sess_id,
+                        Some(0),
+                        0,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Case B: Payload CRC-32 PASSED -> unpack L2Frame
+        let Ok(frame) = unpack_l2_frame(&rx.payload) else {
+            return;
+        };
+        let hum_s = if rx.hum_freq_hz > 0.0 {
+            format!(" Hum={:.0}Hz", rx.hum_freq_hz)
+        } else {
+            String::new()
+        };
+        let comb_s = if rx.harq_combined {
+            format!(" HARQ({}RVs)", rx.harq_rv_count)
+        } else {
+            String::new()
+        };
+        self.trace(&format!(
+            "[RX] {} {}->{} ({} @{:.0}Hz seq={} rv={}{comb_s}) | SNR={:+.1}dB EVM={:.1}dB tau={:.2}ms CFO={:+.1}Hz peak={rx_peak:.3}{hum_s}",
+            ftype_name(frame.ftype),
+            frame.src.format_call(),
+            frame.dst.format_call(),
+            hdr.gear_id.as_str(),
+            pkt.carrier_hz,
+            frame.seq,
+            rx.rv,
+            rx.est_snr_db,
+            rx.evm_db,
+            rx.delay_spread_ms,
+            rx.total_cfo_hz
+        ));
+        if let Some(logger) = &self.logger {
+            let mut m = JsonMap::new();
+            m.insert("detected".to_owned(), json!(true));
+            m.insert("hdr_ok".to_owned(), json!(true));
+            m.insert("pay_ok".to_owned(), json!(true));
+            m.insert("ftype".to_owned(), json!(ftype_name(frame.ftype)));
+            m.insert("src".to_owned(), json!(frame.src.format_call()));
+            m.insert("dst".to_owned(), json!(frame.dst.format_call()));
+            m.insert("stream_id".to_owned(), json!(frame.stream_id));
+            m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
+            m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
+            m.insert("seq".to_owned(), json!(frame.seq));
+            m.insert("rv".to_owned(), json!(rx.rv));
+            m.insert("harq_rvs".to_owned(), json!(rx.harq_rv_count));
+            m.insert("payload_bytes".to_owned(), json!(rx.payload.len()));
+            m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+            m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+            m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
+            m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+            m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+            m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
+            m.insert("hum_hz".to_owned(), json!(round2(rx.hum_freq_hz)));
+            m.insert("hum_gain_db".to_owned(), json!(round2(rx.hum_gain_db)));
+            m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
+            m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+            logger.log_event("rx", m);
+        }
+
+        // Extract optional telemetry grid/power for Heard List + unified SPOT_RX
+        let mut tx_grid = String::new();
+        let mut tx_pwr_dbm: Option<u8> = None;
+        if frame.ftype == FrameType::Dgram
+            && frame.stream_id == StreamId::Telemetry as u8
+            && !frame.payload.is_empty()
+        {
+            if let Ok(CborValue::Map(entries)) = cbor_loads(&frame.payload) {
+                for (k, v) in &entries {
+                    if let Some(ks) = cbor_as_str(k) {
+                        if ks == "grid" {
+                            if let Some(gs) = cbor_as_str(v) {
+                                tx_grid = gs.trim().to_owned();
+                            }
+                        } else if ks == "pwr_dbm" {
+                            if let Some(p) = cbor_as_i64(v) {
+                                tx_pwr_dbm = Some(p.clamp(0, 63) as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        rx.carrier_hz = pkt.carrier_hz;
+        let spot = self.record_heard_and_spot(
+            &frame.src.format_call(),
+            &rx,
+            &pkt,
+            ftype_name(frame.ftype),
+            &frame.dst.format_call(),
+            &tx_grid,
+            tx_pwr_dbm,
+            0,
+            Some(frame.stream_id),
+            true,
+        );
+
+        let (addressed_to_us, monitor_dgrams) = {
+            let st = self.state.lock().unwrap();
+            (st.is_addressed_to_us(&frame.dst), st.monitor_dgrams)
+        };
+
+        // Connectionless DGRAM
+        if frame.ftype == FrameType::Dgram {
+            if !addressed_to_us && !frame.dst.broadcast && !monitor_dgrams {
+                return;
+            }
+            let now_mono = Instant::now();
+            let dedup_key = (frame.src.format_call(), frame.seq);
+            let (is_dup, should_ack, force_n) = {
+                let mut st = self.state.lock().unwrap();
+                st.frames_rx += 1;
+                if st.rx_dgram_dedup.len() > 256 {
+                    let ttl = st.dgram_dedup_ttl_sec;
+                    st.rx_dgram_dedup
+                        .retain(|_, ts| now_mono.saturating_duration_since(*ts).as_secs_f64() <= ttl);
+                }
+                let prev_ts = st.rx_dgram_dedup.get(&dedup_key).copied();
+                let is_dup = prev_ts
+                    .is_some_and(|t| now_mono.saturating_duration_since(t).as_secs_f64() <= st.dgram_dedup_ttl_sec);
+                st.rx_dgram_dedup.insert(dedup_key, now_mono);
+
+                let want_ack = frame.is_ack_req()
+                    && !st.tx_hold
+                    && (addressed_to_us || (frame.dst.broadcast && st.auto_ack_anycast_dgrams));
+                let mut fn_flag = hdr.narrow_mode || st.narrow_only || st.narrow_locked;
+                if want_ack {
+                    st.last_interrogation_mono = Some(now_mono);
+                    if st.unattended {
+                        let dial_hz = self.backend.get_dial_freq_hz();
+                        if !self.backend.has_live_cat_freq()
+                            || dial_hz.is_none_or(|d| !in_acds_wide_subband(d, pkt.carrier_hz, GearId::G2))
+                        {
+                            fn_flag = true;
+                        }
+                    }
+                }
+                (is_dup, want_ack, fn_flag)
+            };
+
+            if should_ack {
+                self.send_sack(
+                    frame.src.clone(),
+                    frame.seq,
+                    true,
+                    0,
+                    &rx,
+                    Some(force_n),
+                    pkt.carrier_hz,
+                    0,
+                    None,
+                    0,
+                );
+            }
+
+            if !is_dup {
+                let (dgram_cb, meta_cb) = {
+                    let cbs = self.callbacks.lock().unwrap();
+                    (cbs.on_dgram_rx.clone(), cbs.on_dgram_rx_meta.clone())
+                };
+                if let Some(f) = dgram_cb {
+                    f(frame.src.clone(), frame.stream_id, frame.payload.clone(), rx.est_snr_db);
+                }
+                if let Some(f) = meta_cb {
+                    f(DgramRxMeta {
+                        src: frame.src.format_call(),
+                        dst: frame.dst.format_call(),
+                        addressed_to_us,
+                        broadcast: frame.dst.broadcast,
+                        stream_id: frame.stream_id,
+                        seq: frame.seq,
+                        gear: hdr.gear_id,
+                        rv: rx.rv,
+                        harq_combined: rx.harq_combined,
+                        ack_req: frame.is_ack_req(),
+                        snr_db: round2(rx.est_snr_db),
+                        evm_db: round2(rx.evm_db),
+                        cfo_hz: round2(rx.total_cfo_hz),
+                        carrier_hz: round1(pkt.carrier_hz),
+                        rf_freq_hz: spot.get("rf_freq_hz").and_then(|v| v.as_f64()),
+                        delay_spread_ms: round3(rx.delay_spread_ms),
+                        coherence: round3(rx.doppler_coherence),
+                        ts_utc: spot
+                            .get("ts_utc")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        payload: frame.payload.clone(),
+                    });
+                }
+            }
+            self.emit_status();
+            return;
+        }
+
+        if !addressed_to_us && !frame.dst.broadcast {
+            return;
+        }
+
+        let is_from_peer = {
+            let mut st = self.state.lock().unwrap();
+            st.frames_rx += 1;
+            let sess_matches = st.session_id == 0 || frame.session_id == st.session_id;
+            let from_peer = st.peer_addr.as_ref() == Some(&frame.src)
+                && (frame.ftype == FrameType::Connect || sess_matches);
+            if from_peer {
+                st.consecutive_link_timeouts = 0;
+                st.last_peer_rx_mono = Some(Instant::now());
+                st.busy_tx_wait_since = None;
+            }
+            from_peer
+        };
+        if is_from_peer {
+            self.backend.notify_peer_frame_decoded();
+        }
+
+        match frame.ftype {
+            FrameType::IdFrame => {
+                self.emit_status();
+            }
+            FrameType::Connect => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_connect(&frame, &hdr, &rx, &pkt);
+            }
+            FrameType::ConnBusy => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_conn_busy(&frame);
+            }
+            FrameType::ConnAck => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_conn_ack(&frame);
+            }
+            FrameType::Disconnect => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_disconnect(&frame);
+            }
+            FrameType::StreamResume => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_stream_resume(&frame, &rx);
+            }
+            FrameType::Sack => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_sack(&frame);
+            }
+            FrameType::Data => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_data(&frame, &rx, &pkt);
+            }
+            FrameType::DataBurst => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_data_burst(&frame, &rx, &pkt);
+            }
+            FrameType::Dgram => {}
+        }
+    }
+
+    fn handle_connect(
+        &self,
+        frame: &L2Frame,
+        hdr: &ohf_phy::BurstHeader,
+        rx: &HarqRxResult,
+        pkt: &RxBurstPacket,
+    ) {
+        let dial_hz = self.backend.get_dial_freq_hz();
+        let cached_dial = self.backend.cached_dial_freq_hz();
+        let has_live_cat = self.backend.has_live_cat_freq();
+        let rx_slot_hz = if hdr.narrow_mode {
+            pkt.carrier_hz
+        } else {
+            USB_CARRIER_HZ as f64
+        };
+
+        let mut traces: Vec<String> = Vec::new();
+        let mut notify_peer = false;
+        let mut emit_s = false;
+        let mut old_peer: Option<String> = None;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.accept_inbound_connects {
+                return;
+            }
+            if st.tx_hold {
+                traces.push(format!(
+                    "[TX-HOLD] Ignored inbound CONNECT from {} while TX Hold is ON",
+                    frame.src.format_call()
+                ));
+            } else if matches!(st.link_state, LinkState::Connected | LinkState::Connecting)
+                && st.peer_addr.as_ref().is_some_and(|p| p != &frame.src)
+            {
+                let (probing, probe_msg) = st.probe_silent_peer_locked();
+                if let Some(m) = probe_msg {
+                    traces.push(m);
+                }
+                if probing {
+                    traces.push(format!(
+                        "[L2] Deferred CONNECT from {}: probing silent peer {}",
+                        frame.src.format_call(),
+                        st.peer_addr.as_ref().unwrap().format_call()
+                    ));
+                } else {
+                    let active_peer = st.peer_addr.as_ref().unwrap().format_call();
+                    traces.push(format!(
+                        "[L2] Busy ({} with {active_peer}) — rejecting CONNECT from {} with CONN_BUSY",
+                        st.link_state.as_str(),
+                        frame.src.format_call()
+                    ));
+                    let caller_key = frame.src.format_call();
+                    let now_b = Instant::now();
+                    let cooled = st
+                        .busy_reply_sent
+                        .get(&caller_key)
+                        .is_none_or(|t| now_b.saturating_duration_since(*t).as_secs_f64() >= CONN_BUSY_COOLDOWN_SEC);
+                    if cooled {
+                        st.busy_reply_sent.insert(caller_key, now_b);
+                        if st.busy_reply_sent.len() > 64 {
+                            st.busy_reply_sent
+                                .retain(|_, ts| now_b.saturating_duration_since(*ts).as_secs_f64() <= 60.0);
+                        }
+                        let mut force_n_busy = hdr.narrow_mode || st.narrow_only || st.narrow_locked;
+                        let mut allow_busy_tx = true;
+                        if st.unattended {
+                            if !has_live_cat || dial_hz.is_none_or(|d| d <= 0.0) {
+                                allow_busy_tx = false;
+                            } else if let Some(d) = dial_hz {
+                                if !in_acds_wide_subband(d, rx_slot_hz, GearId::G1) {
+                                    force_n_busy = true;
+                                    if !in_acds_narrow_subband(d, rx_slot_hz, GearId::N1) {
+                                        allow_busy_tx = false;
+                                    }
+                                }
+                            }
+                        }
+                        if allow_busy_tx {
+                            st.last_interrogation_mono = Some(now_b);
+                            let (busy_gear, _) =
+                                st.reply_and_rec_gear_locked(rx, force_n_busy, st.control_gear);
+                            let seq = st.alloc_seq();
+                            let mut busy_frame =
+                                L2Frame::new(FrameType::ConnBusy, frame.dst.clone(), frame.src.clone());
+                            busy_frame.seq = seq;
+                            busy_frame.session_id = frame.session_id;
+                            busy_frame.flags = FrameFlags {
+                                eot_id: true,
+                                narrow: force_n_busy,
+                                ..Default::default()
+                            }
+                            .to_u8();
+                            busy_frame.meta = vec![
+                                cbor_kv("ack_seq", CborValue::Integer((frame.seq as i64).into())),
+                                cbor_kv("reason", CborValue::Text("busy".to_owned())),
+                                cbor_kv("peer", CborValue::Text(active_peer)),
+                            ];
+                            st.queue_control_tx_locked(busy_frame, busy_gear, rx_slot_hz, false, cached_dial);
+                        }
+                    }
+                }
+            } else {
+                let is_dup_connect = st.link_state == LinkState::Connected
+                    && st.peer_addr.as_ref() == Some(&frame.src)
+                    && ((frame.session_id != 0 && frame.session_id == st.session_id)
+                        || (frame.session_id == 0 && st.last_connect_seq == Some(frame.seq)));
+
+                if !is_dup_connect {
+                    st.restore_base_narrow_mode_locked();
+                }
+
+                let mut reg_blocked = false;
+                if st.unattended {
+                    if !has_live_cat || dial_hz.is_none_or(|d| d <= 0.0) {
+                        st.regulatory_blocks += 1;
+                        traces.push(
+                            "[REGULATORY] Inbound CONNECT ignored in --unattended mode: live CAT dial frequency is unknown or stale.".to_owned(),
+                        );
+                        reg_blocked = true;
+                    } else if let Some(d) = dial_hz {
+                        let allow_wide = !st.narrow_locked
+                            && !st.base_narrow_only
+                            && !hdr.narrow_mode
+                            && in_acds_wide_subband(d, rx_slot_hz, GearId::G1);
+                        if !allow_wide {
+                            if !in_acds_narrow_subband(d, rx_slot_hz, GearId::N1) {
+                                st.regulatory_blocks += 1;
+                                traces.push(format!(
+                                    "[REGULATORY] Inbound CONNECT ignored at {:.4} MHz in --unattended mode: outside US HF RTTY/data subbands authorized under § 97.221.",
+                                    d / 1e6
+                                ));
+                                reg_blocked = true;
+                            } else {
+                                st.session_forced_narrow = true;
+                                st.narrow_only = true;
+                                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                                st.control_gear = GearId::N1;
+                            }
+                        }
+                    }
+                } else if (st.narrow_only
+                    || st.narrow_locked
+                    || frame.is_narrow()
+                    || (hdr.narrow_mode && (rx_slot_hz - USB_CARRIER_HZ as f64).abs() > 50.0))
+                    && !st.narrow_only
+                {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                    st.control_gear = GearId::N1;
+                }
+
+                if !reg_blocked {
+                    if !is_dup_connect {
+                        let crossed_id = if st.link_state == LinkState::Connecting
+                            && st.peer_addr.as_ref() == Some(&frame.src)
+                        {
+                            st.session_id
+                        } else {
+                            0
+                        };
+                        old_peer = st.reset_session_state_locked(false);
+                        let mut sid = if frame.session_id != 0 {
+                            frame.session_id
+                        } else {
+                            st.alloc_session_id()
+                        };
+                        if crossed_id != 0 {
+                            sid = sid.min(crossed_id);
+                        }
+                        st.session_id = sid;
+                        st.last_disconnect_reason.clear();
+                    }
+                    notify_peer = true;
+                    let now_i = Instant::now();
+                    st.last_interrogation_mono = Some(now_i);
+                    st.last_peer_rx_mono = Some(now_i);
+                    st.peer_addr = Some(frame.src.clone());
+                    st.active_called_addr = Some(frame.dst.clone());
+                    st.connect_originator = "remote".to_owned();
+                    st.session_carrier_hz = rx_slot_hz;
+                    st.last_connect_seq = Some(frame.seq);
+                    st.link_state = LinkState::Connected;
+
+                    st.peer_supports_zstd = meta_string_list(frame, "comp")
+                        .iter()
+                        .any(|s| s == "zstd");
+                    st.peer_capabilities = meta_string_list(frame, "caps");
+
+                    let (reply_gear, rec_gear) =
+                        st.reply_and_rec_gear_locked(rx, st.narrow_only, st.control_gear);
+                    st.acm
+                        .update_from_feedback(None, None, Some(rec_gear), true, 0);
+
+                    let comp_vals: Vec<CborValue> = supported_comp_names()
+                        .into_iter()
+                        .map(|s| CborValue::Text(s.to_owned()))
+                        .collect();
+                    let cap_vals: Vec<CborValue> = st
+                        .capabilities
+                        .iter()
+                        .map(|s| CborValue::Text(s.clone()))
+                        .collect();
+                    let seq = st.alloc_seq();
+                    let mut reply =
+                        L2Frame::new(FrameType::ConnAck, st.session_local_addr(), frame.src.clone());
+                    reply.seq = seq;
+                    reply.session_id = st.session_id;
+                    reply.flags = FrameFlags {
+                        eot_id: true,
+                        narrow: st.narrow_only,
+                        ..Default::default()
+                    }
+                    .to_u8();
+                    reply.meta = vec![
+                        cbor_kv("ack_seq", CborValue::Integer((frame.seq as i64).into())),
+                        cbor_kv("snr", CborValue::Integer((rx.est_snr_db.round() as i64).into())),
+                        cbor_kv("evm", CborValue::Integer((rx.evm_db.round() as i64).into())),
+                        cbor_kv("rec_gear", CborValue::Text(rec_gear.as_str().to_owned())),
+                        cbor_kv("comp", CborValue::Array(comp_vals)),
+                        cbor_kv("caps", CborValue::Array(cap_vals)),
+                    ];
+                    let sess_c = st.session_carrier_hz;
+                    st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
+                    emit_s = true;
+                }
+            }
+        }
+
+        if let Some(old_cs) = old_peer {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if notify_peer {
+            self.backend.notify_peer_frame_decoded();
+        }
+        for m in traces {
+            self.trace(&m);
+        }
+        if emit_s {
+            self.emit_state();
+        }
+    }
+
+    fn handle_conn_busy(&self, frame: &L2Frame) {
+        let mut trace_msg = None;
+        let mut log_info = None;
+        let mut old_peer = None;
+        let mut emit_s = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64);
+            let seq_ok = st.in_flight.as_ref().is_none_or(|inf| {
+                ack_seq == Some(inf.seq as i64)
+                    || (st.session_id != 0 && frame.session_id == st.session_id)
+            });
+            if st.link_state == LinkState::Connecting
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && sess_ok
+                && seq_ok
+            {
+                let reason = frame
+                    .meta_get("reason")
+                    .and_then(cbor_as_str)
+                    .unwrap_or("busy")
+                    .to_owned();
+                let busy_peer = frame
+                    .meta_get("peer")
+                    .and_then(cbor_as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let with_s = if busy_peer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" with {busy_peer}")
+                };
+                trace_msg = Some(format!(
+                    "[L2] {} rejected CONNECT ({reason}{with_s}) — returning to IDLE",
+                    frame.src.format_call()
+                ));
+                log_info = Some((frame.src.format_call(), reason.clone(), busy_peer));
+                old_peer = st.reset_session_state_locked(false);
+                st.last_disconnect_reason = reason;
+                st.link_state = LinkState::Idle;
+                st.peer_addr = None;
+                st.connect_originator.clear();
+                st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                st.restore_base_narrow_mode_locked();
+                emit_s = true;
+            }
+        }
+        if let Some(old_cs) = old_peer {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if let Some(m) = trace_msg {
+            self.trace(&m);
+        }
+        if let Some((dst, reason, busy_peer)) = log_info {
+            if let Some(logger) = &self.logger {
+                let mut m = JsonMap::new();
+                m.insert("dst".to_owned(), json!(dst));
+                m.insert("reason".to_owned(), json!(reason));
+                m.insert("busy_peer".to_owned(), json!(busy_peer));
+                logger.log_event("conn_busy", m);
+            }
+        }
+        if emit_s {
+            self.emit_state();
+        }
+    }
+
+    fn handle_conn_ack(&self, frame: &L2Frame) {
+        let mut emit_s = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64);
+            let matched = st.link_state == LinkState::Connecting
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && st.in_flight.as_ref().is_some_and(|inf| {
+                    ack_seq == Some(inf.seq as i64)
+                        || (st.session_id != 0 && frame.session_id == st.session_id)
+                });
+            if matched {
+                if frame.session_id != 0 {
+                    st.session_id = frame.session_id;
+                }
+                st.in_flight = None;
+                st.link_state = LinkState::Connected;
+                if frame.is_narrow() && !st.narrow_only {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                    st.control_gear = GearId::N1;
+                }
+                st.peer_supports_zstd = meta_string_list(frame, "comp")
+                    .iter()
+                    .any(|s| s == "zstd");
+                st.peer_capabilities = meta_string_list(frame, "caps");
+                let snr = frame.meta_get("snr").and_then(cbor_as_f64);
+                let evm = frame.meta_get("evm").and_then(cbor_as_f64);
+                let rec = frame
+                    .meta_get("rec_gear")
+                    .and_then(cbor_as_str)
+                    .and_then(GearId::from_str_id);
+                st.acm.update_from_feedback(snr, evm, rec, true, 0);
+                if let Some(r) = rec {
+                    st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                }
+                emit_s = true;
+            }
+        }
+        if emit_s {
+            self.emit_state();
+        }
+    }
+
+    fn handle_disconnect(&self, frame: &L2Frame) {
+        let dial_hz = self.backend.cached_dial_freq_hz();
+        let mut ignored_trace = None;
+        let mut old_peer = None;
+        let mut emit_s = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            if st.link_state == LinkState::Idle
+                || st.peer_addr.as_ref() != Some(&frame.src)
+                || !sess_ok
+            {
+                ignored_trace = Some(format!(
+                    "[L2] Ignored DISCONNECT from {} (sid=0x{:04x}, active=0x{:04x})",
+                    frame.src.format_call(),
+                    frame.session_id,
+                    st.session_id
+                ));
+            } else {
+                let had_tx = st.session_had_tx || st.id_tracker.id_due_eot();
+                if st.cw_id_enabled {
+                    if had_tx {
+                        st.queue_cw_id_locked("peer_disconnect", "", 0.15, 15.0);
+                    }
+                } else if st.id_tracker.id_due_eot() {
+                    let dst = st
+                        .peer_addr
+                        .clone()
+                        .unwrap_or_else(|| CallsignAddress::parse("CQ").unwrap());
+                    let seq = st.alloc_seq();
+                    let mut id_f = L2Frame::new(FrameType::IdFrame, st.local_addr.clone(), dst);
+                    id_f.seq = seq;
+                    id_f.session_id = st.session_id;
+                    id_f.flags = FrameFlags {
+                        eot_id: true,
+                        ..Default::default()
+                    }
+                    .to_u8();
+                    id_f.meta = vec![cbor_kv(
+                        "id",
+                        CborValue::Text(format!("DE {} 73", st.local_addr.format_call())),
+                    )];
+                    let ctrl_g = st.control_gear;
+                    let c_hz = st.session_carrier_hz;
+                    st.queue_control_tx_locked(id_f, ctrl_g, c_hz, false, dial_hz);
+                }
+                old_peer = st.reset_session_state_locked(false);
+                st.last_disconnect_reason = "peer_disconnect".to_owned();
+                st.link_state = LinkState::Idle;
+                st.peer_addr = None;
+                st.connect_originator.clear();
+                st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                st.restore_base_narrow_mode_locked();
+                emit_s = true;
+            }
+        }
+        if let Some(old_cs) = old_peer {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if let Some(m) = ignored_trace {
+            self.trace(&m);
+        }
+        if emit_s {
+            self.emit_state();
+        }
+    }
+
+    fn handle_stream_resume(&self, frame: &L2Frame, rx: &HarqRxResult) {
+        let rx_off = frame
+            .meta_get("rx_offset")
+            .and_then(cbor_as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let (ok, reply_slot, sess_id) = {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            if st.link_state != LinkState::Connected
+                || st.peer_addr.as_ref() != Some(&frame.src)
+                || !sess_ok
+            {
+                (false, USB_CARRIER_HZ as f64, 0)
+            } else {
+                let s = st.open_stream_locked(frame.stream_id, "", true, false, 0);
+                s.tx_offset = rx_off;
+                s.tx_acked_offset = rx_off;
+                s.tx_buf.clear();
+                st.retry_subframes
+                    .retain(|sf| sf.stream_id != frame.stream_id);
+                (true, st.session_carrier_hz, st.session_id)
+            }
+        };
+        if !ok {
+            return;
+        }
+        let cb = self.callbacks.lock().unwrap().on_stream_resume_req.clone();
+        if let Some(f) = cb {
+            f(frame.stream_id, rx_off);
+        }
+        self.send_sack(
+            frame.src.clone(),
+            frame.seq,
+            true,
+            0,
+            rx,
+            None,
+            reply_slot,
+            sess_id,
+            None,
+            0,
+        );
+    }
+
+    fn handle_sack(&self, frame: &L2Frame) {
+        let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64).unwrap_or(-1);
+        let ok = frame.meta_get("ok").and_then(cbor_as_bool).unwrap_or(false);
+        let next_rv = frame
+            .meta_get("next_rv")
+            .and_then(cbor_as_i64)
+            .unwrap_or(0)
+            .clamp(0, 3) as u8;
+        let ack_bitmap = frame
+            .meta_get("ack_bitmap")
+            .and_then(cbor_as_i64)
+            .unwrap_or(0) as u16;
+        let sub_count = frame
+            .meta_get("sub_count")
+            .and_then(cbor_as_i64)
+            .unwrap_or(0) as usize;
+        let peer_snr = frame.meta_get("snr").and_then(cbor_as_f64);
+        let peer_evm = frame.meta_get("evm").and_then(cbor_as_f64);
+        let rec_gear_str = frame.meta_get("rec_gear").and_then(cbor_as_str).map(ToOwned::to_owned);
+        let rec_gear = rec_gear_str.as_deref().and_then(GearId::from_str_id);
+
+        let mut dgram_ack_evt: Option<DgramAckInfo> = None;
+        let mut tx_check_gear: Option<GearId> = None;
+        let mut partial_trace: Option<String> = None;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            let matches_inf = st.in_flight.as_ref().is_some_and(|inf| {
+                inf.seq as i64 == ack_seq
+                    && st.peer_addr.as_ref() == Some(&frame.src)
+                    && sess_ok
+            });
+            if matches_inf {
+                let inf = st.in_flight.clone().unwrap();
+                if ok {
+                    let rv_used = if inf.attempts > 1 && !inf.had_harq_nack && inf.rv == 3 {
+                        1
+                    } else {
+                        inf.rv
+                    };
+                    if !inf.subframes.is_empty() {
+                        for sf in &inf.subframes {
+                            if let Some(s) = st.streams.get_mut(&sf.stream_id) {
+                                s.tx_acked_offset =
+                                    s.tx_acked_offset.max(sf.stream_offset + sf.raw_data.len() as u64);
+                            }
+                        }
+                    } else if inf.frame.ftype == FrameType::Data {
+                        if let Some(s) = st.streams.get_mut(&inf.frame.stream_id) {
+                            s.tx_acked_offset = s.tx_acked_offset.max(
+                                inf.frame.stream_offset as u64 + inf.raw_payload_len as u64,
+                            );
+                        }
+                    }
+                    st.in_flight = None;
+                    tx_check_gear = Some(inf.gear_id);
+                    st.acm
+                        .update_from_feedback(peer_snr, peer_evm, rec_gear, true, rv_used);
+                } else if inf.frame.ftype == FrameType::DataBurst
+                    && sub_count == inf.subframes.len()
+                    && ack_bitmap != 0
+                {
+                    let mut missing = Vec::new();
+                    let mut acked_n = 0usize;
+                    for (idx_sf, sf) in inf.subframes.into_iter().enumerate() {
+                        if (ack_bitmap & (1u16 << idx_sf)) != 0 {
+                            acked_n += 1;
+                            if let Some(s) = st.streams.get_mut(&sf.stream_id) {
+                                s.tx_acked_offset =
+                                    s.tx_acked_offset.max(sf.stream_offset + sf.raw_data.len() as u64);
+                            }
+                        } else {
+                            missing.push(sf);
+                        }
+                    }
+                    let n_miss = missing.len();
+                    if !missing.is_empty() {
+                        missing.append(&mut st.retry_subframes);
+                        st.retry_subframes = missing;
+                    }
+                    st.in_flight = None;
+                    tx_check_gear = Some(inf.gear_id);
+                    partial_trace = Some(format!(
+                        "[L2] Partial SACK seq={ack_seq}: {acked_n}/{sub_count} subframes ACKed, retrying {n_miss} selectively"
+                    ));
+                    st.acm
+                        .update_from_feedback(peer_snr, peer_evm, rec_gear, true, 1);
+                } else if let Some(inf_mut) = st.in_flight.as_mut() {
+                    inf_mut.rv = next_rv;
+                    inf_mut.peer_has_rv0 = inf_mut.rv >= 1;
+                    inf_mut.had_harq_nack = true;
+                    inf_mut.nack_ready = true;
+                    let cur_rv = inf_mut.rv;
+                    if peer_snr.is_some() {
+                        st.acm
+                            .update_from_feedback(peer_snr, peer_evm, None, true, cur_rv);
+                    }
+                }
+            } else if ack_seq >= 0 {
+                let seq_u16 = ack_seq as u16;
+                if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
+                    if ok {
+                        tx_check_gear = Some(dgram_gear);
+                    }
+                    dgram_ack_evt = Some(DgramAckInfo {
+                        src: frame.src.format_call(),
+                        ack_seq: seq_u16,
+                        ok,
+                        snr_db: peer_snr,
+                        evm_db: peer_evm,
+                        rec_gear: rec_gear_str,
+                    });
+                } else if st.link_state == LinkState::Connected
+                    && st.peer_addr.as_ref() == Some(&frame.src)
+                    && sess_ok
+                    && (peer_snr.is_some() || rec_gear.is_some())
+                {
+                    st.acm.update_from_feedback(
+                        peer_snr,
+                        peer_evm,
+                        rec_gear,
+                        ok,
+                        if ok { 0 } else { 3 },
+                    );
+                }
+            }
+        }
+
+        if let Some(m) = partial_trace {
+            self.trace(&m);
+        }
+        if let Some(g) = tx_check_gear {
+            self.record_tx_quality(peer_evm, g, &frame.src.format_call());
+        }
+        if let Some(evt) = dgram_ack_evt {
+            let cb = self.callbacks.lock().unwrap().on_dgram_ack.clone();
+            if let Some(f) = cb {
+                f(evt);
+            }
+        }
+        self.emit_status();
+    }
+
+    fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
+        let cached_dial = self.backend.cached_dial_freq_hz();
+        let (ok, reply_slot, sess_id, stale_trace) = {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            if st.link_state != LinkState::Connected
+                || st.peer_addr.as_ref() != Some(&frame.src)
+                || !sess_ok
+            {
+                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, frame, rx, pkt, cached_dial);
+                (false, USB_CARRIER_HZ as f64, 0, tr)
+            } else {
+                (true, st.session_carrier_hz, st.session_id, None)
+            }
+        };
+        if let Some(m) = stale_trace {
+            self.trace(&m);
+        }
+        if !ok {
+            return;
+        }
+        self.send_sack(
+            frame.src.clone(),
+            frame.seq,
+            true,
+            0,
+            rx,
+            None,
+            reply_slot,
+            sess_id,
+            None,
+            0,
+        );
+        let delivered = {
+            let mut st = self.state.lock().unwrap();
+            st.deliver_stream_subframe_locked(
+                frame.seq,
+                -1,
+                frame.stream_id,
+                frame.stream_offset as u64,
+                &frame.payload,
+                frame.comp_alg(),
+                frame.is_fin(),
+                frame.is_urgent(),
+                frame.tx_epoch(),
+            )
+        };
+        let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
+        if let Some(f) = cb {
+            for (sid, off, chunk, fin) in delivered {
+                f(sid, off, chunk, fin);
+            }
+        }
+        self.emit_status();
+    }
+
+    fn handle_data_burst(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
+        let cached_dial = self.backend.cached_dial_freq_hz();
+        let (ok, reply_slot, sess_id, stale_trace) = {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
+            if st.link_state != LinkState::Connected
+                || st.peer_addr.as_ref() != Some(&frame.src)
+                || !sess_ok
+            {
+                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, frame, rx, pkt, cached_dial);
+                (false, USB_CARRIER_HZ as f64, 0, tr)
+            } else {
+                (true, st.session_carrier_hz, st.session_id, None)
+            }
+        };
+        if let Some(m) = stale_trace {
+            self.trace(&m);
+        }
+        if !ok {
+            return;
+        }
+        let n_subs = frame.subframes.len();
+        let full_bm = if n_subs > 0 {
+            ((1u32 << n_subs) - 1) as u16
+        } else {
+            0
+        };
+        self.send_sack(
+            frame.src.clone(),
+            frame.seq,
+            true,
+            0,
+            rx,
+            None,
+            reply_slot,
+            sess_id,
+            Some(full_bm),
+            n_subs as u8,
+        );
+        let mut delivered_b = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            for (sub_i, sf) in frame.subframes.iter().enumerate() {
+                delivered_b.extend(st.deliver_stream_subframe_locked(
+                    frame.seq,
+                    sub_i as i16,
+                    sf.stream_id,
+                    sf.stream_offset as u64,
+                    &sf.payload,
+                    sf.comp_alg(),
+                    sf.is_fin(),
+                    sf.is_urgent(),
+                    sf.tx_epoch(),
+                ));
+            }
+        }
+        let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
+        if let Some(f) = cb {
+            for (sid, off, chunk, fin) in delivered_b {
+                f(sid, off, chunk, fin);
+            }
+        }
+        self.emit_status();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn check_drop_condition(
+    now: Instant,
+    held_since: Option<Instant>,
+    ctx_dial_hz: Option<f64>,
+    dial: Option<f64>,
+    ctx_narrow: bool,
+    cur_narrow: bool,
+    ctx_ignore_busy: bool,
+    cur_ignore: bool,
+    timeout: f64,
+    tx_hold: bool,
+    is_disconnect: bool,
+) -> Option<(&'static str, String)> {
+    if let Some(since) = held_since {
+        let held = now.saturating_duration_since(since).as_secs_f64();
+        if timeout > 0.0 && held >= timeout {
+            let reason = if !tx_hold {
+                format!("channel stayed busy {timeout:.0} s")
+            } else {
+                format!("TX Hold / busy for {timeout:.0} s")
+            };
+            return Some(("expired", reason));
+        }
+        if is_disconnect && held >= DISCONNECT_MAX_HOLD_SEC {
+            return Some((
+                "expired",
+                format!("DISCONNECT held {DISCONNECT_MAX_HOLD_SEC:.0} s; session closed locally"),
+            ));
+        }
+    }
+    if let (Some(c_dial), Some(cur_dial)) = (ctx_dial_hz, dial) {
+        if (cur_dial - c_dial).abs() >= 100.0 {
+            return Some((
+                "canceled",
+                format!(
+                    "frequency changed ({:.4} -> {:.4} MHz)",
+                    c_dial / 1e6,
+                    cur_dial / 1e6
+                ),
+            ));
+        }
+    }
+    if ctx_narrow != cur_narrow {
+        return Some(("canceled", "mode changed (wide/narrow)".to_owned()));
+    }
+    if ctx_ignore_busy && !cur_ignore {
+        return Some(("canceled", "BUSY override turned off".to_owned()));
+    }
+    None
+}
+
+fn normalize_tx_expire(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else {
+        value.max(1.0)
+    }
+}
+
+fn port_name(stream_id: u8) -> String {
+    match StreamId::from_u8(stream_id) {
+        Some(StreamId::RawCq) => "RAW_CQ".to_owned(),
+        Some(StreamId::Chat) => "CHAT".to_owned(),
+        Some(StreamId::File) => "FILE".to_owned(),
+        Some(StreamId::Bbs) => "BBS".to_owned(),
+        Some(StreamId::Image) => "IMAGE".to_owned(),
+        Some(StreamId::Winlink) => "WINLINK".to_owned(),
+        Some(StreamId::Voice) => "VOICE".to_owned(),
+        Some(StreamId::Telemetry) => "TELEMETRY".to_owned(),
+        Some(StreamId::IpGateway) => "IP_GATEWAY".to_owned(),
+        Some(StreamId::Dtn) => "DTN".to_owned(),
+        Some(StreamId::Qso) => "QSO".to_owned(),
+        Some(StreamId::Aprs) => "APRS".to_owned(),
+        Some(StreamId::Kiss) => "KISS".to_owned(),
+        Some(StreamId::Extended) => "EXTENDED".to_owned(),
+        None => format!("port {stream_id}"),
+    }
+}
+
+fn ftype_name(ft: FrameType) -> &'static str {
+    match ft {
+        FrameType::Connect => "CONNECT",
+        FrameType::ConnAck => "CONN_ACK",
+        FrameType::Data => "DATA",
+        FrameType::Sack => "SACK",
+        FrameType::StreamResume => "STREAM_RESUME",
+        FrameType::Dgram => "DGRAM",
+        FrameType::IdFrame => "ID_FRAME",
+        FrameType::Disconnect => "DISCONNECT",
+        FrameType::ConnBusy => "CONN_BUSY",
+        FrameType::DataBurst => "DATA_BURST",
+    }
+}
+
+fn control_kind(frame: &L2Frame) -> String {
+    format!("CTRL/{}", ftype_name(frame.ftype))
+}
+
+fn meta_string_list(frame: &L2Frame, key: &str) -> Vec<String> {
+    match frame.meta_get(key) {
+        Some(CborValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| cbor_as_str(v).map(ToOwned::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn beacon_caps_names(caps: u8) -> Vec<String> {
+    const TABLE: &[(u8, &str)] = &[
+        (0x01, "CHAT"),
+        (0x02, "FILE"),
+        (0x04, "BBS"),
+        (0x08, "WINLINK"),
+        (0x10, "APRS"),
+        (0x20, "IGATE"),
+        (0x40, "DTN"),
+        (0x80, "NARROW"),
+    ];
+    TABLE
+        .iter()
+        .filter(|&&(mask, _)| (caps & mask) != 0)
+        .map(|&(_, name)| name.to_owned())
+        .collect()
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}

@@ -31,6 +31,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 num-complex = "0.4"
 rustfft = "6"
 realfft = "3"
+flate2 = "1"
+zstd = "0.13"
 ohf-proto = { path = "crates/ohf-proto" }
 ohf-phy = { path = "crates/ohf-phy" }
 ohf-l2 = { path = "crates/ohf-l2" }

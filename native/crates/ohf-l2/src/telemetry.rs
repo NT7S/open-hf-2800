@@ -1,0 +1,182 @@
+//! Structured UTC JSONL field-trial telemetry logger & capped failed-burst WAV recorder.
+//!
+//! Direct port of `modem/open_hf_l2/telemetry.py`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::Utc;
+use serde_json::{Map, Value};
+
+fn utc_now_iso() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn utc_stamp_compact() -> String {
+    Utc::now().format("%Y%m%d_%H%M%SZ").to_string()
+}
+
+/// Write normalized mono float64 samples `[-1, 1]` to a 16-bit PCM RIFF/WAVE file.
+pub fn write_wav_mono_16bit(path: &Path, samples: &[f64], fs_hz: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let num_samples = samples.len() as u32;
+    let data_bytes = num_samples.saturating_mul(2);
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = fs_hz.saturating_mul(2);
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&fs_hz.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+    fs::write(path, out)
+}
+
+struct LoggerState {
+    file: Option<File>,
+    failed_wavs_saved: usize,
+}
+
+/// Thread-safe JSONL session telemetry logger with optional failed-burst WAV capture.
+pub struct FieldTrialLogger {
+    pub log_dir: PathBuf,
+    pub callsign: String,
+    pub save_failed_wavs: bool,
+    pub max_failed_wavs: usize,
+    pub log_path: PathBuf,
+    pub wav_dir: PathBuf,
+    state: Mutex<LoggerState>,
+}
+
+impl FieldTrialLogger {
+    pub fn new(
+        log_dir: impl AsRef<Path>,
+        callsign: &str,
+        save_failed_wavs: bool,
+        max_failed_wavs: usize,
+    ) -> io::Result<Self> {
+        let log_dir = log_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&log_dir)?;
+        let callsign = callsign.trim().to_ascii_uppercase();
+        let stamp = utc_stamp_compact();
+        let safe_cs: String = callsign
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let log_path = log_dir.join(format!("ohf_session_{safe_cs}_{stamp}.jsonl"));
+        let wav_dir = log_dir.join("failed_bursts");
+        if save_failed_wavs {
+            fs::create_dir_all(&wav_dir)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&log_path)?;
+        Ok(Self {
+            log_dir,
+            callsign,
+            save_failed_wavs,
+            max_failed_wavs,
+            log_path,
+            wav_dir,
+            state: Mutex::new(LoggerState {
+                file: Some(file),
+                failed_wavs_saved: 0,
+            }),
+        })
+    }
+
+    pub fn log_event(&self, kind: &str, mut fields: Map<String, Value>) {
+        let mut obj = Map::new();
+        obj.insert("ts_utc".to_owned(), Value::String(utc_now_iso()));
+        obj.insert("kind".to_owned(), Value::String(kind.to_owned()));
+        obj.append(&mut fields);
+        if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
+            line.push('\n');
+            if let Ok(mut st) = self.state.lock() {
+                if let Some(fp) = st.file.as_mut() {
+                    let _ = fp.write_all(line.as_bytes());
+                    let _ = fp.flush();
+                }
+            }
+        }
+    }
+
+    pub fn log_startup(&self, mut config: Map<String, Value>) {
+        config.insert("callsign".to_owned(), Value::String(self.callsign.clone()));
+        config.insert(
+            "app_version".to_owned(),
+            Value::String(env!("CARGO_PKG_VERSION").to_owned()),
+        );
+        config.insert(
+            "os".to_owned(),
+            Value::String(format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)),
+        );
+        config.insert(
+            "core".to_owned(),
+            Value::String(format!("rust-ohf-l2-{}", env!("CARGO_PKG_VERSION"))),
+        );
+        self.log_event("startup", config);
+    }
+
+    pub fn maybe_save_failed_wav(
+        &self,
+        samples: &[f64],
+        fs_hz: u32,
+        is_baseband: bool,
+        reason: &str,
+        gear_id: &str,
+        seq: u16,
+    ) -> Option<String> {
+        if !self.save_failed_wavs || is_baseband || samples.is_empty() {
+            return None;
+        }
+        let idx = {
+            let mut st = self.state.lock().ok()?;
+            if st.failed_wavs_saved >= self.max_failed_wavs {
+                return None;
+            }
+            st.failed_wavs_saved += 1;
+            st.failed_wavs_saved
+        };
+        let fname = format!(
+            "{}_{:02}_{}_seq{}_{}.wav",
+            utc_stamp_compact(),
+            idx,
+            gear_id,
+            seq,
+            reason
+        );
+        let out_path = self.wav_dir.join(fname);
+        write_wav_mono_16bit(&out_path, samples, fs_hz).ok()?;
+        Some(out_path.to_string_lossy().into_owned())
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(mut fp) = st.file.take() {
+                let _ = fp.flush();
+            }
+        }
+    }
+}
