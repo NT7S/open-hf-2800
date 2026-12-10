@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import math
 import json
 import os
 from pathlib import Path
@@ -282,6 +283,20 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _busy_startup_fields(args: argparse.Namespace) -> dict[str, Any]:
+    """fix11: BUSY sensitivity preset and extra offset for the startup event and the engine's live settings."""
+    preset = (getattr(args, "busy_sensitivity", None) or "normal").strip().lower()
+    if preset not in ("normal", "low"):
+        preset = "normal"
+    try:
+        extra = float(getattr(args, "busy_threshold_offset_db", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        extra = 0.0
+    if not math.isfinite(extra):
+        extra = 0.0
+    return {"busy_sensitivity": preset, "busy_threshold_offset_db": round(extra, 2)}
+
+
 def cli_daemon(argv: list[str] | None = None) -> int:
     # Ensure redirected stdout/stderr pipes always emit valid UTF-8 on Windows venv installs
     # (prevents cp1252 em-dash/symbol bytes from closing ohf-gui's pipe and raising Errno 22).
@@ -394,6 +409,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         from .rig_io import busy_sensitivity_settings, busy_sensitivity_summary
 
         busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
+        _busy_fields = _busy_startup_fields(args)
+        engine_busy_preset = _busy_fields["busy_sensitivity"]
+        engine_busy_extra = _busy_fields["busy_threshold_offset_db"]
         if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
             print(f"[ohf-daemon] {busy_sensitivity_summary(args.busy_sensitivity, busy_sens)}", flush=True)
 
@@ -501,6 +519,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"),
                 omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 mkl_threads=os.environ.get("MKL_NUM_THREADS"),
+                **_busy_startup_fields(args),
             )
             if isinstance(backend, (SoundDeviceBackend, PipeWireCivBackend)):
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
@@ -546,6 +565,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             auto_ack_anycast_dgrams=args.auto_ack_anycast,
             tx_expire_sec=args.tx_expire_sec,
         )
+        engine.busy_sensitivity = engine_busy_preset
+        engine.busy_threshold_offset_db = engine_busy_extra
         if args.ignore_busy:
             print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)
         if args.unattended:
