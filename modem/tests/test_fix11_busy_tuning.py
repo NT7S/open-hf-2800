@@ -336,7 +336,7 @@ def test_band_change_restarts_floor_history():
     assert np.mean(hits) > 0.9
 
 
-def _bandpass(x: np.ndarray, lo_hz: float, hi_hz: float, fs: float, order: int = 4) -> np.ndarray:
+def _fft_bandpass(x: np.ndarray, lo_hz: float, hi_hz: float, fs: float, order: int = 4) -> np.ndarray:
     """Zero-dependency NumPy FFT bandpass matching a Butterworth magnitude response."""
     x_arr = np.asarray(x, dtype=np.float64)
     n = len(x_arr)
@@ -360,8 +360,8 @@ def _harmonic_voice(n, rng, fs=48_000):
     f0 = 120.0 * (1 + 0.1 * np.sin(2 * np.pi * 0.7 * np.arange(n) / fs))
     ph = 2 * np.pi * np.cumsum(f0) / fs
     v = sum(np.sin(h * ph) / h**0.7 for h in range(1, 24))
-    v = _bandpass(v, 400.0, 1400.0, fs, order=2) * 2 + v * 0.5
-    v = _bandpass(v, 300.0, 2700.0, fs, order=4)
+    v = _fft_bandpass(v, 400.0, 1400.0, fs, order=2) * 2 + v * 0.5
+    v = _fft_bandpass(v, 300.0, 2700.0, fs, order=4)
     return v / np.std(v), env
 
 
@@ -388,7 +388,7 @@ def test_ssb_voice_and_short_bursts_are_not_gated_as_static():
     spans = []
     for a in range(45, 68, 4):
         i, k = int(a * fs), int(0.3 * fs)
-        y[i : i + k] += _bandpass(rng.normal(0, 1, k), 300.0, 2700.0, fs, order=4) / 0.6 * 0.03
+        y[i : i + k] += _fft_bandpass(rng.normal(0, 1, k), 300.0, 2700.0, fs, order=4) / 0.6 * 0.03
         spans.append((a, a + 0.3))
     det = ChannelBusyDetector(fs_audio=fs)
     b = np.zeros(len(y) // det.hop, dtype=bool)
