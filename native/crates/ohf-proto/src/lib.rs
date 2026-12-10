@@ -161,6 +161,25 @@ mod tests {
         assert!(cancel_js.contains(r#""cmd":"TX_CANCEL""#));
         assert!(cancel_js.contains(r#""kind":"BEACON""#));
         assert_eq!(serde_json::from_str::<ControlCmd>(&cancel_js).unwrap(), cancel_bcn);
+
+        let ab = ControlCmd::Abort;
+        let ab_js = serde_json::to_string(&ab).unwrap();
+        assert!(ab_js.contains(r#""cmd":"ABORT""#));
+        assert_eq!(serde_json::from_str::<ControlCmd>(&ab_js).unwrap(), ab);
+
+        let cwid = ControlCmd::SetCwId { enabled: true };
+        let cwid_js = serde_json::to_string(&cwid).unwrap();
+        assert!(cwid_js.contains(r#""cmd":"SET_CW_ID""#));
+        assert_eq!(serde_json::from_str::<ControlCmd>(&cwid_js).unwrap(), cwid);
+
+        let id_now = ControlCmd::IdNow {
+            text: String::new(),
+            cw: true,
+        };
+        let id_js = serde_json::to_string(&id_now).unwrap();
+        assert!(id_js.contains(r#""cmd":"ID_NOW""#));
+        assert!(id_js.contains(r#""cw":true"#));
+        assert_eq!(serde_json::from_str::<ControlCmd>(&id_js).unwrap(), id_now);
     }
 
     #[test]

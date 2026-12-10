@@ -249,6 +249,8 @@ class L2ApiServer:
             status.get("tx_hold"),
             status.get("calibrating_tx"),
             status.get("tx_gain"),
+            status.get("cw_id_enabled"),
+            status.get("cw_id_tx_count"),
             status.get("rx_audio_drops"),
             status.get("rx_scans_shed"),
             bool(status.get("rx_scans_shed_recent")),
@@ -388,6 +390,14 @@ class L2ApiServer:
             if cmd == "DISCONNECT":
                 self.engine.disconnect()
                 return {"ok": True, "cmd": cmd}
+            if cmd == "ABORT":
+                self.engine.abort()
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd}
+            if cmd == "SET_CW_ID":
+                enabled = self.engine.set_cw_id_enabled(bool(req.get("enabled", True)))
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "cw_id_enabled": enabled}
             if cmd == "STREAM_OPEN":
                 self.engine.open_stream(
                     stream_id=int(req.get("stream_id", 1)),
@@ -503,7 +513,10 @@ class L2ApiServer:
                     return {"ok": True, "cmd": cmd, "freq_hz": actual_hz, "source": detail}
                 return {"ok": False, "cmd": cmd, "error": detail, "freq_hz": actual_hz}
             if cmd == "ID_NOW":
-                self.engine.send_station_id(str(req.get("text", "")))
+                if bool(req.get("cw", False)):
+                    self.engine.send_cw_id_now(str(req.get("text", "")))
+                else:
+                    self.engine.send_station_id(str(req.get("text", "")))
                 return {"ok": True, "cmd": cmd}
             if cmd == "LIST_AUDIO":
                 from .audio_devices import probe_audio_devices
@@ -702,6 +715,12 @@ class L2ApiClient:
 
     def cancel_dgrams(self) -> dict[str, Any]:
         return self.send_cmd({"cmd": "DGRAM_CANCEL"})
+
+    def abort(self) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "ABORT"})
+
+    def set_cw_id(self, enabled: bool = True) -> dict[str, Any]:
+        return self.send_cmd({"cmd": "SET_CW_ID", "enabled": bool(enabled)})
 
     def set_monitor(self, enabled: bool = True) -> dict[str, Any]:
         return self.send_cmd({"cmd": "SET_MONITOR", "enabled": bool(enabled)})

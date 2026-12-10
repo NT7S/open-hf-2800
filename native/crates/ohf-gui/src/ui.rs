@@ -7,11 +7,11 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
-    export_diagnostics_bundle, format_plain_summary, import_qsl_template, list_qsl_templates,
-    render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
-    ExportedBundle, InstallKind, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir,
-    UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL,
-    DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
+    list_qsl_templates, render_qsl_for_state, AppController, ConnectionState, DaemonMode,
+    DiagnosticReportInput, ExportedBundle, InstallKind, PttKind, QslTemplateEntry, QsoLogEntry,
+    ReportKind, TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
+    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -360,17 +360,42 @@ impl OhfGuiApp {
                         }
                     }
 
-                    for (lbl, mhz) in [("40m", 7.088), ("30m N", 10.133), ("20m", 14.115), ("10m", 28.110)] {
-                        let tip = if cat_live {
-                            format!("QSY via CAT to {mhz:.3} MHz ({lbl})")
-                        } else {
-                            format!("Set dial frequency to {mhz:.3} MHz ({lbl})")
-                        };
-                        if ui.small_button(lbl).on_hover_text(tip).clicked() {
-                            self.freq_mhz_input = format!("{mhz:.4}");
-                            self.ctrl.set_freq_hz(mhz * 1e6);
-                        }
-                    }
+                    let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
+                    let cur_band = cur_dial_hz
+                        .map(freq_to_band)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or("Band");
+                    egui::ComboBox::from_id_salt("qsy_band_pick")
+                        .width(66.0)
+                        .selected_text(cur_band)
+                        .show_ui(ui, |ui| {
+                            for &(lbl, mhz, note) in BAND_QSY_PRESETS {
+                                let target_hz = mhz * 1e6;
+                                let selected = cur_dial_hz
+                                    .map(|f| (f - target_hz).abs() < 500.0)
+                                    .unwrap_or(false);
+                                let row_txt = if note.is_empty() {
+                                    format!("{lbl:<8}  {mhz:>7.4} MHz")
+                                } else {
+                                    format!("{lbl:<8}  {mhz:>7.4} MHz  ({note})")
+                                };
+                                let tip = if cat_live {
+                                    format!("QSY via CAT to {mhz:.4} MHz ({lbl})")
+                                } else {
+                                    format!("Set dial frequency to {mhz:.4} MHz ({lbl})")
+                                };
+                                if ui
+                                    .selectable_label(selected, RichText::new(row_txt).monospace().size(11.5))
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.freq_mhz_input = format!("{mhz:.4}");
+                                    self.ctrl.set_freq_hz(target_hz);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Select an amateur band calling frequency (160m–6m)");
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -541,14 +566,53 @@ impl OhfGuiApp {
                         )
                         .on_hover_text("Queued or waiting transmissions. See Pending TX in Chat & Files or Rapid QSO.");
                     }
+                    let can_abort = st.state != "IDLE"
+                        || st.in_flight_seq.is_some()
+                        || st.tx_queue_bytes > 0
+                        || !st.tx_pending.is_empty()
+                        || st.calibrating_tx;
+                    if can_abort {
+                        let abort_btn = egui::Button::new(
+                            RichText::new("Abort")
+                                .strong()
+                                .color(Color32::from_rgb(255, 220, 220)),
+                        )
+                        .fill(Color32::from_rgb(145, 36, 36));
+                        if ui
+                            .add(abort_btn)
+                            .on_hover_text(
+                                "Immediately abort active TX, connect/retry loops, and pending queues, returning to IDLE.",
+                            )
+                            .clicked()
+                        {
+                            self.ctrl.abort_link();
+                        }
+                    }
 
                     let peer_s = st.peer.as_deref().unwrap_or("IDLE");
-                    pill(
-                        ui,
-                        &format!("{} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
-                        Color32::from_rgb(30, 42, 60),
-                        Color32::from_rgb(190, 225, 250),
-                    );
+                    let (link_lbl, link_bg, link_fg) = match st.state.as_str() {
+                        "CONNECTED" => (
+                            format!("CONNECTED · {} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
+                            Color32::from_rgb(20, 118, 60),
+                            Color32::from_rgb(225, 255, 232),
+                        ),
+                        "CONNECTING" => (
+                            format!("CONNECTING · {} · {}", peer_s, st.tx_gear),
+                            Color32::from_rgb(138, 86, 18),
+                            Color32::from_rgb(255, 238, 175),
+                        ),
+                        "DISCONNECTING" => (
+                            format!("DISCONNECTING · {}", peer_s),
+                            Color32::from_rgb(100, 62, 24),
+                            Color32::from_rgb(255, 224, 180),
+                        ),
+                        _ => (
+                            format!("IDLE · {} ({} bps)", st.tx_gear, st.tx_bps),
+                            Color32::from_rgb(30, 42, 60),
+                            Color32::from_rgb(190, 225, 250),
+                        ),
+                    };
+                    pill(ui, &link_lbl, link_bg, link_fg);
 
                     if ui
                         .small_button(format!("ID {:.0}s", st.id_due_in_sec))
@@ -648,6 +712,76 @@ impl OhfGuiApp {
                     );
                 }
             });
+
+            // Always-visible global session banner across every tab when CONNECTED or CONNECTING (#36)
+            if let Some(st) = &link_status {
+                if let Some((badge, detail, is_connected)) = session_banner_spec(
+                    &st.state,
+                    st.peer.as_deref(),
+                    &st.tx_gear,
+                    st.tx_bps,
+                    st.rx_snr_db,
+                ) {
+                    let (banner_bg, border_col, badge_bg, text_col) = if is_connected {
+                        (
+                            Color32::from_rgb(18, 74, 42),
+                            Color32::from_rgb(56, 196, 108),
+                            Color32::from_rgb(30, 148, 76),
+                            Color32::from_rgb(220, 255, 230),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(66, 44, 14),
+                            Color32::from_rgb(220, 155, 45),
+                            Color32::from_rgb(165, 102, 20),
+                            Color32::from_rgb(255, 236, 175),
+                        )
+                    };
+                    ui.add_space(2.0);
+                    egui::Frame::group(ui.style())
+                        .fill(banner_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, border_col))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, badge, badge_bg, Color32::WHITE);
+                                ui.label(
+                                    RichText::new(detail)
+                                        .monospace()
+                                        .strong()
+                                        .size(12.0)
+                                        .color(text_col),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let abort_btn = egui::Button::new(
+                                        RichText::new("Abort")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(255, 225, 225)),
+                                    )
+                                    .fill(Color32::from_rgb(145, 36, 36));
+                                    if ui
+                                        .add(abort_btn)
+                                        .on_hover_text("Immediately abort session/TX and return to IDLE")
+                                        .clicked()
+                                    {
+                                        self.ctrl.abort_link();
+                                    }
+                                    if is_connected && ui.small_button("Disconnect").clicked() {
+                                        self.ctrl.disconnect_peer();
+                                    }
+                                    if self.tab != ActiveTab::ChatFiles
+                                        && ui
+                                            .small_button("Open Chat")
+                                            .on_hover_text("Switch to Chat & Files for this active session")
+                                            .clicked()
+                                    {
+                                        self.tab = ActiveTab::ChatFiles;
+                                    }
+                                });
+                            });
+                        });
+                }
+            }
             ui.add_space(2.0);
         });
     }
@@ -667,9 +801,21 @@ impl OhfGuiApp {
             )
         };
 
-        let is_conn = link_state
+        let state_str = link_state
             .as_ref()
-            .map(|(s, _)| s == "CONNECTED" || s == "CONNECTING")
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("IDLE");
+        let is_conn = matches!(state_str, "CONNECTED" | "CONNECTING");
+        let is_connected = state_str == "CONNECTED";
+        let has_active_tx = link_status_for_chat
+            .as_ref()
+            .map(|ls| {
+                ls.state != "IDLE"
+                    || ls.in_flight_seq.is_some()
+                    || ls.tx_queue_bytes > 0
+                    || !ls.tx_pending.is_empty()
+                    || ls.calibrating_tx
+            })
             .unwrap_or(false);
         // Auto-populate Peer field on connect, and clear it cleanly when a session drops back to IDLE
         if is_conn {
@@ -740,8 +886,25 @@ impl OhfGuiApp {
                         Some(tx_carrier),
                     );
                 }
-            } else if ui.button("Disconnect").clicked() {
+            } else if is_connected && ui.button("Disconnect").clicked() {
                 self.ctrl.disconnect_peer();
+            }
+            if has_active_tx {
+                let abort_btn = egui::Button::new(
+                    RichText::new("Abort")
+                        .strong()
+                        .color(Color32::from_rgb(255, 220, 220)),
+                )
+                .fill(Color32::from_rgb(145, 36, 36));
+                if ui
+                    .add(abort_btn)
+                    .on_hover_text(
+                        "Immediately cancel TX, connect/ARQ retries, or disconnect wait and return to IDLE.",
+                    )
+                    .clicked()
+                {
+                    self.ctrl.abort_link();
+                }
             }
 
             ui.separator();
@@ -933,6 +1096,35 @@ impl OhfGuiApp {
                                                 .color(from_col),
                                         );
                                         ui.label(&m.text);
+                                        if !m.is_local && !m.is_system && daemon_connected && !is_conn {
+                                            if let Some(peer_cs) = m.reply_callsign.as_deref() {
+                                                let conn_btn = egui::Button::new(
+                                                    RichText::new(format!("Connect {peer_cs}"))
+                                                        .small()
+                                                        .strong()
+                                                        .color(Color32::from_rgb(165, 255, 195)),
+                                                )
+                                                .fill(Color32::from_rgb(22, 86, 52));
+                                                if ui
+                                                    .add(conn_btn)
+                                                    .on_hover_text(format!(
+                                                        "One-click connect to {peer_cs} using {}",
+                                                        self.connect_gear
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    self.connect_peer_input = peer_cs.to_owned();
+                                                    let rx_slot = m.reply_carrier_hz.unwrap_or(active_slot);
+                                                    let tx_carrier =
+                                                        effective_tx_carrier_hz(&self.connect_gear, rx_slot);
+                                                    self.ctrl.connect_peer(
+                                                        peer_cs.to_owned(),
+                                                        Some(self.connect_gear.clone()),
+                                                        Some(tx_carrier),
+                                                    );
+                                                }
+                                            }
+                                        }
                                         if m.is_local {
                                             if let Some((state, reason, left, hover)) =
                                                 m.tx_badge(link_status_for_chat.as_ref())
@@ -1681,7 +1873,7 @@ impl OhfGuiApp {
                     }
 
                     ui.label("Mode Options:");
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
                         ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
                             .on_hover_text(
@@ -1690,6 +1882,11 @@ impl OhfGuiApp {
                                  for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
                             );
                         ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
+                        ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
+                            .on_hover_text(
+                                "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM per § 97.119(b)(1)) \
+                                 after QSO disconnect and when the 10-minute periodic ID timer expires.",
+                            );
                     });
                     ui.end_row();
                 });
@@ -3694,12 +3891,84 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("20m"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
+        assert_eq!(parse_qsy_input_hz("160m"), Some(1_842_000.0));
+        assert_eq!(parse_qsy_input_hz("80m"), Some(3_585_000.0));
+        assert_eq!(parse_qsy_input_hz("60m"), Some(5_357_000.0));
+        assert_eq!(parse_qsy_input_hz("60m ch1"), Some(5_330_500.0));
+        assert_eq!(parse_qsy_input_hz("60m5"), Some(5_403_500.0));
+        assert_eq!(parse_qsy_input_hz("17m"), Some(18_106_000.0));
+        assert_eq!(parse_qsy_input_hz("15m"), Some(21_115_000.0));
+        assert_eq!(parse_qsy_input_hz("12m"), Some(24_926_000.0));
+        assert_eq!(parse_qsy_input_hz("6m"), Some(50_320_000.0));
         assert_eq!(parse_qsy_input_hz(""), None);
         assert_eq!(parse_qsy_input_hz("abc"), None);
         assert_eq!(parse_qsy_input_hz("-7.088"), None);
         assert_eq!(parse_qsy_input_hz("2000 MHz"), None);
     }
+
+    #[test]
+    fn session_banner_spec_only_shows_for_active_sessions() {
+        assert!(session_banner_spec("IDLE", None, "G2", 1800, Some(10.0)).is_none());
+        assert!(session_banner_spec("DISCONNECTING", Some("K5MMI"), "G2", 1800, None).is_none());
+
+        let (badge_c, detail_c, conn_c) =
+            session_banner_spec("CONNECTING", Some("K5MMI"), "G2", 1800, None).unwrap();
+        assert_eq!(badge_c, "CONNECTING");
+        assert!(!conn_c);
+        assert!(detail_c.contains("K5MMI"));
+
+        let (badge_ok, detail_ok, conn_ok) =
+            session_banner_spec("CONNECTED", Some("K5MMI"), "G4", 5400, Some(14.2)).unwrap();
+        assert_eq!(badge_ok, "CONNECTED");
+        assert!(conn_ok);
+        assert!(detail_ok.contains("K5MMI") && detail_ok.contains("G4") && detail_ok.contains("+14.2 dB"));
+    }
 }
+
+/// Build the global Top HUD session banner `(badge, detail_text, is_connected)` when in a session (#36).
+fn session_banner_spec(
+    state: &str,
+    peer: Option<&str>,
+    gear: &str,
+    bps: u32,
+    snr_db: Option<f32>,
+) -> Option<(&'static str, String, bool)> {
+    let p = peer.unwrap_or("PEER");
+    match state {
+        "CONNECTED" => {
+            let mut detail = format!("In session with {p}  |  {gear} ({bps} bps)");
+            if let Some(snr) = snr_db {
+                detail.push_str(&format!("  |  RX SNR {snr:+.1} dB"));
+            }
+            Some(("CONNECTED", detail, true))
+        }
+        "CONNECTING" => Some((
+            "CONNECTING",
+            format!("Calling {p} ({gear}) — waiting for CONN_ACK..."),
+            false,
+        )),
+        _ => None,
+    }
+}
+
+/// Full 160m–6m amateur band QSY calling presets: `(label, usb_dial_mhz, note)`.
+const BAND_QSY_PRESETS: &[(&str, f64, &str)] = &[
+    ("160m", 1.8420, ""),
+    ("80m", 3.5850, ""),
+    ("60m Ch1", 5.3305, "US 2.8k"),
+    ("60m Ch2", 5.3465, "US 2.8k"),
+    ("60m Ch3", 5.3570, "US 2.8k"),
+    ("60m Ch4", 5.3715, "US 2.8k"),
+    ("60m Ch5", 5.4035, "US 2.8k"),
+    ("40m", 7.0880, ""),
+    ("30m N", 10.1330, "500 Hz"),
+    ("20m", 14.1150, ""),
+    ("17m", 18.1060, ""),
+    ("15m", 21.1150, ""),
+    ("12m", 24.9260, ""),
+    ("10m", 28.1100, ""),
+    ("6m", 50.3200, ""),
+];
 
 /// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
 fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
@@ -3715,8 +3984,13 @@ fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
     let band_hz = match clean.as_str() {
         "160m" => Some(1_842_000.0),
         "80m" => Some(3_585_000.0),
+        "60m" | "60m3" | "60mch3" => Some(5_357_000.0),
+        "60m1" | "60mch1" => Some(5_330_500.0),
+        "60m2" | "60mch2" => Some(5_346_500.0),
+        "60m4" | "60mch4" => Some(5_371_500.0),
+        "60m5" | "60mch5" => Some(5_403_500.0),
         "40m" => Some(7_088_000.0),
-        "30m" => Some(10_133_000.0),
+        "30m" | "30mn" => Some(10_133_000.0),
         "20m" => Some(14_115_000.0),
         "17m" => Some(18_106_000.0),
         "15m" => Some(21_115_000.0),

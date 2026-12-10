@@ -41,6 +41,10 @@ pub enum ControlCmd {
         carrier_hz: Option<f32>,
     },
     Disconnect,
+    Abort,
+    SetCwId {
+        enabled: bool,
+    },
     StreamOpen {
         stream_id: u8,
         #[serde(default)]
@@ -136,6 +140,8 @@ pub enum ControlCmd {
     IdNow {
         #[serde(default)]
         text: String,
+        #[serde(default)]
+        cw: bool,
     },
     // --- Phase 4 Native Client & Setup Commands ---
     ListAudio,
@@ -385,6 +391,12 @@ pub struct LinkStatus {
     pub id_count: u64,
     #[serde(default)]
     pub id_due_in_sec: f64,
+    /// True if raised-cosine audio CW ID is enabled for disconnect EOT and 10-min periodic expiry.
+    #[serde(default)]
+    pub cw_id_enabled: bool,
+    /// Number of audio CW IDs transmitted in this daemon session.
+    #[serde(default)]
+    pub cw_id_tx_count: u64,
     /// True while live/momentary calibration TX (`CALIBRATE_TX`) is keyed.
     #[serde(default)]
     pub calibrating_tx: bool,

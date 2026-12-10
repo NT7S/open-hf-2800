@@ -356,7 +356,7 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
         assert sp_beacons[0]["rf_freq_hz"] is not None and sp_beacons[0]["rf_freq_hz"] > 14_065_000.0
         assert any(s["ftype"] == "BEACON" for s in sp_spots)
         heard = e_sp.get_heard()
-        assert any(h["callsign"] == "NT7S" and h["grid"] == "CN85kc" for h in heard)
+        assert any(h["callsign"] == "NT7S-7" and h["grid"] == "CN85kc" for h in heard)
 
         print("  [PASS] LBT, DGRAM_CANCEL, Anycast IGATE + 1-shot SACK + dedup, Monitor mode, Micro-Beacon & SPOT_RX")
     finally:

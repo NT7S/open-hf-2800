@@ -303,6 +303,8 @@ winlink_enabled = true
             beacon_interval_sec: 0.0,
             id_count: 1,
             id_due_in_sec: 540.0,
+            cw_id_enabled: true,
+            cw_id_tx_count: 0,
             calibrating_tx: false,
             tx_gain: Some(0.5),
             rx_audio_drops: 0,
@@ -415,6 +417,8 @@ winlink_enabled = true
                 beacon_interval_sec: 0.0,
                 id_count: 0,
                 id_due_in_sec: 540.0,
+                cw_id_enabled: true,
+                cw_id_tx_count: 0,
                 calibrating_tx: false,
                 tx_gain: None,
                 rx_audio_drops: 0,
@@ -607,5 +611,53 @@ winlink_enabled = true
         // A reply for an old connection must not touch the new one's counters.
         st.rollback_stream1_send(epoch + 1, c, 5);
         assert_eq!((stream_end(&st, c), st.stream1_queued_bytes()), (5, 5));
+    }
+
+    #[test]
+    fn incoming_cq_populates_one_click_connect_metadata() {
+        use ohf_proto::ServerEvent;
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.apply_event(ServerEvent::DgramRx {
+            src: "K5CG".into(),
+            dst: "CQ".into(),
+            addressed_to_us: true,
+            stream_id: 0,
+            seq: 7,
+            gear: "G2".into(),
+            snr_db: Some(10.5),
+            evm_db: Some(-18.2),
+            cfo_hz: None,
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: Some(28_111_500.0),
+            delay_spread_ms: None,
+            coherence: None,
+            data_b64: "Q1EgQ1EgSzVDRw==".into(),
+        });
+        let last = st.chat.back().expect("CQ should append a chat entry");
+        assert_eq!(last.reply_callsign.as_deref(), Some("K5CG"));
+        assert_eq!(last.reply_carrier_hz, Some(1500.0));
+        assert!(!last.is_local && !last.is_system);
+    }
+
+    #[test]
+    fn adif_band_covers_160m_through_6m_including_60m_channels() {
+        for (hz, expected) in [
+            (1_842_000.0, "160m"),
+            (3_585_000.0, "80m"),
+            (5_330_500.0, "60m"),
+            (5_357_000.0, "60m"),
+            (5_403_500.0, "60m"),
+            (7_088_000.0, "40m"),
+            (10_133_000.0, "30m"),
+            (14_115_000.0, "20m"),
+            (18_106_000.0, "17m"),
+            (21_115_000.0, "15m"),
+            (24_926_000.0, "12m"),
+            (28_110_000.0, "10m"),
+            (50_320_000.0, "6m"),
+        ] {
+            assert_eq!(freq_to_band(hz), expected, "freq_hz={hz}");
+        }
     }
 }
