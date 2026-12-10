@@ -91,9 +91,10 @@ fn round_ties_even(x: f64) -> f64 {
 fn read_cf32(rel_path: &str) -> Vec<Complex64> {
     let path = test_vectors_dir().join(rel_path);
     let bytes = std::fs::read(&path).expect("read .cf32 fixture");
-    assert_eq!(bytes.len() % 8, 0);
-    bytes
-        .chunks_exact(8)
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    assert!(rem.is_empty());
+    chunks
+        .iter()
         .map(|c| {
             let re = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
             let im = f32::from_le_bytes([c[4], c[5], c[6], c[7]]) as f64;
@@ -402,7 +403,27 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
         assert_eq!(hdr.callsign, meta["expected_callsign"].as_str().unwrap());
         assert_eq!(hdr.seq_num, meta["expected_seq"].as_u64().unwrap() as u16);
         assert_eq!(res.payload, from_hex(meta["expected_payload_hex"].as_str().unwrap()));
-        assert!((res.total_cfo_hz - 87.5).abs() < 1.5, "cfo={}", res.total_cfo_hz);
+        let py_cfo = meta["py_cfo_hz"].as_f64().unwrap();
+        let py_sro = meta["py_sro_ppm"].as_f64().unwrap();
+        let py_snr = meta["py_est_snr_db"].as_f64().unwrap();
+        assert!(
+            (res.total_cfo_hz - py_cfo).abs() < 0.25,
+            "cfo parity mismatch: rust={} py={}",
+            res.total_cfo_hz,
+            py_cfo
+        );
+        assert!(
+            (res.sro_ppm - py_sro).abs() < 1.0,
+            "sro parity mismatch: rust={} py={}",
+            res.sro_ppm,
+            py_sro
+        );
+        assert!(
+            (res.est_snr_db - py_snr).abs() < 0.5,
+            "snr parity mismatch: rust={} py={}",
+            res.est_snr_db,
+            py_snr
+        );
     }
 
     // 2. G7 128-APSK with 120 Hz PSU hum cancellation
@@ -413,11 +434,19 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
         let res = modem.decode_harq_baseband(&iq, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
         assert!(res.detected && res.header_ok && res.payload_ok, "g7_hum120 decode failed");
         assert_eq!(res.payload, from_hex(meta["expected_payload_hex"].as_str().unwrap()));
+        let py_f0 = meta["py_hum_freq_hz"].as_f64().unwrap();
+        let py_gain = meta["py_hum_gain_db"].as_f64().unwrap();
         assert!(
-            (res.hum_freq_hz - 60.0).abs() < 0.5 && res.hum_gain_db > 3.0,
-            "hum canceller did not fire as expected: f0={} gain={} dB",
+            (res.hum_freq_hz - py_f0).abs() < 0.1,
+            "hum freq parity mismatch: rust={} py={}",
             res.hum_freq_hz,
-            res.hum_gain_db
+            py_f0
+        );
+        assert!(
+            (res.hum_gain_db - py_gain).abs() < 0.5,
+            "hum gain parity mismatch: rust={} py={}",
+            res.hum_gain_db,
+            py_gain
         );
     }
 
@@ -438,7 +467,7 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
         assert_eq!(b.beacon_seq, meta["expected_beacon_seq"].as_u64().unwrap() as u8);
     }
 
-    // 4. Type-II IR-HARQ RV0 fail -> RV0 + RV1 joint repair PASS
+    // 4. Type-II IR-HARQ RV0 fail (8.0 dB clear margin) -> RV0 + RV1 joint repair PASS
     {
         let meta = &rx_fix["g4_harq_pair"];
         let iq0 = read_cf32(meta["file_rv0"].as_str().unwrap());
@@ -454,6 +483,61 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
             "expected RV0+RV1 joint IR-HARQ repair to pass"
         );
         assert_eq!(r1.payload, from_hex(meta["expected_payload_hex"].as_str().unwrap()));
+    }
+
+    // 5. Narrow-mode N3 (400 baud 16-APSK R=3/4) decoded via DecodeMode::Auto
+    {
+        let meta = &rx_fix["n3_narrow"];
+        let iq = read_cf32(meta["file"].as_str().unwrap());
+        let mut modem = HarqPhyModem::default();
+        let res = modem.decode_harq_baseband(&iq, DecodeMode::Auto, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(res.detected && res.header_ok && res.payload_ok, "n3_narrow Auto decode failed");
+        let hdr = res.header.unwrap();
+        assert_eq!(hdr.gear_id, GearId::N3);
+        assert!(hdr.narrow_mode);
+        assert_eq!(hdr.callsign, meta["expected_callsign"].as_str().unwrap());
+        assert_eq!(hdr.seq_num, meta["expected_seq"].as_u64().unwrap() as u16);
+        assert_eq!(res.payload, from_hex(meta["expected_payload_hex"].as_str().unwrap()));
+        let py_cfo = meta["py_cfo_hz"].as_f64().unwrap();
+        let py_snr = meta["py_est_snr_db"].as_f64().unwrap();
+        assert!(
+            (res.total_cfo_hz - py_cfo).abs() < 0.25,
+            "n3 cfo parity mismatch: rust={} py={}",
+            res.total_cfo_hz,
+            py_cfo
+        );
+        assert!(
+            (res.est_snr_db - py_snr).abs() < 0.5,
+            "n3 snr parity mismatch: rust={} py={}",
+            res.est_snr_db,
+            py_snr
+        );
+    }
+
+    // 6. Header Chase soft-combining across 2 low-SNR retries (each fails CRC-24Q alone)
+    {
+        let meta = &rx_fix["chase_header_pair"];
+        let iq0 = read_cf32(meta["file_0"].as_str().unwrap());
+        let iq1 = read_cf32(meta["file_1"].as_str().unwrap());
+
+        let mut alone = HarqPhyModem::default();
+        let r1_alone = alone.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r1_alone.detected && !r1_alone.header_ok, "expected retry 1 alone to fail CRC-24Q");
+
+        let mut comb = HarqPhyModem::default();
+        let r0 = comb.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r0.detected && !r0.header_ok, "expected retry 0 alone to fail CRC-24Q");
+
+        let r1 = comb.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r1.detected && r1.header_ok, "expected Chase-combined header to pass CRC-24Q");
+        let hdr = r1.header.unwrap();
+        assert!(hdr.is_beacon);
+        assert_eq!(hdr.callsign, meta["expected_callsign"].as_str().unwrap());
+        let b = hdr.beacon.unwrap();
+        assert_eq!(b.grid, meta["expected_grid"].as_str().unwrap());
+        assert_eq!(b.pwr_dbm, meta["expected_pwr_dbm"].as_u64().unwrap() as u8);
+        assert_eq!(b.caps, meta["expected_caps"].as_u64().unwrap() as u8);
+        assert_eq!(b.beacon_seq, meta["expected_beacon_seq"].as_u64().unwrap() as u8);
     }
 }
 

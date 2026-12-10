@@ -40,17 +40,13 @@ Where the check lives:
 
 The existing Python suites `test_phase3.py`, `test_wave2_l2_reliability.py` and `test_wave4_l2_v2.py` still pass.
 
-## Open items from the M1 review (not done)
+## Open items from the M1 review — ALL RESOLVED
 
-1. **The HARQ fixture sits right on the decode threshold.** The exporter keeps the first noise draw where Python's RV0 fails and RV0+RV1 passes (10.5 dB, first try). The Rust test then asserts RV0 alone must fail. A slightly better Rust decoder would break the test even though nothing is wrong. Pick a draw with clear margin, or relax that assertion.
-2. **The receive "parity" test only checks that decoding passes.** The exporter writes `py_cfo_hz`, `py_sro_ppm`, `py_est_snr_db` and `py_hum_gain_db`, but `golden_parity.rs` never compares the Rust values against them. Add tolerance checks; the Rust values already agree.
-3. **Some receive paths have no Python-generated fixtures:**
-   - narrow-mode gears N1–N3 (only covered by the Rust self-loopback);
-   - `DecodeMode::Auto`;
-   - header Chase-combining across retries (`decode_header_with_combining`).
-4. **`ohf-phy` has almost no unit tests in `src/`.** The only ones are the two `modem.rs` tests added for this fix; everything else is tested through the golden file. Good candidates for module-level tests: `linalg` (HPD invert/solve), `blanker`, `hum`, `resample_fractional_sro`.
-5. **Clippy reports 25 warnings**, all in code from the original M1 commit (`needless_range_loop`, `type_complexity`, `too_many_arguments`, manual `clamp`/`div_ceil`, and so on). They're harmless, but worth cleaning up before turning on `-D warnings`.
-6. **Minor:**
-   - `clear_harq_entry` compares callsigns exactly, while `clear_peer_entries` trims and uppercases them, so the two treat the same callsign differently.
-   - `HarqRxResult` is built out in full several times in `modem.rs`; a constructor would shorten it.
-   - In the exporter, `np.convolve(..., mode="same")` shifts the `g4_hostile` main path 16 samples early. That's harmless because of the zero padding, but the "0 & 1.67 ms" comment is only true relative to that shift.
+All 6 follow-up items from the M1 review have been addressed on `feat/v0.5-ohf-phy`:
+
+1. **HARQ fixture margin:** `g4_harq_pair` now searches upward from low SNR and selects an 8.0 dB draw where RV0 alone has 23 corrupted bytes (well below threshold) and RV0+RV1 repairs cleanly.
+2. **RX metric parity assertions:** `golden_parity.rs` now asserts Rust vs. Python parity on `g4_hostile` (`cfo < 0.25 Hz`, `sro < 1.0 ppm`, `snr < 0.5 dB`), `g7_hum120` (`hum_freq < 0.1 Hz`, `hum_gain < 0.5 dB`), and `n3_narrow` (`cfo < 0.25 Hz`, `snr < 0.5 dB`).
+3. **Additional Python-generated RX fixtures:** added `n3_narrow.cf32` (narrow 500 Hz `N3` decoded via `DecodeMode::Auto`) and `chase_hdr_0.cf32` / `chase_hdr_1.cf32` (2-retry `-5.0 dB` beacon Chase header combining where each retry fails CRC-24Q alone).
+4. **Module-level unit tests in `src/`:** added 10 unit tests covering `linalg` (HPD invert/solve, thin QR, LS), `blanker`, `hum` (clean bypass + 50/60 Hz cancellation), `filters` (RRC unit energy + `resample_fractional_sro`), and `modem` (callsign normalization).
+5. **Clippy warnings:** all 25+1 clippy warnings resolved; `native/build_on_random.sh clippy --locked -p ohf-phy --all-targets -- -D warnings` passes cleanly.
+6. **Minor cleanups:** normalized callsign (`trim().to_ascii_uppercase()`) consistently in `clear_harq_entry`, added `HarqRxResult::no_sync` and `HarqRxResult::header_failed` constructors in `modem.rs`, and switched `g4_hostile` multipath in `export_golden_vectors.py` to causal `mode="full"[:len(bb_g4)]`.

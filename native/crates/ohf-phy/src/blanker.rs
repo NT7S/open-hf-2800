@@ -94,3 +94,59 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
     }
     (out, (count as f64) / (x.len() as f64))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn kurtosis_gate_bypasses_constant_modulus_signal() {
+        // Constant-modulus complex tone has excess kurtosis = -1.0 (< 2.5 gate)
+        let sig: Vec<Complex64> = (0..1024)
+            .map(|i| {
+                let ang = 2.0 * PI * 0.07 * (i as f64);
+                Complex64::new(ang.cos(), ang.sin())
+            })
+            .collect();
+        assert!(complex_excess_kurtosis(&sig) < 0.0);
+        let cfg = BlankerConfig::default();
+        let (out, frac) = apply_qrn_blanker(&sig, &cfg);
+        assert_eq!(frac, 0.0);
+        assert_eq!(out, sig);
+    }
+
+    #[test]
+    fn impulsive_qrn_triggers_soft_clip_and_zero_blank() {
+        let mut sig: Vec<Complex64> = (0..2048)
+            .map(|i| {
+                let ang = 2.0 * PI * 0.03 * (i as f64);
+                Complex64::new(ang.cos(), ang.sin())
+            })
+            .collect();
+        // Inject 6 huge QRN spikes (~30x amplitude)
+        for &idx in &[100usize, 400, 700, 1100, 1500, 1900] {
+            sig[idx] = Complex64::new(30.0, -25.0);
+        }
+        assert!(complex_excess_kurtosis(&sig) > 10.0);
+        // Robust RMS should ignore the 6 outliers and stay near 1/sqrt(ln 2)
+        let rms = robust_rms_estimate(&sig);
+        assert!((rms - 1.0 / 0.832_554_611_157_697_7).abs() < 0.05);
+
+        let cfg_clip = BlankerConfig::default();
+        let (clipped, frac_c) = apply_qrn_blanker(&sig, &cfg_clip);
+        assert!(frac_c > 0.0 && frac_c < 0.01);
+        let thresh = cfg_clip.threshold_sigma * rms;
+        assert!((clipped[100].norm() - thresh).abs() < 1e-9);
+        // Phase preserved by soft clipper
+        assert!((clipped[100].arg() - sig[100].arg()).abs() < 1e-12);
+
+        let cfg_zero = BlankerConfig {
+            mode: BlankerMode::ZeroBlank,
+            ..BlankerConfig::default()
+        };
+        let (blanked, frac_z) = apply_qrn_blanker(&sig, &cfg_zero);
+        assert_eq!(frac_z, frac_c);
+        assert_eq!(blanked[100], Complex64::new(0.0, 0.0));
+    }
+}

@@ -94,7 +94,76 @@ pub struct HarqRxResult {
     pub eq_symbols: Vec<Complex64>,
 }
 
+impl HarqRxResult {
+    /// Result when no preamble was detected.
+    pub(crate) fn no_sync(sync: SyncAcquisition, carrier_hz: f64) -> Self {
+        let cfo = sync.cfo_hz;
+        Self {
+            detected: false,
+            header_ok: false,
+            payload_ok: false,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 0,
+            next_rv_needed: 0,
+            total_cfo_hz: cfo,
+            sro_ppm: 0.0,
+            est_snr_db: -30.0,
+            evm_db: 0.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.0,
+            carrier_hz,
+            sync: Some(sync),
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        }
+    }
+
+    /// Result when a preamble was detected but header decoding or consistency validation failed.
+    pub(crate) fn header_failed(
+        sync: SyncAcquisition,
+        tracking: TrackingEstimate,
+        total_cfo_hz: f64,
+        est_snr_db: f64,
+        evm_db: f64,
+        carrier_hz: f64,
+    ) -> Self {
+        let sro_ppm = tracking.sro_ppm;
+        Self {
+            detected: true,
+            header_ok: false,
+            payload_ok: false,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 0,
+            next_rv_needed: 0,
+            total_cfo_hz,
+            sro_ppm,
+            est_snr_db,
+            evm_db,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.0,
+            carrier_hz,
+            sync: Some(sync),
+            tracking: Some(tracking),
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        }
+    }
+}
+
 type SoftBufKey = (String, u16, GearId, u16);
+type HdrSoftEntry = (Instant, Vec<f64>);
+type HdrSoftBuf = HashMap<(bool, i32), Vec<HdrSoftEntry>>;
 
 /// IR-HARQ-capable UW-SC-FDE physical-layer modem (L1 Wire v2 `0x42`).
 pub struct HarqPhyModem {
@@ -103,7 +172,7 @@ pub struct HarqPhyModem {
     ldpc_max_iter: usize,
     soft_buf: HashMap<SoftBufKey, HarqSoftEntry>,
     soft_order: VecDeque<SoftBufKey>,
-    hdr_soft_buf: HashMap<(bool, i32), Vec<(Instant, Vec<f64>)>>,
+    hdr_soft_buf: HdrSoftBuf,
 }
 
 impl Default for HarqPhyModem {
@@ -127,10 +196,11 @@ impl HarqPhyModem {
     }
 
     pub fn clear_harq_entry(&mut self, callsign: &str, seq_num: u16) {
+        let cs = callsign.trim().to_ascii_uppercase();
         self.soft_buf
-            .retain(|k, _| !(k.0 == callsign && k.1 == seq_num));
+            .retain(|k, _| !(k.0.trim().to_ascii_uppercase() == cs && k.1 == seq_num));
         self.soft_order
-            .retain(|k| !(k.0 == callsign && k.1 == seq_num));
+            .retain(|k| !(k.0.trim().to_ascii_uppercase() == cs && k.1 == seq_num));
     }
 
     pub fn clear_peer_entries(&mut self, callsign: &str) {
@@ -452,31 +522,7 @@ impl HarqPhyModem {
         };
 
         if !sync.detected {
-            let cfo = sync.cfo_hz;
-            return HarqRxResult {
-                detected: false,
-                header_ok: false,
-                payload_ok: false,
-                header: None,
-                payload: Vec::new(),
-                rv: 0,
-                harq_combined: false,
-                harq_rv_count: 0,
-                next_rv_needed: 0,
-                total_cfo_hz: cfo,
-                sro_ppm: 0.0,
-                est_snr_db: -30.0,
-                evm_db: 0.0,
-                hum_freq_hz: 0.0,
-                hum_gain_db: 0.0,
-                delay_spread_ms: 0.0,
-                doppler_coherence: 0.0,
-                carrier_hz,
-                sync: Some(sync),
-                tracking: None,
-                raw_decoded_bytes: Vec::new(),
-                eq_symbols: Vec::new(),
-            };
+            return HarqRxResult::no_sync(sync, carrier_hz);
         }
 
         let narrow = sync.narrow_mode;
@@ -549,31 +595,14 @@ impl HarqPhyModem {
         let hdr = match hdr_opt {
             Some(h) => h,
             None => {
-                let sro = trk_hdr.sro_ppm;
-                return HarqRxResult {
-                    detected: true,
-                    header_ok: false,
-                    payload_ok: false,
-                    header: None,
-                    payload: Vec::new(),
-                    rv: 0,
-                    harq_combined: false,
-                    harq_rv_count: 0,
-                    next_rv_needed: 0,
-                    total_cfo_hz: cfo_so_far,
-                    sro_ppm: sro,
-                    est_snr_db: est_snr_hdr,
-                    evm_db: 0.0,
-                    hum_freq_hz: 0.0,
-                    hum_gain_db: 0.0,
-                    delay_spread_ms: 0.0,
-                    doppler_coherence: 0.0,
+                return HarqRxResult::header_failed(
+                    sync,
+                    trk_hdr,
+                    cfo_so_far,
+                    est_snr_hdr,
+                    0.0,
                     carrier_hz,
-                    sync: Some(sync),
-                    tracking: Some(trk_hdr),
-                    raw_decoded_bytes: Vec::new(),
-                    eq_symbols: Vec::new(),
-                };
+                );
             }
         };
 
@@ -624,30 +653,14 @@ impl HarqPhyModem {
             || hdr.narrow_mode != narrow
             || hdr.n_payload_blocks as usize != expected_blocks
         {
-            return HarqRxResult {
-                detected: true,
-                header_ok: false,
-                payload_ok: false,
-                header: None,
-                payload: Vec::new(),
-                rv: 0,
-                harq_combined: false,
-                harq_rv_count: 0,
-                next_rv_needed: 0,
-                total_cfo_hz: cfo_so_far,
-                sro_ppm: trk_hdr.sro_ppm,
-                est_snr_db: est_snr_hdr,
-                evm_db: evm_hdr,
-                hum_freq_hz: 0.0,
-                hum_gain_db: 0.0,
-                delay_spread_ms: 0.0,
-                doppler_coherence: 0.0,
+            return HarqRxResult::header_failed(
+                sync,
+                trk_hdr,
+                cfo_so_far,
+                est_snr_hdr,
+                evm_hdr,
                 carrier_hz,
-                sync: Some(sync),
-                tracking: Some(trk_hdr),
-                raw_decoded_bytes: Vec::new(),
-                eq_symbols: Vec::new(),
-            };
+            );
         }
 
         // 3. Full active-burst blanking + earliest-path alignment + CFO/SRO tracking + UW hum cancellation
@@ -884,6 +897,7 @@ impl HarqPhyModem {
     }
 
     /// Downconvert real USB-DATA audio (e.g. 48 kHz mono) -> 19.2 kHz baseband and decode.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_harq_usb_audio(
         &mut self,
         audio: &[f64],
@@ -997,5 +1011,31 @@ mod tests {
             assert!(!res.header_ok && !res.payload_ok && res.header.is_none(), "rv{rv}");
             assert!(dec.soft_buf.is_empty(), "rv{rv}: malformed header must not touch HARQ buffer");
         }
+    }
+
+    #[test]
+    fn clear_harq_entry_normalizes_callsign_consistently() {
+        let mut modem = HarqPhyModem::default();
+        let k1: SoftBufKey = ("NT7S-7".to_owned(), 10, GearId::G4, 49);
+        let k2: SoftBufKey = ("NT7S-7".to_owned(), 11, GearId::G4, 49);
+        modem.soft_buf.insert(
+            k1.clone(),
+            HarqSoftEntry::new(10, GearId::G4, 49, CodeRate::R3_4, 1),
+        );
+        modem.soft_order.push_back(k1.clone());
+        modem.soft_buf.insert(
+            k2.clone(),
+            HarqSoftEntry::new(11, GearId::G4, 49, CodeRate::R3_4, 1),
+        );
+        modem.soft_order.push_back(k2.clone());
+
+        modem.clear_harq_entry("  nt7s-7 ", 10);
+        assert!(!modem.soft_buf.contains_key(&k1));
+        assert!(modem.soft_buf.contains_key(&k2));
+        assert_eq!(modem.soft_order.len(), 1);
+
+        modem.clear_peer_entries(" nt7s-7");
+        assert!(modem.soft_buf.is_empty());
+        assert!(modem.soft_order.is_empty());
     }
 }

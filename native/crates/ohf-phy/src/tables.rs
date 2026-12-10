@@ -352,9 +352,9 @@ pub fn closed_form_interleaver(n_bits: usize, tag: usize) -> (Vec<usize>, Vec<us
     let offset = (n_bits * tag * 73) / 256;
     let mut perm = vec![0usize; n_bits];
     let mut inv = vec![0usize; n_bits];
-    for i in 0..n_bits {
+    for (i, perm_slot) in perm.iter_mut().enumerate().take(n_bits) {
         let p = (stride * i + offset) % n_bits;
-        perm[i] = p;
+        *perm_slot = p;
         inv[p] = i;
     }
     (perm, inv)
@@ -419,7 +419,7 @@ pub fn zadoff_chu_sequence(length: usize, root: usize) -> Vec<Complex64> {
     let mut out = Vec::with_capacity(length);
     for n in 0..length {
         let nf = n as f64;
-        let phase = if length % 2 == 0 {
+        let phase = if length.is_multiple_of(2) {
             -PI * r_f * (nf * nf) / len_f
         } else {
             -PI * r_f * nf * (nf + 1.0) / len_f

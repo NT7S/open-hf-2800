@@ -43,6 +43,7 @@ pub struct LdpcDecodeResult {
 
 impl QcLdpcCode {
     /// Build a compiled graph from explicit edge lists (shared by base & IR-HARQ extended graphs).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_edges(
         rate_label: String,
         k_bits: usize,

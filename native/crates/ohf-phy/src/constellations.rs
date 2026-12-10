@@ -397,8 +397,8 @@ pub fn soft_symbols_from_llrs(
     let mut var = Vec::with_capacity(n_sym);
 
     if m == 1 {
-        for s in 0..n_sym {
-            let l = llrs[s].clamp(-20.0, 20.0);
+        for (s, &llr_s) in llrs.iter().enumerate().take(n_sym) {
+            let l = llr_s.clamp(-20.0, 20.0);
             let mu_re = (0.5 * l).tanh();
             let v = (1.0 - mu_re * mu_re).max(1e-6);
             let mut mu = Complex64::new(mu_re, 0.0);
@@ -423,7 +423,7 @@ pub fn soft_symbols_from_llrs(
             log_p1[b] = -logaddexp_zero(l);
         }
         let mut max_lp = f64::NEG_INFINITY;
-        for k in 0..order {
+        for (k, lp_slot) in log_ps.iter_mut().enumerate().take(order) {
             let mut lp = 0.0f64;
             for b in 0..m {
                 lp += if c.bit_labels[k * m + b] == 0 {
@@ -432,7 +432,7 @@ pub fn soft_symbols_from_llrs(
                     log_p1[b]
                 };
             }
-            log_ps[k] = lp;
+            *lp_slot = lp;
             if lp > max_lp {
                 max_lp = lp;
             }
@@ -440,10 +440,9 @@ pub fn soft_symbols_from_llrs(
         let mut sum_p = 0.0f64;
         let mut acc_mu = Complex64::new(0.0, 0.0);
         let mut acc_e2 = 0.0f64;
-        for k in 0..order {
-            let pk = (log_ps[k] - max_lp).exp();
+        for (&lp, &pt) in log_ps.iter().zip(c.points.iter()).take(order) {
+            let pk = (lp - max_lp).exp();
             sum_p += pk;
-            let pt = c.points[k];
             acc_mu += pt * pk;
             acc_e2 += pt.norm_sqr() * pk;
         }

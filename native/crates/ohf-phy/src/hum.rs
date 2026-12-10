@@ -198,3 +198,67 @@ pub fn cancel_uw_mains_hum(
     }
     (out, best_f0, gain_db)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::zadoff_chu_sequence;
+
+    fn make_framed_uw_stream(n_blocks: usize, n_data: usize, n_uw: usize) -> Vec<Complex64> {
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let mut syms = Vec::with_capacity(n_uw + n_blocks * (n_data + n_uw));
+        syms.extend_from_slice(&uw);
+        for k in 0..n_blocks {
+            for i in 0..n_data {
+                let ang = 2.0 * PI * (((k * 37 + i * 13) % 16) as f64) / 16.0;
+                syms.push(Complex64::new(ang.cos(), ang.sin()));
+            }
+            syms.extend_from_slice(&uw);
+        }
+        syms
+    }
+
+    #[test]
+    fn hum_canceller_does_not_fire_on_clean_signal() {
+        let clean = make_framed_uw_stream(12, 96, 32);
+        let (out, f0, gain_db) = cancel_uw_mains_hum(&clean, 12, 96, 32, 3, 11, 2400.0);
+        assert_eq!(f0, 0.0);
+        assert_eq!(gain_db, 0.0);
+        assert_eq!(out, clean);
+    }
+
+    #[test]
+    fn hum_canceller_detects_and_removes_60hz_and_50hz_ripple() {
+        let clean = make_framed_uw_stream(14, 96, 32);
+        let baud = 2400.0;
+        for &mains_hz in &[60.0f64, 50.0f64] {
+            let impaired: Vec<Complex64> = clean
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let t = (i as f64) / baud;
+                    let am = 1.0 + 0.02 * (2.0 * PI * 2.0 * mains_hz * t + 0.3).cos();
+                    let pm_ang = (6.0f64.to_radians()) * (2.0 * PI * 2.0 * mains_hz * t - 0.5).sin();
+                    s * am * Complex64::new(pm_ang.cos(), pm_ang.sin())
+                })
+                .collect();
+            let err_before: f64 = clean
+                .iter()
+                .zip(impaired.iter())
+                .map(|(&a, &b)| (a - b).norm_sqr())
+                .sum();
+            let (fixed, f0, gain_db) = cancel_uw_mains_hum(&impaired, 14, 96, 32, 3, 11, baud);
+            assert!((f0 - mains_hz).abs() < 0.2, "expected {mains_hz} Hz, got {f0}");
+            assert!(gain_db > 10.0, "expected strong hum gain, got {gain_db} dB");
+            let err_after: f64 = clean
+                .iter()
+                .zip(fixed.iter())
+                .map(|(&a, &b)| (a - b).norm_sqr())
+                .sum();
+            assert!(
+                err_after < err_before * 0.02,
+                "hum residual error did not drop enough: before={err_before} after={err_after}"
+            );
+        }
+    }
+}

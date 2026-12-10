@@ -72,14 +72,20 @@ fn cached_preamble_2x(narrow_mode: bool) -> &'static (Vec<Complex64>, f64) {
     })
 }
 
+type DecimLpfKey = (i64, usize, i32, usize);
+type DecimLpfVal = (Arc<Vec<Complex32>>, f64);
+type DecimLpfCache = Mutex<HashMap<DecimLpfKey, DecimLpfVal>>;
+type PreambleFftCache = Mutex<HashMap<(bool, usize), Arc<Vec<Complex32>>>>;
+type SegFftCacheVal = (Arc<Vec<Vec<Complex32>>>, Arc<Vec<f64>>);
+type SegFftCache = Mutex<HashMap<(bool, usize, usize), SegFftCacheVal>>;
+
 fn cached_decim_lpf_fft(
     cutoff_key: i64,
     n_taps: usize,
     beta_key: i32,
     n_fft_in: usize,
-) -> (Arc<Vec<Complex32>>, f64) {
-    static CACHE: OnceLock<Mutex<HashMap<(i64, usize, i32, usize), (Arc<Vec<Complex32>>, f64)>>> =
-        OnceLock::new();
+) -> DecimLpfVal {
+    static CACHE: OnceLock<DecimLpfCache> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (cutoff_key, n_taps, beta_key, n_fft_in);
     if let Ok(guard) = map.lock() {
@@ -111,7 +117,7 @@ fn cached_decim_lpf_fft(
 }
 
 fn cached_preamble_fft_doubled_c32(narrow_mode: bool, n_fft: usize) -> Arc<Vec<Complex32>> {
-    static CACHE: OnceLock<Mutex<HashMap<(bool, usize), Arc<Vec<Complex32>>>>> = OnceLock::new();
+    static CACHE: OnceLock<PreambleFftCache> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (narrow_mode, n_fft);
     if let Ok(guard) = map.lock() {
@@ -137,10 +143,8 @@ fn cached_preamble_fft_doubled_c32(narrow_mode: bool, n_fft: usize) -> Arc<Vec<C
     arc
 }
 
-type SegFftCacheVal = (Arc<Vec<Vec<Complex32>>>, Arc<Vec<f64>>);
-
 fn cached_seg_ffts_c32(narrow_mode: bool, n_fft: usize, n_segs: usize) -> SegFftCacheVal {
-    static CACHE: OnceLock<Mutex<HashMap<(bool, usize, usize), SegFftCacheVal>>> = OnceLock::new();
+    static CACHE: OnceLock<SegFftCache> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (narrow_mode, n_fft, n_segs);
     if let Ok(guard) = map.lock() {
@@ -352,8 +356,8 @@ pub fn acquire_preamble(
                     z_sum[col] += (c.re * c.re + c.im * c.im) * inv_e[col];
                 }
             }
-            for col in 0..valid_len {
-                let z = z_sum[col] as f64;
+            for (col, &z_f32) in z_sum.iter().enumerate().take(valid_len) {
+                let z = z_f32 as f64;
                 if z > best_zs {
                     best_zs = z;
                     best_idx_s = col;
@@ -392,14 +396,14 @@ pub fn acquire_preamble(
     let df_fine = (3.0 * step_hz) / ((n_fine - 1) as f64);
     let mut fine_scores = [0.0f64; 17];
     let mut derot = vec![Complex64::new(0.0, 0.0); l_2x];
-    for idx_f in 0..n_fine {
+    for (idx_f, score_slot) in fine_scores.iter_mut().enumerate().take(n_fine) {
         let f_cand = f_lo + (idx_f as f64) * df_fine;
         let w = -2.0 * PI * f_cand / fs_2x;
         for i in 0..l_2x {
             let ang = w * (i as f64);
             derot[i] = seg_2x[i] * Complex64::new(ang.cos(), ang.sin());
         }
-        fine_scores[idx_f] = if use_segmented {
+        *score_slot = if use_segmented {
             let mut acc = 0.0f64;
             for s in 0..n_segs {
                 let c = vdot_c64(
@@ -528,6 +532,7 @@ pub fn acquire_preamble(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn uw_fit_residual(
     mf_bb: &[Complex64],
     start_sample: f64,
@@ -551,10 +556,11 @@ fn uw_fit_residual(
 
     for k in 0..=n_blocks {
         let base = start_i + ((k * n_block + n_start) * sps) as isize;
-        for i in 0..n_obs {
+        for (i, y_slot) in y.iter_mut().enumerate().take(n_obs) {
             let idx = (base + (i * sps) as isize).clamp(0, max_idx) as usize;
-            y[i] = mf_bb[idx];
-            total_y2 += y[i].norm_sqr();
+            let sample = mf_bb[idx];
+            *y_slot = sample;
+            total_y2 += sample.norm_sqr();
         }
         for col in 0..n_taps {
             let mut dot = Complex64::new(0.0, 0.0);
@@ -586,7 +592,7 @@ pub fn refine_earliest_path_from_uws(
         return payload_start_sample;
     }
     let uw = zadoff_chu_sequence(n_uw, zc_root);
-    let max_shift_sym = l_post.min(12).max(3) as isize;
+    let max_shift_sym = l_post.clamp(3, 12) as isize;
     let shifts: Vec<isize> = (-max_shift_sym..=2).collect();
     let mut pdp = vec![0.0f64; shifts.len()];
 
@@ -683,7 +689,7 @@ pub fn track_fine_cfo_and_sro_from_uws(
         let mut best_sh_i = 0usize;
         mags.fill(0.0);
 
-        for i_s in 0..n_sh {
+        for (i_s, mag_slot) in mags.iter_mut().enumerate().take(n_sh) {
             let sh = -search_half + (i_s as isize);
             let base = nom + sh;
             let last = base + ((n_uw - 1) * sps) as isize;
@@ -695,7 +701,7 @@ pub fn track_fine_cfo_and_sro_from_uws(
                 c += uw[j].conj() * mf[(base as usize) + j * sps];
             }
             let m2 = c.norm_sqr();
-            mags[i_s] = m2.sqrt();
+            *mag_slot = m2.sqrt();
             if m2 > best_m2 {
                 best_m2 = m2;
                 best_c = c;

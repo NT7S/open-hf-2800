@@ -340,15 +340,15 @@ def export_all() -> dict:
         noise = sigma * (rng_obj.standard_normal(len(sig)) + 1j * rng_obj.standard_normal(len(sig)))
         return sig + noise
 
-    # Case 1: G4 rv=0 with +87.5 Hz CFO, +55 ppm SRO, 2-tap multipath (0 & 1.67 ms), AWGN +18 dB
+    # Case 1: G4 rv=0 with +87.5 Hz CFO, +55 ppm SRO, causal 2-tap multipath (0 & 1.67 ms), AWGN +18 dB
     tx_g4 = phy.encode_harq_burst(sample_msg, gear_id="G4", callsign="NT7S-7", seq_num=1234, rv=0)
     lead = np.zeros(2400, dtype=np.complex128)
     tail = np.zeros(2400, dtype=np.complex128)
     bb_g4 = np.concatenate([lead, tx_g4.baseband_iq, tail])
     h_mp = np.zeros(33, dtype=np.complex128)
     h_mp[0] = 0.8944 + 0.0j
-    h_mp[32] = 0.35 - 0.28j  # 1.67 ms delayed path
-    bb_g4 = np.convolve(bb_g4, h_mp, mode="same")
+    h_mp[32] = 0.35 - 0.28j  # 1.67 ms delayed path (32 samples @ 19.2 kHz)
+    bb_g4 = np.convolve(bb_g4, h_mp, mode="full")[: len(bb_g4)]
     bb_g4 = apply_cfo_and_sro(bb_g4, fs_hz=BASEBAND_FS_HZ, cfo_hz=87.5, sro_ppm=55.0, sub_sample_delay=0.33)
     bb_g4 = _add_awgn_bb(bb_g4, 18.0, rng)
     write_cf32(rx_dir / "g4_hostile.cf32", bb_g4)
@@ -415,20 +415,25 @@ def export_all() -> dict:
         "expected_beacon_seq": 7,
     }
 
-    # Case 4: HARQ RV0 fails CRC-32 alone, RV0 + RV1 jointly passes CRC-32!
+    # Case 4: HARQ RV0 fails decisively alone (low SNR margin), RV0 + RV1 jointly passes CRC-32!
     harq_msg = b"TYPE-II IR-HARQ GOLDEN REPAIR TEST NT7S 73"
     tx_h0 = phy.encode_harq_burst(harq_msg, gear_id="G4", callsign="NT7S-7", seq_num=777, rv=0)
     tx_h1 = phy.encode_harq_burst(harq_msg, gear_id="G4", callsign="NT7S-7", seq_num=777, rv=1)
     bb_h0_clean = np.concatenate([np.zeros(1200, dtype=np.complex128), tx_h0.baseband_iq, np.zeros(1200, dtype=np.complex128)])
     bb_h1_clean = np.concatenate([np.zeros(1200, dtype=np.complex128), tx_h1.baseband_iq, np.zeros(1200, dtype=np.complex128)])
     harq_found = False
-    for snr_try in (10.5, 10.0, 9.5, 9.0, 8.5, 8.0):
-        for _ in range(8):
+    # Search from lower SNR upward so RV0 sits clearly below threshold while RV0+RV1 passes cleanly
+    for snr_try in (7.5, 8.0, 8.5, 9.0, 9.5):
+        for _ in range(12):
             b0 = _add_awgn_bb(bb_h0_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
             b1 = _add_awgn_bb(bb_h1_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
             m_try = HARQPhyModem()
             r0 = m_try.decode_harq_baseband(b0, mode="wide")
             if r0.header_ok and not r0.payload_ok:
+                # Require multiple corrupted bytes in RV0 so it's well below the decode cliff
+                diff_bytes = sum(1 for a, b in zip(r0.raw_decoded_bytes, harq_msg) if a != b)
+                if diff_bytes < 4:
+                    continue
                 r1 = m_try.decode_harq_baseband(b1, mode="wide")
                 if r1.header_ok and r1.payload_ok and r1.harq_combined and r1.payload == harq_msg:
                     write_cf32(rx_dir / "g4_harq_rv0.cf32", b0)
@@ -442,12 +447,78 @@ def export_all() -> dict:
                         "expected_seq": 777,
                         "expected_payload_hex": harq_msg.hex(),
                         "snr_db": snr_try,
+                        "rv0_corrupted_bytes": diff_bytes,
                     }
                     harq_found = True
                     break
         if harq_found:
             break
     assert harq_found, "Could not synthesize a deterministic RV0-fail / RV0+RV1-pass HARQ fixture"
+
+    # Case 5: Narrow-mode N3 (400 baud 16-APSK R=3/4) with +22.5 Hz CFO + AWGN (tested with Auto & Narrow)
+    narrow_msg = b"POTA DE NT7S CN85"
+    tx_n3 = phy.encode_harq_burst(narrow_msg, gear_id="N3", callsign="NT7S-2", seq_num=321, rv=0)
+    bb_n3 = np.concatenate([np.zeros(2400, dtype=np.complex128), tx_n3.baseband_iq, np.zeros(2400, dtype=np.complex128)])
+    bb_n3 = apply_cfo_and_sro(bb_n3, fs_hz=BASEBAND_FS_HZ, cfo_hz=22.5, sub_sample_delay=0.25)
+    bb_n3 = _add_awgn_bb(bb_n3, 9.0, rng)
+    write_cf32(rx_dir / "n3_narrow.cf32", bb_n3)
+    rx_n3 = HARQPhyModem().decode_harq_baseband(bb_n3.astype(np.complex64).astype(np.complex128), mode="auto")
+    assert rx_n3.payload_ok and rx_n3.payload == narrow_msg, f"n3_narrow failed Python self-check: {rx_n3}"
+    out["rx_fixtures"]["n3_narrow"] = {
+        "file": "rx_fixtures/n3_narrow.cf32",
+        "mode": "auto",
+        "expected_gear": "N3",
+        "expected_callsign": "NT7S-2",
+        "expected_seq": 321,
+        "expected_rv": 0,
+        "expected_payload_hex": narrow_msg.hex(),
+        "py_cfo_hz": float(rx_n3.total_cfo_hz),
+        "py_est_snr_db": float(rx_n3.est_snr_db),
+    }
+
+    # Case 6: Header Chase-combining pair (2 retries of wide micro-beacon; each fails CRC-24Q alone, combined passes!)
+    tx_ch = phy.encode_beacon(
+        callsign="NT7S",
+        grid="CN85kc",
+        pwr_dbm=40,
+        caps=int(BeaconCaps.POTA | BeaconCaps.WIDE),
+        seq_num=88,
+        narrow_mode=False,
+    )
+    bb_ch_clean = np.concatenate([np.zeros(1200, dtype=np.complex128), tx_ch.baseband_iq, np.zeros(1200, dtype=np.complex128)])
+    chase_found = False
+    for snr_try in (-5.0, -4.5, -4.0, -3.5, -3.0, -2.5):
+        for _ in range(20):
+            c0 = _add_awgn_bb(bb_ch_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
+            c1 = _add_awgn_bb(bb_ch_clean, snr_try, rng).astype(np.complex64).astype(np.complex128)
+            m_alone = HARQPhyModem()
+            r1_alone = m_alone.decode_harq_baseband(c1, mode="wide")
+            if not (r1_alone.detected and not r1_alone.header_ok):
+                continue
+            m_comb = HARQPhyModem()
+            r0 = m_comb.decode_harq_baseband(c0, mode="wide")
+            if not (r0.detected and not r0.header_ok):
+                continue
+            r1 = m_comb.decode_harq_baseband(c1, mode="wide")
+            if r1.detected and r1.header_ok and r1.header is not None and r1.header.beacon is not None and r1.header.beacon.grid == "CN85kc":
+                write_cf32(rx_dir / "chase_hdr_0.cf32", c0)
+                write_cf32(rx_dir / "chase_hdr_1.cf32", c1)
+                out["rx_fixtures"]["chase_header_pair"] = {
+                    "file_0": "rx_fixtures/chase_hdr_0.cf32",
+                    "file_1": "rx_fixtures/chase_hdr_1.cf32",
+                    "mode": "wide",
+                    "expected_callsign": "NT7S",
+                    "expected_grid": "CN85kc",
+                    "expected_pwr_dbm": 40,
+                    "expected_caps": int(BeaconCaps.POTA | BeaconCaps.WIDE),
+                    "expected_beacon_seq": 88,
+                    "snr_db": snr_try,
+                }
+                chase_found = True
+                break
+        if chase_found:
+            break
+    assert chase_found, "Could not synthesize a deterministic Chase header-combining fixture pair"
 
     # 6. L2 Wire v2 (0x32) frames
     src = CallsignAddress.parse("NT7S-1")

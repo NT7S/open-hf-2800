@@ -1913,6 +1913,17 @@
       "file": "rx_fixtures/beacon_wide.cf32",
       "mode": "wide"
     },
+    "chase_header_pair": {
+      "expected_beacon_seq": 88,
+      "expected_callsign": "NT7S",
+      "expected_caps": 66,
+      "expected_grid": "CN85kc",
+      "expected_pwr_dbm": 40,
+      "file_0": "rx_fixtures/chase_hdr_0.cf32",
+      "file_1": "rx_fixtures/chase_hdr_1.cf32",
+      "mode": "wide",
+      "snr_db": -5.0
+    },
     "g4_harq_pair": {
       "expected_callsign": "NT7S-7",
       "expected_gear": "G4",
@@ -1921,7 +1932,8 @@
       "file_rv0": "rx_fixtures/g4_harq_rv0.cf32",
       "file_rv1": "rx_fixtures/g4_harq_rv1.cf32",
       "mode": "wide",
-      "snr_db": 10.5
+      "rv0_corrupted_bytes": 23,
+      "snr_db": 8.0
     },
     "g4_hostile": {
       "expected_callsign": "NT7S-7",
@@ -1931,9 +1943,9 @@
       "expected_seq": 1234,
       "file": "rx_fixtures/g4_hostile.cf32",
       "mode": "wide",
-      "py_cfo_hz": 87.49888030444038,
-      "py_est_snr_db": 18.834168940839632,
-      "py_sro_ppm": 62.75905633713174
+      "py_cfo_hz": 87.51709873599174,
+      "py_est_snr_db": 14.556037443238036,
+      "py_sro_ppm": 58.040857842378756
     },
     "g7_hum120": {
       "expected_callsign": "NT7S-7",
@@ -1945,6 +1957,17 @@
       "mode": "wide",
       "py_hum_freq_hz": 60.0,
       "py_hum_gain_db": 4.974921410572021
+    },
+    "n3_narrow": {
+      "expected_callsign": "NT7S-2",
+      "expected_gear": "N3",
+      "expected_payload_hex": "504f5441204445204e54375320434e3835",
+      "expected_rv": 0,
+      "expected_seq": 321,
+      "file": "rx_fixtures/n3_narrow.cf32",
+      "mode": "auto",
+      "py_cfo_hz": 22.497766305900324,
+      "py_est_snr_db": 16.95470040604142
     }
   },
   "schema_version": 1

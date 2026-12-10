@@ -97,11 +97,11 @@ pub fn measure_uw_channel_metrics(
     let thresh = (0.05 * p_max).max(3.0 * est_noise_var / (n_obs.max(1) as f64));
     let mut p_sum = 0.0f64;
     let mut tau_mean_num = 0.0f64;
-    for t in 0..n_taps {
-        if pdp[t] >= thresh {
+    for (t, &p_val) in pdp.iter().enumerate().take(n_taps) {
+        if p_val >= thresh {
             let lag_ms = (((t as isize) - (l_pre as isize)) as f64 / baud) * 1000.0;
-            p_sum += pdp[t];
-            tau_mean_num += pdp[t] * lag_ms;
+            p_sum += p_val;
+            tau_mean_num += p_val * lag_ms;
         }
     }
     if p_sum <= 1e-12 {
@@ -109,11 +109,11 @@ pub fn measure_uw_channel_metrics(
     }
     let tau_mean = tau_mean_num / p_sum;
     let mut tau_var_num = 0.0f64;
-    for t in 0..n_taps {
-        if pdp[t] >= thresh {
+    for (t, &p_val) in pdp.iter().enumerate().take(n_taps) {
+        if p_val >= thresh {
             let lag_ms = (((t as isize) - (l_pre as isize)) as f64 / baud) * 1000.0;
             let d = lag_ms - tau_mean;
-            tau_var_num += pdp[t] * d * d;
+            tau_var_num += p_val * d * d;
         }
     }
     ((tau_var_num / p_sum).max(0.0).sqrt(), coh)
@@ -210,10 +210,10 @@ pub fn estimate_uw_cirs(
             }
         }
         let mut h_circ = vec![Complex64::new(0.0, 0.0); n_block];
-        for t in 0..n_taps {
+        for (t, &hm) in h_mid.iter().enumerate().take(n_taps) {
             let lag = (t as isize) - (l_pre as isize);
             let idx = lag.rem_euclid(n_block as isize) as usize;
-            h_circ[idx] = h_mid[t];
+            h_circ[idx] = hm;
         }
         let hf = fft_c64(&h_circ, n_block);
         h_blocks[k * n_block..(k + 1) * n_block].copy_from_slice(&hf);
@@ -265,8 +265,8 @@ fn build_tv_mmse_blocks(
             let inv_cnt = 1.0 / ((hi - lo) as f64);
             let mut mean_h = vec![Complex64::new(0.0, 0.0); n_taps];
             for j in lo..hi {
-                for t in 0..n_taps {
-                    mean_h[t] += cir.h_uws[j * n_taps + t] * inv_cnt;
+                for (t, slot) in mean_h.iter_mut().enumerate().take(n_taps) {
+                    *slot += cir.h_uws[j * n_taps + t] * inv_cnt;
                 }
             }
             for row_i in 0..n_y {

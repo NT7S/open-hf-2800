@@ -121,8 +121,8 @@ pub fn pack_maidenhead_grid(grid: &str) -> Result<(u32, bool), FramingError> {
     if b.len() != 6
         || !(b'A'..=b'R').contains(&b[0])
         || !(b'A'..=b'R').contains(&b[1])
-        || !(b'0'..=b'9').contains(&b[2])
-        || !(b'0'..=b'9').contains(&b[3])
+        || !b[2].is_ascii_digit()
+        || !b[3].is_ascii_digit()
         || !(b'A'..=b'X').contains(&b[4])
         || !(b'A'..=b'X').contains(&b[5])
     {

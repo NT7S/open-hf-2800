@@ -340,7 +340,7 @@ pub fn resample_fft_arbitrary(x: &[Complex64], fs_in: f64, fs_out: f64) -> Vec<C
         return x.to_vec();
     }
     let n = x.len();
-    let pad = (n / 16).max(64).min(512);
+    let pad = (n / 16).clamp(64, 512);
     let n_in = n + pad;
     let n_out_pad = ((n_in as f64) * fs_out / fs_in).round() as usize;
     let n_out = ((n as f64) * fs_out / fs_in).round() as usize;
@@ -375,7 +375,7 @@ pub fn usb_audio_to_baseband(audio: &[f64], fs_audio: f64, carrier_hz: f64) -> V
         let k = (((min_n as f64) / 5.0).log2().ceil() as u32).max(8);
         let n_fft_in = 5usize * (1usize << k);
         let n_fft_out = 2usize * (1usize << k);
-        let n_out = (n * 2 + 4) / 5;
+        let n_out = (n * 2).div_ceil(5);
         let a_f = rfft_f64(audio, n_fft_in);
         let half_out = n_fft_out / 2;
         let mut z_f = vec![Complex64::new(0.0, 0.0); n_fft_out];
@@ -424,4 +424,54 @@ pub fn usb_audio_to_baseband(audio: &[f64], fs_audio: f64, carrier_hz: f64) -> V
         })
         .collect();
     resample_fft_arbitrary(&z_bb, fs_audio, fs_bb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrc_taps_have_unit_energy_and_symmetry() {
+        for &(sps, alpha) in &[(8usize, 0.15), (48usize, 0.18)] {
+            let h = design_rrc_taps(sps, alpha, 24);
+            assert_eq!(h.len(), 24 * sps + 1);
+            let e: f64 = h.iter().map(|v| v * v).sum();
+            assert!((e - 1.0).abs() < 1e-12);
+            for i in 0..h.len() / 2 {
+                assert!((h[i] - h[h.len() - 1 - i]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn resample_fractional_sro_tracks_tone_frequency_precisely() {
+        let fs = 19_200.0;
+        let f_tone = 1234.0;
+        let n = 4096usize;
+        let x: Vec<Complex64> = (0..n)
+            .map(|k| {
+                let ang = 2.0 * PI * f_tone * (k as f64) / fs;
+                Complex64::new(ang.cos(), ang.sin())
+            })
+            .collect();
+
+        // Identity pass-through
+        let same = resample_fractional_sro(&x, 1.0);
+        assert_eq!(same, x);
+
+        // +100 ppm fast RX clock compensated by rate_ratio = 1 + 1e-4 -> output tone moves to f_tone * rate_ratio
+        for &ppm in &[100.0f64, -100.0f64] {
+            let ratio = 1.0 + ppm * 1e-6;
+            let y = resample_fractional_sro(&x, ratio);
+            assert!(y.len() > n - 8);
+            // Check interior samples away from 8-tap boundary against exact analytical tone
+            let mut max_err = 0.0f64;
+            for (k, &yk) in y.iter().enumerate().take(y.len() - 24).skip(24) {
+                let ang = 2.0 * PI * f_tone * ratio * (k as f64) / fs;
+                let expected = Complex64::new(ang.cos(), ang.sin());
+                max_err = max_err.max((yk - expected).norm());
+            }
+            assert!(max_err < 2e-3, "SRO {ppm} ppm max tone error={max_err}");
+        }
+    }
 }

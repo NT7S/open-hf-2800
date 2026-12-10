@@ -233,3 +233,87 @@ pub fn median_f64(vals: &[f64]) -> f64 {
         0.5 * (s[n / 2 - 1] + s[n / 2])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hpd_invert_and_solve_match_identity() {
+        // Build a non-trivial 4x4 Hermitian positive-definite matrix A = B^H B + 0.5 I
+        let b = [
+            Complex64::new(1.0, 0.2), Complex64::new(-0.3, 0.7), Complex64::new(0.4, -0.1), Complex64::new(0.2, 0.5),
+            Complex64::new(0.5, -0.4), Complex64::new(1.2, 0.1), Complex64::new(-0.6, 0.3), Complex64::new(0.1, -0.2),
+            Complex64::new(-0.2, 0.8), Complex64::new(0.4, -0.5), Complex64::new(1.1, 0.2), Complex64::new(-0.3, 0.6),
+            Complex64::new(0.3, 0.1), Complex64::new(-0.2, 0.4), Complex64::new(0.5, -0.7), Complex64::new(1.3, -0.1),
+        ];
+        let bh = mat_conj_t(&b, 4, 4);
+        let mut a = matmul(&bh, &b, 4, 4, 4);
+        for i in 0..4 {
+            a[i * 4 + i].re += 0.5;
+        }
+        let a_inv = invert_hpd(&a, 4);
+        let prod = matmul(&a, &a_inv, 4, 4, 4);
+        for i in 0..4 {
+            for j in 0..4 {
+                let target = if i == j {
+                    Complex64::new(1.0, 0.0)
+                } else {
+                    Complex64::new(0.0, 0.0)
+                };
+                assert!((prod[i * 4 + j] - target).norm() < 1e-12);
+            }
+        }
+
+        // Verify solve_hpd_multi recovers exact X in A * X = Y for 2 RHS columns
+        let x_true = [
+            Complex64::new(1.5, -0.5), Complex64::new(-2.0, 0.3),
+            Complex64::new(-0.7, 1.2), Complex64::new(0.4, -1.1),
+            Complex64::new(2.1, 0.8), Complex64::new(1.0, 1.0),
+            Complex64::new(-1.3, -0.9), Complex64::new(0.2, 2.5),
+        ];
+        let rhs = matmul(&a, &x_true, 4, 4, 2);
+        let x_est = solve_hpd_multi(&a, 4, &rhs, 2);
+        for (est, truth) in x_est.iter().zip(x_true.iter()) {
+            assert!((est - truth).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn thin_qr_columns_are_orthonormal() {
+        let (u, n_obs, n_taps, _) = uw_toeplitz_matrix(32, 3, 11, 5);
+        let q = thin_qr_q(&u, n_obs, n_taps);
+        let qh = mat_conj_t(&q, n_obs, n_taps);
+        let gram = matmul(&qh, &q, n_taps, n_obs, n_taps);
+        for i in 0..n_taps {
+            for j in 0..n_taps {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                let err = (gram[i * n_taps + j] - Complex64::new(expected, 0.0)).norm();
+                assert!(err < 1e-12, "Q^H Q ({i},{j}) err={err}");
+            }
+        }
+    }
+
+    #[test]
+    fn solve_ls_complex_recovers_overdetermined_coefficients() {
+        let m = 20usize;
+        let n = 3usize;
+        let mut b = vec![Complex64::new(0.0, 0.0); m * n];
+        for i in 0..m {
+            let t = (i as f64) * 0.13;
+            b[i * n] = Complex64::new(1.0, 0.0);
+            b[i * n + 1] = Complex64::new(t.cos(), t.sin());
+            b[i * n + 2] = Complex64::new((2.3 * t).cos(), -(2.3 * t).sin());
+        }
+        let c_true = [
+            Complex64::new(0.75, -0.4),
+            Complex64::new(-1.2, 0.9),
+            Complex64::new(0.3, 1.5),
+        ];
+        let y = matvec(&b, &c_true, m, n);
+        let c_est = solve_ls_complex(&b, m, n, &y);
+        for (est, truth) in c_est.iter().zip(c_true.iter()) {
+            assert!((est - truth).norm() < 1e-9);
+        }
+    }
+}
