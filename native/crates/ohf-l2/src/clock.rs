@@ -80,6 +80,13 @@ impl Sub<Duration> for MonoTime {
 /// Monotonic time source consumed by `OpenHFLinkEngine`.
 pub trait Clock: Send + Sync {
     fn now(&self) -> MonoTime;
+
+    /// Sleep for `dur` (real wall-clock sleep by default; `SimClock` advances virtual time).
+    fn sleep(&self, dur: Duration) {
+        if !dur.is_zero() {
+            std::thread::sleep(dur);
+        }
+    }
 }
 
 /// Production monotonic wall clock backed by `std::time::Instant`.
@@ -158,6 +165,11 @@ impl Clock for SimClock {
     #[inline]
     fn now(&self) -> MonoTime {
         MonoTime(Duration::from_nanos(self.nanos.load(Ordering::SeqCst)))
+    }
+
+    #[inline]
+    fn sleep(&self, dur: Duration) {
+        self.advance(dur);
     }
 }
 

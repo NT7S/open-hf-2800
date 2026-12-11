@@ -477,6 +477,8 @@ struct PendingControl {
     session_bound: bool,
     /// True when this queued frame is an explicit interrogation reply (e.g. stale-DATA DISCONNECT #39).
     is_interrogation_reply: bool,
+    /// True when sending this SACK expects an immediate peer burst (mid-file DATA_BURST or HARQ NACK).
+    expect_peer_followup: bool,
     held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
@@ -693,6 +695,10 @@ struct EngineState {
     busy_hold_started: Option<MonoTime>,
     busy_hold_logged: Option<MonoTime>,
     busy_hold_items: Vec<String>,
+    /// Timestamp when the most recent RF burst arrived (used for real-radio RX->TX turnaround guard).
+    last_rx_burst_mono: Option<MonoTime>,
+    /// Half-duplex yield deadline after SACKing a mid-transfer DATA_BURST or sending a HARQ NACK.
+    sack_yield_until: Option<MonoTime>,
     /// Trace lines produced while the state lock is held; `EngineCore::flush_deferred_traces` emits them.
     deferred_traces: Vec<String>,
 
@@ -850,6 +856,7 @@ impl EngineState {
         self.last_connect_seq = None;
         self.last_sent_sack = None;
         self.last_data_ack_seq = None;
+        self.sack_yield_until = None;
         for st in self.streams.values_mut() {
             st.tx_offset = 0;
             st.tx_acked_offset = 0;
@@ -942,6 +949,7 @@ impl EngineState {
             carrier_hz,
             session_bound,
             is_interrogation_reply,
+            expect_peer_followup: false,
             held_since: None,
             ctx_dial_hz: dial_hz,
             ctx_ignore_busy: self.ignore_busy,
@@ -1769,6 +1777,8 @@ impl OpenHFLinkEngine {
             busy_hold_started: None,
             busy_hold_logged: None,
             busy_hold_items: Vec::new(),
+            last_rx_burst_mono: None,
+            sack_yield_until: None,
             deferred_traces: Vec::new(),
 
             tx_hold: false,
@@ -3844,6 +3854,12 @@ impl EngineCore {
         if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
             return false;
         }
+        // Half-duplex RX-to-TX turnaround guard on real soundcard rigs:
+        // let the peer finish its post-TX tail + PTT drop + RX unmute before our preamble hits
+        // the air (measured from burst arrival so LDPC encode time overlaps with the wait).
+        if !self.wait_rx_turnaround_guard() {
+            return false;
+        }
         let had_gate = pre_tx_gate.is_some();
         if let Some(gate) = pre_tx_gate {
             if !gate() {
@@ -3853,9 +3869,9 @@ impl EngineCore {
         if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
             return false;
         }
-        // fix10: Close any BUSY hold now, as gated sending starts, so "TX hold ended" does not
-        // count the blocking TX air time as held.
-        if had_gate {
+        // fix10: Close any BUSY hold now, as LBT-cleared sending starts, so "TX hold ended" does
+        // not count the blocking TX air time as held (including DATA/DATA_BURST/CONNECT).
+        if had_gate || matches!(label, "DATA" | "DATA_BURST" | "CONNECT") {
             self.track_busy_hold(self.clock.now(), false);
         }
 
@@ -4030,6 +4046,9 @@ impl EngineCore {
         if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
             return false;
         }
+        if !self.wait_rx_turnaround_guard() {
+            return false;
+        }
         let had_gate = pre_tx_gate.is_some();
         if let Some(gate) = pre_tx_gate {
             if !gate() {
@@ -4094,6 +4113,27 @@ impl EngineCore {
         }
     }
 
+    /// Wait out any remaining real-radio RX-to-TX turnaround guard (0 ms on simulated/UDP backends).
+    /// Returns `false` if aborted by TX Hold or shutdown while waiting.
+    fn wait_rx_turnaround_guard(&self) -> bool {
+        let guard = self.backend.rx_turnaround_guard();
+        if guard.is_zero() {
+            return true;
+        }
+        let last_rx = self.state.lock().unwrap().last_rx_burst_mono;
+        if let Some(rx_t) = last_rx {
+            let target = rx_t + guard;
+            while self.clock.now() < target {
+                if self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let rem = target.saturating_duration_since(self.clock.now());
+                self.clock.sleep(rem.min(Duration::from_millis(20)));
+            }
+        }
+        !(self.state.lock().unwrap().tx_hold || self.stopping.load(Ordering::SeqCst))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_sack(
         &self,
@@ -4108,6 +4148,7 @@ impl EngineCore {
         ack_bitmap: Option<u16>,
         sub_count: u8,
         force_robust: bool,
+        expect_peer_followup: bool,
     ) {
         let dial_hz = self.backend.cached_dial_freq_hz();
         let mut st = self.state.lock().unwrap();
@@ -4157,6 +4198,11 @@ impl EngineCore {
             });
         }
         st.queue_control_tx_locked(sack, ack_gear, carrier_hz, sess_bound, dial_hz);
+        if sess_bound && (!ok || expect_peer_followup) {
+            if let Some(last) = st.pending_control_tx.last_mut() {
+                last.expect_peer_followup = true;
+            }
+        }
     }
 
     fn maybe_reply_stale_disconnect_locked(
@@ -4445,6 +4491,7 @@ impl EngineCore {
             let c_hz = ctrl_item.carrier_hz;
             let item_id = ctrl_item.id;
             let session_bound = ctrl_item.session_bound;
+            let expect_peer_followup = ctrl_item.expect_peer_followup;
             let is_id = matches!(
                 frm.ftype,
                 FrameType::IdFrame
@@ -4509,6 +4556,13 @@ impl EngineCore {
                 if let Some(pos) = st.pending_control_tx.iter().position(|c| c.id == item_id) {
                     st.pending_control_tx.remove(pos);
                     st.tx_event_seq += 1;
+                }
+            }
+
+            if sent_ctrl && frm.ftype == FrameType::Sack && expect_peer_followup {
+                let y = self.backend.post_sack_yield();
+                if !y.is_zero() {
+                    self.state.lock().unwrap().sack_yield_until = Some(self.clock.now() + y);
                 }
             }
 
@@ -4995,14 +5049,20 @@ impl EngineCore {
         let to_tx: Option<ScheduledTx> = {
             let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
-            if st.in_flight.is_none() {
+            let yielding_after_sack = st.sack_yield_until.is_some_and(|t| now < t);
+            if !yielding_after_sack && st.in_flight.is_none() {
                 if let Some((frm, g, chosen)) = st.pick_next_data_frame_locked() {
                     st.set_in_flight_locked(frm, g, 0, Vec::new(), false, Some(chosen));
                 }
             }
             let mut out = None;
             if let Some(inf_snapshot) = st.in_flight.clone() {
-                let blocked = inf_snapshot.blocked_until.is_some_and(|t| now < t);
+                let is_data_frame = matches!(
+                    inf_snapshot.frame.ftype,
+                    FrameType::Data | FrameType::DataBurst
+                );
+                let blocked = inf_snapshot.blocked_until.is_some_and(|t| now < t)
+                    || (yielding_after_sack && is_data_frame);
                 let timed_out = inf_snapshot
                     .last_tx_time
                     .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() >= st.ack_timeout_sec);
@@ -5219,6 +5279,7 @@ impl EngineCore {
     }
 
     fn handle_rx_packet(&self, pkt: RxBurstPacket) {
+        self.state.lock().unwrap().last_rx_burst_mono = Some(self.clock.now());
         let (rx_peak, rx_rms) = pkt.peak_and_rms();
         let now_sec_phy = self.clock.now().as_secs_f64();
         let mut rx = {
@@ -5460,6 +5521,7 @@ impl EngineCore {
                                 Some(p_bm),
                                 p_sc as u8,
                                 false,
+                                true,
                             );
                             let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
                             if let Some(f) = cb {
@@ -5545,6 +5607,7 @@ impl EngineCore {
                         Some(0),
                         0,
                         false,
+                        true,
                     );
                 }
             }
@@ -5701,6 +5764,7 @@ impl EngineCore {
                     0,
                     None,
                     0,
+                    false,
                     false,
                 );
             }
@@ -6288,6 +6352,7 @@ impl EngineCore {
             None,
             0,
             false,
+            false,
         );
     }
 
@@ -6516,6 +6581,7 @@ impl EngineCore {
             None,
             0,
             force_robust,
+            false,
         );
         let delivered = {
             let mut st = self.state.lock().unwrap();
@@ -6577,6 +6643,7 @@ impl EngineCore {
         } else {
             0
         };
+        let any_fin = frame.subframes.iter().any(SubFrame::is_fin);
         self.send_sack(
             frame.src.clone(),
             frame.seq,
@@ -6589,7 +6656,11 @@ impl EngineCore {
             Some(full_bm),
             n_subs as u8,
             force_robust,
+            !any_fin,
         );
+        if any_fin {
+            self.state.lock().unwrap().sack_yield_until = None;
+        }
         let mut delivered_b = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
@@ -7227,5 +7298,131 @@ mod tests {
         // Resetting session state must return the full SSID callsign ("NT7S-1") so PHY HARQ entries clear.
         let old_peer = eng.core.state.lock().unwrap().reset_session_state_locked(false);
         assert_eq!(old_peer.as_deref(), Some("NT7S-1"));
+    }
+
+    #[test]
+    fn rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear() {
+        use crate::clock::SimClock;
+
+        struct GuardedRig {
+            clock: Arc<SimClock>,
+            guard: Duration,
+            yield_dur: Duration,
+            tx_times: Arc<Mutex<Vec<MonoTime>>>,
+            busy_cleared_before_tx: Arc<Mutex<Vec<bool>>>,
+            busy_core: Arc<Mutex<Option<Arc<EngineCore>>>>,
+        }
+
+        impl L2RigBackend for GuardedRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {
+                self.tx_times.lock().unwrap().push(self.clock.now());
+                if let Some(core) = self.busy_core.lock().unwrap().as_ref() {
+                    let cleared = core.state.lock().unwrap().busy_hold_started.is_none();
+                    self.busy_cleared_before_tx.lock().unwrap().push(cleared);
+                }
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn rx_turnaround_guard(&self) -> Duration {
+                self.guard
+            }
+            fn post_sack_yield(&self) -> Duration {
+                self.yield_dur
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let tx_times = Arc::new(Mutex::new(Vec::new()));
+        let busy_cleared = Arc::new(Mutex::new(Vec::new()));
+        let busy_core: Arc<Mutex<Option<Arc<EngineCore>>>> = Arc::new(Mutex::new(None));
+        let rig = Arc::new(GuardedRig {
+            clock: Arc::clone(&clock),
+            guard: Duration::from_millis(380),
+            yield_dur: Duration::from_millis(1800),
+            tx_times: Arc::clone(&tx_times),
+            busy_cleared_before_tx: Arc::clone(&busy_cleared),
+            busy_core: Arc::clone(&busy_core),
+        });
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("NT7S-1"),
+            rig,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        *busy_core.lock().unwrap() = Some(Arc::clone(&eng.core));
+
+        // 1. Connected session with NT7S-2 + queued outbound chat DATA
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("NT7S-2").unwrap());
+            st.session_id = 0x4242;
+            st.session_carrier_hz = 1500.0;
+        }
+        eng.send_stream_data(1, b"hello mid-file", false, Some(true), Some(false))
+            .unwrap();
+
+        // 2. Receive a non-FIN DATA_BURST from NT7S-2 at t0
+        let t0 = clock.now();
+        let tx_phy = ohf_phy::HarqPhyModem::new(16);
+        let mut burst = L2Frame::new(
+            FrameType::DataBurst,
+            CallsignAddress::parse("NT7S-2").unwrap(),
+            CallsignAddress::parse("NT7S-1").unwrap(),
+        );
+        burst.seq = 100;
+        burst.session_id = 0x4242;
+        burst.subframes.push(SubFrame {
+            stream_id: 2,
+            flags: 0, // non-FIN -> peer has more chunks coming!
+            stream_offset: 0,
+            payload: b"chunk1".to_vec(),
+        });
+        let bb = tx_phy
+            .encode_harq_burst(&pack_l2_frame(&burst).unwrap(), GearId::G3, "NT7S-2", 100, 0, 1500.0, 0.0)
+            .unwrap()
+            .baseband_iq;
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(bb, 1500.0, ohf_phy::DecodeMode::Wide));
+
+        // Tick 1: SACK transmits ONLY after the 380 ms RX->TX turnaround guard!
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(tx_times.lock().unwrap().len(), 1);
+        let sack_tx_t = tx_times.lock().unwrap()[0];
+        assert!(
+            sack_tx_t.saturating_duration_since(t0) >= Duration::from_millis(380),
+            "SACK transmitted too early: {:?}",
+            sack_tx_t.saturating_duration_since(t0)
+        );
+        assert!(
+            eng.core.state.lock().unwrap().sack_yield_until.is_some(),
+            "non-FIN DATA_BURST SACK must arm post-SACK half-duplex yield"
+        );
+
+        // Tick 2 (during 1.8 s yield): outbound chat DATA must NOT transmit yet!
+        clock.advance(Duration::from_millis(500));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            tx_times.lock().unwrap().len(),
+            1,
+            "outbound DATA collided during post-SACK yield window"
+        );
+
+        // 3. Simulate an active BUSY hold right before the yield ends, then clear BUSY:
+        // when DATA transmits, busy_hold_started MUST be cleared BEFORE backend.transmit() runs!
+        clock.advance(Duration::from_millis(1400));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.busy_hold_started = Some(clock.now() - Duration::from_millis(200));
+            st.busy_hold_items = vec!["DATA (link with NT7S-2)".to_owned()];
+        }
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(tx_times.lock().unwrap().len(), 2, "outbound DATA should transmit after yield");
+        assert!(
+            *busy_cleared.lock().unwrap().last().unwrap(),
+            "busy_hold_started must be cleared before DATA transmit() blocks for air time"
+        );
     }
 }

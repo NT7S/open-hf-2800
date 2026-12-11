@@ -201,6 +201,20 @@ pub trait L2RigBackend: Send + Sync {
     /// Notify busy detector that the just-finished RX burst belonged to our active session peer (#5).
     fn notify_peer_frame_decoded(&self) {}
 
+    /// Minimum half-duplex RX-to-TX turnaround guard after receiving a burst before keying TX.
+    /// Real soundcard rigs override this (e.g. 380 ms) so replies arrive cleanly after the peer's
+    /// post-TX tail, PTT drop, and RX unmute window; simulated/UDP backends return zero.
+    fn rx_turnaround_guard(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Half-duplex yield window after transmitting a SACK that expects an immediate peer follow-up
+    /// (mid-file DATA_BURST or HARQ NACK), preventing head-on collisions when both stations have
+    /// queued outbound traffic. Simulated/UDP backends return zero.
+    fn post_sack_yield(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Current transceiver dial frequency in Hz (CAT if live, otherwise manual fallback).
     fn get_dial_freq_hz(&self) -> Option<f64> {
         None

@@ -272,6 +272,74 @@ def test_ssid_peer_receives_harq_nack_on_crc_fail() -> None:
     print("[PASS] SSID peer receives HARQ NACK SACK on payload CRC fail")
 
 
+def test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear() -> None:
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, SubFrame, pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import BaseRigBackend, RxBurstPacket
+
+    tx_times: list[float] = []
+    busy_cleared_before_tx: list[bool] = []
+    eng_holder: list[OpenHFLinkEngine] = []
+
+    class _GuardedRig(BaseRigBackend):
+        def transmit(self, baseband_iq, usb_audio) -> None:
+            tx_times.append(time.monotonic())
+            if eng_holder:
+                busy_cleared_before_tx.append(eng_holder[0]._busy_hold_started == 0.0)
+
+        def receive(self, timeout_sec: float = 0.05):
+            return None
+
+        def rx_turnaround_guard_sec(self) -> float:
+            return 0.12
+
+        def post_sack_yield_sec(self) -> float:
+            return 0.50
+
+    eng = OpenHFLinkEngine("NT7S-1", _GuardedRig(), cw_id_enabled=False)
+    eng_holder.append(eng)
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("NT7S-2")
+        eng.session_id = 0x4242
+        eng.session_carrier_hz = 1500.0
+    eng.send_stream_data(1, b"hello mid-file", fin=False, urgent=True, compressible=False)
+
+    tx_phy = HARQPhyModem()
+    burst = L2Frame(
+        ftype=FrameType.DATA_BURST,
+        src=CallsignAddress.parse("NT7S-2"),
+        dst=CallsignAddress.parse("NT7S-1"),
+        seq=100,
+        session_id=0x4242,
+        subframes=[SubFrame(stream_id=2, flags=0, stream_offset=0, payload=b"chunk1")],
+    )
+    bb = tx_phy.encode_harq_burst(pack_l2_frame(burst), "G3", "NT7S-2", 100, rv=0).baseband_iq
+    t0 = time.monotonic()
+    eng._handle_rx_packet(RxBurstPacket(samples=bb, fs_hz=48000, timestamp=t0, is_baseband=True, carrier_hz=1500.0))
+
+    # Tick 1: SACK waits out the 120 ms RX->TX turnaround guard before transmitting.
+    eng._run_tick()
+    assert len(tx_times) == 1
+    assert (tx_times[0] - t0) >= 0.11, f"SACK fired too early: {tx_times[0] - t0:.3f}s"
+    assert eng._sack_yield_until > time.monotonic(), "non-FIN DATA_BURST SACK must arm post-SACK yield"
+
+    # Tick 2 (still inside post-SACK yield): outbound chat DATA must wait.
+    eng._run_tick()
+    assert len(tx_times) == 1, "outbound DATA collided during post-SACK yield window"
+
+    # Advance past yield with an active busy hold -> DATA transmit must clear _busy_hold_started BEFORE transmit().
+    with eng._lock:
+        eng._sack_yield_until = time.monotonic() - 0.01
+        eng._busy_hold_started = time.monotonic() - 0.2
+        eng._busy_hold_items = ["DATA (link with NT7S-2)"]
+    eng._run_tick()
+    assert len(tx_times) == 2, "outbound DATA should transmit once yield expires"
+    assert busy_cleared_before_tx[-1] is True, "_busy_hold_started must clear before DATA transmit()"
+    print("[PASS] RX turnaround guard, post-SACK yield, and DATA busy-hold clear")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -280,4 +348,5 @@ if __name__ == "__main__":
     test_api_line_buffer_is_capped()
     test_winlink_ctrl_line_buffer_is_capped()
     test_ssid_peer_receives_harq_nack_on_crc_fail()
+    test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear()
     print("[PASS] All M3 review hardening tests passed!")

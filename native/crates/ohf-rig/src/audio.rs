@@ -1205,6 +1205,21 @@ impl Drop for SoundcardRigBackend {
 }
 
 impl L2RigBackend for SoundcardRigBackend {
+    fn rx_turnaround_guard(&self) -> Duration {
+        // Peer rigs hold PTT + RX-mute for 250 ms tail_n + 180 ms ptt_tail + 80 ms post-PTT
+        // (~510 ms + OS buffer drain). Waiting 380 ms from burst-end (+ 120 ms ptt_lead +
+        // 100 ms lead_n = 600 ms total, overlapping with LDPC encode) ensures reply preambles
+        // never clip into the peer's unkeying window.
+        Duration::from_millis(380)
+    }
+
+    fn post_sack_yield(&self) -> Duration {
+        // After SACKing a non-FIN DATA_BURST or sending a HARQ NACK, yield briefly so the peer's
+        // next burst starts cleanly and engages BUSY LBT rather than colliding head-on with our
+        // own queued chat/data.
+        Duration::from_millis(1800)
+    }
+
     fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
         {
             let _g = self.tx_lock.lock().unwrap();
