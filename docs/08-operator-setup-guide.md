@@ -20,61 +20,46 @@ This guide is written for motivated, experienced amateur HF digital-mode operato
 
 ---
 
-## 2. Installation (Windows One-Click Installer, or CLI on Windows / Linux / macOS)
+## 2. Installation (Prebuilt Native Packages — Recommended)
 
-> **Windows 10 / 11 Desktop GUI Users (Easiest):** Skip Python and Rust completely — download the standalone one-click installer (`open-hf-2800-<version>-windows-x64-setup.exe`) or portable `.zip` from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** (bundles `ohf-gui.exe`, `ohf-daemon.exe`, and Hamlib `rigctld.exe`). See **[WINDOWS.md](../WINDOWS.md)** for the full Windows walkthrough.
+Download the release package for your platform from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**. Every package bundles both the native Rust desktop GUI (**`ohf-gui`**) and the native Rust modem daemon (**`ohf-modemd`**) with **no Python, NumPy, PortAudio, or Rust installation required**:
 
-### Python / CLI Install (Linux, macOS, Headless Pi, or Windows CLI)
-All runtime dependencies (`numpy`, `sounddevice`, `pyserial`) ship prebuilt binary wheels on Windows, macOS, and Linux — **no C/C++ compiler is required**.
+| Platform | Package | Install & Launch |
+| :--- | :--- | :--- |
+| **Windows 10 / 11 (x64)** | `open-hf-2800-<ver>-windows-x64-setup.exe` *(or `-portable.zip`)* | Run the per-user installer (no admin required; bundles `ohf-gui.exe`, `ohf-modemd.exe`, and Hamlib 4.7.2 `rigctld.exe`). See **[WINDOWS.md](../WINDOWS.md)** for SmartScreen, audio, and Hamlib setup. |
+| **Debian / Ubuntu (x86_64)** | `open-hf-2800-<ver>-linux-x86_64.deb` *(or `.AppImage` / `.tar.gz`)* | `sudo apt install ./open-hf-2800-*-linux-x86_64.deb` — installs `/usr/bin/ohf-gui`, `/usr/bin/ohf-modemd`, desktop entry, and `/usr/lib/systemd/system/ohf-modemd.service`. |
+| **Raspberry Pi 4 / 5 (ARM64)** | `open-hf-2800-<ver>-linux-arm64.deb` *(or `.tar.gz`)* | `sudo apt install ./open-hf-2800-*-linux-arm64.deb` — supports desktop `ohf-gui` or headless `systemd` operation via `/etc/open-hf-2800/modemd.env`. |
+| **Arch Linux / Omarchy (x86_64)** | `open-hf-2800-*.pkg.tar.zst` | `sudo pacman -U open-hf-2800-*.pkg.tar.zst` (or build locally from [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD) with `makepkg -si`). |
+| **macOS Apple Silicon (ARM64)** | `open-hf-2800-<ver>-macos-arm64.dmg` *(or `.tar.gz`)* | Drag **open-hf-2800.app** into Applications. On first run right-click **open-hf-2800.app → Open** (or run `xattr -dr com.apple.quarantine /Applications/open-hf-2800.app`). |
 
-### Prerequisites
-- **Python 3.10 or newer** (Python 3.14+ includes native `zstd` in the standard library; Python 3.10–3.13 automatically negotiates `zlib` or uses optional `pip install zstandard`).
-  - *Windows:* Install from [python.org](https://www.python.org/downloads/) and check **"Add python.exe to PATH"**.
-  - *Linux / macOS:* Standard system Python 3.10+ (or `uv`).
+For most desktop operators, launch **`ohf-gui`** and follow the **[Desktop GUI Operator Guide](16-gui-operator-guide.md)** — no command-line flags needed. Sections 4–5 below cover standalone/headless `ohf-modemd` CLI flags, `systemd` service setup, and Pat P2P integration.
 
-### Install in One Command
-
+Verify a headless CLI install by listing audio devices:
 ```bash
-# Recommended: install inside a clean virtual environment (works on Windows PowerShell, Linux, macOS)
-python -m venv ohf-venv
-
-# Activate the venv:
-#   Windows (PowerShell):  .\ohf-venv\Scripts\Activate.ps1
-#   Linux / macOS:         source ohf-venv/bin/activate
-
-# Install open-hf-2800 straight from GitHub (gives you `ohf-daemon`, `ohf-chat`, `ohf-file`):
-pip install git+https://github.com/NT7S/open-hf-2800.git
+ohf-modemd --list-audio
 ```
 
-*(Or from a local git clone: `pip install -e .`)*
-
-Verify the install by listing your audio devices:
-```bash
-ohf-daemon --list-audio
-```
-
-### Installing & Launching the Native Desktop GUI (`ohf-gui`) — Recommended for Most Operators
-
-If you prefer a full desktop interface with a live **30–144 Hz GPU waterfall**, spectrum scope, constellation, point-and-click audio/CAT setup wizard, Chat & Resumable Files, 4-Slot Rapid QSO, and Winlink bridge (no terminal flags needed), build and launch the native Rust GUI:
+### Building from Source (Rust Developers)
+Requires [Rust / Cargo 1.95+](https://rustup.rs/) (Debian/Ubuntu: `pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev`; Arch: `rust pkgconf alsa-lib fontconfig libglvnd libxkbcommon wayland`):
 
 ```bash
-# Requires Rust / Cargo 1.95+ (https://rustup.rs/)
 git clone https://github.com/NT7S/open-hf-2800.git
-cd open-hf-2800
-python -m venv .venv
-# Activate venv, then:
-pip install -e .
-
-cd native && cargo build --release --locked -p ohf-gui && cd ..
-
-# Launch GUI (auto-discovers .venv/bin/ohf-daemon and opens the Setup & Calibration wizard):
+cd open-hf-2800/native
+cargo build --release --locked -p ohf-gui -p ohf-modemd
+cd ..
 ./native/target/release/ohf-gui          # Windows: .\native\target\release\ohf-gui.exe
-
-# Optional independent second-rig profile:
-./native/target/release/ohf-gui --profile ic705
 ```
 
-See the dedicated **[Desktop GUI Operator Guide](16-gui-operator-guide.md)** for full GUI configuration, UI tour, and step-by-step QSO playbooks. Sections 4–5 below cover manual CLI daemon flags and terminal clients (`ohf-chat`, `ohf-file`, `ohf-qso`) for headless / SSH / Raspberry Pi setups.
+### Legacy Python Reference & Optional Terminal CLI Tools *(Deprecated for Normal Installs)*
+> **Deprecated:** Installing via Python/`pip` and running the Phase 3 Python `ohf-daemon` is **deprecated for normal operation** — use the prebuilt native `ohf-gui` + `ohf-modemd` packages above.
+
+If you specifically need the terminal CLI clients (`ohf-chat`, `ohf-file`, `ohf-qso`) for SSH/headless sessions before the native Rust TUI lands in `v0.5.x`, or want the Python reference implementation for comparison, install into a Python 3.10+ virtual environment — those CLI clients connect directly to the native Rust **`ohf-modemd`** on `127.0.0.1:7350`:
+
+```bash
+python -m venv ohf-venv
+source ohf-venv/bin/activate   # Windows PowerShell: .\ohf-venv\Scripts\Activate.ps1
+pip install -e .               # or: pip install git+https://github.com/NT7S/open-hf-2800.git
+```
 
 ---
 
@@ -104,17 +89,17 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
      been measured, so confirm yours with the transmitter check in item 7.
    - **Power Supply Note:** High-order `G7` (128-APSK) is sensitive to 120 Hz/100 Hz ripple on older linear 13.8 V supplies. `open-hf-2800` includes an automatic **blind UW-only 50/60 Hz mains-hum canceller**, so it handles moderate linear-PSU hum automatically, but a clean switching supply or LiFePO4 battery gives maximum headroom.
 6. **TX Time-Out Timer (TOT — Belt-and-Suspenders Safety):**
-   - `ohf-daemon` runs an independent software **PTT Watchdog (`--tx-timeout 15` s default)** that forces `PTT OFF` + stops audio if a driver ever hangs mid-TX, plus a dead-peer watchdog (`--max-link-timeouts 3`) that stops retrying and drops cleanly to `IDLE` if the far station disappears.
+   - `ohf-modemd` runs an independent software **PTT Watchdog (`--tx-timeout 25` s default)** that forces `PTT OFF` + stops audio if a driver ever hangs mid-TX, plus a dead-peer watchdog (`--max-link-timeouts 3`) that stops retrying and drops cleanly to `IDLE` if the far station disappears.
    - As an independent hardware backstop against any OS/USB freeze, also enable your transceiver's built-in **Time-Out Timer (TOT = 3 min)** (e.g., IC-7300 / IC-705: `SET → Function → Time-Out Timer`).
 
 7. **Transmitter check (any radio):** the 2.8 kHz limit counts your radio's distortion as part of the signal, so a
    radio that splatters too much can put G1–G7 over the limit. Every station you work measures your signal's EVM and
-   sends it back, and `/status` shows the best report as `tx_check`:
+   sends it back, and `ohf-gui`'s **`TX CHECK`** badge (or `/status` over the L2 API) shows the best report as `tx_check`:
    - **`confirmed`:** a peer measured −26 dB EVM or better on a G1–G7 burst. That proves splatter of about −31.5 dBc
      or better on any radio, inside the limit with margin.
    - **`not_confirmed`:** no report that good yet. That's normal on weak links, because noise also worsens EVM. To
      confirm, work a strong local station, or transmit into a dummy load and receive yourself on a second receiver
-     running `ohf-daemon` (a few metres of coax or a pad, filter at least 3.0 kHz).
+     running `ohf-modemd` (a few metres of coax or a pad, filter at least 3.0 kHz).
    - If many reports have all been worse than −20 dB, `tx_check` adds a hint: if stations hear you strongly, lower
      the drive and look for RF feedback.
    - The IC-7300 reaches about −23 dB at best, so it shows `not_confirmed` even though its bandwidth measured inside
@@ -122,84 +107,92 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
 
 ---
 
-## 4. Selecting Audio & PTT (Works With Your Existing Digimode Setup)
+## 4. Selecting Audio & PTT (Headless `ohf-modemd` CLI)
 
-First find your rig's USB Audio CODEC indices:
+*(Desktop GUI users configure all of these point-and-click in `ohf-gui`'s **Setup & Calibration** tab.)*
+
+First list your available audio devices:
 ```bash
-ohf-daemon --list-audio
+ohf-modemd --list-audio
 ```
-Note the `[index]` (or unique name substring like `"USB Audio CODEC"`) for your rig's input and output.
+Note the quoted device name (or unique substring like `"USB Audio CODEC"` or an ALSA `hw:`/`plughw:` entry for headless Linux) for your rig's input and output.
 
 ### Step A — Calibrate TX Audio Drive on a Dummy Load (Zero ALC)
 Use `--calibrate-tx` to transmit a single ~2-second `G4` test burst (carrying your § 97.119 callsign) while watching your rig's ALC meter:
 
 ```bash
 # Example using FLRIG (Windows / Linux / macOS — easiest if you already run flrig!):
-ohf-daemon --callsign NT7S --backend sounddevice \
+ohf-modemd --callsign NT7S --backend sounddevice \
   --audio-in "USB Audio" --audio-out "USB Audio" \
   --ptt flrig --tx-gain 0.50 --calibrate-tx
 ```
 Keep the **OS playback volume for the radio's USB codec near 100%** (see Section 3 item 5) and adjust the radio's **USB MOD level** (and **RF POWER**) until ALC sits at **0 to barely tickling the first bar**. Only trim `--tx-gain` (typically `0.50`–`0.80`) if your radio's USB MOD range doesn't go low enough.
 
-### Step B — Start the Live Modem Daemon (`ohf-daemon`)
+### Step B — Start the Live Modem Daemon (`ohf-modemd`)
 
-Pick whichever PTT method matches your station:
+Pick whichever PTT method matches your station (the legacy Python `ohf-daemon` accepts the same flags):
 
 - **Option 1 — FLRIG (`--ptt flrig`, recommended for Windows & Linux):**
   Start `flrig` as usual (XML-RPC port `12345`), then run:
   ```bash
-  ohf-daemon --callsign NT7S --backend sounddevice \
+  ohf-modemd --callsign NT7S --backend sounddevice \
     --audio-in "USB Audio" --audio-out "USB Audio" \
     --ptt flrig --tx-gain 0.45
   ```
 - **Option 2 — Hamlib `rigctld` (`--ptt rigctld`, 250+ rigs):**
   ```bash
-  ohf-daemon --callsign NT7S --backend sounddevice \
+  ohf-modemd --callsign NT7S --backend sounddevice \
     --audio-in "USB Audio" --audio-out "USB Audio" \
     --ptt rigctld --rigctld-host 127.0.0.1 --rigctld-port 4532 --tx-gain 0.45
   ```
-- **Option 3 — Serial `RTS` or `DTR` pin (`--ptt rts` / `--ptt dtr`, Digirig / SCU-17 / Yaesu / Kenwood):**
-  ```bash
-  # Windows: --serial-port COM4  |  Linux: --serial-port /dev/ttyUSB0
-  ohf-daemon --callsign NT7S --backend sounddevice \
-    --audio-in "USB Audio" --audio-out "USB Audio" \
-    --ptt rts --serial-port COM4 --tx-gain 0.45
-  ```
-- **Option 4 — Direct Icom CI-V (`--ptt civ`, IC-7300=`0x94`, IC-705=`0xA4`, IC-7610=`0x98`):**
+- **Option 3 — Direct Icom CI-V (`--ptt civ`, IC-7300=`0x94`, IC-705=`0xA4`, IC-7610=`0x98`):**
   Set the radio's **USB SEND** and **USB Keying** to **OFF** (IC-705: `MENU → SET → Connectors → USB SEND/Keying`). If USB SEND is set to DTR or RTS, opening the CI-V port keys the transmitter.
   ```bash
   # Windows: --civ-port COM3  |  Linux: --civ-port /dev/ttyUSB0
-  ohf-daemon --callsign NT7S --backend sounddevice \
+  ohf-modemd --callsign NT7S --backend sounddevice \
     --audio-in "USB Audio" --audio-out "USB Audio" \
     --ptt civ --civ-port COM3 --civ-baud 19200 --civ-addr 0x94 --tx-gain 0.45
   ```
-- **Option 5 — SignaLink USB / DATA-VOX (`--ptt vox`):**
+- **Option 4 — Direct Kenwood / Flex / Elecraft CAT (`--ptt kenwood`):**
   ```bash
-  ohf-daemon --callsign NT7S --backend sounddevice \
+  ohf-modemd --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt kenwood --kenwood-port COM5 --kenwood-baud 38400 --tx-gain 0.45
+  ```
+- **Option 5 — Serial `RTS` or `DTR` pin (`--ptt rts` / `--ptt dtr`, Digirig / SCU-17 / Yaesu / Kenwood):**
+  ```bash
+  # Windows: --serial-port COM4  |  Linux: --serial-port /dev/ttyUSB0
+  ohf-modemd --callsign NT7S --backend sounddevice \
+    --audio-in "USB Audio" --audio-out "USB Audio" \
+    --ptt rts --serial-port COM4 --tx-gain 0.45
+  ```
+- **Option 6 — SignaLink USB / DATA-VOX / External App (`--ptt vox`):**
+  ```bash
+  ohf-modemd --callsign NT7S --backend sounddevice \
     --audio-in "USB Audio" --audio-out "USB Audio" \
     --ptt vox --tx-gain 0.45
   ```
-- **Option 6 — Linux PipeWire Native (zero `sounddevice` needed):**
+- **Headless Linux / Raspberry Pi `systemd` Service:**
+  The `.deb` and Arch packages install `/usr/lib/systemd/system/ohf-modemd.service`. Edit `/etc/open-hf-2800/modemd.env` to set `CALLSIGN`, hardware ALSA `hw:`/`plughw:` audio device names (not desktop `pipewire`/`default`), and `PTT`, then run:
   ```bash
-  ohf-daemon --callsign NT7S --backend pipewire \
-    --sink alsa_output.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo \
-    --source alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo \
-    --ptt civ --civ-port /dev/ttyUSB0 --civ-baud 19200
+  sudo systemctl enable --now ohf-modemd
+  journalctl -u ohf-modemd -f
   ```
 
 ---
 
-## 5. Operating `open-hf-2800` (Chat, Auto-Receive Files & Multi-Terminal Workflow)
+## 5. Operating `open-hf-2800` (Multi-Client Architecture, Pat P2P & Headless Workflows)
 
-`ohf-daemon` is a **multi-client local TCP server**, so you can freely run **`ohf-daemon` (Terminal 1)**, **`ohf-chat` (Terminal 2)**, and **`ohf-file` (Terminal 3)** **all at the same time**. Because Layer 2 multiplexes independent streams over one RF link, interactive chat (`Stream #1`, `URGENT`) automatically preempts background file transfers (`Stream #2`) — you can keep chatting smoothly while a file transfers in the background!
+`ohf-modemd` is a **multi-client local TCP server** (`:7350` JSON-lines L2 API, `:7351` `OHFT` telemetry, `:8300/:8301` Winlink TNC shim, optional `:8100` KISS). You can connect `ohf-gui` (local or remote over LAN/Tailscale), Pat/Winlink, and optional terminal CLI tools (`ohf-chat`, `ohf-file`, `ohf-qso` from the legacy Python package) **all at the same time**. Because Layer 2 multiplexes independent streams over one RF link, interactive chat (`Stream #1`, `URGENT`) automatically preempts background file transfers (`Stream #2`).
 
 ### A. Always-On Auto-Receive Inbox (Zero Receiver Coordination Required!)
-By default, `ohf-daemon` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):
-- **The receiving station does NOT need to know a file is coming or launch `ohf-file recv` beforehand.**
-- The instant a peer sends a file on Stream `#2`, `ohf-daemon` parses the filename & size from the first chunk, displays live progress in the daemon log **and inside `ohf-chat`**, verifies **SHA-256**, and saves the completed file straight into `./ohf_inbox/`.
-- If propagation drops mid-transfer, partial bytes stay safely in `./ohf_inbox/.ohf_incoming.part` and `ohf-daemon` automatically sends `STREAM_RESUME` on reconnect to pick up at the exact byte offset!
+By default, `ohf-modemd` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):
+- **The receiving station does NOT need to know a file is coming or arm a receiver beforehand.**
+- The instant a peer sends a file on Stream `#2`, `ohf-modemd` parses the filename & size from the first chunk, pushes live progress to `ohf-gui` and API clients, verifies **SHA-256**, and saves the completed file straight into the inbox folder.
+- If propagation drops mid-transfer, partial bytes stay safely in `.ohf_incoming.part` and `ohf-modemd` automatically sends `STREAM_RESUME` on reconnect to pick up at the exact byte offset!
 
-### B. Interactive Keyboard-to-Keyboard Chat + `/sendfile` (`ohf-chat`)
+### B. Interactive Keyboard-to-Keyboard Chat + `/sendfile` (`ohf-chat`, optional CLI)
+*(In `ohf-gui`, use the **Chat & Files** tab. The legacy Python `ohf-chat` CLI also works over `:7350`:)*
 ```bash
 ohf-chat --port 7350
 ```
@@ -212,8 +205,7 @@ Commands inside `ohf-chat`:
 - `/id` — sends an explicit § 97.119 station ID frame on demand
 - `/disconnect` — graceful close + automatic § 97.119 end-of-transmission ID
 
-### C. Standalone Resumable File Transfer (`ohf-file`) — Can Run Alongside `ohf-chat`!
-You can also run `ohf-file` in its own terminal window simultaneously with `ohf-chat` for detailed per-chunk progress and throughput telemetry:
+### C. Standalone Resumable File Transfer (`ohf-file`, optional CLI)
 ```bash
 # Sending station (prints live bytes, %, Gear, SNR, HARQ count & effective kbps on every ACKed chunk):
 ohf-file send --port 7350 --peer W7AW --file weather_brief.txt
@@ -224,22 +216,22 @@ ohf-file recv --port 7350 --out-dir ./received_files --watch
 
 ### D. Pat / Winlink Peer-to-Peer (P2P) Email via the VARA-Compatible TNC Shim (Ports `8300` / `8301`)
 
-`ohf-daemon` automatically exposes a **VARA-HF-compatible dual-port TCP TNC shim** (`127.0.0.1:8300` control / `127.0.0.1:8301` raw B2F data, riding on `StreamID.WINLINK = 5`). It supports `MYCALL`, `VERSION`, `PUBLIC`, `COMPRESSION`, `CHAT`, `WINLINK`/`P2P SESSION`, `LISTEN ON|OFF`, `BW500` (uses the 500 Hz `G0`–`N3` 80–720 bps ladder), `BW2300`/`BW2750`, `CONNECT`, `DISCONNECT`, `ABORT`, `ID`, `STATUS`, accurate in-flight `BUFFER` accounting, caller-first `CONNECTED`, `PTT ON|OFF`, and `BUSY ON|OFF`.
+`ohf-modemd` automatically exposes a **VARA-HF-compatible dual-port TCP TNC shim** (`127.0.0.1:8300` control / `127.0.0.1:8301` raw B2F data, riding on `StreamID.WINLINK = 5`). It supports `MYCALL`, `VERSION`, `PUBLIC`, `COMPRESSION`, `CHAT`, `WINLINK`/`P2P SESSION`, `LISTEN ON|OFF|CQ`, `BW500` (uses the 500 Hz `G0`–`N3` 80–720 bps ladder), `BW2300`/`BW2750`, `CONNECT`, `DISCONNECT`, `ABORT`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `ID`, `STATUS`, accurate in-flight `BUFFER` accounting, caller-first `CONNECTED`, `PTT ON|OFF`, and `BUSY ON|OFF`.
 
 > **Scope note (P2P vs. Official Winlink CMS Gateways):**
-> - **1-to-1 Peer-to-Peer (P2P) Winlink email** works directly between any two stations running **Pat** (or Winlink Express P2P) pointed at `ohf-daemon`'s `8300`/`8301` ports — full B2F email, attachments, and EmComm/ICS forms with zero changes to Pat.
+> - **1-to-1 Peer-to-Peer (P2P) Winlink email** works directly between any two stations running **Pat** (or Winlink Express P2P) pointed at `ohf-modemd`'s `8300`/`8301` ports — full B2F email, attachments, and EmComm/ICS forms with zero changes to Pat.
 > - **Private / Club BBS Gateways (`linbpq`):** Talk over the exact same `8300`/`8301` TNC interface (use `BW500` / `--narrow-only` for unattended § 97.221(c)(2) ACDS compliance).
 > - **Public Winlink CMS (`winlink.org`):** Listing `open-hf-2800` as an official named mode on the global Winlink CMS network is governed by ARSFI / the Winlink Development Team and is not part of this shim today.
 
 #### Step-by-Step: Setting Up **Pat** for 1-to-1 P2P HF Email
 
 1. **Install Pat** (free, open-source, Linux/macOS/Windows): <https://getpat.io/>
-2. **Start `ohf-daemon`** on both stations (default TNC ports `8300`/`8301` are enabled automatically):
+2. **Start `ohf-gui`** (with the TNC Shim enabled in the **Winlink / Pat** tab) — or run headless **`ohf-modemd`** on both stations (default TNC ports `8300`/`8301` are enabled automatically):
    ```bash
-   ohf-daemon --callsign NT7S --backend sounddevice \
+   ohf-modemd --callsign NT7S --backend sounddevice \
      --audio-in "USB Audio" --audio-out "USB Audio" --ptt flrig --tx-gain 0.45
    ```
-3. **Configure Pat (`pat configure`)** — set your callsign/locator and point the `varahf` section at `ohf-daemon`:
+3. **Configure Pat (`pat configure`)** — set your callsign/locator and point the `varahf` section at `ohf-modemd`:
    ```json
    {
      "mycall": "NT7S",
@@ -253,36 +245,36 @@ ohf-file recv --port 7350 --out-dir ./received_files --watch
    }
    ```
    - Use `"bandwidth": 2750` for Wide mode (`G0`–`G7`, up to 10.5 kbps) or `"bandwidth": 500` for 500 Hz narrowband (`G0` + `N1`–`N3`, 80–720 bps — ideal for 30m or crowded bands).
-   - Keep `"ptt_ctrl": false` so `ohf-daemon` owns radio PTT cleanly (avoiding double-PTT conflicts).
+   - Keep `"ptt_ctrl": false` so `ohf-modemd` owns radio PTT cleanly (avoiding double-PTT conflicts).
 4. **Station B (Receiving / Listening Station):**
    Start Pat's web UI & P2P listener:
    ```bash
    pat http
    ```
-   Open `http://127.0.0.1:8080` in a browser — Pat automatically sends `MYCALL`, `BW2750`/`BW500`, and `LISTEN ON` to `ohf-daemon` and waits for incoming P2P mail.
+   Open `http://127.0.0.1:8080` in a browser — Pat automatically sends `MYCALL`, `BW2750`/`BW500`, and `LISTEN ON` to `ohf-modemd` and waits for incoming P2P mail.
 5. **Station A (Sending Station):**
    Compose a **Peer-to-Peer** message in Pat's Web UI (Action → Compose → check **P2P Only** → To: `W7AW`), then connect either from the Web UI (**Action → Connect → Transport: `VARA HF` → Target: `W7AW` → check `P2P`**) or from the CLI:
    ```bash
    pat connect "varahf:///W7AW?p2p=true"
    ```
-   Pat negotiates B2F over `ohf-daemon`, transfers all queued P2P messages/attachments in both directions, waits for `BUFFER 0` (final chunk ACKed over HF), and sends `DISCONNECT` (which triggers `ohf-daemon`'s automatic § 97.119 EOT ID).
+   Pat negotiates B2F over `ohf-modemd`, transfers all queued P2P messages/attachments in both directions, waits for `BUFFER 0` (final chunk ACKed over HF), and sends `DISCONNECT` (which triggers `ohf-modemd`'s automatic § 97.119 EOT ID).
 6. **Optional Local Dry-Run (No RF Needed):**
    You can test two Pat instances on one machine before going on air by running two UDP-loopback daemons (`--tnc-ctrl-port 8300 --tnc-data-port 8301` and `--tnc-ctrl-port 8302 --tnc-data-port 8303`) with two Pat config directories (`pat --config pat_a.json ...` and `pat --config pat_b.json ...`).
 
-### E. Rapid POTA / SOTA / Contest QSOs (`ohf-qso`) & Multi-Slot 500 Hz Sharing
-For fast, zero-handshake QSOs without FT8's 15-second UTC time slots, start `ohf-daemon` with **`--monitor`** (and optionally **`--narrow-slots default`** to decode 4 simultaneous 500 Hz callers at `600 / 1150 / 1700 / 2250 Hz` inside your 2.8 kHz SSB passband!):
+### E. Rapid POTA / SOTA / Contest QSOs & Multi-Slot 500 Hz Sharing
+In `ohf-gui`, use the **Rapid QSO (4-Slot)** tab (see [docs/16-gui-operator-guide.md](16-gui-operator-guide.md)). For headless CLI use with the optional `ohf-qso` client, start `ohf-modemd` with **`--monitor`** and **`--narrow-slots default`** to decode 4 simultaneous 500 Hz callers at `600 / 1150 / 1700 / 2250 Hz` inside your 2.8 kHz SSB passband:
 
 ```bash
-# Terminal 1 — Daemon with 4-slot 500 Hz RX + promiscuous monitor + micro-beacon grid
-ohf-daemon --callsign NT7S --backend sounddevice \
+# Terminal 1 — Native daemon with 4-slot 500 Hz RX + promiscuous monitor + micro-beacon grid
+ohf-modemd --callsign NT7S --backend sounddevice \
   --audio-in "USB Audio" --audio-out "USB Audio" --ptt flrig \
   --monitor --narrow-slots default --grid CN85kc --pwr-dbm 37
 
-# Terminal 2 — Async POTA / SOTA / Contest client (Stream 0 UTF-8/emoji or Stream 10 structured CBOR)
+# Terminal 2 — Optional CLI POTA / SOTA / Contest client (Stream 0 UTF-8/emoji or Stream 10 structured CBOR)
 ohf-qso --port 7350 --profile pota --my-ref US-1234 --my-exch "599 OR" --my-grid CN85kc --gear N2
 ```
 
-Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]> `, auto-selecting an active slot when `--narrow-slots` is enabled on `ohf-daemon`):
+Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]> `, auto-selecting an active slot when `--narrow-slots` is enabled on `ohf-modemd`):
 - **`c`** — transmit CQ (`CQ POTA US-1234`) immediately on your current slot (LBT-safe, zero time slots)
 - **`w <CALL> [exch]`** — answer a heard CQ (automatically replies on the exact 500 Hz slot and stream mode you just heard `<CALL>` transmit on!)
 - **`1`–`9`** — pick caller #N from the live **"Calling You"** queue and send your canned report on their 500 Hz slot
@@ -293,12 +285,12 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
 - **`b`** — transmit a 3.14 s L1 Header-Only Micro-Beacon (`CN85kc`, dBm, role caps) on your current slot
 - **`s 1`–`s 4` (or `s <HZ>`)** — switch TX audio slot by slot number (`1=600`, `2=1150`, `3=1700`, `4=2250 Hz` under `--narrow-slots default`) or explicit frequency (`450–2550 Hz`)
 - **`g <GEAR>` / `m`** — switch gears (`N1`–`N3` / `G2`–`G4`, showing exact 1-codeword UTF-8 byte budget) or toggle **Stream 0 (raw UTF-8/emoji)** vs. **Stream 10 (structured CBOR QSO)**; **`>text`** sends custom UTF-8/emoji text.
-- **`o`** — override the busy detector, for when local noise keeps the channel reading busy. **Listen first.** It turns off when you quit `ohf-qso`; start `ohf-daemon` with `--ignore-busy` to keep it on. It is refused with `--unattended`, and scheduled beacons still wait for a clear channel.
+- **`o`** — override the busy detector, for when local noise keeps the channel reading busy. **Listen first.** It turns off when you quit `ohf-qso`; start `ohf-modemd` with `--ignore-busy` to keep it on. It is refused with `--unattended`, and scheduled beacons still wait for a clear channel.
 
 ### F. Propagation Micro-Beacons, Unattended ACDS (`--unattended`) & HF APRS iGates
-- **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-daemon` to transmit LBT-gated 3.14 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
+- **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-modemd` to transmit LBT-gated 3.14 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
   - **FCC Part 97 Enforcement (`--unattended`):** Under **47 CFR § 97.203(d)**, *unattended* automatically controlled HF beacons are restricted to **28.200–28.300 MHz**. Always pass **`--unattended`** whenever running an unattended gateway, RMS, iGate, or beacon: it requires a live CAT dial frequency (refusing all TX if CAT frequency is unknown or stale), restricts periodic beacons to `28.200–28.300 MHz`, enforces **§ 97.221(b)** vs. 500 Hz interrogation-only **§ 97.221(c)(2)** subbands, gates TX on a mode-independent channel-busy detector (§ 97.101(d)), and blocks phone (`StreamID.VOICE`) transmissions. Passing **`--narrow-only`** also sets a hard 500 Hz ceiling that Winlink TNC (`BW2300`/`BW2750`) and L2 API clients cannot override.
-- **HF APRS / Telemetry iGate Mode:** Start `ohf-daemon` with `--unattended --narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER` (using a live CAT PTT driver such as `--ptt flrig`, `rigctld`, or `civ`). Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 32-byte 1-codeword `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit. Under `--narrow-slots default`, `ohf-daemon` also keeps a 500 Hz narrow detector active at `1500 Hz` (for default narrow connections and wide-mode `G0` fade fallback) and binds any slot-originated narrow `CONNECT` (e.g., on `600 / 1150 / 1700 / 2250 Hz`) to that exact slot for the duration of the session.
+- **HF APRS / Telemetry iGate Mode:** Start `ohf-modemd` with `--unattended --narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER` (using a live CAT PTT driver such as `--ptt flrig`, `rigctld`, or `civ`). Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 32-byte 1-codeword `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit. Under `--narrow-slots default`, `ohf-modemd` also keeps a 500 Hz narrow detector active at `1500 Hz` (for default narrow connections and wide-mode `G0` fade fallback) and binds any slot-originated narrow `CONNECT` (e.g., on `600 / 1150 / 1700 / 2250 Hz`) to that exact slot for the duration of the session.
 
 ---
 
@@ -309,6 +301,7 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | Band | Suggested Dial (`USB-D`) | Occupied RF Footprint | US License Scope | Best Use & Neighbor Notes |
 | :---: | :---: | :---: | :---: | :--- |
 | **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). |
+| **60m** | **`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035 MHz`** | 5 US channels (2.8 kHz, § 97.303(h)) | General / Extra (100 W ERP) | Channelized USB-D; secondary to government users, 2.8 kHz max centered 1.5 kHz above USB dial. |
 | **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). |
 | **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 80–720 bps) here. |
 | **20m** | **`14.115 MHz`** | `14.11525 – 14.11775` | General / Extra | **Primary skywave / DX test band**; well above the `14.100` NCDXF beacon (**never TX on 14.100!**) and Winlink/VarAC (`14.1005–14.112`). |
@@ -316,6 +309,7 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | **15m** | **`21.085 MHz`** | `21.08525 – 21.08775` | General / Extra | Daytime DX slot between JS8 (`21.078`) and ACDS (`21.090–21.100`). |
 | **12m** | **`24.910 MHz`** | `24.91025 – 24.91275` | General / Extra | Quiet upper-HF propagation slot with 5 kHz buffer below FT8 (`24.915`). |
 | **10m** | **`28.110 MHz`** | `28.11025 – 28.11275` | **Tech** / General / Extra | Open to **Technician** licensees too (200 W PEP); sits cleanly between RTTY and ACDS (`28.120–28.189`). |
+| **6m** | **`50.310 MHz`** *(above 50.1 MHz)* | `50.31025 – 50.31275` | **Tech** / General / Extra | Sporadic-E / local VHF testing; `50.0–50.1 MHz` is CW-only under § 97.305(c) (enforced by `ohf-modemd`). |
 
 ---
 
@@ -324,7 +318,7 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
 | **Header decodes (`NT7S`) but `G6`/`G7` drops back to `G4`** | TX drive hitting ALC or PA compression, or narrow RX filter | Lower `--tx-gain` until ALC = 0–1 bar; verify RX/TX filter is `2.8–3.0 kHz` and NB/NR/COMP are OFF. |
-| **No RX decode on loud signal** | Wrong sideband (`LSB`), wrong audio input device, or AGC-Fast | Confirm **`USB-DATA`** (even on 40m/80m!), verify audio input index with `--list-audio`, switch to `AGC-SLOW`. |
+| **No RX decode on loud signal** | Wrong sideband (`LSB`), wrong audio input device, or AGC-Fast | Confirm **`USB-DATA`** (even on 40m/80m!), verify audio input name with `--list-audio`, switch to `AGC-SLOW`. |
 | **PTT keys but no RF power out** | Rig TX audio source set to Mic instead of USB/DATA | In rig menu, set `DATA MOD` / `USB-D` input source to **USB** (not MIC or ACC). |
 | **EVM stalls near −20 dB on a clean local bench** | 120 Hz / 100 Hz linear PSU ripple or audio ground loop | `open-hf-2800` auto-cancels moderate mains hum (`HumCancel=60.0 Hz` in status); for heavy hum, check 13.8 V supply ripple or add USB audio isolation. |
 | **Windows `Access Denied` on `COMx`** | Another app (WSJT-X, logger) holds the serial port | Use `--ptt flrig` or `--ptt rigctld` so multiple apps can share CAT/PTT cleanly. |
@@ -336,26 +330,27 @@ All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (au
 
 ## 8. Field-Trial Logging & Troubleshooting Diagnostics (Recommended for Beta Testers)
 
-Every `ohf-daemon` startup automatically runs a **0.5-second live RX audio check** and prints:
+Every `ohf-modemd` startup automatically runs a **0.5-second live RX audio check** and prints:
 - `RX Audio Check: peak=0.042 rms=0.009 (OK — live audio detected)` — good to go!
-- `WARNING: RX audio appears SILENT` — check rig USB AF Output, Linux PipeWire duplex profile, or `--audio-in` index.
+- `WARNING: RX audio appears SILENT` — check rig USB AF Output, Linux PipeWire duplex profile, or `--audio-in` device name.
 - `WARNING: RX audio CLIPPING` — lower rig USB AF output or OS capture volume until `peak` sits around `0.05 – 0.40`.
 
-### Enabling Structured Field-Trial Logs & Failed-Burst WAV Capture
-When testing on the air or trying a new transceiver/OS, add **`--log-dir ./ohf_logs --save-failed-wavs`** to your `ohf-daemon` command:
+### Exporting Diagnostics & Grading On-Air QSOs
+- **Desktop GUI (`ohf-gui`, easiest):** Session logging is enabled automatically. Click **`Report`** in the top-right corner → **`Export Diagnostics .zip`** to bundle `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional `failed_bursts/*.wav` into one privacy-safe `ohf-report-*.zip`. You can also grade that bundle directly against Shannon/Genie capacity with `ohf-scorecard` (see **[docs/18-channel-benchmark-and-scorecard-guide.md](18-channel-benchmark-and-scorecard-guide.md)**).
+- **Headless CLI (`ohf-modemd`):** Add **`--log-dir ./ohf_logs --save-failed-wavs`**:
 
 ```bash
-ohf-daemon --callsign NT7S --backend sounddevice \
+ohf-modemd --callsign NT7S --backend sounddevice \
   --audio-in "USB Audio" --audio-out "USB Audio" \
   --ptt flrig --tx-gain 0.45 \
   --log-dir ./ohf_logs --save-failed-wavs
 ```
 
 What gets saved inside `./ohf_logs/` (contains **no passwords or secrets**):
-1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording OS/Python/rig config, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, PortAudio overflows, watchdog events, and file SHA-256 outcomes.
-2. **`failed_bursts/*.wav`** *(when `--save-failed-wavs` is set, capped at 20 WAVs per session so disk usage stays tiny)* — Whenever a real preamble triggers (`Z ≥ 28`) and either the header or payload CRC fails, saves that ~1–2 s 48 kHz mono WAV snippet so we can run offline RF forensics (`ohf_bench.py`) on the exact waveform!
+1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording daemon version/core, rig config, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `h_profile_db`, `doppler_hz`, `delay_spread_ms`, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, audio driver xruns/drops, watchdog events, and file SHA-256 outcomes.
+2. **`failed_bursts/*.wav`** *(when `--save-failed-wavs` is set, capped at 20 WAVs per session so disk usage stays tiny)* — Whenever a real preamble triggers (`Z ≥ 28`) and either the header or payload CRC fails, saves that ~1–2 s 48 kHz mono WAV snippet so we can run offline RF forensics on the exact waveform!
 
-**Reporting an issue or sharing an on-air field trial:** Please attach the session `.jsonl` file (plus 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) and include:
+**Reporting an issue or sharing an on-air field trial:** Please attach your `ohf-report-*.zip` (or the `.jsonl` log + 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) and include:
 - **Transceiver model, OS, and PTT method** (e.g., Yaesu FT-710, Windows 11, `flrig`)
 - **Band, dial frequency, RF power setting, and ALC reading**
-- **`/status` `tx_check` result** (especially your best peer-reported EVM on a strong path — this helps calibrate the EVM pass threshold across more radio models; see [docs/14](14-part97-spectrum-compliance.md))
+- **`TX CHECK` badge / `/status` `tx_check` result** (especially your best peer-reported EVM on a strong path — this helps calibrate the EVM pass threshold across more radio models; see [docs/14](14-part97-spectrum-compliance.md))

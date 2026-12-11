@@ -1,8 +1,8 @@
-# `open-hf-2800` Phase 3 — Live Layer 2 Modem Daemon, IR-HARQ, ACM & Profile 1 Clients
+# `open-hf-2800` Phase 3 — Python Reference Modem Daemon & Profile 1 CLI Clients
 
-Phase 3 turns the RF-verified Phase 2 `UW-SC-FDE` physical layer (`G0`–`G7`, 100 bps to 10,500 bps uncompressed **PHY burst rate**) into a complete, zero-dependency, live **Layer 2 ARQ/IR-HARQ/ACM modem daemon** with **Profile 1** native HF clients (interactive chat, resumable file transfer, and a Pat/Winlink B2F TCP TNC shim).
+> **Deprecated for normal installation (as of `v0.5.0`):** Everyday operators should install the prebuilt native Rust **`ohf-gui` + `ohf-modemd`** packages from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** (see the root [README.md](../README.md) and [docs/16-gui-operator-guide.md](../docs/16-gui-operator-guide.md)). This `modem/` package is retained as the **Python reference implementation** for golden-vector parity testing, cross-stack interop CI, and optional terminal CLI clients (`ohf-chat`, `ohf-file`, `ohf-qso`, `ohf_qsl.py`, which also connect directly to native `ohf-modemd` on `127.0.0.1:7350`).
 
-> **Throughput note:** Because the current L2 prototype uses stop-and-wait single-frame ARQ (~0.73 s per-over PTT/audio turnaround padding), sustained L2 throughput is currently ~20–26% of the burst PHY rate (~2.5 kbps at `G7`, ~1.4 kbps at `G4`, ~21 bps at `G0`) until multi-frame burst aggregation + SACK bitmaps land in L2 Wire v2.
+Phase 3 implements the RF-verified `UW-SC-FDE` physical layer (`G0`–`G7`, 80 bps to 10,500 bps uncompressed **PHY burst rate**, plus 500 Hz narrow gears `N1`–`N3`) together with the **L2 Wire v2 (`0x32` `DATA_BURST`)** ARQ/IR-HARQ/ACM engine (sustaining ~60–75% of PHY burst rate on bulk transfers) and **Profile 1** native HF clients (interactive chat, resumable file transfer, rapid QSO, and Pat/Winlink B2F TCP TNC shim).
 
 ---
 

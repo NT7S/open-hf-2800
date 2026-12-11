@@ -6,7 +6,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 
 - **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and Setup Wizard)
 - **`ohf-modemd.exe`** — the native Rust Layer 1/Layer 2 modem daemon (launched and supervised automatically by `ohf-gui.exe` — no Python, NumPy, or PortAudio DLL required)
-- **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#licenses--credits) below)
+- **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#9-licenses--credits) below)
 
 ### PC Requirements (`v0.5.0` Native Rust Core)
 
@@ -43,7 +43,7 @@ Before launching the modem, configure your transceiver for clean linear SSB data
 2. **Filter width:** `2.8 – 3.0 kHz` (e.g., Icom `FIL1` 3.0 kHz, TX bandwidth `100–2900 Hz` or `200–2800 Hz`). Narrower `2.4 kHz` filters work up to `G4`/`G5`, while `G6`/`G7` use the full 2.8 kHz passband.
 3. **Turn OFF all rig DSP/processing:** Noise Blanker (**NB**), Noise Reduction (**NR / DNR**), Speech Processor / Compressor (**COMP**), Auto-Notch (**ANF**), and set **TX EQ** flat.
 4. **RX AGC:** `AGC-SLOW` (or `AGC-MID`). Avoid `AGC-FAST`.
-5. **Rig Time-Out Timer (TOT):** Enable your transceiver's built-in TOT (e.g., 3 minutes) as an independent hardware backstop in addition to the modem's built-in 15-second software PTT watchdog.
+5. **Rig Time-Out Timer (TOT):** Enable your transceiver's built-in TOT (e.g., 3 minutes) as an independent hardware backstop in addition to the modem's built-in 25-second software PTT watchdog.
 
 ---
 
