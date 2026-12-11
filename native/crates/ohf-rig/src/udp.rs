@@ -3,7 +3,8 @@
 //!
 //! Packet wire format (identical to `modem/open_hf_l2/rig_io.py`):
 //! - 6-byte big-endian header: `msg_id: u16`, `chunk_idx: u16`, `total_chunks: u16`
-//! - Body: up to `32768` bytes of little-endian 16-bit signed mono PCM at 48 kHz
+//! - Body: up to `8192` bytes of little-endian 16-bit signed mono PCM at 48 kHz
+//!   (<= macOS's default 9216-byte `net.inet.udp.maxdgram` limit; receiver accepts any chunk size)
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::UdpSocket;
@@ -19,7 +20,8 @@ use ohf_proto::{AUDIO_FS_HZ, USB_CARRIER_HZ};
 
 use crate::AudioTapFn;
 
-const UDP_CHUNK_BYTES: usize = 32_768;
+/// Keep each UDP datagram below macOS's default `net.inet.udp.maxdgram` (9216 bytes).
+const UDP_CHUNK_BYTES: usize = 8_192;
 
 /// Raise UDP socket buffers to 2 MiB on Windows (where the default `SO_RCVBUF` is only 64 KiB,
 /// smaller than a single 2.66 s `G0` burst of ~256 KiB).
@@ -260,9 +262,9 @@ impl L2RigBackend for UdpAudioBackend {
             pkt.extend_from_slice(&total.to_be_bytes());
             pkt.extend_from_slice(ch);
             let _ = self.sock.send_to(&pkt, &self.peer_addr);
-            // Gently pace multi-chunk bursts so receivers with default OS UDP buffers (e.g. 64 KiB
-            // on Windows) never drop fragments when a 256 KiB G0 burst is sent in a tight loop.
-            if total > 1 && idx + 1 < (total as usize) {
+            // Gently pace multi-chunk bursts so receivers with small default OS UDP buffers
+            // (41 KiB on macOS, 64 KiB on Windows) never drop fragments of a 256 KiB G0 burst.
+            if total > 2 && idx % 2 == 1 && idx + 1 < (total as usize) {
                 thread::sleep(Duration::from_millis(1));
             }
         }

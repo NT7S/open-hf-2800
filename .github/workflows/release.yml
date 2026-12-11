@@ -65,7 +65,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME.TrimStart("v")
           } else {
-            $base = python -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text(encoding='utf-8')).group(1))"
+            $base = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('native/Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])"
             if ($LASTEXITCODE -ne 0) { throw "Failed to read version from native/Cargo.toml" }
             $sha = $env:GITHUB_SHA.Substring(0, 7)
             $ver = "$base-dev.$sha"
