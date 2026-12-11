@@ -13,6 +13,7 @@ native/target/
 # Simulation / Audio / IQ outputs
 *.wav
 !modem/tests/data/hf_offair/*.wav
+!docs/test_audio/*.wav
 *.iq
 *.raw
 *.cf32
