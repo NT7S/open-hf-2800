@@ -66,17 +66,23 @@ pub fn effective_post_eq_sinr_db(
     }
 
     // Doppler floor: calibrated against real 3-pass Turbo TV-MMSE performance
-    // (3 Hz NVIS supports G3 cleanly; 6 Hz Auroral supports G2/G3 with IR-HARQ).
+    // (3 Hz NVIS supports G3 cleanly; above ~4 Hz, turbo decision-feedback degrades steeply
+    // so 6 Hz Auroral caps at G2/G3 with IR-HARQ).
     if doppler_hz > 0.05 {
         let t_blk = if narrow_mode { 0.100 } else { 128.0 / 2400.0 };
         let fd_tb = doppler_hz * t_blk;
-        let k_dop = if narrow_mode { 0.70 } else { 0.72 };
-        inv_sinr += k_dop * fd_tb * fd_tb;
+        let fd2 = fd_tb * fd_tb;
+        if narrow_mode {
+            inv_sinr += 0.60 * fd2 + 2.5 * fd2 * fd2;
+        } else {
+            inv_sinr += 0.45 * fd2 + 3.0 * fd2 * fd2;
+        }
     }
 
-    // Frequency-selective multipath fading penalty (Rayleigh notch loss for fixed-rate burst)
+    // Frequency-selective multipath fading penalty (Rayleigh notch loss for fixed-rate burst;
+    // >=1.5 ms spread adds passband frequency diversity for the 3-pass Turbo-FDE + LDPC decoder).
     let fade_penalty_db = if delay_spread_ms >= 1.5 {
-        2.6
+        2.0
     } else if delay_spread_ms >= 0.4 {
         1.8
     } else if delay_spread_ms > 0.05 {
@@ -90,10 +96,11 @@ pub fn effective_post_eq_sinr_db(
 
 /// Smooth single-shot RV0 decode probability for gear `gp` at effective post-EQ SINR.
 pub fn gear_rv0_success_prob(gp: &GearProfile, eff_sinr_db: f64, fading: bool) -> f64 {
-    // On wide ladder, G0 is 400-baud narrow so its 2500-Hz SNR threshold is ~7.8 dB lower than
-    // narrow-band est_snr_db (already baked into GEAR_LADDER[0].min_snr_db = -10.0).
+    // `gp.min_snr_db` in GEAR_LADDER is the operational ~90–95% keep-gear floor; the underlying
+    // QC-LDPC 50% waterfall cliff sits ~1.8 dB lower (calibrated against real ohf-phy AWGN/fading).
     let width = if fading { 1.6 } else { 0.75 };
-    let margin = eff_sinr_db - gp.min_snr_db;
+    let cliff_50_db = gp.min_snr_db - 1.8;
+    let margin = eff_sinr_db - cliff_50_db;
     1.0 / (1.0 + (-margin / width).exp())
 }
 
@@ -152,7 +159,12 @@ pub fn evaluate_genie_ceilings(
             eff_sinr
         };
         let p_ok = gear_rv0_success_prob(gp, eff_for_gear, fading);
-        let phy_rate = (gp.net_bps as f64) * p_ok;
+        // IR-HARQ-assisted PHY rate (consistent with the half-length RV1 repair model below)
+        let phy_rate = if p_ok >= 0.15 {
+            (gp.net_bps as f64) / (1.0 + (1.0 - p_ok) * 0.58)
+        } else {
+            (gp.net_bps as f64) * p_ok
+        };
         if phy_rate > best_phy_bps {
             best_phy_bps = phy_rate;
         }

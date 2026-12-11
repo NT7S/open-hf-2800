@@ -263,6 +263,8 @@ pub struct EngineConfig {
     pub cw_id_enabled: bool,
     pub cw_id_wpm: f64,
     pub cw_id_tone_hz: f64,
+    /// Optional deterministic seed for internal L2 sequence/session PRNG (tests & virtual-time benchmarks).
+    pub deterministic_seed: Option<u64>,
 }
 
 impl EngineConfig {
@@ -289,6 +291,7 @@ impl EngineConfig {
             cw_id_enabled: true,
             cw_id_wpm: CW_ID_DEFAULT_WPM,
             cw_id_tone_hz: CW_ID_DEFAULT_TONE_HZ,
+            deterministic_seed: None,
         }
     }
 }
@@ -608,6 +611,16 @@ impl FastRng {
     }
 }
 
+#[derive(Clone)]
+struct LastSentSack {
+    sack_seq: u16,
+    frame: L2Frame,
+    carrier_hz: f64,
+    sess_bound: bool,
+    gear_id: GearId,
+    retried: bool,
+}
+
 struct EngineState {
     local_addr: CallsignAddress,
     local_aliases: Vec<CallsignAddress>,
@@ -656,6 +669,8 @@ struct EngineState {
     connect_originator: String,
     session_carrier_hz: f64,
     last_connect_seq: Option<u16>,
+    last_sent_sack: Option<LastSentSack>,
+    last_data_ack_seq: Option<u16>,
     accept_inbound_connects: bool,
     peer_supports_zstd: bool,
 
@@ -833,6 +848,8 @@ impl EngineState {
         self.peer_capabilities.clear();
         self.peer_supports_zstd = false;
         self.last_connect_seq = None;
+        self.last_sent_sack = None;
+        self.last_data_ack_seq = None;
         for st in self.streams.values_mut() {
             st.tx_offset = 0;
             st.tx_acked_offset = 0;
@@ -1671,7 +1688,10 @@ impl OpenHFLinkEngine {
         } else {
             config.control_gear
         };
-        let mut rng = FastRng::from_entropy();
+        let mut rng = match config.deterministic_seed {
+            Some(seed) => FastRng { state: seed.max(1) },
+            None => FastRng::from_entropy(),
+        };
         let next_seq = rng.gen_u16_nonzero();
         let tx_expire_sec = normalize_tx_expire(config.tx_expire_sec);
 
@@ -1723,6 +1743,8 @@ impl OpenHFLinkEngine {
             connect_originator: String::new(),
             session_carrier_hz: USB_CARRIER_HZ as f64,
             last_connect_seq: None,
+            last_sent_sack: None,
+            last_data_ack_seq: None,
             accept_inbound_connects: true,
             peer_supports_zstd: false,
 
@@ -4083,12 +4105,20 @@ impl EngineCore {
         session_id: u16,
         ack_bitmap: Option<u16>,
         sub_count: u8,
+        force_robust: bool,
     ) {
         let dial_hz = self.backend.cached_dial_freq_hz();
         let mut st = self.state.lock().unwrap();
         let use_narrow = reply_narrow.unwrap_or(st.narrow_only);
         let heard_narrow = rx_res.header.as_ref().is_some_and(|h| h.narrow_mode);
-        let fast_ok = rx_res.est_snr_db >= 8.0
+        let fast_snr_floor = if st.acm.snr_ewma_db.is_some_and(|s| s >= 7.0) {
+            8.0
+        } else {
+            12.0
+        };
+        let fast_ok = ok
+            && !force_robust
+            && rx_res.est_snr_db >= fast_snr_floor
             && st.acm.max_idx >= 2
             && st.acm.current_idx >= 2
             && !heard_narrow;
@@ -4119,6 +4149,16 @@ impl EngineCore {
         sack.meta = meta;
         let sess_bound = session_id != 0
             || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
+        if sess_bound {
+            st.last_sent_sack = Some(LastSentSack {
+                sack_seq: seq,
+                frame: sack.clone(),
+                carrier_hz,
+                sess_bound,
+                gear_id: ack_gear,
+                retried: false,
+            });
+        }
         st.queue_control_tx_locked(sack, ack_gear, carrier_hz, sess_bound, dial_hz);
     }
 
@@ -5422,6 +5462,7 @@ impl EngineCore {
                                 sess_id_p,
                                 Some(p_bm),
                                 p_sc as u8,
+                                false,
                             );
                             let cb = self.callbacks.lock().unwrap().on_stream_data.clone();
                             if let Some(f) = cb {
@@ -5506,6 +5547,7 @@ impl EngineCore {
                         sess_id,
                         Some(0),
                         0,
+                        false,
                     );
                 }
             }
@@ -5662,6 +5704,7 @@ impl EngineCore {
                     0,
                     None,
                     0,
+                    false,
                 );
             }
 
@@ -6247,10 +6290,12 @@ impl EngineCore {
             sess_id,
             None,
             0,
+            false,
         );
     }
 
     fn handle_sack(&self, frame: &L2Frame) {
+        let cached_dial = self.backend.cached_dial_freq_hz();
         let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64).unwrap_or(-1);
         let ok = frame.meta_get("ok").and_then(cbor_as_bool).unwrap_or(false);
         let next_rv = frame
@@ -6351,10 +6396,12 @@ impl EngineCore {
                     inf_mut.peer_has_rv0 = inf_mut.rv >= 1;
                     inf_mut.had_harq_nack = true;
                     inf_mut.nack_ready = true;
-                    let cur_rv = inf_mut.rv;
+                    // Intermediate HARQ NACK: update SNR/EVM EWMA and hold gear (rv_used=1) so the
+                    // final ACK/failure applies the single intended downshift rather than downshifting
+                    // repeatedly on every RV step of the same frame.
                     if peer_snr.is_some() {
                         st.acm
-                            .update_from_feedback(peer_snr, peer_evm, None, true, cur_rv);
+                            .update_from_feedback(peer_snr, peer_evm, None, true, 1);
                     }
                 }
             } else if ack_seq >= 0 {
@@ -6383,6 +6430,34 @@ impl EngineCore {
                         ok,
                         if ok { 0 } else { 3 },
                     );
+                    // Asymmetric HF path (#39): if the peer NACKed our last SACK (e.g., we sent a
+                    // G2 fast SACK over a QRP reverse path), immediately re-send that SACK at our
+                    // robust control gear (G1/G0) instead of making the peer wait out ack_timeout.
+                    if !ok {
+                        let retry_info = st.last_sent_sack.as_mut().and_then(|ls| {
+                            if ls.sack_seq == seq_u16 && !ls.retried {
+                                ls.retried = true;
+                                Some((ls.frame.clone(), ls.carrier_hz, ls.sess_bound))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((mut retry_frame, c_hz, s_bound)) = retry_info {
+                            let fallback_gear = if rec_gear == Some(GearId::G0) {
+                                GearId::G0
+                            } else {
+                                st.control_gear
+                            };
+                            retry_frame.seq = st.alloc_seq();
+                            st.queue_control_tx_locked(
+                                retry_frame,
+                                fallback_gear,
+                                c_hz,
+                                s_bound,
+                                cached_dial,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -6404,7 +6479,7 @@ impl EngineCore {
 
     fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, stale_trace) = {
+        let (ok, reply_slot, sess_id, stale_trace, force_robust) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if st.link_state != LinkState::Connected
@@ -6412,9 +6487,18 @@ impl EngineCore {
                 || !sess_ok
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false)
             } else {
-                (true, st.session_carrier_hz, st.session_id, None)
+                let is_dup = st.last_data_ack_seq == Some(frame.seq);
+                if is_dup
+                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                    && st.acm.snr_ewma_db.is_none()
+                {
+                    let cg = st.control_gear;
+                    st.acm.set_gear(cg);
+                }
+                st.last_data_ack_seq = Some(frame.seq);
+                (true, st.session_carrier_hz, st.session_id, None, is_dup)
             }
         };
         if let Some(m) = stale_trace {
@@ -6434,6 +6518,7 @@ impl EngineCore {
             sess_id,
             None,
             0,
+            force_robust,
         );
         let delivered = {
             let mut st = self.state.lock().unwrap();
@@ -6461,7 +6546,7 @@ impl EngineCore {
 
     fn handle_data_burst(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, stale_trace) = {
+        let (ok, reply_slot, sess_id, stale_trace, force_robust) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if st.link_state != LinkState::Connected
@@ -6469,9 +6554,18 @@ impl EngineCore {
                 || !sess_ok
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false)
             } else {
-                (true, st.session_carrier_hz, st.session_id, None)
+                let is_dup = st.last_data_ack_seq == Some(frame.seq);
+                if is_dup
+                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                    && st.acm.snr_ewma_db.is_none()
+                {
+                    let cg = st.control_gear;
+                    st.acm.set_gear(cg);
+                }
+                st.last_data_ack_seq = Some(frame.seq);
+                (true, st.session_carrier_hz, st.session_id, None, is_dup)
             }
         };
         if let Some(m) = stale_trace {
@@ -6497,6 +6591,7 @@ impl EngineCore {
             sess_id,
             Some(full_bm),
             n_subs as u8,
+            force_robust,
         );
         let mut delivered_b = Vec::new();
         {

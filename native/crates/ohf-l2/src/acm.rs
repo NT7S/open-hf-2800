@@ -237,7 +237,16 @@ impl AcmController {
         if let Some(snr) = rx_snr_db {
             self.snr_ewma_db = Some(match self.snr_ewma_db {
                 None => snr,
-                Some(prev) => (1.0 - self.ewma_alpha) * prev + self.ewma_alpha * snr,
+                Some(prev) => {
+                    // Track sudden post-fade QSB recovery jumps faster on clean RV0 ACKs
+                    // so faded history doesn't hold back recovery for 5+ bursts.
+                    let alpha = if acked && rv_used == 0 && snr >= prev + 6.0 {
+                        0.65
+                    } else {
+                        self.ewma_alpha
+                    };
+                    (1.0 - alpha) * prev + alpha * snr
+                }
             });
         }
         if let Some(evm) = rx_evm_db {
@@ -309,16 +318,33 @@ impl AcmController {
                 self.current_idx = target_idx;
             }
             self.consecutive_rv0_acks = 0;
-        } else if target_idx > self.current_idx && self.consecutive_rv0_acks >= 2 {
+        } else if target_idx > self.current_idx {
             let ladder = self.ladder();
-            let big_headroom = target_idx >= self.current_idx + 2
-                && self.snr_ewma_db.is_some_and(|s| {
-                    self.current_idx + 2 < ladder.len()
-                        && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+            let survival_floor = if self.narrow_only {
+                self.current_idx == 0
+            } else {
+                self.current_idx <= 1
+            };
+            let fast_survival_escape = survival_floor
+                && self.consecutive_rv0_acks == 1
+                && target_idx >= self.current_idx + 2
+                && rx_snr_db.is_some_and(|s| {
+                    self.current_idx + 1 < ladder.len()
+                        && s >= ladder[self.current_idx + 1].upshift_snr_db + 3.0
                 });
-            let step = if big_headroom { 2 } else { 1 };
-            self.current_idx = (self.current_idx + step).min(target_idx);
-            self.consecutive_rv0_acks = 0;
+            if fast_survival_escape {
+                self.current_idx = (self.current_idx + 1).min(target_idx);
+                self.consecutive_rv0_acks = 0;
+            } else if self.consecutive_rv0_acks >= 2 {
+                let big_headroom = target_idx >= self.current_idx + 2
+                    && self.snr_ewma_db.is_some_and(|s| {
+                        self.current_idx + 2 < ladder.len()
+                            && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                    });
+                let step = if big_headroom { 2 } else { 1 };
+                self.current_idx = (self.current_idx + step).min(target_idx);
+                self.consecutive_rv0_acks = 0;
+            }
         }
 
         self.current_gear().gear_id
@@ -397,5 +423,20 @@ mod tests {
         // 4. Doppler coherence caps high-SNR links to G3 (NVIS) and G2 (Auroral)
         assert_eq!(acm.recommend_gear_for_channel(24.0, Some(-18.0), 2.0, 0.90), GearId::G3);
         assert_eq!(acm.recommend_gear_for_channel(24.0, Some(-18.0), 2.0, 0.70), GearId::G2);
+
+        // 5. Survival-floor fast escape: stuck at G1 after a fade, one clean RV0 ACK at +18 dB
+        // (rec_gear=G4) escapes G1 -> G2 immediately and speeds up EWMA recovery; G2 still requires 2 ACKs
+        let mut acm_qsb = AcmController::new(GearId::G1, GearId::G0, GearId::G7, true, false, 0.35);
+        acm_qsb.update_from_feedback(Some(3.0), Some(-1.0), Some(GearId::G1), true, 1);
+        let escaped = acm_qsb.update_from_feedback(Some(18.0), Some(-11.5), Some(GearId::G4), true, 0);
+        assert_eq!(escaped, GearId::G2, "G1 survival floor should step up to G2 on first clean +18 dB RV0");
+        assert!(
+            acm_qsb.snr_ewma_db.unwrap() > 12.0,
+            "upward +15 dB QSB recovery jump should blend faster than alpha=0.35, got {:?}",
+            acm_qsb.snr_ewma_db
+        );
+        // Once at G2, normal 2-ACK hysteresis still applies
+        let hold_g2 = acm_qsb.update_from_feedback(Some(18.0), Some(-11.5), Some(GearId::G4), true, 0);
+        assert_eq!(hold_g2, GearId::G2);
     }
 }

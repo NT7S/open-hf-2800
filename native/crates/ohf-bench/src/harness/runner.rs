@@ -99,6 +99,7 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     cfg_a.max_harq_attempts = scenario.max_harq_attempts;
     cfg_a.max_link_timeouts = scenario.max_link_timeouts;
     cfg_a.cw_id_enabled = scenario.cw_id_enabled;
+    cfg_a.deterministic_seed = Some(scenario.seed ^ 0x4141_4141_A1A1_0001);
 
     let mut cfg_b = EngineConfig::new("W7AW");
     cfg_b.narrow_only = scenario.narrow_only;
@@ -106,6 +107,7 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     cfg_b.max_harq_attempts = scenario.max_harq_attempts;
     cfg_b.max_link_timeouts = scenario.max_link_timeouts;
     cfg_b.cw_id_enabled = scenario.cw_id_enabled;
+    cfg_b.deterministic_seed = Some(scenario.seed ^ 0x4242_4242_B2B2_0002);
 
     let eng_a =
         OpenHFLinkEngine::new_with_clock(cfg_a, rig_a.clone(), None, None, Arc::clone(&clock) as _)
@@ -350,8 +352,20 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         fwd_truths
     };
 
+    let rev_snrs: Vec<f64> = truths
+        .iter()
+        .filter(|b| b.direction == LinkDirection::BToA && b.t_start_sec >= t_win_lo - 1e-3)
+        .map(|b| b.post_blanker_snr_db)
+        .collect();
+    let mean_rev_snr_db = if !rev_snrs.is_empty() {
+        rev_snrs.iter().sum::<f64>() / (rev_snrs.len() as f64)
+    } else {
+        scenario.b_to_a.snr_pep_db - 6.5
+    };
     let rev_control_gear = if scenario.narrow_only {
         GearId::N1
+    } else if mean_rev_snr_db >= 7.0 {
+        GearId::G2
     } else {
         GearId::G1
     };
@@ -390,9 +404,9 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         };
         // In narrow-only mode, ACM thresholds are on the 400-Bd est_snr scale (+7.8 dB above 2500-Hz SNR)
         let snr_for_genie = if scenario.narrow_only {
-            bt.rx_snr_true_db + 7.8
+            bt.post_blanker_snr_db + 7.8
         } else {
-            bt.rx_snr_true_db
+            bt.post_blanker_snr_db
         };
         let ge = evaluate_genie_ceilings(
             snr_for_genie,

@@ -108,6 +108,9 @@ pub struct BurstChannelTruth {
     pub pep_snr_true_db: f64,
     /// True received average-signal SNR (post-PA, post-QSB, post-fading) in 2500 Hz BW (dB).
     pub rx_snr_true_db: f64,
+    /// Effective post-blanker SNR in 2500 Hz BW (equals `rx_snr_true_db` for AWGN; includes
+    /// ideal signal-aware impulsive blanker gain on Middleton Class A QRN / empirical crashes).
+    pub post_blanker_snr_db: f64,
     pub true_delay_spread_ms: f64,
     pub true_doppler_hz: f64,
     pub h_power_bins: Vec<f64>,
@@ -139,6 +142,32 @@ fn ibo_from_papr(pa: PaPreset, papr_999_db: f64) -> f64 {
         PaPreset::Tier2Dpd => (papr_999_db - 1.05).max(2.5),
     };
     (base - pa.config().overdrive_db).max(1.0)
+}
+
+fn post_blanker_gain_db(rx_burst: &[Complex64], clean_sig: &[Complex64], raw_noise_var: f64) -> f64 {
+    if rx_burst.len() != clean_sig.len() || rx_burst.len() < 64 || raw_noise_var <= 1e-18 {
+        return 0.0;
+    }
+    let mut mags: Vec<f64> = rx_burst.iter().map(|c| c.norm()).collect();
+    let mid = mags.len() / 2;
+    let (_, med_ref, _) = mags.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let thresh_sq = (3.5 * (*med_ref).max(1e-9)).powi(2);
+    let mut err_sum = 0.0f64;
+    let mut n_blanked = 0usize;
+    for (&r, &s) in rx_burst.iter().zip(clean_sig.iter()) {
+        if r.norm_sqr() > thresh_sq {
+            n_blanked += 1;
+            err_sum += s.norm_sqr();
+        } else {
+            err_sum += (r - s).norm_sqr();
+        }
+    }
+    if n_blanked == 0 {
+        return 0.0;
+    }
+    let err_var = (err_sum / (rx_burst.len() as f64)).max(1e-18);
+    // Cap at physical RRC-bandlimited impulsive blanker ceiling (~6 dB net SNR gain over total-power QRN)
+    (10.0 * (raw_noise_var / err_var).log10()).clamp(0.0, 6.0)
 }
 
 struct DirectionalState {
@@ -353,10 +382,20 @@ impl DuplexHfLink {
             rx_bb[pad_samp + i] += s;
         }
 
-        // 6. Compute exact ground-truth RX SNR, PEP SNR, and Rung 1 Shannon capacities
+        // 6. Compute exact ground-truth RX SNR, post-blanker SNR, PEP SNR, and Rung 1 Shannon capacities
         let pep_snr_true_db = ds.profile.snr_pep_db + qsb_db;
         let rx_snr_true_db = pep_snr_true_db - pa_out.obo_db
             + 10.0 * mean_ch_gain.max(1e-12).log10();
+        let blanker_gain_db = if ds.profile.qrn.enabled || ds.empirical.is_some() {
+            post_blanker_gain_db(
+                &rx_bb[pad_samp..pad_samp + impaired.len()],
+                &impaired,
+                sigma2_nom,
+            )
+        } else {
+            0.0
+        };
+        let post_blanker_snr_db = rx_snr_true_db + blanker_gain_db;
         let occ_bw = ds.profile.occ_bw_hz;
         // Convert SNR from 2500 Hz reference bandwidth into occupied bandwidth for Shannon integral:
         // SNR_in_occ = SNR_2500 * (2500 / occ_bw)
@@ -377,6 +416,7 @@ impl DuplexHfLink {
             pa_evm_db: pa_out.pa_evm_db,
             pep_snr_true_db,
             rx_snr_true_db,
+            post_blanker_snr_db,
             true_delay_spread_ms: true_tau_ms,
             true_doppler_hz: true_dop_hz,
             h_power_bins,

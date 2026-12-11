@@ -145,10 +145,12 @@ class ACMController:
         """Update local TX gear from peer SACK/NACK telemetry and HARQ outcome."""
         is_initial_feedback = self.snr_ewma_db is None
         if rx_snr_db is not None:
+            snr_f = float(rx_snr_db)
             if self.snr_ewma_db is None:
-                self.snr_ewma_db = float(rx_snr_db)
+                self.snr_ewma_db = snr_f
             else:
-                self.snr_ewma_db = (1.0 - self.ewma_alpha) * self.snr_ewma_db + self.ewma_alpha * float(rx_snr_db)
+                alpha = 0.65 if (acked and rv_used == 0 and snr_f >= self.snr_ewma_db + 6.0) else self.ewma_alpha
+                self.snr_ewma_db = (1.0 - alpha) * self.snr_ewma_db + alpha * snr_f
         if rx_evm_db is not None and rx_evm_db < 0.0:
             if self.evm_ewma_db is None:
                 self.evm_ewma_db = float(rx_evm_db)
@@ -204,10 +206,23 @@ class ACMController:
             if is_initial_feedback or deep_drop or below_floor:
                 self.current_idx = target_idx
             self.consecutive_rv0_acks = 0
-        elif target_idx > self.current_idx and self.consecutive_rv0_acks >= 2:
-            # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)
-            step = 2 if (target_idx - self.current_idx >= 2 and self.snr_ewma_db is not None and self.current_idx + 2 < len(self.ladder) and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
-            self.current_idx = min(target_idx, self.current_idx + step)
-            self.consecutive_rv0_acks = 0
+        elif target_idx > self.current_idx:
+            survival_floor = (self.current_idx == 0) if self.narrow_only else (self.current_idx <= 1)
+            fast_survival_escape = (
+                survival_floor
+                and self.consecutive_rv0_acks == 1
+                and (target_idx - self.current_idx) >= 2
+                and rx_snr_db is not None
+                and self.current_idx + 1 < len(self.ladder)
+                and float(rx_snr_db) >= self.ladder[self.current_idx + 1].upshift_snr_db + 3.0
+            )
+            if fast_survival_escape:
+                self.current_idx = min(target_idx, self.current_idx + 1)
+                self.consecutive_rv0_acks = 0
+            elif self.consecutive_rv0_acks >= 2:
+                # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)
+                step = 2 if (target_idx - self.current_idx >= 2 and self.snr_ewma_db is not None and self.current_idx + 2 < len(self.ladder) and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
+                self.current_idx = min(target_idx, self.current_idx + step)
+                self.consecutive_rv0_acks = 0
 
         return self.current_gear.gear_id

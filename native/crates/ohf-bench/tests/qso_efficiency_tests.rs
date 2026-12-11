@@ -219,4 +219,39 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
         "overdriven PA should not climb to G7: {:?}",
         r_ov.scorecard.gear_hist
     );
+
+    // 4. QSB deep-fade survival, asymmetric ERP, and 3 Hz NVIS tightening regressions
+    let r_qsb = run_qso_scenario(&scenario_by_name("qsb_deep_fade_survival").unwrap());
+    assert!(r_qsb.scorecard.completed && r_qsb.scorecard.sha256_ok);
+    assert!(
+        r_qsb.scorecard.actual_goodput_bps >= 1_450.0,
+        "qsb_deep_fade_survival regressed: {:.0} bps",
+        r_qsb.scorecard.actual_goodput_bps
+    );
+    assert!(
+        r_qsb.scorecard.eta_genie_l2 <= 1.02,
+        "Genie-L2 bound exceeded on QSB: {:.1}%",
+        r_qsb.scorecard.eta_genie_l2 * 100.0
+    );
+
+    let r_asym = run_qso_scenario(&scenario_by_name("asymmetric_100w_vs_qrp").unwrap());
+    assert!(r_asym.scorecard.completed && r_asym.scorecard.sha256_ok);
+    assert!(
+        r_asym.scorecard.actual_goodput_bps >= 1_350.0,
+        "asymmetric_100w_vs_qrp regressed: {:.0} bps",
+        r_asym.scorecard.actual_goodput_bps
+    );
+
+    let r_nvis = run_qso_scenario(&scenario_by_name("nvis_40m_3hz_20db").unwrap());
+    assert!(r_nvis.scorecard.completed && r_nvis.scorecard.sha256_ok);
+    assert!(
+        r_nvis.scorecard.actual_goodput_bps >= 2_000.0,
+        "nvis_40m_3hz_20db regressed: {:.0} bps",
+        r_nvis.scorecard.actual_goodput_bps
+    );
+    assert!(
+        r_nvis.scorecard.eta_genie_l2 <= 1.02,
+        "Genie-L2 bound exceeded on NVIS: {:.1}%",
+        r_nvis.scorecard.eta_genie_l2 * 100.0
+    );
 }

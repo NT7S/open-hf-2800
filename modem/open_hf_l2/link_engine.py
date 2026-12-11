@@ -403,6 +403,8 @@ class OpenHFLinkEngine:
         self.connect_originator: str = ""  # 'local' or 'remote'
         self.session_carrier_hz: float = USB_CARRIER_HZ
         self._last_connect_seq: int | None = None
+        self._last_sent_sack: dict[str, Any] | None = None
+        self._last_data_ack_seq: int | None = None
         self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         # Random start: a restarted station must not reuse its old CONNECT seq and look like a duplicate (#2)
@@ -589,6 +591,8 @@ class OpenHFLinkEngine:
         self.peer_capabilities = []
         self.peer_supports_zstd = False
         self._last_connect_seq = None
+        self._last_sent_sack = None
+        self._last_data_ack_seq = None
         if old_peer is not None:
             self.phy.clear_peer_entries(old_peer.callsign)
         for st in self._streams.values():
@@ -3165,13 +3169,17 @@ class OpenHFLinkEngine:
         session_id: int = 0,
         ack_bitmap: int | None = None,
         sub_count: int = 0,
+        force_robust: bool = False,
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
-        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide arrives at +8 dB+
-        # AND our own TX ACM toward this peer is at G2+ (#39: on asymmetric HF paths where we hear the peer
-        # loudly at +10 dB but they only hear us at +4 dB / G1, never transmit SACKs above our own TX gear).
+        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide ACK arrives cleanly
+        # AND our own TX ACM toward this peer is at G2+ (#39: never transmit HARQ NACKs at G2, and require +12 dB
+        # before assuming reverse reciprocity when our own reverse SNR has not yet been confirmed >= +7 dB).
+        fast_snr_floor = 8.0 if (self.acm.snr_ewma_db is not None and self.acm.snr_ewma_db >= 7.0) else 12.0
         fast_ok = (
-            rx_res.est_snr_db >= 8.0
+            bool(ok)
+            and not force_robust
+            and rx_res.est_snr_db >= fast_snr_floor
             and self.acm.max_idx >= 2
             and self.acm.current_idx >= 2
             and not (rx_res.header is not None and rx_res.header.narrow_mode)
@@ -3188,16 +3196,26 @@ class OpenHFLinkEngine:
         }
         if ack_bitmap is not None:
             meta["ack_bitmap"] = int(ack_bitmap) & 0xFFFF
+        sack_seq = self._alloc_seq()
         sack = L2Frame(
             ftype=FrameType.SACK,
             src=self._session_local_addr(),
             dst=dst,
-            seq=self._alloc_seq(),
+            seq=sack_seq,
             session_id=int(session_id) & 0xFFFF,
             flags=make_flags(narrow=use_narrow),
             meta=meta,
         )
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
+        if sess_bound:
+            self._last_sent_sack = {
+                "sack_seq": sack_seq,
+                "frame": sack,
+                "carrier_hz": float(carrier_hz),
+                "sess_bound": sess_bound,
+                "gear_id": ack_gear,
+                "retried": False,
+            }
         self._queue_control_tx(sack, ack_gear, float(carrier_hz), session_bound=sess_bound)
 
     def _maybe_reply_stale_disconnect_locked(self, frame: L2Frame, rx: HARQRxResult, pkt: RxBurstPacket) -> None:
@@ -4230,7 +4248,7 @@ class OpenHFLinkEngine:
                         inf.had_harq_nack = True
                         inf.nack_ready = True
                         if peer_snr is not None:
-                            self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=inf.rv)
+                            self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=1)
                 elif ack_seq in self._recent_ack_req_dgrams:
                     # Stateless 1-shot DGRAM ACK (e.g. from an APRS iGate or QSO peer)!
                     _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
@@ -4260,6 +4278,30 @@ class OpenHFLinkEngine:
                         acked=bool(ok),
                         rv_used=0 if ok else 3,
                     )
+                    if (
+                        not ok
+                        and self._last_sent_sack is not None
+                        and self._last_sent_sack["sack_seq"] == ack_seq
+                        and not self._last_sent_sack["retried"]
+                    ):
+                        self._last_sent_sack["retried"] = True
+                        orig = self._last_sent_sack["frame"]
+                        fallback_gear = "G0" if rec_gear == "G0" else self.control_gear
+                        retry_sack = L2Frame(
+                            ftype=orig.ftype,
+                            src=orig.src,
+                            dst=orig.dst,
+                            seq=self._alloc_seq(),
+                            session_id=orig.session_id,
+                            flags=orig.flags,
+                            meta=dict(orig.meta),
+                        )
+                        self._queue_control_tx(
+                            retry_sack,
+                            fallback_gear,
+                            float(self._last_sent_sack["carrier_hz"]),
+                            session_bound=bool(self._last_sent_sack["sess_bound"]),
+                        )
             if tx_check_gear is not None:
                 self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
@@ -4279,6 +4321,19 @@ class OpenHFLinkEngine:
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
+                is_dup = self._last_data_ack_seq == frame.seq
+                if (
+                    is_dup
+                    and self._last_sent_sack is not None
+                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self.acm.snr_ewma_db is None
+                ):
+                    if self.control_gear in self.acm.index_map:
+                        self.acm.current_idx = max(
+                            self.acm.min_idx,
+                            min(self.acm.max_idx, self.acm.index_map[self.control_gear]),
+                        )
+                self._last_data_ack_seq = frame.seq
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
             self._send_sack(
                 frame.src,
@@ -4288,6 +4343,7 @@ class OpenHFLinkEngine:
                 rx_res=rx,
                 carrier_hz=reply_slot,
                 session_id=sess_id,
+                force_robust=is_dup,
             )
             with self._lock:
                 delivered = self._deliver_stream_subframe_locked(
@@ -4319,6 +4375,19 @@ class OpenHFLinkEngine:
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
+                is_dup = self._last_data_ack_seq == frame.seq
+                if (
+                    is_dup
+                    and self._last_sent_sack is not None
+                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self.acm.snr_ewma_db is None
+                ):
+                    if self.control_gear in self.acm.index_map:
+                        self.acm.current_idx = max(
+                            self.acm.min_idx,
+                            min(self.acm.max_idx, self.acm.index_map[self.control_gear]),
+                        )
+                self._last_data_ack_seq = frame.seq
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
             self._send_sack(
@@ -4331,6 +4400,7 @@ class OpenHFLinkEngine:
                 session_id=sess_id,
                 ack_bitmap=full_bm,
                 sub_count=n_subs,
+                force_robust=is_dup,
             )
             delivered_b: list[tuple[int, int, bytes, bool]] = []
             with self._lock:
