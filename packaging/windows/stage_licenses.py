@@ -145,6 +145,7 @@ def stage_rust_licenses(licenses_dir: Path, native_dir: Path | None = None) -> N
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     meta = json.loads(proc.stdout)
     workspace_ids = set(meta["workspace_members"])
