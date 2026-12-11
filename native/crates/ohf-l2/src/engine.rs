@@ -28,7 +28,7 @@ use ohf_proto::{
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
-use crate::acm::{recommend_narrow_gear_for_snr, AcmController};
+use crate::acm::{recommend_narrow_gear_for_channel, AcmController};
 use crate::backend::{L2RigBackend, RxBurstPacket};
 use crate::callsign::{CallsignAddress, CallsignError, StationIdTracker};
 use crate::cbor::{
@@ -1428,7 +1428,10 @@ impl EngineState {
             if est < NARROW_EST_SNR_FOR_N1_DB {
                 return (GearId::G0, GearId::G0);
             }
-            return (GearId::N1, recommend_narrow_gear_for_snr(est, Some(evm)));
+            return (
+                GearId::N1,
+                recommend_narrow_gear_for_channel(est, Some(evm), rx.delay_spread_ms),
+            );
         }
         if heard_narrow {
             if est < NARROW_EST_SNR_FOR_G1_DB {
@@ -1437,7 +1440,15 @@ impl EngineState {
             est -= NARROW_SNR_OFFSET_DB;
             evm += NARROW_SNR_OFFSET_DB;
         }
-        (wide_reply, self.acm.recommend_gear_for_snr(est, Some(evm)))
+        (
+            wide_reply,
+            self.acm.recommend_gear_for_channel(
+                est,
+                Some(evm),
+                rx.delay_spread_ms,
+                rx.doppler_coherence,
+            ),
+        )
     }
 
     fn queued_tx_items_locked(&self) -> Vec<String> {
@@ -4218,11 +4229,17 @@ impl EngineCore {
         let local_call = {
             let mut st = self.state.lock().unwrap();
             let rec_wide = if !st.narrow_only {
-                st.acm.recommend_gear_for_snr(wide_est, Some(wide_evm))
+                st.acm.recommend_gear_for_channel(
+                    wide_est,
+                    Some(wide_evm),
+                    rx.delay_spread_ms,
+                    rx.doppler_coherence,
+                )
             } else {
                 GearId::G2
             };
-            let rec_narrow = recommend_narrow_gear_for_snr(narrow_est, Some(narrow_evm));
+            let rec_narrow =
+                recommend_narrow_gear_for_channel(narrow_est, Some(narrow_evm), rx.delay_spread_ms);
             let prev = st.heard.get(&cs_key).cloned();
             st.heard.insert(
                 cs_key.clone(),

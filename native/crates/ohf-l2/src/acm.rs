@@ -50,14 +50,36 @@ pub fn gear_profile(gear: GearId) -> GearProfile {
     }
 }
 
-/// Recommend best 500 Hz Narrow gear (`G0`, `N1`–`N3`) for a measured SNR/EVM.
-pub fn recommend_narrow_gear_for_snr(snr_db: f64, evm_db: Option<f64>) -> GearId {
+/// Effective SNR combining UW `snr_db` with a fading-aware post-EQ EVM guard.
+///
+/// On flat/static channels (`delay_spread_ms < 0.15 ms`), a `+4.0 dB` EVM allowance accounts for
+/// finite-UW estimation and uncoded hard-decision bias at mid-SNR while still capping overdriven
+/// PAs at high SNR. On multipath fading channels (`delay_spread_ms >= 0.15 ms`), MMSE-FDE notch
+/// inversion depresses post-EQ EVM 4–7 dB below `est_snr_db` even with a clean PA, so a `+7.5 dB`
+/// allowance prevents falsely pinning skywave QSOs in lower gears.
+fn effective_acm_snr(snr_db: f64, evm_db: Option<f64>, delay_spread_ms: f64) -> f64 {
     let mut eff_snr = snr_db;
     if let Some(evm) = evm_db {
         if evm < -1.0 {
-            eff_snr = eff_snr.min(-evm + 1.5);
+            let evm_margin = if delay_spread_ms >= 0.15 { 7.5 } else { 4.0 };
+            eff_snr = eff_snr.min(-evm + evm_margin);
         }
     }
+    eff_snr
+}
+
+/// Recommend best 500 Hz Narrow gear (`G0`, `N1`–`N3`) for a measured SNR/EVM.
+pub fn recommend_narrow_gear_for_snr(snr_db: f64, evm_db: Option<f64>) -> GearId {
+    recommend_narrow_gear_for_channel(snr_db, evm_db, 0.0)
+}
+
+/// Recommend best 500 Hz Narrow gear (`G0`, `N1`–`N3`) with multipath-aware EVM allowance.
+pub fn recommend_narrow_gear_for_channel(
+    snr_db: f64,
+    evm_db: Option<f64>,
+    delay_spread_ms: f64,
+) -> GearId {
+    let eff_snr = effective_acm_snr(snr_db, evm_db, delay_spread_ms);
     let mut best = NARROW_GEAR_LADDER[0].gear_id;
     for gp in &NARROW_GEAR_LADDER {
         if eff_snr >= gp.upshift_snr_db {
@@ -162,12 +184,19 @@ impl AcmController {
 
     /// Compute receiver-side recommended TX gear given measured link SNR & EVM.
     pub fn recommend_gear_for_snr(&self, snr_db: f64, evm_db: Option<f64>) -> GearId {
-        let mut eff_snr = snr_db;
-        if let Some(evm) = evm_db {
-            if evm < -1.0 {
-                eff_snr = eff_snr.min(-evm + 1.5);
-            }
-        }
+        self.recommend_gear_for_channel(snr_db, evm_db, 0.0, 1.0)
+    }
+
+    /// Compute receiver-side recommended TX gear given SNR, EVM, RMS delay spread (ms),
+    /// and adjacent-UW Doppler coherence `[0.0..1.0]`.
+    pub fn recommend_gear_for_channel(
+        &self,
+        snr_db: f64,
+        evm_db: Option<f64>,
+        delay_spread_ms: f64,
+        doppler_coherence: f64,
+    ) -> GearId {
+        let eff_snr = effective_acm_snr(snr_db, evm_db, delay_spread_ms);
         let ladder = self.ladder();
         let mut best = self.min_idx;
         for (idx, gp) in ladder
@@ -179,6 +208,18 @@ impl AcmController {
             if eff_snr >= gp.upshift_snr_db {
                 best = idx;
             }
+        }
+        // Doppler coherence ceiling on wide gears (prevents futile G4..G7 attempts under
+        // 3 Hz NVIS or 6 Hz Auroral flutter when SNR is high).
+        if !self.narrow_only && snr_db >= 8.0 && doppler_coherence > 0.0 {
+            let dop_cap = if doppler_coherence < 0.85 {
+                2 // G2 (QPSK R=1/2) under severe auroral flutter (>3.5 Hz)
+            } else if doppler_coherence < 0.935 {
+                3 // G3 (8-PSK/16-APSK R=1/2) under disturbed NVIS (2..3.5 Hz)
+            } else {
+                self.max_idx
+            };
+            best = best.min(dop_cap.clamp(self.min_idx, self.max_idx));
         }
         ladder[best].gear_id
     }
@@ -192,6 +233,7 @@ impl AcmController {
         acked: bool,
         rv_used: u8,
     ) -> GearId {
+        let is_initial_feedback = self.snr_ewma_db.is_none();
         if let Some(snr) = rx_snr_db {
             self.snr_ewma_db = Some(match self.snr_ewma_db {
                 None => snr,
@@ -254,11 +296,22 @@ impl AcmController {
         target_idx = target_idx.clamp(self.min_idx, self.max_idx);
 
         if target_idx < self.current_idx {
-            self.current_idx = target_idx;
+            let ladder = self.ladder();
+            let cur_min_snr = ladder[self.current_idx].min_snr_db;
+            // Always obey the peer's initial recommendation (e.g. CONN_ACK before the default
+            // gear has ever been proven), any deep drop (>= 2 gears), or smoothed SNR falling
+            // below the current gear's hysteresis floor (`min_snr_db`). A 1-gear dip inside
+            // `[min_snr_db, upshift_snr_db)` on a subsequent clean RV0 ACK holds steady so
+            // normal fading/estimation jitter does not ping-pong a proven working gear.
+            let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
+            let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
+            if is_initial_feedback || deep_drop || below_hysteresis_floor {
+                self.current_idx = target_idx;
+            }
             self.consecutive_rv0_acks = 0;
         } else if target_idx > self.current_idx && self.consecutive_rv0_acks >= 2 {
             let ladder = self.ladder();
-            let big_headroom = target_idx >= self.current_idx + 3
+            let big_headroom = target_idx >= self.current_idx + 2
                 && self.snr_ewma_db.is_some_and(|s| {
                     self.current_idx + 2 < ladder.len()
                         && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
@@ -308,5 +361,41 @@ mod tests {
         let rec = recommend_narrow_gear_for_snr(24.0, Some(-10.0));
         assert_ne!(rec, GearId::N3);
         assert_eq!(recommend_narrow_gear_for_snr(24.0, Some(-28.0)), GearId::N3);
+    }
+
+    #[test]
+    fn acm_fading_evm_hysteresis_doppler_cap_and_initial_downshift() {
+        // 1. Initial CONN_ACK recommendation (unproven default G2) must be obeyed even if SNR >= G2.min_snr_db
+        let mut acm_weak = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
+        let g0 = acm_weak.update_from_feedback(Some(4.6), Some(1.2), Some(GearId::G1), true, 0);
+        assert_eq!(g0, GearId::G1, "initial CONN_ACK rec_gear=G1 must override unproven G2");
+
+        // 2. Proven G3 must hold inside [min_snr_db=10.0, upshift_snr_db=12.0) on a clean RV0 ACK
+        let mut acm = AcmController::new(GearId::G3, GearId::G0, GearId::G7, true, false, 0.35);
+        acm.update_from_feedback(Some(13.0), Some(-10.0), Some(GearId::G3), true, 0);
+        let held = acm.update_from_feedback(Some(11.4), Some(-8.8), Some(GearId::G2), true, 0);
+        assert_eq!(held, GearId::G3, "proven G3 should hold inside hysteresis band on clean RV0");
+        // Drop below min_snr_db (10.0) steps down to G2
+        acm.update_from_feedback(Some(7.0), Some(-6.0), Some(GearId::G2), true, 0);
+        let dropped = acm.update_from_feedback(Some(7.0), Some(-6.0), Some(GearId::G2), true, 0);
+        assert_eq!(dropped, GearId::G2);
+
+        // 3. Multipath EVM (-9.5 dB at +15 dB SNR, tau=0.4 ms) allows G3/G4; flat overdriven PA (-16 dB at +26 dB) caps below G6/G7
+        let rec_fade = acm.recommend_gear_for_channel(15.0, Some(-9.5), 0.4, 0.97);
+        assert!(
+            matches!(rec_fade, GearId::G3 | GearId::G4),
+            "multipath +15 dB should allow G3/G4, got {:?}",
+            rec_fade
+        );
+        let rec_clip = acm.recommend_gear_for_channel(26.0, Some(-16.0), 0.0, 0.995);
+        assert!(
+            (rec_clip as u8) <= (GearId::G5 as u8),
+            "overdriven flat PA (-16 dB EVM) must cap below G6/G7, got {:?}",
+            rec_clip
+        );
+
+        // 4. Doppler coherence caps high-SNR links to G3 (NVIS) and G2 (Auroral)
+        assert_eq!(acm.recommend_gear_for_channel(24.0, Some(-18.0), 2.0, 0.90), GearId::G3);
+        assert_eq!(acm.recommend_gear_for_channel(24.0, Some(-18.0), 2.0, 0.70), GearId::G2);
     }
 }

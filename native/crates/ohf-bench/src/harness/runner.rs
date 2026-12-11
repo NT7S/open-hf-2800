@@ -45,15 +45,18 @@ pub struct QsoScenario {
 }
 
 /// Captured decoded burst metadata from `on_burst_telemetry` on one station.
-#[derive(Debug, Clone)]
-struct DecodedBurstRec {
-    t_sec: f64,
-    ftype: String,
-    gear: GearId,
-    rv: u8,
-    harq_rvs: usize,
-    est_snr_db: f64,
-    evm_db: f64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecodedBurstRec {
+    pub t_sec: f64,
+    pub ftype: String,
+    pub gear: GearId,
+    pub rv: u8,
+    pub harq_rvs: usize,
+    pub est_snr_db: f64,
+    pub evm_db: f64,
+    pub delay_spread_ms: f64,
+    pub doppler_coherence: f64,
+    pub est_doppler_hz: f64,
 }
 
 /// Complete output of a simulated two-station QSO run.
@@ -61,6 +64,7 @@ struct DecodedBurstRec {
 pub struct QsoRunResult {
     pub scorecard: QsoScorecard,
     pub burst_truths: Vec<BurstChannelTruth>,
+    pub rx_bursts_b: Vec<DecodedBurstRec>,
 }
 
 /// Run a deterministic virtual-time two-station QSO (CONNECT -> incompressible file transfer -> SHA-256 check).
@@ -183,6 +187,9 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
                         harq_rvs: rx.harq_rv_count,
                         est_snr_db: rx.est_snr_db,
                         evm_db: rx.evm_db,
+                        delay_spread_ms: rx.delay_spread_ms,
+                        doppler_coherence: rx.doppler_coherence,
+                        est_doppler_hz: rx.est_doppler_hz,
                     });
                 }
             })),
@@ -209,6 +216,9 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
                         harq_rvs: rx.harq_rv_count,
                         est_snr_db: rx.est_snr_db,
                         evm_db: rx.evm_db,
+                        delay_spread_ms: rx.delay_spread_ms,
+                        doppler_coherence: rx.doppler_coherence,
+                        est_doppler_hz: rx.est_doppler_hz,
                     });
                 }
             })),
@@ -533,5 +543,6 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     QsoRunResult {
         scorecard,
         burst_truths: truths,
+        rx_bursts_b: b_dec,
     }
 }

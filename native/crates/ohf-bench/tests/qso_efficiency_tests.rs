@@ -173,3 +173,50 @@ fn passive_wav_sounder_extracts_cir_and_replays_in_two_station_qso() {
         res.scorecard
     );
 }
+
+#[test]
+fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
+    // 1. Weak signal (+5 dB PEP AWGN) must downshift from unproven G2 -> G1 on CONN_ACK and finish cleanly
+    let sc_weak = scenario_by_name("awgn_weak_5db").unwrap();
+    let r_weak = run_qso_scenario(&sc_weak);
+    assert!(
+        r_weak.scorecard.connected && r_weak.scorecard.completed && r_weak.scorecard.sha256_ok,
+        "awgn_weak_5db failed: {:?}",
+        r_weak.scorecard
+    );
+    assert!(
+        r_weak.scorecard.actual_goodput_bps >= 220.0,
+        "awgn_weak_5db too slow: {:.0} bps",
+        r_weak.scorecard.actual_goodput_bps
+    );
+
+    // 2. ITU-R Moderate (+20 dB PEP) must not get pinned in G2 by multipath post-EQ EVM
+    let mut sc_mod = scenario_by_name("itur_moderate_20db").unwrap();
+    sc_mod.payload_bytes = 6_000;
+    let r_mod = run_qso_scenario(&sc_mod);
+    assert!(r_mod.scorecard.completed && r_mod.scorecard.sha256_ok);
+    assert!(
+        r_mod.scorecard.actual_goodput_bps >= 1_650.0,
+        "itur_moderate_20db regressed: {:.0} bps (gears={:?})",
+        r_mod.scorecard.actual_goodput_bps,
+        r_mod.scorecard.gear_hist
+    );
+
+    // 3. Overdriven ALC PA (+28 dB PEP AWGN) must still complete cleanly and stay capped below G7
+    let mut sc_ov = scenario_by_name("awgn_high_28db").unwrap();
+    sc_ov.name = "overdriven_alc_pa_28db".to_owned();
+    sc_ov.payload_bytes = 8_000;
+    sc_ov.a_to_b = PathProfile::new(28.0, ChannelPreset::Awgn, PaPreset::OverdrivenAlc);
+    sc_ov.b_to_a = PathProfile::new(28.0, ChannelPreset::Awgn, PaPreset::OverdrivenAlc);
+    let r_ov = run_qso_scenario(&sc_ov);
+    assert!(
+        r_ov.scorecard.completed && r_ov.scorecard.sha256_ok,
+        "overdriven_alc_pa_28db failed: {:?}",
+        r_ov.scorecard
+    );
+    assert!(
+        !r_ov.scorecard.gear_hist.contains_key("G7"),
+        "overdriven PA should not climb to G7: {:?}",
+        r_ov.scorecard.gear_hist
+    );
+}

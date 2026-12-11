@@ -50,11 +50,22 @@ NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
 ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}
 
 
-def recommend_narrow_gear_for_snr(snr_db: float, evm_db: float | None = None) -> str:
-    """Recommend best 500 Hz Narrow gear (G0, N1..N3) for a measured SNR/EVM."""
+def _effective_acm_snr(snr_db: float, evm_db: float | None, delay_spread_ms: float = 0.0) -> float:
+    """Effective SNR combining UW snr_db with a fading-aware post-EQ EVM guard (matches Rust)."""
     eff_snr = float(snr_db)
     if evm_db is not None and evm_db < -1.0:
-        eff_snr = min(eff_snr, -float(evm_db) + 1.5)
+        evm_margin = 7.5 if float(delay_spread_ms) >= 0.15 else 4.0
+        eff_snr = min(eff_snr, -float(evm_db) + evm_margin)
+    return eff_snr
+
+
+def recommend_narrow_gear_for_snr(
+    snr_db: float,
+    evm_db: float | None = None,
+    delay_spread_ms: float = 0.0,
+) -> str:
+    """Recommend best 500 Hz Narrow gear (G0, N1..N3) for a measured SNR/EVM/delay spread."""
+    eff_snr = _effective_acm_snr(snr_db, evm_db, delay_spread_ms)
     best = NARROW_GEAR_LADDER[0].gear_id
     for gp in NARROW_GEAR_LADDER:
         if eff_snr >= gp.upshift_snr_db:
@@ -99,17 +110,28 @@ class ACMController:
     def current_gear(self) -> GearProfile:
         return self.ladder[self.current_idx]
 
-    def recommend_gear_for_snr(self, snr_db: float, evm_db: float | None = None) -> str:
-        """Compute receiver-side recommended TX gear given measured link SNR & EVM."""
-        # Use the more conservative of blind EstSNR and -EVM (when EVM is valid < 0)
-        eff_snr = float(snr_db)
-        if evm_db is not None and evm_db < -1.0:
-            # Post-EQ EVM captures PA nonlinearity & hum residuals that UW SNR alone may understate
-            eff_snr = min(eff_snr, -float(evm_db) + 1.5)
+    def recommend_gear_for_snr(
+        self,
+        snr_db: float,
+        evm_db: float | None = None,
+        delay_spread_ms: float = 0.0,
+        doppler_coherence: float = 1.0,
+    ) -> str:
+        """Compute receiver-side recommended TX gear given SNR, EVM, delay spread, and Doppler coherence."""
+        eff_snr = _effective_acm_snr(snr_db, evm_db, delay_spread_ms)
         best = self.min_idx
         for idx in range(self.min_idx, self.max_idx + 1):
             if eff_snr >= self.ladder[idx].upshift_snr_db:
                 best = idx
+        if not self.narrow_only and float(snr_db) >= 8.0 and float(doppler_coherence) > 0.0:
+            coh = float(doppler_coherence)
+            if coh < 0.85:
+                dop_cap = 2
+            elif coh < 0.935:
+                dop_cap = 3
+            else:
+                dop_cap = self.max_idx
+            best = min(best, max(self.min_idx, min(self.max_idx, dop_cap)))
         return self.ladder[best].gear_id
 
     def update_from_feedback(
@@ -121,6 +143,7 @@ class ACMController:
         rv_used: int = 0,
     ) -> str:
         """Update local TX gear from peer SACK/NACK telemetry and HARQ outcome."""
+        is_initial_feedback = self.snr_ewma_db is None
         if rx_snr_db is not None:
             if self.snr_ewma_db is None:
                 self.snr_ewma_db = float(rx_snr_db)
@@ -173,12 +196,17 @@ class ACMController:
         target_idx = max(self.min_idx, min(self.max_idx, target_idx))
 
         if target_idx < self.current_idx:
-            # Always obey peer downshift immediately
-            self.current_idx = target_idx
+            # Always obey initial CONN_ACK feedback (unproven default gear), deep drops (>= 2 gears),
+            # or smoothed SNR below current gear's hysteresis floor (`min_snr_db`). A 1-gear dip inside
+            # `[min_snr_db, upshift_snr_db)` on a subsequent clean RV0 ACK holds steady.
+            deep_drop = (self.current_idx - target_idx) >= 2
+            below_floor = self.snr_ewma_db is None or self.snr_ewma_db < self.ladder[self.current_idx].min_snr_db
+            if is_initial_feedback or deep_drop or below_floor:
+                self.current_idx = target_idx
             self.consecutive_rv0_acks = 0
         elif target_idx > self.current_idx and self.consecutive_rv0_acks >= 2:
-            # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if huge SNR headroom >= +7 dB)
-            step = 2 if (target_idx - self.current_idx >= 3 and self.snr_ewma_db is not None and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
+            # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)
+            step = 2 if (target_idx - self.current_idx >= 2 and self.snr_ewma_db is not None and self.current_idx + 2 < len(self.ladder) and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
             self.current_idx = min(target_idx, self.current_idx + step)
             self.consecutive_rv0_acks = 0
 

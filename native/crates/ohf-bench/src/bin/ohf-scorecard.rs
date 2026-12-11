@@ -41,6 +41,9 @@ enum Cmd {
         /// Optional empirical channel trace JSON (from `sound`) to replay through the harness.
         #[arg(long)]
         empirical: Option<PathBuf>,
+        /// Print per-burst receiver telemetry trace (gear, true SNR, est SNR, EVM, tau, coh).
+        #[arg(long, default_value_t = false)]
+        verbose: bool,
         /// Optional path to write machine-readable scorecard JSON.
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -122,6 +125,7 @@ fn main() {
             suite,
             scenario,
             empirical,
+            verbose,
             json_out,
             md_out,
             html_out,
@@ -159,6 +163,16 @@ fn main() {
             let mut cards = Vec::with_capacity(scenarios.len());
             for sc in &scenarios {
                 let res = run_qso_scenario(sc);
+                if verbose {
+                    println!("=== Burst Trace: {} ===", sc.name);
+                    for r in &res.rx_bursts_b {
+                        println!(
+                            "  t={:6.2}s {:<10} gear={} rv={} harq={} estSNR={:+5.1}dB EVM={:+5.1}dB tau={:.2}ms coh={:.3} fd={:.2}Hz",
+                            r.t_sec, r.ftype, r.gear.as_str(), r.rv, r.harq_rvs,
+                            r.est_snr_db, r.evm_db, r.delay_spread_ms, r.doppler_coherence, r.est_doppler_hz
+                        );
+                    }
+                }
                 cards.push(res.scorecard);
             }
 

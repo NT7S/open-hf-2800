@@ -15,8 +15,8 @@ pub mod telemetry;
 pub mod tx_quality;
 
 pub use acm::{
-    gear_profile, recommend_narrow_gear_for_snr, AcmController, GearProfile, GEAR_LADDER,
-    NARROW_GEAR_LADDER,
+    gear_profile, recommend_narrow_gear_for_channel, recommend_narrow_gear_for_snr, AcmController,
+    GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER,
 };
 pub use backend::{
     BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend, RxBurstPacket,

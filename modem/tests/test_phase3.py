@@ -171,7 +171,18 @@ def test_closed_loop_acm_controller() -> None:
     assert rec == "G0"
     acm.update_from_feedback(rx_snr_db=-8.0, peer_recommended_gear=rec, acked=True, rv_used=0)
     assert acm.current_gear.gear_id == "G0"
-    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback)")
+
+    # Initial CONN_ACK downshift from unproven G2 -> G1 at +4.6 dB must be obeyed immediately
+    acm_weak = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7")
+    assert acm_weak.update_from_feedback(rx_snr_db=4.6, rx_evm_db=1.2, peer_recommended_gear="G1", acked=True, rv_used=0) == "G1"
+
+    # Proven G3 holds inside [min_snr_db=10.0, upshift_snr_db=12.0) on clean RV0; Doppler caps NVIS/Auroral
+    acm_hyst = ACMController(initial_gear="G3", min_gear="G0", max_gear="G7")
+    acm_hyst.update_from_feedback(rx_snr_db=13.0, rx_evm_db=-10.0, peer_recommended_gear="G3", acked=True, rv_used=0)
+    assert acm_hyst.update_from_feedback(rx_snr_db=11.4, rx_evm_db=-8.8, peer_recommended_gear="G2", acked=True, rv_used=0) == "G3"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.90) == "G3"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.70) == "G2"
+    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis & Doppler cap)")
 
 
 def test_two_station_hf_session_multiplexed_and_resumable() -> None:

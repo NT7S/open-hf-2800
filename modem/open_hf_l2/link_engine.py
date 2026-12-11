@@ -3140,13 +3140,18 @@ class OpenHFLinkEngine:
                 est, evm = est + NARROW_SNR_OFFSET_DB, evm - NARROW_SNR_OFFSET_DB
             if est < NARROW_EST_SNR_FOR_N1_DB:
                 return "G0", "G0"
-            return "N1", recommend_narrow_gear_for_snr(est, evm)
+            return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=rx_res.delay_spread_ms)
         if heard_narrow:
             # G0 inside a wide session: the peer is in a deep fade until the narrow reading says G1 would work (#4)
             if est < NARROW_EST_SNR_FOR_G1_DB:
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
-        return wide_reply, self.acm.recommend_gear_for_snr(est, evm)
+        return wide_reply, self.acm.recommend_gear_for_snr(
+            est,
+            evm,
+            delay_spread_ms=rx_res.delay_spread_ms,
+            doppler_coherence=rx_res.doppler_coherence,
+        )
 
     def _send_sack(
         self,
@@ -3345,8 +3350,19 @@ class OpenHFLinkEngine:
         wide_evm = rx.evm_db + NARROW_SNR_OFFSET_DB if heard_narrow else rx.evm_db
         narrow_est = rx.est_snr_db if heard_narrow else rx.est_snr_db + NARROW_SNR_OFFSET_DB
         narrow_evm = rx.evm_db if heard_narrow else rx.evm_db - NARROW_SNR_OFFSET_DB
-        rec_wide = self.acm.recommend_gear_for_snr(wide_est, wide_evm) if not self.narrow_only else "G2"
-        rec_narrow = recommend_narrow_gear_for_snr(narrow_est, narrow_evm)
+        rec_wide = (
+            self.acm.recommend_gear_for_snr(
+                wide_est,
+                wide_evm,
+                delay_spread_ms=rx.delay_spread_ms,
+                doppler_coherence=rx.doppler_coherence,
+            )
+            if not self.narrow_only
+            else "G2"
+        )
+        rec_narrow = recommend_narrow_gear_for_snr(
+            narrow_est, narrow_evm, delay_spread_ms=rx.delay_spread_ms
+        )
         gear_id = rx.header.gear_id if rx.header is not None else "G0"
         cs_key = src_call.strip().upper()
 
