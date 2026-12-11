@@ -14,7 +14,7 @@ use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use ciborium::Value as CborValue;
@@ -35,6 +35,7 @@ use crate::cbor::{
     cbor_as_bool, cbor_as_f64, cbor_as_i64, cbor_as_str, cbor_kv, cbor_loads, compress_payload,
     decompress_payload, supported_comp_names, COMP_NONE,
 };
+use crate::clock::{Clock, MonoTime, WallClock};
 use crate::frames::{
     pack_l2_frame, unpack_l2_frame, unpack_partial_data_burst, FrameFlags, FrameType, L2Frame,
     SubFrame, MAX_BURST_SUBFRAMES,
@@ -361,7 +362,7 @@ pub struct EngineCallbacks {
 pub struct HeardStation {
     pub callsign: String,
     pub last_seen_utc: String,
-    pub last_seen_mono: Instant,
+    pub last_seen_mono: MonoTime,
     pub snr_db: f64,
     pub evm_db: f64,
     pub cfo_hz: f64,
@@ -381,7 +382,7 @@ pub struct HeardStation {
 }
 
 impl HeardStation {
-    pub fn to_json_value(&self, now: Instant) -> JsonValue {
+    pub fn to_json_value(&self, now: MonoTime) -> JsonValue {
         let age = now.saturating_duration_since(self.last_seen_mono).as_secs_f64();
         json!({
             "callsign": self.callsign,
@@ -417,7 +418,7 @@ pub struct BeaconConfig {
     pub interval_sec: f64,
     pub narrow_mode: bool,
     pub carrier_hz: f64,
-    pub next_tx_mono: Option<Instant>,
+    pub next_tx_mono: Option<MonoTime>,
 }
 
 impl Default for BeaconConfig {
@@ -442,8 +443,8 @@ struct PendingDatagram {
     gear_id: GearId,
     rv: u8,
     carrier_hz: f64,
-    ready_at: Instant,
-    held_since: Option<Instant>,
+    ready_at: MonoTime,
+    held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
     ctx_narrow: bool,
@@ -458,7 +459,7 @@ struct PendingBeacon {
     seq_num: u16,
     narrow_mode: bool,
     carrier_hz: f64,
-    held_since: Option<Instant>,
+    held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
     ctx_narrow: bool,
@@ -473,7 +474,7 @@ struct PendingControl {
     session_bound: bool,
     /// True when this queued frame is an explicit interrogation reply (e.g. stale-DATA DISCONNECT #39).
     is_interrogation_reply: bool,
-    held_since: Option<Instant>,
+    held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
     ctx_narrow: bool,
@@ -497,7 +498,7 @@ struct InFlightFrame {
     gear_id: GearId,
     rv: u8,
     attempts: u32,
-    last_tx_time: Option<Instant>,
+    last_tx_time: Option<MonoTime>,
     raw_payload_len: usize,
     raw_data: Vec<u8>,
     was_fin: bool,
@@ -505,8 +506,8 @@ struct InFlightFrame {
     nack_ready: bool,
     peer_has_rv0: bool,
     had_harq_nack: bool,
-    blocked_until: Option<Instant>,
-    blocked_since: Option<Instant>,
+    blocked_until: Option<MonoTime>,
+    blocked_since: Option<MonoTime>,
     is_probe: bool,
 }
 
@@ -559,8 +560,8 @@ impl StreamState {
 struct PendingCwId {
     reason: String,
     text: String,
-    not_before: Instant,
-    expires: Instant,
+    not_before: MonoTime,
+    expires: MonoTime,
 }
 
 #[derive(Debug, Clone)]
@@ -620,10 +621,10 @@ struct EngineState {
     unattended: bool,
     ignore_busy: bool,
     regulatory_blocks: u64,
-    last_interrogation_mono: Option<Instant>,
-    last_peer_rx_mono: Option<Instant>,
-    busy_tx_wait_since: Option<Instant>,
-    id_retry_after: Option<Instant>,
+    last_interrogation_mono: Option<MonoTime>,
+    last_peer_rx_mono: Option<MonoTime>,
+    busy_tx_wait_since: Option<MonoTime>,
+    id_retry_after: Option<MonoTime>,
     busy_ctx: Option<(Option<f64>, bool)>,
 
     init_initial_gear: GearId,
@@ -664,9 +665,9 @@ struct EngineState {
     beacon_seq: u16,
     in_flight: Option<InFlightFrame>,
     retry_subframes: Vec<SubframeState>,
-    busy_reply_sent: HashMap<String, Instant>,
-    last_disconnected_session: Option<(String, u16, Instant)>,
-    stale_disc_reply_mono: Option<Instant>,
+    busy_reply_sent: HashMap<String, MonoTime>,
+    last_disconnected_session: Option<(String, u16, MonoTime)>,
+    stale_disc_reply_mono: Option<MonoTime>,
     consecutive_link_timeouts: u32,
     streams: BTreeMap<u8, StreamState>,
     rx_delivered_seqs: VecDeque<(u16, i16)>,
@@ -674,8 +675,8 @@ struct EngineState {
     pending_dgrams_tx: Vec<PendingDatagram>,
     pending_beacons_tx: Vec<PendingBeacon>,
 
-    busy_hold_started: Option<Instant>,
-    busy_hold_logged: Option<Instant>,
+    busy_hold_started: Option<MonoTime>,
+    busy_hold_logged: Option<MonoTime>,
     busy_hold_items: Vec<String>,
     /// Trace lines produced while the state lock is held; `EngineCore::flush_deferred_traces` emits them.
     deferred_traces: Vec<String>,
@@ -690,8 +691,8 @@ struct EngineState {
     calibrating_tx: bool,
     cal_mode: Option<String>,
 
-    recent_ack_req_dgrams: HashMap<u16, (Instant, GearId)>,
-    rx_dgram_dedup: HashMap<(String, u16), Instant>,
+    recent_ack_req_dgrams: HashMap<u16, (MonoTime, GearId)>,
+    rx_dgram_dedup: HashMap<(String, u16), MonoTime>,
     heard: HashMap<String, HeardStation>,
     beacon_cfg: BeaconConfig,
 
@@ -871,8 +872,7 @@ impl EngineState {
         }
     }
 
-    fn queue_cw_id_locked(&mut self, reason: &str, text: &str, delay_sec: f64, ttl_sec: f64) {
-        let now = Instant::now();
+    fn queue_cw_id_locked(&mut self, now: MonoTime, reason: &str, text: &str, delay_sec: f64, ttl_sec: f64) {
         let trimmed = text.trim();
         let msg = if trimmed.is_empty() {
             let cs = self.local_addr.format_call();
@@ -1254,7 +1254,7 @@ impl EngineState {
         }
     }
 
-    fn probe_silent_peer_locked(&mut self) -> (bool, Option<String>) {
+    fn probe_silent_peer_locked(&mut self, now: MonoTime) -> (bool, Option<String>) {
         if self.link_state != LinkState::Connected {
             return (false, None);
         }
@@ -1266,7 +1266,7 @@ impl EngineState {
         }
         let silent_sec = self
             .last_peer_rx_mono
-            .map(|t| t.elapsed().as_secs_f64())
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
         if silent_sec < PEER_SILENT_PROBE_SEC {
             return (false, None);
@@ -1513,7 +1513,7 @@ impl EngineState {
         rec
     }
 
-    fn build_tx_pending_locked(&self, now: Instant) -> Vec<TxQueueItem> {
+    fn build_tx_pending_locked(&self, now: MonoTime) -> Vec<TxQueueItem> {
         let mut pending = Vec::new();
         if let Some(active) = &self.active_tx_item {
             pending.push(active.clone());
@@ -1607,6 +1607,7 @@ struct EngineCore {
     backend: Arc<dyn L2RigBackend>,
     phy: Mutex<HarqPhyModem>,
     logger: Option<Arc<FieldTrialLogger>>,
+    clock: Arc<dyn Clock>,
     tx_quality: TxQualityMonitor,
     state: Mutex<EngineState>,
     callbacks: Mutex<EngineCallbacks>,
@@ -1627,6 +1628,18 @@ impl OpenHFLinkEngine {
         backend: Arc<dyn L2RigBackend>,
         phy: Option<HarqPhyModem>,
         logger: Option<Arc<FieldTrialLogger>>,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_clock(config, backend, phy, logger, Arc::new(WallClock::new()))
+    }
+
+    /// Construct a link engine driven by a custom monotonic `Clock` (e.g. `SimClock` for
+    /// deterministic virtual-time HF channel simulation).
+    pub fn new_with_clock(
+        config: EngineConfig,
+        backend: Arc<dyn L2RigBackend>,
+        phy: Option<HarqPhyModem>,
+        logger: Option<Arc<FieldTrialLogger>>,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, EngineError> {
         let local_addr = CallsignAddress::parse(&config.callsign)?;
         let id_tracker = StationIdTracker::new(&config.callsign, config.id_interval_sec)?;
@@ -1758,6 +1771,7 @@ impl OpenHFLinkEngine {
                 backend,
                 phy: Mutex::new(phy.unwrap_or_default()),
                 logger,
+                clock,
                 tx_quality: TxQualityMonitor::new(),
                 state: Mutex::new(st),
                 callbacks: Mutex::new(EngineCallbacks::default()),
@@ -1767,6 +1781,59 @@ impl OpenHFLinkEngine {
             worker: Mutex::new(None),
             cal_thread: Mutex::new(None),
         })
+    }
+
+    /// Current monotonic time according to this engine's `Clock`.
+    pub fn clock_now(&self) -> MonoTime {
+        self.core.clock.now()
+    }
+
+    /// Earliest upcoming internal timer deadline (ACK timeout, retry backoff, pending CW ID,
+    /// beacon schedule, periodic § 97.119 ID, or silent-peer liveness probe). Used by virtual-time
+    /// discrete-event simulators to fast-forward idle intervals without sleeping.
+    pub fn next_timer_deadline(&self) -> Option<MonoTime> {
+        let st = self.core.state.lock().unwrap();
+        let mut best: Option<MonoTime> = None;
+        let mut consider = |t: MonoTime| {
+            best = Some(match best {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        if let Some(inf) = &st.in_flight {
+            if let Some(b) = inf.blocked_until {
+                consider(b);
+            } else if let Some(lt) = inf.last_tx_time {
+                consider(lt + Duration::from_secs_f64(st.ack_timeout_sec.max(0.05)));
+            } else {
+                consider(self.core.clock.now());
+            }
+        }
+        for d in &st.pending_dgrams_tx {
+            consider(d.ready_at);
+        }
+        if let Some(cw) = &st.pending_cw_id {
+            consider(cw.not_before);
+        }
+        if let Some(retry_t) = st.id_retry_after {
+            consider(retry_t);
+        }
+        if st.beacon_cfg.enabled {
+            if let Some(nt) = st.beacon_cfg.next_tx_mono {
+                consider(nt);
+            }
+        }
+        if st.id_tracker.tx_since_last_id {
+            if let Some(last_id) = st.id_tracker.last_id_monotonic {
+                consider(last_id + Duration::from_secs_f64(st.id_tracker.max_interval_sec));
+            }
+        }
+        if st.link_state == LinkState::Connected && st.in_flight.is_none() {
+            if let Some(last_rx) = st.last_peer_rx_mono {
+                consider(last_rx + Duration::from_secs_f64(PEER_SILENT_PROBE_SEC));
+            }
+        }
+        best
     }
 
     pub fn set_callbacks(&self, cbs: EngineCallbacks) {
@@ -2008,7 +2075,7 @@ impl OpenHFLinkEngine {
                 st.control_gear = GearId::N1;
             }
             st.link_state = LinkState::Connecting;
-            st.last_peer_rx_mono = Some(Instant::now());
+            st.last_peer_rx_mono = Some(self.core.clock.now());
             if let Some(ig) = initial_gear {
                 let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
                 let max_g = st.acm.ladder()[st.acm.max_idx].gear_id;
@@ -2059,7 +2126,7 @@ impl OpenHFLinkEngine {
         };
         st.link_state = LinkState::Disconnecting;
         if st.session_id != 0 {
-            st.last_disconnected_session = Some((peer.format_call(), st.session_id, Instant::now()));
+            st.last_disconnected_session = Some((peer.format_call(), st.session_id, self.core.clock.now()));
         }
         let seq = st.alloc_seq();
         let mut frame = L2Frame::new(FrameType::Disconnect, st.session_local_addr(), peer);
@@ -2133,8 +2200,9 @@ impl OpenHFLinkEngine {
     }
 
     pub fn send_cw_id_now(&self, text: &str) {
+        let now = self.core.clock.now();
         let mut st = self.core.state.lock().unwrap();
-        st.queue_cw_id_locked("manual", text, 0.0, 30.0);
+        st.queue_cw_id_locked(now, "manual", text, 0.0, 30.0);
     }
 
     pub fn send_station_id(&self, text: &str) {
@@ -2362,7 +2430,7 @@ impl OpenHFLinkEngine {
                 }
                 .to_u8();
                 frame.payload = payload.to_vec();
-                let ready_at = Instant::now() + Duration::from_secs_f64(backoff_ms.max(0.0) / 1000.0);
+                let ready_at = self.core.clock.now() + Duration::from_secs_f64(backoff_ms.max(0.0) / 1000.0);
                 let id = st.alloc_item_id();
                 let ctx_ignore = st.ignore_busy;
                 let ctx_narrow = st.narrow_only;
@@ -2379,7 +2447,7 @@ impl OpenHFLinkEngine {
                     ctx_narrow,
                 });
                 if ack_req {
-                    st.recent_ack_req_dgrams.insert(use_seq, (Instant::now(), g));
+                    st.recent_ack_req_dgrams.insert(use_seq, (self.core.clock.now(), g));
                 }
                 let kind = format!("DGRAM/{}", port_name(stream_id));
                 let rec = st.record_tx_item_locked("queued", &kind, use_seq, g, payload.len(), "", 0.0, None);
@@ -2395,7 +2463,7 @@ impl OpenHFLinkEngine {
     }
 
     pub fn cancel_pending_dgrams(&self) -> usize {
-        let now = Instant::now();
+        let now = self.core.clock.now();
         let removed: Vec<DroppedItem> = {
             let mut st = self.core.state.lock().unwrap();
             st.pending_dgrams_tx
@@ -2411,7 +2479,7 @@ impl OpenHFLinkEngine {
     }
 
     pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<&str>) -> usize {
-        let now = Instant::now();
+        let now = self.core.clock.now();
         let norm_kind = kind.map(|k| k.trim().to_ascii_uppercase());
         let mut removed = Vec::new();
         {
@@ -2577,7 +2645,7 @@ impl OpenHFLinkEngine {
         let actual = self.core.backend.get_dial_freq_hz();
         if ok {
             self.core.check_busy_context();
-            self.core.service_tx_queue(Instant::now(), false);
+            self.core.service_tx_queue(self.core.clock.now(), false);
             let shown = actual.unwrap_or(freq_hz);
             self.core
                 .trace(&format!("[QSY] Tuned to {:.4} MHz ({detail})", shown / 1e6));
@@ -2693,7 +2761,7 @@ impl OpenHFLinkEngine {
                     st.calibrating_tx = false;
                     st.cal_mode = None;
                     if res.keyed {
-                        st.id_tracker.record_tx(Instant::now(), false);
+                        st.id_tracker.record_tx(core.clock.now(), false);
                     }
                 }
                 core.emit_ptt(false);
@@ -2735,7 +2803,7 @@ impl OpenHFLinkEngine {
         let iv = interval_sec.max(0.0);
         let next_tx_mono = if iv > 0.0 {
             let jitter = st.rng.gen_uniform(0.9, 1.1);
-            Some(Instant::now() + Duration::from_secs_f64(iv * jitter))
+            Some(self.core.clock.now() + Duration::from_secs_f64(iv * jitter))
         } else {
             None
         };
@@ -2797,7 +2865,7 @@ impl OpenHFLinkEngine {
     }
 
     pub fn get_heard(&self, max_age_sec: Option<f64>) -> Vec<JsonValue> {
-        let now = Instant::now();
+        let now = self.core.clock.now();
         let mut items: Vec<HeardStation> = self
             .core
             .state
@@ -2845,7 +2913,7 @@ impl OpenHFLinkEngine {
         let mut st = self.core.state.lock().unwrap();
         st.id_tracker.tx_since_last_id = true;
         st.id_tracker.last_id_monotonic =
-            Some(Instant::now() - Duration::from_secs_f64(st.id_tracker.max_interval_sec + 10.0));
+            Some(self.core.clock.now() - Duration::from_secs_f64(st.id_tracker.max_interval_sec + 10.0));
     }
 
     /// Test helper: expose current link state.
@@ -3022,7 +3090,7 @@ impl EngineCore {
     }
 
     fn get_status(&self) -> LinkStatus {
-        let now = Instant::now();
+        let now = self.clock.now();
         let dial_hz = self.backend.get_dial_freq_hz();
         let cat = self.backend.cat_status();
         let rx_health = self.backend.rx_health();
@@ -3247,7 +3315,7 @@ impl EngineCore {
         }
     }
 
-    fn track_busy_hold(&self, now: Instant, held: bool) {
+    fn track_busy_hold(&self, now: MonoTime, held: bool) {
         struct BusyLogAction {
             what: String,
             held_sec: f64,
@@ -3352,7 +3420,7 @@ impl EngineCore {
         }
     }
 
-    fn drop_pending_item(&self, item: DroppedItem, state: &str, reason: &str, now: Instant) {
+    fn drop_pending_item(&self, item: DroppedItem, state: &str, reason: &str, now: MonoTime) {
         let (kind, seq, gear, size, held, emit_state, old_peer) = match item {
             DroppedItem::Datagram(d) => {
                 let held = d
@@ -3438,7 +3506,7 @@ impl EngineCore {
     }
 
     fn clear_tx_queue_reason(&self, reason: &str) -> usize {
-        let now = Instant::now();
+        let now = self.clock.now();
         let removed: Vec<DroppedItem> = {
             let mut st = self.state.lock().unwrap();
             let mut r = Vec::new();
@@ -3455,7 +3523,7 @@ impl EngineCore {
         n
     }
 
-    fn service_tx_queue(&self, now: Instant, busy_held: bool) {
+    fn service_tx_queue(&self, now: MonoTime, busy_held: bool) {
         let dial = self.backend.cached_dial_freq_hz();
         let mut drops: Vec<(DroppedItem, &'static str, String)> = Vec::new();
         let mut wait_logs: Vec<(TxHistoryItem, Option<f64>)> = Vec::new();
@@ -3697,10 +3765,11 @@ impl EngineCore {
                         st.connect_originator == "remote"
                     }
                     "ID_FRAME" => {
+                        let now_id = self.clock.now();
                         st.connect_originator == "remote"
                             || st
                                 .last_interrogation_mono
-                                .is_some_and(|t| t.elapsed().as_secs_f64() <= 600.0)
+                                .is_some_and(|t| now_id.saturating_duration_since(t).as_secs_f64() <= 600.0)
                     }
                     _ => false,
                 };
@@ -3752,7 +3821,7 @@ impl EngineCore {
         // fix10: Close any BUSY hold now, as gated sending starts, so "TX hold ended" does not
         // count the blocking TX air time as held.
         if had_gate {
-            self.track_busy_hold(Instant::now(), false);
+            self.track_busy_hold(self.clock.now(), false);
         }
 
         let slot_s = if (carrier_hz - USB_CARRIER_HZ as f64).abs() > 1.0 {
@@ -3805,7 +3874,7 @@ impl EngineCore {
             ) {
                 st.session_had_tx = true;
             }
-            st.id_tracker.record_tx(Instant::now(), explicit_id);
+            st.id_tracker.record_tx(self.clock.now(), explicit_id);
             return false;
         }
         let keyed = self.backend.was_tx_keyed();
@@ -3817,7 +3886,7 @@ impl EngineCore {
             ) {
                 st.session_had_tx = true;
             }
-            st.id_tracker.record_tx(Instant::now(), false);
+            st.id_tracker.record_tx(self.clock.now(), false);
         }
         true
     }
@@ -3863,7 +3932,7 @@ impl EngineCore {
         if completed {
             {
                 let mut st = self.state.lock().unwrap();
-                st.id_tracker.record_id_sent(Instant::now());
+                st.id_tracker.record_id_sent(self.clock.now());
                 st.cw_id_tx_count += 1;
             }
             if let Some(logger) = &self.logger {
@@ -3883,7 +3952,7 @@ impl EngineCore {
                 .lock()
                 .unwrap()
                 .id_tracker
-                .record_tx(Instant::now(), false);
+                .record_tx(self.clock.now(), false);
         }
         self.emit_status();
         completed
@@ -3938,7 +4007,7 @@ impl EngineCore {
         // fix10: Close any BUSY hold now, as gated sending starts, so "TX hold ended" does not
         // count the blocking TX air time as held.
         if had_gate {
-            self.track_busy_hold(Instant::now(), false);
+            self.track_busy_hold(self.clock.now(), false);
         }
 
         let mode_s = if bcn.narrow_mode {
@@ -4044,6 +4113,7 @@ impl EngineCore {
 
     fn maybe_reply_stale_disconnect_locked(
         st: &mut EngineState,
+        now: MonoTime,
         frame: &L2Frame,
         rx: &HarqRxResult,
         pkt: &RxBurstPacket,
@@ -4053,7 +4123,6 @@ impl EngineCore {
             return None;
         }
         let (peer_str, disc_sid, disc_mono) = st.last_disconnected_session.clone()?;
-        let now = Instant::now();
         if now.saturating_duration_since(disc_mono).as_secs_f64() > 120.0 {
             st.last_disconnected_session = None;
             return None;
@@ -4111,7 +4180,7 @@ impl EngineCore {
         stream_id: Option<u8>,
         emit_spot: bool,
     ) -> JsonValue {
-        let now_mono = Instant::now();
+        let now_mono = self.clock.now();
         let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let dial_hz = self.backend.get_dial_freq_hz();
         let carrier_hz = pkt.carrier_hz;
@@ -4243,7 +4312,7 @@ impl EngineCore {
 
     fn run_tick(&self, rx_timeout: Duration) {
         self.check_busy_context();
-        let now = Instant::now();
+        let now = self.clock.now();
         let held = self.is_tx_held();
         self.track_busy_hold(now, held);
         self.service_tx_queue(now, held);
@@ -4253,7 +4322,7 @@ impl EngineCore {
             self.handle_rx_packet(pkt);
         }
 
-        self.service_tx_queue(Instant::now(), self.is_tx_held());
+        self.service_tx_queue(self.clock.now(), self.is_tx_held());
 
         // Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
         {
@@ -4264,7 +4333,7 @@ impl EngineCore {
         }
 
         // 2. Enforce § 97.119 periodic 10-minute ID timer
-        let now = Instant::now();
+        let now = self.clock.now();
         {
             let dial_hz = self.backend.cached_dial_freq_hz();
             let mut st = self.state.lock().unwrap();
@@ -4272,7 +4341,7 @@ impl EngineCore {
             if st.id_tracker.id_due_periodic(now) && retry_ok {
                 if st.cw_id_enabled {
                     if st.pending_cw_id.is_none() {
-                        st.queue_cw_id_locked("periodic", "", 0.0, 30.0);
+                        st.queue_cw_id_locked(now, "periodic", "", 0.0, 30.0);
                     }
                 } else if !st
                     .pending_control_tx
@@ -4349,7 +4418,7 @@ impl EngineCore {
                 ctrl_item.is_interrogation_reply,
                 Some(|| {
                     let h = self.is_tx_held();
-                    self.service_tx_queue(Instant::now(), h);
+                    self.service_tx_queue(self.clock.now(), h);
                     let mut st = self.state.lock().unwrap();
                     let Some(pos) = st.pending_control_tx.iter().position(|c| c.id == item_id) else {
                         hog.store(true, Ordering::SeqCst);
@@ -4391,10 +4460,11 @@ impl EngineCore {
 
             if !sent_ctrl && frm.ftype == FrameType::IdFrame && !tx_hold_now {
                 self.state.lock().unwrap().id_retry_after =
-                    Some(Instant::now() + Duration::from_secs_f64(5.0));
+                    Some(self.clock.now() + Duration::from_secs_f64(5.0));
             }
 
             if frm.ftype == FrameType::Disconnect && !held_mid_encode && (passed || !deferred) {
+                let now_disc = self.clock.now();
                 let (emit_s, old_p) = {
                     let mut st = self.state.lock().unwrap();
                     if st.link_state == LinkState::Disconnecting {
@@ -4405,7 +4475,7 @@ impl EngineCore {
                         st.session_carrier_hz = USB_CARRIER_HZ as f64;
                         st.restore_base_narrow_mode_locked();
                         if st.cw_id_enabled && sent_ctrl && !stopping_now && !st.tx_hold {
-                            st.queue_cw_id_locked("disconnect", "", 0.0, 15.0);
+                            st.queue_cw_id_locked(now_disc, "disconnect", "", 0.0, 15.0);
                         }
                         (true, op)
                     } else {
@@ -4424,7 +4494,7 @@ impl EngineCore {
 
         // 3a. Drain queued audio CW ID
         let cw_job: Option<PendingCwId> = {
-            let now_cw = Instant::now();
+            let now_cw = self.clock.now();
             let held_cw = self.is_tx_held();
             let mut st = self.state.lock().unwrap();
             if let Some(cw) = st.pending_cw_id.clone() {
@@ -4445,14 +4515,14 @@ impl EngineCore {
             let sent_cw = self.transmit_cw_id(&cw.reason, &cw.text);
             if !sent_cw && cw.reason == "periodic" && !self.state.lock().unwrap().tx_hold {
                 self.state.lock().unwrap().id_retry_after =
-                    Some(Instant::now() + Duration::from_secs_f64(5.0));
+                    Some(self.clock.now() + Duration::from_secs_f64(5.0));
             }
             return;
         }
 
         // 3b. Dead-peer watchdog while channel is continuously busy (#5)
         {
-            let now = Instant::now();
+            let now = self.clock.now();
             let held_now = self.is_tx_held();
             let mut watchdog_fired: Option<(String, f64, Option<String>)> = None;
             {
@@ -4509,7 +4579,7 @@ impl EngineCore {
 
         // 4. Drain connectionless FEC-only datagrams
         let dgram_cand = {
-            let now = Instant::now();
+            let now = self.clock.now();
             let st = self.state.lock().unwrap();
             if st.in_flight.is_none() {
                 st.pending_dgrams_tx
@@ -4530,7 +4600,7 @@ impl EngineCore {
             let started = Arc::new(AtomicBool::new(false));
             let deferred = Arc::new(AtomicBool::new(false));
             let held_out = Arc::new(Mutex::new(0.0_f64));
-            let t0_out = Arc::new(Mutex::new(Instant::now()));
+            let t0_out = Arc::new(Mutex::new(self.clock.now()));
 
             let s_flag = Arc::clone(&started);
             let d_flag = Arc::clone(&deferred);
@@ -4550,7 +4620,7 @@ impl EngineCore {
                 false,
                 Some(|| {
                     let h = self.is_tx_held();
-                    self.service_tx_queue(Instant::now(), h);
+                    self.service_tx_queue(self.clock.now(), h);
                     let (rec, exp) = {
                         let mut st = self.state.lock().unwrap();
                         let Some(pos) = st.pending_dgrams_tx.iter().position(|d| d.id == item_id) else {
@@ -4566,9 +4636,10 @@ impl EngineCore {
                             return false;
                         }
                         let removed = st.pending_dgrams_tx.remove(pos);
+                        let now_send = self.clock.now();
                         let held_sec = removed
                             .held_since
-                            .map(|t| t.elapsed().as_secs_f64())
+                            .map(|t| now_send.saturating_duration_since(t).as_secs_f64())
                             .unwrap_or(0.0);
                         *h_ref.lock().unwrap() = held_sec;
                         st.active_tx_item = Some(TxQueueItem {
@@ -4582,7 +4653,7 @@ impl EngineCore {
                             expires_in_sec: None,
                         });
                         s_flag.store(true, Ordering::SeqCst);
-                        *t0_ref.lock().unwrap() = Instant::now();
+                        *t0_ref.lock().unwrap() = now_send;
                         let rec = st.record_tx_item_locked("sending", &kind, seq, gear, size, "", held_sec, None);
                         (rec, st.expire_setting())
                     };
@@ -4611,7 +4682,11 @@ impl EngineCore {
                     )
                 };
                 let held_sec = *held_out.lock().unwrap();
-                let dur = t0_out.lock().unwrap().elapsed().as_secs_f64();
+                let dur = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(*t0_out.lock().unwrap())
+                    .as_secs_f64();
                 let (rec, exp) = {
                     let mut st = self.state.lock().unwrap();
                     let rec = st.record_tx_item_locked(
@@ -4639,7 +4714,10 @@ impl EngineCore {
                         .position(|d| d.id == item_id)
                         .map(|pos| {
                             let d = st.pending_dgrams_tx.remove(pos);
-                            let held_sec = d.held_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                            let held_sec = d
+                                .held_since
+                                .map(|t| self.clock.now().saturating_duration_since(t).as_secs_f64())
+                                .unwrap_or(0.0);
                             let rec = st.record_tx_item_locked(
                                 "failed",
                                 &kind,
@@ -4663,7 +4741,7 @@ impl EngineCore {
 
         // 4b. Drain queued or scheduled periodic micro-beacons
         let (beacon_cand, queued_beacon) = {
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
             if st.in_flight.is_none() && !st.pending_beacons_tx.is_empty() {
                 (Some(st.pending_beacons_tx[0].clone()), true)
@@ -4705,7 +4783,7 @@ impl EngineCore {
             let started = Arc::new(AtomicBool::new(false));
             let deferred = Arc::new(AtomicBool::new(false));
             let held_out = Arc::new(Mutex::new(0.0_f64));
-            let t0_out = Arc::new(Mutex::new(Instant::now()));
+            let t0_out = Arc::new(Mutex::new(self.clock.now()));
 
             let s_flag = Arc::clone(&started);
             let d_flag = Arc::clone(&deferred);
@@ -4716,7 +4794,7 @@ impl EngineCore {
                 &bcn_item,
                 Some(|| {
                     let h = self.is_tx_held();
-                    self.service_tx_queue(Instant::now(), h);
+                    self.service_tx_queue(self.clock.now(), h);
                     let mut log_rec = None;
                     {
                         let mut st = self.state.lock().unwrap();
@@ -4734,9 +4812,10 @@ impl EngineCore {
                                 return false;
                             }
                             let removed = st.pending_beacons_tx.remove(pos);
+                            let now_bcn = self.clock.now();
                             let held_sec = removed
                                 .held_since
-                                .map(|t| t.elapsed().as_secs_f64())
+                                .map(|t| now_bcn.saturating_duration_since(t).as_secs_f64())
                                 .unwrap_or(0.0);
                             *h_ref.lock().unwrap() = held_sec;
                             st.active_tx_item = Some(TxQueueItem {
@@ -4760,7 +4839,7 @@ impl EngineCore {
                             return false;
                         }
                         s_flag.store(true, Ordering::SeqCst);
-                        *t0_ref.lock().unwrap() = Instant::now();
+                        *t0_ref.lock().unwrap() = self.clock.now();
                     }
                     if let Some((rec, exp)) = log_rec {
                         self.log_tx_item(&rec, exp);
@@ -4790,7 +4869,11 @@ impl EngineCore {
                         )
                     };
                     let held_sec = *held_out.lock().unwrap();
-                    let dur = t0_out.lock().unwrap().elapsed().as_secs_f64();
+                    let dur = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(*t0_out.lock().unwrap())
+                    .as_secs_f64();
                     let (rec, exp) = {
                         let mut st = self.state.lock().unwrap();
                         let rec = st.record_tx_item_locked(
@@ -4818,7 +4901,10 @@ impl EngineCore {
                             .position(|b| b.id == item_id)
                             .map(|pos| {
                                 let b = st.pending_beacons_tx.remove(pos);
-                                let held_sec = b.held_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                                let held_sec = b
+                                    .held_since
+                                    .map(|t| self.clock.now().saturating_duration_since(t).as_secs_f64())
+                                    .unwrap_or(0.0);
                                 let rec = st.record_tx_item_locked(
                                     "failed",
                                     "BEACON",
@@ -4853,7 +4939,7 @@ impl EngineCore {
         }
         let mut watchdog_drop: Option<(String, u32, GearId, Option<String>)> = None;
         let to_tx: Option<ScheduledTx> = {
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
             if st.in_flight.is_none() {
                 if let Some((frm, g, chosen)) = st.pick_next_data_frame_locked() {
@@ -5031,7 +5117,7 @@ impl EngineCore {
                             st.restore_base_narrow_mode_locked();
                             emit_s = true;
                         } else {
-                            let now_b = Instant::now();
+                            let now_b = self.clock.now();
                             let elapsed_b = {
                                 let inf = st.in_flight.as_mut().unwrap();
                                 inf.attempts = inf.attempts.saturating_sub(1);
@@ -5062,7 +5148,7 @@ impl EngineCore {
                     if inf.seq == tx.seq {
                         inf.blocked_until = None;
                         inf.blocked_since = None;
-                        inf.last_tx_time = Some(Instant::now());
+                        inf.last_tx_time = Some(self.clock.now());
                     }
                 }
             }
@@ -5080,8 +5166,10 @@ impl EngineCore {
 
     fn handle_rx_packet(&self, pkt: RxBurstPacket) {
         let (rx_peak, rx_rms) = pkt.peak_and_rms();
+        let now_sec_phy = self.clock.now().as_secs_f64();
         let mut rx = {
             let mut phy = self.phy.lock().unwrap();
+            phy.set_virtual_time_sec(Some(now_sec_phy));
             if pkt.is_baseband {
                 let mut r = phy.decode_harq_baseband(
                     &pkt.baseband_iq,
@@ -5196,6 +5284,7 @@ impl EngineCore {
                     m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
                     m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
                     m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+                    insert_rx_channel_fields(&mut m, &rx);
                     m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
                     m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
                     logger.log_event("rx", m);
@@ -5238,7 +5327,7 @@ impl EngineCore {
                                 salvaged_ok = true;
                                 st.frames_rx += 1;
                                 st.consecutive_link_timeouts = 0;
-                                st.last_peer_rx_mono = Some(Instant::now());
+                                st.last_peer_rx_mono = Some(self.clock.now());
                                 st.busy_tx_wait_since = None;
                                 reply_slot_p = st.session_carrier_hz;
                                 sess_id_p = st.session_id;
@@ -5302,6 +5391,7 @@ impl EngineCore {
                                 m.insert("ack_bitmap".to_owned(), json!(p_bm));
                                 m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
                                 m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                                insert_rx_channel_fields(&mut m, &rx);
                                 logger.log_event("rx", m);
                             }
                             self.send_sack(
@@ -5367,6 +5457,7 @@ impl EngineCore {
                 m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
                 m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
                 m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+                insert_rx_channel_fields(&mut m, &rx);
                 m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
                 m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
                 m.insert("hum_hz".to_owned(), json!(round2(rx.hum_freq_hz)));
@@ -5451,6 +5542,7 @@ impl EngineCore {
             m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
             m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
             m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+            insert_rx_channel_fields(&mut m, &rx);
             m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
             m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
             m.insert("hum_hz".to_owned(), json!(round2(rx.hum_freq_hz)));
@@ -5508,7 +5600,7 @@ impl EngineCore {
             if !addressed_to_us && !frame.dst.broadcast && !monitor_dgrams {
                 return;
             }
-            let now_mono = Instant::now();
+            let now_mono = self.clock.now();
             let dedup_key = (frame.src.format_call(), frame.seq);
             let (is_dup, should_ack, force_n) = {
                 let mut st = self.state.lock().unwrap();
@@ -5608,7 +5700,7 @@ impl EngineCore {
                 && (frame.ftype == FrameType::Connect || sess_matches);
             if from_peer {
                 st.consecutive_link_timeouts = 0;
-                st.last_peer_rx_mono = Some(Instant::now());
+                st.last_peer_rx_mono = Some(self.clock.now());
                 st.busy_tx_wait_since = None;
             }
             from_peer
@@ -5707,7 +5799,7 @@ impl EngineCore {
             } else if matches!(st.link_state, LinkState::Connected | LinkState::Connecting)
                 && st.peer_addr.as_ref().is_some_and(|p| p != &frame.src)
             {
-                let (probing, probe_msg) = st.probe_silent_peer_locked();
+                let (probing, probe_msg) = st.probe_silent_peer_locked(self.clock.now());
                 if let Some(m) = probe_msg {
                     traces.push(m);
                 }
@@ -5725,7 +5817,7 @@ impl EngineCore {
                         frame.src.format_call()
                     ));
                     let caller_key = frame.src.format_call();
-                    let now_b = Instant::now();
+                    let now_b = self.clock.now();
                     let cooled = st
                         .busy_reply_sent
                         .get(&caller_key)
@@ -5847,7 +5939,7 @@ impl EngineCore {
                         st.last_disconnect_reason.clear();
                     }
                     notify_peer = true;
-                    let now_i = Instant::now();
+                    let now_i = self.clock.now();
                     st.last_interrogation_mono = Some(now_i);
                     st.last_peer_rx_mono = Some(now_i);
                     st.peer_addr = Some(frame.src.clone());
@@ -6051,7 +6143,7 @@ impl EngineCore {
                 let had_tx = st.session_had_tx || st.id_tracker.id_due_eot();
                 if st.cw_id_enabled {
                     if had_tx {
-                        st.queue_cw_id_locked("peer_disconnect", "", 0.15, 15.0);
+                        st.queue_cw_id_locked(self.clock.now(), "peer_disconnect", "", 0.15, 15.0);
                     }
                 } else if st.id_tracker.id_due_eot() {
                     let dst = st
@@ -6302,7 +6394,7 @@ impl EngineCore {
                 || st.peer_addr.as_ref() != Some(&frame.src)
                 || !sess_ok
             {
-                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, frame, rx, pkt, cached_dial);
+                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
                 (false, USB_CARRIER_HZ as f64, 0, tr)
             } else {
                 (true, st.session_carrier_hz, st.session_id, None)
@@ -6359,7 +6451,7 @@ impl EngineCore {
                 || st.peer_addr.as_ref() != Some(&frame.src)
                 || !sess_ok
             {
-                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, frame, rx, pkt, cached_dial);
+                let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
                 (false, USB_CARRIER_HZ as f64, 0, tr)
             } else {
                 (true, st.session_carrier_hz, st.session_id, None)
@@ -6421,10 +6513,21 @@ impl EngineCore {
 // Small pure helpers
 // ---------------------------------------------------------------------------
 
+fn insert_rx_channel_fields(m: &mut JsonMap<String, JsonValue>, rx: &HarqRxResult) {
+    if !rx.ch_h_profile_db.is_empty() {
+        m.insert("h_profile_db".to_owned(), json!(rx.ch_h_profile_db));
+    }
+    m.insert("doppler_hz".to_owned(), json!(round2(rx.est_doppler_hz)));
+    m.insert("blanked_frac".to_owned(), json!(round4(rx.blanked_fraction)));
+    if rx.est_noise_var.is_finite() && rx.est_noise_var > 0.0 {
+        m.insert("noise_var".to_owned(), json!(rx.est_noise_var));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_drop_condition(
-    now: Instant,
-    held_since: Option<Instant>,
+    now: MonoTime,
+    held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     dial: Option<f64>,
     ctx_narrow: bool,
@@ -6637,6 +6740,10 @@ mod tests {
             hum_gain_db: 0.0,
             delay_spread_ms: 0.0,
             doppler_coherence: 1.0,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,
@@ -6647,10 +6754,12 @@ mod tests {
 
         rig.set_busy(true);
         {
+            let now_test = gw.core.clock.now();
             let mut st = gw.core.state.lock().unwrap();
-            st.last_disconnected_session = Some(("NT7S".to_owned(), 0x3344, Instant::now()));
+            st.last_disconnected_session = Some(("NT7S".to_owned(), 0x3344, now_test));
             let msg = EngineCore::maybe_reply_stale_disconnect_locked(
                 &mut st,
+                now_test,
                 &stale_data,
                 &rx,
                 &pkt,
@@ -6660,7 +6769,7 @@ mod tests {
             assert_eq!(st.pending_control_tx.len(), 1);
             assert!(st.pending_control_tx[0].is_interrogation_reply);
             // Backdate both stale_disc_reply_mono and held_since by 15 s (> old 10 s timer, < 30 s max hold)
-            let past = Instant::now() - Duration::from_secs(15);
+            let past = now_test - Duration::from_secs(15);
             st.stale_disc_reply_mono = Some(past);
             st.pending_control_tx[0].held_since = Some(past);
         }
@@ -6688,14 +6797,15 @@ mod tests {
         assert_eq!(eng.link_state(), LinkState::Disconnecting);
 
         // First service stamps held_since; backdate it past DISCONNECT_MAX_HOLD_SEC (30 s)
-        eng.core.service_tx_queue(Instant::now(), true);
+        let now_test = eng.core.clock.now();
+        eng.core.service_tx_queue(now_test, true);
         {
             let mut st = eng.core.state.lock().unwrap();
             assert_eq!(st.pending_control_tx.len(), 1);
             st.pending_control_tx[0].held_since =
-                Some(Instant::now() - Duration::from_secs_f64(DISCONNECT_MAX_HOLD_SEC + 1.0));
+                Some(now_test - Duration::from_secs_f64(DISCONNECT_MAX_HOLD_SEC + 1.0));
         }
-        eng.core.service_tx_queue(Instant::now(), true);
+        eng.core.service_tx_queue(now_test, true);
         assert_eq!(eng.link_state(), LinkState::Idle);
         assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
     }
@@ -6706,10 +6816,10 @@ mod tests {
         eng.force_periodic_id_due();
         rig.set_busy(true);
         eng.send_station_id("DE NT7S");
-        eng.core.service_tx_queue(Instant::now(), true);
+        eng.core.service_tx_queue(eng.core.clock.now(), true);
         // Cancel the queued ID_FRAME via QSY
         rig.set_cat_freq(Some(7_102_000.0), true);
-        eng.core.service_tx_queue(Instant::now(), true);
+        eng.core.service_tx_queue(eng.core.clock.now(), true);
 
         let st = eng.core.state.lock().unwrap();
         assert!(st.pending_control_tx.is_empty());
@@ -6847,6 +6957,10 @@ mod tests {
             hum_gain_db: 0.0,
             delay_spread_ms: 0.0,
             doppler_coherence: 1.0,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,

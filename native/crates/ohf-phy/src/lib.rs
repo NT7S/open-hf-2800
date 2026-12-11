@@ -23,6 +23,10 @@ pub use constellations::{
     demap_hard, demap_llr_max_log, get_constellation, map_bits, soft_symbols_from_llrs,
     Constellation,
 };
+pub use equalizer::{
+    doppler_hz_from_coherence, estimate_uw_cirs, measure_uw_channel_metrics,
+    summarize_h_profile_db, UwCirEstimate, H_PROFILE_BINS,
+};
 pub use cw_id::{
     cw_callsign_text, generate_cw_audio, CwAudioParams, CwIdError, CW_ID_DEFAULT_AMPLITUDE,
     CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, CW_ID_MAX_WPM, CW_ID_MIN_WPM,

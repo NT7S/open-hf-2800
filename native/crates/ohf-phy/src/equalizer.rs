@@ -3,7 +3,62 @@
 //! Direct port of `BenchModem._estimate_uw_cirs`, `_build_tv_mmse_blocks`, `equalize_blocks_to_llrs`,
 //! `_equalize_and_decode_blocks`, and `measure_uw_channel_metrics` in `bench/open_hf_bench/modem.py`.
 
+use std::f64::consts::PI;
+
 use num_complex::Complex64;
+
+/// Number of quantized in-band frequency bins exported in `HarqRxResult::ch_h_profile_db`.
+pub const H_PROFILE_BINS: usize = 16;
+
+/// Summarize `n_blocks x n_block` FFT channel responses `H(f)` into `bins` fftshifted in-band
+/// power bins in dB normalized so the median bin is `0.0 dB`.
+pub fn summarize_h_profile_db(
+    h_blocks: &[Complex64],
+    n_blocks: usize,
+    n_block: usize,
+    bins: usize,
+) -> Vec<f32> {
+    if n_blocks == 0 || n_block == 0 || bins == 0 || h_blocks.len() < n_blocks * n_block {
+        return Vec::new();
+    }
+    let mut pwr = vec![0.0f64; n_block];
+    let inv_k = 1.0 / (n_blocks as f64);
+    for k in 0..n_blocks {
+        let row = &h_blocks[k * n_block..(k + 1) * n_block];
+        for f in 0..n_block {
+            pwr[f] += row[f].norm_sqr() * inv_k;
+        }
+    }
+    // fftshift so bins run monotonically from -baud/2 to +baud/2
+    let half = n_block / 2;
+    let mut shifted = Vec::with_capacity(n_block);
+    shifted.extend_from_slice(&pwr[half..n_block]);
+    shifted.extend_from_slice(&pwr[0..half]);
+
+    let out_bins = bins.min(n_block);
+    let mut db_vals = Vec::with_capacity(out_bins);
+    for b in 0..out_bins {
+        let lo = (b * n_block) / out_bins;
+        let hi = (((b + 1) * n_block) / out_bins).max(lo + 1).min(n_block);
+        let mean_p = shifted[lo..hi].iter().sum::<f64>() / ((hi - lo) as f64);
+        db_vals.push(10.0 * mean_p.max(1e-12).log10());
+    }
+    let med = median_f64(&db_vals);
+    db_vals
+        .into_iter()
+        .map(|v| (((v - med) * 10.0).round() / 10.0) as f32)
+        .collect()
+}
+
+/// Estimate ITU-R F.1487 Gaussian Doppler spread `f_d = 2 * sigma_f` (Hz) from adjacent-UW
+/// temporal coherence `coh` measured across `block_dur_sec` seconds.
+pub fn doppler_hz_from_coherence(coh: f64, block_dur_sec: f64) -> f64 {
+    if !coh.is_finite() || !block_dur_sec.is_finite() || block_dur_sec <= 0.0 || coh >= 0.9999 {
+        return 0.0;
+    }
+    let c = coh.clamp(1e-4, 0.9999);
+    ((-2.0 * c.ln()).max(0.0).sqrt()) / (PI * block_dur_sec)
+}
 
 use crate::constellations::{demap_hard, demap_llr_max_log, get_constellation, map_bits, soft_symbols_from_llrs};
 use crate::filters::{fft_c64, ifft_c64};
@@ -352,6 +407,7 @@ pub struct EqualizeLlrsResult {
     pub est_noise_var: f64,
     pub est_snr_db: f64,
     pub evm_db: f64,
+    pub ch_h_profile_db: Vec<f32>,
 }
 
 /// 1-pass adaptive equalizer (TV-MMSE on narrow/fading channels, FFT-FDE on static wide) -> bit LLRs.
@@ -419,12 +475,14 @@ pub fn equalize_blocks_to_llrs(
 
     let llrs = demap_llr_max_log(&eq_data, &eq_var, c, 0, llr_clip);
     let evm_db = compute_evm_db(&eq_data, const_id);
+    let ch_h_profile_db = summarize_h_profile_db(&cir.h_blocks, n_blocks, n_block, H_PROFILE_BINS);
     EqualizeLlrsResult {
         llrs,
         eq_data,
         est_noise_var: cir.est_noise_var,
         est_snr_db: cir.est_snr_db,
         evm_db,
+        ch_h_profile_db,
     }
 }
 
@@ -432,8 +490,10 @@ pub struct EqualizeDecodeResult {
     pub info_bits: Vec<u8>,
     pub eq_data: Vec<Complex64>,
     pub converged: Vec<bool>,
+    pub est_noise_var: f64,
     pub est_snr_db: f64,
     pub evm_db: f64,
+    pub ch_h_profile_db: Vec<f32>,
 }
 
 /// Blind UW LMMSE CIR + Iterative Turbo TV-MMSE / FFT-FDE + QC-LDPC decode.
@@ -635,11 +695,14 @@ pub fn equalize_and_decode_blocks(
     }
 
     let evm_db = compute_evm_db(&eq_data, const_id);
+    let ch_h_profile_db = summarize_h_profile_db(&cir.h_blocks, n_blocks, n_block, H_PROFILE_BINS);
     EqualizeDecodeResult {
         info_bits: info_hat,
         eq_data,
         converged,
+        est_noise_var: cir.est_noise_var,
         est_snr_db: cir.est_snr_db,
         evm_db,
+        ch_h_profile_db,
     }
 }

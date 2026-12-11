@@ -13,7 +13,8 @@ use thiserror::Error;
 use crate::blanker::{apply_qrn_blanker, BlankerConfig};
 use crate::constellations::{get_constellation, map_bits};
 use crate::equalizer::{
-    equalize_and_decode_blocks, equalize_blocks_to_llrs, measure_uw_channel_metrics,
+    doppler_hz_from_coherence, equalize_and_decode_blocks, equalize_blocks_to_llrs,
+    estimate_uw_cirs, measure_uw_channel_metrics, summarize_h_profile_db, H_PROFILE_BINS,
 };
 use crate::filters::{
     baseband_to_usb_audio, fast_matched_filter_bb, resample_fractional_sro, rrc_upsample_filter,
@@ -87,6 +88,10 @@ pub struct HarqRxResult {
     pub hum_gain_db: f64,
     pub delay_spread_ms: f64,
     pub doppler_coherence: f64,
+    pub est_doppler_hz: f64,
+    pub ch_h_profile_db: Vec<f32>,
+    pub est_noise_var: f64,
+    pub blanked_fraction: f64,
     pub carrier_hz: f64,
     pub sync: Option<SyncAcquisition>,
     pub tracking: Option<TrackingEstimate>,
@@ -116,6 +121,10 @@ impl HarqRxResult {
             hum_gain_db: 0.0,
             delay_spread_ms: 0.0,
             doppler_coherence: 0.0,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
             carrier_hz,
             sync: Some(sync),
             tracking: None,
@@ -152,6 +161,10 @@ impl HarqRxResult {
             hum_gain_db: 0.0,
             delay_spread_ms: 0.0,
             doppler_coherence: 0.0,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
             carrier_hz,
             sync: Some(sync),
             tracking: Some(tracking),
@@ -162,7 +175,7 @@ impl HarqRxResult {
 }
 
 type SoftBufKey = (String, u16, GearId, u16);
-type HdrSoftEntry = (Instant, Vec<f64>);
+type HdrSoftEntry = (f64, Vec<f64>);
 type HdrSoftBuf = HashMap<(bool, i32), Vec<HdrSoftEntry>>;
 
 /// IR-HARQ-capable UW-SC-FDE physical-layer modem (L1 Wire v2 `0x42`).
@@ -173,6 +186,8 @@ pub struct HarqPhyModem {
     soft_buf: HashMap<SoftBufKey, HarqSoftEntry>,
     soft_order: VecDeque<SoftBufKey>,
     hdr_soft_buf: HdrSoftBuf,
+    clock_origin: Instant,
+    virtual_time_sec: Option<f64>,
 }
 
 impl Default for HarqPhyModem {
@@ -192,7 +207,20 @@ impl HarqPhyModem {
             soft_buf: HashMap::new(),
             soft_order: VecDeque::new(),
             hdr_soft_buf: HashMap::new(),
+            clock_origin: Instant::now(),
+            virtual_time_sec: None,
         }
+    }
+
+    /// Override internal monotonic clock (used for header Chase-combining TTL) with a virtual
+    /// simulation timestamp in seconds (`None` restores real monotonic wall time).
+    pub fn set_virtual_time_sec(&mut self, t_sec: Option<f64>) {
+        self.virtual_time_sec = t_sec;
+    }
+
+    fn now_sec(&self) -> f64 {
+        self.virtual_time_sec
+            .unwrap_or_else(|| self.clock_origin.elapsed().as_secs_f64())
     }
 
     pub fn clear_harq_entry(&mut self, callsign: &str, seq_num: u16) {
@@ -440,13 +468,13 @@ impl HarqPhyModem {
         let (_, inv_perm_hdr) = closed_form_interleaver(ldpc_hdr.n_bits, INTERLEAVER_TAG_HEADER);
         let llrs_cur: Vec<f64> = inv_perm_hdr.iter().map(|&idx| eq.llrs[idx]).collect();
 
-        let now = Instant::now();
-        let mut hist: Vec<(Instant, Vec<f64>)> = self
+        let now = self.now_sec();
+        let mut hist: Vec<(f64, Vec<f64>)> = self
             .hdr_soft_buf
             .remove(&slot_key)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(ts, _)| now.duration_since(*ts).as_secs_f64() <= Self::HEADER_COMBINE_TTL_SEC)
+            .filter(|(ts, _)| (now - *ts).abs() <= Self::HEADER_COMBINE_TTL_SEC)
             .collect();
 
         let mut acc = llrs_cur.clone();
@@ -537,9 +565,11 @@ impl HarqPhyModem {
             + ((geom.n_uw + geom.hdr_blocks * n_block + 4) * geom.sps) as f64)
             .ceil() as usize)
             .min(sig_clean.len());
+        let mut hdr_blanked_frac = 0.0f64;
         if hdr_hi > hdr_lo + 64 {
-            let (cleaned, _) = apply_qrn_blanker(&rx_bb[hdr_lo..hdr_hi], &blk_cfg);
+            let (cleaned, bf) = apply_qrn_blanker(&rx_bb[hdr_lo..hdr_hi], &blk_cfg);
             sig_clean[hdr_lo..hdr_hi].copy_from_slice(&cleaned);
+            hdr_blanked_frac = bf;
         }
 
         let bb_c1 = Self::derotate(&sig_clean, sync.cfo_hz, self.fs_bb);
@@ -617,6 +647,17 @@ impl HarqPhyModem {
                 geom.l_post,
                 geom.baud,
             );
+            let cir_hdr = estimate_uw_cirs(
+                &hdr_rx_syms,
+                geom.hdr_blocks,
+                geom.n_data,
+                geom.n_uw,
+                geom.l_pre,
+                geom.l_post,
+            );
+            let h_prof =
+                summarize_h_profile_db(&cir_hdr.h_blocks, geom.hdr_blocks, n_block, H_PROFILE_BINS);
+            let est_dop_hz = doppler_hz_from_coherence(dop_coh, (n_block as f64) / geom.baud);
             let sro = trk_hdr.sro_ppm;
             return HarqRxResult {
                 detected: true,
@@ -636,6 +677,10 @@ impl HarqPhyModem {
                 hum_gain_db: 0.0,
                 delay_spread_ms: tau_rms_ms,
                 doppler_coherence: dop_coh,
+                est_doppler_hz: est_dop_hz,
+                ch_h_profile_db: h_prof,
+                est_noise_var: cir_hdr.est_noise_var,
+                blanked_fraction: hdr_blanked_frac,
                 carrier_hz,
                 sync: Some(sync),
                 tracking: Some(trk_hdr),
@@ -672,9 +717,11 @@ impl HarqPhyModem {
             .ceil() as usize)
             .min(rx_bb.len());
         let mut sig_clean = rx_bb.to_vec();
+        let mut burst_blanked_frac = hdr_blanked_frac;
         if burst_hi > burst_lo + 64 {
-            let (cleaned, _) = apply_qrn_blanker(&rx_bb[burst_lo..burst_hi], &blk_cfg);
+            let (cleaned, bf) = apply_qrn_blanker(&rx_bb[burst_lo..burst_hi], &blk_cfg);
             sig_clean[burst_lo..burst_hi].copy_from_slice(&cleaned);
+            burst_blanked_frac = bf;
         }
         let bb_c2 = Self::derotate(&sig_clean, cfo_so_far, self.fs_bb);
         let mf_full_pre = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
@@ -762,6 +809,7 @@ impl HarqPhyModem {
             geom.l_post,
             geom.baud,
         );
+        let est_dop_hz = doppler_hz_from_coherence(dop_coh, (n_block as f64) / geom.baud);
         let pay_rx_syms = &all_rx_syms[geom.hdr_blocks * n_block..];
 
         // 4. Payload equalization + Type-II IR-HARQ soft-LLR combining
@@ -817,6 +865,10 @@ impl HarqPhyModem {
                     hum_gain_db,
                     delay_spread_ms: tau_rms_ms,
                     doppler_coherence: dop_coh,
+                    est_doppler_hz: est_dop_hz,
+                    ch_h_profile_db: fast.ch_h_profile_db,
+                    est_noise_var: fast.est_noise_var,
+                    blanked_fraction: burst_blanked_frac,
                     carrier_hz,
                     sync: Some(sync),
                     tracking: Some(trk_full),
@@ -888,6 +940,10 @@ impl HarqPhyModem {
             hum_gain_db,
             delay_spread_ms: tau_rms_ms,
             doppler_coherence: dop_coh,
+            est_doppler_hz: est_dop_hz,
+            ch_h_profile_db: eq.ch_h_profile_db,
+            est_noise_var: eq.est_noise_var,
+            blanked_fraction: burst_blanked_frac,
             carrier_hz,
             sync: Some(sync),
             tracking: Some(trk_full),

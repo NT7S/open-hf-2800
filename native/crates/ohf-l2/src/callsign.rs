@@ -3,7 +3,7 @@
 //! Direct bit-exact port of `modem/open_hf_l2/callsign.py`.
 
 use std::fmt;
-use std::time::Instant;
+use crate::clock::MonoTime;
 
 use thiserror::Error;
 
@@ -194,8 +194,8 @@ pub fn unpack_callsign_6b(raw: &[u8]) -> Result<CallsignAddress, CallsignError> 
 pub struct StationIdTracker {
     pub address: CallsignAddress,
     pub max_interval_sec: f64,
-    pub last_id_monotonic: Option<Instant>,
-    pub last_tx_monotonic: Option<Instant>,
+    pub last_id_monotonic: Option<MonoTime>,
+    pub last_tx_monotonic: Option<MonoTime>,
     pub tx_since_last_id: bool,
     pub id_count: u64,
 }
@@ -216,7 +216,7 @@ impl StationIdTracker {
         })
     }
 
-    pub fn record_tx(&mut self, now: Instant, included_explicit_id: bool) {
+    pub fn record_tx(&mut self, now: MonoTime, included_explicit_id: bool) {
         self.last_tx_monotonic = Some(now);
         if included_explicit_id {
             self.last_id_monotonic = Some(now);
@@ -230,13 +230,13 @@ impl StationIdTracker {
         }
     }
 
-    pub fn record_id_sent(&mut self, now: Instant) {
+    pub fn record_id_sent(&mut self, now: MonoTime) {
         self.last_id_monotonic = Some(now);
         self.tx_since_last_id = false;
         self.id_count += 1;
     }
 
-    pub fn id_due_periodic(&self, now: Instant) -> bool {
+    pub fn id_due_periodic(&self, now: MonoTime) -> bool {
         if !self.tx_since_last_id {
             return false;
         }
@@ -250,7 +250,7 @@ impl StationIdTracker {
         self.tx_since_last_id
     }
 
-    pub fn seconds_until_id_due(&self, now: Instant) -> f64 {
+    pub fn seconds_until_id_due(&self, now: MonoTime) -> f64 {
         if !self.tx_since_last_id {
             return self.max_interval_sec;
         }
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn station_id_tracker_enforces_periodic_and_eot_rules() {
         let mut tr = StationIdTracker::new("NT7S", 540.0).unwrap();
-        let t0 = Instant::now();
+        let t0 = MonoTime::from_secs_f64(86_400.0);
         assert!(!tr.id_due_eot());
         assert!(!tr.id_due_periodic(t0));
 

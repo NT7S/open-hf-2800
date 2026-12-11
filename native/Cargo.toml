@@ -6,6 +6,7 @@ members = [
     "crates/ohf-l2",
     "crates/ohf-rig",
     "crates/ohf-modemd",
+    "crates/ohf-bench",
     "crates/ohf-app",
     "crates/ohf-gui",
 ]

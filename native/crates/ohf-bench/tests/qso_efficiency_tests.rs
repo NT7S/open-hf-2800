@@ -1,0 +1,175 @@
+//! End-to-end closed-loop two-station virtual-time QSO efficiency tests, on-air JSONL grading,
+//! Digital Twin replay, and passive ZC-UW WAV channel sounder + empirical replay tests.
+
+use ohf_bench::channel::{ChannelPreset, PaPreset, PathProfile, Rng64, WattersonPath};
+use ohf_bench::harness::{fast_smoke_scenarios, run_qso_scenario, scenario_by_name};
+use ohf_bench::prop::SpaceWeatherSnapshot;
+use ohf_bench::scorecard::{
+    default_usb_carrier_hz, extract_empirical_trace_from_wav, format_terminal_table,
+    grade_on_air_qso, parse_session_jsonl_str, render_html_report, run_digital_twin, QsoMetadata,
+};
+use ohf_l2::write_wav_mono_16bit;
+use ohf_phy::filters::baseband_to_usb_audio;
+use ohf_phy::HarqPhyModem;
+use ohf_proto::{GearId, AUDIO_FS_HZ, BASEBAND_FS_HZ};
+
+#[test]
+fn closed_loop_fast_smoke_scenarios_complete_and_obey_shannon_bounds() {
+    let scenarios = fast_smoke_scenarios();
+    let mut cards = Vec::new();
+    for sc in &scenarios {
+        let res = run_qso_scenario(sc);
+        let c = &res.scorecard;
+        assert!(c.connected, "{}: failed to connect", c.scenario_name);
+        assert!(
+            c.completed && c.sha256_ok,
+            "{}: incomplete transfer ({}/{} B, sha_ok={})",
+            c.scenario_name,
+            c.bytes_delivered,
+            c.bytes_target,
+            c.sha256_ok
+        );
+        assert!(c.actual_goodput_bps > 0.0);
+        assert!(
+            c.actual_goodput_bps <= c.shannon_rx_bps * 1.02,
+            "{}: actual {:.0} exceeded Shannon RX {:.0}",
+            c.scenario_name,
+            c.actual_goodput_bps,
+            c.shannon_rx_bps
+        );
+        // Sanity check that L2 achieves solid efficiency on clean/moderate paths
+        if c.scenario_name == "awgn_high_28db" {
+            assert!(
+                c.eta_genie_l2 >= 0.40,
+                "awgn_high_28db eta_genie_l2 too low: {:.1}% (actual {:.0} vs Genie-L2 {:.0})",
+                c.eta_genie_l2 * 100.0,
+                c.actual_goodput_bps,
+                c.genie_l2_bps
+            );
+        }
+        cards.push(res.scorecard);
+    }
+
+    let tbl = format_terminal_table(&cards);
+    assert!(tbl.contains("awgn_high_28db"));
+    let html = render_html_report("Smoke Test Report", &cards);
+    assert!(html.contains("<svg") && html.contains("awgn_high_28db"));
+}
+
+#[test]
+fn virtual_time_qso_harness_is_bit_for_bit_deterministic() {
+    let mut sc = scenario_by_name("awgn_mid_18db").unwrap();
+    sc.payload_bytes = 3_000;
+    let r1 = run_qso_scenario(&sc);
+    let r2 = run_qso_scenario(&sc);
+    assert!(r1.scorecard.completed && r1.scorecard.sha256_ok);
+    assert_eq!(r1.burst_truths.len(), r2.burst_truths.len());
+    assert!(
+        (r1.scorecard.actual_goodput_bps - r2.scorecard.actual_goodput_bps).abs() < 1e-6,
+        "non-deterministic run: {} vs {}",
+        r1.scorecard.actual_goodput_bps,
+        r2.scorecard.actual_goodput_bps
+    );
+}
+
+#[test]
+fn on_air_jsonl_scorecard_and_digital_twin_work_end_to_end() {
+    // Realistic paired JSONL logs with P0 channel profile fields
+    let log_a_txt = r#"
+{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false,"dial_freq_hz":14105000.0}
+{"ts_utc":"2026-12-10T18:00:02.000Z","kind":"tx","ftype":"DATA_BURST","seq":10,"gear":"G3","rv":0,"wire_bytes":1840,"dur_sec":4.4}
+{"ts_utc":"2026-12-10T18:00:08.000Z","kind":"tx","ftype":"DATA_BURST","seq":11,"gear":"G4","rv":0,"wire_bytes":3240,"dur_sec":5.0}
+{"ts_utc":"2026-12-10T18:00:14.500Z","kind":"tx","ftype":"DATA_BURST","seq":12,"gear":"G4","rv":0,"wire_bytes":3240,"dur_sec":5.0}
+"#;
+    let log_b_txt = r#"
+{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"W7AW","narrow_only":false,"dial_freq_hz":14105000.0}
+{"ts_utc":"2026-12-10T18:00:06.500Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G3","seq":10,"rv":0,"harq_rvs":1,"payload_bytes":1840,"snr_db":15.2,"evm_db":-22.5,"delay_spread_ms":0.6,"coherence":0.992,"doppler_hz":0.35,"blanked_frac":0.0,"h_profile_db":[-1.2,-0.5,0.2,0.8,1.0,0.4,-0.3,-1.1,-0.9,-0.2,0.5,0.9,0.6,0.0,-0.6,-1.0]}
+{"ts_utc":"2026-12-10T18:00:13.100Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G4","seq":11,"rv":0,"harq_rvs":1,"payload_bytes":3240,"snr_db":16.1,"evm_db":-23.0,"delay_spread_ms":0.5,"coherence":0.994,"doppler_hz":0.30,"blanked_frac":0.0,"h_profile_db":[-0.8,-0.2,0.4,0.7,0.6,0.2,-0.1,-0.5,-0.4,0.0,0.4,0.6,0.3,-0.1,-0.4,-0.7]}
+{"ts_utc":"2026-12-10T18:00:19.600Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G4","seq":12,"rv":0,"harq_rvs":1,"payload_bytes":3240,"snr_db":15.8,"evm_db":-22.8,"delay_spread_ms":0.55,"coherence":0.993,"doppler_hz":0.32,"blanked_frac":0.0,"h_profile_db":[-0.6,-0.1,0.3,0.5,0.5,0.1,-0.2,-0.4,-0.3,0.0,0.3,0.5,0.2,-0.1,-0.3,-0.5]}
+"#;
+    let la = parse_session_jsonl_str(log_a_txt).unwrap();
+    let lb = parse_session_jsonl_str(log_b_txt).unwrap();
+    let meta = QsoMetadata {
+        grid_a: "CN85".to_owned(),
+        grid_b: "CN87".to_owned(),
+        freq_mhz: 14.105,
+        tx_power_a_w: 100.0,
+        tx_power_b_w: 100.0,
+        ant_gain_a_dbi: 2.0,
+        ant_gain_b_dbi: 2.0,
+        rx_noise_env: "rural".to_owned(),
+        utc_hour: Some(18.0),
+        ptt_turnaround_sec: Some(0.30),
+        payload_bytes: Some(8_000),
+    };
+    let sw = SpaceWeatherSnapshot {
+        sfi: 155.0,
+        ssn: 110.0,
+        kp: 2.3,
+        dst_nt: Some(-12.0),
+        ts_utc: "2026-12-10T18:00:00Z".to_owned(),
+        source: "test".to_owned(),
+    };
+
+    let rep = grade_on_air_qso("test_on_air", &la, Some(&lb), Some(&meta), Some(&sw), false);
+    assert!(rep.scorecard.actual_goodput_bps > 2500.0);
+    assert!(rep.scorecard.shannon_rx_bps > rep.scorecard.genie_l2_bps);
+    assert!(rep.propagation.is_some());
+    assert!(rep.snr_vs_prop_median_db.is_some());
+
+    let twin = run_digital_twin("test_on_air", &la, Some(&lb), Some(&meta), 4242);
+    assert!(twin.digital_twin.completed && twin.digital_twin.sha256_ok);
+    assert!(twin.on_air_to_twin_ratio > 0.3 && twin.on_air_to_twin_ratio < 3.0);
+    assert!(!twin.diagnosis.is_empty());
+}
+
+#[test]
+fn passive_wav_sounder_extracts_cir_and_replays_in_two_station_qso() {
+    // 1. Synthesize a realistic 48 kHz mono USB-DATA WAV of a G3 burst through Moderate multipath
+    let modem = HarqPhyModem::default();
+    let tx = modem
+        .encode_harq_burst(&[0x5Au8; 400], GearId::G3, "NT7S", 1, 0, default_usb_carrier_hz(), -1.5)
+        .unwrap();
+    let mut rng = Rng64::from_seed(12345);
+    let path = WattersonPath::new(ChannelPreset::Moderate.config(), &mut rng);
+    let w_out = path.apply(&tx.baseband_iq, BASEBAND_FS_HZ as f64, 0.0, 2400.0, 32);
+
+    // Add 0.4 s off-burst noise before and after + AWGN at ~+18 dB SNR
+    let pad = (0.4 * BASEBAND_FS_HZ as f64) as usize;
+    let sigma2 = 0.015;
+    let mut rx_bb: Vec<_> = (0..(w_out.y.len() + 2 * pad))
+        .map(|_| rng.complex_normal(sigma2))
+        .collect();
+    for (i, &s) in w_out.y.iter().enumerate() {
+        rx_bb[pad + i] += s;
+    }
+    let usb_wav = baseband_to_usb_audio(&rx_bb, default_usb_carrier_hz(), -3.0);
+
+    let wav_path = std::env::temp_dir().join(format!("ohf_sounder_test_{}.wav", std::process::id()));
+    write_wav_mono_16bit(&wav_path, &usb_wav, AUDIO_FS_HZ).unwrap();
+
+    // 2. Run passive ZC-UW channel sounder on the WAV
+    let trace = extract_empirical_trace_from_wav(&wav_path, false, default_usb_carrier_hz(), 100.0)
+        .expect("extract empirical trace");
+    let _ = std::fs::remove_file(&wav_path);
+
+    assert!(trace.snapshots.len() >= 10, "expected >=10 CIR snapshots, got {}", trace.snapshots.len());
+    assert!(trace.noise_pool.len() >= 5000, "expected off-burst noise pool");
+    assert!(trace.median_snr_db > 5.0);
+
+    // 3. Replay a two-station QSO directly through the extracted EmpiricalChannelTrace!
+    let mut sc = scenario_by_name("awgn_mid_18db").unwrap();
+    sc.name = "empirical_replay_test".to_owned();
+    sc.payload_bytes = 2_500;
+    sc.a_to_b = PathProfile::new(20.0, ChannelPreset::Awgn, PaPreset::Tier1ClassAb);
+    sc.b_to_a = PathProfile::new(20.0, ChannelPreset::Awgn, PaPreset::Tier1ClassAb);
+    sc.empirical_a_to_b = Some(trace.clone());
+    sc.empirical_b_to_a = Some(trace);
+
+    let res = run_qso_scenario(&sc);
+    assert!(
+        res.scorecard.connected && res.scorecard.completed && res.scorecard.sha256_ok,
+        "empirical replay QSO failed: {:?}",
+        res.scorecard
+    );
+}

@@ -5,6 +5,7 @@ pub mod acm;
 pub mod backend;
 pub mod callsign;
 pub mod cbor;
+pub mod clock;
 pub mod engine;
 pub mod file_transfer;
 pub mod frames;
@@ -30,6 +31,7 @@ pub use cbor::{
     supported_comp_names, CodecError, COMP_NONE, COMP_ZLIB, COMP_ZSTD,
     MAX_DECOMPRESSED_PAYLOAD_BYTES,
 };
+pub use clock::{Clock, MonoTime, SimClock, WallClock};
 pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,
     BeaconRxInfo, BusySensitivitySettings, DgramAckInfo, DgramRxMeta, EngineCallbacks,
