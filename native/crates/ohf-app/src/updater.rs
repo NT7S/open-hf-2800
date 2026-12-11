@@ -626,6 +626,14 @@ mod tests {
             "assets": []
           },
           {
+            "tag_name": "preview-0.5.0-beta.1",
+            "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/preview-0.5.0-beta.1",
+            "body": "Manual preview build ignored by auto-updater",
+            "draft": false,
+            "prerelease": true,
+            "assets": []
+          },
+          {
             "tag_name": "v9.9.9",
             "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/v9.9.9",
             "draft": true,
@@ -634,7 +642,8 @@ mod tests {
           }
         ]"#;
 
-        // Beta user with prereleases enabled sees v0.4.0-beta.2
+        // Beta user with prereleases enabled sees v0.4.0-beta.2, ignoring non-SemVer preview-* tags
+        assert!(SemVer::parse("preview-0.5.0-beta.1").is_none());
         let res = select_update_from_releases_json(sample, "0.4.0-beta.1", true).unwrap();
         match res {
             UpdateCheckOutcome::UpdateAvailable(info) => {

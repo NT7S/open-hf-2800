@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "preview-*"
   pull_request:
     branches:
       - "main"
@@ -65,8 +66,15 @@ jobs:
           $base = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('native/Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])"
           if ($LASTEXITCODE -ne 0) { throw "Failed to read version from native/Cargo.toml" }
           if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $ver = $env:GITHUB_REF_NAME.TrimStart("v")
-            if ($ver -ne $base) { throw "Tag $env:GITHUB_REF_NAME does not match native/Cargo.toml version $base" }
+            if ($env:GITHUB_REF_NAME.StartsWith("preview-")) {
+              $ver = $env:GITHUB_REF_NAME.Substring("preview-".Length)
+              if ($ver -ne $base -and -not $ver.StartsWith("$base-")) {
+                throw "Preview tag $env:GITHUB_REF_NAME must start with preview-$base"
+              }
+            } else {
+              $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+              if ($ver -ne $base) { throw "Tag $env:GITHUB_REF_NAME does not match native/Cargo.toml version $base" }
+            }
           } else {
             $sha = $env:GITHUB_SHA.Substring(0, 7)
             $ver = "$base-dev.$sha"
@@ -167,10 +175,18 @@ jobs:
         run: |
           BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VER="${GITHUB_REF_NAME#v}"
-            if [ "${VER}" != "${BASE}" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
-              exit 1
+            if [[ "${GITHUB_REF_NAME}" == preview-* ]]; then
+              VER="${GITHUB_REF_NAME#preview-}"
+              if [ "${VER}" != "${BASE}" ] && [[ "${VER}" != "${BASE}-"* ]]; then
+                echo "::error::Preview tag ${GITHUB_REF_NAME} must start with preview-${BASE}"
+                exit 1
+              fi
+            else
+              VER="${GITHUB_REF_NAME#v}"
+              if [ "${VER}" != "${BASE}" ]; then
+                echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+                exit 1
+              fi
             fi
           else
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
@@ -247,10 +263,18 @@ jobs:
         run: |
           BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VER="${GITHUB_REF_NAME#v}"
-            if [ "${VER}" != "${BASE}" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
-              exit 1
+            if [[ "${GITHUB_REF_NAME}" == preview-* ]]; then
+              VER="${GITHUB_REF_NAME#preview-}"
+              if [ "${VER}" != "${BASE}" ] && [[ "${VER}" != "${BASE}-"* ]]; then
+                echo "::error::Preview tag ${GITHUB_REF_NAME} must start with preview-${BASE}"
+                exit 1
+              fi
+            else
+              VER="${GITHUB_REF_NAME#v}"
+              if [ "${VER}" != "${BASE}" ]; then
+                echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+                exit 1
+              fi
             fi
           else
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
@@ -279,6 +303,9 @@ jobs:
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
+          # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
+          rc=0; /usr/bin/ohf-modemd --callsign "" --backend udp || rc=$?
+          test "$rc" -eq 2
           python3 -c "
           import json, signal, subprocess, time
           p = subprocess.Popen(
@@ -347,10 +374,18 @@ jobs:
         run: |
           BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VER="${GITHUB_REF_NAME#v}"
-            if [ "${VER}" != "${BASE}" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
-              exit 1
+            if [[ "${GITHUB_REF_NAME}" == preview-* ]]; then
+              VER="${GITHUB_REF_NAME#preview-}"
+              if [ "${VER}" != "${BASE}" ] && [[ "${VER}" != "${BASE}-"* ]]; then
+                echo "::error::Preview tag ${GITHUB_REF_NAME} must start with preview-${BASE}"
+                exit 1
+              fi
+            else
+              VER="${GITHUB_REF_NAME#v}"
+              if [ "${VER}" != "${BASE}" ]; then
+                echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+                exit 1
+              fi
             fi
           else
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
@@ -420,10 +455,18 @@ jobs:
         run: |
           BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VER="${GITHUB_REF_NAME#v}"
-            if [ "${VER}" != "${BASE}" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
-              exit 1
+            if [[ "${GITHUB_REF_NAME}" == preview-* ]]; then
+              VER="${GITHUB_REF_NAME#preview-}"
+              if [ "${VER}" != "${BASE}" ] && [[ "${VER}" != "${BASE}-"* ]]; then
+                echo "::error::Preview tag ${GITHUB_REF_NAME} must start with preview-${BASE}"
+                exit 1
+              fi
+            else
+              VER="${GITHUB_REF_NAME#v}"
+              if [ "${VER}" != "${BASE}" ]; then
+                echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+                exit 1
+              fi
             fi
           else
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
@@ -459,7 +502,7 @@ jobs:
       - build-linux-arch
       - build-linux-arm64
       - build-macos-arm64
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/preview-')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -483,14 +526,27 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          VER="${TAG#v}"
+          IS_PREVIEW=0
+          if [[ "$TAG" == preview-* ]]; then
+            VER="${TAG#preview-}"
+            IS_PREVIEW=1
+          else
+            VER="${TAG#v}"
+          fi
           cat release-assets/SHA256SUMS-*.txt | sort -k2 > release-assets/SHA256SUMS.txt
           CHECKSUMS="$(cat release-assets/SHA256SUMS.txt)"
+
+          PREVIEW_BANNER=""
+          RELEASE_TITLE="open-hf-2800 ${TAG}"
+          if [ "$IS_PREVIEW" -eq 1 ]; then
+            PREVIEW_BANNER=$'> **Preview Build:** Published under a non-SemVer tag (`preview-*`) so deployed auto-updaters ignore it. Download manually below to test.\n\n'
+            RELEASE_TITLE="open-hf-2800 ${TAG} (Preview)"
+          fi
 
           cat <<EOF > release_notes.md
           ## open-hf-2800 ${TAG} — Native Rust Multi-Platform Release
 
-          Native compiled Rust desktop GUI (\`ohf-gui\`) and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. 100% over-the-air compatible with \`v0.4.0-beta.x\` stations.
+          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`) and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. 100% over-the-air compatible with \`v0.4.0-beta.x\` stations.
 
           ### Downloads
 
@@ -519,16 +575,16 @@ jobs:
           EOF
 
           PRERELEASE_FLAG=()
-          if [[ "$TAG" == *-* ]]; then
+          if [ "$IS_PREVIEW" -eq 1 ] || [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file release_notes.md "${PRERELEASE_FLAG[@]}"
+            gh release edit "$TAG" --title "$RELEASE_TITLE" --notes-file release_notes.md "${PRERELEASE_FLAG[@]}"
           else
             gh release create "$TAG" release-assets/* \
-              --title "open-hf-2800 ${TAG}" \
+              --title "$RELEASE_TITLE" \
               --notes-file release_notes.md \
               "${PRERELEASE_FLAG[@]}"
           fi

@@ -143,6 +143,17 @@ class PortableArchiveTests(unittest.TestCase):
             self.assertNotIn("enable", postinst)  # never enabled or started on a fresh install
 
 
+    def test_deb_version_handles_preview_suffix(self) -> None:
+        self.assertEqual(deb_version("0.5.0-beta.1-2"), "0.5.0~beta.1-2")
+        self.assertEqual(arch_pkgver("0.5.0-beta.1-2"), "0.5.0.beta.1.2")
+
+    def test_release_workflow_supports_preview_tags(self) -> None:
+        wf = (PACKAGING_ROOT.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn('- "preview-*"', wf)
+        self.assertIn("startsWith(github.ref, 'refs/tags/preview-')", wf)
+        self.assertIn('VER="${TAG#preview-}"', wf)
+
+
 class ArchPkgbuildTests(unittest.TestCase):
     def test_render_pkgbuild_updates_version_and_local_source(self) -> None:
         template = (PACKAGING_ROOT / "arch" / "PKGBUILD").read_text(encoding="utf-8")
