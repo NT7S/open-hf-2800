@@ -3138,24 +3138,26 @@ class OpenHFLinkEngine:
     def _reply_and_rec_gear(self, rx_res: HARQRxResult, use_narrow: bool, wide_reply: str) -> tuple[str, str]:
         """Pick (gear for our reply, TX gear to recommend to the peer) from how well we heard the peer's burst."""
         est, evm = rx_res.est_snr_db, rx_res.evm_db
+        tau_ms = float(getattr(rx_res, "delay_spread_ms", 0.0))
+        dop_coh = float(getattr(rx_res, "doppler_coherence", 1.0))
         heard_narrow = rx_res.header is not None and rx_res.header.narrow_mode
         if use_narrow:
             if not heard_narrow:  # wide CONNECT to a narrow station: our narrow reply will arrive stronger
                 est, evm = est + NARROW_SNR_OFFSET_DB, evm - NARROW_SNR_OFFSET_DB
             if est < NARROW_EST_SNR_FOR_N1_DB:
                 return "G0", "G0"
-            return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=rx_res.delay_spread_ms)
+            return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms)
         if heard_narrow:
             # G0 inside a wide session: hold G0 until narrow SNR says G1 would work (#4) AND
             # delay spread is within wide 2400-baud equalizer span (l_post=11 -> 4.58 ms, tau_rms < 2.25 ms).
-            if est < NARROW_EST_SNR_FOR_G1_DB or rx_res.delay_spread_ms >= 2.25:
+            if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 2.25:
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
         return wide_reply, self.acm.recommend_gear_for_snr(
             est,
             evm,
-            delay_spread_ms=rx_res.delay_spread_ms,
-            doppler_coherence=rx_res.doppler_coherence,
+            delay_spread_ms=tau_ms,
+            doppler_coherence=dop_coh,
         )
 
     def _send_sack(
@@ -3173,14 +3175,13 @@ class OpenHFLinkEngine:
         force_robust: bool = False,
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
-        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide ACK arrives cleanly
-        # AND our own TX ACM toward this peer is at G2+ (#39: never transmit HARQ NACKs at G2, and require +12 dB
-        # before assuming reverse reciprocity when our own reverse SNR has not yet been confirmed >= +7 dB).
-        fast_snr_floor = 8.0 if (self.acm.snr_ewma_db is not None and self.acm.snr_ewma_db >= 7.0) else 12.0
+        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide ACK arrives at +8 dB+
+        # AND our own TX ACM toward this peer is at G2+ (#39: never transmit HARQ NACKs at G2, and step down
+        # immediately on peer NACK / duplicate-seq feedback over asymmetric HF paths).
         fast_ok = (
             bool(ok)
             and not force_robust
-            and rx_res.est_snr_db >= fast_snr_floor
+            and rx_res.est_snr_db >= 8.0
             and self.acm.max_idx >= 2
             and self.acm.current_idx >= 2
             and not (rx_res.header is not None and rx_res.header.narrow_mode)
@@ -3532,10 +3533,10 @@ class OpenHFLinkEngine:
                     evm_db=round(rx.evm_db, 2),
                     delay_spread_ms=round(rx.delay_spread_ms, 3),
                     coherence=round(rx.doppler_coherence, 3),
-                    **({"h_profile_db": rx.ch_h_profile_db} if rx.ch_h_profile_db else {}),
-                    doppler_hz=round(rx.est_doppler_hz, 2),
-                    blanked_frac=round(rx.blanked_fraction, 4),
-                    **({"noise_var": rx.est_noise_var} if rx.est_noise_var > 0.0 else {}),
+                    **({"h_profile_db": getattr(rx, "ch_h_profile_db", ())} if getattr(rx, "ch_h_profile_db", ()) else {}),
+                    doppler_hz=round(float(getattr(rx, "est_doppler_hz", 0.0)), 2),
+                    blanked_frac=round(float(getattr(rx, "blanked_fraction", 0.0)), 4),
+                    **({"noise_var": float(getattr(rx, "est_noise_var", 0.0))} if float(getattr(rx, "est_noise_var", 0.0)) > 0.0 else {}),
                     cfo_hz=round(rx.total_cfo_hz, 2),
                     carrier_hz=round(pkt.carrier_hz, 1),
                 )
@@ -3681,10 +3682,10 @@ class OpenHFLinkEngine:
                     evm_db=round(rx.evm_db, 2),
                     delay_spread_ms=round(rx.delay_spread_ms, 3),
                     coherence=round(rx.doppler_coherence, 3),
-                    **({"h_profile_db": rx.ch_h_profile_db} if rx.ch_h_profile_db else {}),
-                    doppler_hz=round(rx.est_doppler_hz, 2),
-                    blanked_frac=round(rx.blanked_fraction, 4),
-                    **({"noise_var": rx.est_noise_var} if rx.est_noise_var > 0.0 else {}),
+                    **({"h_profile_db": getattr(rx, "ch_h_profile_db", ())} if getattr(rx, "ch_h_profile_db", ()) else {}),
+                    doppler_hz=round(float(getattr(rx, "est_doppler_hz", 0.0)), 2),
+                    blanked_frac=round(float(getattr(rx, "blanked_fraction", 0.0)), 4),
+                    **({"noise_var": float(getattr(rx, "est_noise_var", 0.0))} if float(getattr(rx, "est_noise_var", 0.0)) > 0.0 else {}),
                     cfo_hz=round(rx.total_cfo_hz, 2),
                     sro_ppm=round(rx.sro_ppm, 1),
                     hum_hz=round(rx.hum_freq_hz, 2),

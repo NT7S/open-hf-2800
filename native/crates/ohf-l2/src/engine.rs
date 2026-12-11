@@ -4113,14 +4113,9 @@ impl EngineCore {
         let mut st = self.state.lock().unwrap();
         let use_narrow = reply_narrow.unwrap_or(st.narrow_only);
         let heard_narrow = rx_res.header.as_ref().is_some_and(|h| h.narrow_mode);
-        let fast_snr_floor = if st.acm.snr_ewma_db.is_some_and(|s| s >= 7.0) {
-            8.0
-        } else {
-            12.0
-        };
         let fast_ok = ok
             && !force_robust
-            && rx_res.est_snr_db >= fast_snr_floor
+            && rx_res.est_snr_db >= 8.0
             && st.acm.max_idx >= 2
             && st.acm.current_idx >= 2
             && !heard_narrow;

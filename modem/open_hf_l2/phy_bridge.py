@@ -441,7 +441,7 @@ class HARQPhyModem:
             tau_rms_ms, dop_coh = self.bench.measure_uw_channel_metrics(
                 hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, baud
             )
-            _, h_blocks_hdr, noise_var_hdr, _, _ = self.bench._estimate_uw_cirs(
+            _, h_blocks_hdr, noise_var_hdr, _, _, _, _ = self.bench._estimate_uw_cirs(
                 hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post
             )
             est_dop_hz = doppler_hz_from_coherence(dop_coh, float(n_block) / float(baud))
