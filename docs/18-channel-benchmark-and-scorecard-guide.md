@@ -150,7 +150,7 @@ What `ohf-scorecard` does automatically when handed `.zip` bundles:
 
 ### Step 3 — Grade a Single-Station Bundle (One-Ended Mode)
 
-If you only have **your own** `ohf-report-*.zip` (for example, your QSO partner wasn't logging or you only captured your receiving side), simply omit `--log-b`:
+If you only have **one** `ohf-report-*.zip` (for example, your QSO partner wasn't logging), omit `--log-b` and pass the bundle of the station that **received** the data. One-ended grading scores the data bursts that station decoded. The sending station's own log holds only its partner's SACKs, and `ohf-scorecard` refuses it with an error instead of scoring those SACKs as the transfer:
 
 ```bash
 ohf-scorecard score \

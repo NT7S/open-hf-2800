@@ -5,7 +5,7 @@
 //! omniscient oracle with zero ACM lag, zero gear hunting, and zero lost SACKs.
 
 use ohf_l2::{
-    gear_profile, GearProfile, DGRAM_HDR_BYTES, GEAR_LADDER, L2_HDR_BYTES, NARROW_GEAR_LADDER,
+    gear_profile, GearProfile, GEAR_LADDER, L2_HDR_BYTES, NARROW_GEAR_LADDER,
     SACK_BIN_BYTES, SUBFRAME_HDR_BYTES,
 };
 use ohf_phy::tables::RRC_SPAN_SYM;
@@ -39,9 +39,10 @@ pub fn data_burst_wire_and_app_bytes(gp: &GearProfile) -> (usize, usize) {
     (wire_bytes, app_bytes)
 }
 
-/// Wire bytes of a standard compact binary `SACK` frame.
+/// Wire bytes of a standard compact binary `SACK` frame (L2 Wire v2: 24 B header + 8 B body
+/// = 32 B, exactly one G2/N1 codeword).
 pub fn sack_wire_bytes() -> usize {
-    L2_HDR_BYTES + SACK_BIN_BYTES + DGRAM_HDR_BYTES.min(4)
+    L2_HDR_BYTES + SACK_BIN_BYTES
 }
 
 /// Effective channel SINR (dB) seen by the equalizer after accounting for:
@@ -202,4 +203,44 @@ pub fn evaluate_genie_ceilings(
 /// Helper to return nominal PHY burst rate (bps) of any gear.
 pub fn gear_phy_bps(gear: GearId) -> f64 {
     gear_profile(gear).net_bps as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciborium::Value as CborValue;
+    use ohf_l2::cbor::cbor_kv;
+    use ohf_l2::{pack_l2_frame, CallsignAddress, FrameType, L2Frame};
+
+    #[test]
+    fn sack_wire_bytes_matches_real_compact_sack() {
+        let mut f = L2Frame::new(
+            FrameType::Sack,
+            CallsignAddress::parse("W7AW").unwrap(),
+            CallsignAddress::parse("NT7S").unwrap(),
+        );
+        f.seq = 5;
+        f.session_id = 0x1A2B;
+        f.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(42.into())),
+            cbor_kv("ack_bitmap", CborValue::Integer(0x000F.into())),
+            cbor_kv("sub_count", CborValue::Integer(4.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("snr", CborValue::Float(23.5)),
+            cbor_kv("evm", CborValue::Float(-22.0)),
+            cbor_kv("rec_gear", CborValue::Text("G6".to_owned())),
+        ];
+        let wire = pack_l2_frame(&f).unwrap();
+        assert_eq!(sack_wire_bytes(), wire.len());
+        assert_eq!(sack_wire_bytes(), 32);
+
+        // The reverse-SACK airtime the genie charges must equal a real 32 B SACK burst.
+        let m = HarqPhyModem::default();
+        for g in [GearId::G1, GearId::G2, GearId::N1] {
+            let tx = m.encode_harq_burst_default(&wire, g, "W7AW", 1, 0).unwrap();
+            let est = exact_burst_duration_sec(g, sack_wire_bytes(), 0);
+            assert!((est - tx.duration_sec).abs() < 1e-9, "{}: {est} vs {}", g.as_str(), tx.duration_sec);
+        }
+    }
 }

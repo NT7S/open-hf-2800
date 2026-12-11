@@ -149,6 +149,7 @@ fn propagation_itu_p372_maidenhead_geomagnetic_and_swpc_parser() {
         rx_ant_gain_dbi: 2.0,
         rx_noise_env: NoiseEnvironment::Rural,
         utc_hour: 19.0,
+        utc_year_month: None,
         space_weather: SpaceWeatherSnapshot {
             sfi: 150.0,
             ssn: 105.0,
@@ -170,6 +171,7 @@ fn propagation_itu_p372_maidenhead_geomagnetic_and_swpc_parser() {
         rx_ant_gain_dbi: 3.0,
         rx_noise_env: NoiseEnvironment::Rural,
         utc_hour: 22.0,
+        utc_year_month: None,
         space_weather: SpaceWeatherSnapshot {
             sfi: 150.0,
             ssn: 105.0,

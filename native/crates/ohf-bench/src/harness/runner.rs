@@ -65,6 +65,42 @@ pub struct DecodedBurstRec {
     pub est_doppler_hz: f64,
 }
 
+/// Turn one `on_burst_telemetry` callback into a decoded-burst record.
+///
+/// The engine also fires this callback for `HDR_ONLY` bursts (header decoded, payload CRC
+/// failed), so a header alone is not a decode: only bursts whose payload passed CRC count
+/// towards `rx_ok_*`, the RV/gear histograms and the HARQ retry-airtime estimate.
+pub(crate) fn decoded_burst_rec(
+    rx: &HarqRxResult,
+    spot: &serde_json::Value,
+    t_sec: f64,
+) -> Option<DecodedBurstRec> {
+    if !rx.payload_ok {
+        return None;
+    }
+    let hdr = rx.header.as_ref()?;
+    let ftype = spot
+        .get("ftype")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    if ftype == "HDR_ONLY" {
+        return None;
+    }
+    Some(DecodedBurstRec {
+        t_sec,
+        ftype,
+        gear: hdr.gear_id,
+        rv: rx.rv,
+        harq_rvs: rx.harq_rv_count,
+        est_snr_db: rx.est_snr_db,
+        evm_db: rx.evm_db,
+        delay_spread_ms: rx.delay_spread_ms,
+        doppler_coherence: rx.doppler_coherence,
+        est_doppler_hz: rx.est_doppler_hz,
+    })
+}
+
 /// Complete output of a simulated two-station QSO run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QsoRunResult {
@@ -187,24 +223,8 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
                 }
             })),
             on_burst_telemetry: Some(Arc::new(move |rx: HarqRxResult, spot| {
-                if let Some(hdr) = rx.header {
-                    let ftype = spot
-                        .get("ftype")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    b_dec.lock().unwrap().push(DecodedBurstRec {
-                        t_sec: clk_b.elapsed_sec(),
-                        ftype,
-                        gear: hdr.gear_id,
-                        rv: rx.rv,
-                        harq_rvs: rx.harq_rv_count,
-                        est_snr_db: rx.est_snr_db,
-                        evm_db: rx.evm_db,
-                        delay_spread_ms: rx.delay_spread_ms,
-                        doppler_coherence: rx.doppler_coherence,
-                        est_doppler_hz: rx.est_doppler_hz,
-                    });
+                if let Some(rec) = decoded_burst_rec(&rx, &spot, clk_b.elapsed_sec()) {
+                    b_dec.lock().unwrap().push(rec);
                 }
             })),
             ..Default::default()
@@ -216,24 +236,8 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         let clk_a = Arc::clone(&clock);
         eng_a.set_callbacks(EngineCallbacks {
             on_burst_telemetry: Some(Arc::new(move |rx: HarqRxResult, spot| {
-                if let Some(hdr) = rx.header {
-                    let ftype = spot
-                        .get("ftype")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    a_dec.lock().unwrap().push(DecodedBurstRec {
-                        t_sec: clk_a.elapsed_sec(),
-                        ftype,
-                        gear: hdr.gear_id,
-                        rv: rx.rv,
-                        harq_rvs: rx.harq_rv_count,
-                        est_snr_db: rx.est_snr_db,
-                        evm_db: rx.evm_db,
-                        delay_spread_ms: rx.delay_spread_ms,
-                        doppler_coherence: rx.doppler_coherence,
-                        est_doppler_hz: rx.est_doppler_hz,
-                    });
+                if let Some(rec) = decoded_burst_rec(&rx, &spot, clk_a.elapsed_sec()) {
+                    a_dec.lock().unwrap().push(rec);
                 }
             })),
             ..Default::default()
@@ -584,5 +588,43 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         scorecard,
         burst_truths: truths,
         rx_bursts_b: b_dec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_phy::HarqPhyModem;
+    use serde_json::json;
+
+    fn decoded_g2_burst() -> HarqRxResult {
+        let mut m = HarqPhyModem::default();
+        let tx = m
+            .encode_harq_burst_default(&[0x5Au8; 200], GearId::G2, "NT7S", 7, 0)
+            .unwrap();
+        let mut bb = vec![num_complex::Complex64::new(0.0, 0.0); 2400];
+        bb.extend_from_slice(&tx.baseband_iq);
+        bb.extend(std::iter::repeat_n(num_complex::Complex64::new(0.0, 0.0), 2400));
+        let rx = m.decode_harq_baseband(&bb, DecodeMode::Wide, 250.0, None, 3, 1500.0);
+        assert!(rx.header_ok && rx.payload_ok, "clean G2 burst must decode");
+        rx
+    }
+
+    #[test]
+    fn hdr_only_bursts_are_not_counted_as_decodes() {
+        let ok = decoded_g2_burst();
+        let rec = decoded_burst_rec(&ok, &json!({"ftype": "DATA_BURST"}), 1.0).unwrap();
+        assert_eq!(rec.gear, GearId::G2);
+        assert_eq!(rec.ftype, "DATA_BURST");
+
+        // Header decoded, payload CRC failed: the engine reports this as HDR_ONLY.
+        let mut hdr_only = ok.clone();
+        hdr_only.payload_ok = false;
+        assert!(decoded_burst_rec(&hdr_only, &json!({"ftype": "HDR_ONLY"}), 1.0).is_none());
+        assert!(decoded_burst_rec(&hdr_only, &json!({}), 1.0).is_none());
+
+        let mut no_hdr = ok;
+        no_hdr.header = None;
+        assert!(decoded_burst_rec(&no_hdr, &json!({"ftype": "DATA_BURST"}), 1.0).is_none());
     }
 }

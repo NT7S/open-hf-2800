@@ -112,13 +112,13 @@ fn on_air_jsonl_scorecard_and_digital_twin_work_end_to_end() {
         source: "test".to_owned(),
     };
 
-    let rep = grade_on_air_qso("test_on_air", &la, Some(&lb), Some(&meta), Some(&sw), false);
+    let rep = grade_on_air_qso("test_on_air", &la, Some(&lb), Some(&meta), Some(&sw), false).unwrap();
     assert!(rep.scorecard.actual_goodput_bps > 2500.0);
     assert!(rep.scorecard.shannon_rx_bps > rep.scorecard.genie_l2_bps);
     assert!(rep.propagation.is_some());
     assert!(rep.snr_vs_prop_median_db.is_some());
 
-    let twin = run_digital_twin("test_on_air", &la, Some(&lb), Some(&meta), 4242);
+    let twin = run_digital_twin("test_on_air", &la, Some(&lb), Some(&meta), 4242).unwrap();
     assert!(twin.digital_twin.completed && twin.digital_twin.sha256_ok);
     assert!(twin.on_air_to_twin_ratio > 0.3 && twin.on_air_to_twin_ratio < 3.0);
     assert!(!twin.diagnosis.is_empty());
@@ -329,7 +329,47 @@ fn scorecard_loads_and_grades_ohf_report_zip_bundles_directly() {
         .expect("auto-synthesized QsoMetadata from report.json grids");
     assert!((auto_meta.freq_mhz - 14.105).abs() < 1e-4);
 
-    let rep = grade_on_air_qso("zip_qso", &la, Some(&lb), Some(&auto_meta), None, false);
+    let rep = grade_on_air_qso("zip_qso", &la, Some(&lb), Some(&auto_meta), None, false).unwrap();
     assert!(rep.scorecard.actual_goodput_bps > 1500.0);
     assert!(rep.propagation.is_some(), "expected auto propagation envelope from zip grids");
+}
+
+#[test]
+fn single_log_grading_refuses_sender_log_and_grades_receiver_log() {
+    // Sender's own log: its RX events are only the peer's SACKs.
+    let sender = r#"
+{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-10T18:00:02.000Z","kind":"tx","ftype":"DATA_BURST","seq":10,"gear":"G4","rv":0,"wire_bytes":3240,"dur_sec":5.0}
+{"ts_utc":"2026-12-10T18:00:07.600Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"SACK","src":"W7AW","dst":"NT7S","gear":"G2","seq":500,"rv":0,"harq_rvs":1,"payload_bytes":32,"snr_db":14.0,"evm_db":-20.0,"delay_spread_ms":0.5,"coherence":0.99}
+{"ts_utc":"2026-12-10T18:00:08.000Z","kind":"tx","ftype":"DATA_BURST","seq":11,"gear":"G4","rv":0,"wire_bytes":3240,"dur_sec":5.0}
+{"ts_utc":"2026-12-10T18:00:13.100Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":false,"src":"W7AW","gear":"G2","seq":501,"rv":0,"snr_db":3.0,"evm_db":-8.0,"delay_spread_ms":0.5,"coherence":0.99}
+{"ts_utc":"2026-12-10T18:00:13.600Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"SACK","src":"W7AW","dst":"NT7S","gear":"G2","seq":502,"rv":0,"harq_rvs":1,"payload_bytes":32,"snr_db":14.0,"evm_db":-20.0,"delay_spread_ms":0.5,"coherence":0.99}
+"#;
+    let la = parse_session_jsonl_str(sender).unwrap();
+    let err = grade_on_air_qso("sender_only", &la, None, None, None, false).unwrap_err();
+    assert!(err.contains("sending station"), "{err}");
+    assert!(run_digital_twin("sender_only", &la, None, None, 1).is_err());
+
+    // Receiver's own log on its own grades the forward data bursts it decoded.
+    let receiver = r#"
+{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"W7AW","narrow_only":false}
+{"ts_utc":"2026-12-10T18:00:07.000Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G4","seq":10,"rv":0,"harq_rvs":1,"payload_bytes":3240,"snr_db":16.0,"evm_db":-23.0,"delay_spread_ms":0.5,"coherence":0.99}
+{"ts_utc":"2026-12-10T18:00:07.300Z","kind":"tx","ftype":"SACK","seq":500,"gear":"G2","rv":0,"wire_bytes":32,"dur_sec":0.61}
+{"ts_utc":"2026-12-10T18:00:13.000Z","kind":"rx","detected":true,"hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G4","seq":11,"rv":0,"harq_rvs":1,"payload_bytes":3240,"snr_db":16.0,"evm_db":-23.0,"delay_spread_ms":0.5,"coherence":0.99}
+"#;
+    let lb = parse_session_jsonl_str(receiver).unwrap();
+    let rep = grade_on_air_qso("receiver_only", &lb, None, None, None, false).unwrap();
+    assert_eq!(rep.scorecard.rx_ok_fwd, 2);
+    assert_eq!(rep.scorecard.gear_hist.get("G4"), Some(&2));
+    assert!(!rep.scorecard.gear_hist.contains_key("G2"), "SACKs must not be graded as data");
+
+    // Swapped two-log order (receiver as A, sender as B) is refused too.
+    assert!(grade_on_air_qso("swapped", &lb, Some(&la), None, None, false).is_err());
+
+    // A log with no received data bursts at all is refused rather than scored as zero.
+    let idle = parse_session_jsonl_str(
+        r#"{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"W7AW"}"#,
+    )
+    .unwrap();
+    assert!(grade_on_air_qso("idle", &idle, None, None, None, false).is_err());
 }

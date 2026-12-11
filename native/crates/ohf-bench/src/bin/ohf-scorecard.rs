@@ -242,7 +242,11 @@ fn main() {
                 })
             });
 
-            let report = grade_on_air_qso(&name, &la, lb.as_ref(), m.as_ref(), sw.as_ref(), voacap);
+            let report = grade_on_air_qso(&name, &la, lb.as_ref(), m.as_ref(), sw.as_ref(), voacap)
+                .unwrap_or_else(|e| {
+                    eprintln!("Cannot grade QSO: {e}");
+                    std::process::exit(2);
+                });
             println!("{}", format_terminal_table(std::slice::from_ref(&report.scorecard)));
             if let Some(prop) = &report.propagation {
                 println!(
@@ -304,7 +308,10 @@ fn main() {
                 })),
                 None => synthesize_metadata_from_hints(&la, ha.as_ref(), lb.as_ref(), hb.as_ref()),
             };
-            let cmp = run_digital_twin(&name, &la, lb.as_ref(), m.as_ref(), seed);
+            let cmp = run_digital_twin(&name, &la, lb.as_ref(), m.as_ref(), seed).unwrap_or_else(|e| {
+                eprintln!("Cannot fit Digital Twin: {e}");
+                std::process::exit(2);
+            });
             let cards = [cmp.on_air.clone(), cmp.digital_twin.clone()];
             println!("{}", format_terminal_table(&cards));
             println!("Digital Twin Diagnosis: {}", cmp.diagnosis);

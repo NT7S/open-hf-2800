@@ -96,6 +96,10 @@ pub struct PropagationQuery {
     pub rx_noise_env: NoiseEnvironment,
     /// UTC hour `[0..24)` for day/night D-layer & atmospheric noise approximation.
     pub utc_hour: f64,
+    /// UTC `(year, month)` of the QSO; selects the VOACAP monthly median (defaults to the
+    /// current month when unknown).
+    #[serde(default)]
+    pub utc_year_month: Option<(i32, u32)>,
     pub space_weather: SpaceWeatherSnapshot,
 }
 

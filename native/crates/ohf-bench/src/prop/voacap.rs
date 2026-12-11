@@ -7,6 +7,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chrono::{Datelike, Utc};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,28 +25,25 @@ pub struct VoacapClimatology {
     pub note: String,
 }
 
-/// Attempt to invoke an external user-installed `voacapl` binary for a monthly-median cross-check.
-/// Returns `Err(reason)` gracefully if `voacapl` or `~/itshfbc` is unavailable.
-pub fn run_optional_voacapl(q: &PropagationQuery) -> Result<VoacapClimatology, String> {
-    let itshfbc = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("itshfbc"))
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| "voacapl data directory ~/itshfbc not found".to_owned())?;
-
-    let (lat1, lon1) = parse_maidenhead(&q.grid_tx).ok_or("invalid TX Maidenhead grid")?;
-    let (lat2, lon2) = parse_maidenhead(&q.grid_rx).ok_or("invalid RX Maidenhead grid")?;
-
-    let run_dir = std::env::temp_dir().join(format!("ohf_voacap_{}", std::process::id()));
-    let _ = fs::create_dir_all(&run_dir);
-    let in_path = run_dir.join("ohf.dat");
-    let out_path = run_dir.join("ohf.out");
-
+/// Build the VOACAP Method 30 input deck for `q`. Returns `(deck, voacap_hour, ssn_used)`.
+fn build_voacap_deck(
+    q: &PropagationQuery,
+    (lat1, lon1): (f64, f64),
+    (lat2, lon2): (f64, f64),
+) -> (String, u32, f64) {
     let ns1 = if lat1 >= 0.0 { 'N' } else { 'S' };
     let ew1 = if lon1 >= 0.0 { 'E' } else { 'W' };
     let ns2 = if lat2 >= 0.0 { 'N' } else { 'S' };
     let ew2 = if lon2 >= 0.0 { 'E' } else { 'W' };
     let kw = (q.tx_power_w / 1000.0).clamp(0.001, 10.0);
-    let utc_h = (q.utc_hour.round() as u32).clamp(1, 24);
+    // VOACAP hours run 1..=24, with 24 = midnight UTC.
+    let h = (q.utc_hour.round() as i64).rem_euclid(24) as u32;
+    let utc_h = if h == 0 { 24 } else { h };
+    let (year, month) = q.utc_year_month.unwrap_or_else(|| {
+        let now = Utc::now();
+        (now.year(), now.month())
+    });
+    let month = month.clamp(1, 12);
     let ssn = q.space_weather.ssn.clamp(1.0, 250.0);
 
     // Standard VOACAP 80-column Method 30 deck
@@ -51,7 +51,7 @@ pub fn run_optional_voacapl(q: &PropagationQuery) -> Result<VoacapClimatology, S
         "LINEMAX      55       number of lines-per-page\n\
 COEFFS    CCIR\n\
 TIME          {utc_h:2}   {utc_h:2}    1    1\n\
-MONTH      2026 6.00\n\
+MONTH     {year:5}{month_f:5.2}\n\
 SUNSPOT   {ssn:5.1}\n\
 LABEL     TX                  RX\n\
 CIRCUIT   {a1:5.2}{ns1}   {o1:6.2}{ew1}    {a2:5.2}{ns2}   {o2:6.2}{ew2}  S     0\n\
@@ -67,8 +67,34 @@ QUIT\n",
         o1 = lon1.abs(),
         a2 = lat2.abs(),
         o2 = lon2.abs(),
-        f = q.freq_mhz.clamp(2.0, 30.0)
+        f = q.freq_mhz.clamp(2.0, 30.0),
+        month_f = f64::from(month)
     );
+    (deck, utc_h, ssn)
+}
+
+/// Attempt to invoke an external user-installed `voacapl` binary for a monthly-median cross-check.
+/// Returns `Err(reason)` gracefully if `voacapl` or `~/itshfbc` is unavailable.
+pub fn run_optional_voacapl(q: &PropagationQuery) -> Result<VoacapClimatology, String> {
+    let itshfbc = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("itshfbc"))
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| "voacapl data directory ~/itshfbc not found".to_owned())?;
+
+    let (lat1, lon1) = parse_maidenhead(&q.grid_tx).ok_or("invalid TX Maidenhead grid")?;
+    let (lat2, lon2) = parse_maidenhead(&q.grid_rx).ok_or("invalid RX Maidenhead grid")?;
+
+    static RUN_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let run_dir = std::env::temp_dir().join(format!(
+        "ohf_voacap_{}_{}",
+        std::process::id(),
+        RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::create_dir_all(&run_dir);
+    let in_path = run_dir.join("ohf.dat");
+    let out_path = run_dir.join("ohf.out");
+
+    let (deck, utc_h, ssn) = build_voacap_deck(q, (lat1, lon1), (lat2, lon2));
     fs::write(&in_path, deck).map_err(|e| format!("write voacap deck: {e}"))?;
 
     let status = Command::new("voacapl")
@@ -115,4 +141,47 @@ QUIT\n",
         reliability_pct: rel_pct.unwrap_or(0.0),
         note: "VOACAP Method 30 monthly-median climatology (does not model daily Kp/storms)".to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prop::itu_p372::NoiseEnvironment;
+    use crate::prop::swpc::SpaceWeatherSnapshot;
+
+    fn query(utc_hour: f64, ym: Option<(i32, u32)>) -> PropagationQuery {
+        PropagationQuery {
+            grid_tx: "CN85".to_owned(),
+            grid_rx: "CN87".to_owned(),
+            freq_mhz: 14.105,
+            tx_power_w: 100.0,
+            tx_ant_gain_dbi: 2.0,
+            rx_ant_gain_dbi: 2.0,
+            rx_noise_env: NoiseEnvironment::Rural,
+            utc_hour,
+            utc_year_month: ym,
+            space_weather: SpaceWeatherSnapshot::default(),
+        }
+    }
+
+    fn deck_line(deck: &str, card: &str) -> String {
+        deck.lines().find(|l| l.starts_with(card)).unwrap().to_owned()
+    }
+
+    #[test]
+    fn voacap_deck_uses_qso_month_and_midnight_hour() {
+        let p = ((45.5, -122.0), (47.5, -122.0));
+        let (deck, h, _) = build_voacap_deck(&query(18.0, Some((2026, 12))), p.0, p.1);
+        assert_eq!(deck_line(&deck, "MONTH"), "MONTH      202612.00");
+        assert_eq!(h, 18);
+        let (deck, _, _) = build_voacap_deck(&query(18.0, Some((2027, 3))), p.0, p.1);
+        assert_eq!(deck_line(&deck, "MONTH"), "MONTH      2027 3.00");
+
+        // 00 UTC is VOACAP hour 24, not 1.
+        let (deck, h, _) = build_voacap_deck(&query(0.2, Some((2026, 12))), p.0, p.1);
+        assert_eq!(h, 24);
+        assert_eq!(deck_line(&deck, "TIME"), "TIME          24   24    1    1");
+        let (_, h, _) = build_voacap_deck(&query(23.7, Some((2026, 12))), p.0, p.1);
+        assert_eq!(h, 24);
+    }
 }

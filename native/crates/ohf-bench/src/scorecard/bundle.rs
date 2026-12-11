@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, Utc};
 use ohf_phy::doppler_hz_from_coherence;
 use ohf_proto::GearId;
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,8 @@ pub struct ParsedSessionLog {
     pub rx_events: Vec<ParsedRxEvent>,
     pub cw_id_sec: f64,
     pub start_utc_hour: Option<f64>,
+    /// UTC `(year, month)` of the first timestamped event (selects the VOACAP month).
+    pub start_utc_year_month: Option<(i32, u32)>,
 }
 
 /// Optional station/rig hints automatically extracted from `report.json` inside an `ohf-report-*.zip` bundle.
@@ -113,11 +115,13 @@ pub struct OnAirGradeReport {
     pub snr_vs_prop_median_db: Option<f64>,
 }
 
-fn parse_ts_unix_sec(ts_str: &str) -> Option<(f64, f64)> {
+/// Parse an RFC 3339 timestamp into `(unix_sec, utc_hour, (utc_year, utc_month))`.
+fn parse_ts_unix_sec(ts_str: &str) -> Option<(f64, f64, (i32, u32))> {
     let dt = DateTime::parse_from_rfc3339(ts_str).ok()?;
     let sec = dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64) * 1e-9;
     let utc_hour = ((dt.timestamp().rem_euclid(86_400)) as f64) / 3600.0;
-    Some((sec, utc_hour))
+    let utc = dt.with_timezone(&Utc);
+    Some((sec, utc_hour, (utc.year(), utc.month())))
 }
 
 fn parse_gear_str(s: &str) -> Option<GearId> {
@@ -137,12 +141,39 @@ fn parse_gear_str(s: &str) -> Option<GearId> {
     }
 }
 
+/// Largest decompressed session log read from an `ohf-report-*.zip` bundle.
+pub const MAX_BUNDLE_JSONL_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest decompressed `report.json` read from an `ohf-report-*.zip` bundle.
+const MAX_BUNDLE_REPORT_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read at most `cap` decompressed bytes of UTF-8 text, failing (instead of allocating without
+/// bound) when the entry is larger. Bundles are operator-supplied files, so a zip entry's
+/// declared size cannot be trusted.
+fn read_text_capped<R: Read>(r: R, cap: u64, what: &str) -> Result<String, String> {
+    let mut buf = Vec::new();
+    r.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {what}: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(format!("{what} exceeds the {cap}-byte limit for bundle entries"));
+    }
+    String::from_utf8(buf).map_err(|e| format!("read {what}: {e}"))
+}
+
 /// Load either a raw `ohf_session_*.jsonl` file or an `ohf-report-*.zip` diagnostics bundle.
 ///
 /// When given a `.zip` bundle exported by `ohf-app`, extracts the newest `logs/*.jsonl` (or any
-/// `*.jsonl`) session log and parses `report.json` for station/grid hints.
+/// `*.jsonl`) session log and parses `report.json` for station/grid hints. Decompressed entries
+/// are capped ([`MAX_BUNDLE_JSONL_BYTES`]) so a malformed or hostile bundle cannot exhaust memory.
 pub fn load_session_input(
     path: &Path,
+) -> Result<(ParsedSessionLog, Option<BundleReportHints>), String> {
+    load_session_input_capped(path, MAX_BUNDLE_JSONL_BYTES)
+}
+
+fn load_session_input_capped(
+    path: &Path,
+    max_jsonl_bytes: u64,
 ) -> Result<(ParsedSessionLog, Option<BundleReportHints>), String> {
     let is_zip = path
         .extension()
@@ -184,24 +215,24 @@ pub fn load_session_input(
     });
     let chosen_name = jsonl_names[0].clone();
 
-    let mut jsonl_txt = String::new();
-    {
-        let mut entry = archive
+    let jsonl_txt = {
+        let entry = archive
             .by_name(&chosen_name)
             .map_err(|e| format!("extract {chosen_name} from {}: {e}", path.display()))?;
-        entry
-            .read_to_string(&mut jsonl_txt)
-            .map_err(|e| format!("read {chosen_name} from {}: {e}", path.display()))?;
-    }
+        read_text_capped(
+            entry,
+            max_jsonl_bytes,
+            &format!("{chosen_name} from {}", path.display()),
+        )?
+    };
 
     let mut hints = BundleReportHints {
         source_entry: chosen_name,
         ..Default::default()
     };
     if has_report_json {
-        let mut rtxt = String::new();
-        if let Ok(mut rentry) = archive.by_name("report.json") {
-            if rentry.read_to_string(&mut rtxt).is_ok() {
+        if let Ok(rentry) = archive.by_name("report.json") {
+            if let Ok(rtxt) = read_text_capped(rentry, MAX_BUNDLE_REPORT_JSON_BYTES, "report.json") {
                 if let Ok(v) = serde_json::from_str::<Value>(&rtxt) {
                     hints.rig_model = v
                         .get("rig_model")
@@ -288,6 +319,7 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
     let mut rx_events = Vec::new();
     let mut cw_id_sec = 0.0f64;
     let mut start_utc_hour = None;
+    let mut start_utc_year_month = None;
     let mut t0_unix: Option<f64> = None;
 
     for line in txt.lines() {
@@ -307,9 +339,10 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
             .and_then(Value::as_str)
             .and_then(parse_ts_unix_sec);
         let ts_sec = match ts_pair {
-            Some((u, hr)) => {
+            Some((u, hr, ym)) => {
                 if start_utc_hour.is_none() {
                     start_utc_hour = Some(hr);
+                    start_utc_year_month = Some(ym);
                 }
                 let base = *t0_unix.get_or_insert(u);
                 (u - base).max(0.0)
@@ -439,12 +472,23 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
         rx_events,
         cw_id_sec,
         start_utc_hour,
+        start_utc_year_month,
     })
+}
+
+/// Frame types that carry forward (graded) data: file/stream bursts and unaddressed sounding
+/// datagrams. Control frames (`SACK`, `CONNECT`, `CONN_ACK`, ...) are never graded as data.
+fn is_data_bearing_ftype(ftype: &str) -> bool {
+    matches!(ftype, "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL" | "DGRAM")
 }
 
 /// Grade a real on-air QSO from sender log A (`log_a`) and optional receiver log B (`log_b`).
 ///
-/// If only one log is provided (`log_b = None`), grades strictly from the RX bursts observed in `log_a`.
+/// If only one log is provided (`log_b = None`), it must be the *receiving* station's log: the
+/// grade comes strictly from the data bursts it received. A sending station's own log only
+/// holds the peer's `SACK`/control frames, so grading it would score the reverse control
+/// channel as if it were the forward transfer; that (and a log with no received data bursts at
+/// all) is refused with an `Err` explaining which log to pass.
 pub fn grade_on_air_qso(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -452,27 +496,38 @@ pub fn grade_on_air_qso(
     meta: Option<&QsoMetadata>,
     space_weather: Option<&SpaceWeatherSnapshot>,
     enable_voacap: bool,
-) -> OnAirGradeReport {
+) -> Result<OnAirGradeReport, String> {
     let rx_log = log_b.unwrap_or(log_a);
     let tx_log = log_a;
 
-    // Identify data-bearing RX events on receiver
-    let data_rx: Vec<&ParsedRxEvent> = rx_log
+    // Identify data-bearing RX events on the receiver. Header-only bursts (payload CRC failed)
+    // have no frame type and count as failed data bursts.
+    let rx_cs = if rx_log.callsign.is_empty() { "this station" } else { rx_log.callsign.as_str() };
+    let data_decoded = rx_log
         .rx_events
         .iter()
-        .filter(|r| {
-            r.hdr_ok
-                && (matches!(
-                    r.ftype.as_str(),
-                    "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL"
-                ) || !r.pay_ok)
-        })
+        .any(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype));
+    let sacks_decoded = rx_log
+        .rx_events
+        .iter()
+        .any(|r| r.pay_ok && r.ftype == "SACK");
+    if !data_decoded && sacks_decoded {
+        return Err(format!(
+            "the receiving-side log ({rx_cs}) holds only SACK/control frames and no received data \
+             bursts: it is the sending station's log. Pass the receiving station's log or \
+             ohf-report bundle (as --log-b, or as --log-a when grading one log)"
+        ));
+    }
+    let eval_rx: Vec<&ParsedRxEvent> = rx_log
+        .rx_events
+        .iter()
+        .filter(|r| r.hdr_ok && (is_data_bearing_ftype(&r.ftype) || !r.pay_ok))
         .collect();
-    let eval_rx: Vec<&ParsedRxEvent> = if data_rx.is_empty() {
-        rx_log.rx_events.iter().filter(|r| r.hdr_ok).collect()
-    } else {
-        data_rx
-    };
+    if eval_rx.is_empty() {
+        return Err(format!(
+            "the receiving-side log ({rx_cs}) has no received data bursts to grade"
+        ));
+    }
 
     let narrow_only = rx_log.narrow_only
         || (!eval_rx.is_empty()
@@ -637,6 +692,7 @@ pub fn grade_on_air_qso(
             rx_ant_gain_dbi: m.ant_gain_b_dbi,
             rx_noise_env: NoiseEnvironment::from_str_loose(&m.rx_noise_env),
             utc_hour: m.utc_hour.or(rx_log.start_utc_hour).unwrap_or(18.0),
+            utc_year_month: rx_log.start_utc_year_month.or(tx_log.start_utc_year_month),
             space_weather: sw,
         };
         let env = predict_propagation_envelope(&q);
@@ -651,10 +707,40 @@ pub fn grade_on_air_qso(
         (None, None, None)
     };
 
-    OnAirGradeReport {
+    Ok(OnAirGradeReport {
         scorecard,
         propagation,
         voacap,
         snr_vs_prop_median_db,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    #[test]
+    fn oversized_bundle_session_log_is_refused_not_read_whole() {
+        let line = r#"{"ts_utc":"2026-12-10T18:00:00.000Z","kind":"startup","callsign":"NT7S"}"#;
+        // Highly compressible (zip-bomb-like) entry: ~1.4 MB decompressed, a few KB on disk.
+        let body = format!("{line}\n").repeat(20_000);
+        let p = std::env::temp_dir().join(format!("ohf_zip_cap_test_{}.zip", std::process::id()));
+        {
+            let mut zw = ZipWriter::new(File::create(&p).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("logs/ohf_session_20261210_180000Z.jsonl", opts).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(fs::metadata(&p).unwrap().len() < 64 * 1024);
+
+        let err = load_session_input_capped(&p, 64 * 1024).unwrap_err();
+        let ok = load_session_input_capped(&p, body.len() as u64);
+        let _ = fs::remove_file(&p);
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(ok.unwrap().0.callsign, "NT7S");
     }
 }

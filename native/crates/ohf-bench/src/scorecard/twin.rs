@@ -25,8 +25,8 @@ pub fn run_digital_twin(
     log_b: Option<&ParsedSessionLog>,
     meta: Option<&QsoMetadata>,
     seed: u64,
-) -> DigitalTwinComparison {
-    let on_air_rep = grade_on_air_qso(name, log_a, log_b, meta, None, false);
+) -> Result<DigitalTwinComparison, String> {
+    let on_air_rep = grade_on_air_qso(name, log_a, log_b, meta, None, false)?;
     let on_air = on_air_rep.scorecard;
     let rx_log = log_b.unwrap_or(log_a);
 
@@ -156,10 +156,10 @@ pub fn run_digital_twin(
         )
     };
 
-    DigitalTwinComparison {
+    Ok(DigitalTwinComparison {
         on_air,
         digital_twin: twin,
         on_air_to_twin_ratio: ratio,
         diagnosis,
-    }
+    })
 }

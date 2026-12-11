@@ -123,7 +123,7 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
 
 Reviewed `e05c51f..f11e0e0` (Claude, 2026-12-11): the `ohf-bench` virtual-time harness and scorecard, the `Clock`/`MonoTime` abstraction, ACM changes (hysteresis hold, survival-floor escape, fast QSB EWMA, multipath EVM margin, Doppler cap), robust SACK retry on peer NACK and duplicate DATA, the `G0` hold on narrow delay spread, the CW/carrier notcher, channel telemetry fields, the field-trial capture helper, `preview-*` release tags, and the test-port fix.
 
-**Verified correct:** ACM and engine logic match between Rust and Python line for line; the SACK retry fires at most once per SACK (`retried`); intermediate HARQ NACKs now hold the gear (`rv_used=1`). The `G0` hold on narrow `tau_rms >= 2.25 ms` does not false-trigger: on narrow bursts from 0 to 30 dB, clean channels read 0 ms and a strong 2 ms echo reads about 1.1 ms. The `preview-*` workflow version checks match across jobs, and the updater skips preview tags. The `ohf-bench` simulator internals were not reviewed in depth (test tooling, never ships in the modem).
+**Verified correct:** ACM and engine logic match between Rust and Python line for line; the SACK retry fires at most once per SACK (`retried`); intermediate HARQ NACKs now hold the gear (`rv_used=1`). The `G0` hold on narrow `tau_rms >= 2.25 ms` does not false-trigger: on narrow bursts from 0 to 30 dB, clean channels read 0 ms and a strong 2 ms echo reads about 1.1 ms. The `preview-*` workflow version checks match across jobs, and the updater skips preview tags. The `ohf-bench` crate was then reviewed separately (next section).
 
 **Fixed (with tests):**
 1. **The CW notcher broke low-entropy payloads at G3 and above (important).** There is no TX scrambler, so long runs of identical payload bytes put a spectral line in the symbol stream; `suppress_narrowband_qrm` took it for CW and notched the wanted signal. All-`0x00`/`0xFF` payloads, or 600 bytes with the first half zero, failed at G3–G7 even noiseless, while G2 and random data were unaffected; the threshold for a 600-byte G7 burst was 30–40% fixed bytes. Every RV failed the same way (LDPC parity of zero data is zero), so only an ACM drop to G2 recovered; a datagram without an ACK request was lost silently. Stream data is usually compressed first, but datagrams and `compressible=False` streams go on air raw. Fix (Rust `decode_harq_baseband`, Python `HARQPhyModem.decode_harq_baseband`): when the notcher fired, also prepare the un-notched stream. The fast path tries notched then un-notched; the soft-combining path combines each candidate into a copy of the HARQ entry, keeps the first that passes CRC, and otherwise keeps the candidate with the better post-EQ EVM. When the notcher doesn't fire, behaviour is unchanged. Tests: Rust `low_entropy_payloads_decode_despite_cw_notcher_false_trigger` (G3/G4/G7 fast path, plus G7 RV0+RV1 soft path) and `cw_notcher_still_rescues_random_payload_under_strong_carrier`; Python `test_cw_notcher_low_entropy_payload_fallback`. Both regression tests fail with the fallback disabled.
@@ -136,6 +136,29 @@ Reviewed `e05c51f..f11e0e0` (Claude, 2026-12-11): the `ohf-bench` virtual-time h
 - The updater compares against `CARGO_PKG_VERSION`, so a preview build reports the same version as the release and is not offered it, exactly like dev builds.
 - Python and Rust compute the fast-path `est_noise_var` differently (telemetry only; nothing reads it yet).
 - The ACM hysteresis hold ignores a one-gear-lower peer recommendation that comes from the EVM or Doppler caps while the sender's SNR is in band. This is harmless because it only holds on clean RV0 ACKs.
+
+## `ohf-bench` (simulator, capacity rungs, on-air scorecard) — review results
+
+Reviewed the `ohf-bench` crate from `e05c51f..f11e0e0` (Claude, 2026-12-11).
+
+**Verified correct:** Shannon fading capacity, the PPV complex-AWGN formula, Eb/N0, the PRNG, Watterson normalisation and continuous phase, and duplex timing (turnaround, air time, propagation delay). `exact_burst_duration_sec` matches real `encode_harq_burst` durations exactly (G0/N1/G1/G2/G4/G7, 32–1000 B, RV0/RV1). The session-log parser reads the same keys the Rust and Python loggers write. Running one scenario on four threads at once with the same seed does not collide on the temp directory.
+
+**Fixed (with tests; each fails without its fix):**
+1. **Header-only bursts counted as decodes.** The engine also fires `on_burst_telemetry` for `HDR_ONLY` bursts (payload CRC failed), and the runner recorded any burst with a header. That inflated `rx_ok_fwd`/`rx_ok_rev` and the RV/gear histograms, and lowered `failed_fwd` and `harq_retry_air_sec`. A new helper, `decoded_burst_rec`, records only bursts whose payload passed CRC. Test: `hdr_only_bursts_are_not_counted_as_decodes`.
+2. **`sack_wire_bytes()` was 36 B; a real compact SACK is 32 B** (24-byte header + 8-byte body). The extra 4 bytes spilled into a second codeword, adding 0.16 s per SACK on G2 and 1.2 s on N1 and pushing the Genie-L2 ceiling too low. Test: `sack_wire_bytes_matches_real_compact_sack` (packs a real SACK with `pack_l2_frame` and checks the airtime against the encoder). Adds `ciborium` as a dev-dependency, which needed one new line in `Cargo.lock`.
+3. **Grading a single sender log scored the partner's SACKs as the transfer** (3 G4 bursts graded as 11 bps, G2, `completed=true`). `grade_on_air_qso` and `run_digital_twin` now return `Result`. They refuse a receiving-side log that has decoded SACKs but no decoded data (that is, the sender's log, or two logs passed in the wrong order), and a log with no received data at all. Only `DATA`, `DATA_BURST`, `DATA_BURST_PARTIAL`, `DGRAM` and header-only bursts are graded; control frames never are. The CLI prints the reason and exits 2. Doc 18's one-ended section now says to pass the receiving station's bundle. Test: `single_log_grading_refuses_sender_log_and_grades_receiver_log`.
+4. **The VOACAP input file always said June 2026.** `PropagationQuery` gains `utc_year_month` (`serde(default)`), filled from the first log timestamp (`ParsedSessionLog.start_utc_year_month`), else the current month. 00 UTC now maps to VOACAP hour 24 instead of 1. Each run gets its own temp directory. Test: `voacap_deck_uses_qso_month_and_midnight_hour`.
+5. **Zip entries were read with no size limit.** Bundle entries are now read through `read_text_capped`, which allows 256 MiB for the session log and 4 MiB for `report.json`, so a hostile or corrupt bundle cannot exhaust memory. Test: `oversized_bundle_session_log_is_refused_not_read_whole`.
+
+**Not changed (design choices / nits):**
+- On-air grading marks `completed`/`sha256_ok` once any burst decodes, and assumes all target bytes were delivered.
+- Magic constants: `loss_acm × 0.65`, `shannon_pep = rx × 1.15`, and the twin's narrow PEP offset `(snr − 7.8) + 6`.
+- PPV is averaged per frequency bin, which is debatable for SC-FDE.
+- The Watterson tail is truncated before padding.
+- Fast-forwarding past busy windows looks only at A's windows.
+- `timeout_count` counts long idle gaps as timeouts.
+- `max_ticks = 4000` ends a run without saying so.
+- The `normal_inv_cdf` doc comment says Acklam, but the code uses Newton iterations.
 
 ## Ground rules that apply to all of the above
 
