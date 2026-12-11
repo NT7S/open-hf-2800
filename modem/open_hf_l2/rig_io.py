@@ -334,6 +334,14 @@ class BaseRigBackend:
         """Clear busy hang timer after decoding a frame from the active session peer (avoids ARQ turnaround lag)."""
         pass
 
+    def rx_turnaround_guard_sec(self) -> float:
+        """Minimum RX-to-TX turnaround guard after burst capture before keying TX (0.0 on sim/UDP)."""
+        return 0.0
+
+    def post_sack_yield_sec(self) -> float:
+        """Half-duplex yield after SACKing a mid-transfer burst or NACK before starting outbound DATA."""
+        return 0.0
+
     def has_live_cat_freq(self) -> bool:
         """True if dial frequency comes from live transceiver CAT (required by --unattended mode)."""
         return False
@@ -3647,6 +3655,12 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
     def notify_peer_frame_decoded(self) -> None:
         self._detector.clear_busy_hang()
 
+    def rx_turnaround_guard_sec(self) -> float:
+        return 0.38
+
+    def post_sack_yield_sec(self) -> float:
+        return 1.8
+
     def is_burst_active(self) -> bool:
         return bool(self._detector._active)
 
@@ -4498,6 +4512,12 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
 
     def notify_peer_frame_decoded(self) -> None:
         self._detector.clear_busy_hang()
+
+    def rx_turnaround_guard_sec(self) -> float:
+        return 0.38
+
+    def post_sack_yield_sec(self) -> float:
+        return 1.8
 
     def is_burst_active(self) -> bool:
         return bool(self._detector._active)

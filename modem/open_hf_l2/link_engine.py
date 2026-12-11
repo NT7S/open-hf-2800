@@ -134,6 +134,7 @@ class PendingControl:
     gear_id: str
     carrier_hz: float = USB_CARRIER_HZ
     session_bound: bool = False
+    expect_peer_followup: bool = False
     held_since: float | None = None
     ctx_dial_hz: float | None = None
     ctx_ignore_busy: bool = False
@@ -413,6 +414,8 @@ class OpenHFLinkEngine:
         self._busy_hold_started = 0.0
         self._busy_hold_logged = 0.0
         self._busy_hold_items: list[str] = []
+        self._last_rx_burst_mono = 0.0
+        self._sack_yield_until = 0.0
         # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
         self.tx_hold = False
         self.tx_expire_sec = self._normalize_tx_expire(tx_expire_sec)
@@ -581,8 +584,9 @@ class OpenHFLinkEngine:
         self.peer_capabilities = []
         self.peer_supports_zstd = False
         self._last_connect_seq = None
+        self._sack_yield_until = 0.0
         if old_peer is not None:
-            self.phy.clear_peer_entries(old_peer.callsign)
+            self.phy.clear_peer_entries(old_peer.format())
         for st in self._streams.values():
             st.tx_offset = 0
             st.tx_acked_offset = 0
@@ -1285,7 +1289,15 @@ class OpenHFLinkEngine:
     def _control_kind(frame: L2Frame) -> str:
         return f"CTRL/{frame.ftype.name}"
 
-    def _queue_control_tx(self, frame: L2Frame, gear_id: str, carrier_hz: float, *, session_bound: bool = False) -> None:
+    def _queue_control_tx(
+        self,
+        frame: L2Frame,
+        gear_id: str,
+        carrier_hz: float,
+        *,
+        session_bound: bool = False,
+        expect_peer_followup: bool = False,
+    ) -> None:
         with self._lock:
             ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
             self._pending_control_tx.append(
@@ -1294,6 +1306,7 @@ class OpenHFLinkEngine:
                     gear_id=gear_id,
                     carrier_hz=float(carrier_hz),
                     session_bound=session_bound,
+                    expect_peer_followup=expect_peer_followup,
                     ctx_dial_hz=ctx_dial,
                     ctx_ignore_busy=ctx_ignore,
                     ctx_narrow=ctx_narrow,
@@ -2127,14 +2140,15 @@ class OpenHFLinkEngine:
         )
         if self.tx_hold or self._stopping:
             return False
+        if not self._wait_rx_turnaround_guard():
+            return False
         if pre_tx_gate is not None and not pre_tx_gate():
             return False
         if self.tx_hold or self._stopping:
             return False
-        # Close any BUSY hold now, as gated sending starts: the run loop only checks again after this
-        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held. Only a
-        # send that just passed listen-before-talk ends the hold; ungated control frames leave it alone.
-        if pre_tx_gate is not None:
+        # Close any BUSY hold now, as LBT-cleared sending starts: the run loop only checks again after this
+        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held.
+        if pre_tx_gate is not None or label in ("DATA", "DATA_BURST", "CONNECT"):
             self._track_busy_hold(time.monotonic(), False)
 
         slot_s = f" @{carrier_hz:.0f}Hz" if abs(carrier_hz - USB_CARRIER_HZ) > 1.0 else ""
@@ -2273,14 +2287,15 @@ class OpenHFLinkEngine:
         )
         if self.tx_hold or self._stopping:
             return False
+        if not self._wait_rx_turnaround_guard():
+            return False
         if pre_tx_gate is not None and not pre_tx_gate():
             return False
         if self.tx_hold or self._stopping:
             return False
-        # Close any BUSY hold now, as gated sending starts: the run loop only checks again after this
-        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held. Only a
-        # send that just passed listen-before-talk ends the hold; ungated control frames leave it alone.
-        if pre_tx_gate is not None:
+        # Close any BUSY hold now, as LBT-cleared sending starts: the run loop only checks again after this
+        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held.
+        if pre_tx_gate is not None or label in ("DATA", "DATA_BURST", "CONNECT"):
             self._track_busy_hold(time.monotonic(), False)
 
         mode_s = "G0/500Hz" if bcn.narrow_mode else "G1/Wide"
@@ -2665,6 +2680,11 @@ class OpenHFLinkEngine:
                         if ctrl_item in self._pending_control_tx:
                             self._pending_control_tx.remove(ctrl_item)
                             self._tx_event_seq += 1
+                if sent_ctrl and frm.ftype == FrameType.SACK and ctrl_item.expect_peer_followup:
+                    yield_sec = float(getattr(self.backend, "post_sack_yield_sec", lambda: 0.0)())
+                    if yield_sec > 0.0:
+                        with self._lock:
+                            self._sack_yield_until = time.monotonic() + yield_sec
                 if not sent_ctrl and frm.ftype == FrameType.ID_FRAME and not self.tx_hold:
                     # Avoid 20 Hz retry spam when CAT is offline and ID_FRAME is due
                     with self._lock:
@@ -2970,14 +2990,16 @@ class OpenHFLinkEngine:
             # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame
             to_tx: tuple[bytes, str, int, int, bool, str, float] | None = None
             with self._lock:
-                if self._in_flight is None:
+                yielding_after_sack = self._sack_yield_until > 0.0 and now < self._sack_yield_until
+                if not yielding_after_sack and self._in_flight is None:
                     nxt = self._pick_next_data_frame()
                     if nxt is not None:
                         frm, g, chosen = nxt
                         self._set_in_flight(frm, gear_id=g, subframes=chosen)
                 if self._in_flight is not None:
                     inf = self._in_flight
-                    if inf.blocked_until > 0.0 and now < inf.blocked_until:
+                    is_data_frame = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
+                    if (inf.blocked_until > 0.0 and now < inf.blocked_until) or (yielding_after_sack and is_data_frame):
                         pass
                     elif inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= self.ack_timeout_sec:
                         probe_limit = min(PEER_PROBE_ATTEMPTS, self.max_harq_attempts)
@@ -3122,6 +3144,24 @@ class OpenHFLinkEngine:
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
         return wide_reply, self.acm.recommend_gear_for_snr(est, evm)
 
+    def _wait_rx_turnaround_guard(self) -> bool:
+        """Wait out any remaining real-radio RX-to-TX turnaround guard (0.0 on sim/UDP backends)."""
+        guard = float(getattr(self.backend, "rx_turnaround_guard_sec", lambda: 0.0)())
+        if guard <= 0.0:
+            return True
+        with self._lock:
+            last_rx = self._last_rx_burst_mono
+        if last_rx > 0.0:
+            target = last_rx + guard
+            while True:
+                if self.tx_hold or self._stopping:
+                    return False
+                rem = target - time.monotonic()
+                if rem <= 0.0:
+                    break
+                time.sleep(min(0.02, rem))
+        return not (self.tx_hold or self._stopping)
+
     def _send_sack(
         self,
         dst: CallsignAddress,
@@ -3134,6 +3174,7 @@ class OpenHFLinkEngine:
         session_id: int = 0,
         ack_bitmap: int | None = None,
         sub_count: int = 0,
+        expect_peer_followup: bool = False,
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
         # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide arrives at +8 dB+
@@ -3167,7 +3208,13 @@ class OpenHFLinkEngine:
             meta=meta,
         )
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
-        self._queue_control_tx(sack, ack_gear, float(carrier_hz), session_bound=sess_bound)
+        self._queue_control_tx(
+            sack,
+            ack_gear,
+            float(carrier_hz),
+            session_bound=sess_bound,
+            expect_peer_followup=bool(sess_bound and ((not ok) or expect_peer_followup)),
+        )
 
     def _maybe_reply_stale_disconnect_locked(self, frame: L2Frame, rx: HARQRxResult, pkt: RxBurstPacket) -> None:
         """If we recently disconnected from (frame.src, frame.session_id) and our DISCONNECT collided
@@ -3363,6 +3410,8 @@ class OpenHFLinkEngine:
         return spot
 
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:
+        with self._lock:
+            self._last_rx_burst_mono = float(pkt.timestamp) if (pkt.timestamp and pkt.timestamp > 0.0) else time.monotonic()
         if pkt.is_baseband:
             rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint, carrier_hz=pkt.carrier_hz)
             rx.carrier_hz = float(pkt.carrier_hz)
@@ -3551,6 +3600,7 @@ class OpenHFLinkEngine:
                             session_id=sess_id_p,
                             ack_bitmap=p_bm,
                             sub_count=p_sc,
+                            expect_peer_followup=True,
                         )
                         for sid, off, chunk, fin in delivered_p:
                             if self.on_stream_data is not None:
@@ -3601,7 +3651,7 @@ class OpenHFLinkEngine:
                 peer = self.peer_addr if self.state == "CONNECTED" else None
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
-            if peer is not None and rx.header.callsign == peer.callsign:
+            if peer is not None and rx.header.callsign.upper() == peer.format().upper():
                 self._send_sack(
                     peer,
                     ack_seq=rx.header.seq_num,
@@ -4235,6 +4285,7 @@ class OpenHFLinkEngine:
                 sess_id = self.session_id
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
+            any_fin = any(sf.is_fin for sf in frame.subframes)
             self._send_sack(
                 frame.src,
                 ack_seq=frame.seq,
@@ -4245,7 +4296,11 @@ class OpenHFLinkEngine:
                 session_id=sess_id,
                 ack_bitmap=full_bm,
                 sub_count=n_subs,
+                expect_peer_followup=not any_fin,
             )
+            if any_fin:
+                with self._lock:
+                    self._sack_yield_until = 0.0
             delivered_b: list[tuple[int, int, bytes, bool]] = []
             with self._lock:
                 for sub_i, sf in enumerate(frame.subframes):

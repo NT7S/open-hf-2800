@@ -605,12 +605,12 @@ impl OhfGuiApp {
                     let peer_s = st.peer.as_deref().unwrap_or("IDLE");
                     let (link_lbl, link_bg, link_fg) = match st.state.as_str() {
                         "CONNECTED" => (
-                            format!("CONNECTED · {} · {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
+                            format!("CONNECTED · {} · TX {} ({} bps)", peer_s, st.tx_gear, st.tx_bps),
                             Color32::from_rgb(20, 118, 60),
                             Color32::from_rgb(225, 255, 232),
                         ),
                         "CONNECTING" => (
-                            format!("CONNECTING · {} · {}", peer_s, st.tx_gear),
+                            format!("CONNECTING · {} · TX {}", peer_s, st.tx_gear),
                             Color32::from_rgb(138, 86, 18),
                             Color32::from_rgb(255, 238, 175),
                         ),
@@ -620,12 +620,14 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 224, 180),
                         ),
                         _ => (
-                            format!("IDLE · {} ({} bps)", st.tx_gear, st.tx_bps),
+                            format!("IDLE · TX {} ({} bps)", st.tx_gear, st.tx_bps),
                             Color32::from_rgb(30, 42, 60),
                             Color32::from_rgb(190, 225, 250),
                         ),
                     };
-                    pill(ui, &link_lbl, link_bg, link_fg);
+                    pill(ui, &link_lbl, link_bg, link_fg).on_hover_text(
+                        "TX gear is per-direction: each station chooses its own outbound gear from the peer's SNR/EVM reports.",
+                    );
 
                     if ui
                         .small_button(format!("ID {:.0}s", st.id_due_in_sec))
@@ -1434,9 +1436,27 @@ impl OhfGuiApp {
                     .hint_text("CN85"),
             );
             ui.label("S:");
-            ui.add(egui::TextEdit::singleline(&mut self.qso_rst_sent).desired_width(42.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_rst_sent)
+                    .desired_width(42.0)
+                    .hint_text("+10"),
+            );
             ui.label("R:");
-            ui.add(egui::TextEdit::singleline(&mut self.qso_rst_rcvd).desired_width(42.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.qso_rst_rcvd)
+                    .desired_width(42.0)
+                    .hint_text("+10"),
+            );
+            if ui
+                .button("Clear")
+                .on_hover_text("Clear Work, Grid, S, and R fields")
+                .clicked()
+            {
+                self.qso_call.clear();
+                self.qso_grid.clear();
+                self.qso_rst_sent.clear();
+                self.qso_rst_rcvd.clear();
+            }
 
             if ui.button("CQ").clicked() {
                 let txt = format!("CQ POTA DE {mycall} {mygrid}");
@@ -1535,13 +1555,23 @@ impl OhfGuiApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                ui.label(
-                    RichText::new(format!(
-                        "Heard Stations ({}) — double-click to populate Work & Peer",
-                        heard.len()
-                    ))
-                    .strong(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Heard Stations ({}) — double-click to populate Work & Peer",
+                            heard.len()
+                        ))
+                        .strong(),
+                    );
+                    if ui
+                        .add_enabled(!heard.is_empty(), egui::Button::new("Clear").small())
+                        .on_hover_text("Clear the Heard Stations list")
+                        .clicked()
+                    {
+                        self.ctrl.clear_heard();
+                        self.selected_heard = None;
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("heard_scroll")
                     .max_height((h - 24.0).max(80.0))
@@ -4017,7 +4047,7 @@ mod cat_ui_tests {
             session_banner_spec("CONNECTED", Some("K5MMI"), "G4", 5400, Some(14.2)).unwrap();
         assert_eq!(badge_ok, "CONNECTED");
         assert!(conn_ok);
-        assert!(detail_ok.contains("K5MMI") && detail_ok.contains("G4") && detail_ok.contains("+14.2 dB"));
+        assert!(detail_ok.contains("K5MMI") && detail_ok.contains("TX G4") && detail_ok.contains("+14.2 dB"));
     }
 }
 
@@ -4032,7 +4062,7 @@ fn session_banner_spec(
     let p = peer.unwrap_or("PEER");
     match state {
         "CONNECTED" => {
-            let mut detail = format!("In session with {p}  |  {gear} ({bps} bps)");
+            let mut detail = format!("In session with {p}  |  TX {gear} ({bps} bps)");
             if let Some(snr) = snr_db {
                 detail.push_str(&format!("  |  RX SNR {snr:+.1} dB"));
             }

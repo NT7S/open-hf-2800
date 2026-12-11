@@ -71,6 +71,9 @@ jobs:
       - name: Run beta.9 UX, CW ID & 160m-6m band tests (#34/#39)
         run: python modem/tests/test_beta9_ux_and_bands.py
 
+      - name: Run beta.11 turnaround, post-SACK yield & SSID NACK tests
+        run: python modem/tests/test_v04_beta11_fixes.py
+
       - name: Run K5PO BUSY detector & live settings tests (fix10/fix11, #42)
         run: |
           python -m pytest modem/tests/test_busy_fix10.py modem/tests/test_fix11_busy_tuning.py modem/tests/test_fix11_live_busy_settings.py modem/tests/test_session_log_fix10.py modem/tests/test_busy_adaptive.py modem/tests/test_busy_occupied_channel.py
