@@ -226,26 +226,42 @@ impl ApiClient {
 fn claim_unique_port(is_udp: bool) -> u16 {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
-    static USED: OnceLock<Mutex<HashSet<(bool, u16)>>> = OnceLock::new();
-    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
-    loop {
-        let port = if is_udp {
-            UdpSocket::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
+    // Stay below every OS's ephemeral port range (Linux 32768+, macOS/Windows 49152+)
+    // so parallel child daemons using `--api-port 0` / `--telemetry-port 0` never steal
+    // a port reserved here for another test's Winlink, KISS, or UDP listener.
+    struct PortPool {
+        next: u16,
+        used: HashSet<(bool, u16)>,
+    }
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 12_000; // 20_000..32_000
+    static STATE: OnceLock<Mutex<PortPool>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        let seed = ((std::process::id()).wrapping_mul(2654435761) % (SPAN as u32)) as u16;
+        Mutex::new(PortPool {
+            next: seed,
+            used: HashSet::new(),
+        })
+    });
+    let mut guard = state.lock().unwrap();
+    for _ in 0..SPAN {
+        let offset = guard.next;
+        guard.next = (offset + 1) % SPAN;
+        let port = BASE + offset;
+        if guard.used.contains(&(is_udp, port)) {
+            continue;
+        }
+        let ok = if is_udp {
+            UdpSocket::bind(("127.0.0.1", port)).is_ok()
         } else {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
         };
-        if used.lock().unwrap().insert((is_udp, port)) {
+        if ok {
+            guard.used.insert((is_udp, port));
             return port;
         }
     }
+    panic!("could not find a free non-ephemeral test port");
 }
 
 fn free_udp_port() -> u16 {
@@ -321,7 +337,8 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     assert_eq!(r_freq["ok"], true);
     assert_eq!(r_freq["freq_hz"], 7_088_000.0);
 
-    // 2. Connect OHFT binary telemetry client to daemon B and send ClientHello
+    // 2. Connect OHFT binary telemetry client to daemon B, send ClientHello, and wait for the
+    // first FftRow so we know `accept_loop` has registered this subscriber before we transmit.
     let mut ohft_b = TcpStream::connect(("127.0.0.1", d_b.ready.telemetry_port)).unwrap();
     ohft_b
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -332,6 +349,20 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     })
     .write_to(&mut ohft_b, 1, 0)
     .unwrap();
+
+    let mut saw_fft = false;
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready_deadline && !saw_fft {
+        match TelemetryFrame::read_from(&mut ohft_b) {
+            Ok((_, _, TelemetryFrame::FftRow(r))) => {
+                assert_eq!(r.bins.len(), 308);
+                saw_fft = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(saw_fft, "expected OHFT FftRow from telemetry server");
 
     // 3. Send a DGRAM from A -> B and verify both API DGRAM_RX and OHFT WaterfallTag/Constellation
     let r_dg = api_a.send_cmd(&json!({
@@ -350,15 +381,13 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
         b"CQ POTA DE NT7S"
     );
 
-    // Verify OHFT delivered at least one FftRow and one WaterfallTag or Constellation
-    let mut saw_fft = false;
+    // Verify OHFT delivered at least one WaterfallTag or Constellation for the decoded burst
     let mut saw_burst_meta = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && !(saw_fft && saw_burst_meta) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_burst_meta {
         match TelemetryFrame::read_from(&mut ohft_b) {
             Ok((_, _, TelemetryFrame::FftRow(r))) => {
                 assert_eq!(r.bins.len(), 308);
-                saw_fft = true;
             }
             Ok((_, _, TelemetryFrame::Constellation(_) | TelemetryFrame::WaterfallTag(_))) => {
                 saw_burst_meta = true;
@@ -367,7 +396,6 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
             Err(_) => break,
         }
     }
-    assert!(saw_fft, "expected OHFT FftRow from telemetry server");
     assert!(
         saw_burst_meta,
         "expected OHFT Constellation/WaterfallTag on decoded burst"
