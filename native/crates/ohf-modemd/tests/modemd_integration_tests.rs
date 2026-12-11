@@ -223,14 +223,37 @@ impl ApiClient {
     }
 }
 
+fn claim_unique_port(is_udp: bool) -> u16 {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static USED: OnceLock<Mutex<HashSet<(bool, u16)>>> = OnceLock::new();
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let port = if is_udp {
+            UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        } else {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        if used.lock().unwrap().insert((is_udp, port)) {
+            return port;
+        }
+    }
+}
+
 fn free_udp_port() -> u16 {
-    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
+    claim_unique_port(true)
 }
 
 fn free_tcp_port() -> u16 {
-    let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
+    claim_unique_port(false)
 }
 
 #[test]
@@ -639,9 +662,9 @@ fn api_rejects_non_boolean_flags_instead_of_defaulting() {
         &format!("127.0.0.1:{}", free_udp_port()),
         &format!("127.0.0.1:{}", free_udp_port()),
         tmp.to_str().unwrap(),
-        free_tcp_port(),
-        free_tcp_port(),
-        free_tcp_port(),
+        0,
+        0,
+        0,
     );
     let mut api = ApiClient::connect(d.ready.api_port);
     let ignore_busy = |api: &mut ApiClient| -> bool {
@@ -731,7 +754,7 @@ fn api_and_winlink_ctrl_line_buffers_are_capped() {
         tmp.to_str().unwrap(),
         tnc_ctrl,
         free_tcp_port(),
-        free_tcp_port(),
+        0,
     );
 
     let got = flood_without_newline(d.ready.api_port, MAX_API_LINE_BYTES + 200_000);
@@ -915,9 +938,9 @@ fn api_rejects_non_numeric_fields_instead_of_defaulting() {
         &format!("127.0.0.1:{}", free_udp_port()),
         &format!("127.0.0.1:{}", free_udp_port()),
         tmp.to_str().unwrap(),
-        free_tcp_port(),
-        free_tcp_port(),
-        free_tcp_port(),
+        0,
+        0,
+        0,
     );
     let mut api = ApiClient::connect(d.ready.api_port);
 

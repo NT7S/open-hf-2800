@@ -156,11 +156,12 @@ fn tx_hold_aborts_in_progress_burst_and_blocks_calibrate_and_control() {
     assert!(eng.set_tx_hold(true));
     assert!(wait_until(Duration::from_secs(3), || !rig.is_tx_active()));
     assert_eq!(rig.tx_burst_count(), 0);
-    assert!(eng
-        .get_status()
-        .tx_history
-        .iter()
-        .any(|h| h.state == "canceled"));
+    assert!(wait_until(Duration::from_secs(2), || {
+        eng.get_status()
+            .tx_history
+            .iter()
+            .any(|h| h.state == "canceled")
+    }));
 
     // Calibration TX is refused while TX Hold is ON
     let cal_err = eng.start_calibrate_tx("tone", Some(2.0), None).unwrap_err();
