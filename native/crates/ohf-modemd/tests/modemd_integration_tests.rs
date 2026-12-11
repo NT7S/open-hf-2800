@@ -706,34 +706,41 @@ fn flood_without_newline(port: u16, n_bytes: usize) -> Vec<u8> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // Read concurrently while flooding: on Windows, closing a socket with unread flood bytes sends
+    // a TCP RST that discards any unread data sitting in the client's receive buffer.
+    let mut reader = s.try_clone().expect("clone stream");
+    let rx_handle = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return got,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    panic!(
+                        "server did not close the connection; last bytes: {:?}",
+                        String::from_utf8_lossy(&got[got.len().saturating_sub(200)..])
+                    )
+                }
+                Err(_) => return got, // RST: closed with our unread flood still queued
+            }
+        }
+    });
     let block = vec![b'x'; 65536];
     let mut sent = 0usize;
     while sent < n_bytes {
         match s.write(&block[..block.len().min(n_bytes - sent)]) {
             Ok(n) => sent += n,
-            Err(_) => break, // server may hang up before we finish
+            Err(_) => break, // server hung up as soon as the cap was hit
         }
     }
-    let mut got = Vec::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => return got,
-            Ok(n) => got.extend_from_slice(&buf[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                panic!(
-                    "server did not close the connection; last bytes: {:?}",
-                    String::from_utf8_lossy(&got[got.len().saturating_sub(200)..])
-                )
-            }
-            Err(_) => return got, // RST: closed with our unread flood still queued
-        }
-    }
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    rx_handle.join().expect("reader thread")
 }
 
 /// API and Winlink control lines are capped: a client that never sends a newline gets an error and is
