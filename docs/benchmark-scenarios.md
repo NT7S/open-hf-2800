@@ -41,6 +41,11 @@ ohf-scorecard twin --log-a ohf-report-NT7S.zip --log-b ohf-report-W7AW.zip
 # Passive channel sounding from a 48 kHz USB-DATA recording -> replayable empirical trace
 ohf-scorecard sound --wav rx_capture.wav --out empirical_trace.json
 ohf-scorecard sim --scenario itur_moderate_20db --empirical empirical_trace.json
+
+# One-sided or paired on-air field-trial capture helper (records WAV + live NOAA SWPC + qso_meta.toml)
+python3 scripts/capture_field_trial.py --list-sources
+python3 scripts/capture_field_trial.py --source pipewire --device <rig-source> --freq-mhz 14.105 --grid-a CN85ic --grid-b CN87uq --duration 90
+python3 scripts/capture_field_trial.py --source import --wav ~/Downloads/kiwi_7088.wav --freq-mhz 7.088 --grid-a CN85ic --grid-b DN06
 ```
 
 ---
