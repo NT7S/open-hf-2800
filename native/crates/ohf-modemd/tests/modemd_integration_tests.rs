@@ -33,8 +33,7 @@ struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    #[allow(clippy::too_many_arguments)]
-    fn spawn(
+    fn try_spawn(
         callsign: &str,
         udp_bind: &str,
         udp_peer: &str,
@@ -42,7 +41,7 @@ impl RunningDaemon {
         tnc_ctrl_port: u16,
         tnc_data_port: u16,
         kiss_port: u16,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut child = Command::new(modemd_bin())
             .args([
                 "--supervised",
@@ -100,6 +99,11 @@ impl RunningDaemon {
                 break;
             }
         }
+        let Some(ready) = ready else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
         // Drain stdout in background so the child never blocks on pipe fill
         std::thread::spawn(move || {
             let mut sink = String::new();
@@ -108,12 +112,65 @@ impl RunningDaemon {
             }
         });
 
-        Self {
+        Some(Self {
             child,
             stdin,
-            ready: ready.expect("daemon did not emit OHF_READY"),
+            ready,
             kiss_port: parsed_kiss,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        callsign: &str,
+        udp_bind: &str,
+        udp_peer: &str,
+        rx_dir: &str,
+        tnc_ctrl_port: u16,
+        tnc_data_port: u16,
+        kiss_port: u16,
+    ) -> Self {
+        let _guard = spawn_lock();
+        Self::try_spawn(
+            callsign,
+            udp_bind,
+            udp_peer,
+            rx_dir,
+            tnc_ctrl_port,
+            tnc_data_port,
+            kiss_port,
+        )
+        .expect("daemon did not emit OHF_READY")
+    }
+
+    /// Spawn a daemon under `spawn_lock()`, allocating fresh Winlink/KISS TCP ports right before
+    /// launch and retrying if an external socket or kernel ephemeral port races the bind window.
+    fn spawn_auto(
+        callsign: &str,
+        udp_bind: &str,
+        udp_peer: &str,
+        rx_dir: &str,
+        enable_tnc: bool,
+        enable_kiss: bool,
+    ) -> Self {
+        let _guard = spawn_lock();
+        for _ in 0..4 {
+            let tnc_ctrl = if enable_tnc { free_tcp_port() } else { 0 };
+            let tnc_data = if enable_tnc { free_tcp_port() } else { 0 };
+            let kiss = if enable_kiss { free_tcp_port() } else { 0 };
+            if let Some(d) = Self::try_spawn(
+                callsign,
+                udp_bind,
+                udp_peer,
+                rx_dir,
+                tnc_ctrl,
+                tnc_data,
+                kiss,
+            ) {
+                return d;
+            }
         }
+        panic!("daemon {callsign} did not emit OHF_READY after 4 attempts");
     }
 
     fn shutdown_via_stdin_eof(mut self) {
@@ -264,6 +321,16 @@ fn claim_unique_port(is_udp: bool) -> u16 {
     panic!("could not find a free non-ephemeral test port");
 }
 
+/// Serialize daemon port-claim + startup until `OHF_READY` so parallel tests cannot race each
+/// other's `--api-port 0` / `--telemetry-port 0` binds against freshly selected Winlink/KISS ports.
+fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn free_udp_port() -> u16 {
     claim_unique_port(true)
 }
@@ -276,12 +343,6 @@ fn free_tcp_port() -> u16 {
 fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     let udp_a = free_udp_port();
     let udp_b = free_udp_port();
-    let tnc_ctrl_a = free_tcp_port();
-    let tnc_data_a = free_tcp_port();
-    let tnc_ctrl_b = free_tcp_port();
-    let tnc_data_b = free_tcp_port();
-    let kiss_a = free_tcp_port();
-    let kiss_b = free_tcp_port();
 
     let tmp = std::env::temp_dir().join(format!("ohf_modemd_it_{}", std::process::id()));
     let inbox_a = tmp.join("inbox_a");
@@ -290,30 +351,33 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     std::fs::create_dir_all(&inbox_a).unwrap();
     std::fs::create_dir_all(&inbox_b).unwrap();
 
-    let d_a = RunningDaemon::spawn(
+    let d_a = RunningDaemon::spawn_auto(
         "NT7S",
         &format!("127.0.0.1:{udp_a}"),
         &format!("127.0.0.1:{udp_b}"),
         inbox_a.to_str().unwrap(),
-        tnc_ctrl_a,
-        tnc_data_a,
-        kiss_a,
+        true,
+        true,
     );
-    let d_b = RunningDaemon::spawn(
+    let d_b = RunningDaemon::spawn_auto(
         "W1AW",
         &format!("127.0.0.1:{udp_b}"),
         &format!("127.0.0.1:{udp_a}"),
         inbox_b.to_str().unwrap(),
-        tnc_ctrl_b,
-        tnc_data_b,
-        kiss_b,
+        true,
+        true,
     );
 
     assert!(d_a.ready.api_port > 0);
     assert!(d_a.ready.telemetry_port > 0);
-    assert_eq!(d_a.ready.winlink_ctrl_port, Some(tnc_ctrl_a));
-    assert_eq!(d_a.ready.winlink_data_port, Some(tnc_data_a));
-    assert_eq!(d_a.kiss_port, Some(kiss_a));
+    let tnc_ctrl_a = d_a.ready.winlink_ctrl_port.expect("winlink ctrl A");
+    let tnc_data_a = d_a.ready.winlink_data_port.expect("winlink data A");
+    let tnc_ctrl_b = d_b.ready.winlink_ctrl_port.expect("winlink ctrl B");
+    let tnc_data_b = d_b.ready.winlink_data_port.expect("winlink data B");
+    let kiss_a = d_a.kiss_port.expect("kiss A");
+    let kiss_b = d_b.kiss_port.expect("kiss B");
+    assert!(tnc_ctrl_a > 0 && tnc_data_a > 0 && tnc_ctrl_b > 0 && tnc_data_b > 0);
+    assert!(kiss_a > 0 && kiss_b > 0);
 
     let mut api_a = ApiClient::connect(d_a.ready.api_port);
     let mut api_b = ApiClient::connect(d_b.ready.api_port);
@@ -544,6 +608,7 @@ struct SignalTestDaemon {
 #[cfg(unix)]
 impl SignalTestDaemon {
     fn spawn(under_nohup: bool) -> Self {
+        let _guard = spawn_lock();
         let bin = modemd_bin();
         let mut cmd = if under_nohup {
             let mut c = Command::new("nohup");
@@ -569,11 +634,11 @@ impl SignalTestDaemon {
                 "--telemetry-port",
                 "0",
                 "--tnc-ctrl-port",
-                &free_tcp_port().to_string(),
+                "0",
                 "--tnc-data-port",
-                &free_tcp_port().to_string(),
+                "0",
                 "--kiss-port",
-                &free_tcp_port().to_string(),
+                "0",
                 "--no-cw-id",
             ])
             .stdin(Stdio::piped())
@@ -781,16 +846,15 @@ fn api_and_winlink_ctrl_line_buffers_are_capped() {
     let tmp = std::env::temp_dir().join(format!("ohf_modemd_caps_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let tnc_ctrl = free_tcp_port();
-    let d = RunningDaemon::spawn(
+    let d = RunningDaemon::spawn_auto(
         "N0CAP",
         &format!("127.0.0.1:{}", free_udp_port()),
         &format!("127.0.0.1:{}", free_udp_port()),
         tmp.to_str().unwrap(),
-        tnc_ctrl,
-        free_tcp_port(),
-        0,
+        true,
+        false,
     );
+    let tnc_ctrl = d.ready.winlink_ctrl_port.expect("winlink ctrl");
 
     let got = flood_without_newline(d.ready.api_port, MAX_API_LINE_BYTES + 200_000);
     let text = String::from_utf8_lossy(&got);
