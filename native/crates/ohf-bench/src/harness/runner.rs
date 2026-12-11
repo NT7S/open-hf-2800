@@ -36,6 +36,12 @@ pub struct QsoScenario {
     pub max_harq_attempts: u32,
     pub max_link_timeouts: u32,
     pub cw_id_enabled: bool,
+    /// Optional § 97.119 periodic station ID interval override (seconds; defaults to 540 s).
+    #[serde(default)]
+    pub id_interval_sec: Option<f64>,
+    /// Optional reverse-direction urgent chat messages `(offset_sec_after_connect, text)` sent B -> A.
+    #[serde(default)]
+    pub reverse_chat_msgs: Vec<(f64, String)>,
     pub max_sim_sec: f64,
     pub seed: u64,
     #[serde(skip)]
@@ -99,6 +105,9 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     cfg_a.max_harq_attempts = scenario.max_harq_attempts;
     cfg_a.max_link_timeouts = scenario.max_link_timeouts;
     cfg_a.cw_id_enabled = scenario.cw_id_enabled;
+    if let Some(id_iv) = scenario.id_interval_sec {
+        cfg_a.id_interval_sec = id_iv;
+    }
     cfg_a.deterministic_seed = Some(scenario.seed ^ 0x4141_4141_A1A1_0001);
 
     let mut cfg_b = EngineConfig::new("W7AW");
@@ -107,6 +116,9 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     cfg_b.max_harq_attempts = scenario.max_harq_attempts;
     cfg_b.max_link_timeouts = scenario.max_link_timeouts;
     cfg_b.cw_id_enabled = scenario.cw_id_enabled;
+    if let Some(id_iv) = scenario.id_interval_sec {
+        cfg_b.id_interval_sec = id_iv;
+    }
     cfg_b.deterministic_seed = Some(scenario.seed ^ 0x4242_4242_B2B2_0002);
 
     let eng_a =
@@ -237,6 +249,7 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
     let mut t_transfer_start: Option<f64> = None;
     let mut t_transfer_end: Option<f64> = None;
     let mut file_enqueued = false;
+    let mut rev_chat_sent = vec![false; scenario.reverse_chat_msgs.len()];
     let mut timeout_count = 0usize;
     let mut busy_hold_sec = 0.0f64;
 
@@ -262,7 +275,20 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
                 eng_a
                     .send_stream_data(FILE_STREAM_ID, &packed, true, Some(false), Some(false))
                     .expect("enqueue file stream data");
+                if !scenario.reverse_chat_msgs.is_empty() {
+                    eng_b.open_stream(1, "chat", true, false, 0);
+                }
                 continue;
+            }
+        }
+
+        if let Some(tc) = t_connect_sec {
+            let dt_conn = clock.elapsed_sec() - tc;
+            for (idx, (t_off, msg)) in scenario.reverse_chat_msgs.iter().enumerate() {
+                if !rev_chat_sent[idx] && dt_conn >= *t_off {
+                    rev_chat_sent[idx] = true;
+                    let _ = eng_b.send_stream_data(1, msg.as_bytes(), false, Some(true), Some(false));
+                }
             }
         }
 

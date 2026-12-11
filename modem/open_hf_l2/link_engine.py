@@ -3146,8 +3146,9 @@ class OpenHFLinkEngine:
                 return "G0", "G0"
             return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=rx_res.delay_spread_ms)
         if heard_narrow:
-            # G0 inside a wide session: the peer is in a deep fade until the narrow reading says G1 would work (#4)
-            if est < NARROW_EST_SNR_FOR_G1_DB:
+            # G0 inside a wide session: hold G0 until narrow SNR says G1 would work (#4) AND
+            # delay spread is within wide 2400-baud equalizer span (l_post=11 -> 4.58 ms, tau_rms < 2.25 ms).
+            if est < NARROW_EST_SNR_FOR_G1_DB or rx_res.delay_spread_ms >= 2.25:
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
         return wide_reply, self.acm.recommend_gear_for_snr(

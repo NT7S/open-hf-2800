@@ -1,0 +1,95 @@
+# open-hf-2800 HF Channel Benchmark & Gap-to-Capacity Suite (`ohf-bench`)
+
+`ohf-bench` (`ohf-scorecard`) benchmarks two real `OpenHFLinkEngine` instances running in deterministic virtual time (`SimClock` + `EngineConfig::deterministic_seed`) across continuous-time ITU-R F.1487 Watterson multipath, Rapp SSPA PA nonlinearity, Middleton Class A impulsive QRN, slow QSB, CFO/SRO/mains hum, narrow SSB IF filters, and in-band CW QRM.
+
+Every scenario is graded against a 4-rung theoretical hierarchy:
+
+$$\text{Actual L2} \le \text{Genie-L2 (Half-Duplex)} \le \text{Genie-PHY (IR-HARQ)} \le \text{Shannon Fading Capacity (RX)}$$
+
+---
+
+## Running the Tiered Suites
+
+> Note: On `ghostwheel`, build and run Rust targets on `random` via `native/build_on_random.sh`.
+
+```bash
+# 1. Fast CI smoke (4 scenarios, ~8 s)
+ohf-scorecard sim --suite fast
+
+# 2. Core canonical suite (12 scenarios, ~26 s — default)
+ohf-scorecard sim --suite core
+
+# 3. Hardware, propagation & QRM stress suite (6 scenarios, ~20 s)
+ohf-scorecard sim --suite stress
+
+# 4. Complete extended baseline (all 25 scenarios: 12 core + 6 stress + 7 backlog, ~75 s)
+ohf-scorecard sim --suite extended --md-out report.md --html-out report.html --json-out report.json
+
+# Run any single scenario with per-burst telemetry trace
+ohf-scorecard sim --scenario qsb_deep_fade_survival --verbose
+```
+
+On-air QSO grading, Digital Twin replay, and passive ZC-UW WAV sounding:
+
+```bash
+# Grade paired (or single-ended) on-air JSONL logs with ITU-R P.372 + SWPC/VOACAP context
+ohf-scorecard score --log-a station_a.jsonl --log-b station_b.jsonl --meta qso.toml --html-out qso.html
+
+# Passive channel sounding from a 48 kHz USB-DATA recording -> replayable empirical trace
+ohf-scorecard sound --wav rx_capture.wav --out empirical_trace.json
+ohf-scorecard sim --scenario itur_moderate_20db --empirical empirical_trace.json
+```
+
+---
+
+## Scenario Catalog (25 Scenarios Across 4 Tiers)
+
+### Tier 1 — Core Canonical Suite (`--suite core` / `--suite full`, 12 scenarios)
+The `*` marks the 4 scenarios included in `--suite fast` (at half payload size for CI).
+
+| # | Scenario | Mode | Path / Impairment Profile | Purpose |
+| -: | :--- | :---: | :--- | :--- |
+| 1* | `awgn_high_28db` | OHF2800 | AWGN +28 dB PEP, Tier 1 Class AB | Peak `G5 → G7` ramp & `DATA_BURST` framing ceiling |
+| 2 | `awgn_mid_18db` | OHF2800 | AWGN +18 dB PEP, Tier 1 Class AB | Clean mid-SNR `G3/G4` ACM stability |
+| 3 | `awgn_weak_5db` | OHF2800 | AWGN +5 dB PEP, Tier 1 Class AB | Immediate `CONN_ACK` downshift from unproven `G2 → G1` |
+| 4 | `itur_quiet_22db` | OHF2800 | ITU-R Quiet (0.5 ms, 0.1 Hz), +22 dB PEP | Slow selective notches + 3-pass Turbo-FDE |
+| 5* | `itur_moderate_20db` | OHF2800 | ITU-R Moderate (1.0 ms, 0.5 Hz), +20 dB PEP | Mid-latitude skywave workhorse |
+| 6 | `itur_disturbed_18db` | OHF2800 | ITU-R Disturbed (2.0 ms, 1.0 Hz), +18 dB PEP | Deep multipath + Type-II IR-HARQ |
+| 7 | `nvis_40m_3hz_20db` | OHF2800 | 40m NVIS (4.0 ms, 3.0 Hz), +20 dB PEP | Fast Doppler coherence cap vs. high SNR |
+| 8 | `auroral_6hz_22db` | OHF2800 | Severe Auroral (4.0 ms, 6.0 Hz), +22 dB PEP | Extreme flutter (`G2` Doppler ceiling) |
+| 9* | `summer_40m_qrn_18db` | OHF2800 | Moderate + Summer 40m QRN ($A=0.02, \gamma=0.05$) | Adaptive impulsive QRN blanker |
+| 10 | `asymmetric_100w_vs_qrp` | OHF2800 | +22 dB PEP A→B vs. +9 dB PEP B→A (Moderate) | Asymmetric reverse SACK bottleneck & robust retry |
+| 11 | `qsb_deep_fade_survival` | OHF2800 | Moderate +22 dB PEP, -14 dB step fade (`t=12..26 s`) | Fade survival, NACK robustness, post-fade recovery |
+| 12* | `narrow_500hz_moderate` | OHF500 | 500 Hz Moderate +14 dB PEP (`G0..N3`) | 30m / § 97.221(c)(2) ACDS narrowband efficiency |
+
+### Tier 2 — Hardware, Propagation & QRM Stress Suite (`--suite stress`, 6 scenarios)
+
+| # | Scenario | Mode | Path / Impairment Profile | Purpose |
+| -: | :--- | :---: | :--- | :--- |
+| S1 | `periodic_qsb_20s` | OHF2800 | Moderate +22 dB PEP + 12 dB p-p sinusoidal QSB (20 s) | Continuous Faraday-rotation QSB; tests ACM phase-lag hunting |
+| S2 | `overdriven_alc_pa_28db` | OHF2800 | AWGN +28 dB PEP, `PaPreset::OverdrivenAlc` | Verifies PA EVM caps gear below `G7` & triggers automated hardware diagnosis |
+| S3 | `cfo_sro_hum_shack_stress` | OHF2800 | Moderate +20 dB + ±180 Hz CFO, ±120 ppm SRO, 60 Hz hum | Older rig VFO offset + cheap USB dongle clock drift + ground-loop hum |
+| S4 | `sub_zero_g0_fallback` | OHF2800 | AWGN +5 dB PEP with -9 dB deep fade (`t=6..40 s`) | Wide→`G0` 400-baud survival fallback & recovery to `G1` |
+| S5 | `narrow_if_filter_2200hz` | OHF2800 | Moderate +22 dB + 2.2 kHz 4th-order Butterworth IF (-80 Hz) | Misconfigured narrow SSB crystal/DSP IF filter roll-off & group delay |
+| S6 | `inband_cw_qrm` | OHF2800 | Moderate +20 dB + 18 WPM CW QRM (+420/-380 Hz, +10 dB SIR) | Survival through an active Morse station inside the 2.8 kHz passband |
+
+### Tier 3 — Additional Extended Real-World Scenarios (`--suite extended`, +7 scenarios = 25 total)
+
+| # | Scenario | Mode | Path / Impairment Profile | Purpose |
+| -: | :--- | :---: | :--- | :--- |
+| B1 | `puresignal_dpd_24db` | OHF2800 | Moderate +24 dB PEP, `PaPreset::Tier2Dpd` | Quantifies PureSignal / DPD OBO reduction at fixed PEP |
+| B2 | `severe_storm_80m_qrn` | OHF2800 | Disturbed +18 dB + Severe Storm QRN ($A=0.01, \gamma=0.01$) | Heavy 80m/160m thunderstorm static crashes & blanker resilience |
+| B3 | `longpath_echo_5ms` | OHF2800 | 2-tap 5.0 ms echo (0.8 Hz Doppler), +20 dB PEP | Exceeds wide 2400-baud `l_post=11` (4.58 ms) equalizer span; tests `G0` hold |
+| B4 | `weak_500hz_pota_qrp` | OHF500 | 500 Hz Moderate +5 dB PEP (-1.3 dB RX SNR) | Weak-signal POTA/SOTA 30m `N1 ↔ G0` survival floor |
+| B5 | `lbt_qrm_busy_hold` | OHF2800 | Moderate +20 dB + 15 s external QRM window (`t=10..25 s`) | LBT channel-busy hold recovery & Gap 3D attribution |
+| B6 | `part97_cw_id_compliance` | OHF2800 | Moderate +20 dB, `cw_id_enabled=true` (35 s interval) | Quantifies § 97.119 periodic + EOT CW station ID air-time tax |
+| B7 | `bidirectional_chat_during_file` | OHF2800 | Moderate +20 dB, A→B 8 KB file + 3 B→A urgent chats | Stream multiplexing, urgent preemption, and bidirectional SACK telemetry |
+
+---
+
+## Notable Engineering Findings From the Extended Suite
+
+1. **Equalizer Span Horizon (`longpath_echo_5ms`):** Wide 2400-baud L1 Wire v2 uses `l_pre = 3, l_post = 11` (`4.58 ms` post-cursor span), which covers ITU-R NVIS/Auroral (`4.0 ms`) cleanly, while a `5.0 ms` trans-equatorial echo falls 0.42 ms outside `l_post`. Narrow 400-baud `G0` (`l_post = 3` = `7.5 ms`) decodes the same echo at `+21 dB` SNR; holding `G0` when `delay_spread_ms >= 2.25 ms` prevents `G0 ↔ G1` ping-pong on extreme long-path echoes.
+2. **Misconfigured Narrow IF Filter (`narrow_if_filter_2200hz`):** The 3-pass Turbo-FDE absorbed a causal 4th-order Butterworth 2.2 kHz IF filter offset by -80 Hz and still achieved `2,343 bps` (74.8% of Genie-L2) with 100% SHA-256 integrity.
+3. **Automated TX Linearity Diagnosis (`overdriven_alc_pa_28db`):** On an overdriven ALC PA at +28 dB PEP, ACM stayed capped below `G7` (`4,145 bps`, 89.9% Genie-L2) and `ohf-scorecard` automatically diagnosed `TX PA/ALC linearity ceiling (mean EVM -19.0 dB vs 25.1 dB SNR on flat channel)`.
+4. **Closed-Loop ACM & HARQ Gains:** Fixing multipath EVM clamping, steady-state RV0 hysteresis, HARQ NACK double-downshifting, and fading/asymmetric SACK robustness boosted core throughput across fading paths by **+23% to +178%** (e.g., `nvis_40m_3hz_20db`: 859 → 2,393 bps; `awgn_mid_18db`: 1,306 → 2,443 bps; `itur_moderate_20db`: 1,233 → 2,159 bps; `qsb_deep_fade_survival`: 1,057 → 1,616 bps).

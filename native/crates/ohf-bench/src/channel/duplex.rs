@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::capacity::shannon::{shannon_fading_bps, REF_NOISE_BW_HZ};
 use crate::channel::empirical::EmpiricalChannelTrace;
-use crate::channel::impairments::{apply_rf_impairments, QsbProfile};
+use crate::channel::impairments::{
+    add_cw_qrm, apply_if_passband_filter, apply_rf_impairments, if_filter_power_response,
+    CwQrmConfig, IfFilterConfig, QsbProfile,
+};
 use crate::channel::pa::{apply_rapp_pa, PaPreset};
 use crate::channel::prng::Rng64;
 use crate::channel::qrn::{generate_noise, pep_noise_variance_per_sample, QrnConfig, QrnPreset};
@@ -42,6 +45,12 @@ pub struct PathProfile {
     pub sro_ppm: f64,
     /// Optional multiplicative mains hum `(freq_hz, linear_depth)`.
     pub hum: Option<(f64, f64)>,
+    /// Optional SSB transceiver IF passband filter (e.g. narrow 2.2 kHz crystal/DSP filter).
+    #[serde(default)]
+    pub if_filter: Option<IfFilterConfig>,
+    /// Optional active in-band CW (Morse) QRM interferer inside the passband.
+    #[serde(default)]
+    pub cw_qrm: Option<CwQrmConfig>,
     /// Half-duplex PTT/relay turnaround time before this station starts keying (seconds).
     pub ptt_turnaround_sec: f64,
     /// One-way ionospheric flight time (seconds).
@@ -63,6 +72,8 @@ impl PathProfile {
             cfo_hz: 0.0,
             sro_ppm: 0.0,
             hum: None,
+            if_filter: None,
+            cw_qrm: None,
             ptt_turnaround_sec: 0.25,
             prop_delay_sec: 0.015,
             external_busy_windows: Vec::new(),
@@ -88,6 +99,38 @@ impl PathProfile {
 
     pub fn with_occ_bw(mut self, occ_bw_hz: f64) -> Self {
         self.occ_bw_hz = occ_bw_hz;
+        self
+    }
+
+    pub fn with_channel(mut self, channel: ChannelConfig) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    pub fn with_hum(mut self, freq_hz: f64, linear_depth: f64) -> Self {
+        self.hum = Some((freq_hz, linear_depth));
+        self
+    }
+
+    pub fn with_busy_windows(mut self, windows: Vec<(f64, f64)>) -> Self {
+        self.external_busy_windows = windows;
+        self
+    }
+
+    pub fn with_if_filter(mut self, passband_bw_hz: f64, center_offset_hz: f64) -> Self {
+        self.if_filter = Some(IfFilterConfig {
+            passband_bw_hz,
+            center_offset_hz,
+        });
+        self
+    }
+
+    pub fn with_cw_qrm(mut self, offset_hz: f64, sir_pep_db: f64, wpm: f64) -> Self {
+        self.cw_qrm = Some(CwQrmConfig {
+            offset_hz,
+            sir_pep_db,
+            wpm,
+        });
         self
     }
 }
@@ -325,7 +368,7 @@ impl DuplexHfLink {
         let pa_out = apply_rapp_pa(baseband_iq, &pa_cfg, ibo_db);
 
         // 2. Continuous-time Watterson multipath (or empirical captured CIR)
-        let (mut faded, h_power_bins, mean_ch_gain, true_tau_ms, true_dop_hz) =
+        let (mut faded, mut h_power_bins, mean_ch_gain, true_tau_ms, true_dop_hz) =
             if let Some(emp) = &ds.empirical {
                 let (y_e, hp) = emp.apply(&pa_out.y, fs_bb, t_start, ds.profile.occ_bw_hz, 64);
                 (
@@ -352,8 +395,8 @@ impl DuplexHfLink {
         let qsb_pwr_factor = ds.profile.qsb.apply_to_signal(&mut faded, fs_bb, t_start);
         let qsb_db = 10.0 * qsb_pwr_factor.max(1e-12).log10();
 
-        // 4. CFO, SRO, and optional mains hum
-        let impaired = apply_rf_impairments(
+        // 4. CFO, SRO, optional mains hum, and optional narrow SSB IF passband filter
+        let mut impaired = apply_rf_impairments(
             &faded,
             fs_bb,
             t_start,
@@ -361,8 +404,15 @@ impl DuplexHfLink {
             ds.profile.sro_ppm,
             ds.profile.hum,
         );
+        if let Some(if_cfg) = &ds.profile.if_filter {
+            impaired = apply_if_passband_filter(&impaired, fs_bb, if_cfg);
+            let h_if = if_filter_power_response(if_cfg, ds.profile.occ_bw_hz, h_power_bins.len());
+            for (h, g_if) in h_power_bins.iter_mut().zip(h_if.iter()) {
+                *h *= *g_if;
+            }
+        }
 
-        // 5. Add leading/trailing noise cushion (60 ms each side) + AWGN or Middleton Class A QRN
+        // 5. Add leading/trailing noise cushion (60 ms each side) + AWGN/QRN + optional CW QRM
         let pad_samp = (0.060 * fs_bb).round() as usize;
         let total_len = impaired.len() + 2 * pad_samp;
         let sigma2_nom = pep_noise_variance_per_sample(
@@ -380,6 +430,15 @@ impl DuplexHfLink {
         let mut rx_bb = noise;
         for (i, &s) in impaired.iter().enumerate() {
             rx_bb[pad_samp + i] += s;
+        }
+        if let Some(cw_cfg) = &ds.profile.cw_qrm {
+            add_cw_qrm(
+                &mut rx_bb,
+                fs_bb,
+                (t_start - 0.060).max(0.0),
+                pa_cfg.a_sat,
+                cw_cfg,
+            );
         }
 
         // 6. Compute exact ground-truth RX SNR, post-blanker SNR, PEP SNR, and Rung 1 Shannon capacities

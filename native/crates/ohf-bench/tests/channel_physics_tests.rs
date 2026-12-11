@@ -1,8 +1,10 @@
 //! RF channel physics, Rapp PA calibration, QRN statistics, and propagation/SWPC unit tests.
 
+use num_complex::Complex64;
 use ohf_bench::channel::{
-    apply_rapp_pa, generate_noise, pep_noise_variance_per_sample, ChannelPreset, PaPreset,
-    QrnPreset, QsbProfile, Rng64, WattersonPath,
+    add_cw_qrm, apply_if_passband_filter, apply_rapp_pa, generate_noise, if_filter_power_response,
+    pep_noise_variance_per_sample, ChannelPreset, CwQrmConfig, IfFilterConfig, PaPreset, QrnPreset,
+    QsbProfile, Rng64, WattersonPath,
 };
 use ohf_phy::HarqPhyModem;
 use ohf_proto::GearId;
@@ -183,4 +185,47 @@ fn propagation_itu_p372_maidenhead_geomagnetic_and_swpc_parser() {
     let sw_raw = r#"[["time_tag","Kp","a_running"],["2026-12-10 18:00:00","4.67","39"]]"#;
     let sw = parse_space_weather_str(sw_raw).unwrap();
     assert!((sw.kp - 4.67).abs() < 1e-6);
+}
+
+#[test]
+fn if_passband_filter_and_cw_qrm_behave_physically() {
+    let fs = 6000.0;
+    let cfg = IfFilterConfig {
+        passband_bw_hz: 2000.0,
+        center_offset_hz: 0.0,
+    };
+    let n = 4096;
+    let tone = |f_hz: f64| -> Vec<Complex64> {
+        (0..n)
+            .map(|i| {
+                let ph = std::f64::consts::TAU * f_hz * (i as f64) / fs;
+                Complex64::new(ph.cos(), ph.sin())
+            })
+            .collect()
+    };
+    let y_pass = apply_if_passband_filter(&tone(200.0), fs, &cfg);
+    let y_stop = apply_if_passband_filter(&tone(1800.0), fs, &cfg);
+    let p_pass: f64 = y_pass[512..].iter().map(|c| c.norm_sqr()).sum::<f64>() / ((n - 512) as f64);
+    let p_stop: f64 = y_stop[512..].iter().map(|c| c.norm_sqr()).sum::<f64>() / ((n - 512) as f64);
+    assert!(p_pass > 0.95, "in-band tone attenuated too much: {p_pass}");
+    assert!(p_stop < 0.02, "stopband tone not attenuated enough: {p_stop}");
+
+    let resp = if_filter_power_response(&cfg, 2400.0, 16);
+    assert_eq!(resp.len(), 16);
+    assert!(resp[8] > 0.99 && resp[0] < 0.5 && resp[15] < 0.5);
+
+    let mut rx = vec![Complex64::new(0.0, 0.0); 12000];
+    add_cw_qrm(
+        &mut rx,
+        fs,
+        0.0,
+        1.0,
+        &CwQrmConfig {
+            offset_hz: 400.0,
+            sir_pep_db: 10.0,
+            wpm: 18.0,
+        },
+    );
+    let mean_p = rx.iter().map(|c| c.norm_sqr()).sum::<f64>() / (rx.len() as f64);
+    assert!(mean_p > 0.01 && mean_p < 0.12, "unexpected CW QRM power: {mean_p}");
 }

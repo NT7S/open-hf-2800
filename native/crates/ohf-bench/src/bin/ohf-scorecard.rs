@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use ohf_bench::channel::EmpiricalChannelTrace;
 use ohf_bench::harness::{
-    canonical_scenarios, fast_smoke_scenarios, run_qso_scenario, scenario_by_name,
+    canonical_scenarios, extended_scenarios, fast_smoke_scenarios, run_qso_scenario,
+    scenario_by_name, stress_scenarios,
 };
 use ohf_bench::prop::load_space_weather_json;
 use ohf_bench::scorecard::{
@@ -32,8 +33,8 @@ struct Cli {
 enum Cmd {
     /// Run closed-loop two-station virtual-time HF QSO simulations and print 4-rung scorecards.
     Sim {
-        /// Suite preset: "fast" (4 scenarios) or "full" (all 12 canonical scenarios).
-        #[arg(long, default_value = "full")]
+        /// Suite preset: "fast" (4 smoke), "core"/"full" (12 canonical), "stress" (6 hardware/QRM), or "extended" (all 25).
+        #[arg(long, default_value = "core")]
         suite: String,
         /// Optional single scenario name to run (overrides --suite).
         #[arg(long)]
@@ -140,6 +141,10 @@ fn main() {
                 }
             } else if suite.eq_ignore_ascii_case("fast") {
                 fast_smoke_scenarios()
+            } else if suite.eq_ignore_ascii_case("stress") {
+                stress_scenarios()
+            } else if suite.eq_ignore_ascii_case("extended") {
+                extended_scenarios()
             } else {
                 canonical_scenarios()
             };

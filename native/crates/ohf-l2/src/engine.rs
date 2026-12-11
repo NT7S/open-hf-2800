@@ -1451,7 +1451,9 @@ impl EngineState {
             );
         }
         if heard_narrow {
-            if est < NARROW_EST_SNR_FOR_G1_DB {
+            // Stay in 400-baud G0 if narrow SNR is still below G1 threshold OR if measured RMS delay
+            // spread >= 2.25 ms (~4.5 ms 2-tap echo, beyond wide 2400-baud l_post=11 = 4.58 ms span).
+            if est < NARROW_EST_SNR_FOR_G1_DB || rx.delay_spread_ms >= 2.25 {
                 return (GearId::G0, GearId::G0);
             }
             est -= NARROW_SNR_OFFSET_DB;

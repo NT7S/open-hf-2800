@@ -1,10 +1,33 @@
 //! Time-varying QSB fading profiles, CFO/SRO clock offsets, and 50/60 Hz mains hum injection.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use num_complex::Complex64;
 use ohf_phy::filters::resample_fractional_sro;
 use serde::{Deserialize, Serialize};
+
+/// Realistic SSB transceiver IF passband filter (4th-order Butterworth complex baseband model).
+///
+/// Models an operator running a narrow IF filter (e.g. 2.2 kHz or 2.4 kHz crystal/DSP filter)
+/// on a 2.8 kHz wide waveform, rolling off the band edges and adding realistic causal group delay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IfFilterConfig {
+    /// Two-sided -3 dB passband width in Hz (e.g. `2200.0` for a narrow SSB IF filter).
+    pub passband_bw_hz: f64,
+    /// Optional center-frequency offset from baseband DC in Hz (e.g. `-100.0` for asymmetric skirt).
+    pub center_offset_hz: f64,
+}
+
+/// Active in-band CW (Morse) QRM interferer inside the receiver passband.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CwQrmConfig {
+    /// Tone offset from baseband center in Hz (e.g. `+420.0` Hz inside a 2400 Hz passband).
+    pub offset_hz: f64,
+    /// Signal-to-interference ratio relative to rated PEP `a_sat` (dB; e.g. `+8.0` = CW -8 dB below PEP).
+    pub sir_pep_db: f64,
+    /// Keying speed in words per minute (e.g. `18.0` WPM).
+    pub wpm: f64,
+}
 
 /// Slow ionospheric QSB attenuation/gain profile evaluated against virtual RF time `t_sec`.
 ///
@@ -150,4 +173,132 @@ pub fn apply_rf_impairments(
         }
     }
     y
+}
+
+fn apply_biquad_complex(buf: &mut [Complex64], fc_hz: f64, fs_hz: f64, damping: f64) {
+    let k = (PI * fc_hz.clamp(50.0, fs_hz * 0.48) / fs_hz).tan();
+    let k2 = k * k;
+    let norm = 1.0 / (1.0 + damping * k + k2);
+    let b0 = k2 * norm;
+    let b1 = 2.0 * b0;
+    let b2 = b0;
+    let a1 = 2.0 * (k2 - 1.0) * norm;
+    let a2 = (1.0 - damping * k + k2) * norm;
+
+    let mut x1 = Complex64::new(0.0, 0.0);
+    let mut x2 = Complex64::new(0.0, 0.0);
+    let mut y1 = Complex64::new(0.0, 0.0);
+    let mut y2 = Complex64::new(0.0, 0.0);
+    for s in buf.iter_mut() {
+        let x0 = *s;
+        let y0 = x0 * b0 + x1 * b1 + x2 * b2 - y1 * a1 - y2 * a2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        *s = y0;
+    }
+}
+
+/// Filter a complex baseband burst through a causal 4th-order Butterworth SSB IF filter.
+pub fn apply_if_passband_filter(
+    x: &[Complex64],
+    fs_hz: f64,
+    cfg: &IfFilterConfig,
+) -> Vec<Complex64> {
+    if x.is_empty() || cfg.passband_bw_hz <= 0.0 {
+        return x.to_vec();
+    }
+    let fc = (cfg.passband_bw_hz * 0.5).clamp(50.0, fs_hz * 0.48);
+    let mut y = x.to_vec();
+    let shift = cfg.center_offset_hz.abs() > 1e-6;
+    if shift {
+        let inv_fs = 1.0 / fs_hz;
+        for (i, s) in y.iter_mut().enumerate() {
+            let ph = -TAU * cfg.center_offset_hz * (i as f64) * inv_fs;
+            *s *= Complex64::new(ph.cos(), ph.sin());
+        }
+    }
+    // 4th-order Butterworth damping factors: 2*cos(pi/8) and 2*cos(3*pi/8)
+    apply_biquad_complex(&mut y, fc, fs_hz, 1.847_759_065_022_573_5);
+    apply_biquad_complex(&mut y, fc, fs_hz, 0.765_366_864_730_179_5);
+    if shift {
+        let inv_fs = 1.0 / fs_hz;
+        for (i, s) in y.iter_mut().enumerate() {
+            let ph = TAU * cfg.center_offset_hz * (i as f64) * inv_fs;
+            *s *= Complex64::new(ph.cos(), ph.sin());
+        }
+    }
+    y
+}
+
+/// Exact analytical power transfer function `|H_if(f)|^2` across `[-occ_bw/2, +occ_bw/2]`.
+pub fn if_filter_power_response(
+    cfg: &IfFilterConfig,
+    occ_bw_hz: f64,
+    n_bins: usize,
+) -> Vec<f64> {
+    let fc = (cfg.passband_bw_hz * 0.5).max(50.0);
+    let mut out = Vec::with_capacity(n_bins);
+    for k in 0..n_bins {
+        let frac = ((k as f64) + 0.5) / (n_bins.max(1) as f64) - 0.5;
+        let f_hz = frac * occ_bw_hz;
+        let ratio = (f_hz - cfg.center_offset_hz).abs() / fc;
+        out.push(1.0 / (1.0 + ratio.powi(8)));
+    }
+    out
+}
+
+/// Repeating Morse key-down pattern (1 = key down, 0 = key up) per dit unit for `"CQ DE K7QRM "`.
+const CW_QRM_PATTERN: &[u8] = &[
+    // C: -.-. (11)
+    1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 0, // Q: --.- (13)
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, // word space
+    // D: -..
+    1, 1, 1, 0, 1, 0, 1, 0, 0, 0, // E: .
+    1, 0, 0, 0, 0, 0, 0, 0, // K: -.-
+    1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, // 7: --...
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, // Q: --.-
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, // R: .-.
+    1, 0, 1, 1, 1, 0, 1, 0, 0, 0, // M: --
+    1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Add a continuous-time keyed CW (Morse) interferer with 5 ms raised-cosine edges into `rx_bb`.
+pub fn add_cw_qrm(
+    rx_bb: &mut [Complex64],
+    fs_hz: f64,
+    t0_sec: f64,
+    a_sat: f64,
+    cfg: &CwQrmConfig,
+) {
+    if rx_bb.is_empty() || cfg.wpm <= 0.0 {
+        return;
+    }
+    let dot_sec = (1.2 / cfg.wpm).max(0.02);
+    let edge_sec = 0.005_f64.min(dot_sec * 0.25);
+    let amp = a_sat * 10.0_f64.powf(-cfg.sir_pep_db / 20.0);
+    let pat_len = CW_QRM_PATTERN.len();
+    let inv_fs = 1.0 / fs_hz;
+
+    for (i, s) in rx_bb.iter_mut().enumerate() {
+        let t = t0_sec + (i as f64) * inv_fs;
+        let u = (t / dot_sec).max(0.0);
+        let idx = (u.floor() as usize) % pat_len;
+        let cur = CW_QRM_PATTERN[idx];
+        if cur == 0 {
+            continue;
+        }
+        let prev = CW_QRM_PATTERN[(idx + pat_len - 1) % pat_len];
+        let next = CW_QRM_PATTERN[(idx + 1) % pat_len];
+        let in_dot_sec = (u - u.floor()) * dot_sec;
+        let mut env = 1.0;
+        if prev == 0 && in_dot_sec < edge_sec {
+            env = 0.5 * (1.0 - (PI * in_dot_sec / edge_sec).cos());
+        } else if next == 0 && (dot_sec - in_dot_sec) < edge_sec {
+            env = 0.5 * (1.0 - (PI * (dot_sec - in_dot_sec) / edge_sec).cos());
+        }
+        let ph = TAU * cfg.offset_hz * t;
+        *s += Complex64::new(ph.cos(), ph.sin()) * (amp * env);
+    }
 }
