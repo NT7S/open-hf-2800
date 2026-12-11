@@ -4,10 +4,10 @@
 //! - `core` / `full` (12 canonical scenarios, ~26 s) — standard baseline & regression gate
 //! - `stress` (6 hardware/propagation/QRM stress scenarios, ~20 s) — periodic QSB, overdriven ALC,
 //!   CFO/SRO/hum shack stress, wide->G0 fallback, narrow 2.2 kHz IF filter, and in-band CW QRM
-//! - `extended` (all 25 scenarios: 12 core + 6 stress + 7 additional real-world scenarios, ~75 s) —
-//!   comprehensive baseline including PureSignal/DPD, severe 80m thunderstorm QRN, 5 ms long-path
-//!   echo, weak 500 Hz POTA/SOTA, LBT QRM busy hold, § 97.119 CW ID compliance, and bidirectional
-//!   chat preemption during file transfer.
+//! - `extended` (all 26 scenarios: 12 core + 6 stress + 8 additional real-world scenarios, ~80 s) —
+//!   comprehensive baseline including G6/G7 peak AWGN, PureSignal/DPD, severe 80m thunderstorm QRN,
+//!   5 ms long-path echo, weak 500 Hz POTA/SOTA, LBT QRM busy hold, § 97.119 CW ID compliance, and
+//!   bidirectional chat preemption during file transfer.
 
 use crate::channel::{ChannelConfig, ChannelPreset, PaPreset, PathProfile, QrnPreset, QsbProfile};
 use crate::harness::runner::QsoScenario;
@@ -514,6 +514,21 @@ pub fn backlog_scenarios() -> Vec<QsoScenario> {
         cw_id_sc,
         // B7. Bidirectional QSO: urgent reverse chat during file transfer
         bidir_sc,
+        // B8. Peak G6/G7 AWGN (+34 dB PEP Class AB -> +26.7 dB RX SNR) — verifies top-gear ~6-7 kbps raw ceiling
+        make_scenario(
+            "awgn_g7_34db",
+            "Peak-SNR AWGN (+34 dB PEP Class AB -> +26.7 dB RX SNR) — verifies G6/G7 ~6-7 kbps raw ceiling",
+            PathProfile::new(34.0, ChannelPreset::Awgn, PaPreset::Tier1ClassAb),
+            PathProfile::new(34.0, ChannelPreset::Awgn, PaPreset::Tier1ClassAb),
+            false,
+            32_000,
+            14_105_000.0,
+            5.0,
+            5,
+            4,
+            120.0,
+            3008,
+        ),
     ]
 }
 

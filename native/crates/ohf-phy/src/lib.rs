@@ -37,6 +37,7 @@ pub use framing::{
     unpack_maidenhead_grid, unpack_payload_with_crc32, BeaconInfo, BurstHeader, FramingError,
 };
 pub use harq::{get_ir_harq_codec, HarqSoftEntry, IrHarqCodec};
+pub use hum::{cancel_uw_mains_hum, suppress_narrowband_qrm};
 pub use ldpc::{get_ldpc_code, LdpcDecodeResult, QcLdpcCode};
 pub use linalg::sample_symbols_fractional;
 pub use modem::{DecodeMode, HarqPhyModem, HarqRxResult, PhyError, TxBurst};

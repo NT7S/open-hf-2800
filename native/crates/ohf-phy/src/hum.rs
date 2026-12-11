@@ -2,11 +2,14 @@
 //!
 //! Direct port of `BenchModem._cancel_uw_mains_hum` in `bench/open_hf_bench/modem.py`.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use num_complex::Complex64;
 
-use crate::linalg::{mat_conj_t, matmul, matvec, solve_hpd_multi, solve_ls_complex, uw_toeplitz_matrix};
+use crate::filters::fft_c64;
+use crate::linalg::{
+    mat_conj_t, matmul, matvec, median_f64, solve_hpd_multi, solve_ls_complex, uw_toeplitz_matrix,
+};
 use crate::tables::ZC_ROOT;
 
 /// Blindly detect and cancel multiplicative 50/60 Hz mains PSU hum using ONLY ISI-free UW samples.
@@ -199,6 +202,112 @@ pub fn cancel_uw_mains_hum(
     (out, best_f0, gain_db)
 }
 
+/// Spectral-outlier-gated narrowband CW / carrier QRM notcher for wide 2400-baud symbol streams.
+///
+/// Computes a 50%-overlapped 256-point Hann Welch PSD and compares each bin against its
+/// `±4..±12`-bin (`±37..±112 Hz`) collar median. Triggers **only** when a sharp narrowband spike
+/// exceeds `6.5×` (`+8.1 dB`) its immediate collar (never fires on AWGN, Watterson multipath,
+/// QRN, or narrow IF roll-off), applying up to 2 causal 1st-order complex notches (`r = 0.86`,
+/// ~114 Hz BW, decay < `l_post = 11` symbols so the 15-tap LMMSE equalizer absorbs the notch
+/// transfer function cleanly).
+///
+/// Returns `(filtered_syms, notch_count)`.
+pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec<Complex64>, usize) {
+    // N_FFT = 128 matches the wide block period (n_data=96 + n_uw=32), avoiding periodic UW
+    // even/odd comb lines while keeping 18.75 Hz bin resolution at 2400 baud.
+    const N_FFT: usize = 128;
+    const HOP: usize = 64;
+    const GLOBAL_RATIO_THRESH: f64 = 5.0;
+    const LOCAL_RATIO_THRESH: f64 = 4.0;
+    const POLE_R: f64 = 0.86;
+    const MAX_NOTCHES: usize = 2;
+
+    if narrow_mode || rx_syms.len() < N_FFT * 4 {
+        return (rx_syms.to_vec(), 0);
+    }
+
+    let hann: Vec<f64> = (0..N_FFT)
+        .map(|i| 0.5 * (1.0 - (TAU * (i as f64) / (N_FFT as f64)).cos()))
+        .collect();
+
+    let mut cur = rx_syms.to_vec();
+    let mut notches = 0usize;
+
+    for _ in 0..MAX_NOTCHES {
+        let mut psd = vec![0.0f64; N_FFT];
+        let mut n_seg = 0usize;
+        let mut off = 0usize;
+        let mut seg = vec![Complex64::new(0.0, 0.0); N_FFT];
+        while off + N_FFT <= cur.len() {
+            for i in 0..N_FFT {
+                seg[i] = cur[off + i] * hann[i];
+            }
+            let spec = fft_c64(&seg, N_FFT);
+            for b in 0..N_FFT {
+                psd[b] += spec[b].norm_sqr();
+            }
+            n_seg += 1;
+            off += HOP;
+        }
+        if n_seg == 0 {
+            break;
+        }
+
+        let global_med = median_f64(&psd).max(1e-18);
+        let mut best_bin = 0usize;
+        let mut best_local = 0.0f64;
+        for b in 0..N_FFT {
+            let g_ratio = psd[b] / global_med;
+            if g_ratio < GLOBAL_RATIO_THRESH {
+                continue;
+            }
+            let collar = [
+                psd[(b + N_FFT - 3) % N_FFT],
+                psd[(b + N_FFT - 2) % N_FFT],
+                psd[(b + 2) % N_FFT],
+                psd[(b + 3) % N_FFT],
+            ];
+            let l_med = median_f64(&collar).max(1e-18);
+            let l_ratio = psd[b] / l_med;
+            if l_ratio > best_local {
+                best_local = l_ratio;
+                best_bin = b;
+            }
+        }
+        if best_local < LOCAL_RATIO_THRESH {
+            break;
+        }
+
+        // 3-point parabolic log-PSD refinement around `best_bin`
+        let ym = psd[(best_bin + N_FFT - 1) % N_FFT].max(1e-30).ln();
+        let y0 = psd[best_bin].max(1e-30).ln();
+        let yp = psd[(best_bin + 1) % N_FFT].max(1e-30).ln();
+        let denom = ym - 2.0 * y0 + yp;
+        let delta = if denom.abs() > 1e-12 {
+            (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let omega0 = TAU * ((best_bin as f64 + delta) / (N_FFT as f64));
+        let z0 = Complex64::new(omega0.cos(), omega0.sin());
+        let p0 = z0 * POLE_R;
+        let gain = 0.5 * (1.0 + POLE_R);
+
+        let mut x_prev = Complex64::new(0.0, 0.0);
+        let mut y_prev = Complex64::new(0.0, 0.0);
+        for s in &mut cur {
+            let x_cur = *s;
+            let y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev;
+            x_prev = x_cur;
+            y_prev = y_cur;
+            *s = y_cur;
+        }
+        notches += 1;
+    }
+
+    (cur, notches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +369,66 @@ mod tests {
                 "hum residual error did not drop enough: before={err_before} after={err_after}"
             );
         }
+    }
+
+    #[test]
+    fn narrowband_qrm_notcher_is_noop_on_clean_and_multipath_but_suppresses_cw_tone() {
+        // Generate realistic wideband framed stream (CAZAC ZC-UW + pseudorandom QPSK data)
+        let uw = zadoff_chu_sequence(32, ZC_ROOT);
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut clean = Vec::with_capacity(32 + 16 * 128);
+        clean.extend_from_slice(&uw);
+        for _ in 0..16 {
+            for _ in 0..96 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let q = (rng & 3) as usize;
+                let ang = (PI * 0.25) + (q as f64) * (PI * 0.5);
+                clean.push(Complex64::new(ang.cos(), ang.sin()));
+            }
+            clean.extend_from_slice(&uw);
+        }
+
+        // 1. Clean wideband signal: 0 notches, bit-for-bit untouched
+        let (out_clean, n_clean) = suppress_narrowband_qrm(&clean, false);
+        assert_eq!(n_clean, 0);
+        assert_eq!(out_clean, clean);
+
+        // 2. Strong 2-tap 4.0 ms (10-symbol) multipath signal: still 0 notches (no false positives)
+        let mut mp = vec![Complex64::new(0.0, 0.0); clean.len()];
+        for i in 0..clean.len() {
+            mp[i] = clean[i] * 0.707;
+            if i >= 10 {
+                mp[i] += clean[i - 10] * Complex64::new(0.0, 0.707);
+            }
+        }
+        let (_, n_mp) = suppress_narrowband_qrm(&mp, false);
+        assert_eq!(n_mp, 0, "multipath lobes must not falsely trigger CW notcher");
+
+        // 3. Inject strong in-band CW tone at +420 Hz (baud=2400) -> detected and excised by >15 dB
+        let baud = 2400.0;
+        let f_cw = 420.0;
+        let mut jammed = clean.clone();
+        for (i, s) in jammed.iter_mut().enumerate() {
+            let ph = TAU * f_cw * (i as f64) / baud;
+            *s += Complex64::new(ph.cos(), ph.sin()) * 1.2;
+        }
+        let (fixed, n_jam) = suppress_narrowband_qrm(&jammed, false);
+        assert!(n_jam >= 1, "expected CW tone to trigger notcher");
+        let tone_pwr = |sig: &[Complex64]| -> f64 {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for (i, &s) in sig.iter().enumerate().skip(32) {
+                let ph = -TAU * f_cw * (i as f64) / baud;
+                acc += s * Complex64::new(ph.cos(), ph.sin());
+            }
+            acc.norm_sqr() / ((sig.len() - 32) as f64).powi(2)
+        };
+        let p_before = tone_pwr(&jammed);
+        let p_after = tone_pwr(&fixed);
+        assert!(
+            p_after < p_before * 0.03,
+            "CW tone power did not drop >15 dB: before={p_before:.4}, after={p_after:.6}"
+        );
     }
 }

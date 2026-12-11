@@ -14,8 +14,8 @@ use ohf_bench::harness::{
 use ohf_bench::prop::load_space_weather_json;
 use ohf_bench::scorecard::{
     default_usb_carrier_hz, extract_empirical_trace_from_wav, format_markdown_report,
-    format_terminal_table, grade_on_air_qso, load_session_jsonl, render_html_report,
-    run_digital_twin, QsoMetadata,
+    format_terminal_table, grade_on_air_qso, load_session_input, render_html_report,
+    run_digital_twin, synthesize_metadata_from_hints, QsoMetadata,
 };
 
 #[derive(Parser)]
@@ -55,12 +55,12 @@ enum Cmd {
         #[arg(long)]
         html_out: Option<PathBuf>,
     },
-    /// Grade a real on-air QSO from one or both stations' `ohf_session_*.jsonl` logs.
+    /// Grade a real on-air QSO from `ohf_session_*.jsonl` logs or `ohf-report-*.zip` bundles.
     Score {
-        /// Sender (Station A) JSONL telemetry log.
+        /// Sender (Station A) JSONL telemetry log or `ohf-report-*.zip` diagnostics bundle.
         #[arg(long)]
         log_a: PathBuf,
-        /// Optional Receiver (Station B) JSONL telemetry log.
+        /// Optional Receiver (Station B) JSONL telemetry log or `ohf-report-*.zip` bundle.
         #[arg(long)]
         log_b: Option<PathBuf>,
         /// Optional QSO metadata TOML (grids, band, ERP, noise env).
@@ -82,10 +82,12 @@ enum Cmd {
         #[arg(long)]
         html_out: Option<PathBuf>,
     },
-    /// Fit a Digital Twin channel from real on-air logs and replay in the virtual-time harness.
+    /// Fit a Digital Twin channel from on-air JSONL logs or `ohf-report-*.zip` bundles and replay.
     Twin {
+        /// Station A JSONL log or `ohf-report-*.zip` bundle.
         #[arg(long)]
         log_a: PathBuf,
+        /// Optional Station B JSONL log or `ohf-report-*.zip` bundle.
         #[arg(long)]
         log_b: Option<PathBuf>,
         #[arg(long)]
@@ -206,22 +208,33 @@ fn main() {
             json_out,
             html_out,
         } => {
-            let la = load_session_jsonl(&log_a).unwrap_or_else(|e| {
+            let (la, ha) = load_session_input(&log_a).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(2);
             });
-            let lb = log_b.as_ref().map(|p| {
-                load_session_jsonl(p).unwrap_or_else(|e| {
+            if let Some(h) = &ha {
+                eprintln!("Loaded {} from {}", h.source_entry, log_a.display());
+            }
+            let (lb, hb) = match log_b.as_ref() {
+                Some(p) => {
+                    let (l, h) = load_session_input(p).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    });
+                    if let Some(hh) = &h {
+                        eprintln!("Loaded {} from {}", hh.source_entry, p.display());
+                    }
+                    (Some(l), h)
+                }
+                None => (None, None),
+            };
+            let m = match meta.as_ref() {
+                Some(p) => Some(load_meta(p).unwrap_or_else(|e| {
                     eprintln!("{e}");
                     std::process::exit(2);
-                })
-            });
-            let m = meta.as_ref().map(|p| {
-                load_meta(p).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                })
-            });
+                })),
+                None => synthesize_metadata_from_hints(&la, ha.as_ref(), lb.as_ref(), hb.as_ref()),
+            };
             let sw = swpc.as_ref().map(|p| {
                 load_space_weather_json(p).unwrap_or_else(|e| {
                     eprintln!("{e}");
@@ -270,22 +283,27 @@ fn main() {
             seed,
             json_out,
         } => {
-            let la = load_session_jsonl(&log_a).unwrap_or_else(|e| {
+            let (la, ha) = load_session_input(&log_a).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(2);
             });
-            let lb = log_b.as_ref().map(|p| {
-                load_session_jsonl(p).unwrap_or_else(|e| {
+            let (lb, hb) = match log_b.as_ref() {
+                Some(p) => {
+                    let (l, h) = load_session_input(p).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    });
+                    (Some(l), h)
+                }
+                None => (None, None),
+            };
+            let m = match meta.as_ref() {
+                Some(p) => Some(load_meta(p).unwrap_or_else(|e| {
                     eprintln!("{e}");
                     std::process::exit(2);
-                })
-            });
-            let m = meta.as_ref().map(|p| {
-                load_meta(p).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                })
-            });
+                })),
+                None => synthesize_metadata_from_hints(&la, ha.as_ref(), lb.as_ref(), hb.as_ref()),
+            };
             let cmp = run_digital_twin(&name, &la, lb.as_ref(), m.as_ref(), seed);
             let cards = [cmp.on_air.clone(), cmp.digital_twin.clone()];
             println!("{}", format_terminal_table(&cards));

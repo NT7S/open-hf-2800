@@ -4,7 +4,8 @@
 //! (both v0.4.x legacy logs and v0.5.0 P0 logs with `h_profile_db`/`doppler_hz`/`blanked_frac`).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use chrono::DateTime;
@@ -92,6 +93,17 @@ pub struct ParsedSessionLog {
     pub start_utc_hour: Option<f64>,
 }
 
+/// Optional station/rig hints automatically extracted from `report.json` inside an `ohf-report-*.zip` bundle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BundleReportHints {
+    pub source_entry: String,
+    pub callsign: Option<String>,
+    pub grid: Option<String>,
+    pub rig_model: Option<String>,
+    pub band_power: Option<String>,
+    pub narrow_only: Option<bool>,
+}
+
 /// Combined on-air QSO grade + optional propagation & VOACAP cross-check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnAirGradeReport {
@@ -125,9 +137,147 @@ fn parse_gear_str(s: &str) -> Option<GearId> {
     }
 }
 
+/// Load either a raw `ohf_session_*.jsonl` file or an `ohf-report-*.zip` diagnostics bundle.
+///
+/// When given a `.zip` bundle exported by `ohf-app`, extracts the newest `logs/*.jsonl` (or any
+/// `*.jsonl`) session log and parses `report.json` for station/grid hints.
+pub fn load_session_input(
+    path: &Path,
+) -> Result<(ParsedSessionLog, Option<BundleReportHints>), String> {
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        let txt = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        return Ok((parse_session_jsonl_str(&txt)?, None));
+    }
+
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("read zip {}: {e}", path.display()))?;
+
+    let mut jsonl_names: Vec<String> = Vec::new();
+    let mut has_report_json = false;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} in {}: {e}", path.display()))?;
+        let name = entry.name().to_owned();
+        if name == "report.json" {
+            has_report_json = true;
+        } else if name.to_ascii_lowercase().ends_with(".jsonl") && entry.size() > 0 {
+            jsonl_names.push(name);
+        }
+    }
+    if jsonl_names.is_empty() {
+        return Err(format!(
+            "no non-empty .jsonl session log found inside {}",
+            path.display()
+        ));
+    }
+    // Prefer `logs/*.jsonl`, and sort descending so newest UTC filename (`YYYYMMDD_HHMMSSZ`) wins.
+    jsonl_names.sort_by(|a, b| {
+        let a_logs = a.starts_with("logs/");
+        let b_logs = b.starts_with("logs/");
+        b_logs.cmp(&a_logs).then_with(|| b.cmp(a))
+    });
+    let chosen_name = jsonl_names[0].clone();
+
+    let mut jsonl_txt = String::new();
+    {
+        let mut entry = archive
+            .by_name(&chosen_name)
+            .map_err(|e| format!("extract {chosen_name} from {}: {e}", path.display()))?;
+        entry
+            .read_to_string(&mut jsonl_txt)
+            .map_err(|e| format!("read {chosen_name} from {}: {e}", path.display()))?;
+    }
+
+    let mut hints = BundleReportHints {
+        source_entry: chosen_name,
+        ..Default::default()
+    };
+    if has_report_json {
+        let mut rtxt = String::new();
+        if let Ok(mut rentry) = archive.by_name("report.json") {
+            if rentry.read_to_string(&mut rtxt).is_ok() {
+                if let Ok(v) = serde_json::from_str::<Value>(&rtxt) {
+                    hints.rig_model = v
+                        .get("rig_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned);
+                    hints.band_power = v
+                        .get("band_power")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned);
+                    if let Some(st) = v.get("station") {
+                        hints.callsign = st
+                            .get("callsign")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToOwned::to_owned);
+                        hints.grid = st
+                            .get("grid")
+                            .and_then(Value::as_str)
+                            .filter(|s| s.trim().len() >= 4)
+                            .map(|s| s.trim().to_owned());
+                        hints.narrow_only = st.get("narrow_only").and_then(Value::as_bool);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut parsed = parse_session_jsonl_str(&jsonl_txt)?;
+    if parsed.callsign.is_empty() {
+        if let Some(cs) = &hints.callsign {
+            parsed.callsign = cs.clone();
+        }
+    }
+    if let Some(n) = hints.narrow_only {
+        parsed.narrow_only = parsed.narrow_only || n;
+    }
+    Ok((parsed, Some(hints)))
+}
+
+/// Synthesize default `QsoMetadata` when operator `--meta` is omitted but paired `ohf-report-*.zip`
+/// bundles supply both stations' Maidenhead grids and a dial frequency.
+pub fn synthesize_metadata_from_hints(
+    log_a: &ParsedSessionLog,
+    hints_a: Option<&BundleReportHints>,
+    log_b: Option<&ParsedSessionLog>,
+    hints_b: Option<&BundleReportHints>,
+) -> Option<QsoMetadata> {
+    let grid_a = hints_a?.grid.clone()?;
+    let grid_b = hints_b?.grid.clone()?;
+    let freq_hz = log_a
+        .dial_freq_hz
+        .or_else(|| log_b.and_then(|b| b.dial_freq_hz))?;
+    if freq_hz <= 0.0 {
+        return None;
+    }
+    Some(QsoMetadata {
+        grid_a,
+        grid_b,
+        freq_mhz: freq_hz / 1e6,
+        tx_power_a_w: 100.0,
+        tx_power_b_w: 100.0,
+        ant_gain_a_dbi: 0.0,
+        ant_gain_b_dbi: 0.0,
+        rx_noise_env: "rural".to_owned(),
+        utc_hour: log_a
+            .start_utc_hour
+            .or_else(|| log_b.and_then(|b| b.start_utc_hour)),
+        ptt_turnaround_sec: Some(0.30),
+        payload_bytes: None,
+    })
+}
+
 pub fn load_session_jsonl(path: &Path) -> Result<ParsedSessionLog, String> {
-    let txt = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    parse_session_jsonl_str(&txt)
+    Ok(load_session_input(path)?.0)
 }
 
 pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {

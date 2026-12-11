@@ -189,7 +189,28 @@ def test_closed_loop_acm_controller() -> None:
     assert acm_qsb.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-11.5, peer_recommended_gear="G4", acked=True, rv_used=0) == "G2"
     assert acm_qsb.snr_ewma_db is not None and acm_qsb.snr_ewma_db > 12.0
     assert acm_qsb.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-11.5, peer_recommended_gear="G4", acked=True, rv_used=0) == "G2"
-    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis & Doppler cap)")
+
+    # Python parity check for narrowband CW QRM notcher (no-op on clean/multipath, notches +420 Hz CW)
+    phy_qrm = HARQPhyModem()
+    rng_q = np.random.default_rng(7088)
+    uw32 = phy_qrm.bench._zc_uw(32) if hasattr(phy_qrm.bench, "_zc_uw") else np.exp(-1j * np.pi * 7 * np.arange(32) * (np.arange(32) + 1) / 32.0)
+    qpsk_pts = np.exp(1j * (np.pi * 0.25 + np.pi * 0.5 * rng_q.integers(0, 4, size=(16, 96))))
+    clean_stream = np.concatenate([uw32] + [np.concatenate([qpsk_pts[k], uw32]) for k in range(16)])
+    out_c, n_c = phy_qrm.bench._suppress_narrowband_qrm(clean_stream, narrow_mode=False)
+    assert n_c == 0 and np.array_equal(out_c, clean_stream)
+    mp_stream = 0.707 * clean_stream + 0.707j * np.concatenate([np.zeros(10, dtype=np.complex128), clean_stream[:-10]])
+    _, n_mp = phy_qrm.bench._suppress_narrowband_qrm(mp_stream, narrow_mode=False)
+    assert n_mp == 0, f"Multipath falsely triggered CW notcher: {n_mp}"
+    t_idx = np.arange(len(clean_stream), dtype=np.float64)
+    cw_tone = 1.2 * np.exp(2j * np.pi * 420.0 * t_idx / 2400.0)
+    jammed = clean_stream + cw_tone
+    fixed, n_jam = phy_qrm.bench._suppress_narrowband_qrm(jammed, narrow_mode=False)
+    assert n_jam >= 1, "CW tone must trigger notcher"
+    demod = np.exp(-2j * np.pi * 420.0 * t_idx[32:] / 2400.0)
+    p_before = abs(np.mean(jammed[32:] * demod)) ** 2
+    p_after = abs(np.mean(fixed[32:] * demod)) ** 2
+    assert p_after < p_before * 0.03, f"CW tone suppression too weak: {p_before:.4f} -> {p_after:.6f}"
+    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis, Doppler cap & CW notcher)")
 
 
 def test_two_station_hf_session_multiplexed_and_resumable() -> None:

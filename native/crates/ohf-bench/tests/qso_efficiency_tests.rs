@@ -6,7 +6,8 @@ use ohf_bench::harness::{fast_smoke_scenarios, run_qso_scenario, scenario_by_nam
 use ohf_bench::prop::SpaceWeatherSnapshot;
 use ohf_bench::scorecard::{
     default_usb_carrier_hz, extract_empirical_trace_from_wav, format_terminal_table,
-    grade_on_air_qso, parse_session_jsonl_str, render_html_report, run_digital_twin, QsoMetadata,
+    grade_on_air_qso, load_session_input, parse_session_jsonl_str, render_html_report,
+    run_digital_twin, synthesize_metadata_from_hints, QsoMetadata,
 };
 use ohf_l2::write_wav_mono_16bit;
 use ohf_phy::filters::baseband_to_usb_audio;
@@ -254,4 +255,81 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
         "Genie-L2 bound exceeded on NVIS: {:.1}%",
         r_nvis.scorecard.eta_genie_l2 * 100.0
     );
+
+    // 5. In-band CW QRM notcher regression: >= 900 bps PASS through 18 WPM CW interferer
+    let r_cw = run_qso_scenario(&scenario_by_name("inband_cw_qrm").unwrap());
+    assert!(r_cw.scorecard.completed && r_cw.scorecard.sha256_ok);
+    assert!(
+        r_cw.scorecard.actual_goodput_bps >= 900.0,
+        "inband_cw_qrm regressed: {:.0} bps",
+        r_cw.scorecard.actual_goodput_bps
+    );
+
+    // 6. Peak G6/G7 AWGN (+34 dB PEP) must reach G6 or G7 and exceed 5,000 bps raw incompressible
+    let r_g7 = run_qso_scenario(&scenario_by_name("awgn_g7_34db").unwrap());
+    assert!(r_g7.scorecard.completed && r_g7.scorecard.sha256_ok);
+    assert!(
+        r_g7.scorecard.gear_hist.contains_key("G6") || r_g7.scorecard.gear_hist.contains_key("G7"),
+        "awgn_g7_34db failed to climb into G6/G7: {:?}",
+        r_g7.scorecard.gear_hist
+    );
+    assert!(
+        r_g7.scorecard.actual_goodput_bps >= 5_000.0,
+        "awgn_g7_34db too slow: {:.0} bps (gears={:?})",
+        r_g7.scorecard.actual_goodput_bps,
+        r_g7.scorecard.gear_hist
+    );
+}
+
+#[test]
+fn scorecard_loads_and_grades_ohf_report_zip_bundles_directly() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let make_zip = |fname: &str, report_json: &str, jsonl_name: &str, jsonl_body: &str| {
+        let p = std::env::temp_dir().join(format!("ohf_zip_test_{}_{fname}", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("report.json", opts).unwrap();
+        zw.write_all(report_json.as_bytes()).unwrap();
+        zw.start_file(format!("logs/{jsonl_name}"), opts).unwrap();
+        zw.write_all(jsonl_body.as_bytes()).unwrap();
+        zw.finish().unwrap();
+        p
+    };
+
+    let zip_a = make_zip(
+        "nt7s.zip",
+        r#"{"rig_model":"IC-7300","band_power":"20m 100W","station":{"callsign":"NT7S","grid":"CN85ic","narrow_only":false}}"#,
+        "ohf_session_20261210_180000Z.jsonl",
+        "{\"ts_utc\":\"2026-12-10T18:00:00.000Z\",\"kind\":\"startup\",\"callsign\":\"NT7S\",\"narrow_only\":false,\"dial_freq_hz\":14105000.0}\n\
+{\"ts_utc\":\"2026-12-10T18:00:02.000Z\",\"kind\":\"tx\",\"ftype\":\"DATA_BURST\",\"seq\":10,\"gear\":\"G4\",\"rv\":0,\"wire_bytes\":3240,\"dur_sec\":5.0}\n",
+    );
+    let zip_b = make_zip(
+        "w7aw.zip",
+        r#"{"rig_model":"IC-705","band_power":"20m 10W","station":{"callsign":"W7AW","grid":"CN87uq","narrow_only":false}}"#,
+        "ohf_session_20261210_180000Z.jsonl",
+        "{\"ts_utc\":\"2026-12-10T18:00:00.000Z\",\"kind\":\"startup\",\"callsign\":\"W7AW\",\"narrow_only\":false,\"dial_freq_hz\":14105000.0}\n\
+{\"ts_utc\":\"2026-12-10T18:00:07.500Z\",\"kind\":\"rx\",\"detected\":true,\"hdr_ok\":true,\"pay_ok\":true,\"ftype\":\"DATA_BURST\",\"src\":\"NT7S\",\"dst\":\"W7AW\",\"gear\":\"G4\",\"seq\":10,\"rv\":0,\"harq_rvs\":1,\"payload_bytes\":3240,\"snr_db\":16.0,\"evm_db\":-22.0,\"delay_spread_ms\":0.5,\"coherence\":0.992,\"doppler_hz\":0.3,\"blanked_frac\":0.0,\"h_profile_db\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n",
+    );
+
+    let (la, ha) = load_session_input(&zip_a).expect("load zip_a");
+    let (lb, hb) = load_session_input(&zip_b).expect("load zip_b");
+    let _ = std::fs::remove_file(&zip_a);
+    let _ = std::fs::remove_file(&zip_b);
+
+    assert_eq!(la.callsign, "NT7S");
+    assert_eq!(lb.callsign, "W7AW");
+    assert_eq!(ha.as_ref().and_then(|h| h.grid.as_deref()), Some("CN85ic"));
+    assert_eq!(hb.as_ref().and_then(|h| h.grid.as_deref()), Some("CN87uq"));
+
+    let auto_meta = synthesize_metadata_from_hints(&la, ha.as_ref(), Some(&lb), hb.as_ref())
+        .expect("auto-synthesized QsoMetadata from report.json grids");
+    assert!((auto_meta.freq_mhz - 14.105).abs() < 1e-4);
+
+    let rep = grade_on_air_qso("zip_qso", &la, Some(&lb), Some(&auto_meta), None, false);
+    assert!(rep.scorecard.actual_goodput_bps > 1500.0);
+    assert!(rep.propagation.is_some(), "expected auto propagation envelope from zip grids");
 }

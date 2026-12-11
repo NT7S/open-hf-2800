@@ -22,18 +22,21 @@ ohf-scorecard sim --suite core
 # 3. Hardware, propagation & QRM stress suite (6 scenarios, ~20 s)
 ohf-scorecard sim --suite stress
 
-# 4. Complete extended baseline (all 25 scenarios: 12 core + 6 stress + 7 backlog, ~75 s)
+# 4. Complete extended baseline (all 26 scenarios: 12 core + 6 stress + 8 backlog, ~80 s)
 ohf-scorecard sim --suite extended --md-out report.md --html-out report.html --json-out report.json
 
 # Run any single scenario with per-burst telemetry trace
 ohf-scorecard sim --scenario qsb_deep_fade_survival --verbose
 ```
 
-On-air QSO grading, Digital Twin replay, and passive ZC-UW WAV sounding:
+On-air QSO grading, Digital Twin replay, and passive ZC-UW WAV sounding (accepts either raw `.jsonl` logs or exported `ohf-report-*.zip` diagnostics bundles directly — automatically extracting `logs/*.jsonl` and station Maidenhead grids from `report.json`):
 
 ```bash
-# Grade paired (or single-ended) on-air JSONL logs with ITU-R P.372 + SWPC/VOACAP context
-ohf-scorecard score --log-a station_a.jsonl --log-b station_b.jsonl --meta qso.toml --html-out qso.html
+# Grade paired (or single-ended) on-air JSONL logs or ohf-report-*.zip bundles
+ohf-scorecard score --log-a ohf-report-NT7S.zip --log-b ohf-report-W7AW.zip --html-out qso.html
+
+# Digital Twin replay directly from diagnostic zip bundles
+ohf-scorecard twin --log-a ohf-report-NT7S.zip --log-b ohf-report-W7AW.zip
 
 # Passive channel sounding from a 48 kHz USB-DATA recording -> replayable empirical trace
 ohf-scorecard sound --wav rx_capture.wav --out empirical_trace.json
@@ -42,7 +45,7 @@ ohf-scorecard sim --scenario itur_moderate_20db --empirical empirical_trace.json
 
 ---
 
-## Scenario Catalog (25 Scenarios Across 4 Tiers)
+## Scenario Catalog (26 Scenarios Across 4 Tiers)
 
 ### Tier 1 — Core Canonical Suite (`--suite core` / `--suite full`, 12 scenarios)
 The `*` marks the 4 scenarios included in `--suite fast` (at half payload size for CI).
@@ -73,7 +76,7 @@ The `*` marks the 4 scenarios included in `--suite fast` (at half payload size f
 | S5 | `narrow_if_filter_2200hz` | OHF2800 | Moderate +22 dB + 2.2 kHz 4th-order Butterworth IF (-80 Hz) | Misconfigured narrow SSB crystal/DSP IF filter roll-off & group delay |
 | S6 | `inband_cw_qrm` | OHF2800 | Moderate +20 dB + 18 WPM CW QRM (+420/-380 Hz, +10 dB SIR) | Survival through an active Morse station inside the 2.8 kHz passband |
 
-### Tier 3 — Additional Extended Real-World Scenarios (`--suite extended`, +7 scenarios = 25 total)
+### Tier 3 — Additional Extended Real-World Scenarios (`--suite extended`, +8 scenarios = 26 total)
 
 | # | Scenario | Mode | Path / Impairment Profile | Purpose |
 | -: | :--- | :---: | :--- | :--- |
@@ -84,12 +87,26 @@ The `*` marks the 4 scenarios included in `--suite fast` (at half payload size f
 | B5 | `lbt_qrm_busy_hold` | OHF2800 | Moderate +20 dB + 15 s external QRM window (`t=10..25 s`) | LBT channel-busy hold recovery & Gap 3D attribution |
 | B6 | `part97_cw_id_compliance` | OHF2800 | Moderate +20 dB, `cw_id_enabled=true` (35 s interval) | Quantifies § 97.119 periodic + EOT CW station ID air-time tax |
 | B7 | `bidirectional_chat_during_file` | OHF2800 | Moderate +20 dB, A→B 8 KB file + 3 B→A urgent chats | Stream multiplexing, urgent preemption, and bidirectional SACK telemetry |
+| B8 | `awgn_g7_34db` | OHF2800 | AWGN +34 dB PEP, Tier 1 Class AB (+26.7 dB RX SNR) | Exercises top-gear `G6`/`G7` ramp & steady-state raw incompressible ceiling |
 
 ---
 
 ## Notable Engineering Findings From the Extended Suite
 
-1. **Equalizer Span Horizon (`longpath_echo_5ms`):** Wide 2400-baud L1 Wire v2 uses `l_pre = 3, l_post = 11` (`4.58 ms` post-cursor span), which covers ITU-R NVIS/Auroral (`4.0 ms`) cleanly, while a `5.0 ms` trans-equatorial echo falls 0.42 ms outside `l_post`. Narrow 400-baud `G0` (`l_post = 3` = `7.5 ms`) decodes the same echo at `+21 dB` SNR; holding `G0` when `delay_spread_ms >= 2.25 ms` prevents `G0 ↔ G1` ping-pong on extreme long-path echoes.
-2. **Misconfigured Narrow IF Filter (`narrow_if_filter_2200hz`):** The 3-pass Turbo-FDE absorbed a causal 4th-order Butterworth 2.2 kHz IF filter offset by -80 Hz and still achieved `2,343 bps` (74.8% of Genie-L2) with 100% SHA-256 integrity.
-3. **Automated TX Linearity Diagnosis (`overdriven_alc_pa_28db`):** On an overdriven ALC PA at +28 dB PEP, ACM stayed capped below `G7` (`4,145 bps`, 89.9% Genie-L2) and `ohf-scorecard` automatically diagnosed `TX PA/ALC linearity ceiling (mean EVM -19.0 dB vs 25.1 dB SNR on flat channel)`.
-4. **Closed-Loop ACM & HARQ Gains:** Fixing multipath EVM clamping, steady-state RV0 hysteresis, HARQ NACK double-downshifting, and fading/asymmetric SACK robustness boosted core throughput across fading paths by **+23% to +178%** (e.g., `nvis_40m_3hz_20db`: 859 → 2,393 bps; `awgn_mid_18db`: 1,306 → 2,443 bps; `itur_moderate_20db`: 1,233 → 2,159 bps; `qsb_deep_fade_survival`: 1,057 → 1,616 bps).
+1. **In-Band CW / Carrier QRM Notcher (`inband_cw_qrm`):** Adding a dual-gated Welch PSD narrowband notcher (`suppress_narrowband_qrm` in `ohf-phy::hum` and Python `BenchModem._suppress_narrowband_qrm`, zero wire changes, zero false positives on clean or 4.0 ms equal-amplitude multipath) boosted `inband_cw_qrm` from **409 bps → 1,188 bps (+190.5%)** and cut effective $E_b/N_0$ by **4.7 dB** (+21.2 → +16.5 dB).
+2. **Equalizer Span Horizon (`longpath_echo_5ms`):** Wide 2400-baud L1 Wire v2 uses `l_pre = 3, l_post = 11` (`4.58 ms` post-cursor span), which covers ITU-R NVIS/Auroral (`4.0 ms`) cleanly, while a `5.0 ms` trans-equatorial echo falls 0.42 ms outside `l_post`. Narrow 400-baud `G0` (`l_post = 3` = `7.5 ms`) decodes the same echo at `+21 dB` SNR; holding `G0` when `delay_spread_ms >= 2.25 ms` prevents `G0 ↔ G1` ping-pong on extreme long-path echoes.
+3. **Misconfigured Narrow IF Filter (`narrow_if_filter_2200hz`):** The 3-pass Turbo-FDE absorbed a causal 4th-order Butterworth 2.2 kHz IF filter offset by -80 Hz and still achieved `2,343 bps` (74.8% of Genie-L2) with 100% SHA-256 integrity.
+4. **Automated TX Linearity Diagnosis (`overdriven_alc_pa_28db`):** On an overdriven ALC PA at +28 dB PEP, ACM stayed capped below `G7` (`4,145 bps`, 89.9% Genie-L2) and `ohf-scorecard` automatically diagnosed `TX PA/ALC linearity ceiling (mean EVM -19.0 dB vs 25.1 dB SNR on flat channel)`.
+5. **Closed-Loop ACM & HARQ Gains:** Fixing multipath EVM clamping, steady-state RV0 hysteresis, HARQ NACK double-downshifting, and fading/asymmetric SACK robustness boosted core throughput across fading paths by **+23% to +178%** (e.g., `nvis_40m_3hz_20db`: 859 → 2,393 bps; `awgn_mid_18db`: 1,306 → 2,443 bps; `itur_moderate_20db`: 1,233 → 2,159 bps; `qsb_deep_fade_survival`: 1,057 → 1,616 bps).
+
+---
+
+## Deferred Client & Operator UX Roadmap (Target: v0.5.1)
+
+The P0 telemetry hooks already emitted by v0.5.0 (`h_profile_db`, `doppler_hz`, `blanked_frac`, `noise_var`, `evm_db`, `delay_spread_ms`) enable the following operator-facing `ohf-app` / `ohf-gui` enhancements, intentionally deferred until **v0.5.1** to keep the v0.5.0 native-core & packaging release focused:
+
+1. **Live "TX ALC / Audio Drive Too Hot" Coaching Pill:** When the peer's SACK reports flat-channel EVM ≥ 3.5 dB worse than SNR (`delay_spread_ms < 0.10 ms`), surface a non-intrusive status hint (*"Peer reports TX EVM -19 dB at +25 dB SNR — back off TX drive / ALC"*).
+2. **Live "Narrow Rig IF Filter" Detector + 16-Bar Passband Sparkline:** Inspect `ch_h_profile_db` across consecutive decoded bursts; warn operators when passband outer bins (`-1200..-900 Hz` / `+900..+1200 Hz`) stay consistently 6–10 dB down (*"Passband edges rolled off — check rig IF filter is ≥ 2.8 kHz"*) and optionally render a compact 16-bin channel-response strip near the waterfall.
+3. **Live Channel-Health Strip:** Display live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` in the link status bar so operators immediately see *why* ACM is holding `G2`/`G3` vs. climbing to `G5`/`G7`.
+4. **In-App Post-QSO Gap-to-Capacity Summary:** Compute a lightweight post-QSO efficiency line (*"Achieved X% of channel ceiling, L2 Eb/N0 = +Y dB"*) inside the QSO log / exported `ohf-report-*.zip` summary using `ohf-bench`'s pure-Rust capacity math.
+5. **Future L1 v3 / v0.6 PHY Notes:** Optional QSB oscillation-damping heuristic (if field trials show cyclic HARQ churn under strong periodic Faraday QSB) and revisiting wide-mode `l_post` span if L1 wire geometry is ever revised beyond v2.

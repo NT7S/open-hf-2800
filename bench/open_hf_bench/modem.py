@@ -496,6 +496,74 @@ class BenchModem:
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
 
+    def _suppress_narrowband_qrm(
+        self,
+        rx_syms: np.ndarray,
+        narrow_mode: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust)."""
+        n_fft = 128
+        hop = 64
+        global_ratio_thresh = 5.0
+        local_ratio_thresh = 4.0
+        pole_r = 0.86
+        max_notches = 2
+
+        if narrow_mode or len(rx_syms) < n_fft * 4:
+            return rx_syms, 0
+
+        hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / float(n_fft)))
+        cur = np.array(rx_syms, dtype=np.complex128, copy=True)
+        notches = 0
+
+        for _ in range(max_notches):
+            psd = np.zeros(n_fft, dtype=np.float64)
+            n_seg = 0
+            for off in range(0, len(cur) - n_fft + 1, hop):
+                spec = np.fft.fft(cur[off : off + n_fft] * hann)
+                psd += spec.real ** 2 + spec.imag ** 2
+                n_seg += 1
+            if n_seg == 0:
+                break
+
+            global_med = max(float(np.median(psd)), 1e-18)
+            best_bin = 0
+            best_local = 0.0
+            offsets = np.array([-3, -2, 2, 3], dtype=np.int64)
+            for b in range(n_fft):
+                if float(psd[b]) / global_med < global_ratio_thresh:
+                    continue
+                collar = psd[(b + offsets) % n_fft]
+                l_med = max(float(np.median(collar)), 1e-18)
+                l_ratio = float(psd[b]) / l_med
+                if l_ratio > best_local:
+                    best_local = l_ratio
+                    best_bin = b
+            if best_local < local_ratio_thresh:
+                break
+
+            ym = math.log(max(float(psd[(best_bin - 1) % n_fft]), 1e-30))
+            y0 = math.log(max(float(psd[best_bin]), 1e-30))
+            yp = math.log(max(float(psd[(best_bin + 1) % n_fft]), 1e-30))
+            denom = ym - 2.0 * y0 + yp
+            delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / denom)) if abs(denom) > 1e-12 else 0.0
+            omega0 = 2.0 * math.pi * ((best_bin + delta) / float(n_fft))
+            z0 = complex(math.cos(omega0), math.sin(omega0))
+            p0 = z0 * pole_r
+            gain = 0.5 * (1.0 + pole_r)
+
+            x_prev = 0j
+            y_prev = 0j
+            for i in range(len(cur)):
+                x_cur = complex(cur[i])
+                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
+                x_prev = x_cur
+                y_prev = y_cur
+                cur[i] = y_cur
+            notches += 1
+
+        return cur, notches
+
     def _estimate_uw_cirs(
         self,
         rx_syms: np.ndarray,
@@ -1068,6 +1136,7 @@ class BenchModem:
 
         n_all_syms = n_uw + n_total_blocks * n_block
         all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
+        all_rx_syms, _ = self._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
         all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
             rx_syms=all_rx_syms,
             n_blocks=n_total_blocks,

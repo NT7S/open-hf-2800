@@ -424,6 +424,7 @@ class HARQPhyModem:
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         hdr_rx_syms = _sample_symbols_fractional(mf_hdr, hdr_start_bb, n_uw + hdr_blk * n_block, sps)
+        hdr_rx_syms, _ = self.bench._suppress_narrowband_qrm(hdr_rx_syms, narrow_mode=narrow)
         hdr, hdr_ok, est_snr_hdr, evm_hdr = self._decode_header_with_combining(
             hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, narrow, carrier_hz, blk_cfg.llr_clip
         )
@@ -508,6 +509,7 @@ class HARQPhyModem:
             start_final = pay_origin
 
         all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_uw + n_total_blocks * n_block, sps)
+        all_rx_syms, _ = self.bench._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
         all_rx_syms, hum_f0, hum_gain_db = self.bench._cancel_uw_mains_hum(
             all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
         )

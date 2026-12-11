@@ -25,7 +25,7 @@ use crate::framing::{
     unpack_payload_with_crc32, BeaconInfo, BurstHeader, FramingError,
 };
 use crate::harq::{get_ir_harq_codec, HarqSoftEntry};
-use crate::hum::cancel_uw_mains_hum;
+use crate::hum::{cancel_uw_mains_hum, suppress_narrowband_qrm};
 use crate::ldpc::get_ldpc_code;
 use crate::linalg::sample_symbols_fractional;
 use crate::sync::{
@@ -604,12 +604,13 @@ impl HarqPhyModem {
         let cfo_so_far = sync.cfo_hz + hdr_fine_cfo;
         let bb_c2 = Self::derotate(&sig_clean, cfo_so_far, self.fs_bb);
         let mf_hdr = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
-        let hdr_rx_syms = sample_symbols_fractional(
+        let hdr_rx_syms_raw = sample_symbols_fractional(
             &mf_hdr,
             hdr_start_bb,
             geom.n_uw + geom.hdr_blocks * n_block,
             geom.sps,
         );
+        let (hdr_rx_syms, _) = suppress_narrowband_qrm(&hdr_rx_syms_raw, narrow);
         let (hdr_opt, est_snr_hdr, evm_hdr) = self.decode_header_with_combining(
             &hdr_rx_syms,
             geom.hdr_blocks,
@@ -791,8 +792,9 @@ impl HarqPhyModem {
             geom.n_uw + n_total_blocks * n_block,
             geom.sps,
         );
+        let (all_rx_syms_notched, _) = suppress_narrowband_qrm(&all_rx_syms_raw, narrow);
         let (all_rx_syms, hum_f0, hum_gain_db) = cancel_uw_mains_hum(
-            &all_rx_syms_raw,
+            &all_rx_syms_notched,
             n_total_blocks,
             geom.n_data,
             geom.n_uw,
