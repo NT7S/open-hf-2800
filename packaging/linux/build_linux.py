@@ -38,10 +38,16 @@ def normalize_linux_arch(raw: str = "") -> tuple[str, str]:
 
 
 def deb_version(version: str) -> str:
-    """Convert SemVer `0.5.0-beta.1` to Debian `0.5.0~beta.1` so pre-releases sort below `0.5.0`."""
+    """Convert SemVer `0.5.0-beta.1` to Debian `0.5.0~beta.1` so pre-releases sort below `0.5.0`.
+
+    Every further hyphen becomes `~` as well: a `preview-0.5.0-beta.1-2` build maps to
+    `0.5.0~beta.1~2`, which sorts *below* the real `0.5.0~beta.1` (a leftover hyphen would be read
+    as Debian revision `2` and sort above it, so apt would never upgrade a tester to the release).
+    """
     clean = version.strip().lstrip("vV")
     if "-" in clean:
         base, pre = clean.split("-", 1)
+        pre = re.sub(r"[^0-9A-Za-z.+~]", "~", pre)
         return f"{base}~{pre}"
     return clean
 

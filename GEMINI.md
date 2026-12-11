@@ -1,6 +1,6 @@
-# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4)
+# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality)
 
-Last updated 2026-12-10, after Claude's review of Milestone 4 (`feat/v0.5-packaging`, `a161b09`) and the fixes committed with this file.
+Last updated 2026-12-11, after Claude's review of the link-quality work (`e05c51f..f11e0e0` on `feat/v0.5-packaging`) and the fixes committed with this file.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -118,6 +118,24 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
 ### Open items for M4
 
 1. **On-air and Raspberry Pi checks before tagging** (Jason): one two-rig contact between v0.5 and v0.4 through real soundcards (the cpal + resampler path has never been on air), and one run of the ARM64 `.deb` on a real Pi, including the headless service with an `hw:` device.
+
+## Link quality (`ohf-bench`, ACM, CW notcher, `preview-*` tags) — review results
+
+Reviewed `e05c51f..f11e0e0` (Claude, 2026-12-11): the `ohf-bench` virtual-time harness and scorecard, the `Clock`/`MonoTime` abstraction, ACM changes (hysteresis hold, survival-floor escape, fast QSB EWMA, multipath EVM margin, Doppler cap), robust SACK retry on peer NACK and duplicate DATA, the `G0` hold on narrow delay spread, the CW/carrier notcher, channel telemetry fields, the field-trial capture helper, `preview-*` release tags, and the test-port fix.
+
+**Verified correct:** ACM and engine logic match between Rust and Python line for line; the SACK retry fires at most once per SACK (`retried`); intermediate HARQ NACKs now hold the gear (`rv_used=1`). The `G0` hold on narrow `tau_rms >= 2.25 ms` does not false-trigger: on narrow bursts from 0 to 30 dB, clean channels read 0 ms and a strong 2 ms echo reads about 1.1 ms. The `preview-*` workflow version checks match across jobs, and the updater skips preview tags. The `ohf-bench` simulator internals were not reviewed in depth (test tooling, never ships in the modem).
+
+**Fixed (with tests):**
+1. **The CW notcher broke low-entropy payloads at G3 and above (important).** There is no TX scrambler, so long runs of identical payload bytes put a spectral line in the symbol stream; `suppress_narrowband_qrm` took it for CW and notched the wanted signal. All-`0x00`/`0xFF` payloads, or 600 bytes with the first half zero, failed at G3–G7 even noiseless, while G2 and random data were unaffected; the threshold for a 600-byte G7 burst was 30–40% fixed bytes. Every RV failed the same way (LDPC parity of zero data is zero), so only an ACM drop to G2 recovered; a datagram without an ACK request was lost silently. Stream data is usually compressed first, but datagrams and `compressible=False` streams go on air raw. Fix (Rust `decode_harq_baseband`, Python `HARQPhyModem.decode_harq_baseband`): when the notcher fired, also prepare the un-notched stream. The fast path tries notched then un-notched; the soft-combining path combines each candidate into a copy of the HARQ entry, keeps the first that passes CRC, and otherwise keeps the candidate with the better post-EQ EVM. When the notcher doesn't fire, behaviour is unchanged. Tests: Rust `low_entropy_payloads_decode_despite_cw_notcher_false_trigger` (G3/G4/G7 fast path, plus G7 RV0+RV1 soft path) and `cw_notcher_still_rescues_random_payload_under_strong_carrier`; Python `test_cw_notcher_low_entropy_payload_fallback`. Both regression tests fail with the fallback disabled.
+2. **Stale notcher doc comment** described a 256-point FFT, a ±4..±12 collar and a 6.5× threshold; it now matches the code (128 points, ±2..3, 4×) and records the low-entropy caveat (Rust and Python).
+3. **`h_profile_db` logged with f32 noise in Rust** (`-1.2000000476837158` vs Python `-1.2`): serde_json stores f32 as `f as f64`. Values are now widened and rounded to 0.1 in f64. Test: `rx_channel_fields_log_h_profile_without_f32_noise`.
+4. **Preview packages sorted above the release they preview.** `preview-0.5.0-beta.1-2` mapped to `.deb` `0.5.0~beta.1-2` (Debian revision `2`, above `0.5.0~beta.1`) and Arch `0.5.0.beta.1.2` (above `0.5.0beta1`), so package managers would never upgrade a tester to the real release. Now `0.5.0~beta.1~2` and `0.5.0beta1pre2`; dev-build mapping is unchanged. Tests in `test_packaging_helpers.py`, including real `vercmp`/`dpkg --compare-versions` checks when those tools exist (`vercmp` checked on `random`; `dpkg` runs in CI on Ubuntu).
+
+**Not changed:**
+- The header decode also runs through the notcher but has no un-notched retry, because `decode_header_with_combining` mutates the header soft buffer. Header content is high-entropy, and no false trigger was seen in testing.
+- The updater compares against `CARGO_PKG_VERSION`, so a preview build reports the same version as the release and is not offered it, exactly like dev builds.
+- Python and Rust compute the fast-path `est_noise_var` differently (telemetry only; nothing reads it yet).
+- The ACM hysteresis hold ignores a one-gear-lower peer recommendation that comes from the EVM or Doppler caps while the sender's SNR is in band. This is harmless because it only holds on clean RV0 ACKs.
 
 ## Ground rules that apply to all of the above
 

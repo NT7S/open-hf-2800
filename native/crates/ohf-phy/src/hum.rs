@@ -204,12 +204,16 @@ pub fn cancel_uw_mains_hum(
 
 /// Spectral-outlier-gated narrowband CW / carrier QRM notcher for wide 2400-baud symbol streams.
 ///
-/// Computes a 50%-overlapped 256-point Hann Welch PSD and compares each bin against its
-/// `±4..±12`-bin (`±37..±112 Hz`) collar median. Triggers **only** when a sharp narrowband spike
-/// exceeds `6.5×` (`+8.1 dB`) its immediate collar (never fires on AWGN, Watterson multipath,
-/// QRN, or narrow IF roll-off), applying up to 2 causal 1st-order complex notches (`r = 0.86`,
-/// ~114 Hz BW, decay < `l_post = 11` symbols so the 15-tap LMMSE equalizer absorbs the notch
-/// transfer function cleanly).
+/// Computes a 50%-overlapped 128-point Hann Welch PSD (18.75 Hz bins). A bin is a candidate when
+/// it exceeds `5×` the global median PSD; the strongest candidate is notched only if it also
+/// exceeds `4×` (`+6 dB`) the median of its `±2..±3`-bin (`±37..±56 Hz`) collar. Up to 2 causal
+/// 1st-order complex notches (`r = 0.86`, ~114 Hz BW, decay < `l_post = 11` symbols so the LMMSE
+/// equalizer absorbs the notch transfer function) are applied, each at a parabolic-refined
+/// frequency.
+///
+/// No-op on AWGN, Watterson multipath, QRN and narrow IF roll-off. It **can** falsely fire on
+/// low-entropy payloads (long runs of identical bytes; there is no TX scrambler), so
+/// `HarqPhyModem::decode_harq_baseband` retries un-notched whenever a notched decode fails.
 ///
 /// Returns `(filtered_syms, notch_count)`.
 pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec<Complex64>, usize) {

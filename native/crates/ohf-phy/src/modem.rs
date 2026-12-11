@@ -175,6 +175,26 @@ impl HarqRxResult {
 }
 
 type SoftBufKey = (String, u16, GearId, u16);
+
+/// Post-notch symbol stream with its hum cancellation and UW channel metrics applied.
+struct PreparedStream {
+    all_rx_syms: Vec<Complex64>,
+    hum_f0: f64,
+    hum_gain_db: f64,
+    tau_rms_ms: f64,
+    dop_coh: f64,
+    est_dop_hz: f64,
+}
+
+/// One candidate stream's soft-combining outcome (see the notch fallback in `decode_harq_baseband`).
+struct SoftCandidate {
+    prep_idx: usize,
+    eq: crate::equalizer::EqualizeLlrsResult,
+    entry: HarqSoftEntry,
+    payload: Vec<u8>,
+    pay_ok: bool,
+    raw_dec_bytes: Vec<u8>,
+}
 type HdrSoftEntry = (f64, Vec<f64>);
 type HdrSoftBuf = HashMap<(bool, i32), Vec<HdrSoftEntry>>;
 
@@ -792,27 +812,44 @@ impl HarqPhyModem {
             geom.n_uw + n_total_blocks * n_block,
             geom.sps,
         );
-        let (all_rx_syms_notched, _) = suppress_narrowband_qrm(&all_rx_syms_raw, narrow);
-        let (all_rx_syms, hum_f0, hum_gain_db) = cancel_uw_mains_hum(
-            &all_rx_syms_notched,
-            n_total_blocks,
-            geom.n_data,
-            geom.n_uw,
-            geom.l_pre,
-            geom.l_post,
-            geom.baud,
-        );
-        let (tau_rms_ms, dop_coh) = measure_uw_channel_metrics(
-            &all_rx_syms,
-            n_total_blocks,
-            geom.n_data,
-            geom.n_uw,
-            geom.l_pre,
-            geom.l_post,
-            geom.baud,
-        );
-        let est_dop_hz = doppler_hz_from_coherence(dop_coh, (n_block as f64) / geom.baud);
-        let pay_rx_syms = &all_rx_syms[geom.hdr_blocks * n_block..];
+        let (all_rx_syms_notched, n_notches) = suppress_narrowband_qrm(&all_rx_syms_raw, narrow);
+        // The notcher can mistake a data-induced spectral line (long runs of identical payload
+        // bytes; there is no TX scrambler) for CW QRM and notch the wanted signal. When it fired,
+        // also keep the un-notched stream and fall back to it if the notched decode fails.
+        let prep_stream = |syms: &[Complex64]| -> PreparedStream {
+            let (all_rx_syms, hum_f0, hum_gain_db) = cancel_uw_mains_hum(
+                syms,
+                n_total_blocks,
+                geom.n_data,
+                geom.n_uw,
+                geom.l_pre,
+                geom.l_post,
+                geom.baud,
+            );
+            let (tau_rms_ms, dop_coh) = measure_uw_channel_metrics(
+                &all_rx_syms,
+                n_total_blocks,
+                geom.n_data,
+                geom.n_uw,
+                geom.l_pre,
+                geom.l_post,
+                geom.baud,
+            );
+            let est_dop_hz = doppler_hz_from_coherence(dop_coh, (n_block as f64) / geom.baud);
+            PreparedStream {
+                all_rx_syms,
+                hum_f0,
+                hum_gain_db,
+                tau_rms_ms,
+                dop_coh,
+                est_dop_hz,
+            }
+        };
+        let mut preps = vec![prep_stream(&all_rx_syms_notched)];
+        if n_notches > 0 {
+            preps.push(prep_stream(&all_rx_syms_raw));
+        }
+        let pay_start = geom.hdr_blocks * n_block;
 
         // 4. Payload equalization + Type-II IR-HARQ soft-LLR combining
         let harq_codec = get_ir_harq_codec(spec.code_rate);
@@ -830,97 +867,129 @@ impl HarqPhyModem {
 
         // Fast path: fresh self-decodable RV0 or RV3 tries 3-pass Turbo TV-MMSE/FDE first
         if (rv == 0 || rv == 3) && !has_existing {
-            let fast = equalize_and_decode_blocks(
-                pay_rx_syms,
+            for prep in &preps {
+                let fast = equalize_and_decode_blocks(
+                    &prep.all_rx_syms[pay_start..],
+                    n_pay_blocks,
+                    geom.n_data,
+                    geom.n_uw,
+                    geom.l_pre,
+                    geom.l_post,
+                    spec.modulation,
+                    spec.code_rate,
+                    n_cw,
+                    rv_tag,
+                    turbo_passes,
+                    self.ldpc_max_iter,
+                    blk_cfg.llr_clip,
+                );
+                let raw_bytes = bits_to_bytes(&fast.info_bits);
+                let (payload, pay_ok) =
+                    unpack_payload_with_crc32(&raw_bytes, hdr.payload_len as usize);
+                if pay_ok {
+                    let eq_cap = fast.eq_data.len().min(512);
+                    return HarqRxResult {
+                        detected: true,
+                        header_ok: true,
+                        payload_ok: true,
+                        header: Some(hdr),
+                        payload,
+                        rv,
+                        harq_combined: false,
+                        harq_rv_count: 1,
+                        next_rv_needed: 0,
+                        total_cfo_hz: total_cfo,
+                        sro_ppm,
+                        est_snr_db: fast.est_snr_db,
+                        evm_db: fast.evm_db,
+                        hum_freq_hz: prep.hum_f0,
+                        hum_gain_db: prep.hum_gain_db,
+                        delay_spread_ms: prep.tau_rms_ms,
+                        doppler_coherence: prep.dop_coh,
+                        est_doppler_hz: prep.est_dop_hz,
+                        ch_h_profile_db: fast.ch_h_profile_db,
+                        est_noise_var: fast.est_noise_var,
+                        blanked_fraction: burst_blanked_frac,
+                        carrier_hz,
+                        sync: Some(sync),
+                        tracking: Some(trk_full),
+                        raw_decoded_bytes: Vec::new(),
+                        eq_symbols: fast.eq_data[..eq_cap].to_vec(),
+                    };
+                }
+            }
+        }
+
+        // Soft-buffer HARQ combining path (RV0 fail, or RV1/RV2/RV3 repair). Each candidate stream
+        // is combined into a copy of the soft entry; the first that passes CRC wins, otherwise the
+        // candidate with the best post-EQ EVM is the one kept in the HARQ buffer.
+        let base_entry = self.soft_buf.get(&key).cloned().unwrap_or_else(|| {
+            HarqSoftEntry::new(hdr.seq_num, hdr.gear_id, hdr.payload_len, spec.code_rate, n_cw)
+        });
+        let plen = hdr.payload_len as usize;
+        let mut chosen: Option<SoftCandidate> = None;
+        for (idx, prep) in preps.iter().enumerate() {
+            let eq = equalize_blocks_to_llrs(
+                &prep.all_rx_syms[pay_start..],
                 n_pay_blocks,
                 geom.n_data,
                 geom.n_uw,
                 geom.l_pre,
                 geom.l_post,
                 spec.modulation,
-                spec.code_rate,
-                n_cw,
-                rv_tag,
-                turbo_passes,
-                self.ldpc_max_iter,
                 blk_cfg.llr_clip,
             );
-            let raw_bytes = bits_to_bytes(&fast.info_bits);
-            let (payload, pay_ok) = unpack_payload_with_crc32(&raw_bytes, hdr.payload_len as usize);
-            if pay_ok {
-                let eq_cap = fast.eq_data.len().min(512);
-                return HarqRxResult {
-                    detected: true,
-                    header_ok: true,
-                    payload_ok: true,
-                    header: Some(hdr),
+            let llrs_cw: Vec<f64> = inv_perm.iter().map(|&i| eq.llrs[i]).collect();
+            let mut entry = base_entry.clone();
+            entry.add_llrs(rv, &llrs_cw);
+            let (info_hat, _) = entry.decode_combined(self.ldpc_max_iter.max(35), blk_cfg.llr_clip);
+            let all_dec_bytes = bits_to_bytes(&info_hat);
+            let (payload, pay_ok) = unpack_payload_with_crc32(&all_dec_bytes, plen);
+            let better = match &chosen {
+                None => true,
+                Some(c) => pay_ok || (!c.pay_ok && eq.evm_db < c.eq.evm_db),
+            };
+            if better {
+                chosen = Some(SoftCandidate {
+                    prep_idx: idx,
+                    eq,
+                    entry,
                     payload,
-                    rv,
-                    harq_combined: false,
-                    harq_rv_count: 1,
-                    next_rv_needed: 0,
-                    total_cfo_hz: total_cfo,
-                    sro_ppm,
-                    est_snr_db: fast.est_snr_db,
-                    evm_db: fast.evm_db,
-                    hum_freq_hz: hum_f0,
-                    hum_gain_db,
-                    delay_spread_ms: tau_rms_ms,
-                    doppler_coherence: dop_coh,
-                    est_doppler_hz: est_dop_hz,
-                    ch_h_profile_db: fast.ch_h_profile_db,
-                    est_noise_var: fast.est_noise_var,
-                    blanked_fraction: burst_blanked_frac,
-                    carrier_hz,
-                    sync: Some(sync),
-                    tracking: Some(trk_full),
-                    raw_decoded_bytes: Vec::new(),
-                    eq_symbols: fast.eq_data[..eq_cap].to_vec(),
-                };
+                    pay_ok,
+                    raw_dec_bytes: all_dec_bytes[..plen.min(all_dec_bytes.len())].to_vec(),
+                });
+            }
+            if pay_ok {
+                break;
             }
         }
-
-        // Soft-buffer HARQ combining path (RV0 fail, or RV1/RV2/RV3 repair)
-        let eq = equalize_blocks_to_llrs(
-            pay_rx_syms,
-            n_pay_blocks,
-            geom.n_data,
-            geom.n_uw,
-            geom.l_pre,
-            geom.l_post,
-            spec.modulation,
-            blk_cfg.llr_clip,
-        );
-        let llrs_cw: Vec<f64> = inv_perm.iter().map(|&idx| eq.llrs[idx]).collect();
-
-        if !self.soft_buf.contains_key(&key) {
-            while self.soft_buf.len() >= self.max_harq_entries {
-                if let Some(old_k) = self.soft_order.pop_front() {
-                    self.soft_buf.remove(&old_k);
-                } else {
-                    break;
-                }
-            }
-            self.soft_order.push_back(key.clone());
-            self.soft_buf.insert(
-                key.clone(),
-                HarqSoftEntry::new(hdr.seq_num, hdr.gear_id, hdr.payload_len, spec.code_rate, n_cw),
-            );
-        }
-
-        let entry = self.soft_buf.get_mut(&key).unwrap();
-        entry.add_llrs(rv, &llrs_cw);
-        let (info_hat, _) = entry.decode_combined(self.ldpc_max_iter.max(35), blk_cfg.llr_clip);
-        let all_dec_bytes = bits_to_bytes(&info_hat);
-        let plen = hdr.payload_len as usize;
-        let raw_dec_bytes = all_dec_bytes[..plen.min(all_dec_bytes.len())].to_vec();
-        let (payload, pay_ok) = unpack_payload_with_crc32(&all_dec_bytes, plen);
+        let SoftCandidate {
+            prep_idx,
+            eq,
+            entry,
+            payload,
+            pay_ok,
+            raw_dec_bytes,
+        } = chosen.expect("at least one candidate stream");
+        let prep = &preps[prep_idx];
         let rv_count = entry.rv_count;
         let next_rv = entry.next_requested_rv();
 
         if pay_ok {
             self.soft_buf.remove(&key);
             self.soft_order.retain(|k| k != &key);
+        } else {
+            if !self.soft_buf.contains_key(&key) {
+                while self.soft_buf.len() >= self.max_harq_entries {
+                    if let Some(old_k) = self.soft_order.pop_front() {
+                        self.soft_buf.remove(&old_k);
+                    } else {
+                        break;
+                    }
+                }
+                self.soft_order.push_back(key.clone());
+            }
+            self.soft_buf.insert(key, entry);
         }
 
         let eq_cap = eq.eq_data.len().min(512);
@@ -938,11 +1007,11 @@ impl HarqPhyModem {
             sro_ppm,
             est_snr_db: eq.est_snr_db,
             evm_db: eq.evm_db,
-            hum_freq_hz: hum_f0,
-            hum_gain_db,
-            delay_spread_ms: tau_rms_ms,
-            doppler_coherence: dop_coh,
-            est_doppler_hz: est_dop_hz,
+            hum_freq_hz: prep.hum_f0,
+            hum_gain_db: prep.hum_gain_db,
+            delay_spread_ms: prep.tau_rms_ms,
+            doppler_coherence: prep.dop_coh,
+            est_doppler_hz: prep.est_dop_hz,
             ch_h_profile_db: eq.ch_h_profile_db,
             est_noise_var: eq.est_noise_var,
             blanked_fraction: burst_blanked_frac,
@@ -996,6 +1065,7 @@ impl HarqPhyModem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::TAU;
 
     #[test]
     fn expected_payload_blocks_matches_encoder_for_all_gears_and_rvs() {
@@ -1069,6 +1139,100 @@ mod tests {
             assert!(!res.header_ok && !res.payload_ok && res.header.is_none(), "rv{rv}");
             assert!(dec.soft_buf.is_empty(), "rv{rv}: malformed header must not touch HARQ buffer");
         }
+    }
+
+    /// Deterministic xorshift-based payload / Gaussian noise helpers for the notch tests.
+    struct TestRng(u64);
+    impl TestRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn uniform(&mut self) -> f64 {
+            ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| (self.next_u64() & 0xFF) as u8).collect()
+        }
+        fn gauss(&mut self) -> f64 {
+            let (u1, u2) = (self.uniform(), self.uniform());
+            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+        }
+    }
+
+    /// Pad a burst with silence and add AWGN at `snr_db` in the 2400 Hz signal bandwidth
+    /// (`None` = noiseless) plus an optional CW tone `(offset_hz, amplitude re. RMS signal)`.
+    fn channel(iq: &[Complex64], snr_db: Option<f64>, tone: Option<(f64, f64)>, rng: &mut TestRng) -> Vec<Complex64> {
+        let mut rx = vec![Complex64::new(0.0, 0.0); 2400];
+        rx.extend_from_slice(iq);
+        rx.extend(std::iter::repeat_n(Complex64::new(0.0, 0.0), 2400));
+        let p_sig = iq.iter().map(|z| z.norm_sqr()).sum::<f64>() / iq.len() as f64;
+        if let Some(snr) = snr_db {
+            let var = p_sig * (BASEBAND_FS_HZ as f64 / 2400.0) / 10f64.powf(snr / 10.0);
+            let sd = (var / 2.0).sqrt();
+            for z in rx.iter_mut() {
+                *z += Complex64::new(rng.gauss() * sd, rng.gauss() * sd);
+            }
+        }
+        if let Some((f, amp)) = tone {
+            let a = amp * p_sig.sqrt();
+            for (i, z) in rx.iter_mut().enumerate() {
+                let ph = TAU * f * i as f64 / BASEBAND_FS_HZ as f64;
+                *z += Complex64::new(ph.cos(), ph.sin()) * a;
+            }
+        }
+        rx
+    }
+
+    /// Low-entropy payloads (long runs of identical bytes; no TX scrambler) put a spectral line
+    /// in the symbol stream that the CW notcher mistakes for QRM. Decoding must fall back to the
+    /// un-notched stream instead of failing every RV at G3+.
+    #[test]
+    fn low_entropy_payloads_decode_despite_cw_notcher_false_trigger() {
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x1234_5678_9ABC_DEF1);
+        let mut half_zero = vec![0u8; 300];
+        half_zero.extend(rng.bytes(300));
+        for gear in [GearId::G3, GearId::G4, GearId::G7] {
+            for (name, payload) in [("zeros", vec![0u8; 600]), ("ff", vec![0xFFu8; 600]), ("half-zero", half_zero.clone())] {
+                let tx = modem.encode_harq_burst_default(&payload, gear, "NT7S", 7, 0).unwrap();
+                let rx = channel(&tx.baseband_iq, Some(32.0), None, &mut rng);
+                let mut dec = HarqPhyModem::default();
+                let res = dec.decode_harq_baseband(&rx, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+                assert!(res.header_ok, "{} {name}: header", gear.as_str());
+                assert!(res.payload_ok, "{} {name}: low-entropy payload must decode", gear.as_str());
+                assert_eq!(res.payload, payload);
+            }
+        }
+
+        // Soft-combining path: an RV0 of an all-zero payload below G7 threshold fails, then RV1
+        // must combine and decode even though the notcher fires on both.
+        let payload = vec![0u8; 600];
+        let rv0 = modem.encode_harq_burst_default(&payload, GearId::G7, "NT7S", 9, 0).unwrap();
+        let rv1 = modem.encode_harq_burst_default(&payload, GearId::G7, "NT7S", 9, 1).unwrap();
+        let mut dec = HarqPhyModem::default();
+        let r0 = dec.decode_harq_baseband(&channel(&rv0.baseband_iq, Some(20.0), None, &mut rng), DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r0.header_ok && !r0.payload_ok, "RV0 at 20 dB should fail G7");
+        let r1 = dec.decode_harq_baseband(&channel(&rv1.baseband_iq, Some(22.0), None, &mut rng), DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r1.payload_ok && r1.harq_combined, "RV0+RV1 soft combine must decode");
+        assert_eq!(r1.payload, payload);
+        assert!(dec.soft_buf.is_empty());
+    }
+
+    /// The fallback must not cost the notcher its real job: a strong in-band CW carrier.
+    #[test]
+    fn cw_notcher_still_rescues_random_payload_under_strong_carrier() {
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x0BAD_F00D_DEAD_BEEF);
+        let payload = rng.bytes(400);
+        let tx = modem.encode_harq_burst_default(&payload, GearId::G4, "NT7S", 3, 0).unwrap();
+        let rx = channel(&tx.baseband_iq, Some(28.0), Some((500.0, 2.0)), &mut rng);
+        let mut dec = HarqPhyModem::default();
+        let res = dec.decode_harq_baseband(&rx, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(res.payload_ok, "G4 under a +6 dB CW carrier must still decode via the notcher");
+        assert_eq!(res.payload, payload);
     }
 
     #[test]

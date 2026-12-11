@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import sys
 import time
+from typing import Any
+
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -509,15 +512,31 @@ class HARQPhyModem:
             start_final = pay_origin
 
         all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_uw + n_total_blocks * n_block, sps)
-        all_rx_syms, _ = self.bench._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
-        all_rx_syms, hum_f0, hum_gain_db = self.bench._cancel_uw_mains_hum(
-            all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
-        )
-        tau_rms_ms, dop_coh = self.bench.measure_uw_channel_metrics(
-            all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
-        )
-        est_dop_hz = doppler_hz_from_coherence(dop_coh, float(n_block) / float(baud))
-        pay_rx_syms = all_rx_syms[hdr_blk * n_block :]
+        all_rx_syms_raw = all_rx_syms
+        all_rx_syms_notched, n_notches = self.bench._suppress_narrowband_qrm(all_rx_syms_raw, narrow_mode=narrow)
+
+        # The notcher can mistake a data-induced spectral line (long runs of identical payload bytes;
+        # there is no TX scrambler) for CW QRM and notch the wanted signal. When it fired, also keep
+        # the un-notched stream and fall back to it if the notched decode fails (matches Rust).
+        def _prep_stream(syms: np.ndarray) -> dict[str, Any]:
+            syms_h, hum_f0_c, hum_gain_c = self.bench._cancel_uw_mains_hum(
+                syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+            )
+            tau_c, coh_c = self.bench.measure_uw_channel_metrics(
+                syms_h, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+            )
+            return {
+                "pay_rx_syms": syms_h[hdr_blk * n_block :],
+                "hum_f0": hum_f0_c,
+                "hum_gain_db": hum_gain_c,
+                "tau_rms_ms": tau_c,
+                "dop_coh": coh_c,
+                "est_dop_hz": doppler_hz_from_coherence(coh_c, float(n_block) / float(baud)),
+            }
+
+        preps = [_prep_stream(all_rx_syms_notched)]
+        if n_notches > 0:
+            preps.append(_prep_stream(all_rx_syms_raw))
 
         # 4. Payload equalization + Type-II IR-HARQ soft-LLR combining!
         gear = self.gears[hdr.gear_id]
@@ -534,81 +553,99 @@ class HARQPhyModem:
 
         # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo TV-MMSE/FDE first!
         if rv in (0, 3) and existing is None:
-            info_bits, eq_syms_fast, h_blocks_fast, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
-                pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
-                gear.modulation, gear.code_rate, n_cw, rv_tag,
-                turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
-            )
-            payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
-            if pay_ok:
-                mean_h_pwr = float(np.mean(np.abs(h_blocks_fast) ** 2)) if h_blocks_fast.size else 1.0
-                est_nv_fast = mean_h_pwr / max(10.0 ** (est_snr_db / 10.0), 1e-6)
-                return HARQRxResult(
-                    detected=True, header_ok=True, payload_ok=True, header=hdr, payload=payload,
-                    rv=rv, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
-                    total_cfo_hz=total_cfo, sro_ppm=sro_ppm, est_snr_db=est_snr_db, evm_db=evm_db,
-                    hum_freq_hz=hum_f0, hum_gain_db=hum_gain_db,
-                    delay_spread_ms=tau_rms_ms, doppler_coherence=dop_coh,
-                    est_doppler_hz=est_dop_hz,
-                    ch_h_profile_db=summarize_h_profile_db(h_blocks_fast),
-                    est_noise_var=est_nv_fast,
-                    blanked_fraction=float(burst_blanked_frac),
-                    carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
-                    eq_symbols=eq_syms_fast[:512] if eq_syms_fast is not None else None,
+            for prep in preps:
+                info_bits, eq_syms_fast, h_blocks_fast, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
+                    prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
+                    gear.modulation, gear.code_rate, n_cw, rv_tag,
+                    turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
                 )
+                payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
+                if pay_ok:
+                    mean_h_pwr = float(np.mean(np.abs(h_blocks_fast) ** 2)) if h_blocks_fast.size else 1.0
+                    est_nv_fast = mean_h_pwr / max(10.0 ** (est_snr_db / 10.0), 1e-6)
+                    return HARQRxResult(
+                        detected=True, header_ok=True, payload_ok=True, header=hdr, payload=payload,
+                        rv=rv, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
+                        total_cfo_hz=total_cfo, sro_ppm=sro_ppm, est_snr_db=est_snr_db, evm_db=evm_db,
+                        hum_freq_hz=prep["hum_f0"], hum_gain_db=prep["hum_gain_db"],
+                        delay_spread_ms=prep["tau_rms_ms"], doppler_coherence=prep["dop_coh"],
+                        est_doppler_hz=prep["est_dop_hz"],
+                        ch_h_profile_db=summarize_h_profile_db(h_blocks_fast),
+                        est_noise_var=est_nv_fast,
+                        blanked_fraction=float(burst_blanked_frac),
+                        carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
+                        eq_symbols=eq_syms_fast[:512] if eq_syms_fast is not None else None,
+                    )
 
-        # Extract 1-pass soft LLRs for HARQ soft-buffer combining (RV0 fail, or RV1/RV2/RV3 repair!)
-        llrs_all, eq_syms_soft, h_blocks_soft, est_nv_soft, est_snr_db, evm_db = self._equalize_to_llrs(
-            pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation, llr_clip=blk_cfg.llr_clip
+        # Soft-buffer HARQ combining (RV0 fail, or RV1/RV2/RV3 repair!). Each candidate stream is
+        # combined into a copy of the soft entry; the first that passes CRC wins, otherwise the
+        # candidate with the best post-EQ EVM is the one kept in the HARQ buffer.
+        base_entry = existing if existing is not None else HARQSoftEntry(
+            seq=hdr.seq_num, gear_id=hdr.gear_id, payload_len=hdr.payload_len,
+            code_rate=gear.code_rate, n_cw=n_cw,
         )
-        llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, bits_per_cw)
-
-        if existing is None:
-            if len(self._soft_buf) >= self.max_harq_entries:
-                oldest_key = next(iter(self._soft_buf))
-                del self._soft_buf[oldest_key]
-            existing = HARQSoftEntry(
-                seq=hdr.seq_num, gear_id=hdr.gear_id, payload_len=hdr.payload_len,
-                code_rate=gear.code_rate, n_cw=n_cw,
+        chosen: dict[str, Any] | None = None
+        for prep in preps:
+            llrs_all, eq_syms_soft, h_blocks_soft, est_nv_soft, est_snr_db, evm_db = self._equalize_to_llrs(
+                prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
+                llr_clip=blk_cfg.llr_clip,
             )
-            self._soft_buf[key] = existing
-
-        existing.add_llrs(rv, llrs_cw)
-        info_hat, _, _ = existing.decode_combined(max_iter=max(35, self.sim_cfg.ldpc_max_iter), llr_clip=blk_cfg.llr_clip)
-        raw_dec_bytes = bits_to_bytes(info_hat.reshape(-1))[: hdr.payload_len]
-        payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_hat.reshape(-1)), hdr.payload_len)
-
-        rv_count = existing.rv_count
-        next_rv = existing.next_requested_rv()
+            llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, bits_per_cw)
+            entry = copy.deepcopy(base_entry)
+            entry.add_llrs(rv, llrs_cw)
+            info_hat, _, _ = entry.decode_combined(max_iter=max(35, self.sim_cfg.ldpc_max_iter), llr_clip=blk_cfg.llr_clip)
+            dec_bytes = bits_to_bytes(info_hat.reshape(-1))
+            payload, pay_ok = unpack_payload_with_crc32(dec_bytes, hdr.payload_len)
+            better = chosen is None or pay_ok or (not chosen["pay_ok"] and evm_db < chosen["evm_db"])
+            if better:
+                chosen = {
+                    "prep": prep, "entry": entry, "payload": payload, "pay_ok": pay_ok,
+                    "raw_dec_bytes": dec_bytes[: hdr.payload_len], "eq_syms": eq_syms_soft,
+                    "h_blocks": h_blocks_soft, "est_nv": est_nv_soft, "est_snr_db": est_snr_db, "evm_db": evm_db,
+                }
+            if pay_ok:
+                break
+        assert chosen is not None
+        prep = chosen["prep"]
+        entry = chosen["entry"]
+        pay_ok = chosen["pay_ok"]
+        rv_count = entry.rv_count
+        next_rv = entry.next_requested_rv()
         if pay_ok:
             self._soft_buf.pop(key, None)
+        else:
+            if key not in self._soft_buf and len(self._soft_buf) >= self.max_harq_entries:
+                oldest_key = next(iter(self._soft_buf))
+                del self._soft_buf[oldest_key]
+            self._soft_buf[key] = entry
+        eq_syms_soft = chosen["eq_syms"]
 
         return HARQRxResult(
             detected=True,
             header_ok=True,
             payload_ok=pay_ok,
             header=hdr,
-            payload=payload if pay_ok else b"",
+            payload=chosen["payload"] if pay_ok else b"",
             rv=rv,
             harq_combined=(rv_count > 1),
             harq_rv_count=rv_count,
             next_rv_needed=0 if pay_ok else next_rv,
             total_cfo_hz=total_cfo,
             sro_ppm=sro_ppm,
-            est_snr_db=est_snr_db,
-            evm_db=evm_db,
-            hum_freq_hz=hum_f0,
-            hum_gain_db=hum_gain_db,
-            delay_spread_ms=tau_rms_ms,
-            doppler_coherence=dop_coh,
-            est_doppler_hz=est_dop_hz,
-            ch_h_profile_db=summarize_h_profile_db(h_blocks_soft),
-            est_noise_var=float(est_nv_soft),
+            est_snr_db=chosen["est_snr_db"],
+            evm_db=chosen["evm_db"],
+            hum_freq_hz=prep["hum_f0"],
+            hum_gain_db=prep["hum_gain_db"],
+            delay_spread_ms=prep["tau_rms_ms"],
+            doppler_coherence=prep["dop_coh"],
+            est_doppler_hz=prep["est_dop_hz"],
+            ch_h_profile_db=summarize_h_profile_db(chosen["h_blocks"]),
+            est_noise_var=float(chosen["est_nv"]),
             blanked_fraction=float(burst_blanked_frac),
             carrier_hz=float(carrier_hz),
             sync=sync,
             tracking=trk_full,
-            raw_decoded_bytes=b"" if pay_ok else raw_dec_bytes,
+            raw_decoded_bytes=b"" if pay_ok else chosen["raw_dec_bytes"],
             eq_symbols=eq_syms_soft[:512] if eq_syms_soft is not None else None,
         )
 

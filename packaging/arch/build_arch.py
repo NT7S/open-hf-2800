@@ -24,6 +24,14 @@ def arch_pkgver(version: str) -> str:
     m = re.match(r"^(\d+(?:\.\d+)*)-([A-Za-z]+)\.?(\d+)$", clean)
     if m:
         return f"{m.group(1)}{m.group(2).lower()}{m.group(3)}"
+    # `preview-*` builds append `-<suffix>` to the base version. Map the suffix to a glued
+    # `pre<suffix>` segment so `vercmp 0.5.0beta1pre2 0.5.0beta1` == `-1`: a preview sorts below
+    # the release it previews (a `.`-separated suffix would sort above it).
+    m = re.match(r"^(\d+(?:\.\d+)*)(?:-([A-Za-z]+)\.?(\d+))?-(\d[0-9A-Za-z.]*|[0-9A-Za-z.]+)$", clean)
+    if m and (m.group(2) is not None or m.group(4)[0].isdigit()):
+        pre = f"{m.group(2).lower()}{m.group(3)}" if m.group(2) is not None else ""
+        suffix = re.sub(r"[^0-9A-Za-z]", "", m.group(4)).lower()
+        return f"{m.group(1)}{pre}pre{suffix}"
     return re.sub(r"[^0-9A-Za-z._]", ".", clean)
 
 

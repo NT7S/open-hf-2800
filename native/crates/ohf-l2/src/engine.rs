@@ -6624,7 +6624,14 @@ impl EngineCore {
 
 fn insert_rx_channel_fields(m: &mut JsonMap<String, JsonValue>, rx: &HarqRxResult) {
     if !rx.ch_h_profile_db.is_empty() {
-        m.insert("h_profile_db".to_owned(), json!(rx.ch_h_profile_db));
+        // Widen through f64 rounding: serde_json stores f32 as `f as f64`, which would log
+        // `-1.2000000476837158` instead of Python's `-1.2`.
+        let prof: Vec<f64> = rx
+            .ch_h_profile_db
+            .iter()
+            .map(|&v| (f64::from(v) * 10.0).round() / 10.0)
+            .collect();
+        m.insert("h_profile_db".to_owned(), json!(prof));
     }
     m.insert("doppler_hz".to_owned(), json!(round2(rx.est_doppler_hz)));
     m.insert("blanked_frac".to_owned(), json!(round4(rx.blanked_fraction)));
@@ -6781,6 +6788,42 @@ mod tests {
     use super::*;
     use crate::backend::SimChannelHub;
     use ohf_phy::BurstHeader;
+
+    #[test]
+    fn rx_channel_fields_log_h_profile_without_f32_noise() {
+        let rx = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 15.0,
+            evm_db: -20.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.5,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.3,
+            ch_h_profile_db: vec![-1.2, 0.1, 0.0, 2.7],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let mut m = JsonMap::new();
+        insert_rx_channel_fields(&mut m, &rx);
+        let text = serde_json::to_string(&m["h_profile_db"]).unwrap();
+        assert_eq!(text, "[-1.2,0.1,0.0,2.7]");
+    }
 
     fn make_engine(callsign: &str, unattended: bool) -> (OpenHFLinkEngine, Arc<crate::backend::SimRigBackend>) {
         let hub = SimChannelHub::new();

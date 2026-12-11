@@ -144,8 +144,26 @@ class PortableArchiveTests(unittest.TestCase):
 
 
     def test_deb_version_handles_preview_suffix(self) -> None:
-        self.assertEqual(deb_version("0.5.0-beta.1-2"), "0.5.0~beta.1-2")
-        self.assertEqual(arch_pkgver("0.5.0-beta.1-2"), "0.5.0.beta.1.2")
+        # A preview must sort *below* the release it previews (dpkg: `~` < end; vercmp: glued
+        # `pre` segment < end), or package managers never upgrade testers to the real release.
+        self.assertEqual(deb_version("0.5.0-beta.1-2"), "0.5.0~beta.1~2")
+        self.assertEqual(deb_version("0.5.0-beta.1-rc1"), "0.5.0~beta.1~rc1")
+        self.assertEqual(deb_version("0.5.0-2"), "0.5.0~2")
+        self.assertNotIn("-", deb_version("0.5.0-beta.1-2"))  # no Debian revision
+        self.assertEqual(arch_pkgver("0.5.0-beta.1-2"), "0.5.0beta1pre2")
+        self.assertEqual(arch_pkgver("0.5.0-beta.1-rc.1"), "0.5.0beta1prerc1")
+        self.assertEqual(arch_pkgver("0.5.0-2"), "0.5.0pre2")
+        self.assertEqual(arch_pkgver("0.5.0-dev.abc1234"), "0.5.0.dev.abc1234")  # dev builds unchanged
+        vercmp = shutil.which("vercmp")
+        if vercmp:
+            for pre, rel in (("0.5.0-beta.1-2", "0.5.0-beta.1"), ("0.5.0-2", "0.5.0")):
+                out = subprocess.run([vercmp, arch_pkgver(pre), arch_pkgver(rel)], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout.strip(), "-1", f"{pre} must sort below {rel}")
+        dpkg = shutil.which("dpkg")
+        if dpkg:
+            for pre, rel in (("0.5.0-beta.1-2", "0.5.0-beta.1"), ("0.5.0-2", "0.5.0")):
+                rc = subprocess.run([dpkg, "--compare-versions", deb_version(pre), "lt", deb_version(rel)]).returncode
+                self.assertEqual(rc, 0, f"{pre} must sort below {rel}")
 
     def test_release_workflow_supports_preview_tags(self) -> None:
         wf = (PACKAGING_ROOT.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

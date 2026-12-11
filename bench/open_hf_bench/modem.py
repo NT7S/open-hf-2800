@@ -501,7 +501,11 @@ class BenchModem:
         rx_syms: np.ndarray,
         narrow_mode: bool = False,
     ) -> tuple[np.ndarray, int]:
-        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust)."""
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
+
+        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
+        retries un-notched whenever a notched decode fails.
+        """
         n_fft = 128
         hop = 64
         global_ratio_thresh = 5.0

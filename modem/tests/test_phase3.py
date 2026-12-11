@@ -213,6 +213,47 @@ def test_closed_loop_acm_controller() -> None:
     print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis, Doppler cap & CW notcher)")
 
 
+def test_cw_notcher_low_entropy_payload_fallback() -> None:
+    """Low-entropy payloads (no TX scrambler) falsely trigger the CW notcher; decode must fall back (matches Rust)."""
+    rng = np.random.default_rng(4242)
+    sigma_hi = pep_noise_variance_per_sample(32.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)
+
+    def _noisy(iq: np.ndarray, s2: float) -> np.ndarray:
+        pad = np.concatenate([np.zeros(1800, dtype=np.complex128), iq, np.zeros(900, dtype=np.complex128)])
+        return pad + np.sqrt(s2 / 2.0) * (rng.standard_normal(len(pad)) + 1j * rng.standard_normal(len(pad)))
+
+    tx = HARQPhyModem()
+    half_zero = bytes(300) + rng.bytes(300)
+    for gear in ("G3", "G4", "G7"):
+        for name, payload in (("zeros", bytes(600)), ("ff", b"\xff" * 600), ("half-zero", half_zero)):
+            burst = tx.encode_harq_burst(payload, gear_id=gear, callsign="NT7S", seq_num=7, rv=0)
+            rx_phy = HARQPhyModem()
+            fired: list[int] = []
+            orig = rx_phy.bench._suppress_narrowband_qrm
+
+            def _spy(syms: np.ndarray, narrow_mode: bool = False, _orig=orig, _fired=fired):
+                out, n = _orig(syms, narrow_mode=narrow_mode)
+                _fired.append(n)
+                return out, n
+
+            rx_phy.bench._suppress_narrowband_qrm = _spy
+            res = rx_phy.decode_harq_baseband(_noisy(burst.baseband_iq, sigma_hi), mode="wide")
+            assert max(fired) >= 1, f"{gear} {name}: precondition, notcher should falsely fire"
+            assert res.payload_ok and res.payload == payload, f"{gear} {name}: low-entropy payload must decode"
+
+    # Soft-combining path: sub-threshold RV0 of an all-zero G7 payload fails, RV1 must combine and decode.
+    payload = bytes(600)
+    rv0 = tx.encode_harq_burst(payload, gear_id="G7", callsign="NT7S", seq_num=9, rv=0)
+    rv1 = tx.encode_harq_burst(payload, gear_id="G7", callsign="NT7S", seq_num=9, rv=1)
+    rx_phy = HARQPhyModem()
+    r0 = rx_phy.decode_harq_baseband(_noisy(rv0.baseband_iq, pep_noise_variance_per_sample(20.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)), mode="wide")
+    assert r0.header_ok and not r0.payload_ok
+    r1 = rx_phy.decode_harq_baseband(_noisy(rv1.baseband_iq, pep_noise_variance_per_sample(22.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)), mode="wide")
+    assert r1.payload_ok and r1.harq_combined and r1.payload == payload
+    assert not rx_phy._soft_buf
+    print("[PASS] test_cw_notcher_low_entropy_payload_fallback (G3/G4/G7 zero/0xFF runs, RV0+RV1 soft path)")
+
+
 def test_two_station_hf_session_multiplexed_and_resumable() -> None:
     """Full over-the-air simulated RF session (NT7S <-> W7AW) through Moderate Watterson + CFO + live SNR fade."""
     hub = SimHFChannelHub(
@@ -632,6 +673,7 @@ if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
     test_closed_loop_acm_controller()
+    test_cw_notcher_low_entropy_payload_fallback()
     test_streaming_preamble_detector_and_comp_negotiation()
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()
