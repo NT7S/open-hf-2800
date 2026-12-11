@@ -672,6 +672,11 @@ impl AppState {
                     .decode(data_b64.as_bytes())
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
+                let extracted_grid = if stream_id == StreamId::Qso as u8 || stream_id == StreamId::RawCq as u8 {
+                    extract_maidenhead_grid(&text).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 self.upsert_heard(
                     &src,
                     snr_db.unwrap_or(0.0),
@@ -679,7 +684,7 @@ impl AppState {
                     carrier_hz.unwrap_or(1500.0),
                     rf_freq_hz,
                     &gear,
-                    "",
+                    &extracted_grid,
                     &[],
                     "DGRAM",
                 );
@@ -743,6 +748,21 @@ impl AppState {
                 if self.qso_feed.len() >= MAX_QSO_FEED {
                     self.qso_feed.pop_front();
                 }
+                let bw_lbl = if gear.eq_ignore_ascii_case("G0") {
+                    "500 Hz"
+                } else {
+                    "Wide"
+                };
+                let grid_s = if grid.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {grid}")
+                };
+                let caps_s = if caps_names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · caps: {}", caps_names.join(","))
+                };
                 self.qso_feed.push_back(QsoFeedItem {
                     utc: Utc::now(),
                     src,
@@ -751,9 +771,8 @@ impl AppState {
                     gear,
                     snr_db,
                     text: format!(
-                        "Beacon {grid} {} dBm {}",
+                        "Beacon ({bw_lbl}){grid_s} {} dBm{caps_s}",
                         pwr_dbm.unwrap_or(0),
-                        caps_names.join(",")
                     ),
                     addressed_to_us: false,
                 });
@@ -899,7 +918,14 @@ impl AppState {
         if !gear.is_empty() {
             entry.gear = gear.to_owned();
         }
-        if !grid.is_empty() {
+        if !grid.is_empty()
+            && (entry.grid.is_empty()
+                || grid.len() >= entry.grid.len()
+                || !entry
+                    .grid
+                    .to_ascii_uppercase()
+                    .starts_with(&grid.to_ascii_uppercase()))
+        {
             entry.grid = grid.to_owned();
         }
         if !caps.is_empty() {
@@ -2138,6 +2164,11 @@ impl AppController {
         (self.wake_ui)();
     }
 
+    pub fn clear_heard(&self) {
+        self.state.lock().unwrap().heard.clear();
+        (self.wake_ui)();
+    }
+
     pub fn save_config(&self) {
         {
             let mut st = self.state.lock().unwrap();
@@ -2689,6 +2720,46 @@ fn persist_settings_fields(
     to_save.save_profile(profile)
 }
 
+/// Extract a 4- or 6-character Maidenhead grid locator (e.g. `CN85` or `CN85kb`) from a QSO/CQ
+/// datagram payload so `Heard Stations` displays grids even before a micro-beacon arrives.
+fn extract_maidenhead_grid(text: &str) -> Option<String> {
+    for raw in text.split_whitespace().rev() {
+        let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok.len() != 4 && tok.len() != 6 {
+            continue;
+        }
+        let b = tok.as_bytes();
+        let f0 = b[0].to_ascii_uppercase();
+        let f1 = b[1].to_ascii_uppercase();
+        if !(b'A'..=b'R').contains(&f0) || !(b'A'..=b'R').contains(&f1) {
+            continue;
+        }
+        if !b[2].is_ascii_digit() || !b[3].is_ascii_digit() {
+            continue;
+        }
+        // Explicitly exclude common QSO shorthand that happens to match `[A-R]{2}[0-9]{2}`.
+        if tok.eq_ignore_ascii_case("RR73") {
+            continue;
+        }
+        if tok.len() == 6 {
+            let s4 = b[4].to_ascii_lowercase();
+            let s5 = b[5].to_ascii_lowercase();
+            if !(b'a'..=b'x').contains(&s4) || !(b'a'..=b'x').contains(&s5) {
+                continue;
+            }
+            return Some(format!(
+                "{}{}{}{}{}{}",
+                f0 as char, f1 as char, b[2] as char, b[3] as char, s4 as char, s5 as char
+            ));
+        }
+        return Some(format!(
+            "{}{}{}{}",
+            f0 as char, f1 as char, b[2] as char, b[3] as char
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod wake_pacer_tests {
     use super::*;
@@ -2715,5 +2786,74 @@ mod wake_pacer_tests {
         // Even if configured for 60 Hz, software renderer caps wakes at 10 Hz (~90 ms).
         assert!(!p.should_wake(t0 + Duration::from_millis(45), 60, true, false));
         assert!(p.should_wake(t0 + Duration::from_millis(95), 60, true, false));
+    }
+
+    #[test]
+    fn maidenhead_extraction_and_beacon_rx_grid_and_mode_formatting() {
+        assert_eq!(extract_maidenhead_grid("CQ POTA DE NT7S-2 CN85"), Some("CN85".into()));
+        assert_eq!(extract_maidenhead_grid("NT7S-1 DE NT7S-2 +14 cn85KB"), Some("CN85kb".into()));
+        assert_eq!(extract_maidenhead_grid("NT7S-1 DE NT7S-2 RR73"), None);
+        assert_eq!(extract_maidenhead_grid("HELLO WORLD"), None);
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        // Narrow G0 beacon with WIDE station capability populates 6-char grid and clearly distinguishes
+        // the beacon's own 500 Hz mode from the station's `caps: WIDE` flag.
+        st.apply_event(ServerEvent::BeaconRx {
+            src: "NT7S-2".into(),
+            grid: "CN85kb".into(),
+            pwr_dbm: Some(40),
+            caps: ohf_proto::beacon_caps::WIDE,
+            caps_names: vec!["WIDE".into()],
+            beacon_seq: 2,
+            gear: "G0".into(),
+            snr_db: Some(23.7),
+            evm_db: Some(-14.2),
+            carrier_hz: Some(600.0),
+            rf_freq_hz: Some(14_115_000.0),
+            delay_spread_ms: Some(0.0),
+            coherence: Some(1.0),
+        });
+        let h = st.heard.get("NT7S-2").expect("heard entry from beacon");
+        assert_eq!(h.grid, "CN85kb");
+        let bcn_item = st.qso_feed.back().expect("beacon feed item");
+        assert_eq!(bcn_item.text, "Beacon (500 Hz) CN85kb 40 dBm · caps: WIDE");
+
+        // Subsequent 4-char QSO datagram from same square must not downgrade the 6-char grid.
+        st.apply_event(ServerEvent::DgramRx {
+            src: "NT7S-2".into(),
+            dst: "CQ".into(),
+            addressed_to_us: false,
+            stream_id: StreamId::Qso as u8,
+            seq: 100,
+            gear: "N2".into(),
+            snr_db: Some(25.0),
+            evm_db: Some(-14.5),
+            cfo_hz: Some(-10.6),
+            carrier_hz: Some(600.0),
+            rf_freq_hz: Some(14_115_000.0),
+            delay_spread_ms: Some(0.0),
+            coherence: Some(1.0),
+            data_b64: B64.encode(b"CQ POTA DE NT7S-2 CN85"),
+        });
+        assert_eq!(st.heard.get("NT7S-2").unwrap().grid, "CN85kb");
+
+        // A station heard ONLY via QSO datagram still gets its 4-char grid populated.
+        st.apply_event(ServerEvent::DgramRx {
+            src: "W7AW-1".into(),
+            dst: "CQ".into(),
+            addressed_to_us: false,
+            stream_id: StreamId::Qso as u8,
+            seq: 101,
+            gear: "G2".into(),
+            snr_db: Some(15.0),
+            evm_db: Some(-13.0),
+            cfo_hz: Some(0.0),
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: Some(14_115_000.0),
+            delay_spread_ms: Some(0.0),
+            coherence: Some(1.0),
+            data_b64: B64.encode(b"CQ POTA DE W7AW-1 CN87"),
+        });
+        assert_eq!(st.heard.get("W7AW-1").unwrap().grid, "CN87");
     }
 }

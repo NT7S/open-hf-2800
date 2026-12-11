@@ -594,7 +594,7 @@ class OpenHFLinkEngine:
         self._last_sent_sack = None
         self._last_data_ack_seq = None
         if old_peer is not None:
-            self.phy.clear_peer_entries(old_peer.callsign)
+            self.phy.clear_peer_entries(old_peer.format())
         for st in self._streams.values():
             st.tx_offset = 0
             st.tx_acked_offset = 0
@@ -3699,7 +3699,7 @@ class OpenHFLinkEngine:
                 peer = self.peer_addr if self.state == "CONNECTED" else None
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
-            if peer is not None and rx.header.callsign == peer.callsign:
+            if peer is not None and rx.header.callsign.upper() == peer.format().upper():
                 self._send_sack(
                     peer,
                     ack_seq=rx.header.seq_num,

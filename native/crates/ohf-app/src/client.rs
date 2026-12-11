@@ -100,12 +100,28 @@ impl OhfConnection {
                                 }
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                                     if val.get("ok").is_some() {
-                                        if let Ok(resp) = serde_json::from_value::<ControlResp>(val) {
-                                            let _ = resp_tx.send(resp);
+                                        match serde_json::from_value::<ControlResp>(val) {
+                                            Ok(resp) => {
+                                                let _ = resp_tx.send(resp);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[ohf-client] Failed to parse ControlResp: {e}");
+                                            }
                                         }
-                                    } else if let Ok(ev) = serde_json::from_value::<ServerEvent>(val)
-                                    {
-                                        on_ev(ev);
+                                    } else {
+                                        let ev_name = val
+                                            .get("event")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("?")
+                                            .to_owned();
+                                        match serde_json::from_value::<ServerEvent>(val) {
+                                            Ok(ev) => on_ev(ev),
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[ohf-client] Dropped ServerEvent ({ev_name}): {e}"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }

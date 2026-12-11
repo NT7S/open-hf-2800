@@ -865,11 +865,13 @@ impl L2ApiServer {
 
                 let prev_ack = cbs.on_dgram_ack.take();
                 cbs.on_dgram_ack = Some(Arc::new(move |ack| {
+                    // Emit only `ack_seq` (matching Python's api_server.py): `ServerEvent::DgramAck`
+                    // maps `#[serde(alias = "ack_seq")] seq`, so including both keys fails serde
+                    // deserialization with `duplicate field 'seq'`.
                     i_ack.broadcast(&json!({
                         "event": "DGRAM_ACK",
                         "src": ack.src,
                         "ack_seq": ack.ack_seq,
-                        "seq": ack.ack_seq,
                         "ok": ack.ok,
                         "snr_db": ack.snr_db,
                         "evm_db": ack.evm_db,
@@ -882,16 +884,14 @@ impl L2ApiServer {
 
                 let prev_bcn = cbs.on_beacon_rx.take();
                 cbs.on_beacon_rx = Some(Arc::new(move |bcn| {
+                    // `bcn.spot` already carries `tx_grid` and `tx_pwr_dbm` (matching Python's
+                    // api_server.py). Do NOT also insert `grid`/`pwr_dbm`: `ServerEvent::BeaconRx`
+                    // uses `#[serde(alias = "tx_grid")]` / `#[serde(alias = "tx_pwr_dbm")]`, and
+                    // serde rejects objects containing both a field name and its alias.
                     let mut obj = bcn.spot.as_object().cloned().unwrap_or_default();
                     obj.insert("event".into(), json!("BEACON_RX"));
                     obj.insert("beacon_seq".into(), json!(bcn.beacon_seq));
                     obj.insert("caps_names".into(), json!(bcn.caps_names));
-                    if let Some(g) = obj.get("tx_grid").cloned() {
-                        obj.entry("grid").or_insert(g);
-                    }
-                    if let Some(p) = obj.get("tx_pwr_dbm").cloned() {
-                        obj.entry("pwr_dbm").or_insert(p);
-                    }
                     i_bcn.broadcast(&JsonValue::Object(obj));
                     if let Some(ref p) = prev_bcn {
                         p(bcn);
@@ -1280,5 +1280,112 @@ mod tests {
         assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(240)));
         let r = call(json!({"cmd": "SET_TX_GAIN", "gain": 0.42}));
         assert_eq!((r["ok"].clone(), r["gain"].clone()), (json!(true), json!(0.42)));
+    }
+
+    #[test]
+    fn beacon_rx_and_dgram_ack_broadcasts_deserialize_into_server_event() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("NT7S-1");
+        let engine = Arc::new(
+            OpenHFLinkEngine::new(
+                ohf_l2::EngineConfig::new("NT7S-1"),
+                backend,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let srv = L2ApiServer::start(Arc::clone(&engine), "127.0.0.1", 0, None, None, None).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", srv.bound_port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        // Consume initial LINK_STATUS pushed on connect.
+        let mut init_line = String::new();
+        reader.read_line(&mut init_line).unwrap();
+        let init_ev: ohf_proto::ServerEvent = serde_json::from_str(init_line.trim()).unwrap();
+        assert!(matches!(init_ev, ohf_proto::ServerEvent::LinkStatus(_)));
+
+        // Fire the exact on_beacon_rx and on_dgram_ack callbacks wired by L2ApiServer::start.
+        let (bcn_cb, ack_cb) = {
+            let mut b = None;
+            let mut a = None;
+            engine.update_callbacks(|cbs| {
+                b = cbs.on_beacon_rx.clone();
+                a = cbs.on_dgram_ack.clone();
+            });
+            (b.expect("on_beacon_rx"), a.expect("on_dgram_ack"))
+        };
+        bcn_cb(ohf_l2::BeaconRxInfo {
+            spot: json!({
+                "src": "NT7S-2",
+                "dst": "BEACON",
+                "ftype": "BEACON",
+                "gear": "G0",
+                "mode": "OHF500",
+                "carrier_hz": 600.0,
+                "snr_db": 23.7,
+                "evm_db": -14.1,
+                "tx_grid": "CN85kb",
+                "tx_pwr_dbm": 40,
+                "caps": 64,
+            }),
+            beacon_seq: 3,
+            caps_names: vec!["WIDE".to_owned()],
+        });
+        ack_cb(ohf_l2::DgramAckInfo {
+            src: "NT7S-2".to_owned(),
+            ack_seq: 55,
+            ok: true,
+            snr_db: Some(21.5),
+            evm_db: Some(-18.5),
+            rec_gear: Some("G4".to_owned()),
+        });
+
+        let mut bcn_line = String::new();
+        reader.read_line(&mut bcn_line).unwrap();
+        let ev_bcn: ohf_proto::ServerEvent =
+            serde_json::from_str(bcn_line.trim()).expect("BEACON_RX must parse into ServerEvent");
+        match ev_bcn {
+            ohf_proto::ServerEvent::BeaconRx {
+                src,
+                grid,
+                pwr_dbm,
+                caps,
+                caps_names,
+                beacon_seq,
+                gear,
+                ..
+            } => {
+                assert_eq!(src, "NT7S-2");
+                assert_eq!(grid, "CN85kb");
+                assert_eq!(pwr_dbm, Some(40));
+                assert_eq!(caps, 64);
+                assert_eq!(caps_names, vec!["WIDE"]);
+                assert_eq!(beacon_seq, 3);
+                assert_eq!(gear, "G0");
+            }
+            other => panic!("expected BeaconRx, got {other:?}"),
+        }
+
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ev_ack: ohf_proto::ServerEvent =
+            serde_json::from_str(ack_line.trim()).expect("DGRAM_ACK must parse into ServerEvent");
+        match ev_ack {
+            ohf_proto::ServerEvent::DgramAck { src, seq, rec_gear, .. } => {
+                assert_eq!(src, "NT7S-2");
+                assert_eq!(seq, 55);
+                assert_eq!(rec_gear.as_deref(), Some("G4"));
+            }
+            other => panic!("expected DgramAck, got {other:?}"),
+        }
+
+        srv.stop();
     }
 }

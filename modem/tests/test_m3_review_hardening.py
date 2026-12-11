@@ -234,6 +234,44 @@ def test_winlink_ctrl_line_buffer_is_capped() -> None:
     print("[PASS] Winlink control port closes a client whose line exceeds MAX_TNC_CTRL_LINE_BYTES")
 
 
+def test_ssid_peer_receives_harq_nack_on_crc_fail() -> None:
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    hub = SimHFChannelHub()
+    eng = OpenHFLinkEngine("NT7S-2", SimRigBackend(hub, "NT7S-2"), cw_id_enabled=False)
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("NT7S-1")
+        eng.session_id = 0x1234
+        eng.session_carrier_hz = 1500.0
+
+    tx_phy = HARQPhyModem()
+    frame = L2Frame(
+        ftype=FrameType.DATA,
+        src=CallsignAddress.parse("NT7S-1"),
+        dst=CallsignAddress.parse("NT7S-2"),
+        seq=47482,
+        session_id=0x1234,
+        payload=bytes([0x5A]) * 600,
+    )
+    tx_bb = tx_phy.encode_harq_burst(pack_l2_frame(frame), "G5", "NT7S-1", 47482, rv=0).baseband_iq.copy()
+    tx_bb[(len(tx_bb) * 6) // 10 :] = 0.0  # Keep preamble/header intact; break payload CRC
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_bb, fs_hz=48000, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+
+    with eng._lock:
+        assert len(eng._pending_control_tx) == 1, f"expected NACK SACK for SSID peer, got {eng._pending_control_tx}"
+        sack = eng._pending_control_tx[0].frame
+        assert sack.ftype == FrameType.SACK
+        assert sack.dst.format() == "NT7S-1"
+        assert sack.meta["ack_seq"] == 47482
+        assert sack.meta["ok"] is False
+        assert sack.meta["next_rv"] == 1
+    print("[PASS] SSID peer receives HARQ NACK SACK on payload CRC fail")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -241,4 +279,5 @@ if __name__ == "__main__":
     test_api_rejects_non_numeric_fields_and_preserves_state()
     test_api_line_buffer_is_capped()
     test_winlink_ctrl_line_buffer_is_capped()
+    test_ssid_peer_receives_harq_nack_on_crc_fail()
     print("[PASS] All M3 review hardening tests passed!")

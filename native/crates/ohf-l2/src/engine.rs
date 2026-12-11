@@ -837,7 +837,7 @@ impl EngineState {
     }
 
     fn reset_session_state_locked(&mut self, keep_queued: bool) -> Option<String> {
-        let old_peer = self.peer_addr.as_ref().map(|a| a.callsign.clone());
+        let old_peer = self.peer_addr.as_ref().map(CallsignAddress::format_call);
         self.in_flight = None;
         self.retry_subframes.clear();
         self.rx_delivered_seqs.clear();
@@ -5532,7 +5532,7 @@ impl EngineCore {
                 (p, st.session_carrier_hz, st.session_id)
             };
             if let Some(peer) = peer_opt {
-                if hdr.callsign.eq_ignore_ascii_case(&peer.callsign) {
+                if hdr.callsign.eq_ignore_ascii_case(&peer.format_call()) {
                     self.send_sack(
                         peer,
                         hdr.seq_num,
@@ -6762,15 +6762,16 @@ fn round3(v: f64) -> f64 {
 }
 
 fn beacon_caps_names(caps: u8) -> Vec<String> {
+    use ohf_proto::beacon_caps;
     const TABLE: &[(u8, &str)] = &[
-        (0x01, "CHAT"),
-        (0x02, "FILE"),
-        (0x04, "BBS"),
-        (0x08, "WINLINK"),
-        (0x10, "APRS"),
-        (0x20, "IGATE"),
-        (0x40, "DTN"),
-        (0x80, "NARROW"),
+        (beacon_caps::QRP, "QRP"),
+        (beacon_caps::POTA, "POTA"),
+        (beacon_caps::SOTA, "SOTA"),
+        (beacon_caps::IGATE, "IGATE"),
+        (beacon_caps::BBS, "BBS"),
+        (beacon_caps::WINLINK, "WINLINK"),
+        (beacon_caps::WIDE, "WIDE"),
+        (beacon_caps::SPOTTER, "SPOTTER"),
     ];
     TABLE
         .iter()
@@ -7160,5 +7161,71 @@ mod tests {
             .unwrap()
             .iter()
             .any(|t| t.contains("unparseable SACK rec_gear=\"N7\"")));
+    }
+
+    #[test]
+    fn beacon_caps_names_matches_python_bitmask() {
+        assert_eq!(beacon_caps_names(0x00), Vec::<String>::new());
+        assert_eq!(beacon_caps_names(ohf_proto::beacon_caps::WIDE), vec!["WIDE"]);
+        assert_eq!(
+            beacon_caps_names(0xFF),
+            vec!["QRP", "POTA", "SOTA", "IGATE", "BBS", "WINLINK", "WIDE", "SPOTTER"]
+        );
+    }
+
+    #[test]
+    fn ssid_peer_receives_harq_nack_on_crc_fail_and_clears_entries() {
+        let (eng, _rig) = make_engine("NT7S-2", false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("NT7S-1").unwrap());
+            st.session_id = 0x1234;
+            st.session_carrier_hz = 1500.0;
+        }
+        // Encode a real G5 burst from NT7S-1 (with SSID) and corrupt its payload symbols so
+        // the header decodes cleanly (`hdr.callsign == "NT7S-1"`) while payload CRC fails.
+        let tx_phy = ohf_phy::HarqPhyModem::new(16);
+        let mut frame = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("NT7S-1").unwrap(),
+            CallsignAddress::parse("NT7S-2").unwrap(),
+        );
+        frame.seq = 47482;
+        frame.session_id = 0x1234;
+        frame.payload = vec![0x5Au8; 600];
+        let wire = pack_l2_frame(&frame).unwrap();
+        let tx_burst = tx_phy
+            .encode_harq_burst(&wire, GearId::G5, "NT7S-1", 47482, 0, 1500.0, 0.0)
+            .unwrap();
+        let mut tx_bb = tx_burst.baseband_iq;
+        // Zero out the last 40% of the burst (payload region) while leaving preamble/header intact
+        // so the header decodes cleanly while payload CRC fails.
+        let cut = (tx_bb.len() * 6) / 10;
+        for s in &mut tx_bb[cut..] {
+            *s = num_complex::Complex64::new(0.0, 0.0);
+        }
+        let pkt = RxBurstPacket::from_baseband(tx_bb, 1500.0, ohf_phy::DecodeMode::Wide);
+        eng.core.handle_rx_packet(pkt);
+
+        // NT7S-2 MUST have queued a NACK SACK (ok=false, next_rv=1) to NT7S-1!
+        let sack = {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(
+                st.pending_control_tx.len(),
+                1,
+                "expected HARQ NACK SACK to be queued for SSID peer NT7S-1"
+            );
+            st.pending_control_tx[0].frame.clone()
+        };
+        assert_eq!(sack.ftype, FrameType::Sack);
+        assert_eq!(sack.dst.format_call(), "NT7S-1");
+        assert_eq!(sack.meta_get("ack_seq").and_then(cbor_as_i64), Some(47482));
+        assert_eq!(sack.meta_get("ok").and_then(cbor_as_bool), Some(false));
+        assert_eq!(sack.meta_get("next_rv").and_then(cbor_as_i64), Some(1));
+
+        // Resetting session state must return the full SSID callsign ("NT7S-1") so PHY HARQ entries clear.
+        let old_peer = eng.core.state.lock().unwrap().reset_session_state_locked(false);
+        assert_eq!(old_peer.as_deref(), Some("NT7S-1"));
     }
 }
