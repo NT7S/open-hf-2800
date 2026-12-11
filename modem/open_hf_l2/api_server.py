@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from pathlib import Path
 import queue
 import socket
@@ -46,6 +47,53 @@ def _req_bool(req: dict[str, Any], key: str, default: bool | None) -> bool | Non
     if isinstance(v, int) and v in (0, 1):
         return bool(v)
     raise ValueError(f"'{key}' must be a boolean (true/false), got {json.dumps(v)}")
+
+
+_U8_MAX = 0xFF
+_U16_MAX = 0xFFFF
+_U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
+
+
+def _req_uint(req: dict[str, Any], key: str, default: int | None, max_value: int = _U64_MAX) -> int | None:
+    """Strict unsigned integer request field (same rule as Rust `parse_opt_u64`/`_u16`/`_u8` in api_srv.rs).
+
+    Missing/null -> `default`; a JSON integer in `0..=max_value` is accepted; anything else (strings, booleans,
+    floats such as `1.0`, negative or out-of-range numbers) raises instead of being coerced with `int()`.
+    """
+    v = req.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"'{key}' must be a non-negative integer, got {json.dumps(v)}")
+    if v < 0 or v > _U64_MAX:
+        raise ValueError(f"'{key}' must be a non-negative integer, got {v}")
+    if v > max_value:
+        raise ValueError(f"'{key}' out of range (0..={max_value}), got {v}")
+    return v
+
+
+def _req_float(req: dict[str, Any], key: str, default: float | None) -> float | None:
+    """Strict finite number request field (same rule as Rust `parse_opt_f64` in api_srv.rs).
+
+    Missing/null -> `default`; any finite JSON number is accepted; strings, booleans and NaN/Infinity raise.
+    """
+    v = req.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"'{key}' must be a number, got {json.dumps(v)}")
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError(f"'{key}' must be a finite number, got {v}")
+    return f
+
+
+def _req_opt_str(req: dict[str, Any], key: str) -> str | None:
+    """Optional string request field: missing/null -> None; any other non-string raises (Rust parity)."""
+    v = req.get(key)
+    if v is None or isinstance(v, str):
+        return v
+    raise ValueError(f"'{key}' must be a string, got {json.dumps(v)}")
 
 
 class L2ApiServer:
@@ -422,7 +470,7 @@ class L2ApiServer:
             if cmd == "STATUS":
                 return {"ok": True, "event": "LINK_STATUS", **self.engine.get_status()}
             if cmd == "CONNECT":
-                c_hz = float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None
+                c_hz = _req_float(req, "carrier_hz", None)
                 self.engine.connect(str(req["peer"]), initial_gear=req.get("gear"), carrier_hz=c_hz)
                 return {"ok": True, "cmd": cmd}
             if cmd == "DISCONNECT":
@@ -438,17 +486,17 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd, "cw_id_enabled": enabled}
             if cmd == "STREAM_OPEN":
                 self.engine.open_stream(
-                    stream_id=int(req.get("stream_id", 1)),
+                    stream_id=_req_uint(req, "stream_id", 1, _U8_MAX),
                     name=str(req.get("name", "")),
                     compressible=_req_bool(req, "compressible", True),
                     urgent=_req_bool(req, "urgent", False),
-                    resume_offset=int(req.get("resume_offset", 0)),
+                    resume_offset=_req_uint(req, "resume_offset", 0),
                 )
                 return {"ok": True, "cmd": cmd}
             if cmd == "STREAM_DATA":
                 raw = base64.b64decode(req["data_b64"])
                 q_len = self.engine.send_stream_data(
-                    stream_id=int(req.get("stream_id", 1)),
+                    stream_id=_req_uint(req, "stream_id", 1, _U8_MAX),
                     data=raw,
                     fin=_req_bool(req, "fin", False),
                     urgent=_req_bool(req, "urgent", None),
@@ -456,7 +504,9 @@ class L2ApiServer:
                 )
                 return {"ok": True, "cmd": cmd, "tx_buf_bytes": q_len}
             if cmd == "STREAM_RESUME":
-                self.engine.request_stream_resume(int(req.get("stream_id", 1)), int(req.get("rx_offset", 0)))
+                self.engine.request_stream_resume(
+                    _req_uint(req, "stream_id", 1, _U8_MAX), _req_uint(req, "rx_offset", 0)
+                )
                 return {"ok": True, "cmd": cmd}
             if cmd == "DGRAM_TX":
                 raw = base64.b64decode(req["data_b64"])
@@ -464,12 +514,12 @@ class L2ApiServer:
                     dst_callsign=str(req.get("dst", "CQ")),
                     payload=raw,
                     gear_id=req.get("gear"),
-                    stream_id=int(req.get("stream_id", 0)),
-                    seq=int(req["seq"]) if req.get("seq") is not None else None,
-                    rv=int(req.get("rv", 0)),
+                    stream_id=_req_uint(req, "stream_id", 0, _U8_MAX),
+                    seq=_req_uint(req, "seq", None, _U16_MAX),
+                    rv=_req_uint(req, "rv", 0, _U8_MAX),
                     ack_req=_req_bool(req, "ack_req", False),
-                    carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
-                    backoff_ms=float(req.get("backoff_ms", 0.0)),
+                    carrier_hz=_req_float(req, "carrier_hz", None),
+                    backoff_ms=_req_float(req, "backoff_ms", 0.0),
                 )
                 return {"ok": True, "cmd": cmd, "seq": seq}
             if cmd == "DGRAM_CANCEL":
@@ -485,17 +535,17 @@ class L2ApiServer:
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "tx_hold": hold}
             if cmd == "TX_CANCEL":
-                seq = req.get("seq")
+                seq = _req_uint(req, "seq", None, _U16_MAX)
                 kind = req.get("kind")
                 n = self.engine.cancel_pending_tx(
-                    None if seq is None else int(seq),
+                    seq,
                     kind=str(kind) if kind is not None else None,
                 )
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "cancelled": n}
             if cmd == "SET_BUSY_SETTINGS":
                 ok, cur, err = self.engine.set_busy_settings(
-                    req.get("sensitivity"), req.get("extra_offset_db"), source="api"
+                    _req_opt_str(req, "sensitivity"), _req_float(req, "extra_offset_db", None), source="api"
                 )
                 resp = {"ok": ok, "cmd": cmd, **cur}
                 if err:
@@ -503,7 +553,7 @@ class L2ApiServer:
                 self._broadcast_status()
                 return resp
             if cmd == "SET_TX_EXPIRE":
-                applied = self.engine.set_tx_expire(req.get("tx_expire_sec"), source="api")
+                applied = self.engine.set_tx_expire(_req_float(req, "tx_expire_sec", None), source="api")
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "tx_expire_sec": applied}
             if cmd == "SET_IGNORE_BUSY":
@@ -515,32 +565,35 @@ class L2ApiServer:
                 self._broadcast_status()
                 return resp
             if cmd == "GET_HEARD":
-                max_age = float(req["max_age_sec"]) if req.get("max_age_sec") is not None else None
+                max_age = _req_float(req, "max_age_sec", None)
                 return {"ok": True, "cmd": cmd, "heard": self.engine.get_heard(max_age_sec=max_age)}
             if cmd == "BEACON_TX":
                 bseq = self.engine.send_beacon_now(
                     grid=req.get("grid"),
-                    pwr_dbm=int(req["pwr_dbm"]) if req.get("pwr_dbm") is not None else None,
-                    caps=int(req["caps"]) if req.get("caps") is not None else None,
+                    pwr_dbm=_req_uint(req, "pwr_dbm", None, _U8_MAX),
+                    caps=_req_uint(req, "caps", None, _U8_MAX),
                     narrow_mode=_req_bool(req, "narrow", None),
-                    carrier_hz=float(req["carrier_hz"]) if req.get("carrier_hz") is not None else None,
+                    carrier_hz=_req_float(req, "carrier_hz", None),
                 )
                 return {"ok": True, "cmd": cmd, "beacon_seq": bseq}
             if cmd == "BEACON_CONFIG":
                 cfg = self.engine.configure_beacon(
                     grid=str(req.get("grid", "")),
-                    pwr_dbm=int(req.get("pwr_dbm", 37)),
-                    interval_sec=float(req.get("interval_sec", 0.0)),
-                    caps=int(req.get("caps", 0)),
+                    pwr_dbm=_req_uint(req, "pwr_dbm", 37, _U8_MAX),
+                    interval_sec=_req_float(req, "interval_sec", 0.0),
+                    caps=_req_uint(req, "caps", 0, _U8_MAX),
                     narrow_mode=_req_bool(req, "narrow", True),
-                    carrier_hz=float(req.get("carrier_hz", 1500.0)),
+                    carrier_hz=_req_float(req, "carrier_hz", 1500.0),
                 )
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "config": cfg}
             if cmd in ("SET_FREQ", "QSY"):
-                raw_hz = req.get("freq_hz")
-                raw_mhz = req.get("freq_mhz")
+                # Strict like Rust: a wrong-typed field is an error and never clears the manual dial frequency.
+                raw_hz = _req_float(req, "freq_hz", None)
+                raw_mhz = _req_float(req, "freq_mhz", None)
                 raw_txt = req.get("freq")
+                if raw_txt is not None and (isinstance(raw_txt, bool) or not isinstance(raw_txt, (str, int, float))):
+                    raise ValueError(f"'freq' must be a frequency string or number, got {json.dumps(raw_txt)}")
                 if cmd == "SET_FREQ" and raw_hz is None and raw_mhz is None and raw_txt is None:
                     self.engine.backend.set_manual_freq_hz(None)
                     st = self.engine.get_status()
@@ -601,7 +654,8 @@ class L2ApiServer:
                     pass
                 return {"ok": True, "cmd": cmd, "ports": ports}
             if cmd == "SET_WATERFALL_FPS":
-                fps = int(req.get("fps", 60))
+                fps = _req_uint(req, "fps", 60)
+                fps = max(15, min(240, fps))
                 if self.telemetry_server is not None:
                     fps = self.telemetry_server.set_fps(fps)
                 return {"ok": True, "cmd": cmd, "fps": fps}
@@ -612,16 +666,16 @@ class L2ApiServer:
                     return {"ok": False, "cmd": cmd, "error": "PTT_TEST is blocked while TX Hold is enabled"}
                 if self.engine.backend.is_tx_active():
                     return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
-                dur_ms = max(100, min(1000, int(req.get("duration_ms", 500))))
+                dur_ms = max(100, min(1000, _req_uint(req, "duration_ms", 500)))
                 ok = self.engine.backend.test_ptt(dur_ms)
                 resp_ptt: dict[str, Any] = {"ok": ok, "cmd": cmd, "duration_ms": dur_ms}
                 if not ok:
                     resp_ptt["error"] = "PTT driver did not acknowledge key-up (check CAT/CI-V baud, address, or serial port)"
                 return resp_ptt
             if cmd == "SET_TX_GAIN":
-                if "gain" not in req:
+                gain_f = _req_float(req, "gain", None)
+                if gain_f is None:
                     return {"ok": False, "cmd": cmd, "error": "SET_TX_GAIN requires 'gain'"}
-                gain_f = float(req["gain"])
                 applied = self.engine.set_tx_gain(gain_f)
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "gain": round(applied, 3)}
@@ -635,8 +689,8 @@ class L2ApiServer:
                     self.engine.stop_calibrate_tx()
                     self._broadcast_status()
                     return {"ok": True, "cmd": cmd, "mode": "stop"}
-                dur = float(req["duration_sec"]) if req.get("duration_sec") is not None else None
-                gain = float(req["gain"]) if req.get("gain") is not None else None
+                dur = _req_float(req, "duration_sec", None)
+                gain = _req_float(req, "gain", None)
                 ok, info = self.engine.start_calibrate_tx(mode=mode, duration_sec=dur, gain=gain)
                 if not ok:
                     return {"ok": False, "cmd": cmd, **info}

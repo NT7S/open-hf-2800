@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import json
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +41,23 @@ def wait_ready(proc: subprocess.Popen, label: str, timeout: float = 20.0) -> dic
         if s.startswith("OHF_READY "):
             return json.loads(s[len("OHF_READY ") :])
     raise TimeoutError(f"{label} timed out waiting for OHF_READY")
+
+
+def drain_output(proc: subprocess.Popen, label: str) -> deque:
+    """Keep reading a daemon's merged stdout/stderr after OHF_READY.
+
+    Without a reader the pipe fills once the daemon has logged ~64 KiB, and the daemon then blocks on its
+    next write. The last lines are kept so a failure can show what each daemon was doing.
+    """
+    tail: deque = deque(maxlen=200)
+
+    def pump() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            tail.append(line.rstrip("\n"))
+
+    threading.Thread(target=pump, name=f"drain-{label}", daemon=True).start()
+    return tail
 
 
 def wait_event(client: L2ApiClient, pred, timeout: float = 15.0) -> dict:
@@ -144,9 +163,12 @@ def main(argv: list[str] | None = None) -> int:
             text=True,
         )
 
+        tails: dict[str, deque] = {}
         try:
             r_ready = wait_ready(rust_proc, "ohf-modemd")
             p_ready = wait_ready(py_proc, "ohf-daemon")
+            tails["ohf-modemd"] = drain_output(rust_proc, "ohf-modemd")
+            tails["ohf-daemon"] = drain_output(py_proc, "ohf-daemon")
             print(f"[PASS] Both daemons emitted OHF_READY: rust_api=:{r_ready['api_port']} py_api=:{p_ready['api_port']}")
 
             c_rust = L2ApiClient("127.0.0.1", r_ready["api_port"])
@@ -198,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
             c_py.close()
             print("ALL RUST <-> PYTHON CROSS-STACK UDP INTEROP CHECKS PASSED!")
             return 0
+        except BaseException:
+            for label, tail in tails.items():
+                print(f"--- last {len(tail)} output lines from {label} ---", file=sys.stderr)
+                for line in list(tail):
+                    print(f"  {line}", file=sys.stderr)
+            raise
         finally:
             for proc in (rust_proc, py_proc):
                 try:

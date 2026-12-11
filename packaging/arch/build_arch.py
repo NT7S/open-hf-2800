@@ -40,27 +40,39 @@ def render_pkgbuild_for_local_tarball(template_text: str, version: str, tarball_
     pkgver = arch_pkgver(tagver)
     out = re.sub(r"(?m)^_tagver=.*$", f"_tagver={tagver}", template_text)
     out = re.sub(r"(?m)^pkgver=.*$", f"pkgver={pkgver}", out)
+    out = re.sub(r"(?m)^_srcdir=.*$", f"_srcdir={SOURCE_TOP_PREFIX}{tagver}", out)
     out = re.sub(r"(?m)^source=.*$", f'source=("{tarball_name}")', out)
     out = re.sub(r"(?m)^sha256sums=.*$", f"sha256sums=('{tarball_sha256}')", out)
     return out
 
 
+SOURCE_TOP_PREFIX = "open-hf-2800-"
+
+
+def tracked_files(repo_root: Path) -> list[str]:
+    """Paths git tracks in `repo_root` (working-tree contents, so uncommitted edits are included).
+
+    Untracked files (local logs, inboxes, scratch data) are never packed. `safe.directory` lets the
+    unprivileged makepkg user read a checkout owned by another user (the Arch CI container).
+    """
+    proc = subprocess.run(
+        ["git", "-c", f"safe.directory={repo_root}", "ls-files", "-z"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+    )
+    return [p for p in proc.stdout.decode("utf-8").split("\0") if p]
+
+
 def create_source_tarball(repo_root: Path, tagver: str, out_tar: Path) -> None:
-    """Pack a clean source tarball (excluding .git, target, dist, .venv) for makepkg."""
-    top = f"open-hf-2800-{tagver}"
-    skip_top = {".git", ".venv", "dist", "build", "__pycache__"}
+    """Pack the git-tracked files of the checkout into a source tarball for makepkg."""
+    top = f"{SOURCE_TOP_PREFIX}{tagver}"
     with tarfile.open(out_tar, "w:gz", compresslevel=6) as tf:
-        for path in sorted(repo_root.rglob("*")):
-            rel = path.relative_to(repo_root)
-            if not rel.parts:
-                continue
-            if rel.parts[0] in skip_top:
-                continue
-            if "target" in rel.parts and rel.parts[0] == "native":
-                continue
-            if "__pycache__" in rel.parts:
-                continue
-            tf.add(path, arcname=f"{top}/{rel.as_posix()}", recursive=False)
+        for rel in sorted(tracked_files(repo_root)):
+            path = repo_root / rel
+            if not path.is_file():
+                continue  # deleted in the working tree but not yet committed
+            tf.add(path, arcname=f"{top}/{rel}", recursive=False)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -42,7 +42,7 @@ Before inviting stations on the air, `open-hf-2800` was measured on real transce
 Download the latest release from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — no Python, NumPy, or Rust installation required:
 
 - **Windows 10/11 (x64):** `open-hf-2800-<version>-windows-x64-setup.exe` (per-user installer, no admin required, upgrades cleanly over `v0.4.x`) or `-portable.zip`. Bundles `ohf-gui.exe`, `ohf-modemd.exe`, and Hamlib 4.7.2 `rigctld.exe`. Unsigned open-source build: click **More info → Run anyway** in SmartScreen. See **[WINDOWS.md](WINDOWS.md)**.
-- **Debian / Ubuntu (x86_64) & Raspberry Pi 4/5 (ARM64):** Install the `.deb` with `sudo apt install ./open-hf-2800-<version>-linux-<arch>.deb` (or run the portable `.AppImage` / `.tar.gz`). Includes `ohf-gui`, `ohf-modemd`, desktop entry, and `/lib/systemd/system/ohf-modemd.service` for headless operation (`/etc/open-hf-2800/modemd.env`).
+- **Debian / Ubuntu (x86_64) & Raspberry Pi 4/5 (ARM64):** Install the `.deb` with `sudo apt install ./open-hf-2800-<version>-linux-<arch>.deb` (or run the portable `.AppImage` / `.tar.gz`). Includes `ohf-gui`, `ohf-modemd`, desktop entry, and `/usr/lib/systemd/system/ohf-modemd.service` for headless operation (`/etc/open-hf-2800/modemd.env`).
 - **Arch Linux / Omarchy (x86_64):** Install the native package with `sudo pacman -U open-hf-2800-*.pkg.tar.zst` (or build locally from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) with `makepkg -si`).
 - **macOS Apple Silicon (ARM64):** Open `open-hf-2800-<version>-macos-arm64.dmg` and drag `open-hf-2800.app` to Applications. Ad-hoc signed: on first run right-click **open-hf-2800.app → Open** (or run `xattr -dr com.apple.quarantine /Applications/open-hf-2800.app`).
 
@@ -51,7 +51,7 @@ Download the latest release from **[GitHub Releases](https://github.com/NT7S/ope
 Both the desktop GUI (`ohf-gui`) and the Layer 1/Layer 2 DSP modem daemon (`ohf-modemd`) are compiled native Rust binaries:
 
 - **Desktop / Field Laptops (Windows, Linux, macOS):** Any 64-bit x86_64 or ARM64 machine with 2+ GB RAM; hardware GPU (DirectX 12 / Vulkan / Metal) or software renderer at 30 Hz waterfall.
-- **Single-Board Computers (Raspberry Pi 4 / 5, Linux ARM64):** Supported natively via the `.deb` and `.tar.gz` ARM64 builds, including headless `systemd` daemon operation (`sudo systemctl enable --now ohf-modemd`).
+- **Single-Board Computers (Raspberry Pi 4 / 5, Linux ARM64):** Supported natively via the `.deb` and `.tar.gz` ARM64 builds, including headless `systemd` daemon operation (set your callsign and hardware audio devices in `/etc/open-hf-2800/modemd.env`, then `sudo systemctl enable --now ohf-modemd`; see [Standalone / Headless TNC Mode](#3-standalone--headless-tnc-mode-pat-winlink-express-bpq32-kiss)). Not yet field-tested on real Pi hardware for this beta; reports welcome.
 
 ---
 
@@ -83,13 +83,18 @@ pip install -e .
 ```
 
 ### 3. Standalone / Headless TNC Mode (Pat, Winlink Express, BPQ32, KISS)
-`ohf-daemon` is decoupled from `ohf-gui` and can run headless as a drop-in soundcard TNC—even when a third-party client owns CAT/PTT (`--ptt vox` emits `PTT ON`/`PTT OFF` over TCP `8300`):
+`ohf-modemd` (or the Python reference `ohf-daemon`, which takes the same flags) is decoupled from `ohf-gui` and can run headless as a drop-in soundcard TNC—even when a third-party client owns CAT/PTT (`--ptt vox` emits `PTT ON`/`PTT OFF` over TCP `8300`):
 - **TCP `8300` / `8301` (VARA-HF compatible control + binary data):** `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, `PTT ON`/`PTT OFF`.
 - **Optional TCP `8100` (KISS-over-TCP):** pass `--kiss-port 8100` (or toggle in the GUI TNC tab) for APRS / AX.25 UI / BPQ32 KISS clients (prefer `:8300/:8301` for connected bulk traffic to avoid double-ARQ).
 
 ```bash
-ohf-daemon --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
+ohf-modemd --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
 ```
+
+**Running `ohf-modemd` as a `systemd` service (Linux / Raspberry Pi):** the `.deb` and Arch packages install `ohf-modemd.service`, configured from `/etc/open-hf-2800/modemd.env`. The service is not enabled on install, and it refuses to start until you set `CALLSIGN` there. It runs as its own system user (in the `audio` and serial groups), outside your desktop login, so it opens the sound card directly through ALSA and **cannot use a desktop PipeWire or PulseAudio session**:
+- Pick a hardware device for `AUDIO_IN` / `AUDIO_OUT` (run `ohf-modemd --list-audio` and choose an entry such as `hw:` / `plughw:` for your USB codec), not `default` or `pipewire`.
+- On a machine that also runs a desktop, the desktop's audio server may already hold the USB codec open; stop it from claiming that card (or use a headless install such as Raspberry Pi OS Lite).
+- Then run `sudo systemctl enable --now ohf-modemd` and watch `journalctl -u ohf-modemd -f`.
 
 - **Full GUI walkthrough (setup, waterfall/constellation, Chat & Files, Auto-CQ, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & KISS bridges & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
 - **Custom ASCII QSL templates & AI agent design guide:** **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)**

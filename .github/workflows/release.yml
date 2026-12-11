@@ -62,11 +62,12 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          $base = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('native/Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to read version from native/Cargo.toml" }
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+            if ($ver -ne $base) { throw "Tag $env:GITHUB_REF_NAME does not match native/Cargo.toml version $base" }
           } else {
-            $base = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('native/Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to read version from native/Cargo.toml" }
             $sha = $env:GITHUB_SHA.Substring(0, 7)
             $ver = "$base-dev.$sha"
           }
@@ -90,19 +91,18 @@ jobs:
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
-              Select-Object -First 1
-            if ($dumpbin) {
-              foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-modemd.exe")) {
-                $deps = & $dumpbin.FullName /dependents $bin
-                $deps | Out-Host
-                if ($deps -match '(?i)vcruntime140|msvcp140') {
-                  throw "$bin unexpectedly depends on dynamic MSVC runtime DLLs!"
-                }
-              }
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found; cannot verify the static MSVC runtime" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath; cannot verify the static MSVC runtime" }
+          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-modemd.exe")) {
+            $deps = & $dumpbin.FullName /dependents $bin
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $bin" }
+            $deps | Out-Host
+            if ($deps -match '(?i)vcruntime140|msvcp140') {
+              throw "$bin unexpectedly depends on dynamic MSVC runtime DLLs!"
             }
           }
 
@@ -165,10 +165,14 @@ jobs:
       - name: Determine release version
         id: meta
         run: |
+          BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VER="${GITHUB_REF_NAME#v}"
+            if [ "${VER}" != "${BASE}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+              exit 1
+            fi
           else
-            BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -193,9 +197,14 @@ jobs:
           sudo apt-get install -y ./dist/linux/release/open-hf-2800-*-linux-x86_64.deb
           test -x /usr/bin/ohf-gui
           test -x /usr/bin/ohf-modemd
-          test -f /lib/systemd/system/ohf-modemd.service
+          test -f /usr/lib/systemd/system/ohf-modemd.service
+          test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
+          grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
+          # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
+          rc=0; /usr/bin/ohf-modemd --callsign "" --backend udp || rc=$?
+          test "$rc" -eq 2
 
       - name: Upload Linux x86_64 artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -236,10 +245,14 @@ jobs:
       - name: Determine release version
         id: meta
         run: |
+          BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VER="${GITHUB_REF_NAME#v}"
+            if [ "${VER}" != "${BASE}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+              exit 1
+            fi
           else
-            BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -262,6 +275,8 @@ jobs:
           test -f /usr/share/applications/open-hf-2800.desktop
           test -f /usr/lib/systemd/system/ohf-modemd.service
           grep -q "SupplementaryGroups=audio uucp" /usr/lib/systemd/system/ohf-modemd.service
+          test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
+          grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           python3 -c "
@@ -330,10 +345,14 @@ jobs:
       - name: Determine release version
         id: meta
         run: |
+          BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VER="${GITHUB_REF_NAME#v}"
+            if [ "${VER}" != "${BASE}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+              exit 1
+            fi
           else
-            BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -357,9 +376,14 @@ jobs:
           sudo apt-get install -y ./dist/linux/release/open-hf-2800-*-linux-arm64.deb
           test -x /usr/bin/ohf-gui
           test -x /usr/bin/ohf-modemd
-          test -f /lib/systemd/system/ohf-modemd.service
+          test -f /usr/lib/systemd/system/ohf-modemd.service
+          test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
+          grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
+          # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
+          rc=0; /usr/bin/ohf-modemd --callsign "" --backend udp || rc=$?
+          test "$rc" -eq 2
 
       - name: Upload Linux ARM64 artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -394,10 +418,14 @@ jobs:
       - name: Determine release version
         id: meta
         run: |
+          BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VER="${GITHUB_REF_NAME#v}"
+            if [ "${VER}" != "${BASE}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match native/Cargo.toml version ${BASE}"
+              exit 1
+            fi
           else
-            BASE="$(python3 -c "import re, pathlib; print(re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('native/Cargo.toml').read_text()).group(1))")"
             VER="${BASE}-dev.${GITHUB_SHA:0:7}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"

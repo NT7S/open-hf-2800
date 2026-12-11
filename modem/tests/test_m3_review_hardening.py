@@ -4,6 +4,8 @@ Covers:
   1. Strict boolean API fields: a wrong-typed `enabled` is rejected, never read as the default
      (for SET_IGNORE_BUSY the default would turn the busy override on).
   2. Bounded API and Winlink control-port line buffers.
+  3. Strict numeric API fields (M4 review): wrong-typed or out-of-range numbers are rejected like Rust
+     `parse_opt_u64`/`parse_opt_f64`, and a bad SET_FREQ never clears the manual dial frequency.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ for _p in (_ROOT / "sim", _ROOT / "bench", _ROOT / "modem"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from open_hf_l2.api_server import MAX_API_LINE_BYTES, L2ApiServer, _req_bool
+from open_hf_l2.api_server import MAX_API_LINE_BYTES, L2ApiServer, _req_bool, _req_float, _req_uint
 from open_hf_l2.link_engine import OpenHFLinkEngine
 from open_hf_l2.rig_io import SimHFChannelHub, SimRigBackend
 from open_hf_l2.winlink_shim import MAX_TNC_CTRL_LINE_BYTES, WinlinkTncShim
@@ -69,6 +71,109 @@ def test_set_ignore_busy_rejects_non_boolean_enabled() -> None:
     r = _cmd(api, {"cmd": "SET_TX_HOLD", "enabled": "yes"})
     assert r["ok"] is False, f"SET_TX_HOLD must also reject non-booleans: {r}"
     print("[PASS] SET_IGNORE_BUSY / SET_TX_HOLD reject non-boolean 'enabled'")
+
+
+def test_req_numeric_helpers_are_strict() -> None:
+    assert _req_uint({}, "n", 7) == 7
+    assert _req_uint({"n": None}, "n", None) is None
+    assert _req_uint({"n": 0}, "n", None) == 0
+    assert _req_uint({"n": 123_456}, "n", None) == 123_456
+    assert _req_uint({"n": 65535}, "n", None, 0xFFFF) == 65535
+    assert _req_uint({"n": 255}, "n", None, 0xFF) == 255
+    for bad in (-1, 1.5, 1.0, "5", True, False, [], {}):
+        try:
+            _req_uint({"n": bad}, "n", 0)
+        except ValueError as exc:
+            assert "'n'" in str(exc)
+        else:
+            raise AssertionError(f"_req_uint must reject {bad!r}")
+    for value, limit in ((65536, 0xFFFF), (256, 0xFF)):
+        try:
+            _req_uint({"n": value}, "n", 0, limit)
+        except ValueError as exc:
+            assert "out of range" in str(exc)
+        else:
+            raise AssertionError(f"{value} must be out of range for max {limit}")
+
+    assert _req_float({}, "x", 1.5) == 1.5
+    assert _req_float({"x": None}, "x", None) is None
+    assert _req_float({"x": -3.5}, "x", None) == -3.5
+    assert _req_float({"x": 42}, "x", None) == 42.0
+    for bad in ("1.5", True, False, [], {}, float("nan"), float("inf")):
+        try:
+            _req_float({"x": bad}, "x", 0.0)
+        except ValueError as exc:
+            assert "'x'" in str(exc)
+        else:
+            raise AssertionError(f"_req_float must reject {bad!r}")
+    print("[PASS] _req_uint / _req_float accept only in-range JSON numbers of the right kind")
+
+
+def test_api_rejects_non_numeric_fields_and_preserves_state() -> None:
+    api, eng = _make_api()
+    r = _cmd(api, {"cmd": "SET_FREQ", "freq_hz": 14_115_000.0})
+    assert r["ok"] is True, r
+    assert eng.get_status()["dial_freq_hz"] == 14_115_000.0
+
+    # Wrong-typed SET_FREQ fields are errors and must not clear the manual dial frequency.
+    for bad in (
+        {"cmd": "SET_FREQ", "freq_hz": "bad"},
+        {"cmd": "SET_FREQ", "freq_hz": True},
+        {"cmd": "SET_FREQ", "freq_mhz": "14.115"},
+        {"cmd": "SET_FREQ", "freq": []},
+        {"cmd": "QSY", "freq_hz": "14115000"},
+    ):
+        r = _cmd(api, bad)
+        assert r["ok"] is False, (bad, r)
+        assert eng.get_status()["dial_freq_hz"] == 14_115_000.0, f"{bad} must keep the dial frequency"
+
+    r = _cmd(api, {"cmd": "SET_FREQ", "freq": 7_088_000})
+    assert r["ok"] is True, r
+    assert eng.get_status()["dial_freq_hz"] == 7_088_000.0
+    r = _cmd(api, {"cmd": "SET_FREQ"})
+    assert r["ok"] is True and r["source"] == "cleared", r
+
+    # Same table as the Rust unit test handle_cmd_rejects_non_numeric_fields_and_preserves_state.
+    bad_cmds = [
+        ({"cmd": "CONNECT", "peer": "W1AW", "carrier_hz": "1500"}, "'carrier_hz'"),
+        ({"cmd": "STREAM_OPEN", "stream_id": "1"}, "'stream_id'"),
+        ({"cmd": "STREAM_OPEN", "stream_id": 300}, "'stream_id'"),
+        ({"cmd": "STREAM_OPEN", "resume_offset": -5}, "'resume_offset'"),
+        ({"cmd": "STREAM_DATA", "data_b64": "QQ==", "stream_id": True}, "'stream_id'"),
+        ({"cmd": "STREAM_RESUME", "stream_id": 999}, "'stream_id'"),
+        ({"cmd": "STREAM_RESUME", "rx_offset": "0"}, "'rx_offset'"),
+        ({"cmd": "DGRAM_TX", "data_b64": "QQ==", "seq": 70_000}, "'seq'"),
+        ({"cmd": "DGRAM_TX", "data_b64": "QQ==", "rv": 256}, "'rv'"),
+        ({"cmd": "DGRAM_TX", "data_b64": "QQ==", "backoff_ms": "10"}, "'backoff_ms'"),
+        ({"cmd": "TX_CANCEL", "seq": "12"}, "'seq'"),
+        ({"cmd": "SET_BUSY_SETTINGS", "extra_offset_db": "2.0"}, "'extra_offset_db'"),
+        ({"cmd": "SET_BUSY_SETTINGS", "sensitivity": 123}, "'sensitivity'"),
+        ({"cmd": "SET_TX_EXPIRE", "tx_expire_sec": "30"}, "'tx_expire_sec'"),
+        ({"cmd": "GET_HEARD", "max_age_sec": "60"}, "'max_age_sec'"),
+        ({"cmd": "BEACON_TX", "pwr_dbm": 300}, "'pwr_dbm'"),
+        ({"cmd": "BEACON_TX", "caps": "1"}, "'caps'"),
+        ({"cmd": "BEACON_CONFIG", "interval_sec": "300"}, "'interval_sec'"),
+        ({"cmd": "SET_WATERFALL_FPS", "fps": "60"}, "'fps'"),
+        ({"cmd": "SET_WATERFALL_FPS", "fps": -10}, "'fps'"),
+        ({"cmd": "PTT_TEST", "duration_ms": "500"}, "'duration_ms'"),
+        ({"cmd": "SET_TX_GAIN", "gain": "0.5"}, "'gain'"),
+        ({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "duration_sec": "5"}, "'duration_sec'"),
+        ({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "gain": True}, "'gain'"),
+    ]
+    for req, field in bad_cmds:
+        r = _cmd(api, req)
+        assert r["ok"] is False, (req, r)
+        assert field in r.get("error", ""), (req, field, r)
+
+    # The busy settings, TX expiry and gain are untouched by the rejected requests above.
+    assert eng.busy_sensitivity == "normal"
+    r = _cmd(api, {"cmd": "SET_WATERFALL_FPS", "fps": 5})
+    assert r["ok"] is True and r["fps"] == 15, r
+    r = _cmd(api, {"cmd": "SET_WATERFALL_FPS", "fps": 500})
+    assert r["ok"] is True and r["fps"] == 240, r
+    r = _cmd(api, {"cmd": "SET_TX_GAIN", "gain": 0.42})
+    assert r["ok"] is True and r["gain"] == 0.42, r
+    print("[PASS] API rejects wrong-typed numeric fields (Rust parity) and keeps existing state")
 
 
 def _flood_without_newline(port: int, n_bytes: int) -> bytes:
@@ -132,6 +237,8 @@ def test_winlink_ctrl_line_buffer_is_capped() -> None:
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
+    test_req_numeric_helpers_are_strict()
+    test_api_rejects_non_numeric_fields_and_preserves_state()
     test_api_line_buffer_is_capped()
     test_winlink_ctrl_line_buffer_is_capped()
     print("[PASS] All M3 review hardening tests passed!")

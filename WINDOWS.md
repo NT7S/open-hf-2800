@@ -155,13 +155,13 @@ See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the f
 
 ### Using `open-hf-2800` as a Standalone / Headless TNC (Pat, Winlink Express, BPQ32, VarAC, KISS)
 
-`ohf-daemon.exe` is an independent modem daemon bundled alongside `ohf-gui.exe`. You can run it **headless** from **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** without opening the GUI, or leave the bridges running alongside `ohf-gui`:
+`ohf-modemd.exe` is the independent native modem daemon bundled alongside `ohf-gui.exe`. You can run it **headless** from **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** without opening the GUI, or leave the bridges running alongside `ohf-gui`:
 
 - **VARA-HF-compatible TCP TNC (`127.0.0.1:8300` control / `:8301` data):** Enabled by default (`--tnc-ctrl-port 8300 --tnc-data-port 8301`). Supports `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, and `PTT ON`/`PTT OFF`. Pass `--ptt vox` when your client app owns CAT/PTT.
 - **Optional KISS-over-TCP (`127.0.0.1:8100`):** Enable in the GUI's **Winlink / Pat** tab or pass `--kiss-port 8100` for APRS / AX.25 UI / BPQ32 KISS clients (mapped 1:1 onto FEC-only `DGRAM`s with automatic § 97.119 ID and LBT; prefer `:8300/:8301` for connected bulk sessions to avoid AX.25 double-ARQ).
 
 ```cmd
-ohf-daemon --callsign N0CALL --audio-in "DAX Audio RX 1" --audio-out "DAX Audio TX" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
+ohf-modemd --callsign N0CALL --audio-in "DAX Audio RX 1" --audio-out "DAX Audio TX" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
 ```
 
 ---
@@ -272,17 +272,17 @@ It is built to err on the side of reading BUSY:
 - **RX audio is silent even though the right device is selected:**
   - Open **Windows Settings → Privacy & security → Microphone** and verify both **Microphone access** and **Let desktop apps access your microphone** are turned **On**. Windows treats radio USB audio inputs as microphones and silently mutes them if this is off.
 - **Audio stops working after plugging/unplugging USB devices:**
-  - Numeric PortAudio device indices can shift when USB hardware changes. The Setup tab pickers show and save the device name and Windows audio API instead; an older numeric setting is converted to the name automatically. If a saved device is missing, the picker shows it marked `(not found)`.
+  - Numeric device indices can shift when USB hardware changes. The Setup tab pickers show and save the device name and Windows audio API instead; an older numeric setting is converted to the name automatically. If a saved device is missing, the picker shows it marked `(not found)`.
 - **`Access Denied` on `COMx`:**
   - Only one Windows application can open a serial COM port at a time. Close any other program using that port, or use **FLRIG** or **Hamlib `rigctld`** so multiple programs can share CAT/PTT.
-- **SmartScreen or antivirus blocks `ohf-daemon.exe` or `ohf-gui.exe`:**
-  - Unsigned PyInstaller bundles can occasionally trigger heuristic warnings. Confirm the file's SHA-256 matches `SHA256SUMS-windows-x64.txt` from the GitHub Release; if needed, add an exclusion for `%LOCALAPPDATA%\Programs\open-hf-2800` in Windows Security.
-- **`ohf-daemon.exe` is still in Task Manager after the window closes:**
-  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. A `rigctld` started by **Start rigctld for me** stops with the modem; a Hamlib window you opened yourself (or `hamlib\start-rigctld-flex.bat`) keeps running until you close it.
+- **SmartScreen or antivirus blocks `ohf-modemd.exe` or `ohf-gui.exe`:**
+  - Unsigned executables can occasionally trigger heuristic warnings. Confirm the file's SHA-256 matches `SHA256SUMS-windows-x64.txt` from the GitHub Release; if needed, add an exclusion for `%LOCALAPPDATA%\Programs\open-hf-2800` in Windows Security.
+- **`ohf-modemd.exe` is still in Task Manager after the window closes:**
+  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the PTT watchdog (25 s by default, `--tx-timeout`) while the daemon process is still alive. If you upgraded from v0.4.x, an old `ohf-daemon.exe` may still be running from before the upgrade; end that task too. A `rigctld` started by **Start rigctld for me** stops with the modem; a Hamlib window you opened yourself (or `hamlib\start-rigctld-flex.bat`) keeps running until you close it.
 - **Testing audio devices or Hamlib from the command line:**
   - Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** and run:
     ```cmd
-    ohf-daemon --list-audio
+    ohf-modemd --list-audio
     rigctld --version
     ```
 - **Running over Remote Desktop, in a VM, or on older GPUs:**
@@ -295,5 +295,5 @@ It is built to err on the side of reading BUSY:
 ## 9. Licenses & Credits
 
 - **`open-hf-2800`:** Copyright (c) 2026 Jason Milldrum (NT7S), licensed under the **MIT License** (`LICENSE`). Upstream project: <https://github.com/NT7S/open-hf-2800>.
-- **Hamlib 4.7.2 (`hamlib\rigctld.exe`, `hamlib\rigctl.exe`, `hamlib\libhamlib-4.dll`):** Bundled as standalone external executables (not linked into `ohf-gui` or `ohf-daemon`). `libhamlib-4.dll` is licensed under **LGPL-2.1-or-later** (`licenses\hamlib\COPYING.LIB.txt`); `rigctld.exe` and `rigctl.exe` are licensed under **GPL-2.0-or-later** (`licenses\hamlib\COPYING.txt`). Official source code: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>.
-- **Other bundled components** (CPython, OpenSSL, libffi, NumPy, PortAudio, pyserial, and the Rust crates and fonts inside `ohf-gui.exe`) have their license texts under `licenses\` and are summarized in **`THIRD_PARTY_NOTICES.txt`**.
+- **Hamlib 4.7.2 (`hamlib\rigctld.exe`, `hamlib\rigctl.exe`, `hamlib\libhamlib-4.dll`):** Bundled as standalone external executables (not linked into `ohf-gui` or `ohf-modemd`). `libhamlib-4.dll` is licensed under **LGPL-2.1-or-later** (`licenses\hamlib\COPYING.LIB.txt`); `rigctld.exe` and `rigctl.exe` are licensed under **GPL-2.0-or-later** (`licenses\hamlib\COPYING.txt`). Official source code: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>.
+- **Other bundled components** (the MinGW runtime and libusb DLLs shipped with Hamlib, and the Rust crates and fonts inside `ohf-gui.exe` and `ohf-modemd.exe`) have their license texts under `licenses\` and are summarized in **`THIRD_PARTY_NOTICES.txt`**.

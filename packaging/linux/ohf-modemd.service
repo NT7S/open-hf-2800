@@ -30,6 +30,8 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5
+# Exit status 2 is a configuration error (e.g. CALLSIGN not set): don't restart-loop on it.
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=multi-user.target

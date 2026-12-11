@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4)
 
-Last updated 2026-12-10, after completing Milestone 4 (`feat/v0.5-packaging`) on top of M3 (`91be0de`).
+Last updated 2026-12-10, after Claude's review of Milestone 4 (`feat/v0.5-packaging`, `a161b09`) and the fixes committed with this file.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -16,6 +16,7 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
 - **Golden vectors** (rerun an exporter only when the Python side changes on purpose):
   - `native/scripts/export_golden_vectors.py` → `native/test_vectors/golden_l1_l2_v2.json` and `rx_fixtures/*.cf32` (L1/L2 wire).
   - `native/scripts/export_busy_golden.py` → `native/test_vectors/busy_replay_golden.json` (BUSY detector). Its signal generator is mirrored line by line in `busy_golden_samples()` in `ohf-modemd/tests/modemd_integration_tests.rs`; change both together.
+- **Arch package build on `random`** (it runs Omarchy, with cargo from rustup rather than pacman): copy the tracked files over (`git ls-files > /tmp/f && rsync -a --files-from=/tmp/f ./ random:builds/<dir>/`, then `git init && git add -A && git commit` there), run `packaging/arch/build_arch.py`, and if makepkg stops at "Missing dependencies: cargo", rerun `makepkg -f -d` in the work dir with `PATH="$HOME/.cargo/bin:$PATH"`. `random` has no `dpkg-deb`, so `.deb` builds are only checked in CI and by the layout unit test.
 - **Proving a regression test works:** temporarily undo the fix, confirm the new test fails for the expected reason, then restore. Every fix below was checked this way.
 
 ## M1 (`ohf-phy`) — done
@@ -92,11 +93,31 @@ Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) �
   - `packaging/arch/PKGBUILD` + `packaging/arch/build_arch.py` (native `.pkg.tar.zst` with `SupplementaryGroups=audio uucp`, `vercmp`-clean `pkgver=0.5.0beta1`).
   - `packaging/macos/build_macos.py` (ad-hoc signed `open-hf-2800.app`, `.dmg`, `.tar.gz`).
 - **CI & release workflows:** updated `.github/workflows/ci.yml` (added `libasound2-dev`/`libudev-dev`/`pkg-config`, workspace clippy, `--release` tests, native `ohf-modemd` resource-budget check, and live `modem/tests/test_rust_python_interop.py` UDP interop gate) and replaced `windows-release.yml` with unified 5-target `.github/workflows/release.yml` (`windows-x64`, `linux-x86_64`, `arch-x86_64`, `linux-arm64`, `macos-arm64`).
-- **Status:** 170/170 workspace Rust tests pass on `random` (`--release --locked`), clippy clean, 15/15 packaging unit tests pass, live Rust ↔ Python UDP interop passes, live `ohf-modemd` resource budget passes, and all 7 Python suites pass locally. Ready for final Claude review before merging to `main` and tagging `v0.5.0-beta.1`.
+- **Status at `a161b09` (Gemini):** 170/170 workspace Rust tests pass on `random` (`--release --locked`), clippy clean, 15/15 packaging unit tests pass, live Rust ↔ Python UDP interop passes, live `ohf-modemd` resource budget passes, and all 7 Python suites pass locally.
+- **Status after the review fixes:** 171/171 Rust tests and workspace clippy pass on `random`; 17/17 packaging unit tests; the 7 venv suites; the API/Winlink/packaging pytest set on Python 3.12 (118 passed, 1 skipped, 6 runs in a row); Rust ↔ Python interop against the packaged daemon; full Arch `makepkg` on `random`.
+
+### M4 review (Claude, `a161b09`) — results
+
+**Verified correct:** strict numeric API parsing in Rust; the `SincResampler` integer-phase fix (the `ht+1` tap is cut off by the window and every index stays in range); rigctld clean-up on Linux (`PR_SET_PDEATHSIG` fires when the spawning *thread* exits, and both spawning threads live until shutdown) and Windows (job handle not inherited); the Windows bundle (no PyInstaller/PortAudio/`ohf-daemon` left); GUI daemon discovery on every platform; every flag in the systemd unit. 170/170 Rust tests, clippy clean, CI green on all five platforms.
+
+**Fixed (with tests where code changed):**
+1. **Windows and GUI docs still told users to run `ohf-daemon`**, which no longer exists in the Windows bundle (the Start Menu "Windows Setup Guide" opens `WINDOWS.md`). `WINDOWS.md`, `docs/16-gui-operator-guide.md` and the README headless section now use `ohf-modemd`; the guide's from-source steps build both binaries, with the Python daemon as an option.
+2. **Unconfigured service ran as N0CALL.** `modemd.env` now ships `CALLSIGN=` empty. systemd passes `${CALLSIGN}` as exactly one (empty) argument (checked with `systemd-run --expand-environment`), the daemon exits 2 ("--callsign is required"), and the unit has `RestartPreventExitStatus=2` so it doesn't restart-loop. CI installs each package and checks the empty `CALLSIGN` and exit status 2.
+3. **Headless audio.** The service runs as a `DynamicUser` outside the desktop session, so it can't use PipeWire/PulseAudio or `default`; it needs an `hw:`/`plughw:` device that no desktop audio server holds. Documented in `modemd.env` and the README.
+4. **`BUILD-VERSION.txt` not found in system packages.** `ohf-modemd` now also reads `<exe dir>/../share/open-hf-2800/BUILD-VERSION.txt`; the `.deb` and Arch packages install it there. Test: `build_version_reads_sibling_then_usr_share_then_falls_back`; also checked on a real Arch package.
+5. **Release tag not checked against `native/Cargo.toml`.** Every job's version step now fails a tag build on a mismatch.
+6. **Windows static-runtime check passed silently** when `vswhere`/`dumpbin` was missing; it now fails, and checks dumpbin's exit status.
+7. **Arch source tarball packed untracked files** (a local run would have included operator data such as `ohf_qso_log.adi`). `build_arch.py` now packs `git ls-files` only (with `safe.directory` for the CI `builder` user). The PKGBUILD builds from `git+…#tag=v<ver>` (VCS sources use `SKIP` by convention, with `git` in `makedepends`); `_srcdir` lets `build_arch.py` swap in its local tarball and real sha256. Tests: `test_source_tarball_contains_tracked_files_only`, render test. A full `makepkg` (including `check()`) passed on `random`.
+8. **`.deb` details.** Unit moved to `/usr/lib/systemd/system`; `postinst` reloads systemd and `try-restart`s on upgrade (never enables or starts on a fresh install); `prerm` stops it on removal; `postrm` reloads, and on purge removes the enable symlink; `Depends` adds `libegl1`. Test: `test_deb_tree_layout_and_maintainer_scripts` (stubs `dpkg-deb`).
+9. **Python accepted what Rust rejects** (`"30"`, `1.0` for whole-number fields, out-of-range `pwr_dbm`). Python now uses `_req_uint` / `_req_float` / `_req_opt_str` with the same rules and messages as Rust, including that a bad `SET_FREQ` never clears the dial frequency. Test: `test_m3_review_hardening.py` (the same table as the Rust unit test).
+10. **Interop test could hang** once a daemon logged ~64 KiB after `OHF_READY`. It now drains both daemons' output and prints the last lines on failure.
+11. **Flaky `test_qso_beacon_aprs.py` monitor check** (found while verifying, about 1 run in 3 under load). The engine emits `SPOT_RX` before applying the monitor filter, so a late delivery of the earlier private message after `set_monitor_dgrams(True)` is legitimate. The test now waits for the message it sent.
+
+**Not fixed:** on macOS there is no parent-death signal, so a hard-killed `ohf-modemd` leaves `rigctld` running; the next start reuses it as an external rigctld, so it recovers on its own.
 
 ### Open items for M4
 
-None — ready for Claude review.
+1. **On-air and Raspberry Pi checks before tagging** (Jason): one two-rig contact between v0.5 and v0.4 through real soundcards (the cpal + resampler path has never been on air), and one run of the ARM64 `.deb` on a real Pi, including the headless service with an `hw:` device.
 
 ## Ground rules that apply to all of the above
 

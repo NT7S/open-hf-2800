@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -17,7 +19,8 @@ for sub in ("windows", "linux", "arch"):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from build_arch import arch_pkgver, render_pkgbuild_for_local_tarball  # noqa: E402
+from build_arch import arch_pkgver, create_source_tarball, render_pkgbuild_for_local_tarball  # noqa: E402
+import build_linux  # noqa: E402
 from build_linux import create_tar_gz, deb_version, normalize_linux_arch, stage_tarball_tree  # noqa: E402
 from build_windows import create_portable_zip, read_workspace_version, to_numeric_version  # noqa: E402
 from smoke_test import LineReader, check_required_files  # noqa: E402
@@ -102,6 +105,44 @@ class PortableArchiveTests(unittest.TestCase):
                 self.assertIn(rel, names)
 
 
+    def test_deb_tree_layout_and_maintainer_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ohf-gui").write_bytes(b"ELF-gui")
+            (t / "ohf-modemd").write_bytes(b"ELF-modemd")
+            stage = t / "stage"
+            stage_tarball_tree(stage, t / "ohf-gui", t / "ohf-modemd", "0.5.0-beta.1", include_rust_licenses=False)
+            calls: list[list[str]] = []
+            orig_run = build_linux.run
+            build_linux.run = lambda cmd, cwd=None, env=None: calls.append(cmd)  # no dpkg-deb needed
+            try:
+                build_linux.build_deb_package(stage, t / "work", "0.5.0-beta.1", "amd64", t / "out.deb")
+            finally:
+                build_linux.run = orig_run
+            root = t / "work" / "deb-root-amd64"
+            self.assertEqual(calls[0][:3], ["dpkg-deb", "--root-owner-group", "--build"])
+            # Unit under /usr/lib (merged-/usr Debian); version label where ohf-modemd looks for it.
+            self.assertTrue((root / "usr/lib/systemd/system/ohf-modemd.service").is_file())
+            self.assertFalse((root / "lib").exists())
+            self.assertEqual(
+                (root / "usr/share/open-hf-2800/BUILD-VERSION.txt").read_text(encoding="utf-8").strip(),
+                "0.5.0-beta.1",
+            )
+            env_text = (root / "etc/open-hf-2800/modemd.env").read_text(encoding="utf-8")
+            self.assertIn("\nCALLSIGN=\n", env_text)  # unconfigured service must refuse to start
+            control = (root / "DEBIAN/control").read_text(encoding="utf-8")
+            self.assertIn("Version: 0.5.0~beta.1", control)
+            self.assertIn("libegl1", control)
+            for name in ("postinst", "prerm", "postrm"):
+                script = root / "DEBIAN" / name
+                self.assertTrue(script.read_text(encoding="utf-8").startswith("#!/bin/sh\n"))
+                if os.name == "posix":
+                    self.assertTrue(os.access(script, os.X_OK), name)
+            postinst = (root / "DEBIAN/postinst").read_text(encoding="utf-8")
+            self.assertIn("try-restart ohf-modemd.service", postinst)
+            self.assertNotIn("enable", postinst)  # never enabled or started on a fresh install
+
+
 class ArchPkgbuildTests(unittest.TestCase):
     def test_render_pkgbuild_updates_version_and_local_source(self) -> None:
         template = (PACKAGING_ROOT / "arch" / "PKGBUILD").read_text(encoding="utf-8")
@@ -112,8 +153,43 @@ class ArchPkgbuildTests(unittest.TestCase):
         self.assertIn("pkgver=0.5.0beta2", rendered)
         self.assertIn('source=("open-hf-2800-0.5.0-beta.2.tar.gz")', rendered)
         self.assertIn(f"sha256sums=('{'a' * 64}')", rendered)
+        # The local tarball unpacks to open-hf-2800-<tagver>/, which every PKGBUILD step must cd into.
+        self.assertIn("_srcdir=open-hf-2800-0.5.0-beta.2", rendered)
+        self.assertNotIn("git+", rendered)
+        self.assertIn('/usr/share/${pkgname}/BUILD-VERSION.txt', rendered)
         # Ensure Arch package uses uucp (not Debian's dialout) for serial ports
         self.assertIn("SupplementaryGroups=audio uucp", rendered)
+
+
+    @unittest.skipUnless(shutil.which("git"), "git not on PATH")
+    def test_source_tarball_contains_tracked_files_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "native").mkdir(parents=True)
+            (repo / "native" / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (repo / "gone.txt").write_text("x\n", encoding="utf-8")
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git + ["init", "-q"], cwd=repo, check=True)
+            subprocess.run(git + ["add", "."], cwd=repo, check=True)
+            subprocess.run(git + ["commit", "-q", "-m", "init"], cwd=repo, check=True)
+            # Local operator data that must never be packed, plus an uncommitted edit and deletion.
+            (repo / "ohf_qso_log.adi").write_text("private\n", encoding="utf-8")
+            (repo / "inbox_7300").mkdir()
+            (repo / "inbox_7300" / "msg.txt").write_text("private\n", encoding="utf-8")
+            (repo / "LICENSE").write_bytes(b"MIT edited\n")  # bytes: no CRLF translation on Windows
+            (repo / "gone.txt").unlink()
+
+            out = Path(tmp) / "src.tar.gz"
+            create_source_tarball(repo, "0.5.0-beta.2", out)
+            with tarfile.open(out, "r:gz") as tf:
+                names = sorted(tf.getnames())
+                license_text = tf.extractfile("open-hf-2800-0.5.0-beta.2/LICENSE").read()
+        self.assertEqual(
+            names,
+            ["open-hf-2800-0.5.0-beta.2/LICENSE", "open-hf-2800-0.5.0-beta.2/native/Cargo.toml"],
+        )
+        self.assertEqual(license_text, b"MIT edited\n")
 
 
 class SmokeTestHelperTests(unittest.TestCase):

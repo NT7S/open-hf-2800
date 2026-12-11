@@ -206,9 +206,26 @@ struct Cli {
 }
 
 fn build_version() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if let Ok(text) = std::fs::read_to_string(dir.join("BUILD-VERSION.txt")) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    build_version_from(exe_dir.as_deref())
+}
+
+/// Release label packaged with the binary, else the crate version. Bundles (Windows, macOS, tarball,
+/// AppImage) put `BUILD-VERSION.txt` next to the executable; the `.deb` and Arch packages install
+/// binaries to `/usr/bin` and the label to `/usr/share/open-hf-2800/BUILD-VERSION.txt`.
+fn build_version_from(exe_dir: Option<&Path>) -> String {
+    if let Some(dir) = exe_dir {
+        let candidates = [
+            dir.join("BUILD-VERSION.txt"),
+            dir.join("..")
+                .join("share")
+                .join("open-hf-2800")
+                .join("BUILD-VERSION.txt"),
+        ];
+        for path in candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return trimmed.to_owned();
@@ -1155,4 +1172,35 @@ fn main() -> ExitCode {
         m.stop();
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_version_from;
+    use std::fs;
+
+    #[test]
+    fn build_version_reads_sibling_then_usr_share_then_falls_back() {
+        let root = std::env::temp_dir().join(format!("ohf-buildver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("usr").join("bin");
+        let share = root.join("usr").join("share").join("open-hf-2800");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&share).unwrap();
+
+        assert_eq!(build_version_from(None), env!("CARGO_PKG_VERSION"));
+        assert_eq!(build_version_from(Some(&bin)), env!("CARGO_PKG_VERSION"));
+
+        // System package layout: /usr/bin/ohf-modemd + /usr/share/open-hf-2800/BUILD-VERSION.txt
+        fs::write(share.join("BUILD-VERSION.txt"), "0.5.0-beta.1-dev.abc1234\n").unwrap();
+        assert_eq!(build_version_from(Some(&bin)), "0.5.0-beta.1-dev.abc1234");
+
+        // A label next to the executable (bundles) wins; a blank one is ignored.
+        fs::write(bin.join("BUILD-VERSION.txt"), "  \n").unwrap();
+        assert_eq!(build_version_from(Some(&bin)), "0.5.0-beta.1-dev.abc1234");
+        fs::write(bin.join("BUILD-VERSION.txt"), "0.5.0-beta.1\n").unwrap();
+        assert_eq!(build_version_from(Some(&bin)), "0.5.0-beta.1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

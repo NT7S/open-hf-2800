@@ -130,6 +130,41 @@ def create_tar_gz(stage_dir: Path, folder_name: str, out_tar: Path) -> None:
             tf.add(path, arcname=arcname, recursive=False)
 
 
+# The service is never enabled or started on install (the operator must set CALLSIGN and audio
+# devices first). Upgrades reload systemd and restart the service only if it was already running.
+DEB_MAINTAINER_SCRIPTS = {
+    "postinst": """#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -n "$2" ]; then
+        systemctl try-restart ohf-modemd.service >/dev/null 2>&1 || true
+    fi
+fi
+exit 0
+""",
+    "prerm": """#!/bin/sh
+set -e
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl stop ohf-modemd.service >/dev/null 2>&1 || true
+fi
+exit 0
+""",
+    "postrm": """#!/bin/sh
+set -e
+if [ "$1" = "purge" ]; then
+    rm -f /etc/systemd/system/multi-user.target.wants/ohf-modemd.service
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+fi
+exit 0
+""",
+}
+
+
 def build_deb_package(
     stage_dir: Path,
     work_dir: Path,
@@ -145,11 +180,13 @@ def build_deb_package(
     usr_apps = pkg_root / "usr" / "share" / "applications"
     usr_icons = pkg_root / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
     usr_doc = pkg_root / "usr" / "share" / "doc" / "open-hf-2800"
-    systemd_unit = pkg_root / "lib" / "systemd" / "system"
+    usr_share_app = pkg_root / "usr" / "share" / "open-hf-2800"
+    # /usr/lib (not /lib): merged-/usr Debian (trixie+) and Ubuntu expect packaged units there.
+    systemd_unit = pkg_root / "usr" / "lib" / "systemd" / "system"
     etc_dir = pkg_root / "etc" / "open-hf-2800"
     debian_dir = pkg_root / "DEBIAN"
 
-    for d in (usr_bin, usr_apps, usr_icons, usr_doc, systemd_unit, etc_dir, debian_dir):
+    for d in (usr_bin, usr_apps, usr_icons, usr_doc, usr_share_app, systemd_unit, etc_dir, debian_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(stage_dir / "ohf-gui", usr_bin / "ohf-gui")
@@ -165,7 +202,8 @@ def build_deb_package(
     shutil.copy2(LINUX_DIR / "ohf-modemd.service", systemd_unit / "ohf-modemd.service")
     shutil.copy2(LINUX_DIR / "modemd.env.example", etc_dir / "modemd.env")
     shutil.copy2(REPO_ROOT / "LICENSE", usr_doc / "copyright")
-    shutil.copy2(stage_dir / "BUILD-VERSION.txt", usr_doc / "BUILD-VERSION.txt")
+    # ohf-modemd reads <exe dir>/../share/open-hf-2800/BUILD-VERSION.txt for its startup log.
+    shutil.copy2(stage_dir / "BUILD-VERSION.txt", usr_share_app / "BUILD-VERSION.txt")
     if (stage_dir / "licenses").is_dir():
         shutil.copytree(stage_dir / "licenses", usr_doc / "licenses", dirs_exist_ok=True)
 
@@ -180,7 +218,7 @@ def build_deb_package(
             f"Installed-Size: {installed_kb}",
             "Maintainer: Jason Milldrum <milldrum@gmail.com>",
             "Homepage: https://github.com/NT7S/open-hf-2800",
-            "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libfontconfig1, libgl1",
+            "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libfontconfig1, libgl1, libegl1",
             "Recommends: libhamlib-utils",
             "Description: Open-source 2.8 kHz high-throughput HF digital modem",
             " Native Rust Layer 1/Layer 2 UW-SC-FDE + APSK + QC-LDPC + IR-HARQ HF data",
@@ -192,6 +230,10 @@ def build_deb_package(
     )
     (debian_dir / "control").write_text(control, encoding="utf-8")
     (debian_dir / "conffiles").write_text("/etc/open-hf-2800/modemd.env\n", encoding="utf-8")
+    for name, body in DEB_MAINTAINER_SCRIPTS.items():
+        script = debian_dir / name
+        script.write_text(body, encoding="utf-8")
+        os.chmod(script, 0o755)
 
     out_deb.parent.mkdir(parents=True, exist_ok=True)
     run(["dpkg-deb", "--root-owner-group", "--build", str(pkg_root), str(out_deb)])
