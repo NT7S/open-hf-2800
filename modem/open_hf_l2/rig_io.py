@@ -2307,7 +2307,8 @@ class SimRigBackend(BaseRigBackend):
 class UdpAudioBackend(BaseRigBackend):
     """Framing 48 kHz mono s16le burst audio over UDP for live two-daemon testing."""
 
-    _CHUNK_BYTES = 32768
+    # Keep each datagram below macOS's default net.inet.udp.maxdgram (9216 bytes).
+    _CHUNK_BYTES = 8192
 
     def __init__(self, bind_host: str, bind_port: int, peer_host: str, peer_port: int) -> None:
         self.peer = (peer_host, peer_port)

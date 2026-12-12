@@ -132,7 +132,7 @@ fn newest_files(dir: &Path, ext: &str, max_count: usize, max_bytes: Option<u64>)
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         items.push((mtime, path));
     }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
     items.into_iter().take(max_count).map(|(_, p)| p).collect()
 }
 
@@ -170,6 +170,7 @@ pub fn export_diagnostics_bundle_to(
         "schema_version": 1,
         "generated_utc": now.to_rfc3339(),
         "app_version": env!("CARGO_PKG_VERSION"),
+        "daemon_core": crate::supervisor::detected_daemon_core(&state.config),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": state.profile_name,

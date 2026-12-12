@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ohf_proto::{AudioDeviceInfo, ReadyHandshake, SerialPortInfo};
 use thiserror::Error;
 
-use crate::config::{ClientConfig, PttKind};
+use crate::config::{ClientConfig, DaemonMode, PttKind};
 
 pub const MAX_DAEMON_LOG_LINES: usize = 400;
 
@@ -67,6 +67,29 @@ fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> 
     let cwd = std::env::current_dir().ok();
     let path_var = std::env::var_os("PATH");
     discover_daemon_with(cfg, exe.as_deref(), cwd.as_deref(), path_var.as_deref())
+}
+
+/// Human-readable label for the daemon core that will be (or is being) used, for diagnostics bundles.
+pub fn detected_daemon_core(cfg: &ClientConfig) -> &'static str {
+    if cfg.daemon_mode == DaemonMode::Remote {
+        return "remote";
+    }
+    match discover_daemon(cfg) {
+        Ok(DaemonLaunch::Direct(p)) => {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.starts_with("ohf-modemd") {
+                "native-rust (ohf-modemd)"
+            } else {
+                "python (ohf-daemon)"
+            }
+        }
+        Ok(DaemonLaunch::PythonScript { .. }) => "python (ohf-daemon)",
+        Err(_) => "unknown",
+    }
 }
 
 fn discover_daemon_with(
@@ -811,9 +834,11 @@ mod tests {
 
     #[test]
     fn managed_rigctld_args_only_when_enabled_and_found() {
-        let mut cfg = ClientConfig::default();
-        cfg.ptt_kind = PttKind::Rigctld;
-        cfg.rigctld_host = "192.168.1.50".into();
+        let mut cfg = ClientConfig {
+            ptt_kind: PttKind::Rigctld,
+            rigctld_host: "192.168.1.50".into(),
+            ..Default::default()
+        };
         let exe = PathBuf::from("C:/ohf/hamlib/rigctld.exe");
 
         let external = build_daemon_args(&cfg, Some(&exe));
@@ -860,8 +885,10 @@ mod tests {
         fs::write(&sibling, b"").unwrap();
         fs::write(&custom, b"").unwrap();
 
-        let mut cfg = ClientConfig::default();
-        cfg.daemon_cmd = custom.to_string_lossy().into_owned();
+        let cfg = ClientConfig {
+            daemon_cmd: custom.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let found = discover_daemon_with(&cfg, Some(&gui), Some(&root), None).unwrap();
         assert_eq!(found, DaemonLaunch::Direct(custom));
 
@@ -887,12 +914,14 @@ mod tests {
 
     #[test]
     fn build_daemon_args_emits_kenwood_split_ptt_flags() {
-        let mut cfg = ClientConfig::default();
-        cfg.ptt_kind = PttKind::Kenwood;
-        cfg.kenwood_port = "COM5".into();
-        cfg.kenwood_baud = 38400;
-        cfg.kenwood_ptt_mode = "rts".into();
-        cfg.kenwood_ptt_port = "COM6".into();
+        let cfg = ClientConfig {
+            ptt_kind: PttKind::Kenwood,
+            kenwood_port: "COM5".into(),
+            kenwood_baud: 38400,
+            kenwood_ptt_mode: "rts".into(),
+            kenwood_ptt_port: "COM6".into(),
+            ..Default::default()
+        };
 
         let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w == ["--ptt", "kenwood"]));
@@ -904,9 +933,11 @@ mod tests {
 
     #[test]
     fn build_daemon_args_emits_kiss_port_and_probe_parser_handles_partial_json() {
-        let mut cfg = ClientConfig::default();
-        cfg.kiss_enabled = true;
-        cfg.kiss_port = 8100;
+        let mut cfg = ClientConfig {
+            kiss_enabled: true,
+            kiss_port: 8100,
+            ..Default::default()
+        };
         let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w == ["--kiss-port", "8100"]));
 
@@ -949,8 +980,10 @@ mod tests {
     #[test]
     fn busy_offset_is_one_token_negative_ok_and_non_finite_is_ignored() {
         let offset_args = |v: f32| {
-            let mut cfg = ClientConfig::default();
-            cfg.busy_threshold_offset_db = v;
+            let cfg = ClientConfig {
+                busy_threshold_offset_db: v,
+                ..Default::default()
+            };
             build_daemon_args(&cfg, None)
                 .into_iter()
                 .filter(|a| a.contains("busy-threshold-offset-db"))
@@ -968,8 +1001,10 @@ mod tests {
 
     #[test]
     fn manual_freq_flag_omitted_for_cat_modes_and_passed_for_vox_rts_udp() {
-        let mut cfg = ClientConfig::default();
-        cfg.manual_freq_hz = 14_115_000.0;
+        let mut cfg = ClientConfig {
+            manual_freq_hz: 14_115_000.0,
+            ..Default::default()
+        };
 
         for cat_kind in [PttKind::Rigctld, PttKind::Flrig, PttKind::Civ, PttKind::Kenwood] {
             cfg.ptt_kind = cat_kind;

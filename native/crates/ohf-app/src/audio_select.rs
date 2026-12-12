@@ -418,9 +418,11 @@ mod save_tests {
         assert!(!raw.contains("audio_in = \"66\""), "{raw}");
 
         // Picking from the list stores the stable id directly.
-        let mut cfg = ClientConfig::default();
-        cfg.audio_in = stable_id(&inputs[0]);
-        cfg.audio_out = stable_id(&outputs[1]);
+        let mut cfg = ClientConfig {
+            audio_in: stable_id(&inputs[0]),
+            audio_out: stable_id(&outputs[1]),
+            ..Default::default()
+        };
         save_like_gui(&mut cfg, &inputs, &outputs, &path);
         let back: ClientConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back.audio_in, "DAX Audio RX 1 (FlexRadio DAX A, MME");

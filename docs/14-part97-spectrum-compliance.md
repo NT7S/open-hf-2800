@@ -257,7 +257,7 @@ Only wide gears count. The narrow gears' EVM figures and their 500 Hz limit need
    or a short length of coax near the load. Avoid a loose wire, which can pick up RF on cables and add hum.
 2. Set the receiver to USB-D with a filter of at least 3.0 kHz, noise reduction, noise blanker and notch off, AGC MID or
    SLOW, preamp off, and enough attenuation that its S-meter isn't pinned.
-3. Run `ohf-daemon` for each radio under different callsigns or SSIDs, and send a file in G1–G7 at the power you will
+3. Run `ohf-gui` (or headless `ohf-modemd`) for each radio under different callsigns or SSIDs, and send a file in G1–G7 at the power you will
    use on the air.
 4. Read `tx_check` on the transmitting station. `confirmed` is the result to record.
 

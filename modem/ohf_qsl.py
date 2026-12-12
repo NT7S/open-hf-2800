@@ -195,8 +195,14 @@ def _cbor_encode(obj: Any, out: bytearray) -> None:
         raise TypeError(f"Unsupported CBOR type: {type(obj)!r}")
 
 
+# Same limit as open_hf_l2.file_transfer.MAX_FILE_SIZE_BYTES (this module is zero-dependency, so it is restated).
+_MAX_FILE_SIZE_BYTES = 16 * 1024 * 1024
+
+
 def pack_file_stream_payload_bytes(filename: str, raw: bytes) -> tuple[bytes, str]:
     """Pack file into [4B big-endian meta_len][CBOR {name, size, sha256}][raw bytes]."""
+    if len(raw) > _MAX_FILE_SIZE_BYTES:
+        raise ValueError(f"QSL card is {len(raw):,} bytes, over the 16 MiB file transfer limit")
     digest = hashlib.sha256(raw).hexdigest()
     meta_buf = bytearray()
     _cbor_encode({"name": filename, "size": len(raw), "sha256": digest}, meta_buf)

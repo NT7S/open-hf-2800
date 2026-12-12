@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
-import hashlib
 import json
 from pathlib import Path
 import queue
@@ -76,7 +74,7 @@ def run_checked(cmd: list[str], cwd: Path | None = None) -> subprocess.Completed
 def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
     required = (
         "ohf-gui.exe",
-        "ohf-daemon.exe",
+        "ohf-modemd.exe",
         "hamlib/rigctld.exe",
         "hamlib/rigctl.exe",
         "hamlib/libhamlib-4.dll",
@@ -88,13 +86,6 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "licenses/hamlib/COPYING.txt",
         "licenses/hamlib/COPYING.LIB.txt",
         "licenses/hamlib/LICENSE.txt",
-        "licenses/python/LICENSE.txt",
-        "licenses/openssl/LICENSE.txt",
-        "licenses/openssl/NOTICE.txt",
-        "licenses/portaudio/LICENSE.txt",
-        "licenses/portaudio/BUILD-INFO.txt",
-        "licenses/libffi/LICENSE",
-        "licenses/pyserial/LICENSE.txt",
         "licenses/gcc-runtime/COPYING.RUNTIME",
         "licenses/winpthreads/COPYING",
         "licenses/libusb/COPYING",
@@ -105,21 +96,29 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         if not p.is_file():
             raise FileNotFoundError(f"Missing expected file in bundle: {p}")
 
+    # v0.5.0 native bundle must not drag along legacy PyInstaller / PortAudio artifacts.
+    for forbidden in ("_internal", "ohf-daemon.exe"):
+        if (app_dir / forbidden).exists():
+            raise RuntimeError(f"Unexpected legacy Python bundle artifact present: {app_dir / forbidden}")
+    portaudio_hits = [p.name for p in app_dir.rglob("*portaudio*")]
+    if portaudio_hits:
+        raise RuntimeError(f"Unexpected PortAudio artifact in native Rust bundle: {portaudio_hits}")
+
 
 def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> None:
-    daemon = app_dir / "ohf-daemon.exe"
+    daemon = app_dir / "ohf-modemd.exe"
     rigctld = app_dir / "hamlib" / "rigctld.exe"
 
-    print("=== ohf-daemon.exe --help ===", flush=True)
+    print("=== ohf-modemd.exe --help ===", flush=True)
     help_res = run_checked([str(daemon), "--help"], cwd=app_dir)
     if "--list-audio" not in help_res.stdout:
-        raise RuntimeError("ohf-daemon --help output missing expected options")
+        raise RuntimeError("ohf-modemd --help output missing expected options")
 
-    print("=== ohf-daemon.exe --list-audio ===", flush=True)
+    print("=== ohf-modemd.exe --list-audio ===", flush=True)
     run_checked([str(daemon), "--list-audio"], cwd=app_dir)
 
     for flag in ("--list-devices-json", "--list-audio-json", "--list-serial-json"):
-        print(f"=== ohf-daemon.exe {flag} ===", flush=True)
+        print(f"=== ohf-modemd.exe {flag} ===", flush=True)
         dev_res = run_checked([str(daemon), flag], cwd=app_dir)
         parsed = json.loads(dev_res.stdout)
         for key in ("inputs", "outputs", "ports"):
@@ -140,13 +139,11 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         raise RuntimeError(f"Unexpected rigctld --version output: {ver_res.stdout!r}")
 
     if run_supervised:
-        import socket
-
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
             probe_sock.bind(("127.0.0.1", 0))
             kiss_test_port = probe_sock.getsockname()[1]
 
-        print("=== ohf-daemon.exe --supervised handshake (UDP loopback + KISS, no RF) ===", flush=True)
+        print("=== ohf-modemd.exe --supervised handshake (UDP loopback + KISS, no RF) ===", flush=True)
         proc = subprocess.Popen(
             [
                 str(daemon),
@@ -188,7 +185,7 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         if stderr_out:
             print(stderr_out, file=sys.stderr, flush=True)
         if not ready_line:
-            raise RuntimeError("ohf-daemon --supervised did not emit OHF_READY")
+            raise RuntimeError("ohf-modemd --supervised did not emit OHF_READY")
         ready = json.loads(ready_line.split(" ", 1)[1])
         if not (
             ready.get("api_port", 0) > 0
@@ -197,99 +194,35 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
         ):
             raise RuntimeError(f"Unexpected OHF_READY payload: {ready}")
         if rc != 0:
-            raise RuntimeError(f"ohf-daemon --supervised exited with non-zero code {rc}")
+            raise RuntimeError(f"ohf-modemd --supervised exited with non-zero code {rc}")
         print(f"Supervised handshake and stdin-EOF shutdown verified: {ready}", flush=True)
 
 
-def assert_portaudio_is_windows_x64_only(app_dir: Path) -> None:
-    names = [path.name.lower() for path in app_dir.rglob("*") if "portaudio" in path.name.lower()]
-    if "libportaudio64bit.dll" not in names:
-        raise RuntimeError(f"Windows x64 PortAudio DLL missing: {names}")
-    bad = [
-        name
-        for name in names
-        if "asio" in name or "32bit" in name or "arm64" in name or name.endswith(".dylib")
-    ]
-    if bad:
-        raise RuntimeError(f"unexpected PortAudio binaries in the Windows x64 bundle: {bad}")
-    assert_portaudio_is_patched_build(app_dir)
-
-
-def assert_portaudio_is_patched_build(app_dir: Path) -> None:
-    """The bundled DLL must be our source build, not sounddevice's stock 19.7.0 DLL.
-
-    Checks the DLL hash against BUILD-INFO.txt, then loads it and confirms that
-    Pa_Initialize() exposes MME and does not register the WDM-KS host API.
-    """
-    dlls = [p for p in app_dir.rglob("libportaudio64bit.dll")]
-    if len(dlls) != 1:
-        raise RuntimeError(f"expected one libportaudio64bit.dll, found {dlls}")
-    dll = dlls[0]
-    info = (app_dir / "licenses" / "portaudio" / "BUILD-INFO.txt").read_text(encoding="utf-8")
-    digest = hashlib.sha256(dll.read_bytes()).hexdigest()
-    if f"DLL SHA-256: {digest}" not in info:
-        raise RuntimeError(f"bundled PortAudio DLL {digest} does not match BUILD-INFO.txt")
-    if "17967f32de95f2179e7f7caa9632a79c5d59a2ea" not in info:
-        raise RuntimeError("BUILD-INFO.txt does not record the WDM/KS fix backport")
-
-    class PaHostApiInfo(ctypes.Structure):
-        _fields_ = [
-            ("structVersion", ctypes.c_int),
-            ("type", ctypes.c_int),
-            ("name", ctypes.c_char_p),
-            ("deviceCount", ctypes.c_int),
-            ("defaultInputDevice", ctypes.c_int),
-            ("defaultOutputDevice", ctypes.c_int),
-        ]
-
-    lib = ctypes.CDLL(str(dll))
-    lib.Pa_GetHostApiInfo.restype = ctypes.POINTER(PaHostApiInfo)
-    lib.Pa_GetVersionText.restype = ctypes.c_char_p
-    if lib.Pa_Initialize() != 0:
-        raise RuntimeError("Pa_Initialize() failed on the bundled PortAudio DLL")
-    try:
-        names = [lib.Pa_GetHostApiInfo(i).contents.name.decode() for i in range(lib.Pa_GetHostApiCount())]
-        version_text = lib.Pa_GetVersionText().decode()
-    finally:
-        lib.Pa_Terminate()
-        # Unload so the installer smoke test can uninstall this folder afterwards.
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-        kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
-    print(f"{version_text} host APIs: {names}", flush=True)
-    if "MME" not in names:
-        raise RuntimeError(f"bundled PortAudio is missing the MME host API: {names}")
-    if any("WDM-KS" in n or "ASIO" in n for n in names):
-        raise RuntimeError(f"bundled PortAudio still registers WDM-KS or ASIO: {names}")
-
-
 def assert_license_texts(app_dir: Path) -> None:
-    python_license = (app_dir / "licenses" / "python" / "LICENSE.txt").read_text(encoding="utf-8", errors="replace")
-    if "Python Software Foundation" not in python_license:
-        raise RuntimeError("bundled Python license is not the PSF license")
     crates = (app_dir / "licenses" / "rust" / "CRATES.txt").read_text(encoding="utf-8", errors="replace")
-    if "option-ext" not in crates or "MPL-2.0" not in crates:
-        raise RuntimeError("Rust license inventory is missing the MPL option-ext crate")
+    for mpl_crate in ("option-ext", "serialport"):
+        if mpl_crate not in crates or "MPL-2.0" not in crates:
+            raise RuntimeError(f"Rust license inventory is missing MPL-2.0 crate {mpl_crate}")
+        crate_dirs = list((app_dir / "licenses" / "rust").glob(f"{mpl_crate}-*"))
+        if len(crate_dirs) != 1 or not any((crate_dirs[0] / "src").rglob("*.rs")):
+            raise RuntimeError(f"Missing MPL-2.0 source redistribution for {mpl_crate}: {crate_dirs}")
     font_dirs = list((app_dir / "licenses" / "rust").glob("epaint_default_fonts-*"))
     if len(font_dirs) != 1:
         raise RuntimeError(f"expected one epaint font license directory, found {font_dirs}")
     for name in ("OFL.txt", "UFL.txt", "Hack-Regular.txt", "emoji-icon-font-mit-license.txt"):
         if not (font_dirs[0] / "fonts" / name).is_file():
             raise RuntimeError(f"missing egui font license {name}")
-    for folder in ("numpy", "sounddevice", "cffi"):
-        if not any((app_dir / "licenses" / folder).rglob("*")):
-            raise RuntimeError(f"missing harvested license files for {folder}")
 
 
 def _daemon_image_running() -> bool:
     proc = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq ohf-daemon.exe", "/FO", "CSV", "/NH"],
+        ["tasklist", "/FI", "IMAGENAME eq ohf-modemd.exe", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    return "ohf-daemon.exe" in proc.stdout.lower()
+    return "ohf-modemd.exe" in proc.stdout.lower()
 
 
 def assert_no_daemon_process() -> None:
@@ -298,7 +231,7 @@ def assert_no_daemon_process() -> None:
         if not _daemon_image_running():
             return
         time.sleep(0.25)
-    raise RuntimeError("ohf-daemon.exe is still running after the parent exited")
+    raise RuntimeError("ohf-modemd.exe is still running after the parent exited")
 
 
 def smoke_test_parent_kill_reaps_daemon(app_dir: Path) -> None:
@@ -352,7 +285,7 @@ def smoke_test_parent_kill_reaps_daemon(app_dir: Path) -> None:
         """
     ).strip()
     proc = subprocess.Popen(
-        [sys.executable, "-c", helper, str(app_dir / "ohf-daemon.exe"), str(app_dir)],
+        [sys.executable, "-c", helper, str(app_dir / "ohf-modemd.exe"), str(app_dir)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -391,7 +324,7 @@ def smoke_test_parent_kill_reaps_daemon(app_dir: Path) -> None:
             return
         time.sleep(0.25)
     subprocess.run(["taskkill", "/F", "/PID", str(daemon_pid)], check=False)
-    raise RuntimeError(f"ohf-daemon pid {daemon_pid} kept running after its parent was killed")
+    raise RuntimeError(f"ohf-modemd pid {daemon_pid} kept running after its parent was killed")
 
 
 def _free_tcp_port() -> int:
@@ -414,11 +347,11 @@ def smoke_test_managed_rigctld(app_dir: Path) -> None:
 
     Uses Hamlib's Dummy rig (model 1) on a free loopback port and the UDP backend: no radio, sound device or COM port.
     """
-    print("=== ohf-daemon.exe --rigctld-managed (Hamlib Dummy rig, loopback) ===", flush=True)
+    print("=== ohf-modemd.exe --rigctld-managed (Hamlib Dummy rig, loopback) ===", flush=True)
     port = _free_tcp_port()
     proc = subprocess.Popen(
         [
-            str(app_dir / "ohf-daemon.exe"),
+            str(app_dir / "ohf-modemd.exe"),
             "--supervised",
             "--callsign",
             "N0CALL",
@@ -470,7 +403,7 @@ def smoke_test_managed_rigctld(app_dir: Path) -> None:
             return
         time.sleep(0.25)
     subprocess.run(["taskkill", "/F", "/IM", "rigctld.exe"], check=False)
-    raise RuntimeError(f"managed rigctld on port {port} kept running after ohf-daemon was killed")
+    raise RuntimeError(f"managed rigctld on port {port} kept running after ohf-modemd was killed")
 
 
 def _assert_stable_audio_ids(entries: list, source: str) -> None:
@@ -490,7 +423,7 @@ def check_list_audio_api_stable_ids(app_dir: Path) -> None:
     """
     proc = subprocess.Popen(
         [
-            str(app_dir / "ohf-daemon.exe"),
+            str(app_dir / "ohf-modemd.exe"),
             "--supervised",
             "--callsign",
             "N0CALL",
@@ -522,7 +455,7 @@ def check_list_audio_api_stable_ids(app_dir: Path) -> None:
                 ready = json.loads(line.split(" ", 1)[1])
                 break
         if not ready:
-            raise RuntimeError("ohf-daemon did not emit OHF_READY for the LIST_AUDIO check")
+            raise RuntimeError("ohf-modemd did not emit OHF_READY for the LIST_AUDIO check")
         with socket.create_connection(("127.0.0.1", int(ready["api_port"])), timeout=5.0) as sock:
             sock.sendall(b'{"cmd":"LIST_AUDIO"}\n')
             sock.settimeout(10.0)
@@ -545,7 +478,7 @@ def check_list_audio_api_stable_ids(app_dir: Path) -> None:
             raise RuntimeError(f"LIST_AUDIO failed: {resp}")
         _assert_stable_audio_ids(resp.get("inputs", []), "LIST_AUDIO inputs")
         _assert_stable_audio_ids(resp.get("outputs", []), "LIST_AUDIO outputs")
-        dev_res = run_checked([str(app_dir / "ohf-daemon.exe"), "--list-devices-json"], cwd=app_dir)
+        dev_res = run_checked([str(app_dir / "ohf-modemd.exe"), "--list-devices-json"], cwd=app_dir)
         parsed = json.loads(dev_res.stdout)
         _assert_stable_audio_ids(parsed.get("inputs", []), "--list-devices-json inputs")
         _assert_stable_audio_ids(parsed.get("outputs", []), "--list-devices-json outputs")
@@ -586,11 +519,11 @@ def smoke_test_gui_launch(app_dir: Path) -> None:
 
 
 def smoke_test_resource_budgets(app_dir: Path) -> None:
-    """Verify bundled ohf-daemon.exe and ohf-gui.exe stay within steady-state CPU and RAM budgets."""
+    """Verify bundled ohf-modemd.exe and ohf-gui.exe stay within steady-state CPU and RAM budgets."""
     script = Path(__file__).resolve().parents[2] / "modem" / "tests" / "test_resource_budget.py"
     if not script.is_file():
         raise FileNotFoundError(f"Resource budget test script not found: {script}")
-    print("=== CPU & RAM resource-budget check (ohf-daemon.exe + ohf-gui.exe idle & 60 Hz live) ===", flush=True)
+    print("=== CPU & RAM resource-budget check (ohf-modemd.exe + ohf-gui.exe idle & 60 Hz live) ===", flush=True)
     run_checked(
         [
             sys.executable,
@@ -598,7 +531,7 @@ def smoke_test_resource_budgets(app_dir: Path) -> None:
             "--mode",
             "all",
             "--daemon-exe",
-            str(app_dir / "ohf-daemon.exe"),
+            str(app_dir / "ohf-modemd.exe"),
             "--gui-exe",
             str(app_dir / "ohf-gui.exe"),
         ],
@@ -614,7 +547,6 @@ def test_portable_zip(zip_path: Path, bundle_stem: str) -> None:
             zf.extractall(temp_root)
         app_dir = temp_root / bundle_stem
         check_required_files(app_dir)
-        assert_portaudio_is_windows_x64_only(app_dir)
         assert_license_texts(app_dir)
         spaced = temp_root / "path with spaces"
         shutil.copytree(app_dir, spaced)
@@ -646,7 +578,6 @@ def test_installer(setup_exe: Path) -> None:
             ]
         )
         check_required_files(install_dir, extra=("unins000.exe",))
-        assert_portaudio_is_windows_x64_only(install_dir)
         smoke_test_daemon_and_hamlib(install_dir, run_supervised=False)
 
         print("Running silent uninstaller...", flush=True)
@@ -659,7 +590,7 @@ def test_installer(setup_exe: Path) -> None:
             ]
         )
         time.sleep(2.0)
-        for leftover in ("ohf-gui.exe", "ohf-daemon.exe", "hamlib/rigctld.exe", "_internal"):
+        for leftover in ("ohf-gui.exe", "ohf-modemd.exe", "hamlib/rigctld.exe"):
             if (install_dir / leftover).exists():
                 raise RuntimeError(f"{leftover} still present after uninstall")
         assert_no_daemon_process()

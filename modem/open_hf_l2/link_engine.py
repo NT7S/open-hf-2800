@@ -134,6 +134,7 @@ class PendingControl:
     gear_id: str
     carrier_hz: float = USB_CARRIER_HZ
     session_bound: bool = False
+    is_interrogation_reply: bool = False
     expect_peer_followup: bool = False
     held_since: float | None = None
     ctx_dial_hz: float | None = None
@@ -219,6 +220,11 @@ ID_DROP_RETRY_SEC = 15.0
 DISCONNECT_MAX_HOLD_SEC = 30.0
 # Dial moves of at least this much make the busy detector relearn its adaptive noise baselines.
 BUSY_RELEARN_QSY_HZ = 100.0
+# Passive Heard List and per-stream out-of-order RX bounds (shared with Rust `engine.rs`).
+MAX_HEARD_STATIONS = 256
+HEARD_TTL_SEC = 86_400.0
+MAX_RX_OOO_BYTES_PER_STREAM = 1_048_576
+_VALID_GEAR_IDS = frozenset({"G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"})
 
 
 _BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
@@ -389,6 +395,8 @@ class OpenHFLinkEngine:
         self.dgram_dedup_ttl_sec = float(dgram_dedup_ttl_sec)
 
         self._lock = threading.RLock()
+        # Trace lines produced while `_lock` is held; `_flush_deferred_traces()` emits them after release.
+        self._deferred_traces: list[str] = []
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
         self.session_id: int = 0  # 16-bit per-session nonce (1..65535 when active; #3)
@@ -396,6 +404,8 @@ class OpenHFLinkEngine:
         self.connect_originator: str = ""  # 'local' or 'remote'
         self.session_carrier_hz: float = USB_CARRIER_HZ
         self._last_connect_seq: int | None = None
+        self._last_sent_sack: dict[str, Any] | None = None
+        self._last_data_ack_seq: int | None = None
         self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         # Random start: a restarted station must not reuse its old CONNECT seq and look like a duplicate (#2)
@@ -584,6 +594,8 @@ class OpenHFLinkEngine:
         self.peer_capabilities = []
         self.peer_supports_zstd = False
         self._last_connect_seq = None
+        self._last_sent_sack = None
+        self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
         if old_peer is not None:
             self.phy.clear_peer_entries(old_peer.format())
@@ -1296,6 +1308,7 @@ class OpenHFLinkEngine:
         carrier_hz: float,
         *,
         session_bound: bool = False,
+        is_interrogation_reply: bool = False,
         expect_peer_followup: bool = False,
     ) -> None:
         with self._lock:
@@ -1306,6 +1319,7 @@ class OpenHFLinkEngine:
                     gear_id=gear_id,
                     carrier_hz=float(carrier_hz),
                     session_bound=session_bound,
+                    is_interrogation_reply=is_interrogation_reply,
                     expect_peer_followup=expect_peer_followup,
                     ctx_dial_hz=ctx_dial,
                     ctx_ignore_busy=ctx_ignore,
@@ -2057,6 +2071,13 @@ class OpenHFLinkEngine:
         if self.on_trace is not None:
             self.on_trace(msg)
 
+    def _flush_deferred_traces(self) -> None:
+        """Emit trace lines queued while `_lock` was held. Call with the lock released."""
+        with self._lock:
+            msgs, self._deferred_traces = self._deferred_traces, []
+        for m in msgs:
+            self._trace(m)
+
     def _check_tx_allowed(
         self,
         *,
@@ -2103,12 +2124,13 @@ class OpenHFLinkEngine:
         carrier_hz: float = USB_CARRIER_HZ,
         stream_id: int | None = None,
         pre_tx_gate: Callable[[], bool] | None = None,
+        is_interrogation_reply: bool = False,
     ) -> bool:
         if not is_narrow_gear(gear_id):
             carrier_hz = USB_CARRIER_HZ
         lbl = label.upper()
         tx_kind = lbl.lower()
-        if lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
+        if is_interrogation_reply or lbl in ("CONN_ACK", "CONN_BUSY", "SACK"):
             is_reply = True
         elif lbl in ("DATA", "DATA_BURST", "DISCONNECT", "STREAM_RESUME"):
             is_reply = self.connect_originator == "remote"
@@ -2664,6 +2686,7 @@ class OpenHFLinkEngine:
                     label=frm.ftype.name,
                     carrier_hz=c_hz,
                     pre_tx_gate=_ctrl_gate,
+                    is_interrogation_reply=ctrl_item.is_interrogation_reply,
                 )
                 held_mid_encode = (
                     not sent_ctrl and not ctrl_held_or_gone and (self.tx_hold or self._stopping)
@@ -3130,19 +3153,27 @@ class OpenHFLinkEngine:
     def _reply_and_rec_gear(self, rx_res: HARQRxResult, use_narrow: bool, wide_reply: str) -> tuple[str, str]:
         """Pick (gear for our reply, TX gear to recommend to the peer) from how well we heard the peer's burst."""
         est, evm = rx_res.est_snr_db, rx_res.evm_db
+        tau_ms = float(getattr(rx_res, "delay_spread_ms", 0.0))
+        dop_coh = float(getattr(rx_res, "doppler_coherence", 1.0))
         heard_narrow = rx_res.header is not None and rx_res.header.narrow_mode
         if use_narrow:
             if not heard_narrow:  # wide CONNECT to a narrow station: our narrow reply will arrive stronger
                 est, evm = est + NARROW_SNR_OFFSET_DB, evm - NARROW_SNR_OFFSET_DB
             if est < NARROW_EST_SNR_FOR_N1_DB:
                 return "G0", "G0"
-            return "N1", recommend_narrow_gear_for_snr(est, evm)
+            return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms)
         if heard_narrow:
-            # G0 inside a wide session: the peer is in a deep fade until the narrow reading says G1 would work (#4)
-            if est < NARROW_EST_SNR_FOR_G1_DB:
+            # G0 inside a wide session: hold G0 until narrow SNR says G1 would work (#4) AND
+            # delay spread is within wide 2400-baud equalizer span (l_post=11 -> 4.58 ms, tau_rms < 2.25 ms).
+            if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 2.25:
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
-        return wide_reply, self.acm.recommend_gear_for_snr(est, evm)
+        return wide_reply, self.acm.recommend_gear_for_snr(
+            est,
+            evm,
+            delay_spread_ms=tau_ms,
+            doppler_coherence=dop_coh,
+        )
 
     def _wait_rx_turnaround_guard(self) -> bool:
         """Wait out any remaining real-radio RX-to-TX turnaround guard (0.0 on sim/UDP backends)."""
@@ -3174,14 +3205,17 @@ class OpenHFLinkEngine:
         session_id: int = 0,
         ack_bitmap: int | None = None,
         sub_count: int = 0,
+        force_robust: bool = False,
         expect_peer_followup: bool = False,
     ) -> None:
         use_narrow = self.narrow_only if reply_narrow is None else bool(reply_narrow)
-        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide arrives at +8 dB+
-        # AND our own TX ACM toward this peer is at G2+ (#39: on asymmetric HF paths where we hear the peer
-        # loudly at +10 dB but they only hear us at +4 dB / G1, never transmit SACKs above our own TX gear).
+        # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide ACK arrives at +8 dB+
+        # AND our own TX ACM toward this peer is at G2+ (#39: never transmit HARQ NACKs at G2, and step down
+        # immediately on peer NACK / duplicate-seq feedback over asymmetric HF paths).
         fast_ok = (
-            rx_res.est_snr_db >= 8.0
+            bool(ok)
+            and not force_robust
+            and rx_res.est_snr_db >= 8.0
             and self.acm.max_idx >= 2
             and self.acm.current_idx >= 2
             and not (rx_res.header is not None and rx_res.header.narrow_mode)
@@ -3198,16 +3232,26 @@ class OpenHFLinkEngine:
         }
         if ack_bitmap is not None:
             meta["ack_bitmap"] = int(ack_bitmap) & 0xFFFF
+        sack_seq = self._alloc_seq()
         sack = L2Frame(
             ftype=FrameType.SACK,
             src=self._session_local_addr(),
             dst=dst,
-            seq=self._alloc_seq(),
+            seq=sack_seq,
             session_id=int(session_id) & 0xFFFF,
             flags=make_flags(narrow=use_narrow),
             meta=meta,
         )
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
+        if sess_bound:
+            self._last_sent_sack = {
+                "sack_seq": sack_seq,
+                "frame": sack,
+                "carrier_hz": float(carrier_hz),
+                "sess_bound": sess_bound,
+                "gear_id": ack_gear,
+                "retried": False,
+            }
         self._queue_control_tx(
             sack,
             ack_gear,
@@ -3249,7 +3293,13 @@ class OpenHFLinkEngine:
         self._trace(
             f"[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({reply_gear})"
         )
-        self._queue_control_tx(disc, reply_gear, reply_slot, session_bound=False)
+        self._queue_control_tx(
+            disc,
+            reply_gear,
+            reply_slot,
+            session_bound=False,
+            is_interrogation_reply=True,
+        )
 
     def _deliver_stream_subframe_locked(
         self,
@@ -3305,7 +3355,17 @@ class OpenHFLinkEngine:
             off = st.rx_offset
         if off >= st.rx_offset and (raw_data or is_fin):  # empty frames without FIN are liveness probes
             if off not in st.rx_ooo or len(raw_data) > len(st.rx_ooo[off]):
-                st.rx_ooo[off] = raw_data
+                prev_len = len(st.rx_ooo.get(off, b""))
+                cur_total = sum(len(v) for v in st.rx_ooo.values())
+                if off == st.rx_offset or (cur_total - prev_len + len(raw_data)) <= MAX_RX_OOO_BYTES_PER_STREAM:
+                    st.rx_ooo[off] = raw_data
+                else:
+                    # Already SACKed, so the sender will not resend it: make the loss visible.
+                    self._deferred_traces.append(
+                        f"[L2] Stream #{stream_id} out-of-order buffer full ({cur_total} B, cap "
+                        f"{MAX_RX_OOO_BYTES_PER_STREAM} B): dropped {len(raw_data)} B at offset {off} "
+                        f"(expecting {st.rx_offset})"
+                    )
 
         delivered: list[tuple[int, int, bytes, bool]] = []
         # Deliver contiguous in-order chunks starting at st.rx_offset
@@ -3350,8 +3410,19 @@ class OpenHFLinkEngine:
         wide_evm = rx.evm_db + NARROW_SNR_OFFSET_DB if heard_narrow else rx.evm_db
         narrow_est = rx.est_snr_db if heard_narrow else rx.est_snr_db + NARROW_SNR_OFFSET_DB
         narrow_evm = rx.evm_db if heard_narrow else rx.evm_db - NARROW_SNR_OFFSET_DB
-        rec_wide = self.acm.recommend_gear_for_snr(wide_est, wide_evm) if not self.narrow_only else "G2"
-        rec_narrow = recommend_narrow_gear_for_snr(narrow_est, narrow_evm)
+        rec_wide = (
+            self.acm.recommend_gear_for_snr(
+                wide_est,
+                wide_evm,
+                delay_spread_ms=rx.delay_spread_ms,
+                doppler_coherence=rx.doppler_coherence,
+            )
+            if not self.narrow_only
+            else "G2"
+        )
+        rec_narrow = recommend_narrow_gear_for_snr(
+            narrow_est, narrow_evm, delay_spread_ms=rx.delay_spread_ms
+        )
         gear_id = rx.header.gear_id if rx.header is not None else "G0"
         cs_key = src_call.strip().upper()
 
@@ -3378,6 +3449,13 @@ class OpenHFLinkEngine:
                 last_dst=dst_str,
                 rx_count=(prev.rx_count + 1) if prev is not None else 1,
             )
+            cutoff_heard = now_mono - HEARD_TTL_SEC
+            stale_keys = [k for k, h in self._heard.items() if h.last_seen_mono < cutoff_heard]
+            for k in stale_keys:
+                del self._heard[k]
+            while len(self._heard) > MAX_HEARD_STATIONS:
+                oldest_key = min(self._heard.items(), key=lambda kv: kv[1].last_seen_mono)[0]
+                del self._heard[oldest_key]
 
         spot = {
             "ts_utc": now_utc,
@@ -3497,6 +3575,10 @@ class OpenHFLinkEngine:
                     evm_db=round(rx.evm_db, 2),
                     delay_spread_ms=round(rx.delay_spread_ms, 3),
                     coherence=round(rx.doppler_coherence, 3),
+                    **({"h_profile_db": getattr(rx, "ch_h_profile_db", ())} if getattr(rx, "ch_h_profile_db", ()) else {}),
+                    doppler_hz=round(float(getattr(rx, "est_doppler_hz", 0.0)), 2),
+                    blanked_frac=round(float(getattr(rx, "blanked_fraction", 0.0)), 4),
+                    **({"noise_var": float(getattr(rx, "est_noise_var", 0.0))} if float(getattr(rx, "est_noise_var", 0.0)) > 0.0 else {}),
                     cfo_hz=round(rx.total_cfo_hz, 2),
                     carrier_hz=round(pkt.carrier_hz, 1),
                 )
@@ -3554,6 +3636,7 @@ class OpenHFLinkEngine:
                                         tx_epoch=sf.tx_epoch,
                                     )
                                 )
+                    self._flush_deferred_traces()
                     if salvaged_ok:
                         self.backend.notify_peer_frame_decoded()
                         # Clear PHY HARQ buffer entry: selective SACK moves sender to fresh seq for missing subframes
@@ -3589,6 +3672,10 @@ class OpenHFLinkEngine:
                                 ack_bitmap=p_bm,
                                 snr_db=round(rx.est_snr_db, 2),
                                 evm_db=round(rx.evm_db, 2),
+                                **({"h_profile_db": rx.ch_h_profile_db} if rx.ch_h_profile_db else {}),
+                                doppler_hz=round(rx.est_doppler_hz, 2),
+                                blanked_frac=round(rx.blanked_fraction, 4),
+                                **({"noise_var": rx.est_noise_var} if rx.est_noise_var > 0.0 else {}),
                             )
                         self._send_sack(
                             p_hdr.src,
@@ -3638,6 +3725,10 @@ class OpenHFLinkEngine:
                     evm_db=round(rx.evm_db, 2),
                     delay_spread_ms=round(rx.delay_spread_ms, 3),
                     coherence=round(rx.doppler_coherence, 3),
+                    **({"h_profile_db": getattr(rx, "ch_h_profile_db", ())} if getattr(rx, "ch_h_profile_db", ()) else {}),
+                    doppler_hz=round(float(getattr(rx, "est_doppler_hz", 0.0)), 2),
+                    blanked_frac=round(float(getattr(rx, "blanked_fraction", 0.0)), 4),
+                    **({"noise_var": float(getattr(rx, "est_noise_var", 0.0))} if float(getattr(rx, "est_noise_var", 0.0)) > 0.0 else {}),
                     cfo_hz=round(rx.total_cfo_hz, 2),
                     sro_ppm=round(rx.sro_ppm, 1),
                     hum_hz=round(rx.hum_freq_hz, 2),
@@ -3697,6 +3788,10 @@ class OpenHFLinkEngine:
                 evm_db=round(rx.evm_db, 2),
                 delay_spread_ms=round(rx.delay_spread_ms, 3),
                 coherence=round(rx.doppler_coherence, 3),
+                **({"h_profile_db": rx.ch_h_profile_db} if rx.ch_h_profile_db else {}),
+                doppler_hz=round(rx.est_doppler_hz, 2),
+                blanked_frac=round(rx.blanked_fraction, 4),
+                **({"noise_var": rx.est_noise_var} if rx.est_noise_var > 0.0 else {}),
                 cfo_hz=round(rx.total_cfo_hz, 2),
                 sro_ppm=round(rx.sro_ppm, 1),
                 hum_hz=round(rx.hum_freq_hz, 2),
@@ -4123,6 +4218,9 @@ class OpenHFLinkEngine:
             peer_snr = frame.meta.get("snr")
             peer_evm = frame.meta.get("evm")
             rec_gear = frame.meta.get("rec_gear")
+            if isinstance(rec_gear, str) and rec_gear and rec_gear.upper() not in _VALID_GEAR_IDS:
+                self._trace(f"[L2] Ignoring unparseable SACK rec_gear={rec_gear!r} from {frame.src.format()}")
+                rec_gear = None
             dgram_ack_evt: dict[str, Any] | None = None
             tx_check_gear: str | None = None
             with self._lock:
@@ -4195,7 +4293,7 @@ class OpenHFLinkEngine:
                         inf.had_harq_nack = True
                         inf.nack_ready = True
                         if peer_snr is not None:
-                            self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=inf.rv)
+                            self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=1)
                 elif ack_seq in self._recent_ack_req_dgrams:
                     # Stateless 1-shot DGRAM ACK (e.g. from an APRS iGate or QSO peer)!
                     _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
@@ -4225,6 +4323,30 @@ class OpenHFLinkEngine:
                         acked=bool(ok),
                         rv_used=0 if ok else 3,
                     )
+                    if (
+                        not ok
+                        and self._last_sent_sack is not None
+                        and self._last_sent_sack["sack_seq"] == ack_seq
+                        and not self._last_sent_sack["retried"]
+                    ):
+                        self._last_sent_sack["retried"] = True
+                        orig = self._last_sent_sack["frame"]
+                        fallback_gear = "G0" if rec_gear == "G0" else self.control_gear
+                        retry_sack = L2Frame(
+                            ftype=orig.ftype,
+                            src=orig.src,
+                            dst=orig.dst,
+                            seq=self._alloc_seq(),
+                            session_id=orig.session_id,
+                            flags=orig.flags,
+                            meta=dict(orig.meta),
+                        )
+                        self._queue_control_tx(
+                            retry_sack,
+                            fallback_gear,
+                            float(self._last_sent_sack["carrier_hz"]),
+                            session_bound=bool(self._last_sent_sack["sess_bound"]),
+                        )
             if tx_check_gear is not None:
                 self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
@@ -4244,6 +4366,19 @@ class OpenHFLinkEngine:
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
+                is_dup = self._last_data_ack_seq == frame.seq
+                if (
+                    is_dup
+                    and self._last_sent_sack is not None
+                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self.acm.snr_ewma_db is None
+                ):
+                    if self.control_gear in self.acm.index_map:
+                        self.acm.current_idx = max(
+                            self.acm.min_idx,
+                            min(self.acm.max_idx, self.acm.index_map[self.control_gear]),
+                        )
+                self._last_data_ack_seq = frame.seq
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
             self._send_sack(
                 frame.src,
@@ -4253,6 +4388,7 @@ class OpenHFLinkEngine:
                 rx_res=rx,
                 carrier_hz=reply_slot,
                 session_id=sess_id,
+                force_robust=is_dup,
             )
             with self._lock:
                 delivered = self._deliver_stream_subframe_locked(
@@ -4266,6 +4402,7 @@ class OpenHFLinkEngine:
                     is_urgent=frame.is_urgent,
                     tx_epoch=frame.tx_epoch,
                 )
+            self._flush_deferred_traces()
             for sid, off, chunk, fin in delivered:
                 if self.on_stream_data is not None:
                     self.on_stream_data(sid, off, chunk, fin)
@@ -4283,6 +4420,19 @@ class OpenHFLinkEngine:
                     return
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
+                is_dup = self._last_data_ack_seq == frame.seq
+                if (
+                    is_dup
+                    and self._last_sent_sack is not None
+                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self.acm.snr_ewma_db is None
+                ):
+                    if self.control_gear in self.acm.index_map:
+                        self.acm.current_idx = max(
+                            self.acm.min_idx,
+                            min(self.acm.max_idx, self.acm.index_map[self.control_gear]),
+                        )
+                self._last_data_ack_seq = frame.seq
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
             any_fin = any(sf.is_fin for sf in frame.subframes)
@@ -4296,6 +4446,7 @@ class OpenHFLinkEngine:
                 session_id=sess_id,
                 ack_bitmap=full_bm,
                 sub_count=n_subs,
+                force_robust=is_dup,
                 expect_peer_followup=not any_fin,
             )
             if any_fin:
@@ -4317,6 +4468,7 @@ class OpenHFLinkEngine:
                             tx_epoch=sf.tx_epoch,
                         )
                     )
+            self._flush_deferred_traces()
             for sid, off, chunk, fin in delivered_b:
                 if self.on_stream_data is not None:
                     self.on_stream_data(sid, off, chunk, fin)

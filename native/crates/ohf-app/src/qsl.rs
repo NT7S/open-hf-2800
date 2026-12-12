@@ -521,7 +521,7 @@ pub fn build_qsl_context(state: &AppState, peer_override: Option<&str>) -> BTree
     } else {
         heard_match
             .map(|h| h.carrier_hz)
-            .or_else(|| Some(state.active_slot_hz))
+            .or(Some(state.active_slot_hz))
     };
     let rf_hz = if using_connected {
         dial_hz.map(|d| d + carrier_hz.unwrap_or(0.0) as f64)
@@ -928,16 +928,18 @@ mod tests {
     use ohf_proto::{LinkStatus, TxCheckStatus};
 
     fn sample_state(callsign: &str) -> AppState {
-        let mut cfg = ClientConfig::default();
-        cfg.callsign = callsign.into();
-        cfg.grid = "CN85kc".into();
-        cfg.qsl_operator = "JASON".into();
-        cfg.qsl_qth = "AMITY, OR".into();
-        cfg.qsl_url = "nt7s.com".into();
-        cfg.qsl_rig = "IC-7300".into();
-        cfg.qsl_pwr = "45 W".into();
-        cfg.qsl_ant = "40/20m Dipole".into();
-        cfg.qsl_remarks = "Thanks for beta testing open-hf-2800! 73!".into();
+        let cfg = ClientConfig {
+            callsign: callsign.into(),
+            grid: "CN85kc".into(),
+            qsl_operator: "JASON".into(),
+            qsl_qth: "AMITY, OR".into(),
+            qsl_url: "nt7s.com".into(),
+            qsl_rig: "IC-7300".into(),
+            qsl_pwr: "45 W".into(),
+            qsl_ant: "40/20m Dipole".into(),
+            qsl_remarks: "Thanks for beta testing open-hf-2800! 73!".into(),
+            ..Default::default()
+        };
         let mut st = AppState::new(cfg, None);
         st.link_status = Some(LinkStatus {
             callsign: callsign.into(),

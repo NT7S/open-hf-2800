@@ -1,29 +1,24 @@
-"""Copy license texts for everything the Windows package redistributes."""
+"""Copy license texts for everything the Windows (and cross-platform Rust) packages redistribute."""
 
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata as importlib_metadata
 import json
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 PACKAGING_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGING_DIR.parents[1]
 VENDORED_DIR = PACKAGING_DIR / "third_party_licenses"
 
-# SHA-256 of the upstream files committed under third_party_licenses/.
+# SHA-256 of the upstream files committed under third_party_licenses/ for the
+# MinGW/libusb runtime DLLs bundled alongside Hamlib 4.7.2 on Windows.
 VENDORED_SHA256 = {
-    "portaudio/LICENSE.txt": "ec52a1952d701f94e5135719a47376da4ee0b4a0201f1cafb49f61db6480ac3d",
-    "openssl/LICENSE.txt": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
-    "libffi/LICENSE": "67894089811f93fca47a76f85e017da6f8582d4ba0905963c6e0f1ad6df7a195",
     "gcc-runtime/COPYING.RUNTIME": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
     "winpthreads/COPYING": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177",
     "libusb/COPYING": "5df07007198989c622f5d41de8d703e7bef3d0e79d62e24332ee739a452af62a",
-    "pyserial/LICENSE.txt": "f91cb9813de6a5b142b8f7f2dede630b5134160aedaeaf55f4d6a7e2593ca3f3",
 }
 
 COPYLEFT_TOKENS = ("GPL", "LGPL", "AGPL", "SSPL")
@@ -99,65 +94,14 @@ def _copy_verified(rel: str, dest: Path) -> None:
 
 
 def stage_vendored_licenses(licenses_dir: Path) -> None:
+    """Copy verified license texts for MinGW/libusb DLLs bundled with Hamlib on Windows."""
     mapping = {
-        "portaudio/LICENSE.txt": licenses_dir / "portaudio" / "LICENSE.txt",
-        "openssl/LICENSE.txt": licenses_dir / "openssl" / "LICENSE.txt",
-        "libffi/LICENSE": licenses_dir / "libffi" / "LICENSE",
         "gcc-runtime/COPYING.RUNTIME": licenses_dir / "gcc-runtime" / "COPYING.RUNTIME",
         "winpthreads/COPYING": licenses_dir / "winpthreads" / "COPYING",
         "libusb/COPYING": licenses_dir / "libusb" / "COPYING",
-        "pyserial/LICENSE.txt": licenses_dir / "pyserial" / "LICENSE.txt",
     }
     for rel, dest in mapping.items():
         _copy_verified(rel, dest)
-    notice_src = VENDORED_DIR / "openssl" / "NOTICE.txt"
-    if not notice_src.is_file():
-        raise FileNotFoundError(notice_src)
-    shutil.copy2(notice_src, licenses_dir / "openssl" / "NOTICE.txt")
-
-
-def stage_cpython_license(licenses_dir: Path) -> None:
-    candidates = [Path(prefix) / name for prefix in (sys.base_prefix, sys.prefix) for name in ("LICENSE.txt", "LICENSE")]
-    for src in candidates:
-        if src.is_file():
-            text = src.read_text(encoding="utf-8", errors="replace")
-            if "Python Software Foundation" not in text:
-                continue
-            dest = licenses_dir / "python" / "LICENSE.txt"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-            return
-    raise FileNotFoundError("CPython LICENSE.txt was not found next to this interpreter")
-
-
-def _license_files_in_dist(dist: importlib_metadata.Distribution) -> list[Path]:
-    found: list[Path] = []
-    for file in dist.files or []:
-        rel = Path(*file.parts)
-        lower_parts = [part.lower() for part in rel.parts]
-        if any(part.startswith(".") for part in rel.parts):
-            continue
-        if "licenses" in lower_parts or LICENSE_NAME.search(rel.name):
-            located = dist.locate_file(file)
-            if located.is_file():
-                found.append(located)
-    return found
-
-
-def stage_distribution_licenses(dist_name: str, dest: Path) -> None:
-    dist = importlib_metadata.distribution(dist_name)
-    files = _license_files_in_dist(dist)
-    if not files:
-        raise FileNotFoundError(f"{dist_name} is installed but shipped no license file")
-    dest.mkdir(parents=True, exist_ok=True)
-    for src in files:
-        # Keep the file name. Nested dist-info license trees keep their last two parts
-        # when that is needed to avoid collisions.
-        target = dest / src.name
-        if target.exists() and target.read_bytes() != src.read_bytes():
-            target = dest / src.parent.name / src.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, target)
 
 
 def _copy_crate_license_files(root: Path, dest: Path) -> list[str]:
@@ -193,13 +137,15 @@ def _copy_mpl_sources(root: Path, dest: Path) -> None:
         shutil.copy2(path, target)
 
 
-def stage_rust_licenses(licenses_dir: Path) -> None:
+def stage_rust_licenses(licenses_dir: Path, native_dir: Path | None = None) -> None:
+    cwd = native_dir or (REPO_ROOT / "native")
     proc = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
-        cwd=REPO_ROOT / "native",
+        cwd=cwd,
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     meta = json.loads(proc.stdout)
     workspace_ids = set(meta["workspace_members"])
@@ -209,13 +155,14 @@ def stage_rust_licenses(licenses_dir: Path) -> None:
     rust_root.mkdir(parents=True, exist_ok=True)
 
     lines = [
-        "Rust crates statically linked into ohf-gui.exe",
-        "==============================================",
-        "ohf-gui is built from the upstream native/ workspace (MIT, Copyright (c) 2026 Jason Milldrum, NT7S).",
-        "When a crate offers `MIT OR Apache-2.0`, this binary is distributed under those alternative terms",
+        "Rust crates statically linked into ohf-gui and ohf-modemd",
+        "=========================================================",
+        "ohf-gui and ohf-modemd are built from the upstream native/ workspace",
+        "(MIT, Copyright (c) 2026 Jason Milldrum, NT7S).",
+        "When a crate offers `MIT OR Apache-2.0`, these binaries are distributed under those alternative terms",
         "and both license texts are copied when the crate includes them.",
         "Crates that did not ship a license file are still listed with the SPDX expression from their package metadata.",
-        "MPL-2.0 crates have their source files copied next to this inventory.",
+        "MPL-2.0 crates (e.g. option-ext, serialport) have their source files copied next to this inventory.",
         "",
     ]
     rejected: list[str] = []
@@ -250,7 +197,7 @@ def stage_rust_licenses(licenses_dir: Path) -> None:
         )
     if rejected:
         raise RuntimeError(
-            "Refusing to statically link copyleft Rust crates into ohf-gui:\n" + "\n".join(rejected)
+            "Refusing to statically link copyleft Rust crates into ohf-gui / ohf-modemd:\n" + "\n".join(rejected)
         )
     (rust_root / "CRATES.txt").write_text("\n".join(lines), encoding="utf-8")
 
@@ -263,13 +210,7 @@ def stage_rust_licenses(licenses_dir: Path) -> None:
 
 
 def stage_all_licenses(stage_dir: Path) -> None:
+    """Stage all Windows bundle third-party licenses (Hamlib runtime DLLs + Rust crates)."""
     licenses_dir = stage_dir / "licenses"
     stage_vendored_licenses(licenses_dir)
-    stage_cpython_license(licenses_dir)
-    for dist_name, folder in (
-        ("numpy", "numpy"),
-        ("sounddevice", "sounddevice"),
-        ("cffi", "cffi"),
-    ):
-        stage_distribution_licenses(dist_name, licenses_dir / folder)
     stage_rust_licenses(licenses_dir)

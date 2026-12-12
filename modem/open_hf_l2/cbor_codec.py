@@ -27,6 +27,10 @@ COMP_NONE = 0
 COMP_ZSTD = 1
 COMP_ZLIB = 2
 
+# Maximum decompressed size accepted for any single over-the-air L2 subframe (shared with Rust `cbor.rs`).
+# Largest legal G7 subframe is 1,080 bytes; 16 KiB leaves ample headroom while blocking decompression bombs.
+MAX_DECOMPRESSED_PAYLOAD_BYTES = 16_384
+
 
 def has_zstd() -> bool:
     return (_stdlib_zstd is not None) or (_pypi_zstd is not None)
@@ -45,11 +49,31 @@ def _zstd_compress(data: bytes) -> bytes:
     raise RuntimeError("zstd unavailable")
 
 
-def _zstd_decompress(data: bytes) -> bytes:
+def _zstd_decompress(data: bytes, max_bytes: int = MAX_DECOMPRESSED_PAYLOAD_BYTES) -> bytes:
     if _stdlib_zstd is not None:
-        return _stdlib_zstd.decompress(data)
+        dobj = _stdlib_zstd.ZstdDecompressor()
+        out = dobj.decompress(data, max_length=max_bytes + 1)
+        if len(out) > max_bytes:
+            raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        if not dobj.eof:
+            raise ValueError("Truncated zstd frame")
+        return out
     if _pypi_zstd is not None:
-        return _pypi_zstd.ZstdDecompressor().decompress(data)
+        dobj = _pypi_zstd.ZstdDecompressor()
+        # Bounded read first: caps memory before anything is fully decoded.
+        with dobj.stream_reader(data) as reader:
+            out = reader.read(max_bytes + 1)
+        if len(out) > max_bytes:
+            raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        # stream_reader returns partial (even empty) output for a truncated frame without raising. The first
+        # frame is now known to fit the cap, so decode it again with decompressobj, which reports `eof`.
+        dobj2 = _pypi_zstd.ZstdDecompressor().decompressobj()
+        out = dobj2.decompress(data)
+        if len(out) > max_bytes:
+            raise ValueError(f"Decompressed zstd payload exceeds {max_bytes}-byte safety cap")
+        if not dobj2.eof:
+            raise ValueError("Truncated zstd frame")
+        return out
     raise RuntimeError("Payload requires zstd (Python 3.14+ or `pip install zstandard`)")
 
 
@@ -72,14 +96,22 @@ def compress_payload(data: bytes, prefer_zstd: bool = True, min_gain_bytes: int 
     return data, COMP_NONE
 
 
-def decompress_payload(data: bytes, alg: int) -> bytes:
-    """Decompress payload according to algorithm tag."""
+def decompress_payload(data: bytes, alg: int, max_bytes: int = MAX_DECOMPRESSED_PAYLOAD_BYTES) -> bytes:
+    """Decompress payload according to algorithm tag, rejecting outputs larger than `max_bytes`."""
     if alg == COMP_NONE:
+        if len(data) > max_bytes:
+            raise ValueError(f"Payload exceeds {max_bytes}-byte safety cap")
         return data
     if alg == COMP_ZSTD:
-        return _zstd_decompress(data)
+        return _zstd_decompress(data, max_bytes=max_bytes)
     if alg == COMP_ZLIB:
-        return zlib.decompress(data)
+        dobj = zlib.decompressobj()
+        out = dobj.decompress(data, max_bytes + 1)
+        if len(out) <= max_bytes:
+            out += dobj.flush(max_bytes + 1 - len(out))
+        if len(out) > max_bytes or dobj.unconsumed_tail or not dobj.eof:
+            raise ValueError(f"Decompressed zlib payload exceeds {max_bytes}-byte safety cap")
+        return out
     raise ValueError(f"Unknown compression algorithm tag: {alg}")
 
 

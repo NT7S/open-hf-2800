@@ -6,12 +6,13 @@ members = [
     "crates/ohf-l2",
     "crates/ohf-rig",
     "crates/ohf-modemd",
+    "crates/ohf-bench",
     "crates/ohf-app",
     "crates/ohf-gui",
 ]
 
 [workspace.package]
-version = "0.4.0-beta.11"
+version = "0.5.0-beta.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/NT7S/open-hf-2800"
@@ -28,6 +29,15 @@ chrono = { version = "0.4", features = ["clock", "serde"] }
 sha2 = "0.10"
 ciborium = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+num-complex = "0.4"
+rustfft = "6"
+realfft = "3"
+flate2 = "1"
+zstd = "0.13"
+cpal = "0.15"
+serialport = "4"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
 ohf-proto = { path = "crates/ohf-proto" }
 ohf-phy = { path = "crates/ohf-phy" }
 ohf-l2 = { path = "crates/ohf-l2" }

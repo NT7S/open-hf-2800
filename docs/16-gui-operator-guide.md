@@ -2,59 +2,53 @@
 
 `ohf-gui` is the native Rust (`egui` + `wgpu`) desktop client for `open-hf-2800`. It gives everyday ham operators a snappy, zero-terminal interface with a **30–144 Hz GPU-accelerated waterfall and spectrum scope**, live equalized **constellation**, **`tx_check` cleanliness HUD**, **Chat & Resumable Files**, **4-Slot Rapid QSO / POTA / SOTA** workflow, and a built-in **Winlink / Pat P2P** bridge.
 
-> **Hybrid Daemon Model:** By default, `ohf-gui` automatically launches and supervises `ohf-daemon` behind the scenes (with a fail-safe dead-man's switch so closing or crashing the GUI immediately unkeys PTT and exits the daemon cleanly). You can also switch to **Remote Daemon** mode to control a headless Raspberry Pi or shack server running `ohf-daemon` over your LAN or Tailscale.
+> **Hybrid Daemon Model:** By default, `ohf-gui` automatically launches and supervises the native modem daemon `ohf-modemd` behind the scenes (with a fail-safe dead-man's switch so closing or crashing the GUI immediately unkeys PTT and exits the daemon cleanly). You can also switch to **Remote Daemon** mode to control a headless Raspberry Pi or shack server running `ohf-modemd` over your LAN or Tailscale.
 
 ---
 
 ## 1. Installing & Launching `ohf-gui`
 
-> **Windows 10 / 11 (Recommended — One-Click Installer):** You do **not** need Python, Rust, or Hamlib installed. Download `open-hf-2800-<version>-windows-x64-setup.exe` (or the portable `.zip`) directly from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**, run it, and jump straight to **[Section 2](#2-first-run-setup--calibration-setup--calibration-tab)** (see **[WINDOWS.md](../WINDOWS.md)** for Windows SmartScreen, USB audio, and bundled Hamlib `rigctld` tips).
+### Recommended — Prebuilt Native Packages (Zero Dependencies)
 
-The steps below are for **Linux, macOS, or building from source**. Right now (alpha/beta stage), `ohf-gui` pairs with the Python `ohf-daemon` backend so you get the permanent native desktop UI while on-air testing shakes out HF edge cases.
+Download the package for your OS from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**. Every release bundles both **`ohf-gui`** and the native Rust modem daemon **`ohf-modemd`** — no Python, NumPy, PortAudio, or Rust installation is required:
 
-### Step 1 — Install the Modem Daemon (`ohf-daemon`)
-Requires **Python 3.10+** (all dependencies ship prebuilt wheels — no C/C++ compiler required):
+- **Windows 10 / 11 (x64):** Run `open-hf-2800-<version>-windows-x64-setup.exe` (per-user installer, no admin rights required, bundles Hamlib 4.7.2 `rigctld.exe`, upgrades cleanly over `v0.4.x`) or extract `-portable.zip`, then launch **open-hf-2800** from the Start Menu. *(Unsigned open-source build: click **More info → Run anyway** in SmartScreen; see **[WINDOWS.md](../WINDOWS.md)** for full Windows setup tips.)*
+- **Debian / Ubuntu (x86_64) & Raspberry Pi 4/5 (ARM64):**
+  ```bash
+  sudo apt install ./open-hf-2800-<version>-linux-x86_64.deb   # or -linux-arm64.deb on Pi
+  ohf-gui                                                     # or launch from your app menu
+  ```
+  *(Portable `.AppImage` and `.tar.gz` archives are also attached on GitHub Releases.)*
+- **Arch Linux / Omarchy (x86_64):**
+  ```bash
+  sudo pacman -U open-hf-2800-*.pkg.tar.zst                   # or `makepkg -si` from packaging/arch/PKGBUILD
+  ohf-gui                                                     # or launch from your app menu
+  ```
+- **macOS Apple Silicon (ARM64):** Open `open-hf-2800-<version>-macos-arm64.dmg` and drag **open-hf-2800.app** into Applications. *(Ad-hoc signed: on first launch right-click **open-hf-2800.app → Open**, or run `xattr -dr com.apple.quarantine /Applications/open-hf-2800.app`.)*
+
+Once installed, jump straight to **[Section 2](#2-first-run-setup--calibration-setup--calibration-tab)**.
+
+- **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
+  ```bash
+  ohf-gui                   # Default profile (client.toml)
+  ohf-gui --profile ic705   # Named profile (client_ic705.toml, Winlink off by default)
+  ```
+
+### Building from Source (Developers)
+If you prefer to compile from git, install the standard [Rust toolchain](https://rustup.rs/) (`rustup` / `cargo` 1.95+). On Debian/Ubuntu also install `pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev`; on Arch, `rust pkgconf alsa-lib fontconfig libglvnd libxkbcommon wayland`.
 
 ```bash
 git clone https://github.com/NT7S/open-hf-2800.git
-cd open-hf-2800
-
-python -m venv .venv
-# Activate the virtualenv:
-#   Linux / macOS:         source .venv/bin/activate
-#   Windows (PowerShell):  .\.venv\Scripts\Activate.ps1
-
-pip install -e .
-```
-
-*(If you don't want a git clone, `pip install git+https://github.com/NT7S/open-hf-2800.git` inside a venv also installs `ohf-daemon` on your `PATH`.)*
-
-### Step 2 — Build (or Download) `ohf-gui`
-If a prebuilt binary is not yet attached to GitHub Releases for your OS, compile `ohf-gui` once with the standard [Rust toolchain](https://rustup.rs/) (`rustup` / `cargo` 1.95+):
-
-```bash
-cd native
-cargo build --release --locked -p ohf-gui
-```
-
-The standalone executable is written to:
-- **Linux / macOS:** `native/target/release/ohf-gui`
-- **Windows:** `native\target\release\ohf-gui.exe`
-
-*(You can copy that single binary anywhere you like, or run it right from the repo.)*
-
-### Step 3 — Launch `ohf-gui`
-```bash
-# From the repository root (auto-discovers .venv/bin/ohf-daemon):
+cd open-hf-2800/native
+cargo build --release --locked -p ohf-gui -p ohf-modemd
+cd ..
 ./native/target/release/ohf-gui
 ```
 
-- **Auto-discovery order:** `ohf-gui` automatically looks for (1) your configured **Daemon Binary Override**, (2) a sibling `ohf-modemd(.exe)` or bundled `ohf-daemon(.exe)` right next to `ohf-gui`, (3) repo-local `.venv/bin/ohf-daemon` or `ohf-venv/bin/ohf-daemon`, (4) `ohf-modemd` / `ohf-daemon` on your `PATH`, and (5) `modem/ohf_daemon.py`.
-- **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
-  ```bash
-  ./native/target/release/ohf-gui                   # Default profile (client.toml)
-  ./native/target/release/ohf-gui --profile ic705   # Named profile (client_ic705.toml, Winlink off by default)
-  ```
+Keep both binaries in the same folder: `ohf-gui` auto-discovers the sibling `ohf-modemd` next to it (auto-discovery order: (1) configured **Daemon Binary Override**, (2) sibling `ohf-modemd(.exe)` or legacy bundled `ohf-daemon(.exe)`, (3) repo-local `.venv/bin/ohf-daemon`, (4) `ohf-modemd` / `ohf-daemon` on `PATH`, (5) `modem/ohf_daemon.py`).
+
+### Legacy Python Reference Daemon *(Deprecated for Normal Installs)*
+The older Python reference daemon (`ohf-daemon`) and CLI scripts (`ohf-chat`, `ohf-file`, `ohf-qso`) are deprecated for everyday operation, though still retained in `modem/` for parity testing and development (`python -m venv .venv && pip install -e .`). Set **Daemon Binary Override** in Setup only if you specifically want to test against a venv's `ohf-daemon`.
 
 ---
 
@@ -70,26 +64,30 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Callsign (with optional `-SSID`):** Enter your FCC/amateur callsign, e.g. `NT7S` or `NT7S-1` (SSIDs `-0`..`-15` supported; `-0` is omitted automatically). This callsign is embedded in every L1 burst header and automatic § 97.119 ID.
 - **Maidenhead Grid:** 4-char (`CN85`) or 6-char (`CN85kc`) locator used in micro-beacons, CQ macros, and ADIF logs.
 - **Daemon Connection Mode:**
-  - **Managed Local (Auto-Start):** Recommended for desktop use. `ohf-gui` spawns and stops `ohf-daemon` automatically on ephemeral ports.
-  - **Remote Daemon (LAN / Pi):** Connect to an already-running `ohf-daemon` on another machine (`host`, API port `7350`, OHFT telemetry port `7351`).
-- **Daemon Binary Override (optional):** Leave blank unless `ohf-daemon` lives outside `.venv` and `PATH`.
+  - **Managed Local (Auto-Start):** Recommended for desktop use. `ohf-gui` spawns and stops `ohf-modemd` automatically on ephemeral ports.
+  - **Remote Daemon (LAN / Pi):** Connect to an already-running `ohf-modemd` (or Python `ohf-daemon`) on another machine (`host`, API port `7350`, OHFT telemetry port `7351`).
+- **Daemon Binary Override (optional):** Leave blank to use the `ohf-modemd` installed next to `ohf-gui`; set it only to run a daemon from somewhere else (for example the Python `ohf-daemon` in a venv).
 - **Mode Options:**
   - **500 Hz Narrow Only (30m / ACDS):** Hard-locks transmit gears to `G0` + `N1`–`N3` (≤ 500 Hz OBW).
-  - **4-Slot 500 Hz RX:** Simultaneously decodes all four 500 Hz slots (`600 / 1150 / 1700 / 2250 Hz`) inside your 2.8 kHz passband. Leave **checked** unless you are on a very low-CPU machine.
+  - **4-Slot 500 Hz RX:** Simultaneously decodes all four 500 Hz slots (`600 / 1150 / 1700 / 2250 Hz`) inside your 2.8 kHz passband. Unchecked by default to keep CPU light on older shack laptops; enable it for 4-slot POTA/SOTA/contest monitoring.
   - **Monitor All QSOs:** Forwards overheard `DGRAM` exchanges into the Rapid QSO feed and Heard List so you can follow POTA/SOTA activations and tail-end cleanly.
+  - **CW ID (EOT / 10m):** Sends a clean raised-cosine audio CW ID (`DE <CALL>`, ≤ 20 WPM) on disconnect/EOT and at the 10-minute § 97.119 interval (enabled by default).
 
-### Step 2 — USB-DATA Audio Interfaces
+### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
-- Use **Pick input...** and **Pick output...** to select your rig's USB Audio CODEC (e.g., `[6] USB Audio CODEC`), or type a unique substring like `USB Audio`.
+- Pick your radio's input and output from the **RX Audio Input** and **TX Audio Output** dropdowns (saved by device name and audio API, e.g. `USB Audio CODEC (IC-7300) — ALSA`, so USB re-indexing won't shift your choice), or type a unique name substring in **or type a name**.
+- **BUSY Sensitivity:** Choose **`Normal`** (default) or **`Low`** (+3 dB thresholds, 7-of-9 hop persistence for noisy/fluctuating bands), plus an optional **Extra offset (dB)** trim.
+- **Auto-expire pending TX (seconds):** Leave blank (`never`) so queued messages wait until BUSY/TX Hold clears, or set a timeout in seconds to auto-drop stale queued items.
 - **Digital TX Gain:** Start at **`0.50`**. Keep your OS playback slider near **100%** and adjust transmitter drive at the radio (`USB MOD` / `RF POWER`) so you don't crush codec dynamic range.
 
 ### Step 3 — CAT & PTT Control
 Choose your PTT driver:
 - **FLRIG (XML-RPC):** Easiest if you already run `flrig` (`127.0.0.1:12345`) — gives both PTT and live dial frequency.
-- **Hamlib `rigctld`:** Connects to `rigctld` (`127.0.0.1:4532`) for 250+ transceivers.
+- **Hamlib `rigctld`:** Connects to `rigctld` (`127.0.0.1:4532`) for 250+ transceivers, or tick **Start rigctld for me** with a radio preset to let `ohf-modemd` manage `rigctld` automatically.
 - **Icom CI-V Serial:** Pick your radio from **Detected...** (e.g., `/dev/ttyUSB0` or `COM3`), baud **`19200`**, and hex CI-V address (**`0x94`** IC-7300, **`0xA4`** IC-705, **`0x98`** IC-7610). *Important:* Set your Icom's **USB SEND** and **USB Keying** to **OFF** so opening the serial port never keys TX.
+- **Kenwood / Flex / Elecraft CAT:** Direct serial CAT (`FA;` dial readout + `TX;`/`RX;` or optional split RTS/DTR PTT) with no `rigctld` or `flrig` needed.
 - **Serial RTS / DTR:** Hardware pin keying for Digirig, SCU-17, Yaesu/Kenwood interfaces.
-- **VOX / SignaLink:** Audio-triggered PTT (no CAT frequency readout; use the frequency box or preset buttons in the Top HUD).
+- **VOX / SignaLink / External App (TCP 8300 PTT):** Audio-triggered PTT or external-app PTT over TCP `8300` (use the frequency box or QSY dropdown in the Top HUD for spot/ADIF logging).
 
 ### Start the Modem & Run Step 4 — Hardware Verification & Zero-ALC Calibration
 1. Click **Save & Start / Restart Modem** right below Step 3.
@@ -122,6 +120,7 @@ Choose your PTT driver:
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
   - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
+  - **`TX Hold` & `Abort` buttons:** **`TX Hold`** pauses all transmissions immediately (halting any in-progress burst and holding queued items until released); red **`Abort`** cancels any active TX, connect, or retry loop right away.
   - **Active Link pill & Global `CONNECTED` Session Banner:** Shows `IDLE · G2 (1800 bps)` when idle, or turns bright green (`CONNECTED · <PEER> · G4 (5400 bps)`) alongside an always-visible full-width green **`CONNECTED`** banner across every tab (with peer callsign, live gear/bps, RX SNR, quick **`Open Chat`** jump when on another tab, **`Disconnect`**, and **`Abort`**).
   - **`ID XXs` button:** Counts down to the next automatic **FCC § 97.119** 10-minute station ID; click anytime to transmit an explicit ID frame on demand.
   - **`TX CHECK` badge:** Live transmitter-cleanliness self-check from peer EVM reports (hover for full details):
@@ -187,12 +186,12 @@ Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-b
 - **Live 4-Slot Activity (right feed):**
   - Real-time stream of all overheard QSOs and beacons across all four 500 Hz slots and Wide mode. **Double-click** any `SRC -> DST` callsign here to populate `Work:` and `Peer:` too.
 
-### Tab 3 — `Winlink / Pat` (VARA-HF Compatible P2P Bridge)
+### Tab 3 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
 
-![Winlink and Pat Bridge tab annotated walkthrough](images/gui_03_winlink.png)
+![Winlink, Pat, and KISS TNC Bridges tab annotated walkthrough](images/gui_03_winlink.png)
 
-- Toggle **Enable VARA-HF compatible TCP TNC Shim** (applies on daemon restart; ports `127.0.0.1:8300` control / `8301` data).
-- Displays live Pat client connection state and in-flight B2F buffer bytes, plus a ready-to-copy `varahf` JSON snippet for `pat configure`.
+- **1. VARA-HF Compatible TCP TNC (`127.0.0.1:8300` / `:8301`):** Toggle **Enable VARA-HF compatible TCP TNC Shim** (applies on daemon restart), monitor live Pat / Winlink Express / BPQ32 client connection state and in-flight B2F buffer bytes, and copy the ready-to-use `varahf` JSON snippet for `pat configure`.
+- **2. Optional KISS-over-TCP TNC (`127.0.0.1:8100`):** Enable KISS-over-TCP (applies on daemon restart) to bridge APRSISCE/32, PinPoint, YAAC, or BPQ32 KISS frames onto FEC-only Stream `#12` with automatic § 97.119 ID and LBT.
 - While Pat transfers P2P email or EmComm forms, you can watch the entire session live on `ohf-gui`'s waterfall, constellation, and `TX CHECK` HUD!
 
 ---
@@ -230,7 +229,7 @@ Four narrowband QSOs can share a single 2.8 kHz SSB passband simultaneously with
 
 ### Playbook D — Peer-to-Peer Winlink Email with Pat
 1. In `ohf-gui`, open the **`Winlink / Pat`** tab and ensure the TNC Shim is enabled (`127.0.0.1:8300` / `:8301`).
-2. Configure Pat (`pat configure`) using the snippet shown in the tab (keep `"ptt_ctrl": false` so `ohf-daemon` owns PTT; use `"bandwidth": 2750` for Wide or `"bandwidth": 500` for 30 m / narrowband).
+2. Configure Pat (`pat configure`) using the snippet shown in the tab (keep `"ptt_ctrl": false` so the modem daemon owns PTT; use `"bandwidth": 2750` for Wide or `"bandwidth": 500` for 30 m / narrowband).
 3. On the listening station, run `pat http` (auto-arms `LISTEN ON`).
 4. On the sending station, compose a **P2P Only** message in Pat and connect via `VARA HF` → target callsign (`P2P`). Watch the live signal, constellation, and gear climb right inside `ohf-gui`!
 
@@ -239,8 +238,8 @@ You can test every feature end-to-end on your bench with two transceivers connec
 1. Put both rigs on **dummy loads**, low power, same `USB-DATA` frequency (e.g., `14.115 MHz`).
 2. Launch two independent GUI profiles:
    ```bash
-   ./native/target/release/ohf-gui &                 # Window 1: e.g. NT7S-1 on IC-7300 (CI-V 0x94)
-   ./native/target/release/ohf-gui --profile ic705 & # Window 2: e.g. NT7S-2 on IC-705  (CI-V 0xA4)
+   ohf-gui &                 # Window 1: e.g. NT7S-1 on IC-7300 (CI-V 0x94)
+   ohf-gui --profile ic705 & # Window 2: e.g. NT7S-2 on IC-705  (CI-V 0xA4)
    ```
 3. Configure each window's callsign+SSID, USB audio codec, and CI-V port in **Setup & Calibration**, click **Save & Start / Restart Modem** in both, verify **Test PTT**, and run live RF chat, file transfers, micro-beacons, and 4-slot QSOs side-by-side!
 
@@ -250,10 +249,10 @@ You can test every feature end-to-end on your bench with two transceivers connec
 
 | Symptom | Likely Cause & Fix |
 | :--- | :--- |
-| **Audio devices list is empty on first run** | Confirm `ohf-daemon` is installed in `.venv` (or on `PATH`) and `sounddevice` is installed, then click **Refresh Devices** in Setup. |
+| **Audio devices list is empty on first run** | Confirm `ohf-modemd` sits next to `ohf-gui` (or set **Daemon Binary Override**), then click **Refresh Devices** in Setup. On Linux, make sure your user can open the sound card (usually the `audio` group). |
 | **Test PTT doesn't key the rig** | Click **Save & Start / Restart Modem** *above* Step 4 first so your CAT/PTT settings are active. For Icom CI-V, double-check baud (`19200`), hex address (`0x94` IC-7300 / `0xA4` IC-705), Linux serial permissions (`uucp`/`dialout` group), and `USB SEND = OFF`. |
 | **Transmit holds off with `BUSY` in local noise** | Enable **`Override BUSY`** in the Top HUD (attended mode only) after listening to confirm the frequency is clear. |
-| **Top HUD shows `RX CPU LOAD` / `RX CPU LAG` (amber) or `RX DROPS` (red)** | The RX audio scanner is saturating your CPU or PortAudio dropped input chunks (decoding fails while drops occur). Amber `RX CPU LOAD` clears automatically after 30 s once load subsides; red `RX DROPS` remains visible for the session. Hover the badge for exact queue depth and shed-block counts; switch Windows off **Battery Saver**, keep **`4-Slot 500 Hz RX`** unchecked in Setup (opt-in for faster 2018+ CPUs), keep Waterfall FPS at **30 Hz** (or **15 Hz**), and close heavy apps. See `README.md` for `v0.4.x` PC requirements. |
+| **Top HUD shows `RX CPU LOAD` / `RX CPU LAG` (amber) or `RX DROPS` (red)** | The RX audio scanner is saturating your CPU or the audio driver dropped input chunks (decoding fails while drops occur). Amber `RX CPU LOAD` clears automatically after 30 s once load subsides; red `RX DROPS` remains visible for the session. Hover the badge for exact queue depth and shed-block counts; switch Windows off **Battery Saver**, keep **`4-Slot 500 Hz RX`** unchecked in Setup (opt-in for faster 2018+ CPUs), keep Waterfall FPS at **30 Hz** (or **15 Hz**), and close heavy apps. See `README.md` for PC requirements. |
 | **Waterfall looks hot or RX level jumps back up after transmitting (Windows)** | `open-hf-2800` has no software RX gain or auto-scaling; Windows **Audio Enhancements** / mic AGC on `Microphone (USB Audio CODEC)` can re-boost capture gain when TX playback opens. Run `mmsys.cpl` → **Recording** → `USB Audio CODEC` → turn **Audio Enhancements OFF**, set **Levels** near `0.0 dB` (~40–55% on IC-7300/PCM2901 rigs), set **Communications** to **Do nothing**, and trim RX level at the radio (`Ref`/`Span` adjust display contrast only). See [WINDOWS.md](../WINDOWS.md#4-audio-levels--zero-alc-calibration). |
 | **Constellation looks smeared or `TX CHECK` warns `CHECK ALC`** | Check rig filter width (2.8–3.0 kHz), confirm NB/NR/COMP are **OFF**, set **AGC-SLOW**, keep OS playback near 100%, and reduce rig USB MOD / RF POWER until ALC is 0–1 bar. |
 | **Drag-and-drop doesn't work on Linux Wayland/Hyprland** | Upstream `winit 0.30` Wayland doesn't wire file drops yet—use **`📁 Choose & Send File...`** (uses native `xdg-desktop-portal`). |

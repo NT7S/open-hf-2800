@@ -18,7 +18,7 @@ from open_hf_sim.config import BlankerConfig, GearSpec, SimConfig
 from open_hf_sim.constellations import demap_hard, demap_llr, get_constellation, map_bits, soft_symbols_from_llrs
 from open_hf_sim.fec import get_ldpc_code
 from open_hf_sim.filters import SpectralMetrics, measure_spectrum_and_acpr, rrc_upsample_filter
-from open_hf_sim.l1_tables import INTERLEAVER_TAG_HEADER, closed_form_interleaver, lfsr_filler_bits
+from open_hf_sim.l1_tables import IR_EXT_BITS, INTERLEAVER_TAG_HEADER, closed_form_interleaver, lfsr_filler_bits
 from open_hf_sim.pa import measure_papr
 from open_hf_sim.waveforms.uw_sc_fde import UWSCFDEWaveform, _uw_toeplitz_matrix, zadoff_chu_sequence
 
@@ -92,6 +92,28 @@ class RxResult:
 def _deterministic_interleaver(n_bits: int, tag: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Closed-form integer coprime affine interleaver (L1 Wire v2, Issue #9: zero RNG)."""
     return closed_form_interleaver(n_bits, tag=tag)
+
+
+def expected_payload_blocks(gear: GearSpec, payload_len: int, rv: int, n_data: int) -> int:
+    """Number of payload blocks the encoder emits for (gear, payload_len, rv) at n_data symbols/block."""
+    ldpc = get_ldpc_code(gear.code_rate)
+    n_cw = max(1, int(math.ceil(((int(payload_len) + 4) * 8) / float(ldpc.k_bits))))
+    bits_per_cw = ldpc.n_bits if rv in (0, 3) else IR_EXT_BITS
+    m = get_constellation(gear.modulation).bits_per_symbol
+    syms = int(math.ceil(n_cw * bits_per_cw / float(m)))
+    return max(1, int(math.ceil(syms / float(n_data))))
+
+
+def header_is_consistent(hdr: BurstHeader, gear: GearSpec | None, rx_narrow: bool, n_data: int) -> bool:
+    """Reject CRC-valid but self-inconsistent payload headers (gear/mode mismatch, or n_payload_blocks
+    disagreeing with payload_len), which would otherwise index past the equalized LLR buffer."""
+    if hdr.is_beacon or hdr.n_payload_blocks == 0:
+        return True
+    if gear is None or not 0 <= int(hdr.rv) <= 3:
+        return False
+    if bool(gear.narrow_mode) != bool(rx_narrow) or bool(hdr.narrow_mode) != bool(rx_narrow):
+        return False
+    return int(hdr.n_payload_blocks) == expected_payload_blocks(gear, hdr.payload_len, int(hdr.rv), n_data)
 
 
 def _sample_symbols_fractional(
@@ -473,6 +495,78 @@ class BenchModem:
         for ch, fh in zip(c_hum, harm_freqs):
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
+
+    def _suppress_narrowband_qrm(
+        self,
+        rx_syms: np.ndarray,
+        narrow_mode: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
+
+        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
+        retries un-notched whenever a notched decode fails.
+        """
+        n_fft = 128
+        hop = 64
+        global_ratio_thresh = 5.0
+        local_ratio_thresh = 4.0
+        pole_r = 0.86
+        max_notches = 2
+
+        if narrow_mode or len(rx_syms) < n_fft * 4:
+            return rx_syms, 0
+
+        hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / float(n_fft)))
+        cur = np.array(rx_syms, dtype=np.complex128, copy=True)
+        notches = 0
+
+        for _ in range(max_notches):
+            psd = np.zeros(n_fft, dtype=np.float64)
+            n_seg = 0
+            for off in range(0, len(cur) - n_fft + 1, hop):
+                spec = np.fft.fft(cur[off : off + n_fft] * hann)
+                psd += spec.real ** 2 + spec.imag ** 2
+                n_seg += 1
+            if n_seg == 0:
+                break
+
+            global_med = max(float(np.median(psd)), 1e-18)
+            best_bin = 0
+            best_local = 0.0
+            offsets = np.array([-3, -2, 2, 3], dtype=np.int64)
+            for b in range(n_fft):
+                if float(psd[b]) / global_med < global_ratio_thresh:
+                    continue
+                collar = psd[(b + offsets) % n_fft]
+                l_med = max(float(np.median(collar)), 1e-18)
+                l_ratio = float(psd[b]) / l_med
+                if l_ratio > best_local:
+                    best_local = l_ratio
+                    best_bin = b
+            if best_local < local_ratio_thresh:
+                break
+
+            ym = math.log(max(float(psd[(best_bin - 1) % n_fft]), 1e-30))
+            y0 = math.log(max(float(psd[best_bin]), 1e-30))
+            yp = math.log(max(float(psd[(best_bin + 1) % n_fft]), 1e-30))
+            denom = ym - 2.0 * y0 + yp
+            delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / denom)) if abs(denom) > 1e-12 else 0.0
+            omega0 = 2.0 * math.pi * ((best_bin + delta) / float(n_fft))
+            z0 = complex(math.cos(omega0), math.sin(omega0))
+            p0 = z0 * pole_r
+            gain = 0.5 * (1.0 + pole_r)
+
+            x_prev = 0j
+            y_prev = 0j
+            for i in range(len(cur)):
+                x_cur = complex(cur[i])
+                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
+                x_prev = x_cur
+                y_prev = y_cur
+                cur[i] = y_cur
+            notches += 1
+
+        return cur, notches
 
     def _estimate_uw_cirs(
         self,
@@ -904,6 +998,8 @@ class BenchModem:
         )
         hdr_bytes = bits_to_bytes(hdr_info_bits)
         hdr, hdr_ok = unpack_header(hdr_bytes)
+        if hdr_ok and hdr is not None and not header_is_consistent(hdr, self.gears.get(hdr.gear_id), narrow, n_data):
+            hdr_ok = False
         if not hdr_ok or hdr is None:
             ch_f = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
             return RxResult(
@@ -932,6 +1028,29 @@ class BenchModem:
                 detected=True,
                 header_ok=True,
                 payload_ok=True,
+                header=hdr,
+                payload=b"",
+                sync=sync,
+                tracking=trk_hdr,
+                total_cfo_hz=cfo_so_far,
+                sro_ppm=trk_hdr.sro_ppm,
+                est_snr_db=est_snr_hdr,
+                evm_db=evm_hdr,
+                blanked_fraction=blanked_frac,
+                eq_symbols=eq_hdr,
+                ch_freqs_hz=ch_f,
+                ch_H_mean=np.fft.fftshift(np.mean(H_hdr, axis=0)),
+                rx_spectrum=rx_spec,
+            )
+
+        # RV1/RV2 carry only incremental parity: the RV0-only bench decoder cannot decode them alone
+        # (and would index past the LLR buffer); HARQPhyModem soft-combines them instead.
+        if hdr.rv in (1, 2):
+            ch_f = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
+            return RxResult(
+                detected=True,
+                header_ok=True,
+                payload_ok=False,
                 header=hdr,
                 payload=b"",
                 sync=sync,
@@ -1021,6 +1140,7 @@ class BenchModem:
 
         n_all_syms = n_uw + n_total_blocks * n_block
         all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
+        all_rx_syms, _ = self._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
         all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
             rx_syms=all_rx_syms,
             n_blocks=n_total_blocks,

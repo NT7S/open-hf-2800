@@ -1,0 +1,81 @@
+# Maintainer: Jason Milldrum <milldrum@gmail.com>
+pkgname=open-hf-2800
+_tagver=0.5.0-beta.1
+pkgver=0.5.0beta1
+pkgrel=1
+pkgdesc="Open-source 2.8 kHz high-throughput HF digital modem (native Rust ohf-modemd + ohf-gui)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/NT7S/open-hf-2800"
+license=('MIT')
+depends=(
+  'alsa-lib'
+  'fontconfig'
+  'glibc'
+  'libglvnd'
+  'libxkbcommon'
+  'systemd-libs'
+  'wayland'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+optdepends=(
+  'hamlib: CAT/PTT radio control via rigctld'
+  'pat: Winlink email client integration via built-in VARA-compatible TNC shim'
+)
+backup=('etc/open-hf-2800/modemd.env')
+options=('!lto')
+# Build from the signed-off release tag in git (makepkg checks out exactly that tag; VCS sources
+# use SKIP by convention). packaging/arch/build_arch.py swaps in a local tarball + real sha256.
+_srcdir="${pkgname}"
+source=("${_srcdir}::git+${url}.git#tag=v${_tagver}")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${_srcdir}/native"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${_srcdir}/native"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p ohf-gui -p ohf-modemd
+}
+
+check() {
+  cd "${srcdir}/${_srcdir}/native"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd "${srcdir}/${_srcdir}"
+
+  install -Dm755 "native/target/release/ohf-gui" "${pkgdir}/usr/bin/ohf-gui"
+  install -Dm755 "native/target/release/ohf-modemd" "${pkgdir}/usr/bin/ohf-modemd"
+
+  install -Dm644 "packaging/linux/open-hf-2800.desktop" \
+    "${pkgdir}/usr/share/applications/open-hf-2800.desktop"
+  install -Dm644 "native/crates/ohf-gui/assets/open-hf-2800-256.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/open-hf-2800.png"
+
+  # Arch Linux uses the `uucp` group for USB/serial CAT ports (Debian/Ubuntu uses `dialout`).
+  install -dm755 "${pkgdir}/usr/lib/systemd/system"
+  sed 's/SupplementaryGroups=audio dialout/SupplementaryGroups=audio uucp/' \
+    "packaging/linux/ohf-modemd.service" \
+    > "${pkgdir}/usr/lib/systemd/system/ohf-modemd.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/system/ohf-modemd.service"
+
+  install -Dm644 "packaging/linux/modemd.env.example" \
+    "${pkgdir}/etc/open-hf-2800/modemd.env"
+  install -Dm644 "LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  # ohf-modemd reads /usr/share/open-hf-2800/BUILD-VERSION.txt for its startup log.
+  install -dm755 "${pkgdir}/usr/share/${pkgname}"
+  printf '%s\n' "${_tagver}" > "${pkgdir}/usr/share/${pkgname}/BUILD-VERSION.txt"
+}

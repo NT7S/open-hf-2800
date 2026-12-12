@@ -11,6 +11,7 @@ This specification freezes the local and LAN IPC contract between the **`open-hf
 | **L2 Control & Events** | `127.0.0.1:7350` | UTF-8 JSON-lines (`\n`) | Session control, streams, datagrams, rig/audio config, link telemetry, file RX events. 100% backward-compatible with Phase 3 clients. |
 | **Binary Telemetry (`OHFT`)** | `127.0.0.1:7351` | Framed little-endian binary | High-refresh (30–240 Hz) waterfall FFT rows, RX/TX audio meters, equalized constellations, and decoded waterfall callsign tags. |
 | **Winlink / Pat TNC Shim** | `127.0.0.1:8300` / `:8301` | VARA-HF ASCII control + raw B2F TCP | Drop-in Pat / Winlink Express P2P & `linbpq` gateway bridge (`StreamID.WINLINK = 5`). |
+| **KISS-over-TCP** *(optional)* | `127.0.0.1:8100` | Standard KISS (`0xC0` framed) | Maps KISS UI frames 1:1 onto FEC-only `StreamID.KISS = 12` datagrams (`--kiss-port 8100`). |
 
 > **Backpressure Isolation:** The binary telemetry socket is strictly **loss-tolerant (drop-oldest per subscriber)**. A slow or minimized GUI client must never block the real-time 48 kHz audio callback, preamble detector, or ARQ state machine.
 
@@ -20,11 +21,11 @@ This specification freezes the local and LAN IPC contract between the **`open-hf
 
 When `ohf-gui` launches a local `ohf-modemd` child process:
 
-1. `ohf-gui` spawns `ohf-modemd --supervised --api-port <P> --telemetry-port <T> --config <ohf.toml>` with an open pipe on `stdin` and `stdout`.
+1. `ohf-gui` spawns `ohf-modemd --supervised --api-port 0 --telemetry-port 0 ...` with an open pipe on `stdin` and `stdout`.
    - Passing port `0` asks the OS to assign an ephemeral free port (preventing conflicts if a second instance or standalone gateway is running).
 2. Once sockets are bound and the audio engine is ready, `ohf-modemd` emits exactly one readiness line on `stdout`:
    ```text
-   OHF_READY {"api_port":7350,"telemetry_port":7351,"winlink_ctrl_port":8300,"winlink_data_port":8301,"pid":12345,"version":"0.4.0"}
+   OHF_READY {"api_port":7350,"telemetry_port":7351,"winlink_ctrl_port":8300,"winlink_data_port":8301,"kiss_port":null,"pid":12345,"version":"0.5.0-beta.1"}
    ```
 3. **Fail-Safe Dead-Man's Switch:** Under `--supervised`, `ohf-modemd` watches `stdin` for EOF (in addition to `PR_SET_PDEATHSIG(SIGTERM)` on Linux and a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle). If the GUI exits or crashes, `ohf-modemd` immediately unkeys PTT, flushes logs, and exits within 100 ms. The independent hardware-timeout **`PttWatchdog`** remains active inside `ohf-modemd` at all times.
 4. **Remote Mode:** Clients connecting to a remote `ohf-modemd` (e.g., on a headless Raspberry Pi over LAN/Tailscale) skip local spawning and connect directly to `<host>:<api_port>` and `<host>:<telemetry_port>`.
@@ -55,22 +56,28 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 | `GET_HEARD` | optional `max_age_sec` | `ok`, `cmd`, `heard: [...]` |
 | `BEACON_TX` | optional `grid`, `pwr_dbm`, `caps`, `narrow`, `carrier_hz` | `ok`, `cmd`, `beacon_seq` |
 | `BEACON_CONFIG` | `grid`, `pwr_dbm`, `interval_sec`, `caps`, `narrow`, `carrier_hz` | `ok`, `cmd`, `config` |
-| `SET_FREQ` | `freq_hz: float \| null` | `ok`, `cmd`, `freq_hz` |
-| `ID_NOW` | optional `text` | `ok`, `cmd` |
+| `SET_FREQ` / `QSY` | `freq_hz: float \| null`, `freq_mhz: float`, or `freq: str \| float` (e.g. `"40m"`, `"14.115"`) | `ok`, `cmd`, `freq_hz`, `source` |
+| `ID_NOW` | optional `text`, `cw: bool` | `ok`, `cmd` |
 
-### 3.2 Phase 4 Native Client & Setup Commands (Additive)
+### 3.2 Phase 4 / `v0.5.0` Control, Safety & Setup Commands (Additive)
 
 | `cmd` | Key Request Fields | Response / Behavior |
 | :--- | :--- | :--- |
-| `LIST_AUDIO` | *(none)* | `inputs: [{id, name, is_default, sample_rates}]`, `outputs: [...]` |
+| `ABORT` | *(none)* | Immediately cancels active TX, connect attempts, retries, pending queues, and CW ID; returns to `IDLE`. |
+| `SET_CW_ID` | `enabled: bool` | Enables or disables raised-cosine audio CW ID (EOT + periodic 10-minute § 97.119). |
+| `SET_TX_HOLD` | `enabled: bool` | Pauses all TX (aborting any in-progress burst and holding queued items until released). |
+| `TX_CANCEL` | optional `seq`, `kind` | Cancels one queued/held TX item (or all pending items when omitted). |
+| `SET_BUSY_SETTINGS` | optional `sensitivity` (`"normal"` \| `"low"`), `extra_offset_db` | Updates live `fix11` BUSY detector preset and dB offset trim. |
+| `SET_TX_EXPIRE` | `tx_expire_sec: float \| null` (`0`/null = never) | Sets live auto-expiry timeout for BUSY/TX-Hold-deferred items. |
+| `LIST_AUDIO` | *(none)* | `inputs: [{id, name, is_default, sample_rates, hostapi, index}]`, `outputs: [...]` |
 | `LIST_SERIAL` | *(none)* | `ports: [{port, description, vid, pid}]` |
-| `GET_CONFIG` | *(none)* | Current active daemon config object (`callsign`, `grid`, `audio_in`, `audio_out`, `tx_gain`, `ptt`, `narrow_only`, `unattended`, `rx_dir`, `winlink`, `waterfall_fps`, etc.) |
-| `SET_CONFIG` | Partial or full config patch + `save: bool` | Applies live changes (reopening audio/CAT cleanly if changed), optionally persists to `ohf.toml`, returns active config. Refuses unsafe changes during active TX. |
-| `PTT_TEST` | `duration_ms` (clamped `100..=1000`) | Momentarily keys PTT for hardware verification without audio; rejected if `--unattended` or channel busy/active TX. |
-| `CALIBRATE_TX` | `mode: "tone" \| "burst_g4" \| "stop"`, optional `duration_sec` (max `10.0`), `gain` | Generates a controlled 1,500 Hz tone or `G4` test burst for Zero-ALC transmitter calibration; automatically unkeys on expiry or `mode: "stop"`. |
-| `SET_WATERFALL_FPS` | `fps: 30 \| 60 \| 90 \| 120 \| 144 \| 240` | Updates the sliding-STFT hop interval on the `:7351` telemetry tap. |
-| `WINLINK_CONFIG` | `enabled: bool`, optional `control_port`, `data_port` | Toggles or queries the VARA-compatible TNC shim (`8300`/`8301`). |
+| `PTT_TEST` | `duration_ms` (clamped `100..=1000`) | Momentarily keys PTT for hardware verification without audio; rejected if `--unattended`, `TX Hold`, or active TX. |
+| `SET_TX_GAIN` | `gain: float` | Live-updates digital TX drive gain (`0.05..=1.0`). |
+| `CALIBRATE_TX` | `mode: "tone" \| "burst_g4" \| "stop"`, optional `duration_sec`, `gain` | Generates a controlled 1,500 Hz tone or `G4` test burst for Zero-ALC transmitter calibration; automatically unkeys on expiry or `mode: "stop"`. Rejected in `--unattended` or `TX Hold`. |
+| `SET_WATERFALL_FPS` | `fps` (clamped `15..=240`) | Updates the sliding-STFT hop interval on the `:7351` telemetry tap. |
 | `SHUTDOWN` | *(none)* | Unkeys PTT cleanly, sends § 97.119 EOT ID if required, flushes logs, and exits daemon. |
+
+*Note: All boolean and numeric request fields are strictly typed in both `ohf-modemd` and `ohf-daemon`; lines exceeding `32 MiB` are rejected and disconnected.*
 
 ### 3.3 Asynchronous Server Events (`:7350`)
 
@@ -108,7 +115,7 @@ All multi-byte integers and IEEE-754 floats are **little-endian**.
 #### `0x10` — `CLIENT_HELLO` (Client → Daemon, optional on connect)
 | Offset | Size | Type | Field |
 | :---: | :---: | :--- | :--- |
-| `0` | 2 | `u16` | `requested_fps` (`0` = keep daemon default, else `30..=240`) |
+| `0` | 2 | `u16` | `requested_fps` (`0` = keep daemon default, else `15..=240`) |
 | `2` | 2 | `u16` | `subscribe_mask` (`bit0=FFT_ROW`, `bit1=CONSTELLATION`, `bit2=WATERFALL_TAG`, `bit3=AUDIO_METER`; default `0x000F`) |
 
 #### `0x01` — `FFT_ROW` (Daemon → Client, 30–240 Hz)

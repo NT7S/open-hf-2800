@@ -21,6 +21,9 @@ pub const BASEBAND_FS_HZ: u32 = 19_200;
 pub const USB_CARRIER_HZ: f32 = 1_500.0;
 /// Default 4 simultaneous 500 Hz narrowband receive slots (Hz).
 pub const DEFAULT_NARROW_SLOTS_HZ: [f32; 4] = [600.0, 1_150.0, 1_700.0, 2_250.0];
+/// Largest file body accepted by Profile 1 file transfer (shared with Python `file_transfer.py`).
+/// Senders refuse larger files; receivers reject a header that declares more.
+pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Canonical 1-byte Well-Known Layer 2 StreamID Registry (`0..=255`).
 #[repr(u8)]

@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn telemetry_constellation_tag_meter_hello_roundtrip() {
-        let frames = vec![
+        let frames = [
             TelemetryFrame::ClientHello(ClientHello {
                 requested_fps: 144,
                 subscribe_mask: subscribe_mask::ALL,
@@ -230,6 +230,28 @@ mod tests {
         let ack_js = r#"{"event":"DGRAM_ACK","src":"NT7S-1","ack_seq":55,"ok":true,"snr_db":18.5,"evm_db":-24.0,"rec_gear":"G4"}"#;
         let ev_a: ServerEvent = serde_json::from_str(ack_js).expect("parse real DGRAM_ACK");
         assert!(matches!(ev_a, ServerEvent::DgramAck { seq: 55, .. }));
+
+        // Python ohf-daemon FILE_RX progress uses `received` / `total`; Rust ohf-modemd uses `bytes_rx` / `size`.
+        let py_file_prog = r#"{"event":"FILE_RX","phase":"progress","name":"card.png","received":6144,"total":14848,"pct":41.4,"snr_db":17.5}"#;
+        let ev_fp: ServerEvent = serde_json::from_str(py_file_prog).expect("parse Python FILE_RX progress");
+        assert!(matches!(
+            ev_fp,
+            ServerEvent::FileRx {
+                bytes_rx: Some(6144),
+                size: Some(14848),
+                ..
+            }
+        ));
+        let rs_file_prog = r#"{"event":"FILE_RX","phase":"progress","name":"card.png","bytes_rx":9216,"size":14848,"pct":62.1,"snr_db":18.0}"#;
+        let ev_fr: ServerEvent = serde_json::from_str(rs_file_prog).expect("parse Rust FILE_RX progress");
+        assert!(matches!(
+            ev_fr,
+            ServerEvent::FileRx {
+                bytes_rx: Some(9216),
+                size: Some(14848),
+                ..
+            }
+        ));
     }
 
     #[test]

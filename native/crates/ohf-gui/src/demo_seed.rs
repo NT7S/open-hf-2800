@@ -15,8 +15,8 @@ pub fn seed_demo_state(st: &mut AppState) {
     st.config.first_run_complete = true;
     st.config.callsign = "NT7S-1".into();
     st.config.grid = "CN85kc".into();
-    st.config.audio_in = "6".into();
-    st.config.audio_out = "6".into();
+    st.config.audio_in = "USB Audio CODEC (IC-7300), ALSA".into();
+    st.config.audio_out = "USB Audio CODEC (IC-7300), ALSA".into();
     st.config.tx_gain = 0.50;
     st.config.ptt_kind = PttKind::Civ;
     st.config.civ_port = "/dev/ttyUSB0".into();
@@ -36,12 +36,12 @@ pub fn seed_demo_state(st: &mut AppState) {
     };
 
     st.audio_inputs = vec![AudioDeviceInfo {
-        id: "6".into(),
+        id: "USB Audio CODEC (IC-7300), ALSA".into(),
         name: "USB Audio CODEC (IC-7300)".into(),
         is_default: false,
         sample_rates: vec![48000],
-        hostapi: None,
-        index: None,
+        hostapi: Some("ALSA".into()),
+        index: Some(0),
     }];
     st.audio_outputs = st.audio_inputs.clone();
     st.serial_ports = vec![SerialPortInfo {
@@ -69,16 +69,16 @@ pub fn seed_demo_state(st: &mut AppState) {
         narrow_slots_hz: DEFAULT_NARROW_SLOTS_HZ.to_vec(),
         monitor_dgrams: true,
         dial_freq_hz: Some(14_115_000.0),
-        cat_live: None,
+        cat_live: Some(true),
         cat_rig_model: None,
-        cat_rig_name: None,
+        cat_rig_name: Some("IC-7300".into()),
         tx_waiting_busy: false,
         tx_waiting_desc: None,
         tx_waiting_sec: None,
         tx_hold: false,
         tx_expire_sec: None,
-        busy_sensitivity: None,
-        busy_threshold_offset_db: None,
+        busy_sensitivity: Some("normal".into()),
+        busy_threshold_offset_db: Some(0.0),
         tx_pending: Vec::new(),
         tx_history: Vec::new(),
         rx_snr_db: Some(19.4),

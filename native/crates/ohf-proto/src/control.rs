@@ -548,11 +548,11 @@ pub enum ServerEvent {
         phase: String,
         #[serde(default)]
         name: Option<String>,
-        #[serde(default)]
+        #[serde(alias = "total", default)]
         size: Option<u64>,
         #[serde(default)]
         sha256: Option<String>,
-        #[serde(default)]
+        #[serde(alias = "received", default)]
         bytes_rx: Option<u64>,
         #[serde(default)]
         pct: Option<f32>,

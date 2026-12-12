@@ -1,0 +1,167 @@
+# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality)
+
+Last updated 2026-12-11, after Claude's review of the link-quality work (`e05c51f..f11e0e0` on `feat/v0.5-packaging`) and the fixes committed with this file.
+
+Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
+
+## How to build and test
+
+- **Native (Rust):** don't build on this laptop (ghostwheel); it has no cargo. Use the sync-and-build script, which rsyncs `native/` to `random` and runs cargo there:
+  - `native/build_on_random.sh test --workspace --release`
+  - `native/build_on_random.sh clippy --workspace --all-targets -- -D warnings`
+- **`Cargo.lock` after dependency changes:** the sync is one-way, so when you add or change a dependency the lockfile updates on `random` only. Copy it back (`scp random:builds/open-hf-2800/native/Cargo.lock native/`) and check with `native/build_on_random.sh metadata --locked --format-version 1`. CI builds with `--locked` and fails on a stale lockfile.
+- **Python:** most tests are plain scripts with an `if __name__ == "__main__":` runner; run them with the project venv, e.g. `.venv/bin/python modem/tests/test_m3_review_hardening.py`. Some files are pytest-style (`import pytest`, fixtures such as `monkeypatch`) and pytest isn't in the venv. Run those the way CI does, in a throwaway environment:
+  `PYTHONPATH=modem:bench:sim uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyserial==3.5 --with "zstandard>=0.22" --with "pytest>=8" python -m pytest -q modem/tests/<file>.py`
+  That environment also exercises the PyPI `zstandard` fallback, which the venv (Python 3.15, stdlib zstd) never uses. Python tests can't run on `random`, because `build_on_random.sh` syncs only `native/`.
+- **Golden vectors** (rerun an exporter only when the Python side changes on purpose):
+  - `native/scripts/export_golden_vectors.py` → `native/test_vectors/golden_l1_l2_v2.json` and `rx_fixtures/*.cf32` (L1/L2 wire).
+  - `native/scripts/export_busy_golden.py` → `native/test_vectors/busy_replay_golden.json` (BUSY detector). Its signal generator is mirrored line by line in `busy_golden_samples()` in `ohf-modemd/tests/modemd_integration_tests.rs`; change both together.
+- **Arch package build on `random`** (it runs Omarchy, with cargo from rustup rather than pacman): copy the tracked files over (`git ls-files > /tmp/f && rsync -a --files-from=/tmp/f ./ random:builds/<dir>/`, then `git init && git add -A && git commit` there), run `packaging/arch/build_arch.py`, and if makepkg stops at "Missing dependencies: cargo", rerun `makepkg -f -d` in the work dir with `PATH="$HOME/.cargo/bin:$PATH"`. `random` has no `dpkg-deb`, so `.deb` builds are only checked in CI and by the layout unit test.
+- **Proving a regression test works:** temporarily undo the fix, confirm the new test fails for the expected reason, then restore. Every fix below was checked this way.
+
+## M1 (`ohf-phy`) — done
+
+- The decoder crash on CRC-valid but inconsistent headers is fixed in Rust (`HarqPhyModem::expected_payload_blocks` + check in `decode_harq_baseband`) and in both Python decoders. Tests: `modem::tests::inconsistent_header_is_rejected_without_panic`, `modem/tests/test_header_consistency.py`.
+- The six M1 review follow-ups were closed in `621ceaa`.
+
+## M2 (`ohf-l2`) — done
+
+- `3c8e532`: the engine now decodes with Python's settings (250 Hz CFO, 3 turbo passes).
+- `a7ba7d4` (Gemini) closed the five review items: bounded decompression, flag-based stale-DISCONNECT interrogation reply (#39), 36 `ohf-l2` tests, workspace clippy clean, `AutoFileReceiver`/heard/out-of-order hardening. Claude re-reviewed and verified each one.
+- `9af2aca` closed the re-review follow-ups:
+  - senders refuse files over 16 MiB (`MAX_FILE_SIZE_BYTES`, now in `ohf-proto`), and receivers report an oversized header with a `start` + `error` event instead of stalling;
+  - truncated zstd frames are rejected on both Python backends;
+  - out-of-order chunks dropped by the 1 MiB cap are traced (queued while the lock is held, emitted after).
+
+## M3 (`ohf-rig`, `ohf-modemd`) — review results
+
+**Verified correct:**
+- **BUSY detector (`busy.rs`):** matches Python bit for bit. On a 4-minute mixed recording, all 11,250 hops matched on every CSV value, at default settings and with `--sensitivity low --offset 1.5 --band "40m|narrow"`. This is now a committed test (below).
+- **PTT watchdog:** same logic and 25 s default as Python, and wraps every soundcard backend.
+- **Transmit path:** never keys while aborted, inhibited or closed; always unkeys; playback has a hard deadline.
+- **rigctld PTT:** retries PTT-off 3 times; connections have read and write timeouts.
+- **API:** all 29 commands match Python, including the unattended and TX Hold guards on `PTT_TEST` / `CALIBRATE_TX`.
+- **KISS:** frame size is bounded.
+- **Engine additions:** read-only accessors.
+
+**Fixed (Rust and Python where both were affected), with tests:**
+
+1. **SIGTERM left the radio keyed (important).** `ctrlc` was built without its `termination` feature, so on Unix SIGTERM (`kill`, systemd, OS shutdown) killed the daemon immediately: no engine stop, no PTT off, and the watchdog died with the process.
+   - The feature is now enabled; SIGTERM, SIGHUP and SIGINT all take the clean shutdown path.
+   - The handler is installed before `OHF_READY`, and a failure to install it is logged.
+   - Under `nohup`, SIGHUP stays ignored: `ctrlc` replaces every disposition, so `main.rs` restores SIG_IGN when it was set at startup (uses `libc`).
+   - Tests: `modemd_sigterm_and_sighup_take_the_clean_shutdown_path`, `modemd_under_nohup_ignores_sighup_but_stops_cleanly_on_sigterm`.
+2. **Lenient boolean API fields.** Rust read any non-boolean as the default (`true` for `SET_IGNORE_BUSY`, which turned the busy override on); Python's `bool("false")` is `True`.
+   - Both now use one rule: missing/null → default; `true`/`false` or `0`/`1` accepted; anything else is an error. Rust: `parse_opt_bool` + `req_bool!`/`req_opt_bool!`; Python: `_req_bool`.
+   - Tests: `api_rejects_non_boolean_flags_instead_of_defaulting` (Rust), `test_m3_review_hardening.py` (Python).
+   - Numeric fields are still lenient in Rust (wrong type → default, where Python raises). Nothing found is unsafe today, but new fields should parse strictly.
+3. **PTT watchdog robustness (Rust).**
+   - `PttWatchdog::new` returns `Result` and fails if its thread can't start, instead of running with no TOT.
+   - The timeout callback and the forced unkey run under `catch_unwind`, and the watchdog's locks tolerate poisoning, matching Python's `try/except`.
+   - Test: `ptt_watchdog_survives_panicking_callback_and_driver`.
+4. **Unbounded line buffers.**
+   - API lines are capped at `MAX_API_LINE_BYTES` = 32 MiB (a whole 16 MiB file is sent as one base64 `STREAM_DATA` line, ~22.4 MB).
+   - Winlink control lines are capped at `MAX_TNC_CTRL_LINE_BYTES` = 4096.
+   - Over the cap: error / `WRONG`, then disconnect.
+   - Found while testing and fixed:
+     - both API servers rescanned the whole buffer on every read, which made a large file line quadratic (over a minute in Rust); they now scan only new bytes, with 64 KiB reads;
+     - Rust Winlink clients were never removed from the broadcast lists on disconnect, which left sockets open (`forget_client`).
+   - Tests: `api_and_winlink_ctrl_line_buffers_are_capped` (Rust), `test_m3_review_hardening.py` (Python).
+5. **Test coverage.** M3 had 11 tests for ~10,000 lines. Added: the BUSY golden parity test `busy_replay_matches_python_golden` (293 rows, exercising the tonal/peak/wideband branches; a 0.5 dB threshold shift causes 589 mismatches) and the tests listed above.
+
+6. **Strict numeric API parsing in Rust (`api_srv.rs`).**
+   - Added `parse_opt_u64`, `parse_opt_u16`, `parse_opt_u8`, `parse_opt_f64` and `req_*!` macros covering every numeric command field (`CONNECT`, `STREAM_OPEN`, `STREAM_DATA`, `STREAM_RESUME`, `DGRAM_TX`, `TX_CANCEL`, `SET_BUSY_SETTINGS`, `SET_TX_EXPIRE`, `GET_HEARD`, `BEACON_TX`, `BEACON_CONFIG`, `SET_FREQ`/`QSY`, `SET_WATERFALL_FPS`, `PTT_TEST`, `SET_TX_GAIN`, `CALIBRATE_TX`).
+   - Also prevented a latent bug where `{"cmd":"SET_FREQ","freq_hz":"bad"}` silently cleared the manual dial frequency (`source: "cleared"`, `ok: true`) instead of returning an error, and kept numeric `"freq"` accepted like Python's `parse_freq_input_hz(str(raw_txt))`.
+   - Tests: `parse_opt_numeric_helpers_enforce_types_and_ranges`, `handle_cmd_rejects_non_numeric_fields_and_preserves_state` (unit), `api_rejects_non_numeric_fields_instead_of_defaulting` (integration). Verified the test fails when `parse_opt_f64` is reverted to lenient parsing.
+7. **Unit tests inside `ohf-rig/src` and `ohf-modemd/src` (+ `SincResampler` phase-drift fix).**
+   - Added 8 unit tests in `ohf-modemd/src` (`api_srv.rs`, `kiss.rs`, `winlink.rs`) and 5 unit tests in `ohf-rig/src` (`ptt.rs`, `audio.rs`, `lib.rs`) covering `kiss_decode_stream` edge cases (split chunks, `FESC` at boundaries, `KISS_CMD_RETURN`, oversized frames & incomplete buffer cap), Winlink `exec_cmd` (all commands + narrow-locked `BW2300`/`BW2750` refusal), `parse_rigctld_caps`, CI-V BCD and Kenwood `FA` round-trips, `parse_freq_input_hz`, and `SincResampler`.
+   - The new `SincResampler` streaming test caught floating-point phase drift (`2.2e-4` discrepancy between chunked and single-shot resampling across integer-sample boundaries) plus an asymmetric `+ht` endpoint tap; fixed in `ohf-rig/src/audio.rs` with exact integer rational phase tracking (`hist_idx` + `phase_num / fs_out`) and `-ht..=(ht + 1)` window bounds, making streaming bit-identical to single-shot with zero long-session drift.
+
+**Status:** all 169 workspace Rust tests pass on `random` (`--release --locked`); workspace clippy is clean (`--all-targets --locked -- -D warnings`); `Cargo.lock` passes `--locked`. Python: all 7 local suites (`test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py`, `test_m3_review_hardening.py`) pass in the venv.
+
+## M4 (Packaging, Bundling & Cross-Platform Release Pipeline) — done on `feat/v0.5-packaging`
+
+- **Version bump:** `native/Cargo.toml` (`0.5.0-beta.1`), `pyproject.toml` (`0.5.0b1`), `packaging/windows/open-hf-2800.iss`, and synced `native/Cargo.lock` (verified with `--locked`).
+- **Runtime packaging hardening:**
+  - `ohf-rig/src/rigctld.rs`: added Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and Linux `PR_SET_PDEATHSIG(SIGTERM)` so hard-killing `ohf-modemd` automatically reaps managed `rigctld`.
+  - `ohf-modemd/src/main.rs`: reads sibling `BUILD-VERSION.txt` (falling back to `CARGO_PKG_VERSION`) and logs `version` + `daemon_core: "native-rust"` in startup events.
+  - `ohf-app/src/supervisor.rs` + `diagnostics.rs`: records `daemon_core` (`native-rust (ohf-modemd)` vs `python (ohf-daemon)`) in `ohf-report-*.zip`.
+  - `ohf-modemd/src/telemetry_srv.rs` + `modem/tests/test_resource_budget.py`: fixed 6-byte `<HI` `ClientHello` typo in `test_resource_budget.py` (`<HH`) and aligned Rust `sub_reader_loop` with Python's tolerant handling of `MalformedPayload`/`UnknownMsgType` (`telemetry_server_tolerates_non_4b_client_hello_like_python`). Live resource check on compiled `ohf-modemd`: **0.4% avg CPU, 6.9 MiB RSS, 0.0 MiB growth, 181 OHFT frames**.
+- **Windows packaging (`packaging/windows/`):** pure-Rust `ohf-gui.exe` + `ohf-modemd.exe` (`+crt-static` verified on both binaries via `dumpbin`) + Hamlib 4.7.2. Dropped PyInstaller, Python runtime, `build_portaudio.py`, `ohf-daemon.spec`, and `ohf_daemon_entry.py`. `[InstallDelete]` in `open-hf-2800.iss` cleans up legacy v0.4.x `ohf-daemon.exe` and `_internal\`. License audit verified 554 external crates with 0 copyleft-only crates (`option-ext` and `serialport` MPL-2.0 sources auto-bundled by `stage_licenses.py`).
+- **Linux, Arch/Omarchy, ARM64 & macOS packaging:**
+  - `packaging/linux/build_linux.py` + `ohf-modemd.service` + `modemd.env.example` (`.tar.gz`, `.deb`, `.AppImage` on x86_64; `.tar.gz`, `.deb` on ARM64 Pi 4/5).
+  - `packaging/arch/PKGBUILD` + `packaging/arch/build_arch.py` (native `.pkg.tar.zst` with `SupplementaryGroups=audio uucp`, `vercmp`-clean `pkgver=0.5.0beta1`).
+  - `packaging/macos/build_macos.py` (ad-hoc signed `open-hf-2800.app`, `.dmg`, `.tar.gz`).
+- **CI & release workflows:** updated `.github/workflows/ci.yml` (added `libasound2-dev`/`libudev-dev`/`pkg-config`, workspace clippy, `--release` tests, native `ohf-modemd` resource-budget check, and live `modem/tests/test_rust_python_interop.py` UDP interop gate) and replaced `windows-release.yml` with unified 5-target `.github/workflows/release.yml` (`windows-x64`, `linux-x86_64`, `arch-x86_64`, `linux-arm64`, `macos-arm64`).
+- **Status at `a161b09` (Gemini):** 170/170 workspace Rust tests pass on `random` (`--release --locked`), clippy clean, 15/15 packaging unit tests pass, live Rust ↔ Python UDP interop passes, live `ohf-modemd` resource budget passes, and all 7 Python suites pass locally.
+- **Status after the review fixes:** 171/171 Rust tests and workspace clippy pass on `random`; 17/17 packaging unit tests; the 7 venv suites; the API/Winlink/packaging pytest set on Python 3.12 (118 passed, 1 skipped, 6 runs in a row); Rust ↔ Python interop against the packaged daemon; full Arch `makepkg` on `random`.
+
+### M4 review (Claude, `a161b09`) — results
+
+**Verified correct:** strict numeric API parsing in Rust; the `SincResampler` integer-phase fix (the `ht+1` tap is cut off by the window and every index stays in range); rigctld clean-up on Linux (`PR_SET_PDEATHSIG` fires when the spawning *thread* exits, and both spawning threads live until shutdown) and Windows (job handle not inherited); the Windows bundle (no PyInstaller/PortAudio/`ohf-daemon` left); GUI daemon discovery on every platform; every flag in the systemd unit. 170/170 Rust tests, clippy clean, CI green on all five platforms.
+
+**Fixed (with tests where code changed):**
+1. **Windows and GUI docs still told users to run `ohf-daemon`**, which no longer exists in the Windows bundle (the Start Menu "Windows Setup Guide" opens `WINDOWS.md`). `WINDOWS.md`, `docs/16-gui-operator-guide.md` and the README headless section now use `ohf-modemd`; the guide's from-source steps build both binaries, with the Python daemon as an option.
+2. **Unconfigured service ran as N0CALL.** `modemd.env` now ships `CALLSIGN=` empty. systemd passes `${CALLSIGN}` as exactly one (empty) argument (checked with `systemd-run --expand-environment`), the daemon exits 2 ("--callsign is required"), and the unit has `RestartPreventExitStatus=2` so it doesn't restart-loop. CI installs each package and checks the empty `CALLSIGN` and exit status 2.
+3. **Headless audio.** The service runs as a `DynamicUser` outside the desktop session, so it can't use PipeWire/PulseAudio or `default`; it needs an `hw:`/`plughw:` device that no desktop audio server holds. Documented in `modemd.env` and the README.
+4. **`BUILD-VERSION.txt` not found in system packages.** `ohf-modemd` now also reads `<exe dir>/../share/open-hf-2800/BUILD-VERSION.txt`; the `.deb` and Arch packages install it there. Test: `build_version_reads_sibling_then_usr_share_then_falls_back`; also checked on a real Arch package.
+5. **Release tag not checked against `native/Cargo.toml`.** Every job's version step now fails a tag build on a mismatch.
+6. **Windows static-runtime check passed silently** when `vswhere`/`dumpbin` was missing; it now fails, and checks dumpbin's exit status.
+7. **Arch source tarball packed untracked files** (a local run would have included operator data such as `ohf_qso_log.adi`). `build_arch.py` now packs `git ls-files` only (with `safe.directory` for the CI `builder` user). The PKGBUILD builds from `git+…#tag=v<ver>` (VCS sources use `SKIP` by convention, with `git` in `makedepends`); `_srcdir` lets `build_arch.py` swap in its local tarball and real sha256. Tests: `test_source_tarball_contains_tracked_files_only`, render test. A full `makepkg` (including `check()`) passed on `random`.
+8. **`.deb` details.** Unit moved to `/usr/lib/systemd/system`; `postinst` reloads systemd and `try-restart`s on upgrade (never enables or starts on a fresh install); `prerm` stops it on removal; `postrm` reloads, and on purge removes the enable symlink; `Depends` adds `libegl1`. Test: `test_deb_tree_layout_and_maintainer_scripts` (stubs `dpkg-deb`).
+9. **Python accepted what Rust rejects** (`"30"`, `1.0` for whole-number fields, out-of-range `pwr_dbm`). Python now uses `_req_uint` / `_req_float` / `_req_opt_str` with the same rules and messages as Rust, including that a bad `SET_FREQ` never clears the dial frequency. Test: `test_m3_review_hardening.py` (the same table as the Rust unit test).
+10. **Interop test could hang** once a daemon logged ~64 KiB after `OHF_READY`. It now drains both daemons' output and prints the last lines on failure.
+11. **Flaky `test_qso_beacon_aprs.py` monitor check** (found while verifying, about 1 run in 3 under load). The engine emits `SPOT_RX` before applying the monitor filter, so a late delivery of the earlier private message after `set_monitor_dgrams(True)` is legitimate. The test now waits for the message it sent.
+
+**Not fixed:** on macOS there is no parent-death signal, so a hard-killed `ohf-modemd` leaves `rigctld` running; the next start reuses it as an external rigctld, so it recovers on its own.
+
+### Open items for M4
+
+1. **On-air and Raspberry Pi checks before tagging** (Jason): one two-rig contact between v0.5 and v0.4 through real soundcards (the cpal + resampler path has never been on air), and one run of the ARM64 `.deb` on a real Pi, including the headless service with an `hw:` device.
+
+## Link quality (`ohf-bench`, ACM, CW notcher, `preview-*` tags) — review results
+
+Reviewed `e05c51f..f11e0e0` (Claude, 2026-12-11): the `ohf-bench` virtual-time harness and scorecard, the `Clock`/`MonoTime` abstraction, ACM changes (hysteresis hold, survival-floor escape, fast QSB EWMA, multipath EVM margin, Doppler cap), robust SACK retry on peer NACK and duplicate DATA, the `G0` hold on narrow delay spread, the CW/carrier notcher, channel telemetry fields, the field-trial capture helper, `preview-*` release tags, and the test-port fix.
+
+**Verified correct:** ACM and engine logic match between Rust and Python line for line; the SACK retry fires at most once per SACK (`retried`); intermediate HARQ NACKs now hold the gear (`rv_used=1`). The `G0` hold on narrow `tau_rms >= 2.25 ms` does not false-trigger: on narrow bursts from 0 to 30 dB, clean channels read 0 ms and a strong 2 ms echo reads about 1.1 ms. The `preview-*` workflow version checks match across jobs, and the updater skips preview tags. The `ohf-bench` crate was then reviewed separately (next section).
+
+**Fixed (with tests):**
+1. **The CW notcher broke low-entropy payloads at G3 and above (important).** There is no TX scrambler, so long runs of identical payload bytes put a spectral line in the symbol stream; `suppress_narrowband_qrm` took it for CW and notched the wanted signal. All-`0x00`/`0xFF` payloads, or 600 bytes with the first half zero, failed at G3–G7 even noiseless, while G2 and random data were unaffected; the threshold for a 600-byte G7 burst was 30–40% fixed bytes. Every RV failed the same way (LDPC parity of zero data is zero), so only an ACM drop to G2 recovered; a datagram without an ACK request was lost silently. Stream data is usually compressed first, but datagrams and `compressible=False` streams go on air raw. Fix (Rust `decode_harq_baseband`, Python `HARQPhyModem.decode_harq_baseband`): when the notcher fired, also prepare the un-notched stream. The fast path tries notched then un-notched; the soft-combining path combines each candidate into a copy of the HARQ entry, keeps the first that passes CRC, and otherwise keeps the candidate with the better post-EQ EVM. When the notcher doesn't fire, behaviour is unchanged. Tests: Rust `low_entropy_payloads_decode_despite_cw_notcher_false_trigger` (G3/G4/G7 fast path, plus G7 RV0+RV1 soft path) and `cw_notcher_still_rescues_random_payload_under_strong_carrier`; Python `test_cw_notcher_low_entropy_payload_fallback`. Both regression tests fail with the fallback disabled.
+2. **Stale notcher doc comment** described a 256-point FFT, a ±4..±12 collar and a 6.5× threshold; it now matches the code (128 points, ±2..3, 4×) and records the low-entropy caveat (Rust and Python).
+3. **`h_profile_db` logged with f32 noise in Rust** (`-1.2000000476837158` vs Python `-1.2`): serde_json stores f32 as `f as f64`. Values are now widened and rounded to 0.1 in f64. Test: `rx_channel_fields_log_h_profile_without_f32_noise`.
+4. **Preview packages sorted above the release they preview.** `preview-0.5.0-beta.1-2` mapped to `.deb` `0.5.0~beta.1-2` (Debian revision `2`, above `0.5.0~beta.1`) and Arch `0.5.0.beta.1.2` (above `0.5.0beta1`), so package managers would never upgrade a tester to the real release. Now `0.5.0~beta.1~2` and `0.5.0beta1pre2`; dev-build mapping is unchanged. Tests in `test_packaging_helpers.py`, including real `vercmp`/`dpkg --compare-versions` checks when those tools exist (`vercmp` checked on `random`; `dpkg` runs in CI on Ubuntu).
+
+**Not changed:**
+- The header decode also runs through the notcher but has no un-notched retry, because `decode_header_with_combining` mutates the header soft buffer. Header content is high-entropy, and no false trigger was seen in testing.
+- The updater compares against `CARGO_PKG_VERSION`, so a preview build reports the same version as the release and is not offered it, exactly like dev builds.
+- Python and Rust compute the fast-path `est_noise_var` differently (telemetry only; nothing reads it yet).
+- The ACM hysteresis hold ignores a one-gear-lower peer recommendation that comes from the EVM or Doppler caps while the sender's SNR is in band. This is harmless because it only holds on clean RV0 ACKs.
+
+## `ohf-bench` (simulator, capacity rungs, on-air scorecard) — review results
+
+Reviewed the `ohf-bench` crate from `e05c51f..f11e0e0` (Claude, 2026-12-11).
+
+**Verified correct:** Shannon fading capacity, the PPV complex-AWGN formula, Eb/N0, the PRNG, Watterson normalisation and continuous phase, and duplex timing (turnaround, air time, propagation delay). `exact_burst_duration_sec` matches real `encode_harq_burst` durations exactly (G0/N1/G1/G2/G4/G7, 32–1000 B, RV0/RV1). The session-log parser reads the same keys the Rust and Python loggers write. Running one scenario on four threads at once with the same seed does not collide on the temp directory.
+
+**Fixed (with tests; each fails without its fix):**
+1. **Header-only bursts counted as decodes.** The engine also fires `on_burst_telemetry` for `HDR_ONLY` bursts (payload CRC failed), and the runner recorded any burst with a header. That inflated `rx_ok_fwd`/`rx_ok_rev` and the RV/gear histograms, and lowered `failed_fwd` and `harq_retry_air_sec`. A new helper, `decoded_burst_rec`, records only bursts whose payload passed CRC. Test: `hdr_only_bursts_are_not_counted_as_decodes`.
+2. **`sack_wire_bytes()` was 36 B; a real compact SACK is 32 B** (24-byte header + 8-byte body). The extra 4 bytes spilled into a second codeword, adding 0.16 s per SACK on G2 and 1.2 s on N1 and pushing the Genie-L2 ceiling too low. Test: `sack_wire_bytes_matches_real_compact_sack` (packs a real SACK with `pack_l2_frame` and checks the airtime against the encoder). Adds `ciborium` as a dev-dependency, which needed one new line in `Cargo.lock`.
+3. **Grading a single sender log scored the partner's SACKs as the transfer** (3 G4 bursts graded as 11 bps, G2, `completed=true`). `grade_on_air_qso` and `run_digital_twin` now return `Result`. They refuse a receiving-side log that has decoded SACKs but no decoded data (that is, the sender's log, or two logs passed in the wrong order), and a log with no received data at all. Only `DATA`, `DATA_BURST`, `DATA_BURST_PARTIAL`, `DGRAM` and header-only bursts are graded; control frames never are. The CLI prints the reason and exits 2. Doc 18's one-ended section now says to pass the receiving station's bundle. Test: `single_log_grading_refuses_sender_log_and_grades_receiver_log`.
+4. **The VOACAP input file always said June 2026.** `PropagationQuery` gains `utc_year_month` (`serde(default)`), filled from the first log timestamp (`ParsedSessionLog.start_utc_year_month`), else the current month. 00 UTC now maps to VOACAP hour 24 instead of 1. Each run gets its own temp directory. Test: `voacap_deck_uses_qso_month_and_midnight_hour`.
+5. **Zip entries were read with no size limit.** Bundle entries are now read through `read_text_capped`, which allows 256 MiB for the session log and 4 MiB for `report.json`, so a hostile or corrupt bundle cannot exhaust memory. Test: `oversized_bundle_session_log_is_refused_not_read_whole`.
+
+**Not changed (design choices / nits):**
+- On-air grading marks `completed`/`sha256_ok` once any burst decodes, and assumes all target bytes were delivered.
+- Magic constants: `loss_acm × 0.65`, `shannon_pep = rx × 1.15`, and the twin's narrow PEP offset `(snr − 7.8) + 6`.
+- PPV is averaged per frequency bin, which is debatable for SC-FDE.
+- The Watterson tail is truncated before padding.
+- Fast-forwarding past busy windows looks only at A's windows.
+- `timeout_count` counts long idle gaps as timeouts.
+- `max_ticks = 4000` ends a run without saying so.
+- The `normal_inv_cdf` doc comment says Acklam, but the code uses Newton iterations.
+
+## Ground rules that apply to all of the above
+
+- Keep Rust and Python behaviour identical unless a difference is deliberate; if it is, comment it in both places and record it here.
+- Every fix gets a regression test that fails without the fix.
+- Before calling an item done: run `test --workspace` and workspace clippy on `random`; run the Python suites `test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py` and `test_m3_review_hardening.py` locally; and sync `Cargo.lock` if dependencies changed.

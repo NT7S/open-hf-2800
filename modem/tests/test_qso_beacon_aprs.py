@@ -337,12 +337,20 @@ def test_monitor_lbt_cancel_anycast_ack_dedup_and_api() -> None:
         e_sp.set_monitor_dgrams(True)
         cli.send_dgram("W7AW-10", "599 OR 🌲".encode("utf-8"), gear="G2", stream_id=int(StreamID.RAW_CQ))
         deadline = time.monotonic() + 15.0
-        while len(sp_dgrams) == sp_before and time.monotonic() < deadline:
+
+        def _monitored() -> list[dict]:
+            return [m for m in sp_dgrams[sp_before:] if m["payload"] == "599 OR 🌲".encode("utf-8")]
+
+        while not _monitored() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert len(sp_dgrams) == sp_before + 1
-        assert sp_dgrams[-1]["dst"] == "W7AW-10"
-        assert sp_dgrams[-1]["addressed_to_us"] is False
-        assert sp_dgrams[-1]["payload"].decode("utf-8") == "599 OR 🌲"
+        # The engine emits SPOT_RX before it applies the monitor filter, so the receive thread for
+        # PRIVATE EXCH 1 can still be between those two steps when monitor turns on above; that late
+        # delivery is legitimate. Wait for the message sent after enabling monitor instead of
+        # assuming it is the only (or last) one.
+        got = _monitored()
+        assert len(got) == 1, f"monitor station did not deliver the exchange exactly once: {sp_dgrams[sp_before:]}"
+        assert got[0]["dst"] == "W7AW-10"
+        assert got[0]["addressed_to_us"] is False
 
         # 5. L1 Header-Only Micro-Beacon via API -> BEACON_RX + SPOT_RX + Heard List!
         r_b = cli.send_beacon(grid="CN85kc", pwr_dbm=37, caps=int(BeaconCaps.QRP | BeaconCaps.POTA), narrow=True)

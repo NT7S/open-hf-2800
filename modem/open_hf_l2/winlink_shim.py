@@ -29,6 +29,10 @@ from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 
 
+#: Longest accepted VARA control-port command line (shared with Rust `MAX_TNC_CTRL_LINE_BYTES` in winlink.rs).
+MAX_TNC_CTRL_LINE_BYTES = 4096
+
+
 class WinlinkTncShim:
     """Dual-port TCP TNC bridge (Control + Raw B2F Data) riding on OpenHFLinkEngine Stream #5 (WINLINK)."""
 
@@ -291,6 +295,10 @@ class WinlinkTncShim:
                         conn.sendall((resp + "\r").encode("ascii"))
                     if post_action is not None:
                         post_action()
+                if len(buf) > MAX_TNC_CTRL_LINE_BYTES:
+                    # VARA control commands are short: refuse an unterminated flood and hang up.
+                    conn.sendall(b"WRONG\r")
+                    break
         except OSError:
             pass
         finally:

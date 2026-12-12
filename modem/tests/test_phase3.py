@@ -171,7 +171,87 @@ def test_closed_loop_acm_controller() -> None:
     assert rec == "G0"
     acm.update_from_feedback(rx_snr_db=-8.0, peer_recommended_gear=rec, acked=True, rv_used=0)
     assert acm.current_gear.gear_id == "G0"
-    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback)")
+
+    # Initial CONN_ACK downshift from unproven G2 -> G1 at +4.6 dB must be obeyed immediately
+    acm_weak = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7")
+    assert acm_weak.update_from_feedback(rx_snr_db=4.6, rx_evm_db=1.2, peer_recommended_gear="G1", acked=True, rv_used=0) == "G1"
+
+    # Proven G3 holds inside [min_snr_db=10.0, upshift_snr_db=12.0) on clean RV0; Doppler caps NVIS/Auroral
+    acm_hyst = ACMController(initial_gear="G3", min_gear="G0", max_gear="G7")
+    acm_hyst.update_from_feedback(rx_snr_db=13.0, rx_evm_db=-10.0, peer_recommended_gear="G3", acked=True, rv_used=0)
+    assert acm_hyst.update_from_feedback(rx_snr_db=11.4, rx_evm_db=-8.8, peer_recommended_gear="G2", acked=True, rv_used=0) == "G3"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.90) == "G3"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.70) == "G2"
+
+    # Survival-floor fast escape from G1 after fade + faster upward QSB EWMA jump
+    acm_qsb = ACMController(initial_gear="G1", min_gear="G0", max_gear="G7")
+    acm_qsb.update_from_feedback(rx_snr_db=3.0, rx_evm_db=-1.0, peer_recommended_gear="G1", acked=True, rv_used=1)
+    assert acm_qsb.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-11.5, peer_recommended_gear="G4", acked=True, rv_used=0) == "G2"
+    assert acm_qsb.snr_ewma_db is not None and acm_qsb.snr_ewma_db > 12.0
+    assert acm_qsb.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-11.5, peer_recommended_gear="G4", acked=True, rv_used=0) == "G2"
+
+    # Python parity check for narrowband CW QRM notcher (no-op on clean/multipath, notches +420 Hz CW)
+    phy_qrm = HARQPhyModem()
+    rng_q = np.random.default_rng(7088)
+    uw32 = phy_qrm.bench._zc_uw(32) if hasattr(phy_qrm.bench, "_zc_uw") else np.exp(-1j * np.pi * 7 * np.arange(32) * (np.arange(32) + 1) / 32.0)
+    qpsk_pts = np.exp(1j * (np.pi * 0.25 + np.pi * 0.5 * rng_q.integers(0, 4, size=(16, 96))))
+    clean_stream = np.concatenate([uw32] + [np.concatenate([qpsk_pts[k], uw32]) for k in range(16)])
+    out_c, n_c = phy_qrm.bench._suppress_narrowband_qrm(clean_stream, narrow_mode=False)
+    assert n_c == 0 and np.array_equal(out_c, clean_stream)
+    mp_stream = 0.707 * clean_stream + 0.707j * np.concatenate([np.zeros(10, dtype=np.complex128), clean_stream[:-10]])
+    _, n_mp = phy_qrm.bench._suppress_narrowband_qrm(mp_stream, narrow_mode=False)
+    assert n_mp == 0, f"Multipath falsely triggered CW notcher: {n_mp}"
+    t_idx = np.arange(len(clean_stream), dtype=np.float64)
+    cw_tone = 1.2 * np.exp(2j * np.pi * 420.0 * t_idx / 2400.0)
+    jammed = clean_stream + cw_tone
+    fixed, n_jam = phy_qrm.bench._suppress_narrowband_qrm(jammed, narrow_mode=False)
+    assert n_jam >= 1, "CW tone must trigger notcher"
+    demod = np.exp(-2j * np.pi * 420.0 * t_idx[32:] / 2400.0)
+    p_before = abs(np.mean(jammed[32:] * demod)) ** 2
+    p_after = abs(np.mean(fixed[32:] * demod)) ** 2
+    assert p_after < p_before * 0.03, f"CW tone suppression too weak: {p_before:.4f} -> {p_after:.6f}"
+    print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis, Doppler cap & CW notcher)")
+
+
+def test_cw_notcher_low_entropy_payload_fallback() -> None:
+    """Low-entropy payloads (no TX scrambler) falsely trigger the CW notcher; decode must fall back (matches Rust)."""
+    rng = np.random.default_rng(4242)
+    sigma_hi = pep_noise_variance_per_sample(32.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)
+
+    def _noisy(iq: np.ndarray, s2: float) -> np.ndarray:
+        pad = np.concatenate([np.zeros(1800, dtype=np.complex128), iq, np.zeros(900, dtype=np.complex128)])
+        return pad + np.sqrt(s2 / 2.0) * (rng.standard_normal(len(pad)) + 1j * rng.standard_normal(len(pad)))
+
+    tx = HARQPhyModem()
+    half_zero = bytes(300) + rng.bytes(300)
+    for gear in ("G3", "G4", "G7"):
+        for name, payload in (("zeros", bytes(600)), ("ff", b"\xff" * 600), ("half-zero", half_zero)):
+            burst = tx.encode_harq_burst(payload, gear_id=gear, callsign="NT7S", seq_num=7, rv=0)
+            rx_phy = HARQPhyModem()
+            fired: list[int] = []
+            orig = rx_phy.bench._suppress_narrowband_qrm
+
+            def _spy(syms: np.ndarray, narrow_mode: bool = False, _orig=orig, _fired=fired):
+                out, n = _orig(syms, narrow_mode=narrow_mode)
+                _fired.append(n)
+                return out, n
+
+            rx_phy.bench._suppress_narrowband_qrm = _spy
+            res = rx_phy.decode_harq_baseband(_noisy(burst.baseband_iq, sigma_hi), mode="wide")
+            assert max(fired) >= 1, f"{gear} {name}: precondition, notcher should falsely fire"
+            assert res.payload_ok and res.payload == payload, f"{gear} {name}: low-entropy payload must decode"
+
+    # Soft-combining path: sub-threshold RV0 of an all-zero G7 payload fails, RV1 must combine and decode.
+    payload = bytes(600)
+    rv0 = tx.encode_harq_burst(payload, gear_id="G7", callsign="NT7S", seq_num=9, rv=0)
+    rv1 = tx.encode_harq_burst(payload, gear_id="G7", callsign="NT7S", seq_num=9, rv=1)
+    rx_phy = HARQPhyModem()
+    r0 = rx_phy.decode_harq_baseband(_noisy(rv0.baseband_iq, pep_noise_variance_per_sample(20.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)), mode="wide")
+    assert r0.header_ok and not r0.payload_ok
+    r1 = rx_phy.decode_harq_baseband(_noisy(rv1.baseband_iq, pep_noise_variance_per_sample(22.0, fs_hz=BASEBAND_FS_HZ, ref_noise_bw_hz=2500.0)), mode="wide")
+    assert r1.payload_ok and r1.harq_combined and r1.payload == payload
+    assert not rx_phy._soft_buf
+    print("[PASS] test_cw_notcher_low_entropy_payload_fallback (G3/G4/G7 zero/0xFF runs, RV0+RV1 soft path)")
 
 
 def test_two_station_hf_session_multiplexed_and_resumable() -> None:
@@ -593,6 +673,7 @@ if __name__ == "__main__":
     test_cbor_zstd_callsign_and_part97_id()
     test_ir_harq_soft_combining()
     test_closed_loop_acm_controller()
+    test_cw_notcher_low_entropy_payload_fallback()
     test_streaming_preamble_detector_and_comp_negotiation()
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()

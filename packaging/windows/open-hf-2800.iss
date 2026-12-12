@@ -1,10 +1,10 @@
 ; Inno Setup 6 script for open-hf-2800 (Windows x64, per-user install, no admin required)
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0-beta.11"
+  #define AppVersion "0.5.0-beta.1"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.4.0.11"
+  #define NumericVersion "0.5.0.1"
 #endif
 #ifndef StageDir
   #error "StageDir preprocessor define is required"
@@ -51,12 +51,17 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Clean up legacy v0.4.x PyInstaller daemon files when upgrading in place to v0.5.0 native Rust.
+Type: files; Name: "{app}\ohf-daemon.exe"
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\open-hf-2800"; Filename: "{app}\ohf-gui.exe"; WorkingDir: "{app}"
-Name: "{group}\open-hf-2800 Command Prompt (CLI & Hamlib)"; Filename: "{cmd}"; Parameters: "/k set ""PATH={app};{app}\hamlib;%PATH%"" && echo open-hf-2800 CLI and Hamlib rigctld ready. Try: ohf-daemon --list-audio or rigctld -l"; WorkingDir: "{userdocs}"
+Name: "{group}\open-hf-2800 Command Prompt (CLI & Hamlib)"; Filename: "{cmd}"; Parameters: "/k set ""PATH={app};{app}\hamlib;%PATH%"" && echo open-hf-2800 CLI and Hamlib rigctld ready. Try: ohf-modemd --list-audio or rigctld -l"; WorkingDir: "{userdocs}"
 Name: "{group}\Windows Setup Guide"; Filename: "{win}\notepad.exe"; Parameters: """{app}\WINDOWS.md"""; WorkingDir: "{app}"
 Name: "{group}\Uninstall open-hf-2800"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\open-hf-2800"; Filename: "{app}\ohf-gui.exe"; WorkingDir: "{app}"; Tasks: desktopicon

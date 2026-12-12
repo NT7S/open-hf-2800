@@ -1,0 +1,1391 @@
+//! Layer 2 Control & Events JSON-lines TCP server (`:7350`).
+//!
+//! Direct Rust port of `modem/open_hf_l2/api_server.py`, maintaining 100% IPC parity with
+//! `ohf-gui`, `ohf-app`, and Phase 3 CLI/script clients.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use ohf_l2::{AutoFileReceiver, FileRxEvent, OpenHFLinkEngine, FILE_STREAM_ID};
+use ohf_proto::{GearId, LinkStatus};
+use ohf_rig::{format_busy_levels, list_serial_ports, parse_freq_input_hz, probe_audio_devices};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+
+use crate::telemetry_srv::OhftTelemetryServer;
+
+struct ClientEntry {
+    id: u64,
+    writer: TcpStream,
+}
+
+pub type ShutdownCb = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct ApiInner {
+    engine: Arc<OpenHFLinkEngine>,
+    telemetry: Option<Arc<OhftTelemetryServer>>,
+    on_shutdown: Option<ShutdownCb>,
+    file_receiver: Option<Mutex<AutoFileReceiver>>,
+    running: AtomicBool,
+    next_client_id: AtomicU64,
+    clients: Mutex<Vec<ClientEntry>>,
+    cal_owner_id: Mutex<Option<u64>>,
+    status_cache: Mutex<(Option<String>, Instant)>,
+    busy_watch: Mutex<(Option<bool>, Instant)>,
+}
+
+impl ApiInner {
+    fn broadcast(&self, msg: &JsonValue) {
+        let Ok(mut raw) = serde_json::to_string(msg) else {
+            return;
+        };
+        raw.push('\n');
+        let bytes = raw.as_bytes();
+        let mut clients = self.clients.lock().unwrap();
+        clients.retain_mut(|c| c.writer.write_all(bytes).is_ok());
+    }
+
+    fn status_to_event(st: &LinkStatus) -> JsonValue {
+        let mut obj = serde_json::to_value(st)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("event".into(), json!("LINK_STATUS"));
+        JsonValue::Object(obj)
+    }
+
+    fn status_change_fingerprint(st: &LinkStatus) -> String {
+        let pending_key: Vec<(String, u16, String, Option<i64>, i64)> = st
+            .tx_pending
+            .iter()
+            .map(|i| {
+                (
+                    i.kind.clone(),
+                    i.seq,
+                    i.state.clone(),
+                    i.expires_in_sec.map(|v| v as i64),
+                    if i.state == "waiting" {
+                        i.held_sec as i64
+                    } else {
+                        0
+                    },
+                )
+            })
+            .collect();
+        let hist_tail: Vec<(u16, &str, &str)> = st
+            .tx_history
+            .iter()
+            .rev()
+            .take(3)
+            .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
+            .collect();
+        format!(
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            st.dial_freq_hz,
+            st.channel_busy,
+            st.ignore_busy,
+            st.monitor_dgrams,
+            st.state,
+            st.peer,
+            st.tx_gear,
+            st.tx_bps,
+            st.frames_tx,
+            st.frames_rx,
+            st.pending_dgrams,
+            st.pending_beacons,
+            st.tx_queue_bytes,
+            st.heard_count,
+            st.regulatory_blocks,
+            st.narrow_only,
+            st.narrow_locked,
+            st.beacon_enabled,
+            st.tx_check.state,
+            st.tx_check.reports,
+            st.cat_live,
+            st.cat_rig_model,
+            st.tx_waiting_busy,
+            st.tx_waiting_sec.map(|v| v as i64),
+            pending_key,
+            st.tx_hold,
+            st.calibrating_tx,
+            st.tx_gain,
+            st.cw_id_enabled,
+            st.cw_id_tx_count,
+            st.rx_audio_drops,
+            st.rx_scans_shed,
+            st.rx_scans_shed_recent > 0,
+            st.rx_queue_depth >= 8,
+            hist_tail,
+            st.busy_sensitivity,
+            st.busy_threshold_offset_db,
+            st.tx_expire_sec,
+        )
+    }
+
+    fn broadcast_status(&self, status: Option<LinkStatus>) {
+        let st = status.unwrap_or_else(|| self.engine.get_status());
+        let key = Self::status_change_fingerprint(&st);
+        {
+            let mut cache = self.status_cache.lock().unwrap();
+            *cache = (Some(key), Instant::now());
+        }
+        self.broadcast(&Self::status_to_event(&st));
+    }
+
+    fn log_busy_snapshot(
+        &self,
+        busy: bool,
+        levels: &ohf_l2::BusyLevelsSnapshot,
+        reason: &str,
+        period: Option<JsonValue>,
+    ) {
+        let mut fields = JsonMap::new();
+        fields.insert("reason".into(), json!(reason));
+        fields.insert("channel_busy".into(), json!(busy));
+        fields.insert("ignore_busy".into(), json!(self.engine.is_ignore_busy()));
+        for (k, v) in &levels.fields {
+            fields.insert(k.clone(), v.clone());
+        }
+        if let Some(p) = period {
+            fields.insert("period".into(), p);
+        }
+        self.engine.log_event("busy_snapshot", fields);
+    }
+
+    fn watch_busy(&self) {
+        let backend = self.engine.backend();
+        let busy = backend.is_channel_busy();
+        let mut bw = self.busy_watch.lock().unwrap();
+        let prev = bw.0;
+        let last_snap = bw.1;
+        bw.0 = Some(busy);
+        let periodic_due = last_snap.elapsed() >= Duration::from_secs(30);
+        if periodic_due {
+            bw.1 = Instant::now();
+        }
+        drop(bw);
+
+        if let Some(p) = prev {
+            if p != busy {
+                let levels = backend.busy_levels();
+                let label = if busy { "BUSY" } else { "clear" };
+                self.engine.trace_line(&format!(
+                    "[BUSY] Channel {label}{}",
+                    format_busy_levels(&levels)
+                ));
+                self.log_busy_snapshot(busy, &levels, "busy_change", None);
+            }
+        }
+        if periodic_due {
+            let levels = backend.busy_levels();
+            let period = backend.take_busy_period_stats();
+            self.log_busy_snapshot(busy, &levels, "periodic", period);
+        }
+    }
+
+    fn emit_file_rx_events(&self, events: Vec<FileRxEvent>) {
+        for ev in events {
+            match ev.phase.as_str() {
+                "start" => {
+                    println!(
+                        "[ohf-daemon] Incoming file: {} ({} B)...",
+                        ev.name,
+                        ev.size.unwrap_or(0)
+                    );
+                }
+                "error" => {
+                    println!(
+                        "[ohf-daemon] File RX error: {}",
+                        ev.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+                "complete" => {
+                    let tag = if ev.sha_ok.unwrap_or(false) {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    };
+                    println!(
+                        "[ohf-daemon] Saved {} ({} B, SHA-256 {tag})",
+                        ev.path.as_deref().unwrap_or("?"),
+                        ev.size.unwrap_or(0)
+                    );
+                    let mut fields = JsonMap::new();
+                    fields.insert("name".into(), json!(ev.name));
+                    fields.insert("size".into(), json!(ev.size));
+                    fields.insert("sha_ok".into(), json!(ev.sha_ok));
+                    fields.insert("sha256".into(), json!(ev.sha256));
+                    self.engine.log_event("file_rx_complete", fields);
+                }
+                _ => {}
+            }
+            let msg = json!({
+                "event": "FILE_RX",
+                "phase": ev.phase,
+                "name": ev.name,
+                "size": ev.size,
+                "sha256": ev.sha256,
+                "bytes_rx": ev.bytes_rx,
+                "pct": ev.pct,
+                "path": ev.path,
+                "sha_ok": ev.sha_ok,
+                "snr_db": ev.snr_db,
+                "peer": ev.peer,
+                "error": ev.error,
+            });
+            self.broadcast(&msg);
+        }
+    }
+
+    fn handle_cmd(&self, line: &str, client_id: u64) -> JsonValue {
+        let req: JsonValue = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return json!({"ok": false, "error": e.to_string()}),
+        };
+        let cmd = req
+            .get("cmd")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        // Boolean fields: missing/null -> default, true/false or 0/1 accepted, anything else is an error (never
+        // silently the default: for SET_IGNORE_BUSY that would turn the busy override on). Same rule as Python's
+        // `_req_bool` in api_server.py.
+        macro_rules! req_opt_bool {
+            ($key:literal) => {
+                match parse_opt_bool(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_bool {
+            ($key:literal, $default:expr) => {
+                req_opt_bool!($key).unwrap_or($default)
+            };
+        }
+        // Strict numeric fields: missing/null -> default/None, valid JSON number in range accepted,
+        // anything else (strings, booleans, arrays, objects, out-of-range integers) is an error
+        // rather than silently falling back to a default or clearing state (e.g. SET_FREQ).
+        macro_rules! req_opt_u64 {
+            ($key:literal) => {
+                match parse_opt_u64(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_u64 {
+            ($key:literal, $default:expr) => {
+                req_opt_u64!($key).unwrap_or($default)
+            };
+        }
+        macro_rules! req_opt_u16 {
+            ($key:literal) => {
+                match parse_opt_u16(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_opt_u8 {
+            ($key:literal) => {
+                match parse_opt_u8(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_u8 {
+            ($key:literal, $default:expr) => {
+                req_opt_u8!($key).unwrap_or($default)
+            };
+        }
+        macro_rules! req_opt_f64 {
+            ($key:literal) => {
+                match parse_opt_f64(&req, $key) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            };
+        }
+        macro_rules! req_f64 {
+            ($key:literal, $default:expr) => {
+                req_opt_f64!($key).unwrap_or($default)
+            };
+        }
+
+        match cmd.as_str() {
+            "STATUS" => {
+                let mut obj = serde_json::to_value(self.engine.get_status())
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                obj.insert("ok".into(), json!(true));
+                obj.insert("event".into(), json!("LINK_STATUS"));
+                JsonValue::Object(obj)
+            }
+            "CONNECT" => {
+                let Some(peer) = req.get("peer").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'peer'"});
+                };
+                let gear = req
+                    .get("gear")
+                    .and_then(JsonValue::as_str)
+                    .and_then(GearId::from_str_id);
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                match self.engine.connect(peer, gear, carrier_hz) {
+                    Ok(()) => json!({"ok": true, "cmd": cmd}),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                }
+            }
+            "DISCONNECT" => {
+                self.engine.disconnect();
+                json!({"ok": true, "cmd": cmd})
+            }
+            "ABORT" => {
+                self.engine.abort();
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd})
+            }
+            "SET_CW_ID" => {
+                let enabled = req_bool!("enabled", true);
+                let applied = self.engine.set_cw_id_enabled(enabled);
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "cw_id_enabled": applied})
+            }
+            "STREAM_OPEN" => {
+                let stream_id = req_u8!("stream_id", 1);
+                let name = req.get("name").and_then(JsonValue::as_str).unwrap_or("");
+                let compressible = req_bool!("compressible", true);
+                let urgent = req_bool!("urgent", false);
+                let resume_offset = req_u64!("resume_offset", 0);
+                self.engine
+                    .open_stream(stream_id, name, compressible, urgent, resume_offset);
+                json!({"ok": true, "cmd": cmd})
+            }
+            "STREAM_DATA" => {
+                let Some(b64) = req.get("data_b64").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'data_b64'"});
+                };
+                let raw = match B64.decode(b64) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                };
+                let stream_id = req_u8!("stream_id", 1);
+                let fin = req_bool!("fin", false);
+                let urgent = req_opt_bool!("urgent");
+                let compressible = req_opt_bool!("compressible");
+                match self
+                    .engine
+                    .send_stream_data(stream_id, &raw, fin, urgent, compressible)
+                {
+                    Ok(q_len) => json!({"ok": true, "cmd": cmd, "tx_buf_bytes": q_len}),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                }
+            }
+            "STREAM_RESUME" => {
+                let stream_id = req_u8!("stream_id", 1);
+                let rx_offset = req_u64!("rx_offset", 0);
+                self.engine.request_stream_resume(stream_id, rx_offset);
+                json!({"ok": true, "cmd": cmd})
+            }
+            "DGRAM_TX" => {
+                let Some(b64) = req.get("data_b64").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'data_b64'"});
+                };
+                let raw = match B64.decode(b64) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                };
+                let dst = req.get("dst").and_then(JsonValue::as_str).unwrap_or("CQ");
+                let gear = req
+                    .get("gear")
+                    .and_then(JsonValue::as_str)
+                    .and_then(GearId::from_str_id);
+                let stream_id = req_u8!("stream_id", 0);
+                let seq = req_opt_u16!("seq");
+                let rv = req_u8!("rv", 0);
+                let ack_req = req_bool!("ack_req", false);
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                let backoff_ms = req_f64!("backoff_ms", 0.0);
+                match self.engine.send_datagram(
+                    dst, &raw, gear, stream_id, seq, rv, ack_req, carrier_hz, backoff_ms,
+                ) {
+                    Ok(assigned_seq) => json!({"ok": true, "cmd": cmd, "seq": assigned_seq}),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                }
+            }
+            "DGRAM_CANCEL" => {
+                let n = self.engine.cancel_pending_dgrams();
+                json!({"ok": true, "cmd": cmd, "cancelled": n})
+            }
+            "SET_MONITOR" => {
+                let enabled = req_bool!("enabled", true);
+                self.engine.set_monitor_dgrams(enabled);
+                json!({"ok": true, "cmd": cmd, "monitor_dgrams": enabled})
+            }
+            "SET_TX_HOLD" => {
+                let enabled = req_bool!("enabled", true);
+                let hold = self.engine.set_tx_hold(enabled);
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "tx_hold": hold})
+            }
+            "TX_CANCEL" => {
+                let seq = req_opt_u16!("seq");
+                let kind = req.get("kind").and_then(JsonValue::as_str);
+                let n = self.engine.cancel_pending_tx(seq, kind);
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "cancelled": n})
+            }
+            "SET_BUSY_SETTINGS" => {
+                let sens = match req.get("sensitivity") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'sensitivity' must be a string, got {other}")
+                        });
+                    }
+                };
+                let extra = req_opt_f64!("extra_offset_db");
+                let res = self.engine.set_busy_settings(sens, extra, "api");
+                let (cur_preset, cur_offset) = self.engine.busy_settings();
+                self.broadcast_status(None);
+                let mut obj = JsonMap::new();
+                obj.insert("cmd".into(), json!(cmd));
+                obj.insert("busy_sensitivity".into(), json!(cur_preset));
+                obj.insert("busy_threshold_offset_db".into(), json!(cur_offset));
+                match res {
+                    Ok(_) => {
+                        obj.insert("ok".into(), json!(true));
+                    }
+                    Err(e) => {
+                        obj.insert("ok".into(), json!(false));
+                        obj.insert("error".into(), json!(e));
+                    }
+                }
+                JsonValue::Object(obj)
+            }
+            "SET_TX_EXPIRE" => {
+                let secs = req_opt_f64!("tx_expire_sec");
+                let applied = self.engine.set_tx_expire(secs, "api");
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "tx_expire_sec": applied})
+            }
+            "SET_IGNORE_BUSY" => {
+                let enabled = req_bool!("enabled", true);
+                let ok = self.engine.set_ignore_busy(enabled);
+                self.broadcast_status(None);
+                let mut obj = JsonMap::new();
+                obj.insert("ok".into(), json!(ok));
+                obj.insert("cmd".into(), json!(cmd));
+                obj.insert("ignore_busy".into(), json!(self.engine.is_ignore_busy()));
+                if !ok {
+                    obj.insert(
+                        "error".into(),
+                        json!("Busy override is not available in --unattended mode"),
+                    );
+                }
+                JsonValue::Object(obj)
+            }
+            "GET_HEARD" => {
+                let max_age = req_opt_f64!("max_age_sec");
+                json!({"ok": true, "cmd": cmd, "heard": self.engine.get_heard(max_age)})
+            }
+            "BEACON_TX" => {
+                let grid = req.get("grid").and_then(JsonValue::as_str);
+                let pwr_dbm = req_opt_u8!("pwr_dbm");
+                let caps = req_opt_u8!("caps");
+                let narrow = req_opt_bool!("narrow");
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                let bseq = self
+                    .engine
+                    .send_beacon_now(grid, pwr_dbm, caps, narrow, carrier_hz);
+                json!({"ok": true, "cmd": cmd, "beacon_seq": bseq})
+            }
+            "BEACON_CONFIG" => {
+                let grid = req.get("grid").and_then(JsonValue::as_str).unwrap_or("");
+                let pwr_dbm = req_u8!("pwr_dbm", 37);
+                let interval_sec = req_f64!("interval_sec", 0.0);
+                let caps = req_u8!("caps", 0);
+                let narrow = req_bool!("narrow", true);
+                let carrier_hz = req_f64!("carrier_hz", 1500.0);
+                let cfg = self.engine.configure_beacon(
+                    grid,
+                    pwr_dbm,
+                    interval_sec,
+                    caps,
+                    narrow,
+                    carrier_hz,
+                );
+                self.broadcast_status(None);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "config": {
+                        "enabled": cfg.enabled,
+                        "grid": cfg.grid,
+                        "pwr_dbm": cfg.pwr_dbm,
+                        "caps": cfg.caps,
+                        "interval_sec": cfg.interval_sec,
+                        "narrow": cfg.narrow_mode,
+                        "carrier_hz": cfg.carrier_hz,
+                    }
+                })
+            }
+            "SET_FREQ" | "QSY" => {
+                let raw_hz = req_opt_f64!("freq_hz");
+                let raw_mhz = req_opt_f64!("freq_mhz");
+                let raw_txt = match req.get("freq") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.clone()),
+                    Some(JsonValue::Number(n)) => Some(n.to_string()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'freq' must be a frequency string or number, got {other}")
+                        });
+                    }
+                };
+                if cmd == "SET_FREQ" && raw_hz.is_none() && raw_mhz.is_none() && raw_txt.is_none() {
+                    self.engine.backend().set_manual_freq_hz(None);
+                    let st = self.engine.get_status();
+                    let dial = st.dial_freq_hz;
+                    self.broadcast_status(Some(st));
+                    return json!({"ok": true, "cmd": cmd, "freq_hz": dial, "source": "cleared"});
+                }
+                let f_hz = if let Some(hz) = raw_hz {
+                    hz
+                } else if let Some(mhz) = raw_mhz {
+                    mhz * 1e6
+                } else if let Some(ref txt) = raw_txt {
+                    match parse_freq_input_hz(txt) {
+                        Ok(hz) => hz,
+                        Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                    }
+                } else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing freq_hz, freq_mhz, or freq"});
+                };
+                let (ok, detail, actual_hz) = self.engine.set_dial_freq_hz(f_hz);
+                let st = self.engine.get_status();
+                self.broadcast_status(Some(st));
+                if ok {
+                    json!({"ok": true, "cmd": cmd, "freq_hz": actual_hz, "source": detail})
+                } else {
+                    json!({"ok": false, "cmd": cmd, "error": detail, "freq_hz": actual_hz})
+                }
+            }
+            "ID_NOW" => {
+                let text = req.get("text").and_then(JsonValue::as_str).unwrap_or("");
+                let cw = req_bool!("cw", false);
+                if cw {
+                    self.engine.send_cw_id_now(text);
+                } else {
+                    self.engine.send_station_id(text);
+                }
+                json!({"ok": true, "cmd": cmd})
+            }
+            "LIST_AUDIO" => match probe_audio_devices() {
+                Ok((inputs, outputs)) => {
+                    json!({"ok": true, "cmd": cmd, "inputs": inputs, "outputs": outputs})
+                }
+                Err(e) => json!({
+                    "ok": false,
+                    "cmd": cmd,
+                    "error": format!("Audio device probe failed: {e}"),
+                    "inputs": [],
+                    "outputs": [],
+                }),
+            },
+            "LIST_SERIAL" => {
+                let ports = list_serial_ports();
+                json!({"ok": true, "cmd": cmd, "ports": ports})
+            }
+            "SET_WATERFALL_FPS" => {
+                let fps = req_u64!("fps", 60).clamp(15, 240) as u16;
+                let applied = match &self.telemetry {
+                    Some(t) => t.set_fps(fps),
+                    None => fps,
+                };
+                json!({"ok": true, "cmd": cmd, "fps": applied})
+            }
+            "PTT_TEST" => {
+                if self.engine.is_unattended() {
+                    return json!({"ok": false, "cmd": cmd, "error": "PTT_TEST is disabled in --unattended mode"});
+                }
+                if self.engine.is_tx_hold() {
+                    return json!({"ok": false, "cmd": cmd, "error": "PTT_TEST is blocked while TX Hold is enabled"});
+                }
+                if self.engine.backend().is_tx_active() {
+                    return json!({"ok": false, "cmd": cmd, "error": "Transmitter is already active"});
+                }
+                let dur_ms = req_u64!("duration_ms", 500).clamp(100, 1000) as u16;
+                let ok = self.engine.backend().test_ptt(dur_ms);
+                if ok {
+                    json!({"ok": true, "cmd": cmd, "duration_ms": dur_ms})
+                } else {
+                    json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "duration_ms": dur_ms,
+                        "error": "PTT driver did not acknowledge key-up (check CAT/CI-V baud, address, or serial port)"
+                    })
+                }
+            }
+            "SET_TX_GAIN" => {
+                let Some(gain) = req_opt_f64!("gain") else {
+                    return json!({"ok": false, "cmd": cmd, "error": "SET_TX_GAIN requires 'gain'"});
+                };
+                let applied = self.engine.set_tx_gain(gain);
+                self.broadcast_status(None);
+                let rounded = (applied * 1000.0).round() / 1000.0;
+                json!({"ok": true, "cmd": cmd, "gain": rounded})
+            }
+            "CALIBRATE_TX" => {
+                if self.engine.is_unattended() {
+                    return json!({"ok": false, "cmd": cmd, "error": "CALIBRATE_TX is disabled in --unattended mode"});
+                }
+                let mode = req
+                    .get("mode")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("burst_g4")
+                    .to_ascii_lowercase();
+                if mode == "stop" {
+                    *self.cal_owner_id.lock().unwrap() = None;
+                    self.engine.stop_calibrate_tx();
+                    self.broadcast_status(None);
+                    return json!({"ok": true, "cmd": cmd, "mode": "stop"});
+                }
+                let dur = req_opt_f64!("duration_sec");
+                let gain = req_opt_f64!("gain");
+                match self.engine.start_calibrate_tx(&mode, dur, gain) {
+                    Ok(info) => {
+                        *self.cal_owner_id.lock().unwrap() = Some(client_id);
+                        let mut obj = info.as_object().cloned().unwrap_or_default();
+                        obj.insert("ok".into(), json!(true));
+                        obj.insert("cmd".into(), json!(cmd));
+                        JsonValue::Object(obj)
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "SHUTDOWN" => {
+                if let Some(ref cb) = self.on_shutdown {
+                    let cb_c = Arc::clone(cb);
+                    let _ = thread::spawn(move || cb_c("shutdown command"));
+                }
+                json!({"ok": true, "cmd": cmd})
+            }
+            _ => json!({"ok": false, "error": format!("Unknown cmd: {cmd}")}),
+        }
+    }
+}
+
+/// Strict boolean request field: `Ok(None)` if missing or null, `Ok(Some(_))` for `true`/`false` or `0`/`1`,
+/// otherwise an error message naming the field.
+pub fn parse_opt_bool(req: &JsonValue, key: &str) -> Result<Option<bool>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(JsonValue::Number(n)) if n.as_u64() == Some(0) => Ok(Some(false)),
+        Some(JsonValue::Number(n)) if n.as_u64() == Some(1) => Ok(Some(true)),
+        Some(other) => Err(format!("'{key}' must be a boolean (true/false), got {other}")),
+    }
+}
+
+/// Strict unsigned integer request field: `Ok(None)` if missing or null, `Ok(Some(_))` for a non-negative JSON
+/// integer, otherwise an error message naming the field.
+pub fn parse_opt_u64(req: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(n)) => match n.as_u64() {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!("'{key}' must be a non-negative integer, got {n}")),
+        },
+        Some(other) => Err(format!(
+            "'{key}' must be a non-negative integer, got {other}"
+        )),
+    }
+}
+
+/// Strict `u16` request field (`0..=65535`).
+pub fn parse_opt_u16(req: &JsonValue, key: &str) -> Result<Option<u16>, String> {
+    match parse_opt_u64(req, key)? {
+        None => Ok(None),
+        Some(v) => u16::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("'{key}' out of range (0..=65535), got {v}")),
+    }
+}
+
+/// Strict `u8` request field (`0..=255`).
+pub fn parse_opt_u8(req: &JsonValue, key: &str) -> Result<Option<u8>, String> {
+    match parse_opt_u64(req, key)? {
+        None => Ok(None),
+        Some(v) => u8::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("'{key}' out of range (0..=255), got {v}")),
+    }
+}
+
+/// Strict finite floating-point request field: `Ok(None)` if missing or null, `Ok(Some(_))` for any finite JSON
+/// number, otherwise an error message naming the field.
+pub fn parse_opt_f64(req: &JsonValue, key: &str) -> Result<Option<f64>, String> {
+    match req.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(format!("'{key}' must be a finite number, got {n}")),
+        },
+        Some(other) => Err(format!("'{key}' must be a number, got {other}")),
+    }
+}
+
+/// Longest accepted API command line. Clients send a whole file as one base64 `STREAM_DATA` line, so this must
+/// cover a 16 MiB file (`MAX_FILE_SIZE_BYTES`, ~22.4 MB as base64 + JSON); shared with Python `MAX_API_LINE_BYTES`.
+pub const MAX_API_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+pub struct L2ApiServer {
+    inner: Arc<ApiInner>,
+    bound_port: u16,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    poll_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl L2ApiServer {
+    pub fn start(
+        engine: Arc<OpenHFLinkEngine>,
+        host: &str,
+        port: u16,
+        rx_dir: Option<PathBuf>,
+        telemetry: Option<Arc<OhftTelemetryServer>>,
+        on_shutdown: Option<ShutdownCb>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((host, port))?;
+        let bound_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        let file_receiver = rx_dir.and_then(|d| match AutoFileReceiver::new(d) {
+            Ok(fr) => Some(Mutex::new(fr)),
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to initialize auto-receive inbox: {e}");
+                None
+            }
+        });
+        let inner = Arc::new(ApiInner {
+            engine: Arc::clone(&engine),
+            telemetry,
+            on_shutdown,
+            file_receiver,
+            running: AtomicBool::new(true),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now() - Duration::from_secs(10))),
+            busy_watch: Mutex::new((None, Instant::now())),
+        });
+
+        // Chain engine callbacks into API broadcasts
+        {
+            let i_stream = Arc::clone(&inner);
+            let i_dgram = Arc::clone(&inner);
+            let i_ack = Arc::clone(&inner);
+            let i_bcn = Arc::clone(&inner);
+            let i_spot = Arc::clone(&inner);
+            let i_state = Arc::clone(&inner);
+            let i_status = Arc::clone(&inner);
+            let i_resume = Arc::clone(&inner);
+
+            engine.update_callbacks(|cbs| {
+                let prev_stream = cbs.on_stream_data.take();
+                cbs.on_stream_data = Some(Arc::new(move |stream_id, offset, data, fin| {
+                    i_stream.broadcast(&json!({
+                        "event": "STREAM_DATA",
+                        "stream_id": stream_id,
+                        "offset": offset,
+                        "data_b64": B64.encode(&data),
+                        "fin": fin,
+                    }));
+                    if stream_id == FILE_STREAM_ID {
+                        if let Some(ref fr_m) = i_stream.file_receiver {
+                            let peer = i_stream.engine.peer_callsign();
+                            let snr = i_stream.engine.last_rx_snr_db();
+                            let (events, _completed) = fr_m.lock().unwrap().feed_chunk(
+                                offset as usize,
+                                &data,
+                                fin,
+                                snr.map(|v| v as f32),
+                                peer.as_deref(),
+                            );
+                            i_stream.emit_file_rx_events(events);
+                        }
+                    }
+                    if let Some(ref p) = prev_stream {
+                        p(stream_id, offset, data, fin);
+                    }
+                }));
+
+                let prev_dgram = cbs.on_dgram_rx_meta.take();
+                cbs.on_dgram_rx_meta = Some(Arc::new(move |meta| {
+                    i_dgram.broadcast(&json!({
+                        "event": "DGRAM_RX",
+                        "src": meta.src,
+                        "dst": meta.dst,
+                        "addressed_to_us": meta.addressed_to_us,
+                        "broadcast": meta.broadcast,
+                        "stream_id": meta.stream_id,
+                        "seq": meta.seq,
+                        "gear": meta.gear.as_str(),
+                        "rv": meta.rv,
+                        "harq_combined": meta.harq_combined,
+                        "ack_req": meta.ack_req,
+                        "snr_db": meta.snr_db,
+                        "evm_db": meta.evm_db,
+                        "cfo_hz": meta.cfo_hz,
+                        "carrier_hz": meta.carrier_hz,
+                        "rf_freq_hz": meta.rf_freq_hz,
+                        "delay_spread_ms": meta.delay_spread_ms,
+                        "coherence": meta.coherence,
+                        "ts_utc": meta.ts_utc,
+                        "data_b64": B64.encode(&meta.payload),
+                    }));
+                    if let Some(ref p) = prev_dgram {
+                        p(meta);
+                    }
+                }));
+
+                let prev_ack = cbs.on_dgram_ack.take();
+                cbs.on_dgram_ack = Some(Arc::new(move |ack| {
+                    // Emit only `ack_seq` (matching Python's api_server.py): `ServerEvent::DgramAck`
+                    // maps `#[serde(alias = "ack_seq")] seq`, so including both keys fails serde
+                    // deserialization with `duplicate field 'seq'`.
+                    i_ack.broadcast(&json!({
+                        "event": "DGRAM_ACK",
+                        "src": ack.src,
+                        "ack_seq": ack.ack_seq,
+                        "ok": ack.ok,
+                        "snr_db": ack.snr_db,
+                        "evm_db": ack.evm_db,
+                        "rec_gear": ack.rec_gear,
+                    }));
+                    if let Some(ref p) = prev_ack {
+                        p(ack);
+                    }
+                }));
+
+                let prev_bcn = cbs.on_beacon_rx.take();
+                cbs.on_beacon_rx = Some(Arc::new(move |bcn| {
+                    // `bcn.spot` already carries `tx_grid` and `tx_pwr_dbm` (matching Python's
+                    // api_server.py). Do NOT also insert `grid`/`pwr_dbm`: `ServerEvent::BeaconRx`
+                    // uses `#[serde(alias = "tx_grid")]` / `#[serde(alias = "tx_pwr_dbm")]`, and
+                    // serde rejects objects containing both a field name and its alias.
+                    let mut obj = bcn.spot.as_object().cloned().unwrap_or_default();
+                    obj.insert("event".into(), json!("BEACON_RX"));
+                    obj.insert("beacon_seq".into(), json!(bcn.beacon_seq));
+                    obj.insert("caps_names".into(), json!(bcn.caps_names));
+                    i_bcn.broadcast(&JsonValue::Object(obj));
+                    if let Some(ref p) = prev_bcn {
+                        p(bcn);
+                    }
+                }));
+
+                let prev_spot = cbs.on_spot_rx.take();
+                cbs.on_spot_rx = Some(Arc::new(move |spot| {
+                    let mut obj = spot.as_object().cloned().unwrap_or_default();
+                    obj.insert("event".into(), json!("SPOT_RX"));
+                    i_spot.broadcast(&JsonValue::Object(obj));
+                    if let Some(ref p) = prev_spot {
+                        p(spot);
+                    }
+                }));
+
+                let prev_state = cbs.on_state_change.take();
+                cbs.on_state_change = Some(Arc::new(move |state, peer| {
+                    i_state.broadcast(&json!({
+                        "event": "STATE",
+                        "state": state,
+                        "peer": peer,
+                    }));
+                    if state == "CONNECTED" {
+                        if let Some(ref fr_m) = i_state.file_receiver {
+                            let fr = fr_m.lock().unwrap();
+                            if fr.can_resume_from(peer) {
+                                let partial = fr.partial_bytes();
+                                drop(fr);
+                                i_state
+                                    .engine
+                                    .request_stream_resume(FILE_STREAM_ID, partial as u64);
+                            }
+                        }
+                    }
+                    if let Some(ref p) = prev_state {
+                        p(state, peer);
+                    }
+                }));
+
+                let prev_status = cbs.on_status_update.take();
+                cbs.on_status_update = Some(Arc::new(move |status| {
+                    i_status.broadcast_status(Some(status.clone()));
+                    if let Some(ref p) = prev_status {
+                        p(status);
+                    }
+                }));
+
+                let prev_resume = cbs.on_stream_resume_req.take();
+                cbs.on_stream_resume_req = Some(Arc::new(move |stream_id, rx_offset| {
+                    i_resume.broadcast(&json!({
+                        "event": "STREAM_RESUME_REQ",
+                        "stream_id": stream_id,
+                        "rx_offset": rx_offset,
+                    }));
+                    if let Some(ref p) = prev_resume {
+                        p(stream_id, rx_offset);
+                    }
+                }));
+            });
+        }
+
+        let inner_acc = Arc::clone(&inner);
+        let accept_thread = thread::Builder::new()
+            .name("ohf-api-accept".into())
+            .spawn(move || Self::accept_loop(listener, inner_acc))?;
+
+        let inner_poll = Arc::clone(&inner);
+        let poll_thread = thread::Builder::new()
+            .name("ohf-api-status".into())
+            .spawn(move || Self::status_poll_loop(inner_poll))?;
+
+        Ok(Self {
+            inner,
+            bound_port,
+            accept_thread: Mutex::new(Some(accept_thread)),
+            poll_thread: Mutex::new(Some(poll_thread)),
+        })
+    }
+
+    pub fn bound_port(&self) -> u16 {
+        self.bound_port
+    }
+
+    fn accept_loop(listener: TcpListener, inner: Arc<ApiInner>) {
+        while inner.running.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let cid = inner.next_client_id.fetch_add(1, Ordering::Relaxed);
+                    // Push initial LINK_STATUS snapshot on connect
+                    let snap = ApiInner::status_to_event(&inner.engine.get_status());
+                    if let Ok(mut line) = serde_json::to_string(&snap) {
+                        line.push('\n');
+                        let _ = stream.write_all(line.as_bytes());
+                    }
+                    if let Ok(writer) = stream.try_clone() {
+                        inner
+                            .clients
+                            .lock()
+                            .unwrap()
+                            .push(ClientEntry { id: cid, writer });
+                    }
+                    let inner_c = Arc::clone(&inner);
+                    let _ = thread::Builder::new()
+                        .name("ohf-api-client".into())
+                        .spawn(move || Self::client_loop(stream, cid, inner_c));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn client_loop(mut stream: TcpStream, client_id: u64, inner: Arc<ApiInner>) {
+        let mut buf: Vec<u8> = Vec::new();
+        // Bytes of `buf` already searched for '\n': only new data is scanned, so a long STREAM_DATA line (a whole
+        // file as base64) costs O(n), not O(n^2) rescans per read.
+        let mut scanned = 0usize;
+        let mut tmp = vec![0u8; 64 * 1024];
+        'conn: while inner.running.load(Ordering::Relaxed) {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    while let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
+                        let idx = scanned + rel;
+                        let line = String::from_utf8_lossy(&buf[..idx]).trim().to_owned();
+                        buf.drain(..=idx);
+                        scanned = 0;
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let resp = inner.handle_cmd(&line, client_id);
+                        if let Ok(mut raw) = serde_json::to_string(&resp) {
+                            raw.push('\n');
+                            if stream.write_all(raw.as_bytes()).is_err() {
+                                break 'conn;
+                            }
+                        }
+                    }
+                    scanned = buf.len();
+                    if buf.len() > MAX_API_LINE_BYTES {
+                        // No newline within the cap: refuse rather than buffer without bound, then hang up
+                        // (the stream cannot be resynchronised mid-line).
+                        let err = json!({
+                            "ok": false,
+                            "error": format!("Command line exceeds {MAX_API_LINE_BYTES}-byte limit; closing connection"),
+                        });
+                        let _ = stream.write_all(format!("{err}\n").as_bytes());
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let stop_cal = {
+            let mut clients = inner.clients.lock().unwrap();
+            clients.retain(|c| c.id != client_id);
+            let mut cal_owner = inner.cal_owner_id.lock().unwrap();
+            if *cal_owner == Some(client_id) || clients.is_empty() {
+                if *cal_owner == Some(client_id) {
+                    *cal_owner = None;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if stop_cal && inner.engine.is_calibrating_tx() {
+            inner.engine.stop_calibrate_tx();
+        }
+    }
+
+    fn status_poll_loop(inner: Arc<ApiInner>) {
+        let mut last_poll = Instant::now() - Duration::from_secs(2);
+        let mut last_busy = Instant::now() - Duration::from_secs(1);
+        while inner.running.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            if !inner.running.load(Ordering::Relaxed) {
+                break;
+            }
+            if last_busy.elapsed() >= Duration::from_millis(500) {
+                last_busy = Instant::now();
+                inner.watch_busy();
+            }
+            if last_poll.elapsed() < Duration::from_secs(1) {
+                continue;
+            }
+            if inner.clients.lock().unwrap().is_empty() {
+                continue;
+            }
+            last_poll = Instant::now();
+            let st = inner.engine.get_status();
+            let key = ApiInner::status_change_fingerprint(&st);
+            let should_send = {
+                let cache = inner.status_cache.lock().unwrap();
+                cache.0.as_deref() != Some(key.as_str())
+                    || cache.1.elapsed() >= Duration::from_secs(2)
+            };
+            if should_send {
+                inner.broadcast_status(Some(st));
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.inner.running.store(false, Ordering::SeqCst);
+        self.inner.clients.lock().unwrap().clear();
+        if let Some(h) = self.accept_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.poll_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for L2ApiServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_l2::{EngineConfig, SimChannelHub};
+
+    fn make_test_api(unattended: bool) -> (ApiInner, Arc<OpenHFLinkEngine>) {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("N0UNIT");
+        let mut cfg = EngineConfig::new("N0UNIT");
+        cfg.unattended = unattended;
+        let engine = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
+        let api = ApiInner {
+            engine: Arc::clone(&engine),
+            telemetry: None,
+            on_shutdown: None,
+            file_receiver: None,
+            running: AtomicBool::new(false),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now())),
+            busy_watch: Mutex::new((None, Instant::now())),
+        };
+        (api, engine)
+    }
+
+    #[test]
+    fn parse_opt_bool_accepts_bool_and_01_and_rejects_other() {
+        assert_eq!(parse_opt_bool(&json!({}), "enabled"), Ok(None));
+        assert_eq!(parse_opt_bool(&json!({"enabled": null}), "enabled"), Ok(None));
+        assert_eq!(parse_opt_bool(&json!({"enabled": true}), "enabled"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": false}), "enabled"), Ok(Some(false)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": 1}), "enabled"), Ok(Some(true)));
+        assert_eq!(parse_opt_bool(&json!({"enabled": 0}), "enabled"), Ok(Some(false)));
+        for bad in [json!("false"), json!("true"), json!(2), json!(-1), json!(0.0), json!([]), json!({})] {
+            let err = parse_opt_bool(&json!({"enabled": bad}), "enabled").unwrap_err();
+            assert!(err.contains("'enabled'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_opt_numeric_helpers_enforce_types_and_ranges() {
+        // u64
+        assert_eq!(parse_opt_u64(&json!({}), "n"), Ok(None));
+        assert_eq!(parse_opt_u64(&json!({"n": null}), "n"), Ok(None));
+        assert_eq!(parse_opt_u64(&json!({"n": 0}), "n"), Ok(Some(0)));
+        assert_eq!(parse_opt_u64(&json!({"n": 123_456}), "n"), Ok(Some(123_456)));
+        for bad in [json!(-1), json!(1.5), json!(1.0), json!("5"), json!(true), json!([]), json!({})] {
+            assert!(parse_opt_u64(&json!({"n": bad}), "n").is_err(), "u64 should reject {bad}");
+        }
+
+        // u16
+        assert_eq!(parse_opt_u16(&json!({"seq": 65535}), "seq"), Ok(Some(65535)));
+        let err = parse_opt_u16(&json!({"seq": 65536}), "seq").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+
+        // u8
+        assert_eq!(parse_opt_u8(&json!({"id": 255}), "id"), Ok(Some(255)));
+        let err = parse_opt_u8(&json!({"id": 256}), "id").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+
+        // f64
+        assert_eq!(parse_opt_f64(&json!({}), "x"), Ok(None));
+        assert_eq!(parse_opt_f64(&json!({"x": null}), "x"), Ok(None));
+        assert_eq!(parse_opt_f64(&json!({"x": -3.5}), "x"), Ok(Some(-3.5)));
+        assert_eq!(parse_opt_f64(&json!({"x": 42}), "x"), Ok(Some(42.0)));
+        for bad in [json!("1.5"), json!(true), json!(false), json!([]), json!({})] {
+            assert!(parse_opt_f64(&json!({"x": bad}), "x").is_err(), "f64 should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn handle_cmd_rejects_non_numeric_fields_and_preserves_state() {
+        let (api, engine) = make_test_api(false);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        // Set a valid manual dial frequency first
+        let r = call(json!({"cmd": "SET_FREQ", "freq_hz": 14_115_000.0}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(engine.get_status().dial_freq_hz, Some(14_115_000.0));
+
+        // Wrong-typed freq_hz / freq_mhz / freq must error and NOT clear dial_freq_hz
+        for bad_req in [
+            json!({"cmd": "SET_FREQ", "freq_hz": "bad"}),
+            json!({"cmd": "SET_FREQ", "freq_hz": true}),
+            json!({"cmd": "SET_FREQ", "freq_mhz": "14.115"}),
+            json!({"cmd": "SET_FREQ", "freq": []}),
+            json!({"cmd": "QSY", "freq_hz": "14115000"}),
+        ] {
+            let r = call(bad_req.clone());
+            assert_eq!(r["ok"], json!(false), "must reject {bad_req}: {r}");
+            assert_eq!(
+                engine.get_status().dial_freq_hz,
+                Some(14_115_000.0),
+                "bad SET_FREQ must preserve existing dial freq"
+            );
+        }
+
+        // Numeric `freq` (matching Python `parse_freq_input_hz(str(raw_txt))`) still works
+        let r = call(json!({"cmd": "SET_FREQ", "freq": 7_088_000}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(engine.get_status().dial_freq_hz, Some(7_088_000.0));
+
+        // Explicit clear (no freq fields) still clears manual dial frequency
+        let r = call(json!({"cmd": "SET_FREQ"}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["source"], json!("cleared"), "{r}");
+
+        // Reject wrong types and out-of-range ints across all numeric commands
+        let bad_cmds = [
+            (json!({"cmd": "CONNECT", "peer": "W1AW", "carrier_hz": "1500"}), "'carrier_hz'"),
+            (json!({"cmd": "STREAM_OPEN", "stream_id": "1"}), "'stream_id'"),
+            (json!({"cmd": "STREAM_OPEN", "stream_id": 300}), "'stream_id'"),
+            (json!({"cmd": "STREAM_OPEN", "resume_offset": -5}), "'resume_offset'"),
+            (json!({"cmd": "STREAM_DATA", "data_b64": "QQ==", "stream_id": true}), "'stream_id'"),
+            (json!({"cmd": "STREAM_RESUME", "stream_id": 999}), "'stream_id'"),
+            (json!({"cmd": "STREAM_RESUME", "rx_offset": "0"}), "'rx_offset'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "seq": 70_000}), "'seq'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "rv": 256}), "'rv'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "backoff_ms": "10"}), "'backoff_ms'"),
+            (json!({"cmd": "TX_CANCEL", "seq": "12"}), "'seq'"),
+            (json!({"cmd": "SET_BUSY_SETTINGS", "extra_offset_db": "2.0"}), "'extra_offset_db'"),
+            (json!({"cmd": "SET_BUSY_SETTINGS", "sensitivity": 123}), "'sensitivity'"),
+            (json!({"cmd": "SET_TX_EXPIRE", "tx_expire_sec": "30"}), "'tx_expire_sec'"),
+            (json!({"cmd": "GET_HEARD", "max_age_sec": "60"}), "'max_age_sec'"),
+            (json!({"cmd": "BEACON_TX", "pwr_dbm": 300}), "'pwr_dbm'"),
+            (json!({"cmd": "BEACON_TX", "caps": "1"}), "'caps'"),
+            (json!({"cmd": "BEACON_CONFIG", "interval_sec": "300"}), "'interval_sec'"),
+            (json!({"cmd": "SET_WATERFALL_FPS", "fps": "60"}), "'fps'"),
+            (json!({"cmd": "SET_WATERFALL_FPS", "fps": -10}), "'fps'"),
+            (json!({"cmd": "PTT_TEST", "duration_ms": "500"}), "'duration_ms'"),
+            (json!({"cmd": "SET_TX_GAIN", "gain": "0.5"}), "'gain'"),
+            (json!({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "duration_sec": "5"}), "'duration_sec'"),
+            (json!({"cmd": "CALIBRATE_TX", "mode": "burst_g4", "gain": true}), "'gain'"),
+        ];
+        for (req, expected_field) in bad_cmds {
+            let r = call(req.clone());
+            assert_eq!(r["ok"], json!(false), "expected error for {req}: {r}");
+            assert!(
+                r["error"].as_str().unwrap_or("").contains(expected_field),
+                "expected {expected_field} in error for {req}: {r}"
+            );
+        }
+
+        // Valid clamping still works for SET_WATERFALL_FPS and SET_TX_GAIN
+        let r = call(json!({"cmd": "SET_WATERFALL_FPS", "fps": 5}));
+        assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(15)));
+        let r = call(json!({"cmd": "SET_WATERFALL_FPS", "fps": 500}));
+        assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(240)));
+        let r = call(json!({"cmd": "SET_TX_GAIN", "gain": 0.42}));
+        assert_eq!((r["ok"].clone(), r["gain"].clone()), (json!(true), json!(0.42)));
+    }
+
+    #[test]
+    fn beacon_rx_and_dgram_ack_broadcasts_deserialize_into_server_event() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("NT7S-1");
+        let engine = Arc::new(
+            OpenHFLinkEngine::new(
+                ohf_l2::EngineConfig::new("NT7S-1"),
+                backend,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let srv = L2ApiServer::start(Arc::clone(&engine), "127.0.0.1", 0, None, None, None).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", srv.bound_port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        // Consume initial LINK_STATUS pushed on connect.
+        let mut init_line = String::new();
+        reader.read_line(&mut init_line).unwrap();
+        let init_ev: ohf_proto::ServerEvent = serde_json::from_str(init_line.trim()).unwrap();
+        assert!(matches!(init_ev, ohf_proto::ServerEvent::LinkStatus(_)));
+
+        // Fire the exact on_beacon_rx and on_dgram_ack callbacks wired by L2ApiServer::start.
+        let (bcn_cb, ack_cb) = {
+            let mut b = None;
+            let mut a = None;
+            engine.update_callbacks(|cbs| {
+                b = cbs.on_beacon_rx.clone();
+                a = cbs.on_dgram_ack.clone();
+            });
+            (b.expect("on_beacon_rx"), a.expect("on_dgram_ack"))
+        };
+        bcn_cb(ohf_l2::BeaconRxInfo {
+            spot: json!({
+                "src": "NT7S-2",
+                "dst": "BEACON",
+                "ftype": "BEACON",
+                "gear": "G0",
+                "mode": "OHF500",
+                "carrier_hz": 600.0,
+                "snr_db": 23.7,
+                "evm_db": -14.1,
+                "tx_grid": "CN85kb",
+                "tx_pwr_dbm": 40,
+                "caps": 64,
+            }),
+            beacon_seq: 3,
+            caps_names: vec!["WIDE".to_owned()],
+        });
+        ack_cb(ohf_l2::DgramAckInfo {
+            src: "NT7S-2".to_owned(),
+            ack_seq: 55,
+            ok: true,
+            snr_db: Some(21.5),
+            evm_db: Some(-18.5),
+            rec_gear: Some("G4".to_owned()),
+        });
+
+        let mut bcn_line = String::new();
+        reader.read_line(&mut bcn_line).unwrap();
+        let ev_bcn: ohf_proto::ServerEvent =
+            serde_json::from_str(bcn_line.trim()).expect("BEACON_RX must parse into ServerEvent");
+        match ev_bcn {
+            ohf_proto::ServerEvent::BeaconRx {
+                src,
+                grid,
+                pwr_dbm,
+                caps,
+                caps_names,
+                beacon_seq,
+                gear,
+                ..
+            } => {
+                assert_eq!(src, "NT7S-2");
+                assert_eq!(grid, "CN85kb");
+                assert_eq!(pwr_dbm, Some(40));
+                assert_eq!(caps, 64);
+                assert_eq!(caps_names, vec!["WIDE"]);
+                assert_eq!(beacon_seq, 3);
+                assert_eq!(gear, "G0");
+            }
+            other => panic!("expected BeaconRx, got {other:?}"),
+        }
+
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ev_ack: ohf_proto::ServerEvent =
+            serde_json::from_str(ack_line.trim()).expect("DGRAM_ACK must parse into ServerEvent");
+        match ev_ack {
+            ohf_proto::ServerEvent::DgramAck { src, seq, rec_gear, .. } => {
+                assert_eq!(src, "NT7S-2");
+                assert_eq!(seq, 55);
+                assert_eq!(rec_gear.as_deref(), Some("G4"));
+            }
+            other => panic!("expected DgramAck, got {other:?}"),
+        }
+
+        srv.stop();
+    }
+}

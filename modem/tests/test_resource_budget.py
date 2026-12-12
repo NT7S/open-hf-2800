@@ -360,7 +360,7 @@ def check_daemon_resource_budget(
         try:
             with socket.create_connection(("127.0.0.1", tel_port), timeout=5.0) as s:
                 s.settimeout(0.5)
-                hello = _pack_ohft(MSG_CLIENT_HELLO, 1, struct.pack("<HI", 60, SUB_ALL))
+                hello = _pack_ohft(MSG_CLIENT_HELLO, 1, struct.pack("<HH", 60, SUB_ALL))
                 s.sendall(hello)
                 while not stop_ev.is_set():
                     try:

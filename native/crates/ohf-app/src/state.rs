@@ -955,8 +955,24 @@ impl AppState {
     }
 }
 
+/// Refuse files over `MAX_FILE_SIZE_BYTES`: receivers reject a header declaring more, so sending one would
+/// only stall the transfer.
+pub fn check_file_size_limit(size: u64) -> Result<(), std::io::Error> {
+    if size > ohf_proto::MAX_FILE_SIZE_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "file is {size} bytes, over the {} MiB file transfer limit",
+                ohf_proto::MAX_FILE_SIZE_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Wire-compatible Profile 1 file stream payload packer (`[4B len][CBOR {name,size,sha256}][raw]`).
 pub fn pack_file_bytes_payload(name: &str, raw: &[u8]) -> Result<(Vec<u8>, String, u64), std::io::Error> {
+    check_file_size_limit(raw.len() as u64)?;
     #[derive(Serialize)]
     struct FileMeta<'a> {
         name: &'a str,
@@ -986,6 +1002,7 @@ pub fn pack_file_bytes_payload(name: &str, raw: &[u8]) -> Result<(Vec<u8>, Strin
 }
 
 pub fn pack_file_stream_payload(path: &Path) -> Result<(Vec<u8>, String, String, u64), std::io::Error> {
+    check_file_size_limit(fs::metadata(path)?.len())?;
     let raw = fs::read(path)?;
     let name = path
         .file_name()
@@ -1630,6 +1647,14 @@ impl AppController {
     }
 
     pub fn send_file(&self, path: &Path) {
+        // Check the size before reading a possibly huge file; a missing file falls through to `fs::read`.
+        let size_check = fs::metadata(path).map(|m| check_file_size_limit(m.len()));
+        if let Ok(Err(e)) = size_check {
+            let mut st = self.state.lock().unwrap();
+            st.last_notice = Some(format!("Cannot send file: {e}"));
+            (self.wake_ui)();
+            return;
+        }
         match fs::read(path) {
             Ok(raw) => {
                 let name = path
@@ -2677,6 +2702,64 @@ impl Default for TelemetryWakePacer {
     }
 }
 
+/// fix11: serializes live Setup saves + daemon commands, newest edit wins (rapid edits can't land out of order).
+static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
+/// a worker thread, never with the state mutex held).
+fn persist_settings_fields(
+    profile: Option<&str>,
+    fallback: &ClientConfig,
+    edit: &dyn Fn(&mut ClientConfig),
+) -> Result<PathBuf, std::io::Error> {
+    let path = ClientConfig::config_path_for(profile);
+    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
+    edit(&mut to_save);
+    to_save.save_profile(profile)
+}
+
+/// Extract a 4- or 6-character Maidenhead grid locator (e.g. `CN85` or `CN85kb`) from a QSO/CQ
+/// datagram payload so `Heard Stations` displays grids even before a micro-beacon arrives.
+fn extract_maidenhead_grid(text: &str) -> Option<String> {
+    for raw in text.split_whitespace().rev() {
+        let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok.len() != 4 && tok.len() != 6 {
+            continue;
+        }
+        let b = tok.as_bytes();
+        let f0 = b[0].to_ascii_uppercase();
+        let f1 = b[1].to_ascii_uppercase();
+        if !(b'A'..=b'R').contains(&f0) || !(b'A'..=b'R').contains(&f1) {
+            continue;
+        }
+        if !b[2].is_ascii_digit() || !b[3].is_ascii_digit() {
+            continue;
+        }
+        // Explicitly exclude common QSO shorthand that happens to match `[A-R]{2}[0-9]{2}`.
+        if tok.eq_ignore_ascii_case("RR73") {
+            continue;
+        }
+        if tok.len() == 6 {
+            let s4 = b[4].to_ascii_lowercase();
+            let s5 = b[5].to_ascii_lowercase();
+            if !(b'a'..=b'x').contains(&s4) || !(b'a'..=b'x').contains(&s5) {
+                continue;
+            }
+            return Some(format!(
+                "{}{}{}{}{}{}",
+                f0 as char, f1 as char, b[2] as char, b[3] as char, s4 as char, s5 as char
+            ));
+        }
+        return Some(format!(
+            "{}{}{}{}",
+            f0 as char, f1 as char, b[2] as char, b[3] as char
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod wake_pacer_tests {
     use super::*;
@@ -2713,6 +2796,8 @@ mod wake_pacer_tests {
         assert_eq!(extract_maidenhead_grid("HELLO WORLD"), None);
 
         let mut st = AppState::new(ClientConfig::default(), None);
+        // Narrow G0 beacon with WIDE station capability populates 6-char grid and clearly distinguishes
+        // the beacon's own 500 Hz mode from the station's `caps: WIDE` flag.
         st.apply_event(ServerEvent::BeaconRx {
             src: "NT7S-2".into(),
             grid: "CN85kb".into(),
@@ -2728,11 +2813,31 @@ mod wake_pacer_tests {
             delay_spread_ms: Some(0.0),
             coherence: Some(1.0),
         });
+        let h = st.heard.get("NT7S-2").expect("heard entry from beacon");
+        assert_eq!(h.grid, "CN85kb");
+        let bcn_item = st.qso_feed.back().expect("beacon feed item");
+        assert_eq!(bcn_item.text, "Beacon (500 Hz) CN85kb 40 dBm · caps: WIDE");
+
+        // Subsequent 4-char QSO datagram from same square must not downgrade the 6-char grid.
+        st.apply_event(ServerEvent::DgramRx {
+            src: "NT7S-2".into(),
+            dst: "CQ".into(),
+            addressed_to_us: false,
+            stream_id: StreamId::Qso as u8,
+            seq: 100,
+            gear: "N2".into(),
+            snr_db: Some(25.0),
+            evm_db: Some(-14.5),
+            cfo_hz: Some(-10.6),
+            carrier_hz: Some(600.0),
+            rf_freq_hz: Some(14_115_000.0),
+            delay_spread_ms: Some(0.0),
+            coherence: Some(1.0),
+            data_b64: B64.encode(b"CQ POTA DE NT7S-2 CN85"),
+        });
         assert_eq!(st.heard.get("NT7S-2").unwrap().grid, "CN85kb");
-        assert_eq!(
-            st.qso_feed.back().unwrap().text,
-            "Beacon (500 Hz) CN85kb 40 dBm · caps: WIDE"
-        );
+
+        // A station heard ONLY via QSO datagram still gets its 4-char grid populated.
         st.apply_event(ServerEvent::DgramRx {
             src: "W7AW-1".into(),
             dst: "CQ".into(),
@@ -2751,62 +2856,4 @@ mod wake_pacer_tests {
         });
         assert_eq!(st.heard.get("W7AW-1").unwrap().grid, "CN87");
     }
-}
-
-/// Extract a 4- or 6-character Maidenhead grid locator (e.g. `CN85` or `CN85kb`) from a QSO/CQ
-/// datagram payload so `Heard Stations` displays grids even before a micro-beacon arrives.
-fn extract_maidenhead_grid(text: &str) -> Option<String> {
-    for raw in text.split_whitespace().rev() {
-        let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if tok.len() != 4 && tok.len() != 6 {
-            continue;
-        }
-        let b = tok.as_bytes();
-        let f0 = b[0].to_ascii_uppercase();
-        let f1 = b[1].to_ascii_uppercase();
-        if !(b'A'..=b'R').contains(&f0) || !(b'A'..=b'R').contains(&f1) {
-            continue;
-        }
-        if !b[2].is_ascii_digit() || !b[3].is_ascii_digit() {
-            continue;
-        }
-        if tok.eq_ignore_ascii_case("RR73") {
-            continue;
-        }
-        if tok.len() == 6 {
-            let s4 = b[4].to_ascii_lowercase();
-            let s5 = b[5].to_ascii_lowercase();
-            if !(b'a'..=b'x').contains(&s4) || !(b'a'..=b'x').contains(&s5) {
-                continue;
-            }
-            return Some(format!(
-                "{}{}{}{}{}{}",
-                f0 as char, f1 as char, b[2] as char, b[3] as char, s4 as char, s5 as char
-            ));
-        }
-        return Some(format!(
-            "{}{}{}{}",
-            f0 as char, f1 as char, b[2] as char, b[3] as char
-        ));
-    }
-    None
-}
-
-
-/// fix11: serializes live Setup saves + daemon commands, newest edit wins (rapid edits can't land out of order).
-static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
-static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
-static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
-/// a worker thread, never with the state mutex held).
-fn persist_settings_fields(
-    profile: Option<&str>,
-    fallback: &ClientConfig,
-    edit: &dyn Fn(&mut ClientConfig),
-) -> Result<PathBuf, std::io::Error> {
-    let path = ClientConfig::config_path_for(profile);
-    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
-    edit(&mut to_save);
-    to_save.save_profile(profile)
 }

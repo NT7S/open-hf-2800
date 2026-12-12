@@ -100,6 +100,22 @@ mod tests {
     }
 
     #[test]
+    fn file_packer_refuses_files_over_transfer_limit() {
+        let limit = ohf_proto::MAX_FILE_SIZE_BYTES as u64;
+        assert!(state::check_file_size_limit(limit).is_ok());
+        let err = state::check_file_size_limit(limit + 1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("16 MiB"), "{err}");
+
+        // Sparse file reporting MAX + 1 bytes: refused before being read
+        let tmp = std::env::temp_dir().join(format!("ohf_app_big_{}.bin", std::process::id()));
+        std::fs::File::create(&tmp).unwrap().set_len(limit + 1).unwrap();
+        let res = pack_file_stream_payload(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn diagnostics_bundle_packs_json_logs_and_wavs() {
         let tmp = std::env::temp_dir().join("ohf_diag_bundle_test");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -113,9 +129,11 @@ mod tests {
         .unwrap();
         std::fs::write(wav_dir.join("fail_001.wav"), b"RIFF0000WAVE").unwrap();
 
-        let mut cfg = ClientConfig::default();
-        cfg.callsign = "NT7S-1".into();
-        cfg.log_dir = log_dir.to_string_lossy().into_owned();
+        let cfg = ClientConfig {
+            callsign: "NT7S-1".into(),
+            log_dir: log_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let st = AppState::new(cfg, Some("test".into()));
         let mut dlogs = std::collections::VecDeque::new();
         dlogs.push_back("[ohf-daemon] ready".into());

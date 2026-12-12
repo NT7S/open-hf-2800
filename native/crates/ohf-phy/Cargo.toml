@@ -8,3 +8,11 @@ description = "L1 Wire v2 (0x42) physical layer for open-hf-2800 (UW-SC-FDE, QC-
 [dependencies]
 ohf-proto.workspace = true
 thiserror.workspace = true
+num-complex.workspace = true
+rustfft.workspace = true
+realfft.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
