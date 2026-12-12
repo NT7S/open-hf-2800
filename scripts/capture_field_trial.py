@@ -311,7 +311,7 @@ def build_record_command(
             str(hi_hz),
             "--filename",
             str(wav_path.with_suffix("")),
-            "--no_api",
+            "--ncomp",
         ]
         if duration_sec is not None and duration_sec > 0:
             cmd.extend(["--tlimit", str(max(5, int(math.ceil(duration_sec))))])
@@ -324,19 +324,25 @@ def send_api_json_cmd(host: str, port: int, payload: dict[str, Any], timeout_sec
     """Send one newline-delimited JSON command to a local `ohf-modemd` / `ohf-daemon` API server."""
     line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.create_connection((host, port), timeout=timeout_sec) as sock:
+        sock.settimeout(timeout_sec)
         sock.sendall(line)
         buf = bytearray()
-        while True:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
             chunk = sock.recv(4096)
             if not chunk:
                 break
             buf.extend(chunk)
-            if b"\n" in chunk:
-                break
-    raw = buf.decode("utf-8", errors="replace").splitlines()
-    if not raw:
-        raise RuntimeError(f"Empty response from API {host}:{port}")
-    return json.loads(raw[0])
+            while b"\n" in buf:
+                nl = buf.index(b"\n")
+                raw_line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                del buf[: nl + 1]
+                if not raw_line:
+                    continue
+                obj = json.loads(raw_line)
+                if "ok" in obj:
+                    return obj
+    raise RuntimeError(f"No command reply from API {host}:{port}")
 
 
 def trigger_sounding_bursts(
@@ -347,6 +353,7 @@ def trigger_sounding_bursts(
     count: int,
     interval_sec: float,
     lead_silence_sec: float = 3.0,
+    is_alive=None,
 ) -> list[dict[str, Any]]:
     """Transmit `count` unaddressed CQ sounding bursts via local `ohf-modemd` JSON API."""
     if ":" not in api_addr:
@@ -355,8 +362,16 @@ def trigger_sounding_bursts(
     port = int(port_s)
     results: list[dict[str, Any]] = []
     if lead_silence_sec > 0:
-        time.sleep(lead_silence_sec)
+        end_wait = time.monotonic() + lead_silence_sec
+        while time.monotonic() < end_wait:
+            if is_alive is not None and not is_alive():
+                print("  [tx] recorder exited before TX; aborting sounding bursts.")
+                return results
+            time.sleep(0.15)
     for idx in range(count):
+        if is_alive is not None and not is_alive():
+            print("  [tx] recorder exited; stopping remaining sounding bursts.")
+            break
         msg = (
             f"OPEN-HF-2800 CHANNEL SOUNDING BURST {idx + 1}/{count} DE {callsign.upper()} "
             f"UTC {dt.datetime.now(dt.timezone.utc).strftime('%H:%M:%SZ')} "
@@ -373,9 +388,14 @@ def trigger_sounding_bursts(
         resp = send_api_json_cmd(host, port, cmd)
         results.append(resp)
         ok = resp.get("ok", False)
-        print(f"  [tx {idx + 1}/{count}] DGRAM_TX gear={gear.upper()} -> ok={ok} ({resp.get('error', 'queued')})")
+        detail = f"seq={resp['seq']}" if ok and "seq" in resp else resp.get("error", "queued")
+        print(f"  [tx {idx + 1}/{count}] DGRAM_TX gear={gear.upper()} -> ok={ok} ({detail})")
         if idx + 1 < count and interval_sec > 0:
-            time.sleep(interval_sec)
+            end_iv = time.monotonic() + interval_sec
+            while time.monotonic() < end_iv:
+                if is_alive is not None and not is_alive():
+                    break
+                time.sleep(0.15)
     return results
 
 
@@ -392,7 +412,7 @@ def _run_recording_subprocess(cmd: list[str], duration_sec: float | None, on_sta
     old_handler = signal.signal(signal.SIGINT, _handle_sigint)
     try:
         if on_started is not None:
-            on_started()
+            on_started(proc)
         while proc.poll() is None:
             if interrupted:
                 break
@@ -543,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[2/3] Recording ({args.source}, {dur_desc}) -> {wav_path}")
         print(f"      cmd: {' '.join(cmd)}")
         if args.sound_via_api:
-            def _tx_cb():
+            def _tx_cb(proc):
                 nonlocal tx_log
                 tx_log = trigger_sounding_bursts(
                     api_addr=args.sound_via_api,
@@ -551,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                     gear=args.tx_gear,
                     count=max(1, args.tx_bursts),
                     interval_sec=max(1.0, args.tx_interval),
+                    is_alive=lambda: proc.poll() is None,
                 )
 
             _run_recording_subprocess(cmd, dur, on_started=_tx_cb)

@@ -373,3 +373,65 @@ fn single_log_grading_refuses_sender_log_and_grades_receiver_log() {
     .unwrap();
     assert!(grade_on_air_qso("idle", &idle, None, None, None, false).is_err());
 }
+
+#[test]
+fn sounder_rejects_pure_noise_wav_without_false_cir_snapshots() {
+    // 14 s of pure Gaussian noise (no open-hf-2800 bursts) must NOT produce false CIR snapshots.
+    let mut rng = Rng64::from_seed(999111);
+    let n_samples = 14 * (AUDIO_FS_HZ as usize);
+    let mut noise = Vec::with_capacity(n_samples);
+    for _ in 0..n_samples {
+        noise.push(rng.complex_normal(0.02).re.clamp(-0.95, 0.95));
+    }
+    let wav_path = std::env::temp_dir().join(format!(
+        "ohf_sounder_pure_noise_{}.wav",
+        std::process::id()
+    ));
+    write_wav_mono_16bit(&wav_path, &noise, AUDIO_FS_HZ).unwrap();
+
+    let res = extract_empirical_trace_from_wav(&wav_path, false, default_usb_carrier_hz(), 250.0);
+    let _ = std::fs::remove_file(&wav_path);
+    assert!(
+        res.is_err(),
+        "pure noise WAV must be rejected (header_ok gate), got {} snapshots",
+        res.map(|t| t.snapshots.len()).unwrap_or(0)
+    );
+}
+
+#[test]
+fn debiased_doppler_coherence_avoids_low_snr_thermal_inflation() {
+    let mut modem = HarqPhyModem::default();
+    let tx = modem
+        .encode_harq_burst(&[0x3Cu8; 220], GearId::G1, "NT7S", 7, 0, default_usb_carrier_hz(), -1.5)
+        .unwrap();
+    let mut rng = Rng64::from_seed(20261212);
+    // Target ~+3.5 dB SNR in 2500 Hz BW (signal RMS ~1.0 in baseband)
+    let sig_p = tx.baseband_iq.iter().map(|c| c.norm_sqr()).sum::<f64>()
+        / (tx.baseband_iq.len() as f64);
+    let snr_lin = 10.0_f64.powf(3.5 / 10.0);
+    let noise_var = (sig_p / snr_lin) * (BASEBAND_FS_HZ as f64 / 2500.0);
+
+    let pad = (0.2 * BASEBAND_FS_HZ as f64) as usize;
+    let mut rx_bb: Vec<_> = (0..(tx.baseband_iq.len() + 2 * pad))
+        .map(|_| rng.complex_normal(noise_var))
+        .collect();
+    for (i, &s) in tx.baseband_iq.iter().enumerate() {
+        rx_bb[pad + i] += s;
+    }
+
+    let rx = modem.decode_harq_baseband(
+        &rx_bb,
+        ohf_phy::DecodeMode::Wide,
+        250.0,
+        None,
+        1,
+        default_usb_carrier_hz(),
+    );
+    assert!(rx.header_ok && rx.payload_ok, "G1 +3.5 dB static burst should decode");
+    assert!(
+        rx.est_doppler_hz < 2.0,
+        "debiased static +3.5 dB G1 Doppler should be < 2.0 Hz (got {:.2} Hz, coh={:.3})",
+        rx.est_doppler_hz,
+        rx.doppler_coherence
+    );
+}

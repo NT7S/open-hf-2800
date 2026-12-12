@@ -137,6 +137,13 @@ pub fn extract_empirical_trace_from_wav(
             1,
             carrier_hz,
         );
+        // Require a CRC-verified L1 header before accepting a burst into the empirical trace.
+        // Without this gate, off-burst HF band noise can trigger low-threshold preamble hits and
+        // inject random tap vectors into the replayable CIR trace.
+        if !rx_res.header_ok {
+            pos += step_len;
+            continue;
+        }
         let n_pay = rx_res
             .header
             .as_ref()
@@ -145,11 +152,7 @@ pub fn extract_empirical_trace_from_wav(
         let n_total_blocks = (geom.hdr_blocks + n_pay).max(geom.hdr_blocks);
 
         // Derotate by acquired + fine CFO and sample matched-filtered symbols
-        let cfo_use = if rx_res.header_ok {
-            rx_res.total_cfo_hz
-        } else {
-            sync.cfo_hz
-        };
+        let cfo_use = rx_res.total_cfo_hz;
         let mut bb_derot = Vec::with_capacity(slice.len());
         for (i, &s) in slice.iter().enumerate() {
             let ph = -std::f64::consts::TAU * cfo_use * (i as f64) / fs_bb;
@@ -212,9 +215,77 @@ pub fn extract_empirical_trace_from_wav(
             delay_spreads.push(tau_ms);
             dopplers.push(doppler_hz_from_coherence(coh, block_dur_sec));
 
+            // Suppress inactive noise-only CIR taps (using the burst's PDP floor) so replaying a
+            // weak-SNR capture at higher SNR does not inject phantom multipath taps.
+            let n_uws = use_blocks + 1;
+            let n_taps = cir.n_taps;
+            let mut pdp = vec![0.0f64; n_taps];
+            for k in 0..n_uws {
+                let row = &cir.h_uws[k * n_taps..(k + 1) * n_taps];
+                for (p_slot, &h_val) in pdp.iter_mut().zip(row.iter()) {
+                    *p_slot += h_val.norm_sqr();
+                }
+            }
+            let inv_uws = 1.0 / (n_uws as f64);
+            let mut p_max = 0.0f64;
+            let mut argmax_t = 0usize;
+            for (t, v) in pdp.iter_mut().enumerate() {
+                *v *= inv_uws;
+                if *v > p_max {
+                    p_max = *v;
+                    argmax_t = t;
+                }
+            }
+            let tap_thresh = (0.05 * p_max).max(3.0 * cir.est_noise_var / (cir.n_obs.max(1) as f64));
+            let mut active = vec![false; n_taps];
+            let mut any_active = false;
+            for t in 0..n_taps {
+                if pdp[t] >= tap_thresh {
+                    active[t] = true;
+                    any_active = true;
+                }
+            }
+            if !any_active && n_taps > 0 {
+                active[argmax_t] = true;
+            }
+
+            // Mask inactive taps, and at low SNR (< 12 dB) apply a gentle 3-UW [0.25, 0.50, 0.25]
+            // temporal denoising filter (-3 dB bandwidth ~4.2 Hz wide) to prevent thermal UW jitter
+            // from turning into artificial Doppler when replayed at higher SNR.
+            let mut clean_h = vec![Complex64::new(0.0, 0.0); n_uws * n_taps];
+            for k in 0..n_uws {
+                for t in 0..n_taps {
+                    if active[t] {
+                        clean_h[k * n_taps + t] = cir.h_uws[k * n_taps + t];
+                    }
+                }
+            }
+            let smooth_h = if cir.est_snr_db < 12.0 && n_uws >= 3 {
+                let mut sm = vec![Complex64::new(0.0, 0.0); n_uws * n_taps];
+                for k in 0..n_uws {
+                    for t in 0..n_taps {
+                        if !active[t] {
+                            continue;
+                        }
+                        sm[k * n_taps + t] = if k == 0 {
+                            clean_h[t] * 0.75 + clean_h[n_taps + t] * 0.25
+                        } else if k + 1 == n_uws {
+                            clean_h[(k - 1) * n_taps + t] * 0.25 + clean_h[k * n_taps + t] * 0.75
+                        } else {
+                            clean_h[(k - 1) * n_taps + t] * 0.25
+                                + clean_h[k * n_taps + t] * 0.50
+                                + clean_h[(k + 1) * n_taps + t] * 0.25
+                        };
+                    }
+                }
+                sm
+            } else {
+                clean_h
+            };
+
             let burst_t0 = ((pos as f64) + start_sym_bb) / fs_bb;
-            for k in 0..=use_blocks {
-                let row = &cir.h_uws[k * cir.n_taps..(k + 1) * cir.n_taps];
+            for k in 0..n_uws {
+                let row = &smooth_h[k * n_taps..(k + 1) * n_taps];
                 let taps: Vec<(f64, f64)> = row.iter().map(|c| (c.re, c.im)).collect();
                 snapshots.push(CirSnapshot {
                     t_sec: burst_t0 + (k as f64) * block_dur_sec,

@@ -121,21 +121,6 @@ pub fn measure_uw_channel_metrics(
     }
 
     let est_noise_var = median_f64(&resid_pwrs).max(1e-8);
-    let coh = if n_blocks >= 2 {
-        let mut num_c = Complex64::new(0.0, 0.0);
-        let mut den_c = 0.0f64;
-        for k in 0..n_blocks {
-            for t in 0..n_taps {
-                let a = h_arr[k * n_taps + t];
-                let b = h_arr[(k + 1) * n_taps + t];
-                num_c += a.conj() * b;
-                den_c += a.norm() * b.norm();
-            }
-        }
-        (num_c.norm() / den_c.max(1e-12)).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
 
     let mut pdp = vec![0.0f64; n_taps];
     for k in 0..=n_blocks {
@@ -145,11 +130,64 @@ pub fn measure_uw_channel_metrics(
     }
     let inv_k = 1.0 / ((n_blocks + 1) as f64);
     let mut p_max = 0.0f64;
-    for v in &mut pdp {
+    let mut argmax_t = 0usize;
+    for (t, v) in pdp.iter_mut().enumerate() {
         *v *= inv_k;
-        p_max = p_max.max(*v);
+        if *v > p_max {
+            p_max = *v;
+            argmax_t = t;
+        }
     }
     let thresh = (0.05 * p_max).max(3.0 * est_noise_var / (n_obs.max(1) as f64));
+    let mut active = vec![false; n_taps];
+    let mut any_active = false;
+    for t in 0..n_taps {
+        if pdp[t] >= thresh {
+            active[t] = true;
+            any_active = true;
+        }
+    }
+    if !any_active && n_taps > 0 {
+        active[argmax_t] = true;
+    }
+
+    // Active-tap LS-noise-debiased adjacent-UW temporal coherence:
+    //   E[h_k^H h_{k+1}] is unbiased by independent UW thermal noise, whereas
+    //   E[||h_k||^2] = P_sig + sigma_w^2 * sum_{t in active} ||pinv_ls[t, :]||^2.
+    let coh = if n_blocks >= 2 {
+        let mut num_c = Complex64::new(0.0, 0.0);
+        let mut p_tot_sum = 0.0f64;
+        for k in 0..n_blocks {
+            for t in 0..n_taps {
+                if !active[t] {
+                    continue;
+                }
+                let a = h_arr[k * n_taps + t];
+                let b = h_arr[(k + 1) * n_taps + t];
+                num_c += a.conj() * b;
+                p_tot_sum += 0.5 * (a.norm_sqr() + b.norm_sqr());
+            }
+        }
+        let inv_nb = 1.0 / (n_blocks as f64);
+        let num_mean = num_c.norm() * inv_nb;
+        let p_tot = p_tot_sum * inv_nb;
+        let mut tr_active = 0.0f64;
+        for (t, &is_act) in active.iter().enumerate() {
+            if !is_act {
+                continue;
+            }
+            for j in 0..n_obs {
+                tr_active += pinv_ls[t * n_obs + j].norm_sqr();
+            }
+        }
+        let den_deb = (p_tot - est_noise_var * tr_active)
+            .max(0.15 * p_tot)
+            .max(1e-12);
+        (num_mean / den_deb).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
     let mut p_sum = 0.0f64;
     let mut tau_mean_num = 0.0f64;
     for (t, &p_val) in pdp.iter().enumerate().take(n_taps) {

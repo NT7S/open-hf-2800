@@ -375,17 +375,32 @@ class BenchModem:
             resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
 
         est_noise_var = max(float(np.median(resid_pwrs)), 1e-8)
-        if n_blocks >= 2:
-            num_c = float(np.abs(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
-            den_c = max(float(np.sum(np.abs(h_arr[:-1]) * np.abs(h_arr[1:]))), 1e-12)
-            coh = float(np.clip(num_c / den_c, 0.0, 1.0))
-        else:
-            coh = 1.0
 
         # Average power delay profile (thresholded against noise floor so AWGN reports ~0.0 ms)
         pdp = np.mean(h_arr.real ** 2 + h_arr.imag ** 2, axis=0)
         p_max = float(np.max(pdp))
         thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(n_obs, 1)))
+        active = pdp >= thresh
+        if not np.any(active) and n_taps > 0:
+            active[int(np.argmax(pdp))] = True
+
+        # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer)
+        if n_blocks >= 2:
+            h_act = h_arr[:, active]
+            num_mean = float(np.abs(np.sum(np.conj(h_act[:-1]) * h_act[1:]))) / float(n_blocks)
+            p_tot = 0.5 * float(
+                np.mean(
+                    np.sum(h_act[:-1].real ** 2 + h_act[:-1].imag ** 2, axis=1)
+                    + np.sum(h_act[1:].real ** 2 + h_act[1:].imag ** 2, axis=1)
+                )
+            )
+            p_sub = pinv_ls[active, :]
+            tr_active = float(np.sum(p_sub.real ** 2 + p_sub.imag ** 2))
+            den_deb = max(p_tot - est_noise_var * tr_active, 0.15 * p_tot, 1e-12)
+            coh = float(np.clip(num_mean / den_deb, 0.0, 1.0))
+        else:
+            coh = 1.0
+
         p_clean = np.where(pdp >= thresh, pdp, 0.0)
         p_sum = float(np.sum(p_clean))
         if p_sum <= 1e-12:

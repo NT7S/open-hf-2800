@@ -113,6 +113,7 @@ def test_qso_meta_toml_and_command_builders() -> None:
     )
     assert cmd_kiwi[:9] == ["/opt/kiwirecorder.py", "-s", "kiwi.example.org", "-p", "8073", "-f", "7088.000", "-m", "usb"]
     assert "-L" in cmd_kiwi and "100" in cmd_kiwi and "-H" in cmd_kiwi and "2950" in cmd_kiwi
+    assert "--ncomp" in cmd_kiwi and "--no_api" not in cmd_kiwi
     print("[PASS] test_qso_meta_toml_and_command_builders")
 
 
@@ -168,6 +169,8 @@ def test_mock_api_sounding_burst_trigger() -> None:
         for _ in range(2):
             conn, _ = srv.accept()
             with conn:
+                # Mirror ohf-modemd's initial welcome banner before the command reply
+                conn.sendall(b'{"event":"welcome","version":"0.5.0"}\n')
                 data = conn.recv(4096).decode("utf-8").strip()
                 received.append(json.loads(data))
                 conn.sendall(b'{"ok":true,"cmd":"DGRAM_TX","seq":42}\n')
@@ -191,6 +194,18 @@ def test_mock_api_sounding_burst_trigger() -> None:
     assert received[0]["dst"] == "CQ"
     assert received[0]["gear"] == "G3"
     assert received[0]["ack_req"] is False
+
+    # Early-exit guard: if recorder process is already dead, zero TX commands are sent
+    aborted = mod.trigger_sounding_bursts(
+        api_addr=f"127.0.0.1:{port}",
+        callsign="NT7S",
+        gear="G2",
+        count=3,
+        interval_sec=1.0,
+        lead_silence_sec=0.1,
+        is_alive=lambda: False,
+    )
+    assert aborted == []
     print("[PASS] test_mock_api_sounding_burst_trigger")
 
 

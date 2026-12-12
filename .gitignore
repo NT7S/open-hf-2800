@@ -23,6 +23,7 @@ native/target/
 *.npz
 output/
 results/
+field_trials/
 
 # OS & Editors
 .DS_Store
