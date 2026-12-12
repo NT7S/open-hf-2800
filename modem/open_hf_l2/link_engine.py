@@ -235,6 +235,11 @@ _BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
 )
 
 
+def gear_is_wide(gear_id: Any) -> bool:
+    """True for wide (2.4 kHz) gears G0..G7; False for narrow N1..N3 (matches Rust `GearId::is_wide`)."""
+    return not str(gear_id).strip().upper().startswith("N")
+
+
 def _busy_band_key(dial_hz: float | None, narrow: bool) -> str | None:
     """Amateur band name (+ '|narrow') for per-band busy noise memory; None if the dial is unknown."""
     if dial_hz is None:
@@ -3555,7 +3560,7 @@ class OpenHFLinkEngine:
             ch_prof = getattr(rx, "ch_h_profile_db", None)
             if ch_prof:
                 self.last_rx_h_profile_db = [round(float(v), 1) for v in ch_prof]
-                self.last_rx_h_profile_wide = str(rx.header.gear_id) in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")
+                self.last_rx_h_profile_wide = gear_is_wide(rx.header.gear_id)
             if rx.hum_freq_hz > 0.0:
                 self.last_hum_freq_hz = rx.hum_freq_hz
             if rx.harq_combined and rx.payload_ok:

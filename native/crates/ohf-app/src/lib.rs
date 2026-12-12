@@ -14,9 +14,9 @@ pub mod waterfall;
 
 pub use adif::{freq_to_band, QsoLogEntry};
 pub use coaching::{
-    compute_passband_edges, summarize_channel_health, ChannelHealthSummary, CoachingMonitor,
-    CoachingSnapshot, HealthLevel, NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary,
-    TxDriveAlert,
+    compute_passband_edges, if_rolloff_shape, summarize_channel_health, ChannelHealthSummary,
+    CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
+    NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
 pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind};
 pub use diagnostics::{

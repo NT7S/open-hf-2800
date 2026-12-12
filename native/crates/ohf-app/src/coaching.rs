@@ -23,16 +23,35 @@ pub const TX_DRIVE_MIN_SNR_DB: f32 = 12.0;
 /// Clean TX EVM mark (dB): never warn when TX EVM is already this clean or better.
 pub const TX_DRIVE_CLEAN_EVM_DB: f32 = -26.0;
 
-/// Outer-bin passband roll-off threshold (dB) that indicates a narrow rig IF filter (< 2.8 kHz).
-pub const NARROW_IF_EDGE_DROP_DB: f32 = 6.0;
-/// Symmetric dual-edge roll-off threshold (dB) when both passband edges droop together.
-pub const NARROW_IF_BOTH_EDGES_DROP_DB: f32 = 5.0;
-/// Clear threshold (dB) once the rig IF filter is widened.
-pub const NARROW_IF_CLEAR_DROP_DB: f32 = 4.0;
+/// Edge-slope threshold (dB) on one side of the window-averaged passband (`h[2] - h[0]`) that
+/// indicates a narrow / off-center rig IF filter (< 2.8 kHz) by itself.
+pub const NARROW_IF_ONE_EDGE_SLOPE_DB: f32 = 2.0;
+/// Edge-slope threshold (dB) when *both* passband edges roll off together (centered filter).
+pub const NARROW_IF_BOTH_EDGES_SLOPE_DB: f32 = 1.2;
+/// Clear threshold (dB): both edge slopes below this once the rig IF filter is widened.
+pub const NARROW_IF_CLEAR_SLOPE_DB: f32 = 0.9;
+/// Maximum spread (dB) of the averaged in-band center bins: an IF filter leaves the center flat,
+/// while a multipath notch pattern curves it.
+pub const NARROW_IF_MAX_CENTER_SPREAD_DB: f32 = 1.5;
+/// Qualifying wide bursts kept in the averaging window.
+pub const NARROW_IF_WINDOW_BURSTS: usize = 30;
+/// Qualifying wide bursts required before the detector judges the averaged profile.
+pub const NARROW_IF_MIN_BURSTS: usize = 24;
 /// Minimum RX SNR (dB) to trust `h_profile_db` for IF filter roll-off detection.
 pub const NARROW_IF_MIN_SNR_DB: f32 = 8.0;
-/// Maximum delay spread (ms) so severe multipath notches aren't misread as a narrow IF filter.
+/// Maximum *median* measured RMS delay spread (ms) over the window. A short echo also rolls off
+/// the band edges whenever it adds in phase with the main path, so the detector only judges
+/// windows whose bursts are mostly flat (a narrow IF filter alone measures 0 ms). Bursts are not
+/// gated on delay one by one: that would keep exactly the in-phase, filter-like bursts.
+pub const NARROW_IF_MAX_MEDIAN_DELAY_MS: f32 = 0.05;
+/// Bursts with more delay spread than this (ms) still enter the window (they count against the
+/// median) but their profiles are too notched to be averaged meaningfully either way.
 pub const NARROW_IF_MAX_DELAY_MS: f32 = 1.5;
+/// Per-burst edge slope (dB) counted as "this edge rolled off on this burst".
+pub const NARROW_IF_BURST_EDGE_SLOPE_DB: f32 = 0.8;
+/// Fraction of window bursts on which an edge must individually roll off: an IF filter is
+/// fixed, while multipath edge loss comes and goes with the fading.
+pub const NARROW_IF_MIN_CONSISTENCY: f32 = 0.75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,7 +108,8 @@ pub struct NarrowFilterAlert {
     pub left_drop_db: f32,
     pub right_drop_db: f32,
     pub max_edge_drop_db: f32,
-    pub consecutive_bursts: u32,
+    /// Wide bursts averaged into the profile that triggered the alert.
+    pub bursts_averaged: u32,
 }
 
 impl NarrowFilterAlert {
@@ -99,9 +119,9 @@ impl NarrowFilterAlert {
 
     pub fn tooltip(&self) -> String {
         format!(
-            "Wideband passband edges stayed rolled off across {} bursts (low edge -{:.1} dB, high edge -{:.1} dB vs. center). \
+            "Wideband passband edges are rolled off in the average of the last {} bursts (low edge -{:.1} dB, high edge -{:.1} dB vs. center). \
              Check that your rig's SSB/DATA IF filter is >= 2.8 kHz wide (e.g., 3.0 kHz / FIL1) with PBT/shift centered.",
-            self.consecutive_bursts,
+            self.bursts_averaged,
             self.left_drop_db.max(0.0),
             self.right_drop_db.max(0.0),
         )
@@ -140,7 +160,12 @@ pub struct SessionEfficiencySummary {
     pub frames_tx: u64,
     pub frames_rx: u64,
     pub harq_repairs: u64,
+    /// The session has ended (the link left `CONNECTED`); false for a live, in-progress summary.
+    pub ended: bool,
+    /// The session ended normally rather than by link loss (`timeout`) or local abort.
     pub completed: bool,
+    /// Daemon `last_disconnect_reason` when the session ended, if any.
+    pub end_reason: Option<String>,
 }
 
 impl SessionEfficiencySummary {
@@ -156,10 +181,12 @@ impl SessionEfficiencySummary {
             .map(|e| format!("{e:+.1} dB"))
             .unwrap_or_else(|| "--".into());
         let mode_tag = if self.narrow_mode { "500 Hz" } else { "2.8 kHz" };
-        let status_prefix = if self.completed {
+        let status_prefix = if !self.ended {
+            "Live session efficiency"
+        } else if self.completed {
             "Session efficiency"
         } else {
-            "Live session efficiency"
+            "Session efficiency (link lost)"
         };
         format!(
             "{status_prefix} vs {} ({mode_tag}): {size_s} in {:.0}s ({:.0} bps) · {:.0}% of PPV ceiling ({:.0} bps) · L2 Eb/N0 {eb_s} (SNR {:+.1} dB)",
@@ -210,7 +237,9 @@ struct ActiveSessionTrack {
 }
 
 impl ActiveSessionTrack {
-    fn start(st: &LinkStatus, now: Instant) -> Self {
+    /// Start tracking at the first `CONNECTED` snapshot. Its channel readings count only if they
+    /// are new in this snapshot; older ones belong to whatever was heard before the session.
+    fn start(st: &LinkStatus, now: Instant, new_rx_burst: bool, new_peer_report: bool) -> Self {
         let mut t = Self {
             peer: st.peer.clone().unwrap_or_else(|| "PEER".into()),
             session_id: st.session_id,
@@ -233,33 +262,11 @@ impl ActiveSessionTrack {
             h_profile_sum_db: [0.0; 16],
             h_profile_count: 0,
         };
-        if let Some(snr) = st.rx_snr_db.or(st.peer_rx_snr_db) {
-            if snr.is_finite() {
-                t.snr_sum_db += snr as f64;
-                t.snr_count += 1;
-            }
-        }
-        if st.rx_h_profile_db.len() == 16 && st.rx_h_profile_wide == !t.narrow_mode {
-            for (dst, &v) in t.h_profile_sum_db.iter_mut().zip(&st.rx_h_profile_db) {
-                if v.is_finite() {
-                    *dst += v as f64;
-                }
-            }
-            t.h_profile_count += 1;
-        }
+        t.add_readings(st, new_rx_burst, new_peer_report);
         t
     }
 
-    fn update_counters(&mut self, st: &LinkStatus, new_rx_burst: bool, new_peer_report: bool) {
-        self.last_bytes_tx_app = st.bytes_tx_app;
-        self.last_bytes_rx_app = st.bytes_rx_app;
-        self.last_frames_tx = st.frames_tx;
-        self.last_frames_rx = st.frames_rx;
-        self.last_harq_tx = st.harq_repairs_tx;
-        self.last_harq_rx = st.harq_repairs_rx;
-        if st.narrow_only || st.narrow_locked {
-            self.narrow_mode = true;
-        }
+    fn add_readings(&mut self, st: &LinkStatus, new_rx_burst: bool, new_peer_report: bool) {
         if new_rx_burst {
             if let Some(snr) = st.rx_snr_db {
                 if snr.is_finite() {
@@ -286,7 +293,25 @@ impl ActiveSessionTrack {
         }
     }
 
-    fn build_summary(&self, now: Instant, completed: bool) -> Option<SessionEfficiencySummary> {
+    fn update_counters(&mut self, st: &LinkStatus, new_rx_burst: bool, new_peer_report: bool) {
+        self.last_bytes_tx_app = st.bytes_tx_app;
+        self.last_bytes_rx_app = st.bytes_rx_app;
+        self.last_frames_tx = st.frames_tx;
+        self.last_frames_rx = st.frames_rx;
+        self.last_harq_tx = st.harq_repairs_tx;
+        self.last_harq_rx = st.harq_repairs_rx;
+        if st.narrow_only || st.narrow_locked {
+            self.narrow_mode = true;
+        }
+        self.add_readings(st, new_rx_burst, new_peer_report);
+    }
+
+    /// `end_reason`: `None` while the session is live, else `Some(daemon disconnect reason)`.
+    fn build_summary(
+        &self,
+        now: Instant,
+        end_reason: Option<Option<&str>>,
+    ) -> Option<SessionEfficiencySummary> {
         let elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
         let tx_b = self.last_bytes_tx_app.saturating_sub(self.bytes_tx_app_start);
         let rx_b = self.last_bytes_rx_app.saturating_sub(self.bytes_rx_app_start);
@@ -337,8 +362,184 @@ impl ActiveSessionTrack {
                 .last_harq_tx
                 .saturating_sub(self.harq_tx_start)
                 .saturating_add(self.last_harq_rx.saturating_sub(self.harq_rx_start)),
-            completed,
+            ended: end_reason.is_some(),
+            completed: end_reason
+                .is_some_and(|r| !matches!(r, Some("timeout") | Some("aborted"))),
+            end_reason: end_reason.flatten().map(str::to_owned),
         })
+    }
+}
+
+/// Shape of a (window-averaged) 16-bin passband profile used to tell a narrow rig IF filter
+/// apart from multipath fading notches.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct IfRolloffShape {
+    /// `h[2] - h[0]` (dB): positive when the low edge falls off toward the band edge.
+    pub left_slope_db: f32,
+    /// `h[13] - h[15]` (dB): positive when the high edge falls off toward the band edge.
+    pub right_slope_db: f32,
+    /// Max minus min of the in-band center bins `h[4..12]` (dB).
+    pub center_spread_db: f32,
+    pub left_monotonic: bool,
+    pub right_monotonic: bool,
+}
+
+impl IfRolloffShape {
+    /// Low-edge slope if the edge falls monotonically, else 0.
+    pub fn left_rolloff_db(&self) -> f32 {
+        if self.left_monotonic { self.left_slope_db } else { 0.0 }
+    }
+
+    /// High-edge slope if the edge falls monotonically, else 0.
+    pub fn right_rolloff_db(&self) -> f32 {
+        if self.right_monotonic { self.right_slope_db } else { 0.0 }
+    }
+
+    /// True when the profile has the signature of a narrow / off-center IF filter: a flat center
+    /// and edges that fall monotonically toward the band edge.
+    pub fn is_rolled_off(&self) -> bool {
+        self.rolled_off_edges(1.0, 1.0)
+    }
+
+    /// [`Self::is_rolled_off`], counting an edge only if it rolled off on at least
+    /// [`NARROW_IF_MIN_CONSISTENCY`] of the window's bursts (`left_frac`, `right_frac`).
+    fn rolled_off_edges(&self, left_frac: f32, right_frac: f32) -> bool {
+        if self.center_spread_db > NARROW_IF_MAX_CENTER_SPREAD_DB {
+            return false;
+        }
+        let left = if left_frac >= NARROW_IF_MIN_CONSISTENCY { self.left_rolloff_db() } else { 0.0 };
+        let right = if right_frac >= NARROW_IF_MIN_CONSISTENCY { self.right_rolloff_db() } else { 0.0 };
+        left.max(right) >= NARROW_IF_ONE_EDGE_SLOPE_DB
+            || (left >= NARROW_IF_BOTH_EDGES_SLOPE_DB && right >= NARROW_IF_BOTH_EDGES_SLOPE_DB)
+    }
+
+    /// True when both edges are flat enough to clear a latched alert.
+    pub fn is_flat(&self) -> bool {
+        self.left_slope_db < NARROW_IF_CLEAR_SLOPE_DB && self.right_slope_db < NARROW_IF_CLEAR_SLOPE_DB
+    }
+}
+
+/// Measure the roll-off shape of a 16-bin `h_profile_db` vector.
+pub fn if_rolloff_shape(h: &[f32]) -> Option<IfRolloffShape> {
+    if h.len() != 16 || h.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    const TOL_DB: f32 = 0.3;
+    let (c_min, c_max) = h[4..12]
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    Some(IfRolloffShape {
+        left_slope_db: h[2] - h[0],
+        right_slope_db: h[13] - h[15],
+        center_spread_db: c_max - c_min,
+        left_monotonic: h[0] <= h[1] + TOL_DB && h[1] <= h[2] + TOL_DB,
+        right_monotonic: h[15] <= h[14] + TOL_DB && h[14] <= h[13] + TOL_DB,
+    })
+}
+
+/// Narrow rig IF filter detector over a sliding window of qualifying wide bursts.
+///
+/// A single burst cannot tell a narrow IF filter from multipath: a short echo (e.g. 0.5 ms,
+/// period 2 kHz) can bow both band edges down exactly like a centered filter, and an echo at a
+/// fractional-symbol delay also rolls off the edges of the symbol-rate `H(f)` estimate. So:
+/// - the window must be near-flat: median measured delay spread at most
+///   [`NARROW_IF_MAX_MEDIAN_DELAY_MS`];
+/// - the profile is averaged in linear power over the last [`NARROW_IF_WINDOW_BURSTS`] bursts
+///   and must show a flat center with monotonic edge roll-off ([`IfRolloffShape`]);
+/// - each edge counted must also roll off on at least [`NARROW_IF_MIN_CONSISTENCY`] of the
+///   bursts individually, because a filter is fixed while multipath edge loss comes and goes.
+#[derive(Debug, Clone, Default)]
+pub struct IfFilterDetector {
+    window: std::collections::VecDeque<([f32; 16], f32)>,
+    alert: Option<NarrowFilterAlert>,
+}
+
+impl IfFilterDetector {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn alert(&self) -> Option<&NarrowFilterAlert> {
+        self.alert.as_ref()
+    }
+
+    /// Feed one decoded burst's profile. Bursts that are narrow, too weak or too dispersive are
+    /// ignored. Returns the active alert, if any.
+    pub fn on_burst(
+        &mut self,
+        h_profile_db: &[f32],
+        wide: bool,
+        snr_db: Option<f32>,
+        delay_spread_ms: f32,
+    ) -> Option<&NarrowFilterAlert> {
+        let qualifies = wide
+            && h_profile_db.len() == 16
+            && h_profile_db.iter().all(|v| v.is_finite())
+            && snr_db.is_some_and(|s| s >= NARROW_IF_MIN_SNR_DB)
+            && delay_spread_ms < NARROW_IF_MAX_DELAY_MS;
+        if !qualifies {
+            return self.alert.as_ref();
+        }
+        let mut row = [0.0f32; 16];
+        row.copy_from_slice(h_profile_db);
+        if self.window.len() == NARROW_IF_WINDOW_BURSTS {
+            self.window.pop_front();
+        }
+        self.window.push_back((row, delay_spread_ms.max(0.0)));
+        if self.window.len() < NARROW_IF_MIN_BURSTS {
+            return self.alert.as_ref();
+        }
+        let mut taus: Vec<f32> = self.window.iter().map(|(_, t)| *t).collect();
+        taus.sort_by(|a, b| a.total_cmp(b));
+        let median_tau = 0.5 * (taus[(taus.len() - 1) / 2] + taus[taus.len() / 2]);
+        if median_tau > NARROW_IF_MAX_MEDIAN_DELAY_MS {
+            // Too dispersive to judge: hold the current state.
+            return self.alert.as_ref();
+        }
+
+        let avg = self.averaged_profile_db();
+        let (Some(shape), Some(edges)) = (if_rolloff_shape(&avg), compute_passband_edges(&avg)) else {
+            return self.alert.as_ref();
+        };
+        let n = self.window.len() as f32;
+        let (mut l_hits, mut r_hits) = (0.0f32, 0.0f32);
+        for (row, _) in &self.window {
+            if let Some(sh) = if_rolloff_shape(row) {
+                if sh.left_rolloff_db() >= NARROW_IF_BURST_EDGE_SLOPE_DB {
+                    l_hits += 1.0;
+                }
+                if sh.right_rolloff_db() >= NARROW_IF_BURST_EDGE_SLOPE_DB {
+                    r_hits += 1.0;
+                }
+            }
+        }
+        if shape.rolled_off_edges(l_hits / n, r_hits / n) {
+            self.alert = Some(NarrowFilterAlert {
+                left_drop_db: (edges.left_drop_db * 10.0).round() / 10.0,
+                right_drop_db: (edges.right_drop_db * 10.0).round() / 10.0,
+                max_edge_drop_db: (edges.max_edge_drop_db * 10.0).round() / 10.0,
+                bursts_averaged: self.window.len() as u32,
+            });
+        } else if shape.is_flat() {
+            self.alert = None;
+        }
+        self.alert.as_ref()
+    }
+
+    /// Window-averaged profile (linear power mean, back in dB).
+    fn averaged_profile_db(&self) -> Vec<f32> {
+        let n = self.window.len().max(1) as f64;
+        (0..16)
+            .map(|i| {
+                let p = self
+                    .window
+                    .iter()
+                    .map(|(r, _)| 10f64.powf(f64::from(r[i]) / 10.0))
+                    .sum::<f64>()
+                    / n;
+                (10.0 * p.max(1e-12).log10()) as f32
+            })
+            .collect()
     }
 }
 
@@ -355,9 +556,7 @@ pub struct CoachingMonitor {
     tx_drive_alert: Option<TxDriveAlert>,
 
     // Feature 2: Narrow rig IF filter detector
-    narrow_if_streak: u32,
-    flat_if_streak: u32,
-    narrow_filter_alert: Option<NarrowFilterAlert>,
+    if_filter: IfFilterDetector,
     latest_h_profile_db: Vec<f32>,
     latest_h_profile_wide: bool,
     passband_edges: Option<PassbandEdgeStats>,
@@ -383,9 +582,7 @@ impl CoachingMonitor {
         // Reset passband filter streak if the operator QSYed by >= 500 Hz (new band/filter).
         if let (Some(prev), Some(curr)) = (self.last_dial_freq_hz, st.dial_freq_hz) {
             if (curr - prev).abs() >= 500.0 {
-                self.narrow_if_streak = 0;
-                self.flat_if_streak = 0;
-                self.narrow_filter_alert = None;
+                self.if_filter.reset();
             }
         }
         if st.dial_freq_hz.is_some() {
@@ -395,9 +592,7 @@ impl CoachingMonitor {
         // Detect daemon restart (sequence numbers went backward)
         if st.rx_channel_seq < self.last_rx_channel_seq {
             self.last_rx_channel_seq = 0;
-            self.narrow_if_streak = 0;
-            self.flat_if_streak = 0;
-            self.narrow_filter_alert = None;
+            self.if_filter.reset();
         }
         if st.peer_report_seq < self.last_peer_report_seq {
             self.last_peer_report_seq = 0;
@@ -432,12 +627,13 @@ impl CoachingMonitor {
             });
             if !same_session {
                 if let Some(prev) = self.active_session.take() {
-                    if let Some(sum) = prev.build_summary(now, true) {
+                    if let Some(sum) = prev.build_summary(now, Some(st.last_disconnect_reason.as_deref())) {
                         self.last_session_efficiency = Some(sum.clone());
                         finished_summary = Some(sum);
                     }
                 }
-                self.active_session = Some(ActiveSessionTrack::start(st, now));
+                self.active_session =
+                    Some(ActiveSessionTrack::start(st, now, new_rx_burst, new_peer_report));
                 self.tx_hot_streak = 0;
                 self.tx_clean_streak = 0;
                 self.tx_drive_alert = None;
@@ -445,7 +641,7 @@ impl CoachingMonitor {
                 act.update_counters(st, new_rx_burst, new_peer_report);
             }
         } else if let Some(prev) = self.active_session.take() {
-            if let Some(sum) = prev.build_summary(now, true) {
+            if let Some(sum) = prev.build_summary(now, Some(st.last_disconnect_reason.as_deref())) {
                 self.last_session_efficiency = Some(sum.clone());
                 finished_summary = Some(sum);
             }
@@ -509,50 +705,23 @@ impl CoachingMonitor {
         let edges = compute_passband_edges(&st.rx_h_profile_db);
         self.passband_edges = edges;
 
-        // Narrow rig IF filter check applies ONLY to wide bursts with reliable SNR and modest multipath
-        if !st.rx_h_profile_wide {
-            return;
-        }
-        let Some(snr) = st.rx_snr_db else {
-            return;
-        };
-        if snr < NARROW_IF_MIN_SNR_DB || st.delay_spread_ms >= NARROW_IF_MAX_DELAY_MS {
-            return;
-        }
-        let Some(e) = edges else {
-            return;
-        };
-        let rolled_off = e.max_edge_drop_db >= NARROW_IF_EDGE_DROP_DB
-            || (e.left_drop_db >= NARROW_IF_BOTH_EDGES_DROP_DB
-                && e.right_drop_db >= NARROW_IF_BOTH_EDGES_DROP_DB);
-        if rolled_off {
-            self.narrow_if_streak += 1;
-            self.flat_if_streak = 0;
-            if self.narrow_if_streak >= 3 {
-                self.narrow_filter_alert = Some(NarrowFilterAlert {
-                    left_drop_db: (e.left_drop_db * 10.0).round() / 10.0,
-                    right_drop_db: (e.right_drop_db * 10.0).round() / 10.0,
-                    max_edge_drop_db: (e.max_edge_drop_db * 10.0).round() / 10.0,
-                    consecutive_bursts: self.narrow_if_streak,
-                });
-            }
-        } else if e.max_edge_drop_db < NARROW_IF_CLEAR_DROP_DB {
-            self.flat_if_streak += 1;
-            self.narrow_if_streak = 0;
-            if self.flat_if_streak >= 2 {
-                self.narrow_filter_alert = None;
-            }
-        }
+        // Narrow rig IF filter check: wide bursts only, judged on a window-averaged profile.
+        self.if_filter.on_burst(
+            &st.rx_h_profile_db,
+            st.rx_h_profile_wide,
+            st.rx_snr_db,
+            st.delay_spread_ms,
+        );
     }
 
     pub fn snapshot(&self, now: Instant) -> CoachingSnapshot {
         let active_session_efficiency = self
             .active_session
             .as_ref()
-            .and_then(|a| a.build_summary(now, false));
+            .and_then(|a| a.build_summary(now, None));
         CoachingSnapshot {
             tx_drive_alert: self.tx_drive_alert.clone(),
-            narrow_filter_alert: self.narrow_filter_alert.clone(),
+            narrow_filter_alert: self.if_filter.alert().cloned(),
             latest_h_profile_db: self.latest_h_profile_db.clone(),
             latest_h_profile_wide: self.latest_h_profile_wide,
             passband_edges: self.passband_edges,
@@ -565,7 +734,7 @@ impl CoachingMonitor {
     pub fn latest_efficiency(&self, now: Instant) -> Option<SessionEfficiencySummary> {
         self.active_session
             .as_ref()
-            .and_then(|a| a.build_summary(now, false))
+            .and_then(|a| a.build_summary(now, None))
             .or_else(|| self.last_session_efficiency.clone())
     }
 }
@@ -638,8 +807,10 @@ pub fn summarize_channel_health(st: &LinkStatus) -> ChannelHealthSummary {
 
     let (acm_reason, acm_level) = if (st.narrow_only || st.narrow_locked) && delay >= 2.25 {
         ("Deep multipath (G0 hold)".into(), HealthLevel::Alert)
-    } else if doppler >= 2.0 {
+    } else if acm_doppler_capped(st, snr) {
         ("Fast Doppler (gear capped)".into(), HealthLevel::Alert)
+    } else if doppler >= 2.0 {
+        ("Fast Doppler".into(), HealthLevel::Alert)
     } else if delay >= 1.5 {
         ("Heavy multipath".into(), HealthLevel::Alert)
     } else if blanked_pct >= 5.0 {
@@ -665,6 +836,19 @@ pub fn summarize_channel_health(st: &LinkStatus) -> ChannelHealthSummary {
         acm_reason,
         acm_level,
     }
+}
+
+/// ACM's wide-gear Doppler ceiling (`ohf-l2` `AcmController::recommend_gear`) caps at G3 below
+/// this UW coherence (about 2.2 Hz Doppler at the wide block length).
+const ACM_DOPPLER_CAP_COHERENCE: f32 = 0.935;
+
+/// True when ACM is actually capping gears for Doppler: wide mode, SNR >= 8 dB, and the latest
+/// coherence below [`ACM_DOPPLER_CAP_COHERENCE`].
+fn acm_doppler_capped(st: &LinkStatus, snr_db: f32) -> bool {
+    !(st.narrow_only || st.narrow_locked)
+        && snr_db >= 8.0
+        && st.doppler_coherence > 0.0
+        && st.doppler_coherence < ACM_DOPPLER_CAP_COHERENCE
 }
 
 fn is_wide_gear_str(g: &str) -> bool {
@@ -830,36 +1014,63 @@ mod tests {
         assert!(mon.snapshot(t0).tx_drive_alert.is_none());
     }
 
+    /// 2.2 kHz rig IF filter profile as the decoder reports it (flat center, monotonic edges).
+    const FILTER_2K2_PROFILE: [f32; 16] = [
+        -3.8, -1.4, -0.4, 0.0, 0.1, 0.0, 0.1, 0.1, 0.2, 0.0, -0.1, 0.1, 0.1, -0.4, -1.4, -3.6,
+    ];
+
     #[test]
-    fn narrow_if_filter_latches_after_three_wide_bursts_and_resets_on_qsy() {
+    fn narrow_if_filter_latches_on_window_average_and_resets_on_qsy() {
         let mut mon = CoachingMonitor::default();
         let t0 = Instant::now();
         let mut st = sample_status();
-        st.delay_spread_ms = 0.25;
+        st.delay_spread_ms = 0.0;
         st.rx_h_profile_wide = true;
-        st.rx_h_profile_db = vec![
-            -9.5, -7.5, -2.0, -0.4, 0.0, 0.2, 0.1, 0.0,
-            -0.1, 0.2, 0.1, 0.0, -0.3, -1.8, -7.2, -9.8,
-        ];
+        st.rx_h_profile_db = FILTER_2K2_PROFILE.to_vec();
 
-        for seq in 1..=2 {
+        for seq in 1..NARROW_IF_MIN_BURSTS as u64 {
             st.rx_channel_seq = seq;
             mon.on_link_status(&st, t0);
-            assert!(mon.snapshot(t0).narrow_filter_alert.is_none());
+            assert!(mon.snapshot(t0).narrow_filter_alert.is_none(), "burst {seq}");
         }
-        st.rx_channel_seq = 3;
+        st.rx_channel_seq = NARROW_IF_MIN_BURSTS as u64;
         mon.on_link_status(&st, t0);
         let alert = mon
             .snapshot(t0)
             .narrow_filter_alert
-            .expect("3rd rolled-off wide burst must latch NARROW IF FILTER");
-        assert!(alert.left_drop_db > 8.0);
-        assert!(alert.right_drop_db > 8.0);
+            .expect("a full window of rolled-off wide bursts must latch NARROW IF FILTER");
+        assert!(alert.left_drop_db > 2.5 && alert.right_drop_db > 2.5);
+        assert_eq!(alert.bursts_averaged as usize, NARROW_IF_MIN_BURSTS);
 
-        // QSY to a new band resets the filter warning cleanly.
+        // QSY to a new band resets the filter warning and its window.
         st.dial_freq_hz = Some(7_088_000.0);
+        st.rx_channel_seq += 1;
         mon.on_link_status(&st, t0 + Duration::from_secs(1));
         assert!(mon.snapshot(t0 + Duration::from_secs(1)).narrow_filter_alert.is_none());
+    }
+
+    #[test]
+    fn narrow_if_filter_ignores_intermittent_multipath_bowls() {
+        // A short echo adding in phase bows both edges like a filter (and reads as ~0 ms delay
+        // spread on those bursts); out of phase it notches the center and reads as dispersive.
+        // The old detector latched after three bowl-shaped bursts in a row.
+        let bowl: Vec<f32> = vec![
+            -3.0, -1.9, -1.0, -0.4, 0.0, 0.2, 0.3, 0.3, 0.3, 0.3, 0.2, 0.0, -0.4, -1.0, -1.9, -3.0,
+        ];
+        let notched: Vec<f32> = vec![
+            1.5, 1.2, 0.8, 0.3, -0.5, -1.5, -2.6, -3.2, -3.2, -2.6, -1.5, -0.5, 0.3, 0.8, 1.2, 1.5,
+        ];
+        let mut det = IfFilterDetector::default();
+        for i in 0..60 {
+            let (p, tau) = if i % 3 == 2 { (&notched, 0.30) } else { (&bowl, 0.0) };
+            assert!(det.on_burst(p, true, Some(20.0), tau).is_none(), "burst {i}");
+        }
+        // The same bowl on every burst with a flat-channel delay spread is a filter, though.
+        let mut det = IfFilterDetector::default();
+        for _ in 0..NARROW_IF_MIN_BURSTS {
+            det.on_burst(&FILTER_2K2_PROFILE, true, Some(20.0), 0.0);
+        }
+        assert!(det.alert().is_some());
     }
 
     #[test]
@@ -904,6 +1115,7 @@ mod tests {
         let sum = mon
             .on_link_status(&st, t0 + Duration::from_secs(35))
             .expect("disconnect should produce SessionEfficiencySummary");
+        assert!(sum.ended && sum.completed && sum.end_reason.is_none());
         assert_eq!(sum.peer, "W7AW");
         assert_eq!(sum.total_app_bytes, 14_848);
         assert!((sum.goodput_bps - 3393.8).abs() < 1.0);
@@ -923,12 +1135,58 @@ mod tests {
         st.rx_blanked_frac = 0.0;
         assert_eq!(summarize_channel_health(&st).acm_reason, "Flat / clean path");
 
+        // 2.1 Hz with coherence 0.94: above the ACM cap (0.935), so not "capped".
+        st.rx_snr_db = Some(20.0);
+        st.rx_doppler_hz = 2.1;
+        st.doppler_coherence = 0.94;
+        assert_eq!(summarize_channel_health(&st).acm_reason, "Fast Doppler");
         st.rx_doppler_hz = 2.6;
+        st.doppler_coherence = 0.91;
         assert_eq!(summarize_channel_health(&st).acm_reason, "Fast Doppler (gear capped)");
+        // ACM applies no Doppler cap below 8 dB SNR.
+        st.rx_snr_db = Some(6.5);
+        assert_eq!(summarize_channel_health(&st).acm_reason, "Fast Doppler");
+        st.rx_snr_db = Some(20.0);
+        st.doppler_coherence = 0.99;
 
         st.rx_doppler_hz = 0.4;
         st.narrow_only = true;
         st.delay_spread_ms = 2.5;
         assert_eq!(summarize_channel_health(&st).acm_reason, "Deep multipath (G0 hold)");
+    }
+
+    #[test]
+    fn session_summary_ignores_pre_session_snr_and_flags_link_loss() {
+        let mut mon = CoachingMonitor::default();
+        let t0 = Instant::now();
+        let mut st = sample_status();
+
+        // Heard someone else at +30 dB before connecting (rx_channel_seq = 5).
+        st.state = "IDLE".into();
+        st.peer = None;
+        st.rx_channel_seq = 5;
+        st.rx_snr_db = Some(30.0);
+        mon.on_link_status(&st, t0);
+
+        // CONNECTED snapshot with no new burst: the stale +30 dB must not seed the session.
+        st.state = "CONNECTED".into();
+        st.peer = Some("W7AW".into());
+        mon.on_link_status(&st, t0);
+        st.rx_channel_seq = 6;
+        st.rx_snr_db = Some(10.0);
+        st.bytes_tx_app = 4_000;
+        mon.on_link_status(&st, t0 + Duration::from_secs(20));
+        let live = mon.latest_efficiency(t0 + Duration::from_secs(20)).unwrap();
+        assert!(!live.ended && !live.completed);
+        assert!((live.mean_snr_db - 10.0).abs() < 0.05, "mean SNR {}", live.mean_snr_db);
+
+        // The link times out: the summary is ended but not completed.
+        st.state = "IDLE".into();
+        st.peer = None;
+        st.last_disconnect_reason = Some("timeout".into());
+        let sum = mon.on_link_status(&st, t0 + Duration::from_secs(30)).unwrap();
+        assert!(sum.ended && !sum.completed);
+        assert_eq!(sum.end_reason.as_deref(), Some("timeout"));
+        assert!(sum.one_line_summary().contains("link lost"));
     }
 }

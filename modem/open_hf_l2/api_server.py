@@ -325,6 +325,9 @@ class L2ApiServer:
             bool(status.get("rx_scans_shed_recent")),
             (int(status.get("rx_queue_depth") or 0) >= 8),
             tuple((h.get("seq"), h.get("state"), h.get("utc")) for h in (status.get("tx_history") or [])[-3:]),
+            # Coaching counters: a new decoded burst / peer report pushes a fresh status at once.
+            status.get("rx_channel_seq"),
+            status.get("peer_report_seq"),
         )
 
     def _broadcast_status(self, status: dict[str, Any] | None = None) -> None:

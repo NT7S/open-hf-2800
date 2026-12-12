@@ -26,7 +26,7 @@ from open_hf_l2.api_server import L2ApiClient, L2ApiServer  # noqa: E402
 from open_hf_l2.callsign import CallsignAddress, StationIDTracker, pack_callsign_6b, unpack_callsign_6b  # noqa: E402
 from open_hf_l2.cbor_codec import COMP_NONE, cbor_dumps, cbor_loads, compress_payload, decompress_payload  # noqa: E402
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame, unpack_l2_frame  # noqa: E402
-from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
+from open_hf_l2.link_engine import OpenHFLinkEngine, gear_is_wide  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
 from open_hf_l2.rig_io import BasePttDriver, HFChannelConditions, PttWatchdog, SimHFChannelHub, StreamingBurstDetector  # noqa: E402
 from open_hf_l2.telemetry import FieldTrialLogger  # noqa: E402
@@ -211,6 +211,20 @@ def test_closed_loop_acm_controller() -> None:
     p_after = abs(np.mean(fixed[32:] * demod)) ** 2
     assert p_after < p_before * 0.03, f"CW tone suppression too weak: {p_before:.4f} -> {p_after:.6f}"
     print("[PASS] test_closed_loop_acm_controller (G2->G7 upshift, RV1 hold, RV2 downshift, G0 fade fallback, hysteresis, Doppler cap & CW notcher)")
+
+
+def test_coaching_status_fields_match_rust() -> None:
+    """G0 H(f) profiles are wide (as Rust `GearId::is_wide`), and coaching counters trigger a status push."""
+    for g in ("G0", "G1", "G4", "G7"):
+        assert gear_is_wide(g), g
+    for g in ("N1", "N2", "N3", "n2"):
+        assert not gear_is_wide(g), g
+
+    base = {"state": "CONNECTED", "rx_channel_seq": 4, "peer_report_seq": 2}
+    key = L2ApiServer._status_change_key(base)
+    assert L2ApiServer._status_change_key(dict(base, rx_channel_seq=5)) != key
+    assert L2ApiServer._status_change_key(dict(base, peer_report_seq=3)) != key
+    assert L2ApiServer._status_change_key(dict(base)) == key
 
 
 def test_cw_notcher_low_entropy_payload_fallback() -> None:
@@ -674,6 +688,7 @@ if __name__ == "__main__":
     test_ir_harq_soft_combining()
     test_closed_loop_acm_controller()
     test_cw_notcher_low_entropy_payload_fallback()
+    test_coaching_status_fields_match_rust()
     test_streaming_preamble_detector_and_comp_negotiation()
     test_two_station_hf_session_multiplexed_and_resumable()
     test_l2_api_and_winlink_tnc_shim()

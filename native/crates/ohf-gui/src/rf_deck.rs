@@ -594,11 +594,12 @@ fn draw_passband_sparkline(
     );
 
     if let Some(e) = edges {
-        let bw_lbl = if is_wide { "2.4 kHz wide (-1200..+1200 Hz)" } else { "500 Hz narrow" };
+        let bw_lbl = if is_wide { "2.4 kHz wide (-1200..+1200 Hz)" } else { "400 Hz narrow (-200..+200 Hz)" };
         resp.on_hover_text(format!(
             "16-bin passband channel response ({bw_lbl}, median-normalized):\n\
              Low edge: {:+.1} dB (drop {:.1} dB) · High edge: {:+.1} dB (drop {:.1} dB)\n\
-             Consistent >6 dB outer-edge drop on wide bursts indicates a narrow rig IF filter (< 2.8 kHz).",
+             Edges that stay rolled off (flat center) when averaged over many wide bursts indicate a narrow rig IF filter (< 2.8 kHz);\n\
+             a single burst can also show multipath notches.",
             e.left_edge_db,
             e.left_drop_db.max(0.0),
             e.right_edge_db,
@@ -693,7 +694,7 @@ fn show_channel_health_strip(ui: &mut egui::Ui, ctrl: &Arc<AppController>) {
                             .unwrap_or_default();
                         let tag = format!(
                             "{}: {:.0}% PPV ({:.0} bps){eb}",
-                            if eff.completed { "Last QSO" } else { "Live QSO" },
+                            if eff.ended { "Last QSO" } else { "Live QSO" },
                             eff.pct_of_ppv,
                             eff.goodput_bps
                         );
