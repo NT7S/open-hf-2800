@@ -597,12 +597,21 @@ fn modemd_cli_list_serial_json_and_busy_replay_work() {
     assert!(stdout.contains("offset +1.5 dB"), "stdout={stdout}");
 }
 
-/// Supervised UDP-backend daemon for signal tests: stdout lines are collected in the background.
+/// Supervised UDP-backend daemon for signal tests: stdout/stderr lines are collected in the background.
 #[cfg(unix)]
 struct SignalTestDaemon {
     child: Child,
     _stdin: ChildStdin,
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    err_lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl Drop for SignalTestDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(unix)]
@@ -612,7 +621,7 @@ impl SignalTestDaemon {
         let bin = modemd_bin();
         let mut cmd = if under_nohup {
             let mut c = Command::new("nohup");
-            c.arg(&bin);
+            c.arg("--").arg(&bin);
             c
         } else {
             Command::new(&bin)
@@ -639,11 +648,13 @@ impl SignalTestDaemon {
                 "0",
                 "--kiss-port",
                 "0",
+                "--rx-dir",
+                "",
                 "--no-cw-id",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn ohf-modemd");
         let stdin = child.stdin.take().expect("stdin pipe");
@@ -657,23 +668,42 @@ impl SignalTestDaemon {
                 line.clear();
             }
         });
-        let d = Self {
+        let err_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let err_c = std::sync::Arc::clone(&err_lines);
+        let mut err_reader = BufReader::new(child.stderr.take().expect("stderr pipe"));
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while err_reader.read_line(&mut line).unwrap_or(0) > 0 {
+                err_c.lock().unwrap().push(line.trim_end().to_owned());
+                line.clear();
+            }
+        });
+        let mut d = Self {
             child,
             _stdin: stdin,
             lines,
+            err_lines,
         };
-        assert!(
-            d.wait_for_line("OHF_READY", Duration::from_secs(15)),
-            "daemon did not emit OHF_READY"
-        );
+        if !d.wait_for_line("OHF_READY", Duration::from_secs(15)) {
+            let st = d.child.try_wait().ok().flatten();
+            let out = d.lines.lock().unwrap().clone();
+            let err = d.err_lines.lock().unwrap().clone();
+            panic!(
+                "daemon did not emit OHF_READY (under_nohup={under_nohup}, exit={st:?}, stdout={out:?}, stderr={err:?})"
+            );
+        }
         d
     }
 
-    fn wait_for_line(&self, needle: &str, timeout: Duration) -> bool {
+    fn wait_for_line(&mut self, needle: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if self.lines.lock().unwrap().iter().any(|l| l.contains(needle)) {
                 return true;
+            }
+            if self.child.try_wait().ok().flatten().is_some() {
+                std::thread::sleep(Duration::from_millis(50));
+                return self.lines.lock().unwrap().iter().any(|l| l.contains(needle));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
