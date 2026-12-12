@@ -31,6 +31,7 @@ from .callsign import CallsignAddress, StationIDTracker
 from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, generate_cw_audio
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import (
+    FLAG_FIN,
     MAX_BURST_SUBFRAMES,
     FrameType,
     L2Frame,
@@ -207,6 +208,13 @@ class HeardStation:
 NARROW_SNR_OFFSET_DB = 7.8
 NARROW_EST_SNR_FOR_G1_DB = 10.0  # below this reading on a narrow burst, the peer cannot reliably decode G1
 NARROW_EST_SNR_FOR_N1_DB = 6.0  # below this reading on a narrow burst, the peer cannot reliably decode N1
+# Our outbound-path SNR (peer reports on our bursts) is trusted for the asymmetric SACK gear upgrade only
+# if the latest report is at most this old (matches Rust SACK_UPGRADE_MAX_REPORT_AGE_SEC).
+SACK_UPGRADE_MAX_REPORT_AGE_SEC = 120.0
+# CONNECT / CONN_ACK header flag: this station's wide ACM ladder includes the N1 bridge, so it acts on a
+# rec_gear of N1 in a wide session (peers without it ignore N1). Reuses the FIN bit, meaningless on these
+# frames, so the handshake costs no extra bytes. Matches Rust FLAG_WIDE_N1_BRIDGE.
+FLAG_WIDE_N1_BRIDGE = FLAG_FIN
 
 # Another station calling while our session peer has been silent this long triggers a liveness probe (#3)
 PEER_SILENT_PROBE_SEC = 30.0
@@ -233,6 +241,15 @@ _BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
     ("17m", 18_068_000.0, 18_168_000.0), ("15m", 21_000_000.0, 21_450_000.0), ("12m", 24_890_000.0, 24_990_000.0),
     ("10m", 28_000_000.0, 29_700_000.0), ("6m", 50_000_000.0, 54_000_000.0),
 )
+
+
+def gear_is_wide(gear_id: Any) -> bool:
+    """True for wide (2.4 kHz) gears G1..G7; False for the 400-baud narrow waveforms G0 and N1..N3.
+
+    Matches Rust `GearId::is_wide` (G0 is narrow even though it sits at the bottom of the wide ladder).
+    """
+    g = str(gear_id).strip().upper()
+    return len(g) == 2 and g[0] == "G" and g[1] in "1234567"
 
 
 def _busy_band_key(dial_hz: float | None, narrow: bool) -> str | None:
@@ -294,6 +311,7 @@ class InFlightFrame:
     blocked_until: float = 0.0
     blocked_since: float = 0.0
     is_probe: bool = False  # empty DATA frame checking whether a silent session peer is still there
+    retry_timeout_sec: float = 4.0
 
 
 @dataclass
@@ -355,6 +373,7 @@ class OpenHFLinkEngine:
         self.logger = logger
         self.capabilities: list[str] = list(capabilities) if capabilities is not None else ["chat", "file", "qso"]
         self.peer_capabilities: list[str] = []
+        self.peer_wide_n1_bridge = False  # peer set FLAG_WIDE_N1_BRIDGE on its CONNECT / CONN_ACK
         self.narrow_only = bool(narrow_only)
         self._base_narrow_only: bool = bool(narrow_only)
         self._session_forced_narrow: bool = False
@@ -405,6 +424,10 @@ class OpenHFLinkEngine:
         self.session_carrier_hz: float = USB_CARRIER_HZ
         self._last_connect_seq: int | None = None
         self._last_sent_sack: dict[str, Any] | None = None
+        # When the peer last reported SNR on one of our bursts, and when an upgraded SACK was lost
+        # (no SACK upgrade until a newer outbound report arrives).
+        self._outbound_report_mono: float | None = None
+        self._sack_upgrade_blocked_mono: float | None = None
         self._last_data_ack_seq: int | None = None
         self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
@@ -464,6 +487,15 @@ class OpenHFLinkEngine:
         self.last_hum_freq_hz: float = 0.0
         self.last_delay_spread_ms: float = 0.0
         self.last_doppler_coherence: float = 0.0
+        self.rx_channel_seq: int = 0
+        self.last_rx_doppler_hz: float = 0.0
+        self.last_rx_blanked_frac: float = 0.0
+        self.last_rx_h_profile_db: list[float] = []
+        self.last_rx_h_profile_wide: bool = False
+        self.peer_report_seq: int = 0
+        self.last_peer_rx_snr_db: float | None = None
+        self.last_peer_rx_evm_db: float | None = None
+        self.last_peer_tx_gear: str | None = None
         self.frames_tx: int = 0
         self.frames_rx: int = 0
         self.harq_repairs_tx: int = 0
@@ -593,8 +625,11 @@ class OpenHFLinkEngine:
         self.session_id = 0
         self.peer_capabilities = []
         self.peer_supports_zstd = False
+        self.peer_wide_n1_bridge = False
         self._last_connect_seq = None
         self._last_sent_sack = None
+        self._outbound_report_mono = None
+        self._sack_upgrade_blocked_mono = None
         self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
         if old_peer is not None:
@@ -648,7 +683,7 @@ class OpenHFLinkEngine:
                 dst=self.peer_addr,
                 seq=seq,
                 session_id=self.session_id,
-                flags=make_flags(eot_id=True, narrow=self.narrow_only),
+                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE,
                 meta={
                     "gear": self.acm.current_gear.gear_id,
                     "proto": "ohf2800-l2-v3.2",
@@ -1983,6 +2018,15 @@ class OpenHFLinkEngine:
                 "cw_id_tx_count": int(self.cw_id_tx_count),
                 "calibrating_tx": bool(self._calibrating_tx),
                 "tx_gain": round(float(getattr(self.backend, "tx_gain", 1.0)), 3),
+                "rx_channel_seq": int(self.rx_channel_seq),
+                "rx_doppler_hz": round(float(self.last_rx_doppler_hz), 2),
+                "rx_blanked_frac": round(float(self.last_rx_blanked_frac), 4),
+                "rx_h_profile_db": list(self.last_rx_h_profile_db),
+                "rx_h_profile_wide": bool(self.last_rx_h_profile_wide),
+                "peer_report_seq": int(self.peer_report_seq),
+                "peer_rx_snr_db": round(float(self.last_peer_rx_snr_db), 2) if self.last_peer_rx_snr_db is not None else None,
+                "peer_rx_evm_db": round(float(self.last_peer_rx_evm_db), 2) if self.last_peer_rx_evm_db is not None else None,
+                "peer_tx_gear": self.last_peer_tx_gear,
             }
 
     def is_tx_idle(self) -> bool:
@@ -2059,7 +2103,29 @@ class OpenHFLinkEngine:
             was_fin=fin_f,
             subframes=subs,
             created_time=now,
+            retry_timeout_sec=self.ack_timeout_sec,
         )
+
+    def _rec_gear_for_peer(self, rec: str, use_narrow: bool) -> str:
+        """A wide-session rec_gear of N1 means nothing to a peer without the N1 bridge (its wide ladder has
+        no N1, so it would hold its gear): recommend G0 as before. Matches Rust `rec_gear_for_peer_locked`."""
+        if rec == "N1" and not use_narrow and not self.narrow_only and not self.peer_wide_n1_bridge:
+            return "G0"
+        return rec
+
+    def _compute_retry_timeout_locked(self, is_data_like: bool, is_probe: bool) -> float:
+        """Compute ACK-timeout wait before retrying a frame (matches Rust `compute_retry_timeout_locked`).
+
+        Uses caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST
+        frames so two stations that collide once in half-duplex never stay locked in repeated
+        synchronized collisions.
+        """
+        base = self.ack_timeout_sec
+        if (not is_data_like) or is_probe or self.state != "CONNECTED":
+            return base
+        if self.connect_originator == "local":
+            return base
+        return base + 0.30 * base + random.uniform(0.0, 0.20 * base)
 
     def _emit_state(self) -> None:
         if self.on_state_change is not None:
@@ -3024,7 +3090,7 @@ class OpenHFLinkEngine:
                     is_data_frame = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
                     if (inf.blocked_until > 0.0 and now < inf.blocked_until) or (yielding_after_sack and is_data_frame):
                         pass
-                    elif inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= self.ack_timeout_sec:
+                    elif inf.attempts == 0 or inf.nack_ready or (now - inf.last_tx_time) >= inf.retry_timeout_sec:
                         probe_limit = min(PEER_PROBE_ATTEMPTS, self.max_harq_attempts)
                         probe_failed = inf.is_probe and inf.attempts >= probe_limit
                         is_data_like = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
@@ -3097,6 +3163,7 @@ class OpenHFLinkEngine:
                             inf.rv = 0
                         inf.attempts += 1
                         inf.last_tx_time = now
+                        inf.retry_timeout_sec = self._compute_retry_timeout_locked(is_data_like, inf.is_probe)
                         is_id = inf.frame.ftype in (FrameType.CONNECT, FrameType.DISCONNECT, FrameType.ID_FRAME)
                         to_tx = (
                             inf.wire_bytes,
@@ -3163,9 +3230,23 @@ class OpenHFLinkEngine:
                 return "G0", "G0"
             return "N1", recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms)
         if heard_narrow:
-            # G0 inside a wide session: hold G0 until narrow SNR says G1 would work (#4) AND
-            # delay spread is within wide 2400-baud equalizer span (l_post=11 -> 4.58 ms, tau_rms < 2.25 ms).
+            # 400-baud narrow burst inside a wide session:
+            # - Below N1 threshold: hold G0 (80 bps).
+            # - Between N1 threshold and +10 dB narrow SNR (or delay spread >= 2.25 ms, beyond wide
+            #   l_post=4.58 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 without the 7.8 dB
+            #   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
+            #   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
+            # - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
             if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 2.25:
+                n1_idx = self.acm.index_map.get("N1")
+                n1_allowed = n1_idx is not None and self.acm.min_idx <= n1_idx <= self.acm.max_idx
+                if n1_allowed:
+                    heard_n1 = bool(rx_res.header is not None and rx_res.header.gear_id == "N1")
+                    n_rec = recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms)
+                    if (est >= NARROW_EST_SNR_FOR_N1_DB and n_rec != "G0") or (
+                        heard_n1 and bool(rx_res.payload_ok) and est >= 5.0
+                    ):
+                        return "N1", "N1"
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
         return wide_reply, self.acm.recommend_gear_for_snr(
@@ -3212,15 +3293,50 @@ class OpenHFLinkEngine:
         # Compact 32-byte L2 v2 binary SACK fits in a single G2 codeword (0.56 s) when wide ACK arrives at +8 dB+
         # AND our own TX ACM toward this peer is at G2+ (#39: never transmit HARQ NACKs at G2, and step down
         # immediately on peer NACK / duplicate-seq feedback over asymmetric HF paths).
+        heard_narrow = bool(rx_res.header is not None and rx_res.header.narrow_mode)
+        g2_idx = self.acm.index_map.get("G2")
         fast_ok = (
             bool(ok)
             and not force_robust
             and rx_res.est_snr_db >= 8.0
-            and self.acm.max_idx >= 2
-            and self.acm.current_idx >= 2
-            and not (rx_res.header is not None and rx_res.header.narrow_mode)
+            and g2_idx is not None
+            and self.acm.max_idx >= g2_idx
+            and self.acm.current_idx >= g2_idx
+            and not heard_narrow
         )
         ack_gear, rec_gear = self._reply_and_rec_gear(rx_res, use_narrow, "G2" if fast_ok else self.control_gear)
+        rec_gear = self._rec_gear_for_peer(rec_gear, use_narrow)
+        sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
+        # Asymmetric HF path optimization: if the incoming burst was weak/narrow (G0/N1) but our
+        # OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via peer SACKs,
+        # send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
+        now_m = time.monotonic()
+        fresh_outbound = (
+            self._outbound_report_mono is not None
+            and (now_m - self._outbound_report_mono) <= SACK_UPGRADE_MAX_REPORT_AGE_SEC
+            and (self._sack_upgrade_blocked_mono is None or self._outbound_report_mono > self._sack_upgrade_blocked_mono)
+        )
+        if sess_bound and ok and not force_robust and not use_narrow and fresh_outbound:
+            out_snr = self.acm.snr_ewma_db
+            if out_snr is not None and ack_gear in ("G0", "N1"):
+                out_gear = self.acm.current_gear.gear_id
+                out_is_wide = out_gear not in ("G0", "N1", "N2", "N3")
+                if rx_res.delay_spread_ms < 2.25 and out_is_wide and out_snr >= 3.0:
+                    ack_gear = self.control_gear
+                elif ack_gear == "G0" and out_gear == "N1" and out_snr >= -1.5:
+                    ack_gear = "N1"
+        elif force_robust and heard_narrow and self._last_sent_sack is not None:
+            # Our previous SACK was lost: step strictly down and stop upgrading SACKs until the peer
+            # reports on our outbound path again.
+            prev_g = str(self._last_sent_sack.get("gear_id", ""))
+            if prev_g != "G0":
+                self._sack_upgrade_blocked_mono = now_m
+            prev_is_wide = prev_g not in ("G0", "N1", "N2", "N3", "")
+            ack_is_wide = ack_gear not in ("G0", "N1", "N2", "N3")
+            if prev_is_wide and ack_is_wide:
+                ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
+            elif prev_g == "N1" and ack_gear == "N1":
+                ack_gear = "G0"
         meta: dict[str, Any] = {
             "ack_seq": int(ack_seq),
             "ok": bool(ok),
@@ -3242,7 +3358,6 @@ class OpenHFLinkEngine:
             flags=make_flags(narrow=use_narrow),
             meta=meta,
         )
-        sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
         if sess_bound:
             self._last_sent_sack = {
                 "sack_seq": sack_seq,
@@ -3531,6 +3646,13 @@ class OpenHFLinkEngine:
             self.last_rx_cfo_hz = rx.total_cfo_hz
             self.last_delay_spread_ms = rx.delay_spread_ms
             self.last_doppler_coherence = rx.doppler_coherence
+            self.rx_channel_seq += 1
+            self.last_rx_doppler_hz = float(getattr(rx, "est_doppler_hz", 0.0))
+            self.last_rx_blanked_frac = float(getattr(rx, "blanked_fraction", 0.0))
+            ch_prof = getattr(rx, "ch_h_profile_db", None)
+            if ch_prof:
+                self.last_rx_h_profile_db = [round(float(v), 1) for v in ch_prof]
+                self.last_rx_h_profile_wide = gear_is_wide(rx.header.gear_id)
             if rx.hum_freq_hz > 0.0:
                 self.last_hum_freq_hz = rx.hum_freq_hz
             if rx.harq_combined and rx.payload_ok:
@@ -4051,6 +4173,7 @@ class OpenHFLinkEngine:
                 self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                 p_caps = frame.meta.get("caps", [])
                 self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
+                self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                 reply_gear, rec_gear = self._reply_and_rec_gear(rx, self.narrow_only, self.control_gear)
                 self.acm.update_from_feedback(peer_recommended_gear=rec_gear, acked=True, rv_used=0)
                 reply = L2Frame(
@@ -4059,12 +4182,12 @@ class OpenHFLinkEngine:
                     dst=frame.src,
                     seq=self._alloc_seq(),
                     session_id=self.session_id,
-                    flags=make_flags(eot_id=True, narrow=self.narrow_only),
+                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE,
                     meta={
                         "ack_seq": frame.seq,
                         "snr": int(round(float(rx.est_snr_db))),
                         "evm": int(round(float(rx.evm_db))),
-                        "rec_gear": rec_gear,
+                        "rec_gear": self._rec_gear_for_peer(rec_gear, self.narrow_only),
                         "comp": supported_comp_names(),
                         "caps": list(self.capabilities),
                     },
@@ -4138,6 +4261,7 @@ class OpenHFLinkEngine:
                     self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                     p_caps = frame.meta.get("caps", [])
                     self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
+                    self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                     self.acm.update_from_feedback(
                         rx_snr_db=frame.meta.get("snr"),
                         rx_evm_db=frame.meta.get("evm"),
@@ -4233,6 +4357,15 @@ class OpenHFLinkEngine:
                     and frame.src == self.peer_addr
                     and sess_ok
                 ):
+                    inf_narrow = inf.gear_id in ("G0", "N1", "N2", "N3")
+                    if (not self.narrow_only) and inf_narrow:
+                        acm_snr = (float(peer_snr) - NARROW_SNR_OFFSET_DB) if peer_snr is not None else None
+                        acm_evm = (float(peer_evm) + NARROW_SNR_OFFSET_DB) if peer_evm is not None else None
+                    else:
+                        acm_snr = peer_snr
+                        acm_evm = peer_evm
+                    if acm_snr is not None:
+                        self._outbound_report_mono = time.monotonic()
                     if ok:
                         # If a single lost burst/SACK forced a self-decodable RV3 retry (with zero NACKs),
                         # treat as RV1-equivalent hold rather than falsely stepping down ACM at high SNR (#1).
@@ -4249,8 +4382,8 @@ class OpenHFLinkEngine:
                         self._in_flight = None
                         tx_check_gear = inf.gear_id
                         self.acm.update_from_feedback(
-                            rx_snr_db=peer_snr,
-                            rx_evm_db=peer_evm,
+                            rx_snr_db=acm_snr,
+                            rx_evm_db=acm_evm,
                             peer_recommended_gear=rec_gear,
                             acked=True,
                             rv_used=rv_used,
@@ -4280,8 +4413,8 @@ class OpenHFLinkEngine:
                             f"retrying {len(missing)} selectively"
                         )
                         self.acm.update_from_feedback(
-                            rx_snr_db=peer_snr,
-                            rx_evm_db=peer_evm,
+                            rx_snr_db=acm_snr,
+                            rx_evm_db=acm_evm,
                             peer_recommended_gear=rec_gear,
                             acked=True,
                             rv_used=1,
@@ -4292,8 +4425,8 @@ class OpenHFLinkEngine:
                         inf.peer_has_rv0 = inf.rv >= 1
                         inf.had_harq_nack = True
                         inf.nack_ready = True
-                        if peer_snr is not None:
-                            self.acm.update_from_feedback(rx_snr_db=peer_snr, rx_evm_db=peer_evm, acked=True, rv_used=1)
+                        if acm_snr is not None:
+                            self.acm.update_from_feedback(rx_snr_db=acm_snr, rx_evm_db=acm_evm, acked=True, rv_used=1)
                 elif ack_seq in self._recent_ack_req_dgrams:
                     # Stateless 1-shot DGRAM ACK (e.g. from an APRS iGate or QSO peer)!
                     _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
@@ -4316,9 +4449,21 @@ class OpenHFLinkEngine:
                 ):
                     # Peer sent link-quality feedback for a control frame (e.g. NACK on one of our SACKs
                     # over an asymmetric HF path, #39): apply ACM downshift so subsequent SACKs step down!
+                    # The report is on our last SACK burst: put a narrow (G0/N1) SACK on the wide ACM scale.
+                    sack_gear = (
+                        str(self._last_sent_sack.get("gear_id", ""))
+                        if self._last_sent_sack is not None and self._last_sent_sack.get("sack_seq") == ack_seq
+                        else None
+                    )
+                    fb_snr, fb_evm = peer_snr, peer_evm
+                    if (not self.narrow_only) and sack_gear in ("G0", "N1", "N2", "N3"):
+                        fb_snr = (float(peer_snr) - NARROW_SNR_OFFSET_DB) if peer_snr is not None else None
+                        fb_evm = (float(peer_evm) + NARROW_SNR_OFFSET_DB) if peer_evm is not None else None
+                    if sack_gear is not None and fb_snr is not None:
+                        self._outbound_report_mono = time.monotonic()
                     self.acm.update_from_feedback(
-                        rx_snr_db=peer_snr,
-                        rx_evm_db=peer_evm,
+                        rx_snr_db=fb_snr,
+                        rx_evm_db=fb_evm,
                         peer_recommended_gear=rec_gear,
                         acked=bool(ok),
                         rv_used=0 if ok else 3,
@@ -4348,6 +4493,12 @@ class OpenHFLinkEngine:
                             session_bound=bool(self._last_sent_sack["sess_bound"]),
                         )
             if tx_check_gear is not None:
+                if peer_snr is not None or peer_evm is not None:
+                    with self._lock:
+                        self.peer_report_seq += 1
+                        self.last_peer_rx_snr_db = peer_snr
+                        self.last_peer_rx_evm_db = peer_evm
+                        self.last_peer_tx_gear = str(tx_check_gear)
                 self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
                 self.on_dgram_ack(dgram_ack_evt)
@@ -4389,6 +4540,7 @@ class OpenHFLinkEngine:
                 carrier_hz=reply_slot,
                 session_id=sess_id,
                 force_robust=is_dup,
+                expect_peer_followup=(not frame.is_urgent) and (not frame.is_fin),
             )
             with self._lock:
                 delivered = self._deliver_stream_subframe_locked(

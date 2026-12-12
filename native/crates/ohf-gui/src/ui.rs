@@ -216,6 +216,7 @@ impl OhfGuiApp {
             profile_name,
             auto_cq,
             update_state,
+            coaching,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -228,6 +229,7 @@ impl OhfGuiApp {
                 st.profile_name.clone(),
                 st.auto_cq.clone(),
                 st.update_state.clone(),
+                st.coaching.snapshot(std::time::Instant::now()),
             )
         };
 
@@ -680,6 +682,30 @@ impl OhfGuiApp {
                         .clone()
                         .unwrap_or_else(|| "Peer-reported EVM <= -26 dB confirms clean <2.8 kHz TX".into());
                     pill(ui, &lbl, bg, fg).on_hover_text(tip);
+
+                    let showing_check_alc = st.tx_check.state == "not_confirmed"
+                        && st.tx_check.best_evm_db.unwrap_or(-30.0) > -20.0
+                        && st.tx_check.reports >= 10;
+                    if !showing_check_alc {
+                        if let Some(alert) = &coaching.tx_drive_alert {
+                            pill(
+                                ui,
+                                alert.pill_label(),
+                                Color32::from_rgb(148, 52, 22),
+                                Color32::from_rgb(255, 226, 195),
+                            )
+                            .on_hover_text(alert.tooltip());
+                        }
+                    }
+                    if let Some(alert) = &coaching.narrow_filter_alert {
+                        pill(
+                            ui,
+                            alert.pill_label(),
+                            Color32::from_rgb(122, 82, 16),
+                            Color32::from_rgb(255, 234, 165),
+                        )
+                        .on_hover_text(alert.tooltip());
+                    }
 
                     if st.rx_audio_drops > 0 {
                         let drop_lbl = format!("RX DROPS: {}", st.rx_audio_drops);

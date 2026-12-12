@@ -21,7 +21,14 @@ for sub in ("windows", "linux", "arch"):
 
 from build_arch import arch_pkgver, create_source_tarball, render_pkgbuild_for_local_tarball  # noqa: E402
 import build_linux  # noqa: E402
-from build_linux import create_tar_gz, deb_version, normalize_linux_arch, stage_tarball_tree  # noqa: E402
+from build_linux import (  # noqa: E402
+    appimage_filename,
+    bundle_appimage_runtime_libs,
+    create_tar_gz,
+    deb_version,
+    normalize_linux_arch,
+    stage_tarball_tree,
+)
 from build_windows import create_portable_zip, read_workspace_version, to_numeric_version  # noqa: E402
 from smoke_test import LineReader, check_required_files  # noqa: E402
 from stage_licenses import (  # noqa: E402
@@ -133,6 +140,8 @@ class PortableArchiveTests(unittest.TestCase):
             control = (root / "DEBIAN/control").read_text(encoding="utf-8")
             self.assertIn("Version: 0.5.0~beta.1", control)
             self.assertIn("libegl1", control)
+            self.assertIn("libxkbcommon-x11-0", control)
+            self.assertTrue((root / "usr/share/metainfo/open-hf-2800.appdata.xml").is_file())
             for name in ("postinst", "prerm", "postrm"):
                 script = root / "DEBIAN" / name
                 self.assertTrue(script.read_text(encoding="utf-8").startswith("#!/bin/sh\n"))
@@ -170,6 +179,67 @@ class PortableArchiveTests(unittest.TestCase):
         self.assertIn('- "preview-*"', wf)
         self.assertIn("startsWith(github.ref, 'refs/tags/preview-')", wf)
         self.assertIn('VER="${TAG#preview-}"', wf)
+        # Linux x86_64 release builds against Ubuntu 22.04 LTS (glibc 2.35) and catalog-named AppImage.
+        self.assertIn("runs-on: ubuntu-22.04", wf)
+        self.assertIn("dist/linux/release/Open-HF-2800-*-x86_64.AppImage", wf)
+        self.assertIn("xvfb-run", wf)
+
+    def test_appimage_filename_and_runtime_lib_bundling(self) -> None:
+        name = appimage_filename("v0.5.0-beta.2", "x86_64")
+        self.assertEqual(name, "Open-HF-2800-0.5.0-beta.2-x86_64.AppImage")
+        self.assertNotIn("linux", name.lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ohf-gui").write_bytes(b"ELF-gui")
+            (t / "ohf-modemd").write_bytes(b"ELF-modemd")
+            stage = t / "stage"
+            stage_tarball_tree(stage, t / "ohf-gui", t / "ohf-modemd", "0.5.0-beta.2", include_rust_licenses=False)
+
+            # Missing required runtime libraries must fail loudly instead of shipping a broken AppImage.
+            empty_libs = t / "empty_libs"
+            empty_libs.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                bundle_appimage_runtime_libs(t / "bad.AppDir", "x86_64", lib_search_dirs=[empty_libs])
+
+            fake_libs = t / "libs"
+            fake_libs.mkdir()
+            for soname in (
+                "libxkbcommon.so.0",
+                "libxkbcommon-x11.so.0",
+                "libxcb-xkb.so.1",
+                "libXcursor.so.1",
+                "libXi.so.6",
+            ):
+                (fake_libs / soname).write_bytes(b"ELF-so")
+
+            calls: list[list[str]] = []
+            orig_run = build_linux.run
+            orig_which = build_linux.shutil.which
+            out_appimage = t / name
+
+            def fake_run(cmd: list[str], cwd=None, env=None) -> None:
+                calls.append(cmd)
+                out_appimage.write_bytes(b"FAKE-APPIMAGE")
+
+            build_linux.run = fake_run
+            build_linux.shutil.which = lambda exe: "/usr/local/bin/appimagetool" if "appimagetool" in exe else orig_which(exe)
+            try:
+                build_linux.build_appimage(stage, t / "work", "x86_64", out_appimage, lib_search_dirs=[fake_libs])
+            finally:
+                build_linux.run = orig_run
+                build_linux.shutil.which = orig_which
+
+            appdir = t / "work" / "open-hf-2800-x86_64.AppDir"
+            self.assertTrue((appdir / "usr/lib/libxkbcommon-x11.so.0").is_file())
+            self.assertTrue((appdir / "usr/lib/libxkbcommon-x11.so").is_symlink())
+            self.assertEqual(os.readlink(appdir / "usr/lib/libxkbcommon-x11.so"), "libxkbcommon-x11.so.0")
+            self.assertTrue((appdir / "usr/lib/libxkbcommon.so.0").is_file())
+            self.assertTrue((appdir / "usr/lib/libxcb-xkb.so.1").is_file())
+            self.assertTrue((appdir / "usr/share/metainfo/open-hf-2800.appdata.xml").is_file())
+            apprun = (appdir / "AppRun").read_text(encoding="utf-8")
+            self.assertIn('LD_LIBRARY_PATH="$HERE/usr/lib', apprun)
+            self.assertEqual(calls[0][0], "/usr/local/bin/appimagetool")
 
 
 class ArchPkgbuildTests(unittest.TestCase):

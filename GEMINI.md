@@ -1,6 +1,6 @@
-# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality)
+# Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-11, after Claude's review of the link-quality work (`e05c51f..f11e0e0` on `feat/v0.5-packaging`) and the fixes committed with this file.
+Last updated 2026-12-12, after Claude's review of `9b8c724` on `feat/v0.5-skywave-acm-fixes` and the fixes committed with this file.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -159,6 +159,58 @@ Reviewed the `ohf-bench` crate from `e05c51f..f11e0e0` (Claude, 2026-12-11).
 - `timeout_count` counts long idle gaps as timeouts.
 - `max_ticks = 4000` ends a run without saying so.
 - The `normal_inv_cdf` doc comment says Acklam, but the code uses Newton iterations.
+
+## GUI coaching (`feat/v0.5-gui-coaching`) — review results
+
+Reviewed `0eaf26f` (sounder header-CRC gate, low-SNR CIR denoising, debiased Doppler coherence, kiwirecorder `--ncomp`) and `03b08ad` (coaching pills, H(f) sparkline, channel-health strip, post-QSO efficiency summary) on top of `main` (Claude, 2026-12-11).
+
+**Verified correct:**
+- The debiased coherence is identical in Rust `measure_uw_channel_metrics` and Python `BenchModem`.
+- The capacity math moved into `ohf-proto::capacity` byte for byte.
+- `rx_channel_seq` and `peer_report_seq` are bumped at the same points in Rust and Python.
+- The capture-script changes are sound.
+- **TX DRIVE HOT** behaves well on simulated rigs (Rapp PA presets, G3/G5/G7, 14–35 dB). It never fires on a clean linear, Class AB or DPD rig, where the SNR–EVM gap stays at +1 to +2.5 dB, or more only where EVM is already better than −26 dB. It does fire on `OverdrivenAlc` from about 22–26 dB SNR.
+
+**Fixed (with tests; each fails without its fix):**
+1. **NARROW IF FILTER fired on ordinary multipath and missed real narrow filters (important).** The old check latched after three bursts in a row with a ≥6 dB edge drop.
+   - *False alarms:* a 0.5 ms two-path echo with no filter (close to the ITU "quiet" channel) latched it in every seed. Any echo at a fractional-symbol delay rolls off the band edges of the symbol-rate H(f) whenever it adds in phase with the main path, and those bursts also read as near-zero delay spread.
+   - *Misses:* the bench IF model's 2.4/2.2 kHz filters only drop the edge bins 1.5–3 dB, so only 1.8 kHz was caught.
+   - *New `IfFilterDetector` (`ohf-app::coaching`), which requires all of the following over a 30-burst window (24 minimum):*
+     - the window's *median* delay spread is ≤ 0.05 ms (bursts are not gated one by one, which would keep exactly the filter-like bursts);
+     - the linear-power-averaged profile has a flat center (≤ 1.5 dB spread) and monotonic edge roll-off: one edge ≥ 2.0 dB, or both ≥ 1.2 dB;
+     - each edge counted rolls off (≥ 0.8 dB) on ≥ 75 % of the window's bursts individually;
+     - it clears when both edges slope < 0.9 dB, and resets on a QSY of 500 Hz or more.
+   - *Validation (bench, G4, 10/15/25 dB):* it fires for 2.6, 2.4, 2.2 and 1.8 kHz and for 2.4 kHz shifted 200 Hz. It is silent with no filter, 3.0 kHz, 2.8 kHz and 2.8 kHz shifted 300 Hz (one borderline seed at 15 dB), and across 54 two-path runs of 90 bursts (0.1–1 ms, 0.05–1 Hz). Known miss: a 2.4 kHz filter combined with a 0.5 ms echo.
+   - *Tests:* `ohf-bench/tests/coaching_detector_tests.rs`, end to end through the real decoder (`ohf-app` is now an `ohf-bench` dev-dependency, one new `Cargo.lock` line). They fail with the old-style settings. Also the `ohf-app` unit tests `narrow_if_filter_latches_on_window_average_and_resets_on_qsy` and `narrow_if_filter_ignores_intermittent_multipath_bowls`.
+2. **G0 width parity.** *Corrected 2026-12-12:* this item was wrong as first committed. Rust `GearId::is_wide()` treats G0 as **narrow** (400-baud waveform), so the original Python G1–G7 list was right. `link_engine.gear_is_wide` now returns True for G1–G7 only. Test: `test_coaching_status_fields_match_rust`.
+3. **Python `_status_change_key` ignored the coaching counters**, so new readings waited up to 2 s for the periodic resend. It now includes `rx_channel_seq` and `peer_report_seq` (same test).
+4. **Health strip said "Fast Doppler (gear capped)" from 2.0 Hz**, but ACM only caps when coherence < 0.935 (about 2.2 Hz), in wide mode, at SNR ≥ 8 dB. It now says "(gear capped)" only under those conditions, and plain "Fast Doppler" otherwise. The narrow sparkline tooltip now says 400 Hz. Test: `channel_health_explains_acm_hold_reasons`.
+5. **Session efficiency summary:**
+   - it was seeded with the last SNR heard before the session; now it uses only readings that are new in a snapshot;
+   - `completed` was true for any ended session; now there are `ended`, `completed` (false for `timeout`/`aborted`) and `end_reason`, and a lost link reads "(link lost)";
+   - the GUI's Last/Live label uses `ended`.
+   - Test: `session_summary_ignores_pre_session_snr_and_flags_link_loss`.
+
+**Not changed:** the session's elapsed time includes any period the GUI lost contact with the daemon (the QSO was still running). The TX-drive check excludes G0, as before.
+
+## Skywave ACM fixes (`9b8c724`, `feat/v0.5-skywave-acm-fixes`) — review results
+
+Reviewed by Claude on 2026-12-12: the N1 bridge on the wide ladder, the asymmetric SACK gear upgrade, the DATA post-SACK yield, and caller/responder retry separation.
+
+**Verified:**
+- Rust and Python match.
+- On the new `asymmetric_skywave_qrp_to_beam` scenario, the parent engine reaches 17 bps and does not finish; `9b8c724` reaches 23 bps and passes; with the fixes below it reaches 26 bps.
+- The core and stress scorecards are bit-identical before and after. Note that they never reach G0/N1 or several losses in a row, so they don't test these paths.
+
+**Fixed (with tests):**
+1. **Loss cascade.** Inserting N1 into the ladder made one lost burst at G2 drop to narrow N1, because the cascade counted ladder positions. The cascade (`AcmController::loss_rungs` / `ACMController._loss_rungs`) now skips N1 on the wide ladder, so it is exactly as before N1 was added (G2→G1→G0, G4→G2→G1→G0). A loss at N1 drops to G0, and N1 is entered only on SNR or the peer's recommendation. Tests: the `acm.rs` ladder test and `test_loss_cascade_skips_n1_bridge`.
+2. **Asymmetric SACK upgrade on stale data.** The upgrade now requires an outbound SNR report from the peer within `SACK_UPGRADE_MAX_REPORT_AGE_SEC` (120 s). After a duplicate shows a faster SACK was lost, it stays off until a newer report arrives. Before, every new frame tried G1 again. Tests: the engine skywave test and the Python test, sections 2c.
+3. **SACK feedback that matched no in-flight frame skipped the 7.8 dB correction.** A report on one of our G0/N1 SACKs now goes onto the wide ACM scale, and it also counts as an outbound report. Tests: Rust skywave test, and Python 2d (fails without the fix).
+4. **N1 thresholds on the wide ladder** are now the narrow ladder's N1 values minus 7.8 dB: min −2.8, upshift −1.3 (were −3.5 / −2.0).
+5. **Mixed versions.** An older peer ignores a wide-session `rec_gear` of N1 and holds its gear. Stations now set `FLAG_WIDE_N1_BRIDGE` on CONNECT and CONN_ACK. This reuses the FIN bit, which nothing reads on those frames, because a meta entry would push both frames into a longer G1 burst (+0.3 s each). Peers that don't set it get G0 instead of N1. Tests: the `l2_engine_tests` handshake, the Rust and Python rec-gear checks, and `test_connect_handshake_advertises_wide_n1_bridge`.
+6. `test_skywave_acm_fixes.py` now runs in CI.
+
+**Not changed:** with the default 4 s ACK timeout, the responder retries 1.2–2.0 s after the caller. That is shorter than a G0 (7.9 s) or N1 (2.7 s) burst, so collision avoidance still depends on the busy detector catching the caller's retry.
 
 ## Ground rules that apply to all of the above
 

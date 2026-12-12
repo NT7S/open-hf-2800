@@ -378,7 +378,7 @@ pub fn stress_scenarios() -> Vec<QsoScenario> {
     ]
 }
 
-/// Additional 7 real-world scenarios included in `--suite extended` (complete 25-scenario matrix).
+/// Additional 9 real-world scenarios included in `--suite extended` (complete 27-scenario matrix).
 pub fn backlog_scenarios() -> Vec<QsoScenario> {
     let longpath_ch = ChannelConfig {
         name: "Trans-Equatorial Long-Path (5.0 ms, 0.8 Hz)".to_owned(),
@@ -529,10 +529,32 @@ pub fn backlog_scenarios() -> Vec<QsoScenario> {
             120.0,
             3008,
         ),
+        // B9. Asymmetric 20m skywave (weak dipole A->B +4 dB PEP vs strong beam B->A +22 dB PEP):
+        // models real 20m NT7S-2 <-> K5PO QSO (N1 weak-skywave bridge + asymmetric G1 SACK upgrade).
+        {
+            let mut sc = make_scenario(
+                "asymmetric_skywave_qrp_to_beam",
+                "Asymmetric 20m skywave: weak dipole A->B (+4 dB PEP Mod) vs strong beam B->A (+22 dB PEP Mod)",
+                PathProfile::new(4.0, ChannelPreset::Moderate, PaPreset::Tier1ClassAb),
+                PathProfile::new(22.0, ChannelPreset::Moderate, PaPreset::Tier1ClassAb),
+                false,
+                960,
+                14_115_000.0,
+                6.0,
+                5,
+                5,
+                360.0,
+                3009,
+            );
+            sc.reverse_chat_msgs = vec![
+                (85.0, "QSL NT7S-2 solid copy on the beam, file coming through!".to_owned()),
+            ];
+            sc
+        },
     ]
 }
 
-/// Complete 25-scenario extended matrix (`--suite extended`: 12 core + 6 stress + 7 backlog).
+/// Complete 27-scenario extended matrix (`--suite extended`: 12 core + 6 stress + 9 backlog).
 pub fn extended_scenarios() -> Vec<QsoScenario> {
     let mut all = canonical_scenarios();
     all.extend(stress_scenarios());
@@ -559,7 +581,7 @@ pub fn fast_smoke_scenarios() -> Vec<QsoScenario> {
         .collect()
 }
 
-/// Look up any scenario across all 25 suites (`core`, `stress`, `backlog`) by exact name.
+/// Look up any scenario across all 27 suites (`core`, `stress`, `backlog`) by exact name.
 pub fn scenario_by_name(name: &str) -> Option<QsoScenario> {
     let target = name.trim().to_ascii_lowercase();
     extended_scenarios()

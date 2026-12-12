@@ -432,6 +432,33 @@ pub struct LinkStatus {
     /// 50 ms RX blocks shed by backpressure in the last 30 seconds (used for non-sticky HUD warning).
     #[serde(default)]
     pub rx_scans_shed_recent: u64,
+    /// Monotonic counter incremented on each decoded RX burst with channel telemetry.
+    #[serde(default)]
+    pub rx_channel_seq: u64,
+    /// Latest UW-estimated Doppler spread (Hz), debiased at low SNR.
+    #[serde(default)]
+    pub rx_doppler_hz: f32,
+    /// Latest impulse QRN blanker fraction (`0.0..=1.0`).
+    #[serde(default)]
+    pub rx_blanked_frac: f32,
+    /// Latest 16-bin passband channel magnitude profile (dB, median-normalized around 0 dB).
+    #[serde(default)]
+    pub rx_h_profile_db: Vec<f32>,
+    /// True if `rx_h_profile_db` came from a wide burst (`G1`-`G7`, 2.4 kHz passband).
+    #[serde(default)]
+    pub rx_h_profile_wide: bool,
+    /// Monotonic counter incremented on each peer SACK carrying SNR/EVM feedback for our TX.
+    #[serde(default)]
+    pub peer_report_seq: u64,
+    /// Latest peer-reported SNR (dB) of our transmitted bursts.
+    #[serde(default)]
+    pub peer_rx_snr_db: Option<f32>,
+    /// Latest peer-reported EVM (dB) of our transmitted bursts.
+    #[serde(default)]
+    pub peer_rx_evm_db: Option<f32>,
+    /// Gear of our transmitted burst measured by `peer_rx_snr_db` / `peer_rx_evm_db`.
+    #[serde(default)]
+    pub peer_tx_gear: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

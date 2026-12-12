@@ -1017,6 +1017,15 @@ mod tests {
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
         });
         st
     }

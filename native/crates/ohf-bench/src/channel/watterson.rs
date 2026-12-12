@@ -3,7 +3,7 @@
 //! Direct Rust port of `sim/open_hf_sim/channels.py` extended with continuous RF-time
 //! phase tracking across consecutive QSO bursts and exact ground-truth `|H(t, f)|^2` reporting.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use num_complex::Complex64;
 use rustfft::FftPlanner;
@@ -88,42 +88,7 @@ impl ChannelPreset {
     }
 }
 
-/// High-precision `erf(x)` (Abramowitz & Stegun 7.1.26 / Winitzki + Newton; max error < 1.5e-7,
-/// accurate to ~1e-12 after Halley/Maclaurin for small |x|).
-pub fn erf_approx(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    if ax > 6.0 {
-        return sign;
-    }
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-/// Inverse standard normal CDF `Phi^-1(p)` for `p in (0, 1)` via Acklam rational approximation
-/// refined by Newton iterations on `erf_approx`.
-pub fn normal_inv_cdf(p: f64) -> f64 {
-    let u = (2.0 * p.clamp(1e-15, 1.0 - 1e-15)) - 1.0;
-    let mut z = 2.0_f64.sqrt()
-        * u.signum()
-        * (-(1.0 - u * u).max(1e-15).ln()).max(0.0).sqrt()
-        * 0.7;
-    let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
-    let inv_sqrt2pi = 1.0 / (2.0 * PI).sqrt();
-    for _ in 0..8 {
-        let e = erf_approx(z * inv_sqrt2);
-        let pdf = inv_sqrt2pi * (-0.5 * z * z).exp();
-        if pdf < 1e-15 {
-            break;
-        }
-        z -= (e - u) / (2.0 * pdf);
-    }
-    z
-}
+pub use ohf_proto::capacity::{erf_approx, normal_inv_cdf};
 
 /// Stratified standard-normal quantiles normalized to exact zero mean and unit variance.
 pub fn normal_quantiles(m: usize) -> Vec<f64> {

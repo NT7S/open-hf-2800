@@ -316,6 +316,8 @@ fn end_to_end_two_station_rf_qso_file_urgent_chat_conn_busy_beacon_and_dgram_ack
         "A and B should reach CONNECTED"
     );
     assert!(eng_a.current_tx_gear() as u8 >= GearId::G4 as u8);
+    // Both ends advertise the wide-ladder N1 bridge in CONNECT / CONN_ACK.
+    assert!(eng_a.peer_supports_wide_n1() && eng_b.peer_supports_wide_n1());
 
     // 4. Third station K7POTA calls B -> B rejects with CONN_BUSY
     eng_c.connect("KH6/W1ABC-2", None, None).unwrap();

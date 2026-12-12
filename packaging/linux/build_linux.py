@@ -52,6 +52,114 @@ def deb_version(version: str) -> str:
     return clean
 
 
+def appimage_filename(version: str, artifact_arch: str) -> str:
+    """Return the catalog-compliant AppImage filename (no redundant 'linux', GUI-cased name)."""
+    clean = version.strip().lstrip("vV")
+    return f"Open-HF-2800-{clean}-{artifact_arch}.AppImage"
+
+
+# Non-system X11/keyboard libraries dlopen()'d at runtime by ohf-gui (winit / xkbcommon-dl).
+# Core system / GPU / audio / libc libraries (libc, libGL, libEGL, libvulkan, libX11, libxcb,
+# libasound, libudev, libfontconfig) are intentionally excluded per the AppImage excludelist.
+APPIMAGE_REQUIRED_DLOPEN_LIBS: tuple[tuple[str, str | None], ...] = (
+    ("libxkbcommon.so.0", "libxkbcommon.so"),
+    ("libxkbcommon-x11.so.0", "libxkbcommon-x11.so"),
+    ("libxcb-xkb.so.1", None),
+)
+APPIMAGE_OPTIONAL_DLOPEN_LIBS: tuple[tuple[str, str | None], ...] = (
+    ("libXcursor.so.1", "libXcursor.so"),
+    ("libXi.so.6", "libXi.so"),
+    ("libXrender.so.1", None),
+    ("libXfixes.so.3", None),
+    ("libXext.so.6", None),
+    ("libX11-xcb.so.1", "libX11-xcb.so"),
+    ("libXrandr.so.2", None),
+)
+
+
+def _ldconfig_library_map(artifact_arch: str) -> dict[str, Path]:
+    """Return `{soname: path}` from `ldconfig -p` filtered to `artifact_arch`."""
+    ldconfig = shutil.which("ldconfig") or ("/sbin/ldconfig" if Path("/sbin/ldconfig").is_file() else None)
+    if not ldconfig:
+        return {}
+    arch_tag = "x86-64" if artifact_arch == "x86_64" else "AArch64"
+    res = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return {}
+    found: dict[str, Path] = {}
+    for line in res.stdout.splitlines():
+        if "=>" not in line or arch_tag not in line:
+            continue
+        left, right = line.split("=>", 1)
+        soname = left.strip().split(" ", 1)[0]
+        target = Path(right.strip())
+        if soname and soname not in found and target.is_file():
+            found[soname] = target
+    return found
+
+
+def _default_lib_dirs(artifact_arch: str) -> list[Path]:
+    if artifact_arch == "x86_64":
+        return [
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/lib/x86_64-linux-gnu"),
+            Path("/usr/lib64"),
+            Path("/usr/lib"),
+        ]
+    return [
+        Path("/usr/lib/aarch64-linux-gnu"),
+        Path("/lib/aarch64-linux-gnu"),
+        Path("/usr/lib"),
+    ]
+
+
+def bundle_appimage_runtime_libs(
+    appdir: Path,
+    artifact_arch: str,
+    lib_search_dirs: list[Path] | None = None,
+) -> list[str]:
+    """Bundle non-system dlopen() runtime shared libraries into `AppDir/usr/lib`."""
+    usr_lib = appdir / "usr" / "lib"
+    usr_lib.mkdir(parents=True, exist_ok=True)
+
+    ld_map = {} if lib_search_dirs is not None else _ldconfig_library_map(artifact_arch)
+    search_dirs = lib_search_dirs if lib_search_dirs is not None else _default_lib_dirs(artifact_arch)
+
+    def locate(soname: str) -> Path | None:
+        if soname in ld_map and ld_map[soname].is_file():
+            return ld_map[soname]
+        for d in search_dirs:
+            cand = d / soname
+            if cand.is_file():
+                return cand
+        return None
+
+    bundled: list[str] = []
+    missing_required: list[str] = []
+    for required, entries in ((True, APPIMAGE_REQUIRED_DLOPEN_LIBS), (False, APPIMAGE_OPTIONAL_DLOPEN_LIBS)):
+        for soname, alias in entries:
+            src = locate(soname)
+            if src is None:
+                if required:
+                    missing_required.append(soname)
+                continue
+            dst = usr_lib / soname
+            shutil.copy2(src.resolve(), dst)
+            os.chmod(dst, 0o644)
+            bundled.append(soname)
+            if alias and alias != soname:
+                link_path = usr_lib / alias
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink()
+                link_path.symlink_to(soname)
+    if missing_required:
+        raise FileNotFoundError(
+            "Required AppImage runtime libraries not found on build host: "
+            + ", ".join(missing_required)
+        )
+    return bundled
+
+
 def read_workspace_version() -> str:
     text = (REPO_ROOT / "native" / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
@@ -185,6 +293,7 @@ def build_deb_package(
     usr_bin = pkg_root / "usr" / "bin"
     usr_apps = pkg_root / "usr" / "share" / "applications"
     usr_icons = pkg_root / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    usr_meta = pkg_root / "usr" / "share" / "metainfo"
     usr_doc = pkg_root / "usr" / "share" / "doc" / "open-hf-2800"
     usr_share_app = pkg_root / "usr" / "share" / "open-hf-2800"
     # /usr/lib (not /lib): merged-/usr Debian (trixie+) and Ubuntu expect packaged units there.
@@ -192,7 +301,7 @@ def build_deb_package(
     etc_dir = pkg_root / "etc" / "open-hf-2800"
     debian_dir = pkg_root / "DEBIAN"
 
-    for d in (usr_bin, usr_apps, usr_icons, usr_doc, usr_share_app, systemd_unit, etc_dir, debian_dir):
+    for d in (usr_bin, usr_apps, usr_icons, usr_meta, usr_doc, usr_share_app, systemd_unit, etc_dir, debian_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(stage_dir / "ohf-gui", usr_bin / "ohf-gui")
@@ -201,6 +310,7 @@ def build_deb_package(
     os.chmod(usr_bin / "ohf-modemd", 0o755)
 
     shutil.copy2(LINUX_DIR / "open-hf-2800.desktop", usr_apps / "open-hf-2800.desktop")
+    shutil.copy2(LINUX_DIR / "open-hf-2800.appdata.xml", usr_meta / "open-hf-2800.appdata.xml")
     shutil.copy2(
         REPO_ROOT / "native" / "crates" / "ohf-gui" / "assets" / "open-hf-2800-256.png",
         usr_icons / "open-hf-2800.png",
@@ -224,7 +334,7 @@ def build_deb_package(
             f"Installed-Size: {installed_kb}",
             "Maintainer: Jason Milldrum <milldrum@gmail.com>",
             "Homepage: https://github.com/NT7S/open-hf-2800",
-            "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libfontconfig1, libgl1, libegl1",
+            "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libgl1, libegl1",
             "Recommends: libhamlib-utils",
             "Description: Open-source 2.8 kHz high-throughput HF digital modem",
             " Native Rust Layer 1/Layer 2 UW-SC-FDE + APSK + QC-LDPC + IR-HARQ HF data",
@@ -251,6 +361,7 @@ def build_appimage(
     work_dir: Path,
     artifact_arch: str,
     out_appimage: Path,
+    lib_search_dirs: list[Path] | None = None,
 ) -> Path:
     tool = shutil.which("appimagetool") or shutil.which("appimagetool-x86_64.AppImage")
     if not tool:
@@ -260,7 +371,9 @@ def build_appimage(
     if appdir.exists():
         shutil.rmtree(appdir)
     usr_bin = appdir / "usr" / "bin"
+    usr_meta = appdir / "usr" / "share" / "metainfo"
     usr_bin.mkdir(parents=True, exist_ok=True)
+    usr_meta.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(stage_dir / "ohf-gui", usr_bin / "ohf-gui")
     shutil.copy2(stage_dir / "ohf-modemd", usr_bin / "ohf-modemd")
@@ -270,16 +383,21 @@ def build_appimage(
         shutil.copytree(stage_dir / "licenses", appdir / "usr" / "share" / "licenses", dirs_exist_ok=True)
 
     shutil.copy2(LINUX_DIR / "open-hf-2800.desktop", appdir / "open-hf-2800.desktop")
+    shutil.copy2(LINUX_DIR / "open-hf-2800.appdata.xml", usr_meta / "open-hf-2800.appdata.xml")
     shutil.copy2(
         REPO_ROOT / "native" / "crates" / "ohf-gui" / "assets" / "open-hf-2800-256.png",
         appdir / "open-hf-2800.png",
     )
+
+    bundled_libs = bundle_appimage_runtime_libs(appdir, artifact_arch, lib_search_dirs=lib_search_dirs)
+    print(f"Bundled {len(bundled_libs)} AppImage runtime libraries: {', '.join(bundled_libs)}", flush=True)
 
     apprun = appdir / "AppRun"
     apprun.write_text(
         "#!/bin/sh\n"
         'HERE="$(dirname "$(readlink -f "$0")")"\n'
         'export PATH="$HERE/usr/bin:$PATH"\n'
+        'export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
         'exec "$HERE/usr/bin/ohf-gui" "$@"\n',
         encoding="utf-8",
     )
@@ -398,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         artifacts.append(deb_path)
 
     if args.appimage:
-        appimage_path = release_dir / f"{stem}.AppImage"
+        appimage_path = release_dir / appimage_filename(version, artifact_arch)
         build_appimage(stage_dir, work_dir, artifact_arch, appimage_path)
         artifacts.append(appimage_path)
 

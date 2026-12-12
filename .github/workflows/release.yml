@@ -130,7 +130,9 @@ jobs:
 
   build-linux-x86_64:
     name: Build & Smoke-Test Linux x86_64 (.deb, .AppImage, .tar.gz)
-    runs-on: ubuntu-24.04
+    # Build on the oldest still-supported Ubuntu LTS (glibc 2.35) so the AppImage
+    # and portable tarball run across Ubuntu 22.04+, Debian 12+, Fedora, and Arch.
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -146,10 +148,17 @@ jobs:
             libasound2-dev \
             libudev-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
             libwayland-dev \
             libfontconfig1-dev \
             libegl1 \
             libgles2 \
+            libgl1-mesa-dri \
+            xvfb \
+            x11-utils \
             dpkg-dev \
             file
 
@@ -207,6 +216,56 @@ jobs:
             --appimage \
             --smoke-test
 
+      - name: Verify glibc <= 2.35 floor and headless AppImage GUI startup
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import pathlib, re, subprocess
+          for name in ('ohf-gui', 'ohf-modemd'):
+              p = pathlib.Path('dist/linux/stage-x86_64') / name
+              out = subprocess.check_output(['objdump', '-T', str(p)], text=True)
+              vers = {tuple(map(int, m)) for m in re.findall(r'GLIBC_(\d+)\.(\d+)', out)}
+              max_v = max(vers) if vers else (0, 0)
+              print(f'{name}: max GLIBC = {max_v[0]}.{max_v[1]}')
+              assert max_v <= (2, 35), f'{name} requires GLIBC_{max_v[0]}.{max_v[1]} > 2.35'
+          "
+          APPIMAGE="$(ls dist/linux/release/Open-HF-2800-*-x86_64.AppImage)"
+          test -x "$APPIMAGE"
+          TMP_EX="$(mktemp -d)"
+          (cd "$TMP_EX" && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
+          test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so.0"
+          test -L "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so"
+          test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon.so.0"
+          test -f "$TMP_EX/squashfs-root/usr/share/metainfo/open-hf-2800.appdata.xml"
+          rm -rf "$TMP_EX"
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            set -euo pipefail
+            APPIMAGE="$1"
+            APPIMAGE_EXTRACT_AND_RUN=1 LIBGL_ALWAYS_SOFTWARE=1 "$APPIMAGE" >/tmp/appimage_gui.log 2>&1 &
+            PID=$!
+            FOUND=0
+            for _ in $(seq 1 20); do
+              if ! kill -0 "$PID" 2>/dev/null; then
+                echo "AppImage GUI exited prematurely:"
+                cat /tmp/appimage_gui.log
+                exit 1
+              fi
+              if xwininfo -root -tree 2>/dev/null | grep -qi "open-hf-2800"; then
+                FOUND=1
+                break
+              fi
+              sleep 1
+            done
+            kill -TERM "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            if [ "$FOUND" -ne 1 ]; then
+              echo "AppImage GUI never opened a window:"
+              cat /tmp/appimage_gui.log
+              exit 1
+            fi
+            echo "AppImage headless GUI window check passed"
+          ' _ "$APPIMAGE"
+
       - name: Install built .deb and verify /usr/bin/ohf-modemd
         run: |
           set -euo pipefail
@@ -215,6 +274,7 @@ jobs:
           test -x /usr/bin/ohf-modemd
           test -f /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
+          test -f /usr/share/metainfo/open-hf-2800.appdata.xml
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
@@ -229,7 +289,7 @@ jobs:
           path: |
             dist/linux/release/open-hf-2800-*-linux-x86_64.tar.gz
             dist/linux/release/open-hf-2800-*-linux-x86_64.deb
-            dist/linux/release/open-hf-2800-*-linux-x86_64.AppImage
+            dist/linux/release/Open-HF-2800-*-x86_64.AppImage
             dist/linux/release/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
@@ -553,7 +613,7 @@ jobs:
           | Platform | Package | Notes |
           | :--- | :--- | :--- |
           | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-modemd.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
-          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`open-hf-2800-${VER}-linux-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Includes \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
+          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
           | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
           | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop or headless \`systemd\` operation. |
           | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-modemd\`. |
