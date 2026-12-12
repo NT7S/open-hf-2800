@@ -127,7 +127,22 @@ pub fn seed_demo_state(st: &mut AppState) {
         rx_queue_depth: 0,
         rx_scans_shed: 0,
         rx_scans_shed_recent: 0,
+        rx_channel_seq: 12,
+        rx_doppler_hz: 0.35,
+        rx_blanked_frac: 0.004,
+        rx_h_profile_db: vec![
+            -1.4, -0.8, -0.3, 0.1, 0.4, 0.6, 0.2, 0.0,
+            -0.1, 0.3, 0.5, 0.2, -0.2, -0.6, -1.0, -1.6,
+        ],
+        rx_h_profile_wide: true,
+        peer_report_seq: 8,
+        peer_rx_snr_db: Some(21.4),
+        peer_rx_evm_db: Some(-27.2),
+        peer_tx_gear: Some("G4".into()),
     });
+    if let Some(ls) = st.link_status.clone() {
+        st.coaching.on_link_status(&ls, std::time::Instant::now());
+    }
 
     st.winlink_connected = true;
     st.winlink_buffer_bytes = 2480;

@@ -3,6 +3,7 @@
 pub mod adif;
 pub mod audio_select;
 pub mod client;
+pub mod coaching;
 pub mod config;
 pub mod diagnostics;
 pub mod qsl;
@@ -12,6 +13,11 @@ pub mod updater;
 pub mod waterfall;
 
 pub use adif::{freq_to_band, QsoLogEntry};
+pub use coaching::{
+    compute_passband_edges, summarize_channel_health, ChannelHealthSummary, CoachingMonitor,
+    CoachingSnapshot, HealthLevel, NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary,
+    TxDriveAlert,
+};
 pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind};
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, export_diagnostics_bundle,
@@ -331,6 +337,15 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -447,6 +462,15 @@ winlink_enabled = true
                 rx_queue_depth: 0,
                 rx_scans_shed: 0,
                 rx_scans_shed_recent: 0,
+                rx_channel_seq: 0,
+                rx_doppler_hz: 0.0,
+                rx_blanked_frac: 0.0,
+                rx_h_profile_db: vec![],
+                rx_h_profile_wide: false,
+                peer_report_seq: 0,
+                peer_rx_snr_db: None,
+                peer_rx_evm_db: None,
+                peer_tx_gear: None,
             }
         }
 

@@ -1,10 +1,13 @@
 //! Synchronized High-Refresh Spectrum Scope, GPU Waterfall, Constellation & Audio Meters.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
-use ohf_app::{AppController, ColormapKind};
+use ohf_app::{
+    summarize_channel_health, AppController, ColormapKind, HealthLevel, PassbandEdgeStats,
+};
 use ohf_proto::{q12_to_f32, state_flags, GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
 use crate::waterfall_gpu::WaterfallPaintCallback;
@@ -13,21 +16,28 @@ pub fn show_rf_deck(ui: &mut egui::Ui, ctrl: &Arc<AppController>, deck_height: f
     let available = ui.available_width();
     let right_w = (available * 0.24).clamp(210.0, 290.0);
     let left_w = (available - right_w - 10.0).max(320.0);
+    let health_strip_h = 24.0;
+    let main_h = (deck_height - health_strip_h - 4.0).max(195.0);
 
-    ui.horizontal_top(|ui| {
-        // LEFT: Spectrum Scope + GPU Ring-Buffer Waterfall + Controls
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            show_spectrum_and_waterfall(ui, ctrl, left_w, deck_height);
+    ui.vertical(|ui| {
+        ui.horizontal_top(|ui| {
+            // LEFT: Spectrum Scope + GPU Ring-Buffer Waterfall + Controls
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                show_spectrum_and_waterfall(ui, ctrl, left_w, main_h);
+            });
+
+            ui.add_space(6.0);
+
+            // RIGHT: Constellation + 16-Bar Passband H(f) Sparkline + Audio Level Meters
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                show_constellation_and_meters(ui, ctrl, right_w, main_h);
+            });
         });
 
-        ui.add_space(6.0);
-
-        // RIGHT: Constellation + Audio Level Meters
-        ui.vertical(|ui| {
-            ui.set_width(right_w);
-            show_constellation_and_meters(ui, ctrl, right_w, deck_height);
-        });
+        ui.add_space(3.0);
+        show_channel_health_strip(ui, ctrl);
     });
 }
 
@@ -416,8 +426,9 @@ fn show_constellation_and_meters(
     width: f32,
     total_h: f32,
 ) {
-    let (constellation, rx_rms, rx_peak, tx_rms, tx_peak, flags) = {
+    let (constellation, rx_rms, rx_peak, tx_rms, tx_peak, flags, h_profile, h_wide, edges) = {
         let st = ctrl.state.lock().unwrap();
+        let snap = st.coaching.snapshot(Instant::now());
         (
             st.waterfall.constellation.clone(),
             st.waterfall.rx_rms_dbfs,
@@ -425,11 +436,15 @@ fn show_constellation_and_meters(
             st.waterfall.tx_rms_dbfs,
             st.waterfall.tx_peak_dbfs,
             st.waterfall.state_flags,
+            snap.latest_h_profile_db,
+            snap.latest_h_profile_wide,
+            snap.passband_edges,
         )
     };
 
-    let meter_h = 58.0;
-    let scope_h = (total_h - meter_h - 6.0).max(120.0);
+    let meter_h = 54.0;
+    let spark_h = 26.0;
+    let scope_h = (total_h - meter_h - spark_h - 10.0).max(105.0);
 
     // 1. CONSTELLATION SCOPE
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, scope_h), Sense::hover());
@@ -489,17 +504,209 @@ fn show_constellation_and_meters(
         egui::StrokeKind::Inside,
     );
 
-    // 2. RX & TX AUDIO LEVEL METERS
-    ui.add_space(4.0);
+    // 2. 16-BIN PASSBAND H(f) SPARKLINE
+    ui.add_space(3.0);
+    draw_passband_sparkline(ui, width, spark_h, &h_profile, h_wide, edges);
+
+    // 3. RX & TX AUDIO LEVEL METERS
+    ui.add_space(3.0);
     egui::Frame::group(ui.style())
         .fill(Color32::from_rgb(14, 19, 28))
-        .inner_margin(6.0)
+        .inner_margin(5.0)
         .show(ui, |ui| {
             let clip = (flags & state_flags::RX_CLIP) != 0;
             draw_level_bar(ui, "RX", rx_rms, Some(rx_peak), clip);
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             let tx_pk = (tx_peak > -115.0).then_some(tx_peak);
             draw_level_bar(ui, "TX", tx_rms, tx_pk, (flags & state_flags::PTT) != 0);
+        });
+}
+
+fn draw_passband_sparkline(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    h_profile_db: &[f32],
+    is_wide: bool,
+    edges: Option<PassbandEdgeStats>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, Color32::from_rgb(10, 14, 22));
+
+    let inner = rect.shrink2(Vec2::new(4.0, 3.0));
+    if h_profile_db.len() == 16 {
+        // Map -12..+4 dB vertically (0 dB reference sits cleanly at 75% height)
+        let db_min = -12.0_f32;
+        let db_max = 4.0_f32;
+        let zero_y = inner.bottom() - ((0.0 - db_min) / (db_max - db_min)) * inner.height();
+        p.line_segment(
+            [Pos2::new(inner.left(), zero_y), Pos2::new(inner.right(), zero_y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 145, 175, 55)),
+        );
+
+        let label_w = 30.0_f32;
+        p.text(
+            Pos2::new(inner.left() + 1.0, inner.center().y),
+            Align2::LEFT_CENTER,
+            "H(f)",
+            FontId::monospace(9.5),
+            Color32::from_rgb(130, 155, 180),
+        );
+
+        let bars_left = inner.left() + label_w;
+        let bars_w = (inner.width() - label_w).max(32.0);
+        let step = bars_w / 16.0;
+        let bar_w = (step - 1.5).max(2.0);
+
+        for (i, &db) in h_profile_db.iter().enumerate() {
+            let norm = ((db - db_min) / (db_max - db_min)).clamp(0.05, 1.0);
+            let x0 = bars_left + (i as f32) * step;
+            let y_top = inner.bottom() - norm * inner.height();
+            let bar_col = if db < -6.0 {
+                Color32::from_rgb(240, 105, 80)
+            } else if db < -3.0 {
+                Color32::from_rgb(240, 185, 70)
+            } else {
+                Color32::from_rgb(68, 212, 185)
+            };
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(x0, y_top),
+                Pos2::new(x0 + bar_w, inner.bottom()),
+            );
+            p.rect_filled(bar_rect, 1.0, bar_col);
+        }
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Passband H(f): waiting for RX...",
+            FontId::monospace(9.5),
+            Color32::from_rgb(95, 114, 136),
+        );
+    }
+
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 76)),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(e) = edges {
+        let bw_lbl = if is_wide { "2.4 kHz wide (-1200..+1200 Hz)" } else { "500 Hz narrow" };
+        resp.on_hover_text(format!(
+            "16-bin passband channel response ({bw_lbl}, median-normalized):\n\
+             Low edge: {:+.1} dB (drop {:.1} dB) · High edge: {:+.1} dB (drop {:.1} dB)\n\
+             Consistent >6 dB outer-edge drop on wide bursts indicates a narrow rig IF filter (< 2.8 kHz).",
+            e.left_edge_db,
+            e.left_drop_db.max(0.0),
+            e.right_edge_db,
+            e.right_drop_db.max(0.0),
+        ));
+    } else {
+        resp.on_hover_text(
+            "16-bin passband channel magnitude profile H(f) from decoded bursts. Highlights rig IF filter roll-off or multipath notches.",
+        );
+    }
+}
+
+fn health_color(level: HealthLevel) -> Color32 {
+    match level {
+        HealthLevel::Neutral => Color32::from_rgb(130, 145, 165),
+        HealthLevel::Good => Color32::from_rgb(120, 232, 170),
+        HealthLevel::Warn => Color32::from_rgb(248, 202, 96),
+        HealthLevel::Alert => Color32::from_rgb(248, 120, 96),
+    }
+}
+
+fn show_channel_health_strip(ui: &mut egui::Ui, ctrl: &Arc<AppController>) {
+    let (link_status, efficiency) = {
+        let st = ctrl.state.lock().unwrap();
+        (st.link_status.clone(), st.coaching.latest_efficiency(Instant::now()))
+    };
+
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(13, 18, 27))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 52, 70)))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if let Some(st) = &link_status {
+                    let h = summarize_channel_health(st);
+                    if h.has_data {
+                        ui.label(
+                            RichText::new(format!("Doppler: {:.2} Hz", h.doppler_hz))
+                                .monospace()
+                                .size(11.0)
+                                .color(health_color(h.doppler_level)),
+                        )
+                        .on_hover_text("Estimated HF ionospheric Doppler spread (Hz). Above ~2 Hz, ACM caps higher APSK gears.");
+
+                        ui.label(
+                            RichText::new(format!("Delay: {:.2} ms", h.delay_spread_ms))
+                                .monospace()
+                                .size(11.0)
+                                .color(health_color(h.delay_level)),
+                        )
+                        .on_hover_text("RMS multipath delay spread (tau_rms). Above 1.5–2.25 ms, ACM holds robust gears against ISI.");
+
+                        ui.label(
+                            RichText::new(format!("QRN Blank: {:.1}%", h.blanked_pct))
+                                .monospace()
+                                .size(11.0)
+                                .color(health_color(h.blanked_level)),
+                        )
+                        .on_hover_text("Percentage of RX samples clipped by the impulse QRN blanker on the latest burst.");
+
+                        ui.label(
+                            RichText::new(format!("Channel: {}", h.acm_reason))
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(health_color(h.acm_level)),
+                        )
+                        .on_hover_text("Explains why ACM is climbing or holding its current gear on this path.");
+                    } else {
+                        ui.label(
+                            RichText::new("Channel Health: waiting for first decoded RX burst (Doppler · Delay Spread · QRN Blank)")
+                                .monospace()
+                                .size(11.0)
+                                .color(Color32::from_rgb(115, 130, 150)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Channel Health: daemon offline")
+                            .monospace()
+                            .size(11.0)
+                            .color(Color32::from_rgb(115, 130, 150)),
+                    );
+                }
+
+                if let Some(eff) = efficiency {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let eb = eff
+                            .eb_n0_db
+                            .map(|e| format!(" · Eb/N0 {e:+.1} dB"))
+                            .unwrap_or_default();
+                        let tag = format!(
+                            "{}: {:.0}% PPV ({:.0} bps){eb}",
+                            if eff.completed { "Last QSO" } else { "Live QSO" },
+                            eff.pct_of_ppv,
+                            eff.goodput_bps
+                        );
+                        ui.label(
+                            RichText::new(tag)
+                                .monospace()
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 215, 245)),
+                        )
+                        .on_hover_text(eff.one_line_summary());
+                    });
+                }
+            });
         });
 }
 

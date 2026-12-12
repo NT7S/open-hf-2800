@@ -86,7 +86,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -125,6 +125,8 @@ impl ApiInner {
             st.busy_sensitivity,
             st.busy_threshold_offset_db,
             st.tx_expire_sec,
+            st.rx_channel_seq,
+            st.peer_report_seq,
         )
     }
 

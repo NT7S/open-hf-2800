@@ -464,6 +464,15 @@ class OpenHFLinkEngine:
         self.last_hum_freq_hz: float = 0.0
         self.last_delay_spread_ms: float = 0.0
         self.last_doppler_coherence: float = 0.0
+        self.rx_channel_seq: int = 0
+        self.last_rx_doppler_hz: float = 0.0
+        self.last_rx_blanked_frac: float = 0.0
+        self.last_rx_h_profile_db: list[float] = []
+        self.last_rx_h_profile_wide: bool = False
+        self.peer_report_seq: int = 0
+        self.last_peer_rx_snr_db: float | None = None
+        self.last_peer_rx_evm_db: float | None = None
+        self.last_peer_tx_gear: str | None = None
         self.frames_tx: int = 0
         self.frames_rx: int = 0
         self.harq_repairs_tx: int = 0
@@ -1983,6 +1992,15 @@ class OpenHFLinkEngine:
                 "cw_id_tx_count": int(self.cw_id_tx_count),
                 "calibrating_tx": bool(self._calibrating_tx),
                 "tx_gain": round(float(getattr(self.backend, "tx_gain", 1.0)), 3),
+                "rx_channel_seq": int(self.rx_channel_seq),
+                "rx_doppler_hz": round(float(self.last_rx_doppler_hz), 2),
+                "rx_blanked_frac": round(float(self.last_rx_blanked_frac), 4),
+                "rx_h_profile_db": list(self.last_rx_h_profile_db),
+                "rx_h_profile_wide": bool(self.last_rx_h_profile_wide),
+                "peer_report_seq": int(self.peer_report_seq),
+                "peer_rx_snr_db": round(float(self.last_peer_rx_snr_db), 2) if self.last_peer_rx_snr_db is not None else None,
+                "peer_rx_evm_db": round(float(self.last_peer_rx_evm_db), 2) if self.last_peer_rx_evm_db is not None else None,
+                "peer_tx_gear": self.last_peer_tx_gear,
             }
 
     def is_tx_idle(self) -> bool:
@@ -3531,6 +3549,13 @@ class OpenHFLinkEngine:
             self.last_rx_cfo_hz = rx.total_cfo_hz
             self.last_delay_spread_ms = rx.delay_spread_ms
             self.last_doppler_coherence = rx.doppler_coherence
+            self.rx_channel_seq += 1
+            self.last_rx_doppler_hz = float(getattr(rx, "est_doppler_hz", 0.0))
+            self.last_rx_blanked_frac = float(getattr(rx, "blanked_fraction", 0.0))
+            ch_prof = getattr(rx, "ch_h_profile_db", None)
+            if ch_prof:
+                self.last_rx_h_profile_db = [round(float(v), 1) for v in ch_prof]
+                self.last_rx_h_profile_wide = str(rx.header.gear_id) in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")
             if rx.hum_freq_hz > 0.0:
                 self.last_hum_freq_hz = rx.hum_freq_hz
             if rx.harq_combined and rx.payload_ok:
@@ -4348,6 +4373,12 @@ class OpenHFLinkEngine:
                             session_bound=bool(self._last_sent_sack["sess_bound"]),
                         )
             if tx_check_gear is not None:
+                if peer_snr is not None or peer_evm is not None:
+                    with self._lock:
+                        self.peer_report_seq += 1
+                        self.last_peer_rx_snr_db = peer_snr
+                        self.last_peer_rx_evm_db = peer_evm
+                        self.last_peer_tx_gear = str(tx_check_gear)
                 self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
             if dgram_ack_evt is not None and self.on_dgram_ack is not None:
                 self.on_dgram_ack(dgram_ack_evt)

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::adif::{append_adif, QsoLogEntry};
 use crate::client::OhfConnection;
+use crate::coaching::CoachingMonitor;
 use crate::config::{ClientConfig, DaemonMode};
 use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
@@ -282,6 +283,7 @@ pub struct AppState {
     pub gpu_adapter_info: Option<String>,
     pub gpu_is_software: bool,
     pub conn_epoch: u64,
+    pub coaching: CoachingMonitor,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -316,6 +318,7 @@ impl AppState {
             gpu_adapter_info: None,
             gpu_is_software: false,
             conn_epoch: 1,
+            coaching: CoachingMonitor::default(),
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
@@ -607,6 +610,9 @@ impl AppState {
                     if let Some(updated) = next {
                         m.tx_status = Some(updated);
                     }
+                }
+                if let Some(summary) = self.coaching.on_link_status(&st, Instant::now()) {
+                    self.push_chat("SYSTEM", summary.one_line_summary(), false, true);
                 }
                 self.link_status = Some(*st);
             }
@@ -2148,9 +2154,23 @@ impl AppController {
         }
     }
 
-    pub fn log_qso(&self, entry: QsoLogEntry) {
+    pub fn log_qso(&self, mut entry: QsoLogEntry) {
         let path_s = {
             let mut st = self.state.lock().unwrap();
+            if let Some(eff) = st.coaching.latest_efficiency(Instant::now()) {
+                if eff.peer.eq_ignore_ascii_case(entry.call.trim()) && !entry.comment.contains("PPV") {
+                    let eb = eff
+                        .eb_n0_db
+                        .map(|e| format!(", L2 Eb/N0 {e:+.1} dB"))
+                        .unwrap_or_default();
+                    let tag = format!("{:.0}% PPV ({:.0} bps){eb}", eff.pct_of_ppv, eff.goodput_bps);
+                    if entry.comment.trim().is_empty() {
+                        entry.comment = tag;
+                    } else {
+                        entry.comment = format!("{} | {tag}", entry.comment.trim());
+                    }
+                }
+            }
             st.qso_log.push(entry.clone());
             st.config.adif_log_path.clone()
         };

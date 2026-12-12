@@ -723,6 +723,15 @@ struct EngineState {
     last_hum_freq_hz: f64,
     last_delay_spread_ms: f64,
     last_doppler_coherence: f64,
+    rx_channel_seq: u64,
+    last_rx_doppler_hz: f64,
+    last_rx_blanked_frac: f64,
+    last_rx_h_profile_db: Vec<f32>,
+    last_rx_h_profile_wide: bool,
+    peer_report_seq: u64,
+    last_peer_rx_snr_db: Option<f64>,
+    last_peer_rx_evm_db: Option<f64>,
+    last_peer_tx_gear: Option<GearId>,
     frames_tx: u64,
     frames_rx: u64,
     harq_repairs_tx: u64,
@@ -1802,6 +1811,15 @@ impl OpenHFLinkEngine {
             last_hum_freq_hz: 0.0,
             last_delay_spread_ms: 0.0,
             last_doppler_coherence: 0.0,
+            rx_channel_seq: 0,
+            last_rx_doppler_hz: 0.0,
+            last_rx_blanked_frac: 0.0,
+            last_rx_h_profile_db: Vec::new(),
+            last_rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            last_peer_rx_snr_db: None,
+            last_peer_rx_evm_db: None,
+            last_peer_tx_gear: None,
             frames_tx: 0,
             frames_rx: 0,
             harq_repairs_tx: 0,
@@ -3260,6 +3278,15 @@ impl EngineCore {
             rx_queue_depth: rx_health.rx_queue_depth,
             rx_scans_shed: rx_health.rx_scans_shed,
             rx_scans_shed_recent: rx_health.rx_scans_shed_recent,
+            rx_channel_seq: st.rx_channel_seq,
+            rx_doppler_hz: round2(st.last_rx_doppler_hz) as f32,
+            rx_blanked_frac: round4(st.last_rx_blanked_frac) as f32,
+            rx_h_profile_db: st.last_rx_h_profile_db.clone(),
+            rx_h_profile_wide: st.last_rx_h_profile_wide,
+            peer_report_seq: st.peer_report_seq,
+            peer_rx_snr_db: st.last_peer_rx_snr_db.map(|v| round2(v) as f32),
+            peer_rx_evm_db: st.last_peer_rx_evm_db.map(|v| round2(v) as f32),
+            peer_tx_gear: st.last_peer_tx_gear.map(|g| g.as_str().to_owned()),
         }
     }
 
@@ -5346,6 +5373,17 @@ impl EngineCore {
             st.last_rx_cfo_hz = rx.total_cfo_hz;
             st.last_delay_spread_ms = rx.delay_spread_ms;
             st.last_doppler_coherence = rx.doppler_coherence;
+            st.rx_channel_seq = st.rx_channel_seq.wrapping_add(1);
+            st.last_rx_doppler_hz = rx.est_doppler_hz;
+            st.last_rx_blanked_frac = rx.blanked_fraction;
+            if !rx.ch_h_profile_db.is_empty() {
+                st.last_rx_h_profile_db = rx
+                    .ch_h_profile_db
+                    .iter()
+                    .map(|&v| (((v as f64) * 10.0).round() / 10.0) as f32)
+                    .collect();
+                st.last_rx_h_profile_wide = hdr.gear_id.is_wide();
+            }
             if rx.hum_freq_hz > 0.0 {
                 st.last_hum_freq_hz = rx.hum_freq_hz;
             }
@@ -6528,6 +6566,13 @@ impl EngineCore {
             self.trace(&m);
         }
         if let Some(g) = tx_check_gear {
+            if peer_snr.is_some() || peer_evm.is_some() {
+                let mut st = self.state.lock().unwrap();
+                st.peer_report_seq = st.peer_report_seq.wrapping_add(1);
+                st.last_peer_rx_snr_db = peer_snr;
+                st.last_peer_rx_evm_db = peer_evm;
+                st.last_peer_tx_gear = Some(g);
+            }
             self.record_tx_quality(peer_evm, g, &frame.src.format_call());
         }
         if let Some(evt) = dgram_ack_evt {

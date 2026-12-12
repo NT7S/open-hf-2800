@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chrono::Utc;
 use directories::ProjectDirs;
@@ -11,6 +12,7 @@ use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::coaching::summarize_channel_health;
 use crate::state::AppState;
 
 const MAX_JSONL_LOGS: usize = 2;
@@ -166,6 +168,12 @@ pub fn export_diagnostics_bundle_to(
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     // 1. Structured report.json (privacy-safe: no tokens/credentials, no arbitrary user paths)
+    let coaching_snap = state.coaching.snapshot(Instant::now());
+    let channel_health = state.link_status.as_ref().map(summarize_channel_health);
+    let efficiency_line = state
+        .coaching
+        .latest_efficiency(Instant::now())
+        .map(|e| e.one_line_summary());
     let report = serde_json::json!({
         "schema_version": 1,
         "generated_utc": now.to_rfc3339(),
@@ -192,6 +200,9 @@ pub fn export_diagnostics_bundle_to(
             "winlink_enabled": state.config.winlink_enabled,
         },
         "link_status": state.link_status,
+        "channel_health": channel_health,
+        "coaching": coaching_snap,
+        "session_efficiency_summary": efficiency_line,
         "heard_count": state.heard.len(),
         "transfers_count": state.transfers.len(),
         "measured_waterfall_fps": state.waterfall.measured_fps,
@@ -310,6 +321,9 @@ pub fn format_plain_summary(
         tx_evm,
         input.summary.trim(),
     );
+    if let Some(eff) = state.coaching.latest_efficiency(Instant::now()) {
+        s.push_str(&format!("\n{}\n", eff.one_line_summary()));
+    }
     if let Some(p) = zip_path {
         s.push_str(&format!("\nDiagnostics bundle to attach: {}\n", p.display()));
     }
