@@ -1311,6 +1311,18 @@ mod tests {
         let init_ev: ohf_proto::ServerEvent = serde_json::from_str(init_line.trim()).unwrap();
         assert!(matches!(init_ev, ohf_proto::ServerEvent::LinkStatus(_)));
 
+        // accept_loop writes initial LINK_STATUS before pushing the client into `inner.clients`,
+        // so wait for registration before invoking the broadcast callbacks (otherwise fast readers
+        // — especially on Windows — can fire the callbacks before the client is in the broadcast list).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while srv.inner.clients.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "client was never registered in L2ApiServer::clients"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         // Fire the exact on_beacon_rx and on_dgram_ack callbacks wired by L2ApiServer::start.
         let (bcn_cb, ack_cb) = {
             let mut b = None;
@@ -1347,10 +1359,20 @@ mod tests {
             rec_gear: Some("G4".to_owned()),
         });
 
-        let mut bcn_line = String::new();
-        reader.read_line(&mut bcn_line).unwrap();
-        let ev_bcn: ohf_proto::ServerEvent =
-            serde_json::from_str(bcn_line.trim()).expect("BEACON_RX must parse into ServerEvent");
+        let read_next_event = |reader: &mut BufReader<TcpStream>| -> ohf_proto::ServerEvent {
+            for _ in 0..16 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let ev: ohf_proto::ServerEvent = serde_json::from_str(line.trim())
+                    .expect("broadcast line must parse into ServerEvent");
+                if !matches!(ev, ohf_proto::ServerEvent::LinkStatus(_)) {
+                    return ev;
+                }
+            }
+            panic!("timed out skipping periodic LinkStatus broadcasts");
+        };
+
+        let ev_bcn = read_next_event(&mut reader);
         match ev_bcn {
             ohf_proto::ServerEvent::BeaconRx {
                 src,
@@ -1373,10 +1395,7 @@ mod tests {
             other => panic!("expected BeaconRx, got {other:?}"),
         }
 
-        let mut ack_line = String::new();
-        reader.read_line(&mut ack_line).unwrap();
-        let ev_ack: ohf_proto::ServerEvent =
-            serde_json::from_str(ack_line.trim()).expect("DGRAM_ACK must parse into ServerEvent");
+        let ev_ack = read_next_event(&mut reader);
         match ev_ack {
             ohf_proto::ServerEvent::DgramAck { src, seq, rec_gear, .. } => {
                 assert_eq!(src, "NT7S-2");
