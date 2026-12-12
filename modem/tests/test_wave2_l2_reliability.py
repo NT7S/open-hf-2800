@@ -294,16 +294,18 @@ def test_issue4_deep_fade_rechunks_and_reaches_g0() -> None:
         payload = bytes((i % 251) for i in range(1150))
         a.send_stream_data(2, payload, compressible=False)
 
-        # Wait until at least one re-chunked G0 block is decoded and delivered at -5 dB (link MUST survive!)
+        # Wait until at least one re-chunked narrow survival block (N1 or G0) is decoded and delivered at -5 dB
         assert _wait_until(lambda: len(rx_b) >= 48 and a.state == "CONNECTED", 20.0), (
             f"Link failed to survive sudden G7->-5dB fade! a.state={a.state}, gear={a.acm.current_gear.gear_id}, rx_len={len(rx_b)}"
         )
-        assert a.acm.current_gear.gear_id == "G0", f"Expected fallback to G0 at -5 dB, got {a.acm.current_gear.gear_id}"
-        assert bytes(rx_b) == payload[: len(rx_b)], "Re-chunked bytes after G7->G0 fade were corrupted!"
+        assert a.acm.current_gear.gear_id in ("G0", "N1"), (
+            f"Expected fallback to narrow survival gear (N1/G0) at -5 dB, got {a.acm.current_gear.gear_id}"
+        )
+        assert bytes(rx_b) == payload[: len(rx_b)], "Re-chunked bytes after G7->narrow fade were corrupted!"
     finally:
         a.stop()
         b.stop()
-    print(f"[PASS] Issue #4: Sudden G7->-5dB fade re-chunked cleanly to G0 and survived ({len(rx_b)} B bit-exact at -5 dB)")
+    print(f"[PASS] Issue #4: Sudden G7->-5dB fade re-chunked cleanly to {a.acm.current_gear.gear_id} and survived ({len(rx_b)} B bit-exact at -5 dB)")
 
 
 class _MultiSlotAudioBackend(BaseRigBackend):

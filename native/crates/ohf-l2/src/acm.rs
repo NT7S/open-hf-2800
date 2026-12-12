@@ -16,8 +16,9 @@ pub struct GearProfile {
     pub max_subframes: usize,
 }
 
-pub const GEAR_LADDER: [GearProfile; 8] = [
+pub const GEAR_LADDER: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
+    GearProfile { gear_id: GearId::N1, narrow_mode: true,  net_bps: 240,   min_snr_db: -3.5,  upshift_snr_db: -2.0,  max_chunk_bytes: 96,   max_subframes: 1 },
     GearProfile { gear_id: GearId::G1, narrow_mode: false, net_bps: 600,   min_snr_db: -2.0,  upshift_snr_db: 0.0,   max_chunk_bytes: 128,  max_subframes: 2 },
     GearProfile { gear_id: GearId::G2, narrow_mode: false, net_bps: 1800,  min_snr_db: 4.5,   upshift_snr_db: 6.5,   max_chunk_bytes: 256,  max_subframes: 4 },
     GearProfile { gear_id: GearId::G3, narrow_mode: false, net_bps: 3600,  min_snr_db: 10.0,  upshift_snr_db: 12.0,  max_chunk_bytes: 448,  max_subframes: 4 },
@@ -37,13 +38,13 @@ pub const NARROW_GEAR_LADDER: [GearProfile; 4] = [
 pub fn gear_profile(gear: GearId) -> GearProfile {
     match gear {
         GearId::G0 => NARROW_GEAR_LADDER[0],
-        GearId::G1 => GEAR_LADDER[1],
-        GearId::G2 => GEAR_LADDER[2],
-        GearId::G3 => GEAR_LADDER[3],
-        GearId::G4 => GEAR_LADDER[4],
-        GearId::G5 => GEAR_LADDER[5],
-        GearId::G6 => GEAR_LADDER[6],
-        GearId::G7 => GEAR_LADDER[7],
+        GearId::G1 => GEAR_LADDER[2],
+        GearId::G2 => GEAR_LADDER[3],
+        GearId::G3 => GEAR_LADDER[4],
+        GearId::G4 => GEAR_LADDER[5],
+        GearId::G5 => GEAR_LADDER[6],
+        GearId::G6 => GEAR_LADDER[7],
+        GearId::G7 => GEAR_LADDER[8],
         GearId::N1 => NARROW_GEAR_LADDER[1],
         GearId::N2 => NARROW_GEAR_LADDER[2],
         GearId::N3 => NARROW_GEAR_LADDER[3],
@@ -125,14 +126,16 @@ impl AcmController {
             let init_i = find_idx(initial_gear).unwrap_or(1); // N1
             (min_i, max_i.max(min_i), init_i.clamp(min_i, max_i.max(min_i)))
         } else {
+            let g1_i = find_idx(GearId::G1).unwrap_or(2);
+            let g2_i = find_idx(GearId::G2).unwrap_or(3);
             let raw_min = find_idx(min_gear).unwrap_or(0);
             let min_i = if allow_narrow_fallback {
                 raw_min
             } else {
-                raw_min.max(1)
+                raw_min.max(g1_i)
             };
             let max_i = find_idx(max_gear).unwrap_or(GEAR_LADDER.len() - 1).max(min_i);
-            let init_i = find_idx(initial_gear).unwrap_or(2).clamp(min_i, max_i);
+            let init_i = find_idx(initial_gear).unwrap_or(g2_i).clamp(min_i, max_i);
             (min_i, max_i, init_i)
         };
 
@@ -213,9 +216,9 @@ impl AcmController {
         // 3 Hz NVIS or 6 Hz Auroral flutter when SNR is high).
         if !self.narrow_only && snr_db >= 8.0 && doppler_coherence > 0.0 {
             let dop_cap = if doppler_coherence < 0.85 {
-                2 // G2 (QPSK R=1/2) under severe auroral flutter (>3.5 Hz)
+                self.index_of(GearId::G2).unwrap_or(self.max_idx)
             } else if doppler_coherence < 0.935 {
-                3 // G3 (8-PSK/16-APSK R=1/2) under disturbed NVIS (2..3.5 Hz)
+                self.index_of(GearId::G3).unwrap_or(self.max_idx)
             } else {
                 self.max_idx
             };
@@ -323,7 +326,10 @@ impl AcmController {
             let survival_floor = if self.narrow_only {
                 self.current_idx == 0
             } else {
-                self.current_idx <= 1
+                matches!(
+                    ladder[self.current_idx].gear_id,
+                    GearId::G0 | GearId::N1 | GearId::G1
+                )
             };
             let fast_survival_escape = survival_floor
                 && self.consecutive_rv0_acks == 1
@@ -438,5 +444,38 @@ mod tests {
         // Once at G2, normal 2-ACK hysteresis still applies
         let hold_g2 = acm_qsb.update_from_feedback(Some(18.0), Some(-11.5), Some(GearId::G4), true, 0);
         assert_eq!(hold_g2, GearId::G2);
+    }
+
+    #[test]
+    fn wide_ladder_bridges_g0_to_g1_with_n1_and_respects_no_narrow_fallback() {
+        for g in [
+            GearId::G0,
+            GearId::N1,
+            GearId::N2,
+            GearId::N3,
+            GearId::G1,
+            GearId::G2,
+            GearId::G3,
+            GearId::G4,
+            GearId::G5,
+            GearId::G6,
+            GearId::G7,
+        ] {
+            assert_eq!(gear_profile(g).gear_id, g);
+        }
+
+        // Wide ladder includes N1 between G0 and G1
+        let mut acm = AcmController::new(GearId::G0, GearId::G0, GearId::G7, true, false, 0.35);
+        assert_eq!(acm.index_of(GearId::N1), Some(1));
+        assert_eq!(acm.index_of(GearId::G1), Some(2));
+        // Marginal weak skywave (-0.8 dB wide = +7.0 dB in 400 Hz) recommends N1 instead of G0
+        assert_eq!(acm.recommend_gear_for_snr(-0.8, None), GearId::N1);
+        acm.update_from_feedback(Some(-0.8), None, Some(GearId::N1), true, 0);
+        let stepped = acm.update_from_feedback(Some(-0.8), None, Some(GearId::N1), true, 0);
+        assert_eq!(stepped, GearId::N1, "wide ACM should step G0 -> N1 at -0.8 dB wide SNR");
+
+        // When narrow fallback is disabled, min_idx starts at G1 (excluding both G0 and N1)
+        let wide_only = AcmController::new(GearId::G2, GearId::G0, GearId::G7, false, false, 0.35);
+        assert_eq!(wide_only.ladder()[wide_only.min_idx].gear_id, GearId::G1);
     }
 }

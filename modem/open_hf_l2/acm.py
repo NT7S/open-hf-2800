@@ -24,8 +24,10 @@ class GearProfile:
 
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
+# Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
 GEAR_LADDER: tuple[GearProfile, ...] = (
     GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
+    GearProfile("N1", True,  240,    -3.5,  -2.0,   96, 1),
     GearProfile("G1", False, 600,    -2.0,   0.0,  128, 2),
     GearProfile("G2", False, 1800,    4.5,   6.5,  256, 4),
     GearProfile("G3", False, 3600,   10.0,  12.0,  448, 4),
@@ -97,7 +99,8 @@ class ACMController:
             self.max_idx = self.index_map[max_g]
             self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[init_g]))
         else:
-            self.min_idx = self.index_map[min_gear] if allow_narrow_fallback else max(1, self.index_map[min_gear])
+            g1_i = self.index_map["G1"]
+            self.min_idx = self.index_map[min_gear] if allow_narrow_fallback else max(g1_i, self.index_map[min_gear])
             self.max_idx = self.index_map[max_gear]
             self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[initial_gear]))
         self.ewma_alpha = float(ewma_alpha)
@@ -126,9 +129,9 @@ class ACMController:
         if not self.narrow_only and float(snr_db) >= 8.0 and float(doppler_coherence) > 0.0:
             coh = float(doppler_coherence)
             if coh < 0.85:
-                dop_cap = 2
+                dop_cap = self.index_map.get("G2", self.max_idx)
             elif coh < 0.935:
-                dop_cap = 3
+                dop_cap = self.index_map.get("G3", self.max_idx)
             else:
                 dop_cap = self.max_idx
             best = min(best, max(self.min_idx, min(self.max_idx, dop_cap)))
@@ -207,7 +210,11 @@ class ACMController:
                 self.current_idx = target_idx
             self.consecutive_rv0_acks = 0
         elif target_idx > self.current_idx:
-            survival_floor = (self.current_idx == 0) if self.narrow_only else (self.current_idx <= 1)
+            survival_floor = (
+                (self.current_idx == 0)
+                if self.narrow_only
+                else (self.ladder[self.current_idx].gear_id in ("G0", "N1", "G1"))
+            )
             fast_survival_escape = (
                 survival_floor
                 and self.consecutive_rv0_acks == 1

@@ -33,7 +33,7 @@ struct Cli {
 enum Cmd {
     /// Run closed-loop two-station virtual-time HF QSO simulations and print 4-rung scorecards.
     Sim {
-        /// Suite preset: "fast" (4 smoke), "core"/"full" (12 canonical), "stress" (6 hardware/QRM), or "extended" (all 25).
+        /// Suite preset: "fast" (4 smoke), "core"/"full" (12 canonical), "stress" (6 hardware/QRM), or "extended" (all 27).
         #[arg(long, default_value = "core")]
         suite: String,
         /// Optional single scenario name to run (overrides --suite).

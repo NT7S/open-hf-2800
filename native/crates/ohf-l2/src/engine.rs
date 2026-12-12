@@ -514,6 +514,7 @@ struct InFlightFrame {
     blocked_until: Option<MonoTime>,
     blocked_since: Option<MonoTime>,
     is_probe: bool,
+    retry_timeout_sec: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1028,7 +1029,26 @@ impl EngineState {
             blocked_until: None,
             blocked_since: None,
             is_probe: false,
+            retry_timeout_sec: self.ack_timeout_sec,
         });
+    }
+
+    /// Compute the ACK-timeout wait before retrying a frame.
+    ///
+    /// Uses deterministic caller-vs-responder separation + small random jitter on connected
+    /// DATA/DATA_BURST frames so two stations that collide once in half-duplex never stay
+    /// locked in repeated synchronized collisions (zero impact when SACKs arrive normally).
+    fn compute_retry_timeout_locked(&mut self, is_data_like: bool, is_probe: bool) -> f64 {
+        let base = self.ack_timeout_sec;
+        if !is_data_like || is_probe || self.link_state != LinkState::Connected {
+            return base;
+        }
+        let is_caller = self.connect_originator == "local";
+        if is_caller {
+            base
+        } else {
+            base + 0.30 * base + self.rng.gen_uniform(0.0, 0.20 * base)
+        }
     }
 
     fn compress_subframe_locked(&self, sf: &SubframeState) -> (Vec<u8>, u8) {
@@ -1468,9 +1488,27 @@ impl EngineState {
             );
         }
         if heard_narrow {
-            // Stay in 400-baud G0 if narrow SNR is still below G1 threshold OR if measured RMS delay
-            // spread >= 2.25 ms (~4.5 ms 2-tap echo, beyond wide 2400-baud l_post=11 = 4.58 ms span).
+            // 400-baud narrow burst inside a wide session:
+            // - Below N1 threshold: stay in G0 (80 bps).
+            // - Between N1 threshold and +10 dB narrow SNR (or delay spread >= 2.25 ms, beyond wide
+            //   l_post=4.58 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 with no 7.8 dB
+            //   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
+            //   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
+            // - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
             if est < NARROW_EST_SNR_FOR_G1_DB || rx.delay_spread_ms >= 2.25 {
+                let n1_allowed = self
+                    .acm
+                    .index_of(GearId::N1)
+                    .is_some_and(|i| i >= self.acm.min_idx && i <= self.acm.max_idx);
+                if n1_allowed {
+                    let heard_n1 = rx.header.as_ref().is_some_and(|h| h.gear_id == GearId::N1);
+                    let n_rec = recommend_narrow_gear_for_channel(est, Some(evm), rx.delay_spread_ms);
+                    if (est >= NARROW_EST_SNR_FOR_N1_DB && n_rec != GearId::G0)
+                        || (heard_n1 && rx.payload_ok && est >= 5.0)
+                    {
+                        return (GearId::N1, GearId::N1);
+                    }
+                }
                 return (GearId::G0, GearId::G0);
             }
             est -= NARROW_SNR_OFFSET_DB;
@@ -1867,7 +1905,7 @@ impl OpenHFLinkEngine {
             if let Some(b) = inf.blocked_until {
                 consider(b);
             } else if let Some(lt) = inf.last_tx_time {
-                consider(lt + Duration::from_secs_f64(st.ack_timeout_sec.max(0.05)));
+                consider(lt + Duration::from_secs_f64(inf.retry_timeout_sec.max(0.05)));
             } else {
                 consider(self.core.clock.now());
             }
@@ -4181,14 +4219,45 @@ impl EngineCore {
         let mut st = self.state.lock().unwrap();
         let use_narrow = reply_narrow.unwrap_or(st.narrow_only);
         let heard_narrow = rx_res.header.as_ref().is_some_and(|h| h.narrow_mode);
+        let g2_idx = st.acm.index_of(GearId::G2);
         let fast_ok = ok
             && !force_robust
             && rx_res.est_snr_db >= 8.0
-            && st.acm.max_idx >= 2
-            && st.acm.current_idx >= 2
+            && g2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
             && !heard_narrow;
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
-        let (ack_gear, rec_gear) = st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply);
+        let (mut ack_gear, rec_gear) = st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply);
+        let sess_bound = session_id != 0
+            || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
+        // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
+        // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
+        // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
+        if sess_bound && ok && !force_robust && !use_narrow {
+            if let Some(out_snr) = st.acm.snr_ewma_db {
+                let out_gear = st.acm.current_gear().gear_id;
+                if matches!(ack_gear, GearId::G0 | GearId::N1) {
+                    if rx_res.delay_spread_ms < 2.25 && out_gear.is_wide() && out_snr >= 3.0 {
+                        ack_gear = st.control_gear;
+                    } else if ack_gear == GearId::G0 && out_gear == GearId::N1 && out_snr >= -1.5 {
+                        ack_gear = GearId::N1;
+                    }
+                }
+            }
+        } else if force_robust && heard_narrow {
+            // Peer re-sent a duplicate narrow frame (our previous SACK was lost): step strictly
+            // down from whatever faster SACK gear we tried last so the link recovers in 1 over.
+            if let Some(prev_g) = st.last_sent_sack.as_ref().map(|ls| ls.gear_id) {
+                if prev_g.is_wide() && ack_gear.is_wide() {
+                    ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
+                        GearId::N1
+                    } else {
+                        GearId::G0
+                    };
+                } else if prev_g == GearId::N1 && ack_gear == GearId::N1 {
+                    ack_gear = GearId::G0;
+                }
+            }
+        }
 
         let mut meta = vec![
             cbor_kv("ack_seq", CborValue::Integer((ack_seq as i64).into())),
@@ -4212,8 +4281,6 @@ impl EngineCore {
         }
         .to_u8();
         sack.meta = meta;
-        let sess_bound = session_id != 0
-            || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
         if sess_bound {
             st.last_sent_sack = Some(LastSentSack {
                 sack_seq: seq,
@@ -5092,7 +5159,10 @@ impl EngineCore {
                     || (yielding_after_sack && is_data_frame);
                 let timed_out = inf_snapshot
                     .last_tx_time
-                    .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() >= st.ack_timeout_sec);
+                    .is_some_and(|t| {
+                        now.saturating_duration_since(t).as_secs_f64()
+                            >= inf_snapshot.retry_timeout_sec
+                    });
                 if !blocked && (inf_snapshot.attempts == 0 || inf_snapshot.nack_ready || timed_out) {
                     let probe_limit = PEER_PROBE_ATTEMPTS.min(st.max_harq_attempts);
                     let probe_failed = inf_snapshot.is_probe && inf_snapshot.attempts >= probe_limit;
@@ -5174,6 +5244,8 @@ impl EngineCore {
                     if watchdog_drop.is_none() {
                         let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
                         let carrier = st.session_carrier_hz;
+                        let is_probe_cur = st.in_flight.as_ref().is_some_and(|i| i.is_probe);
+                        let retry_t = st.compute_retry_timeout_locked(is_data_like, is_probe_cur);
                         if let Some(inf) = st.in_flight.as_mut() {
                             if inf.is_probe && inf.attempts == probe_limit.saturating_sub(1) {
                                 inf.gear_id = min_g;
@@ -5181,6 +5253,7 @@ impl EngineCore {
                             }
                             inf.attempts += 1;
                             inf.last_tx_time = Some(now);
+                            inf.retry_timeout_sec = retry_t;
                             let is_id = matches!(
                                 inf.frame.ftype,
                                 FrameType::Connect | FrameType::Disconnect | FrameType::IdFrame
@@ -6438,6 +6511,16 @@ impl EngineCore {
             });
             if matches_inf {
                 let inf = st.in_flight.clone().unwrap();
+                // Normalize narrow 400-Hz peer SNR/EVM onto the wide 2500-Hz ACM scale when
+                // operating on the wide ladder (`G0`/`N1` fallback inside a wide session).
+                let (acm_snr, acm_evm) = if !st.narrow_only && inf.gear_id.is_narrow() {
+                    (
+                        peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
+                        peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                    )
+                } else {
+                    (peer_snr, peer_evm)
+                };
                 if ok {
                     let rv_used = if inf.attempts > 1 && !inf.had_harq_nack && inf.rv == 3 {
                         1
@@ -6461,7 +6544,7 @@ impl EngineCore {
                     st.in_flight = None;
                     tx_check_gear = Some(inf.gear_id);
                     st.acm
-                        .update_from_feedback(peer_snr, peer_evm, rec_gear, true, rv_used);
+                        .update_from_feedback(acm_snr, acm_evm, rec_gear, true, rv_used);
                 } else if inf.frame.ftype == FrameType::DataBurst
                     && sub_count == inf.subframes.len()
                     && ack_bitmap != 0
@@ -6490,7 +6573,7 @@ impl EngineCore {
                         "[L2] Partial SACK seq={ack_seq}: {acked_n}/{sub_count} subframes ACKed, retrying {n_miss} selectively"
                     ));
                     st.acm
-                        .update_from_feedback(peer_snr, peer_evm, rec_gear, true, 1);
+                        .update_from_feedback(acm_snr, acm_evm, rec_gear, true, 1);
                 } else if let Some(inf_mut) = st.in_flight.as_mut() {
                     inf_mut.rv = next_rv;
                     inf_mut.peer_has_rv0 = inf_mut.rv >= 1;
@@ -6499,9 +6582,9 @@ impl EngineCore {
                     // Intermediate HARQ NACK: update SNR/EVM EWMA and hold gear (rv_used=1) so the
                     // final ACK/failure applies the single intended downshift rather than downshifting
                     // repeatedly on every RV step of the same frame.
-                    if peer_snr.is_some() {
+                    if acm_snr.is_some() {
                         st.acm
-                            .update_from_feedback(peer_snr, peer_evm, None, true, 1);
+                            .update_from_feedback(acm_snr, acm_evm, None, true, 1);
                     }
                 }
             } else if ack_seq >= 0 {
@@ -6614,6 +6697,7 @@ impl EngineCore {
         if !ok {
             return;
         }
+        let expect_followup = !frame.is_urgent() && !frame.is_fin();
         self.send_sack(
             frame.src.clone(),
             frame.seq,
@@ -6626,7 +6710,7 @@ impl EngineCore {
             None,
             0,
             force_robust,
-            false,
+            expect_followup,
         );
         let delivered = {
             let mut st = self.state.lock().unwrap();
@@ -7469,5 +7553,163 @@ mod tests {
             *busy_cleared.lock().unwrap().last().unwrap(),
             "busy_hold_started must be cleared before DATA transmit() blocks for air time"
         );
+    }
+
+    #[test]
+    fn skywave_n1_bridge_asymmetric_sack_data_yield_and_retry_separation() {
+        use crate::clock::SimClock;
+
+        let clock = Arc::new(SimClock::new());
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("K5PO");
+        let mut cfg = EngineConfig::new("K5PO");
+        cfg.ack_timeout_sec = 6.0;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, backend, None, None, clock).unwrap();
+
+        // 1. N1 bridge in reply_and_rec_gear_locked for narrow G0 bursts in [6..10) dB
+        let make_narrow_rx = |snr: f64, evm: f64, tau: f64| -> HarqRxResult {
+            HarqRxResult {
+                detected: true,
+                header_ok: true,
+                payload_ok: true,
+                header: Some(BurstHeader {
+                    gear_id: GearId::G0,
+                    narrow_mode: true,
+                    n_payload_blocks: 3,
+                    payload_len: 48,
+                    callsign: "NT7S-2".into(),
+                    seq_num: 1,
+                    version: 2,
+                    rv: 0,
+                    is_beacon: false,
+                    beacon: None,
+                }),
+                payload: Vec::new(),
+                rv: 0,
+                harq_combined: false,
+                harq_rv_count: 1,
+                next_rv_needed: 0,
+                total_cfo_hz: 0.0,
+                sro_ppm: 0.0,
+                est_snr_db: snr,
+                evm_db: evm,
+                hum_freq_hz: 0.0,
+                hum_gain_db: 0.0,
+                delay_spread_ms: tau,
+                doppler_coherence: 0.94,
+                est_doppler_hz: 0.5,
+                ch_h_profile_db: Vec::new(),
+                est_noise_var: 0.01,
+                blanked_fraction: 0.0,
+                carrier_hz: 1500.0,
+                sync: None,
+                tracking: None,
+                raw_decoded_bytes: Vec::new(),
+                eq_symbols: Vec::new(),
+            }
+        };
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(
+                st.reply_and_rec_gear_locked(&make_narrow_rx(4.5, 0.5, 0.0), false, GearId::G1),
+                (GearId::G0, GearId::G0),
+                "below +6 dB narrow SNR must stay at G0"
+            );
+            assert_eq!(
+                st.reply_and_rec_gear_locked(&make_narrow_rx(7.5, -3.5, 0.0), false, GearId::G1),
+                (GearId::N1, GearId::N1),
+                "+7.5 dB narrow SNR must bridge to N1 instead of trapping sender at G0"
+            );
+            assert_eq!(
+                st.reply_and_rec_gear_locked(&make_narrow_rx(12.0, -9.0, 2.5), false, GearId::G1),
+                (GearId::N1, GearId::N1),
+                "tau >= 2.25 ms with strong narrow SNR should use 400-Bd N1 instead of wide G1"
+            );
+            let (_, rec_wide) =
+                st.reply_and_rec_gear_locked(&make_narrow_rx(11.0, -7.0, 0.2), false, GearId::G1);
+            assert!(rec_wide.is_wide(), "+11 dB narrow SNR with low tau should upshift to wide");
+        }
+
+        // 2. Asymmetric SACK upgrade: weak incoming G0 (+4.5 dB) + proven strong outbound (G2 @ +8 dB)
+        //    must send a G1 (1.09s) SACK instead of 7.94s G0, while still recommending G0 to the peer;
+        //    on a duplicate (force_robust=true), it must immediately step down below G1.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("NT7S-2").unwrap());
+            st.session_id = 42;
+            st.acm.set_gear(GearId::G2);
+            st.acm.snr_ewma_db = Some(8.0);
+        }
+        let weak_rx = make_narrow_rx(4.5, 0.5, 0.0);
+        let peer_addr = CallsignAddress::parse("NT7S-2").unwrap();
+        eng.core.send_sack(peer_addr.clone(), 10, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("SACK queued");
+            assert_eq!(item.gear_id, GearId::G1, "proven strong outbound must send G1 SACK instead of 7.94s G0");
+            assert_eq!(item.frame.meta_get("rec_gear").and_then(cbor_as_str), Some("G0"));
+        }
+        // Severe multipath (>= 2.25 ms) must NOT upgrade narrow SACK to wide G1
+        let longpath_rx = make_narrow_rx(16.0, -9.0, 2.5);
+        eng.core.send_sack(peer_addr.clone(), 11, true, 0, &longpath_rx, None, 1500.0, 42, None, 0, false, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("longpath SACK queued");
+            assert_eq!(item.gear_id, GearId::N1, "severe multipath (>= 2.25 ms) must keep SACK in N1 instead of wide G1");
+        }
+        // Re-establish G1 last_sent_sack, then test duplicate DATA (force_robust=true) steps down to G0
+        eng.core.send_sack(peer_addr.clone(), 10, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        eng.core.state.lock().unwrap().pending_control_tx.pop();
+        eng.core.send_sack(peer_addr.clone(), 10, true, 0, &weak_rx, None, 1500.0, 42, None, 0, true, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("fallback SACK queued");
+            assert_eq!(item.gear_id, GearId::G0, "duplicate-DATA force_robust must fall back to G0 SACK");
+        }
+
+        // 3. Non-FIN bulk DATA sets expect_peer_followup=true (arms 1.8s yield), while urgent chat does not
+        let mut bulk_data = L2Frame::new(FrameType::Data, peer_addr.clone(), CallsignAddress::parse("K5PO").unwrap());
+        bulk_data.seq = 50;
+        bulk_data.session_id = 42;
+        bulk_data.stream_id = StreamId::File as u8;
+        bulk_data.flags = FrameFlags { fin: false, urgent: false, ..Default::default() }.to_u8();
+        bulk_data.payload = b"bulk_chunk".to_vec();
+        eng.core.handle_data(&bulk_data, &weak_rx, &RxBurstPacket::from_baseband(vec![], 1500.0, ohf_phy::DecodeMode::Narrow));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("bulk DATA SACK queued");
+            assert!(item.expect_peer_followup, "non-FIN bulk DATA SACK must arm post-SACK half-duplex yield");
+        }
+        let mut chat_data = L2Frame::new(FrameType::Data, peer_addr, CallsignAddress::parse("K5PO").unwrap());
+        chat_data.seq = 51;
+        chat_data.session_id = 42;
+        chat_data.stream_id = StreamId::Chat as u8;
+        chat_data.flags = FrameFlags { fin: false, urgent: true, ..Default::default() }.to_u8();
+        chat_data.payload = b"hi".to_vec();
+        eng.core.handle_data(&chat_data, &weak_rx, &RxBurstPacket::from_baseband(vec![], 1500.0, ohf_phy::DecodeMode::Narrow));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("chat DATA SACK queued");
+            assert!(!item.expect_peer_followup, "urgent interactive chat DATA SACK must not delay reply");
+        }
+
+        // 4. Caller vs responder retry timeout separation breaks lockstep collisions
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.connect_originator = "local".into();
+            let caller_max = (0..16)
+                .map(|_| st.compute_retry_timeout_locked(true, false))
+                .fold(0.0_f64, f64::max);
+            assert!((caller_max - st.ack_timeout_sec).abs() < 1e-9);
+            st.connect_originator = "remote".into();
+            let resp_min = (0..16)
+                .map(|_| st.compute_retry_timeout_locked(true, false))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                resp_min - caller_max >= 1.0,
+                "responder retry timeout ({resp_min:.2}s) must separate cleanly from caller ({caller_max:.2}s)"
+            );
+        }
     }
 }
