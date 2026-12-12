@@ -214,10 +214,11 @@ def test_closed_loop_acm_controller() -> None:
 
 
 def test_coaching_status_fields_match_rust() -> None:
-    """G0 H(f) profiles are wide (as Rust `GearId::is_wide`), and coaching counters trigger a status push."""
-    for g in ("G0", "G1", "G4", "G7"):
+    """Gear width matches Rust `GearId::is_wide` (G0 is a 400-baud narrow H(f) profile), and coaching
+    counters trigger a status push."""
+    for g in ("G1", "G4", "G7", "g2"):
         assert gear_is_wide(g), g
-    for g in ("N1", "N2", "N3", "n2"):
+    for g in ("G0", "N1", "N2", "N3", "n2", ""):
         assert not gear_is_wide(g), g
 
     base = {"state": "CONNECTED", "rx_channel_seq": 4, "peer_report_seq": 2}

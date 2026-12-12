@@ -50,6 +50,14 @@ use crate::tx_quality::TxQualityMonitor;
 pub const NARROW_SNR_OFFSET_DB: f64 = 7.8;
 pub const NARROW_EST_SNR_FOR_G1_DB: f64 = 10.0;
 pub const NARROW_EST_SNR_FOR_N1_DB: f64 = 6.0;
+/// Our outbound-path SNR (peer reports on our bursts) is trusted for the asymmetric SACK gear
+/// upgrade only if the latest report is at most this old.
+pub const SACK_UPGRADE_MAX_REPORT_AGE_SEC: f64 = 120.0;
+/// CONNECT / CONN_ACK header flag: this station's wide ACM ladder includes the N1 bridge, so it
+/// acts on a `rec_gear` of N1 in a wide session (peers without it ignore that recommendation).
+/// Reuses the FIN bit, which has no meaning on these frames, so the handshake costs no extra
+/// bytes (a meta entry would push CONNECT / CONN_ACK into a longer G1 burst).
+pub const FLAG_WIDE_N1_BRIDGE: u8 = crate::frames::FLAG_FIN;
 
 pub const PEER_SILENT_PROBE_SEC: f64 = 30.0;
 pub const PEER_PROBE_ATTEMPTS: u32 = 3;
@@ -630,6 +638,8 @@ struct EngineState {
     active_called_addr: Option<CallsignAddress>,
     capabilities: Vec<String>,
     peer_capabilities: Vec<String>,
+    /// Peer set [`FLAG_WIDE_N1_BRIDGE`] on its CONNECT / CONN_ACK.
+    peer_wide_n1_bridge: bool,
     narrow_only: bool,
     base_narrow_only: bool,
     session_forced_narrow: bool,
@@ -673,6 +683,11 @@ struct EngineState {
     session_carrier_hz: f64,
     last_connect_seq: Option<u16>,
     last_sent_sack: Option<LastSentSack>,
+    /// When the peer last reported SNR on one of our bursts (feeds `acm.snr_ewma_db`).
+    outbound_report_at: Option<MonoTime>,
+    /// A faster-than-reply SACK was lost (peer repeated the frame): no SACK upgrade until a
+    /// newer outbound report than this arrives.
+    sack_upgrade_blocked_at: Option<MonoTime>,
     last_data_ack_seq: Option<u16>,
     accept_inbound_connects: bool,
     peer_supports_zstd: bool,
@@ -862,9 +877,12 @@ impl EngineState {
         self.session_had_tx = false;
         self.session_id = 0;
         self.peer_capabilities.clear();
+        self.peer_wide_n1_bridge = false;
         self.peer_supports_zstd = false;
         self.last_connect_seq = None;
         self.last_sent_sack = None;
+        self.outbound_report_at = None;
+        self.sack_upgrade_blocked_at = None;
         self.last_data_ack_seq = None;
         self.sack_yield_until = None;
         for st in self.streams.values_mut() {
@@ -1465,6 +1483,16 @@ impl EngineState {
         delivered
     }
 
+    /// A wide-session `rec_gear` of N1 means nothing to a peer without the N1 bridge (its wide
+    /// ladder has no N1, so it would hold its current gear): recommend G0 as before instead.
+    fn rec_gear_for_peer_locked(&self, rec: GearId, use_narrow: bool) -> GearId {
+        if rec == GearId::N1 && !use_narrow && !self.narrow_only && !self.peer_wide_n1_bridge {
+            GearId::G0
+        } else {
+            rec
+        }
+    }
+
     fn reply_and_rec_gear_locked(
         &self,
         rx: &HarqRxResult,
@@ -1758,6 +1786,7 @@ impl OpenHFLinkEngine {
             active_called_addr: None,
             capabilities: config.capabilities,
             peer_capabilities: Vec::new(),
+            peer_wide_n1_bridge: false,
             narrow_only,
             base_narrow_only: narrow_only,
             session_forced_narrow: false,
@@ -1801,6 +1830,8 @@ impl OpenHFLinkEngine {
             session_carrier_hz: USB_CARRIER_HZ as f64,
             last_connect_seq: None,
             last_sent_sack: None,
+            outbound_report_at: None,
+            sack_upgrade_blocked_at: None,
             last_data_ack_seq: None,
             accept_inbound_connects: true,
             peer_supports_zstd: false,
@@ -2207,6 +2238,7 @@ impl OpenHFLinkEngine {
                 cbor_kv("comp", CborValue::Array(comp_vals)),
                 cbor_kv("caps", CborValue::Array(cap_vals)),
             ];
+            frame.flags |= FLAG_WIDE_N1_BRIDGE;
             let ctrl_g = st.control_gear;
             st.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
             old_p
@@ -3039,6 +3071,11 @@ impl OpenHFLinkEngine {
             .as_ref()
             .unwrap_or(&st.local_addr)
             .format_call()
+    }
+
+    /// The session peer advertised the wide-ladder N1 bridge ([`FLAG_WIDE_N1_BRIDGE`]).
+    pub fn peer_supports_wide_n1(&self) -> bool {
+        self.core.state.lock().unwrap().peer_wide_n1_bridge
     }
 
     /// `"local"` or `"remote"` depending on who initiated the active session.
@@ -4227,12 +4264,18 @@ impl EngineCore {
             && !heard_narrow;
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
         let (mut ack_gear, rec_gear) = st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply);
+        let rec_gear = st.rec_gear_for_peer_locked(rec_gear, use_narrow);
         let sess_bound = session_id != 0
             || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
         // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
         // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
         // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
-        if sess_bound && ok && !force_robust && !use_narrow {
+        let now = self.clock.now();
+        let fresh_outbound = st.outbound_report_at.is_some_and(|t| {
+            now.saturating_duration_since(t).as_secs_f64() <= SACK_UPGRADE_MAX_REPORT_AGE_SEC
+                && st.sack_upgrade_blocked_at.is_none_or(|b| t > b)
+        });
+        if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
             if let Some(out_snr) = st.acm.snr_ewma_db {
                 let out_gear = st.acm.current_gear().gear_id;
                 if matches!(ack_gear, GearId::G0 | GearId::N1) {
@@ -4245,8 +4288,12 @@ impl EngineCore {
             }
         } else if force_robust && heard_narrow {
             // Peer re-sent a duplicate narrow frame (our previous SACK was lost): step strictly
-            // down from whatever faster SACK gear we tried last so the link recovers in 1 over.
+            // down from whatever faster SACK gear we tried last so the link recovers in 1 over,
+            // and stop upgrading SACKs until the peer reports on our outbound path again.
             if let Some(prev_g) = st.last_sent_sack.as_ref().map(|ls| ls.gear_id) {
+                if prev_g != GearId::G0 {
+                    st.sack_upgrade_blocked_at = Some(now);
+                }
                 if prev_g.is_wide() && ack_gear.is_wide() {
                     ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
                         GearId::N1
@@ -6185,9 +6232,11 @@ impl EngineCore {
                         .iter()
                         .any(|s| s == "zstd");
                     st.peer_capabilities = meta_string_list(frame, "caps");
+                    st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
 
                     let (reply_gear, rec_gear) =
                         st.reply_and_rec_gear_locked(rx, st.narrow_only, st.control_gear);
+                    let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
                     st.acm
                         .update_from_feedback(None, None, Some(rec_gear), true, 0);
 
@@ -6215,10 +6264,11 @@ impl EngineCore {
                         cbor_kv("ack_seq", CborValue::Integer((frame.seq as i64).into())),
                         cbor_kv("snr", CborValue::Integer((rx.est_snr_db.round() as i64).into())),
                         cbor_kv("evm", CborValue::Integer((rx.evm_db.round() as i64).into())),
-                        cbor_kv("rec_gear", CborValue::Text(rec_gear.as_str().to_owned())),
+                        cbor_kv("rec_gear", CborValue::Text(peer_rec.as_str().to_owned())),
                         cbor_kv("comp", CborValue::Array(comp_vals)),
                         cbor_kv("caps", CborValue::Array(cap_vals)),
                     ];
+                    reply.flags |= FLAG_WIDE_N1_BRIDGE;
                     let sess_c = st.session_carrier_hz;
                     st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
                     emit_s = true;
@@ -6335,6 +6385,7 @@ impl EngineCore {
                     .iter()
                     .any(|s| s == "zstd");
                 st.peer_capabilities = meta_string_list(frame, "caps");
+                st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
                 let snr = frame.meta_get("snr").and_then(cbor_as_f64);
                 let evm = frame.meta_get("evm").and_then(cbor_as_f64);
                 let rec = frame
@@ -6521,6 +6572,9 @@ impl EngineCore {
                 } else {
                     (peer_snr, peer_evm)
                 };
+                if acm_snr.is_some() {
+                    st.outbound_report_at = Some(self.clock.now());
+                }
                 if ok {
                     let rv_used = if inf.attempts > 1 && !inf.had_harq_nack && inf.rv == 3 {
                         1
@@ -6606,9 +6660,28 @@ impl EngineCore {
                     && sess_ok
                     && (peer_snr.is_some() || rec_gear.is_some())
                 {
+                    // The report is on our last SACK burst: put a narrow (G0/N1) SACK's SNR/EVM on
+                    // the wide 2500-Hz ACM scale like the in-flight path does.
+                    let sack_gear = st
+                        .last_sent_sack
+                        .as_ref()
+                        .filter(|ls| ls.sack_seq == seq_u16)
+                        .map(|ls| ls.gear_id);
+                    let (fb_snr, fb_evm) =
+                        if !st.narrow_only && sack_gear.is_some_and(GearId::is_narrow) {
+                            (
+                                peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
+                                peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                            )
+                        } else {
+                            (peer_snr, peer_evm)
+                        };
+                    if sack_gear.is_some() && fb_snr.is_some() {
+                        st.outbound_report_at = Some(self.clock.now());
+                    }
                     st.acm.update_from_feedback(
-                        peer_snr,
-                        peer_evm,
+                        fb_snr,
+                        fb_evm,
                         rec_gear,
                         ok,
                         if ok { 0 } else { 3 },
@@ -7555,6 +7628,18 @@ mod tests {
         );
     }
 
+    fn longpath_item_rec(
+        eng: &OpenHFLinkEngine,
+        peer: &CallsignAddress,
+        rx: &HarqRxResult,
+        ack_seq: u16,
+    ) -> String {
+        eng.core.send_sack(peer.clone(), ack_seq, true, 0, rx, None, 1500.0, 42, None, 0, false, false);
+        let item = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert_eq!(item.gear_id, GearId::N1);
+        item.frame.meta_get("rec_gear").and_then(cbor_as_str).unwrap().to_owned()
+    }
+
     #[test]
     fn skywave_n1_bridge_asymmetric_sack_data_yield_and_retry_separation() {
         use crate::clock::SimClock;
@@ -7564,7 +7649,9 @@ mod tests {
         let backend = hub.attach("K5PO");
         let mut cfg = EngineConfig::new("K5PO");
         cfg.ack_timeout_sec = 6.0;
-        let eng = OpenHFLinkEngine::new_with_clock(cfg, backend, None, None, clock).unwrap();
+        let eng =
+            OpenHFLinkEngine::new_with_clock(cfg, backend, None, None, Arc::clone(&clock) as _)
+                .unwrap();
 
         // 1. N1 bridge in reply_and_rec_gear_locked for narrow G0 bursts in [6..10) dB
         let make_narrow_rx = |snr: f64, evm: f64, tau: f64| -> HarqRxResult {
@@ -7640,6 +7727,7 @@ mod tests {
             st.session_id = 42;
             st.acm.set_gear(GearId::G2);
             st.acm.snr_ewma_db = Some(8.0);
+            st.outbound_report_at = Some(clock.now());
         }
         let weak_rx = make_narrow_rx(4.5, 0.5, 0.0);
         let peer_addr = CallsignAddress::parse("NT7S-2").unwrap();
@@ -7658,6 +7746,11 @@ mod tests {
             let item = st.pending_control_tx.pop().expect("longpath SACK queued");
             assert_eq!(item.gear_id, GearId::N1, "severe multipath (>= 2.25 ms) must keep SACK in N1 instead of wide G1");
         }
+        // A peer that did not advertise the N1 bridge gets rec_gear G0 instead of N1; one that did gets N1.
+        assert_eq!(longpath_item_rec(&eng, &peer_addr, &longpath_rx, 20), "G0");
+        eng.core.state.lock().unwrap().peer_wide_n1_bridge = true;
+        assert_eq!(longpath_item_rec(&eng, &peer_addr, &longpath_rx, 21), "N1");
+
         // Re-establish G1 last_sent_sack, then test duplicate DATA (force_robust=true) steps down to G0
         eng.core.send_sack(peer_addr.clone(), 10, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
         eng.core.state.lock().unwrap().pending_control_tx.pop();
@@ -7667,6 +7760,55 @@ mod tests {
             let item = st.pending_control_tx.pop().expect("fallback SACK queued");
             assert_eq!(item.gear_id, GearId::G0, "duplicate-DATA force_robust must fall back to G0 SACK");
         }
+        // The lost G1 SACK blocks further upgrades until the peer reports on our path again...
+        clock.advance(Duration::from_secs(10));
+        eng.core.send_sack(peer_addr.clone(), 12, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G0,
+            "after a lost upgraded SACK, the next frame must not retry the G1 SACK on stale data"
+        );
+        eng.core.state.lock().unwrap().outbound_report_at = Some(clock.now());
+        eng.core.send_sack(peer_addr.clone(), 13, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G1,
+            "a newer outbound report re-enables the G1 SACK"
+        );
+        // ...and a report older than SACK_UPGRADE_MAX_REPORT_AGE_SEC is not trusted at all.
+        clock.advance(Duration::from_secs_f64(SACK_UPGRADE_MAX_REPORT_AGE_SEC + 1.0));
+        eng.core.send_sack(peer_addr.clone(), 14, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G0,
+            "stale outbound SNR must not upgrade the SACK"
+        );
+        // Peer feedback on one of our narrow (G0) SACKs goes onto the wide ACM scale (-7.8 dB).
+        eng.core.send_sack(peer_addr.clone(), 15, true, 0, &weak_rx, None, 1500.0, 42, None, 0, false, false);
+        let g0_sack = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert_eq!(g0_sack.gear_id, GearId::G0);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.snr_ewma_db = None;
+            st.acm.evm_ewma_db = None;
+        }
+        let mut fb = L2Frame::new(FrameType::Sack, peer_addr.clone(), CallsignAddress::parse("K5PO").unwrap());
+        fb.seq = 900;
+        fb.session_id = 42;
+        fb.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(i64::from(g0_sack.frame.seq).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(0.into())),
+            cbor_kv("snr", CborValue::Float(10.0)),
+            cbor_kv("evm", CborValue::Float(-10.0)),
+        ];
+        eng.core.handle_sack(&fb);
+        let ewma = eng.core.state.lock().unwrap().acm.snr_ewma_db;
+        assert!(
+            ewma.is_some_and(|v| (v - 2.2).abs() < 0.05),
+            "narrow SACK feedback must be scaled to the wide ACM scale, got {ewma:?}"
+        );
 
         // 3. Non-FIN bulk DATA sets expect_peer_followup=true (arms 1.8s yield), while urgent chat does not
         let mut bulk_data = L2Frame::new(FrameType::Data, peer_addr.clone(), CallsignAddress::parse("K5PO").unwrap());

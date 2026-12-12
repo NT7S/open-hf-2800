@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,12 +12,12 @@ sys.path.insert(0, str(ROOT / "modem"))
 sys.path.insert(0, str(ROOT / "bench"))
 
 from open_hf_bench.framing import BurstHeader  # noqa: E402
-from open_hf_l2.acm import ACMController  # noqa: E402
+from open_hf_l2.acm import GEAR_INDEX, GEAR_LADDER, NARROW_GEAR_INDEX, NARROW_GEAR_LADDER, ACMController  # noqa: E402
 from open_hf_l2.callsign import CallsignAddress  # noqa: E402
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame  # noqa: E402
-from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
+from open_hf_l2.link_engine import NARROW_SNR_OFFSET_DB, SACK_UPGRADE_MAX_REPORT_AGE_SEC, OpenHFLinkEngine  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem, HARQRxResult  # noqa: E402
-from open_hf_l2.rig_io import RxBurstPacket, SimHFChannelHub  # noqa: E402
+from open_hf_l2.rig_io import HFChannelConditions, RxBurstPacket, SimHFChannelHub  # noqa: E402
 
 
 def _make_narrow_rx(snr: float, evm: float, tau: float = 0.0) -> HARQRxResult:
@@ -56,9 +57,31 @@ def test_wide_acm_n1_bridge_and_no_narrow_fallback() -> None:
     acm.update_from_feedback(rx_snr_db=-0.8, peer_recommended_gear="N1", acked=True, rv_used=0)
     assert acm.update_from_feedback(rx_snr_db=-0.8, peer_recommended_gear="N1", acked=True, rv_used=0) == "N1"
 
+    # Wide-ladder N1 thresholds are the narrow ladder's moved to the 2500-Hz scale (matches Rust).
+    w = GEAR_LADDER[GEAR_INDEX["N1"]]
+    n = NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]]
+    assert abs(w.min_snr_db + NARROW_SNR_OFFSET_DB - n.min_snr_db) < 1e-9
+    assert abs(w.upshift_snr_db + NARROW_SNR_OFFSET_DB - n.upshift_snr_db) < 1e-9
+
     wide_only = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7", allow_narrow_fallback=False, narrow_only=False)
     assert wide_only.ladder[wide_only.min_idx].gear_id == "G1"
     print("[PASS] Wide ACM bridges G0 -> N1 -> G1 and excludes N1 when narrow fallback disabled")
+
+
+def test_loss_cascade_skips_n1_bridge() -> None:
+    """Lost bursts step down G2->G1->G0 as before N1 was inserted (matches Rust acm.rs test)."""
+    for start, want in (
+        ("G2", ["G1", "G0", "G0"]),
+        ("G3", ["G1", "G0", "G0"]),
+        ("G4", ["G2", "G1", "G0"]),
+        ("N1", ["G0", "G0", "G0"]),
+    ):
+        acm = ACMController(initial_gear=start, min_gear="G0", max_gear="G7")
+        got = [acm.update_from_feedback(rx_snr_db=None, acked=False) for _ in range(3)]
+        assert got == want, (start, got)
+    nar = ACMController(initial_gear="N3", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert nar.update_from_feedback(rx_snr_db=None, acked=False) == "N1"
+    print("[PASS] Loss cascade skips the N1 bridge on the wide ladder")
 
 
 def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
@@ -78,6 +101,7 @@ def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
     eng.session_id = 42
     eng.acm.current_idx = eng.acm.index_map["G2"]
     eng.acm.snr_ewma_db = 8.0
+    eng._outbound_report_mono = time.monotonic()
     weak_rx = _make_narrow_rx(4.5, 0.5)
     eng._send_sack(eng.peer_addr, 10, True, 0, weak_rx, session_id=42, force_robust=False)
     item = eng._pending_control_tx.pop()
@@ -90,12 +114,49 @@ def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
     lp_item = eng._pending_control_tx.pop()
     assert lp_item.gear_id == "N1", f"expected N1 SACK on >=2.25ms multipath, got {lp_item.gear_id}"
 
+    # 2a. A peer that did not advertise the N1 bridge gets rec_gear G0 instead of N1; one that did gets N1.
+    for feat, want in ((False, "G0"), (True, "N1")):
+        eng.peer_wide_n1_bridge = feat
+        eng._send_sack(eng.peer_addr, 20, True, 0, longpath_rx, session_id=42, force_robust=False)
+        it = eng._pending_control_tx.pop()
+        assert it.gear_id == "N1" and it.frame.meta["rec_gear"] == want, (feat, it.gear_id, it.frame.meta["rec_gear"])
+
     # Re-establish G1 last_sent_sack, then test duplicate fallback
     eng._send_sack(eng.peer_addr, 10, True, 0, weak_rx, session_id=42, force_robust=False)
     _ = eng._pending_control_tx.pop()
     eng._send_sack(eng.peer_addr, 10, True, 0, weak_rx, session_id=42, force_robust=True)
     fb = eng._pending_control_tx.pop()
     assert fb.gear_id == "G0", f"expected G0 fallback on force_robust, got {fb.gear_id}"
+
+    # 2c. The lost G1 SACK blocks upgrades until a newer outbound report; stale reports never upgrade.
+    eng._send_sack(eng.peer_addr, 12, True, 0, weak_rx, session_id=42, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "G0", "lost upgraded SACK must not be retried on stale data"
+    eng._outbound_report_mono = eng._sack_upgrade_blocked_mono + 1.0
+    eng._send_sack(eng.peer_addr, 13, True, 0, weak_rx, session_id=42, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "G1", "newer outbound report re-enables G1 SACK"
+    eng._outbound_report_mono = time.monotonic() - SACK_UPGRADE_MAX_REPORT_AGE_SEC - 1.0
+    eng._send_sack(eng.peer_addr, 14, True, 0, weak_rx, session_id=42, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "G0", "stale outbound SNR must not upgrade the SACK"
+
+    # 2d. Peer feedback on one of our narrow (G0) SACKs is put on the wide ACM scale (-7.8 dB).
+    eng._send_sack(eng.peer_addr, 15, True, 0, weak_rx, session_id=42, force_robust=False)
+    g0_sack = eng._pending_control_tx.pop()
+    assert g0_sack.gear_id == "G0"
+    eng.acm.snr_ewma_db = None
+    eng.acm.evm_ewma_db = None
+    fb_frame = L2Frame(
+        ftype=FrameType.SACK,
+        src=eng.peer_addr,
+        dst=eng.local_addr,
+        seq=900,
+        session_id=42,
+        meta={"ack_seq": g0_sack.frame.seq, "ok": True, "next_rv": 0, "sub_count": 0, "snr": 10.0, "evm": -10.0},
+    )
+    bb_fb = HARQPhyModem().encode_harq_burst(pack_l2_frame(fb_frame), "G1", "NT7S-2", 900, 0).baseband_iq
+    eng._handle_rx_packet(
+        RxBurstPacket(samples=bb_fb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide")
+    )
+    assert eng.acm.snr_ewma_db is not None and abs(eng.acm.snr_ewma_db - 2.2) < 0.05, eng.acm.snr_ewma_db
 
     # 3. Non-FIN bulk DATA arms post-SACK yield; urgent chat does not
     phy = HARQPhyModem()
@@ -143,7 +204,28 @@ def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
     print("[PASS] Asymmetric SACK, N1 bridge, non-FIN DATA yield, and retry separation")
 
 
+def test_connect_handshake_advertises_wide_n1_bridge() -> None:
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=131)
+    a = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), ack_timeout_sec=1.0)
+    b = OpenHFLinkEngine("W2BBB", hub.register("W2BBB"), ack_timeout_sec=1.0)
+    a.start()
+    b.start()
+    try:
+        a.connect("W2BBB")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not (a.state == "CONNECTED" and b.state == "CONNECTED"):
+            time.sleep(0.05)
+        assert a.state == "CONNECTED" and b.state == "CONNECTED"
+        assert a.peer_wide_n1_bridge and b.peer_wide_n1_bridge
+    finally:
+        a.stop()
+        b.stop()
+    print("[PASS] CONNECT / CONN_ACK advertise the wide-ladder N1 bridge")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
+    test_loss_cascade_skips_n1_bridge()
     test_asymmetric_sack_n1_reply_data_yield_and_retry_separation()
+    test_connect_handshake_advertises_wide_n1_bridge()
     print("[PASS] All skywave ACM & collision fixes passed!")

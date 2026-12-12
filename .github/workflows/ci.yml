@@ -88,6 +88,7 @@ jobs:
         run: |
           python bench/tests/test_bench.py
           python modem/tests/test_wave2_l2_reliability.py
+          python modem/tests/test_skywave_acm_fixes.py
           python bench/tests/test_wave3_l1_v2.py
 
       - name: Run Python ohf-daemon CPU & RAM resource-budget check

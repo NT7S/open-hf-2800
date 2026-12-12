@@ -27,7 +27,7 @@ class GearProfile:
 # Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
 GEAR_LADDER: tuple[GearProfile, ...] = (
     GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
-    GearProfile("N1", True,  240,    -3.5,  -2.0,   96, 1),
+    GearProfile("N1", True,  240,    -2.8,  -1.3,   96, 1),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
     GearProfile("G1", False, 600,    -2.0,   0.0,  128, 2),
     GearProfile("G2", False, 1800,    4.5,   6.5,  256, 4),
     GearProfile("G3", False, 3600,   10.0,  12.0,  448, 4),
@@ -137,6 +137,18 @@ class ACMController:
             best = min(best, max(self.min_idx, min(self.max_idx, dop_cap)))
         return self.ladder[best].gear_id
 
+    def _loss_rungs(self) -> list[int]:
+        """Ladder indices a run of lost bursts steps down through (wide ladder: all but the N1 bridge).
+
+        Matches Rust `AcmController::loss_rungs`.
+        """
+        hi = max(self.max_idx, self.min_idx)
+        return [
+            i
+            for i in range(self.min_idx, hi + 1)
+            if self.narrow_only or self.ladder[i].gear_id != "N1" or i == self.min_idx
+        ]
+
     def update_from_feedback(
         self,
         rx_snr_db: float | None = None,
@@ -165,15 +177,21 @@ class ACMController:
             self.consecutive_failures += 1
             # Aggressive fade downshift so sudden deep fades (e.g. G7 -> -5 dB) reach rugged G1/G0
             # survival gears before the dead-peer watchdog fires!
-            if self.consecutive_failures == 1:
-                step = 2 if (self.current_idx - self.min_idx) >= 3 else 1
-                self.current_idx = max(self.min_idx, self.current_idx - step)
-            elif self.consecutive_failures == 2 and (self.current_idx - self.min_idx) > 1:
-                # Jump straight to survival wide gear (G1 = min_idx + 1 in wide ladder) or min_idx
-                self.current_idx = min(self.current_idx - 1, self.min_idx + 1)
+            # Step down over the loss rungs (on the wide ladder these skip the N1 bridge, so a lost
+            # burst at G2 lands on G1, not narrow N1): 1st failure 1 rung (2 from 3+ above the floor),
+            # 2nd failure to at most the survival rung above the floor (G1), 3rd to the floor (G0).
+            rungs = self._loss_rungs()
+            below = [k for k, i in enumerate(rungs) if i <= self.current_idx]
+            k = below[-1] if below else 0
+            if rungs[k] != self.current_idx:
+                new_k = k  # between rungs (wide-ladder N1): the next rung down
+            elif self.consecutive_failures == 1:
+                new_k = max(0, k - (2 if k >= 3 else 1))
+            elif self.consecutive_failures == 2 and k > 1:
+                new_k = min(k - 1, 1)
             else:
-                # 3rd consecutive failure: drop all the way to the most robust gear (G0 / min_idx)
-                self.current_idx = self.min_idx
+                new_k = 0
+            self.current_idx = rungs[new_k]
             return self.current_gear.gear_id
 
         self.consecutive_failures = 0
