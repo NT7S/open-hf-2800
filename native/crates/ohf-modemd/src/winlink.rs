@@ -996,22 +996,29 @@ mod tests {
         let tnc_b = WinlinkTncShim::start(Arc::clone(&eng_b), "127.0.0.1", 0, 0).unwrap();
         let mut ctrl = TcpStream::connect(("127.0.0.1", tnc_b.bound_ctrl_port())).unwrap();
         let mut buf = Vec::new();
+        // Synchronize with the control-port accept loop so `ctrl_clients` is registered before
+        // toggling BUSY/burst flags (avoids racing `ohf-tnc-watch`'s 25 ms poll against the 50 ms accept sleep).
+        ctrl.write_all(b"VERSION\r").unwrap();
+        let ver = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x.starts_with("VERSION "))
+        });
+        assert!(ver.iter().any(|x| x.starts_with("VERSION ")), "expected VERSION reply, got {ver:?}");
 
         // 1. Plain channel BUSY (non-protocol SSB/CW/QRM) emits BUSY ON, never PENDING.
         rig_b.set_busy(true);
-        let ev1 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(400), |l| {
+        let ev1 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
             l.iter().any(|x| x == "BUSY ON")
         });
         assert!(ev1.iter().any(|x| x == "BUSY ON"), "expected BUSY ON, got {ev1:?}");
         assert!(!ev1.iter().any(|x| x == "PENDING"), "BUSY alone must not emit PENDING: {ev1:?}");
         rig_b.set_busy(false);
-        let _ = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(400), |l| {
+        let _ = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
             l.iter().any(|x| x == "BUSY OFF")
         });
 
         // 2. Inbound burst that fails decode (corrupt/unaddressed) -> PENDING then CANCELPENDING (no DISCONNECTED).
         rig_b.set_burst_active(true);
-        let ev2 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
+        let ev2 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
             l.iter().any(|x| x == "PENDING")
         });
         assert!(ev2.iter().any(|x| x == "PENDING"), "expected inbound PENDING, got {ev2:?}");

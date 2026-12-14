@@ -655,6 +655,11 @@ def test_tnc_inbound_burst_pending_and_cancelpending_for_bpq_scanners() -> None:
         return out
 
     try:
+        # Synchronize with the control accept loop so `_ctrl_clients` has our socket before toggling flags.
+        ctrl.sendall(b"VERSION\r")
+        ver = _read_lines(2.0, lambda l: any(x.startswith("VERSION ") for x in l))
+        assert any(x.startswith("VERSION ") for x in ver), f"Expected VERSION reply, got {ver!r}"
+
         # 1. Plain channel BUSY (without Open-HF burst) must emit BUSY ON only, never PENDING.
         rig_b.forced_rx_active = True
         ev1 = _read_lines(0.5, lambda l: "BUSY ON" in l)
