@@ -147,6 +147,11 @@ mod tests {
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -531,6 +536,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -948,6 +958,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -1584,6 +1599,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -2164,6 +2184,63 @@ winlink_enabled = true
         assert!(
             st_cold.chat.is_empty(),
             "initial offline status should not push a disconnect chat line"
+        );
+    }
+
+    #[test]
+    fn link_status_audio_health_transitions_surface_rx_and_tx_warnings() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let base: LinkStatus = blank_link_status();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+
+        // RX stalled -> clear notice pointing to audio source
+        let mut rx_stalled = base.clone();
+        rx_stalled.rx_audio_stalled = true;
+        rx_stalled.rx_audio_stalls = 1;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_stalled)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stalled")),
+            "expected RX stall notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX recovered -> clear recovery notice
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stream recovered")),
+            "expected RX recovery notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX flat silent -> clear notice
+        let mut rx_silent = base.clone();
+        rx_silent.rx_audio_silent = true;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_silent)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("flat silent")),
+            "expected RX silent notice, got {:?}",
+            st.last_notice
+        );
+
+        // TX audio error -> clear notice surfacing failure reason
+        let mut tx_err = base;
+        tx_err.tx_audio_errors = 1;
+        tx_err.last_tx_audio_error = Some("TX output stream timed out".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(tx_err)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("TX audio error") && n.contains("timed out")),
+            "expected TX audio error notice, got {:?}",
+            st.last_notice
         );
     }
 }

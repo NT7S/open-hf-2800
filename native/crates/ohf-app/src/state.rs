@@ -1115,6 +1115,32 @@ impl AppState {
                         }
                     }
                 }
+                let prev_rx_stalled = self.link_status.as_ref().is_some_and(|p| p.rx_audio_stalled);
+                let prev_rx_silent = self.link_status.as_ref().is_some_and(|p| p.rx_audio_silent);
+                let prev_tx_err_count = self
+                    .link_status
+                    .as_ref()
+                    .map(|p| p.tx_audio_errors)
+                    .unwrap_or(0);
+                if st.rx_audio_stalled && !prev_rx_stalled {
+                    let msg = "RX audio stalled — no input callbacks received even after reopen. Check your audio source / Flex DAX RX routing.";
+                    self.set_last_notice(msg);
+                    self.push_chat("AUDIO", msg, false, true);
+                } else if st.rx_audio_silent && !prev_rx_silent {
+                    let msg = "RX audio is flat silent (-120 dBFS) — check Flex DAX RX channel mute/routing or rig USB AF output level.";
+                    self.set_last_notice(msg);
+                    self.push_chat("AUDIO", msg, false, true);
+                } else if !st.rx_audio_stalled && prev_rx_stalled {
+                    self.set_last_notice("RX audio stream recovered.");
+                    self.push_chat("AUDIO", "RX audio stream recovered.", false, true);
+                }
+                if st.tx_audio_errors > prev_tx_err_count {
+                    if let Some(ref err) = st.last_tx_audio_error {
+                        let msg = format!("TX audio error: {err} — check TX audio output / Flex DAX TX.");
+                        self.set_last_notice(msg.clone());
+                        self.push_chat("AUDIO", msg, false, true);
+                    }
+                }
                 self.link_status = Some(*st);
                 self.narrow_auto_cq_gear_if_needed();
             }
@@ -2959,6 +2985,19 @@ impl AppController {
         self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
     }
 
+    /// Defer any active Auto-CQ transmission past a brief post-QSY settle window so Auto-CQ
+    /// never keys the transmitter concurrently with a CAT QSY / mode switch / AGC settle.
+    fn defer_auto_cq_for_qsy(&self, settle: Duration) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.auto_cq.active {
+                let hold_until = Instant::now() + settle;
+                if st.auto_cq.next_tx_at.is_none_or(|t| t < hold_until) {
+                    st.auto_cq.next_tx_at = Some(hold_until);
+                }
+            }
+        }
+    }
+
     /// Tune transceiver via CAT (when live) or update manual dial frequency, surfacing daemon feedback.
     pub fn set_freq_hz(&self, freq_hz: f64) {
         if !freq_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&freq_hz) {
@@ -2971,6 +3010,7 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
+        self.defer_auto_cq_for_qsy(Duration::from_millis(2500));
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -4534,10 +4574,20 @@ impl AppController {
     /// QSY to a calling preset and optionally auto-switch session narrow/wide mode
     /// (never overrides a hard `--narrow-only` lock or Setup's permanent `narrow_only`).
     pub fn select_calling_preset(&self, dial_hz: f64, mode: CallingMode) {
-        self.set_freq_hz(dial_hz);
-        let switch_to = {
-            let st = self.state.lock().unwrap();
-            if !st.config.auto_narrow_on_preset {
+        if !dial_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&dial_hz) {
+            if let Ok(mut s) = self.state.lock() {
+                s.set_last_notice(format!(
+                    "Invalid QSY frequency ({:.4} MHz — expected 0.1–1500 MHz).",
+                    dial_hz / 1e6
+                ));
+            }
+            (self.wake_ui)();
+            return;
+        }
+        self.defer_auto_cq_for_qsy(Duration::from_millis(2500));
+        let (switch_to, prev_narrow) = {
+            let mut st = self.state.lock().unwrap();
+            let switch_to = if !st.config.auto_narrow_on_preset {
                 None
             } else if let Some(ls) = &st.link_status {
                 if ls.narrow_locked {
@@ -4551,11 +4601,120 @@ impl AppController {
                 }
             } else {
                 None
-            }
+            };
+            let prev = if let Some(en) = switch_to {
+                let old = st.link_status.as_mut().map(|ls| {
+                    let prev_v = ls.narrow_only;
+                    ls.narrow_only = en;
+                    prev_v
+                });
+                st.narrow_auto_cq_gear_if_needed();
+                old
+            } else {
+                None
+            };
+            (switch_to, prev)
         };
-        if let Some(en) = switch_to {
-            self.set_narrow_only_live(en);
-        }
+        (self.wake_ui)();
+
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                        ls.narrow_only = old;
+                    }
+                    s.config.manual_freq_hz = dial_hz;
+                    s.set_last_notice(
+                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY.",
+                    );
+                }
+                wake();
+                return;
+            };
+            // Run SET_FREQ strictly before SET_NARROW_ONLY so QSY and mode switches never race.
+            match c.send_cmd(&ControlCmd::SetFreq {
+                freq_hz: Some(dial_hz),
+            }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let actual = resp
+                                .extra
+                                .get("freq_hz")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(dial_hz);
+                            let source = resp
+                                .extra
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("manual");
+                            if source != "cat" {
+                                s.config.manual_freq_hz = actual;
+                            }
+                            if let Some(ls) = &mut s.link_status {
+                                ls.dial_freq_hz = Some(actual);
+                            }
+                            s.set_last_notice(if source == "cat" {
+                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
+                            } else {
+                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
+                            });
+                        } else {
+                            s.set_last_notice(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(format!("QSY failed: {e}"));
+                    }
+                    wake();
+                }
+            }
+            if let Some(en) = switch_to {
+                match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: en }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let (Some(ls), Some(actual)) = (
+                                s.link_status.as_mut(),
+                                resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
+                            ) {
+                                ls.narrow_only = actual;
+                            }
+                        }
+                        wake();
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                                ls.narrow_only = old;
+                            }
+                            s.set_last_notice(
+                                resp.error
+                                    .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
+                            );
+                        }
+                        wake();
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                                ls.narrow_only = old;
+                            }
+                            s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
+                        }
+                        wake();
+                    }
+                }
+            }
+        });
     }
 
     fn push_profile_to_daemon(&self, profile: BandplanProfile, enforce_bandplan: Option<bool>) {
@@ -5578,6 +5737,29 @@ mod rapid_qso_gear_tests {
         st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
         assert_eq!(st.pending_band_tx_gain.take(), Some(("17m".into(), 0.05)));
         assert_eq!(st.config.tx_gain, 0.05);
+    }
+
+    #[test]
+    fn qsy_defers_active_auto_cq_past_settle_window() {
+        let ctrl = AppController::new(ClientConfig::default(), Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.auto_cq.active = true;
+            st.auto_cq.next_tx_at = Some(Instant::now());
+        }
+        let before = Instant::now();
+        ctrl.defer_auto_cq_for_qsy(Duration::from_millis(2500));
+        let next = ctrl
+            .state
+            .lock()
+            .unwrap()
+            .auto_cq
+            .next_tx_at
+            .expect("next_tx_at set");
+        assert!(
+            next.saturating_duration_since(before) >= Duration::from_millis(2000),
+            "QSY must hold Auto-CQ TX past the settle window"
+        );
     }
 }
 

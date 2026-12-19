@@ -24,7 +24,7 @@ use clap::{ArgAction, Parser};
 use directories::ProjectDirs;
 use ohf_l2::{
     busy_sensitivity_settings, evaluate_tx_policy_with_profile, EngineConfig, FieldTrialLogger,
-    L2RigBackend, OpenHFLinkEngine, TxPolicyInput, DEFAULT_MAX_FAILED_WAVS,
+    L2RigBackend, OpenHFLinkEngine, RxProbeResult, TxPolicyInput, DEFAULT_MAX_FAILED_WAVS,
 };
 use ohf_phy::HarqPhyModem;
 use ohf_proto::telemetry::{state_flags, tag_flags};
@@ -962,52 +962,76 @@ fn main() -> ExitCode {
         None
     };
 
-    // Startup 0.5 s live RX audio check (also catches attenuated upstream rail clipping)
+    // Startup 0.5 s live RX audio check (distinguishes no-callbacks from silent samples, and
+    // catches attenuated upstream rail clipping).
     if let Some(probe) = backend.probe_rx_audio(Duration::from_millis(500)) {
-        let pk = probe.peak;
-        let rm = probe.rms;
-        let upstream_clip = probe.rail_clip.filter(|r| r.clipped);
-        let rx_status = if pk < 0.0002 {
-            println!(
-                "[ohf-modemd] WARNING: RX audio appears SILENT (peak={pk:.4}, rms={rm:.4})! Check rig USB AF Output or --audio-in."
-            );
-            "silent"
-        } else if pk > 0.95 {
-            println!(
-                "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
-            );
-            "clipping"
-        } else if let Some(rc) = upstream_clip {
-            println!(
-                "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, near_rail={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
-                rc.rail_samples, rc.near_rail_samples, rc.density_ratio
-            );
-            "clipping_upstream"
-        } else {
-            println!(
-                "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} (OK — live audio detected)"
-            );
-            "ok"
-        };
-        if let Some(ref l) = logger {
-            let mut fields = JsonMap::new();
-            fields.insert("status".into(), json!(rx_status));
-            fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
-            fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
-            if let Some(rc) = probe.rail_clip {
-                fields.insert("rail_samples".into(), json!(rc.rail_samples));
-                fields.insert("near_rail_samples".into(), json!(rc.near_rail_samples));
-                if rc.skipped_tonal {
-                    fields.insert("rail_check".into(), json!("skipped_tonal"));
-                }
-                if rc.density_ratio.is_finite() {
-                    fields.insert(
-                        "rail_ratio".into(),
-                        json!((rc.density_ratio * 10.0).round() / 10.0),
-                    );
+        match probe.result {
+            RxProbeResult::NoCallbacks => {
+                println!(
+                    "[ohf-modemd] WARNING: RX audio STALLED — no input callbacks or samples received during startup check! Check audio input device, OS microphone privacy, or virtual audio routing."
+                );
+                if let Some(ref l) = logger {
+                    let mut fields = JsonMap::new();
+                    fields.insert("status".into(), json!("no_callbacks"));
+                    fields.insert("callbacks".into(), json!(0));
+                    fields.insert("samples".into(), json!(0));
+                    fields.insert("peak".into(), JsonValue::Null);
+                    fields.insert("rms".into(), JsonValue::Null);
+                    l.log_event("rx_audio_check", fields);
                 }
             }
-            l.log_event("rx_audio_check", fields);
+            RxProbeResult::Samples {
+                peak: pk,
+                rms: rm,
+                callbacks,
+                samples,
+            } => {
+                let upstream_clip = probe.rail_clip.filter(|r| r.clipped);
+                let rx_status = if pk < 0.0002 {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio callbacks active ({callbacks} callbacks, {samples} samples) but SILENT (peak={pk:.4}, rms={rm:.4})! Check audio input mute/routing, rig USB AF Output, or --audio-in."
+                    );
+                    "silent"
+                } else if pk > 0.95 {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
+                    );
+                    "clipping"
+                } else if let Some(rc) = upstream_clip {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, near_rail={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
+                        rc.rail_samples, rc.near_rail_samples, rc.density_ratio
+                    );
+                    "clipping_upstream"
+                } else {
+                    println!(
+                        "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} ({callbacks} callbacks — OK, live audio detected)"
+                    );
+                    "ok"
+                };
+                if let Some(ref l) = logger {
+                    let mut fields = JsonMap::new();
+                    fields.insert("status".into(), json!(rx_status));
+                    fields.insert("callbacks".into(), json!(callbacks));
+                    fields.insert("samples".into(), json!(samples));
+                    fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
+                    fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
+                    if let Some(rc) = probe.rail_clip {
+                        fields.insert("rail_samples".into(), json!(rc.rail_samples));
+                        fields.insert("near_rail_samples".into(), json!(rc.near_rail_samples));
+                        if rc.skipped_tonal {
+                            fields.insert("rail_check".into(), json!("skipped_tonal"));
+                        }
+                        if rc.density_ratio.is_finite() {
+                            fields.insert(
+                                "rail_ratio".into(),
+                                json!((rc.density_ratio * 10.0).round() / 10.0),
+                            );
+                        }
+                    }
+                    l.log_event("rx_audio_check", fields);
+                }
+            }
         }
     }
 
@@ -1267,6 +1291,57 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     });
+
+    // Upgrade soundcard audio warnings so `tx_audio_error`, `rx_audio_stall`, and `rx_audio_silent`
+    // are both logged to the session JSONL (when logging is enabled) and broadcast as DaemonAlert
+    // events to connected GUI/TUI clients.
+    if let Some(ref sc) = soundcard_backend {
+        let log_opt = logger.clone();
+        let api_warn = Arc::clone(&api);
+        sc.set_audio_warning(Some(Arc::new(move |kind, info| {
+            if let Some(ref l) = log_opt {
+                l.log_event(kind, info.clone());
+            }
+            let alert_msg = match kind {
+                "tx_audio_error" => {
+                    let err = info
+                        .get("error")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("TX output audio error");
+                    Some((
+                        "error",
+                        format!(
+                            "TX audio failed ({err}) — check TX audio output / Flex DAX TX routing."
+                        ),
+                    ))
+                }
+                "rx_audio_stall" => {
+                    let ms = info
+                        .get("stalled_ms")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0);
+                    Some((
+                        "warning",
+                        format!(
+                            "RX audio input stalled ({ms} ms without callbacks); reopening input stream..."
+                        ),
+                    ))
+                }
+                "rx_audio_silent" => Some((
+                    "warning",
+                    "RX audio callbacks are active but flat silent (-120 dBFS) — check Flex DAX RX mute/routing or rig AF level.".to_owned(),
+                )),
+                _ => None,
+            };
+            if let Some((level, message)) = alert_msg {
+                api_warn.broadcast_server_event(&ohf_proto::ServerEvent::DaemonAlert {
+                    level: level.to_owned(),
+                    code: kind.to_owned(),
+                    message,
+                });
+            }
+        })));
+    }
 
     // Parallel Deep-SNR OHFD30/60/120 RX worker + durable JSONL decode logger + rolling IQ debug capture.
     let ohfd_log_dir = if !log_dir_str.is_empty() {

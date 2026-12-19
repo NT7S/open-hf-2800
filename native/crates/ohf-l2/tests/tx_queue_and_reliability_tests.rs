@@ -489,3 +489,110 @@ fn lost_sacks_trigger_downshift_rechunk_without_losing_stream_bytes() {
     eng_a.stop();
     eng_b.stop();
 }
+
+#[test]
+fn tx_audio_error_marks_datagram_failed_instead_of_sent_and_surfaces_in_status() {
+    use num_complex::Complex64;
+
+    struct FailingTxBackend {
+        aborted: AtomicBool,
+        keyed: AtomicBool,
+        err_count: AtomicUsize,
+        last_err: Mutex<Option<String>>,
+    }
+
+    impl L2RigBackend for FailingTxBackend {
+        fn transmit(&self, _baseband_iq: &[Complex64], _usb_audio: &[f64]) {
+            self.keyed.store(true, Ordering::SeqCst);
+            self.aborted.store(true, Ordering::SeqCst);
+            self.err_count.fetch_add(1, Ordering::SeqCst);
+            *self.last_err.lock().unwrap() =
+                Some("TX output stream timed out waiting for playback completion".to_owned());
+        }
+
+        fn receive(&self, timeout: Duration) -> Option<RxBurstPacket> {
+            std::thread::sleep(timeout.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn was_tx_aborted(&self) -> bool {
+            self.aborted.load(Ordering::SeqCst)
+        }
+
+        fn was_tx_keyed(&self) -> bool {
+            self.keyed.load(Ordering::SeqCst)
+        }
+
+        fn last_tx_error(&self) -> Option<String> {
+            self.last_err.lock().unwrap().clone()
+        }
+
+        fn tx_audio_health(&self) -> (u64, Option<String>) {
+            (
+                self.err_count.load(Ordering::SeqCst) as u64,
+                self.last_err.lock().unwrap().clone(),
+            )
+        }
+    }
+
+    let rig = Arc::new(FailingTxBackend {
+        aborted: AtomicBool::new(false),
+        keyed: AtomicBool::new(false),
+        err_count: AtomicUsize::new(0),
+        last_err: Mutex::new(None),
+    });
+    let mut cfg = EngineConfig::new("NT7S");
+    cfg.cw_id_enabled = false;
+    let eng = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
+    eng.start();
+
+    let seq = eng
+        .send_datagram(
+            "CQ",
+            b"CQ DE NT7S",
+            Some(GearId::G1),
+            StreamId::Qso as u8,
+            None,
+            0,
+            false,
+            None,
+            0.0,
+        )
+        .expect("queue datagram");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.get_status()
+                .tx_history
+                .iter()
+                .any(|h| h.seq == seq && h.state == "failed")
+        }),
+        "TX audio error must record datagram as failed, history={:?}",
+        eng.get_status().tx_history
+    );
+
+    let st = eng.get_status();
+    assert_eq!(st.frames_tx, 0, "failed TX must not increment frames_tx");
+    assert_eq!(st.tx_audio_errors, 1);
+    assert!(
+        st.last_tx_audio_error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")),
+        "LinkStatus must surface active TX audio error"
+    );
+    let rec = st
+        .tx_history
+        .iter()
+        .find(|h| h.seq == seq && h.state == "failed")
+        .unwrap();
+    assert!(
+        rec.reason.contains("TX audio error"),
+        "expected TX audio error reason, got {:?}",
+        rec.reason
+    );
+    assert!(
+        !st.tx_history.iter().any(|h| h.seq == seq && h.state == "sent"),
+        "failed TX must never also appear as sent"
+    );
+    eng.stop();
+}

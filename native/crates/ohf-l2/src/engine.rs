@@ -5211,6 +5211,7 @@ impl EngineCore {
         let dial_hz = self.backend.get_dial_freq_hz();
         let cat = self.backend.cat_status();
         let rx_health = self.backend.rx_health();
+        let (tx_audio_errors, last_tx_audio_error) = self.backend.tx_audio_health();
         let channel_busy = self.backend.is_channel_busy();
         let narrow_slots_hz = self.backend.get_narrow_slots_hz();
         let tx_gain = round3(self.backend.get_tx_gain()) as f32;
@@ -5332,6 +5333,11 @@ impl EngineCore {
             rx_queue_depth: rx_health.rx_queue_depth,
             rx_scans_shed: rx_health.rx_scans_shed,
             rx_scans_shed_recent: rx_health.rx_scans_shed_recent,
+            rx_audio_stalls: rx_health.rx_audio_stalls,
+            rx_audio_stalled: rx_health.rx_audio_stalled,
+            rx_audio_silent: rx_health.rx_audio_silent,
+            tx_audio_errors,
+            last_tx_audio_error,
             rx_channel_seq: st.rx_channel_seq,
             rx_doppler_hz: round2(st.last_rx_doppler_hz) as f32,
             rx_blanked_frac: round4(st.last_rx_blanked_frac) as f32,
@@ -7229,19 +7235,23 @@ impl EngineCore {
 
             if started.load(Ordering::SeqCst) {
                 let aborted = self.backend.was_tx_aborted();
+                let tx_err = self.backend.last_tx_error();
                 let tx_hold_now = self.state.lock().unwrap().tx_hold;
-                let (end_state, end_reason) = if sent && !aborted {
+                let (end_state, end_reason): (&str, String) = if let Some(ref err) = tx_err {
+                    self.trace(&format!("[TX] {kind} seq={seq} FAILED: TX audio error: {err}"));
+                    ("failed", format!("TX audio error: {err}"))
+                } else if sent && !aborted {
                     self.state.lock().unwrap().mac.on_shared_tx_completed();
-                    ("sent", "")
+                    ("sent", String::new())
                 } else {
                     (
                         "canceled",
                         if tx_hold_now {
-                            "aborted by TX Hold"
+                            "aborted by TX Hold".to_owned()
                         } else if self.stopping.load(Ordering::SeqCst) {
-                            "modem stopped"
+                            "modem stopped".to_owned()
                         } else {
-                            "TX aborted"
+                            "TX aborted".to_owned()
                         },
                     )
                 };
@@ -7259,7 +7269,7 @@ impl EngineCore {
                         seq,
                         gear,
                         size,
-                        end_reason,
+                        &end_reason,
                         held_sec,
                         Some(dur),
                     );
@@ -7420,18 +7430,24 @@ impl EngineCore {
             if queued_beacon {
                 if started.load(Ordering::SeqCst) {
                     let aborted = self.backend.was_tx_aborted();
+                    let tx_err = self.backend.last_tx_error();
                     let tx_hold_now = self.state.lock().unwrap().tx_hold;
-                    let (end_state, end_reason) = if sent_bcn && !aborted {
-                        ("sent", "")
+                    let (end_state, end_reason): (&str, String) = if let Some(ref err) = tx_err {
+                        self.trace(&format!(
+                            "[TX] BEACON seq={bseq} FAILED: TX audio error: {err}"
+                        ));
+                        ("failed", format!("TX audio error: {err}"))
+                    } else if sent_bcn && !aborted {
+                        ("sent", String::new())
                     } else {
                         (
                             "canceled",
                             if tx_hold_now {
-                                "aborted by TX Hold"
+                                "aborted by TX Hold".to_owned()
                             } else if self.stopping.load(Ordering::SeqCst) {
-                                "modem stopped"
+                                "modem stopped".to_owned()
                             } else {
-                                "TX aborted"
+                                "TX aborted".to_owned()
                             },
                         )
                     };
@@ -7449,7 +7465,7 @@ impl EngineCore {
                             bseq,
                             bcn_gear,
                             0,
-                            end_reason,
+                            &end_reason,
                             held_sec,
                             Some(dur),
                         );

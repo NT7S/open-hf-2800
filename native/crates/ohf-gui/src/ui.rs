@@ -1003,6 +1003,55 @@ impl OhfGuiApp {
                         }
                     }
 
+                    if st.rx_audio_stalled {
+                        let stall_lbl = if st.rx_audio_stalls > 0 {
+                            format!("RX AUDIO STALLED ({})", st.rx_audio_stalls)
+                        } else {
+                            "RX AUDIO STALLED".to_owned()
+                        };
+                        pill(
+                            ui,
+                            &stall_lbl,
+                            Color32::from_rgb(165, 24, 24),
+                            Color32::from_rgb(255, 220, 220),
+                        )
+                        .on_hover_text(
+                            "No audio callbacks are arriving from the RX input device even after automatic stream reopen. \
+                             Check your audio input source / Flex DAX RX stream routing, Windows microphone privacy permissions, \
+                             USB audio cable, or restart the modem in Setup.",
+                        );
+                    } else if st.rx_audio_silent {
+                        pill(
+                            ui,
+                            "RX SILENT (-120 dBFS)",
+                            Color32::from_rgb(138, 76, 16),
+                            Color32::from_rgb(255, 234, 165),
+                        )
+                        .on_hover_text(
+                            "RX audio callbacks are active, but samples are flat digital silence (-120 dBFS). \
+                             Check that Flex DAX RX channel is enabled/unmuted and routed to your active slice, \
+                             or check your rig's USB AF Output level and Audio Input selection in Setup.",
+                        );
+                    }
+
+                    if let Some(ref tx_err) = st.last_tx_audio_error {
+                        let tx_lbl = if st.tx_audio_errors > 1 {
+                            format!("TX AUDIO ERR ({})", st.tx_audio_errors)
+                        } else {
+                            "TX AUDIO ERROR".to_owned()
+                        };
+                        pill(
+                            ui,
+                            &tx_lbl,
+                            Color32::from_rgb(165, 24, 24),
+                            Color32::from_rgb(255, 220, 220),
+                        )
+                        .on_hover_text(format!(
+                            "TX audio output failed: {tx_err}. Check your TX audio output device / Flex DAX TX routing \
+                             and Logs pane. This warning clears after the next clean transmission."
+                        ));
+                    }
+
                     if st.rx_audio_drops > 0 {
                         let drop_lbl = format!("RX DROPS: {}", st.rx_audio_drops);
                         let drop_tip = format!(
