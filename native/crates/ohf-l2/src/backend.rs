@@ -330,15 +330,23 @@ pub trait L2RigBackend: Send + Sync {
     }
 }
 
-/// Summary of attenuated upstream hard-clipping (flat-topped digital rail below 0 dBFS).
+/// Summary of attenuated upstream hard-clipping (a flat digital rail below 0 dBFS). Computed by
+/// `ohf_rig::detect_upstream_rail_clipping` on the device's raw (pre-resampler) capture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RxRailClipReport {
     pub clipped: bool,
+    /// The window is dominated by a few steady tones, so clipping was not judged: a quantized tone
+    /// whose period is a whole number of samples has too few distinct values to tell apart.
+    pub skipped_tonal: bool,
     pub rail_peak: f64,
+    /// Samples within half an LSB of each polarity's peak.
     pub rail_samples: usize,
+    /// Samples in the band just below each rail (`max(5% of RMS, 3 LSB)` wide).
     pub near_rail_samples: usize,
-    pub flat_pairs: usize,
+    /// Width-normalized density ratio: `rail_samples / max(near_rail_samples / (width / LSB), 1)`.
     pub density_ratio: f64,
+    /// Share of window energy in the 4 strongest spectral peaks.
+    pub tonal_fraction: f64,
 }
 
 /// Result of the startup live RX audio probe.
@@ -347,72 +355,6 @@ pub struct RxAudioProbe {
     pub peak: f64,
     pub rms: f64,
     pub rail_clip: Option<RxRailClipReport>,
-}
-
-/// Detect digital rail clipping even when a downstream volume control attenuated the peak below 0.95.
-///
-/// Matches repeated flat-topped samples at the window's max amplitude with a sharp density jump
-/// compared to the adjacent amplitude band (clean 50–2000 Hz sines and Gaussian noise stay clear).
-pub fn detect_upstream_rail_clipping(samples: &[f64]) -> RxRailClipReport {
-    let mut empty = RxRailClipReport {
-        clipped: false,
-        rail_peak: 0.0,
-        rail_samples: 0,
-        near_rail_samples: 0,
-        flat_pairs: 0,
-        density_ratio: 0.0,
-    };
-    if samples.len() < 256 {
-        return empty;
-    }
-    let pk = samples
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    empty.rail_peak = pk;
-    if pk < 0.005 {
-        return empty;
-    }
-    let lsb_16 = 1.5_f64 / 32768.0_f64;
-    let tol = (0.002 * pk).min(lsb_16.max(0.0015 * pk));
-    let rail_lo = pk - tol;
-    let band2_lo = pk - 10.0 * tol;
-
-    let mut band1 = 0usize;
-    let mut band2 = 0usize;
-    let mut flat_pairs = 0usize;
-    let mut prev = 0.0_f64;
-    let mut prev_at_rail = false;
-    for (idx, &raw) in samples.iter().enumerate() {
-        let s = if raw.is_finite() { raw } else { 0.0 };
-        let a = s.abs();
-        let at_rail = a >= rail_lo;
-        if at_rail {
-            band1 += 1;
-            if idx > 0 && prev_at_rail && (s * prev) > 0.0 && (s - prev).abs() <= lsb_16 {
-                flat_pairs += 1;
-            }
-        } else if a >= band2_lo {
-            band2 += 1;
-        }
-        prev = s;
-        prev_at_rail = at_rail;
-    }
-    let density_ratio = if band2 >= 10 {
-        (band1 as f64) / ((band2 as f64) / 9.0)
-    } else {
-        f64::INFINITY
-    };
-    let clipped = band1 >= 20 && flat_pairs >= 3 && (band2 < 10 || density_ratio >= 6.0);
-    RxRailClipReport {
-        clipped,
-        rail_peak: pk,
-        rail_samples: band1,
-        near_rail_samples: band2,
-        flat_pairs,
-        density_ratio,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -993,66 +935,5 @@ impl L2RigBackend for SimRigBackend {
         } else {
             CatStatusSnapshot::default()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::f64::consts::TAU;
-
-    fn pseudo_gaussian(seed: &mut u64) -> f64 {
-        // Simple Box-Muller over xorshift64 so the test needs no rand dev-dep.
-        let mut next = || {
-            let mut x = *seed;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *seed = x;
-            ((x as f64) / (u64::MAX as f64)).clamp(1e-12, 1.0 - 1e-12)
-        };
-        let u1 = next();
-        let u2 = next();
-        (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
-    }
-
-    #[test]
-    fn detect_upstream_rail_clipping_catches_attenuated_rail_without_false_positives() {
-        let fs = 48_000.0_f64;
-        let n = 24_000usize;
-        let quant = |v: f64| (v * 32_768.0).round() / 32_768.0;
-
-        // 1. Clean Gaussian noise at 0.01 RMS (like GM0DYU's clean Flex 8400 input).
-        let mut seed = 0x1234_5678_9abc_def0_u64;
-        let clean_noise: Vec<f64> = (0..n).map(|_| quant(0.01 * pseudo_gaussian(&mut seed))).collect();
-        assert!(!detect_upstream_rail_clipping(&clean_noise).clipped);
-
-        // 2. Clean 16-bit sines across 50..=2000 Hz (including slow hum & carriers).
-        for f in [50.0, 100.0, 300.0, 500.0, 1000.0, 2000.0] {
-            let sine: Vec<f64> = (0..n)
-                .map(|i| quant(0.025 * (TAU * f * (i as f64) / fs).sin()))
-                .collect();
-            let rep = detect_upstream_rail_clipping(&sine);
-            assert!(!rep.clipped, "false positive on clean {f} Hz sine: {rep:?}");
-        }
-
-        // 3. Attenuated upstream hard-clipped noise (M9IAN pattern: clipped at 1.0, scaled to 0.0252).
-        let mut seed2 = 0xdead_beef_cafe_babe_u64;
-        let clipped_noise: Vec<f64> = (0..n)
-            .map(|_| quant(0.0252 * (0.5 * pseudo_gaussian(&mut seed2)).clamp(-1.0, 1.0)))
-            .collect();
-        let rep = detect_upstream_rail_clipping(&clipped_noise);
-        assert!(rep.clipped, "missed attenuated clipped noise: {rep:?}");
-        assert!(rep.rail_peak < 0.03);
-
-        // 4. Attenuated upstream hard-clipped sine (+2 dB over rail, scaled to 0.0252).
-        let clipped_sine: Vec<f64> = (0..n)
-            .map(|i| quant(0.0252 * (1.25 * (TAU * 1000.0 * (i as f64) / fs).sin()).clamp(-1.0, 1.0)))
-            .collect();
-        assert!(detect_upstream_rail_clipping(&clipped_sine).clipped);
-
-        // 5. Near-silent noise stays clear.
-        let silent = vec![0.0_f64; n];
-        assert!(!detect_upstream_rail_clipping(&silent).clipped);
     }
 }

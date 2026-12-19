@@ -970,8 +970,8 @@ fn main() -> ExitCode {
             "clipping"
         } else if let Some(rc) = upstream_clip {
             println!(
-                "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, flat_pairs={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
-                rc.rail_samples, rc.flat_pairs, rc.density_ratio
+                "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, near_rail={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
+                rc.rail_samples, rc.near_rail_samples, rc.density_ratio
             );
             "clipping_upstream"
         } else {
@@ -987,7 +987,10 @@ fn main() -> ExitCode {
             fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
             if let Some(rc) = probe.rail_clip {
                 fields.insert("rail_samples".into(), json!(rc.rail_samples));
-                fields.insert("flat_pairs".into(), json!(rc.flat_pairs));
+                fields.insert("near_rail_samples".into(), json!(rc.near_rail_samples));
+                if rc.skipped_tonal {
+                    fields.insert("rail_check".into(), json!("skipped_tonal"));
+                }
                 if rc.density_ratio.is_finite() {
                     fields.insert(
                         "rail_ratio".into(),

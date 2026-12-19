@@ -1510,6 +1510,14 @@ impl SoundcardRigBackend {
                     accum.clear();
                     return;
                 }
+                // Rail-clip probe reads the device's raw samples: the resampler's band limiting rings
+                // around flat tops and hides upstream clipping (PR #92 review).
+                if clip_act_h.load(Ordering::Acquire) {
+                    let mut buf = clip_buf_h.lock().unwrap();
+                    if buf.len() < (in_sr as usize) * 2 {
+                        buf.extend_from_slice(mono_samples);
+                    }
+                }
                 if let Some(ref mut rs) = resampler {
                     let converted = rs.process(mono_samples);
                     accum.extend_from_slice(&converted);
@@ -1538,12 +1546,6 @@ impl SoundcardRigBackend {
                         if lv.0.len() > 12 {
                             lv.0.pop_front();
                             lv.1.pop_front();
-                        }
-                    }
-                    if clip_act_h.load(Ordering::Relaxed) {
-                        let mut buf = clip_buf_h.lock().unwrap();
-                        if buf.len() < (AUDIO_FS_HZ as usize) * 2 {
-                            buf.extend_from_slice(&blk);
                         }
                     }
                     match raw_tx_h.try_send(blk) {
@@ -2532,7 +2534,7 @@ impl L2RigBackend for SoundcardRigBackend {
         };
         let (peak, rms) = level?;
         let rail_clip = if samples.len() >= 256 {
-            Some(ohf_l2::detect_upstream_rail_clipping(&samples))
+            Some(crate::rail_clip::detect_upstream_rail_clipping(&samples))
         } else {
             None
         };
