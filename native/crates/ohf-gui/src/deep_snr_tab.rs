@@ -7,8 +7,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use ohf_app::{colormap_rgb, AppController, ColormapKind, OhfdRxRecord, OhfdTxPowerMode};
 use ohf_proto::{
-    dbm_to_watts, format_ohfd_power_dbm, format_power_watts, u8_to_dbfs, OHFD_MAX_TX_BACKOFF_DB,
-    OHFD_POWER_TABLE_DBM,
+    dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
+    quantize_ohfd_power_dbm, u8_to_dbfs, OHFD_MAX_TX_BACKOFF_DB, OHFD_POWER_TABLE_DBM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +150,10 @@ pub fn show_deep_snr_tab(
                     l.igate_last_error.clone(),
                 )
             }),
-            st.config.pwr_dbm,
+            st.config.pwr_dbm.min(60),
             st.config.ohfd_tx_backoff_db_clamped(),
             st.config.ohfd_tx_power_mode,
-            st.config.ohfd_tx_power_dbm,
+            quantize_ohfd_power_dbm(st.config.ohfd_tx_power_dbm.clamp(-30, 60)),
             st.config.auto_ohfd_tx_power_dbm(),
             st.config.estimated_ohfd_tx_watts(),
         )
@@ -596,7 +596,11 @@ pub fn show_deep_snr_tab(
                 .on_hover_text(
                     "OHFD-only audio drive attenuation (0 to -30 dB). Does not change your normal OFDM Digital TX Gain. Constant-envelope OHFD runs at 100% duty cycle for 27.5–110 s, so dialing back -6 to -15 dB protects your PA.",
                 );
-            let mut drive_db = -(cfg_backoff_db.round());
+            let mut drive_db = if cfg_backoff_db < 0.05 {
+                0.0_f32
+            } else {
+                -cfg_backoff_db
+            };
             let slider_resp = ui.add(
                 egui::Slider::new(&mut drive_db, -(OHFD_MAX_TX_BACKOFF_DB)..=0.0)
                     .step_by(1.0)
@@ -604,7 +608,8 @@ pub fn show_deep_snr_tab(
                     .suffix(" dB"),
             );
             if slider_resp.changed() {
-                let new_backoff = (-drive_db).clamp(0.0, OHFD_MAX_TX_BACKOFF_DB);
+                let raw = (-drive_db).clamp(0.0, OHFD_MAX_TX_BACKOFF_DB);
+                let new_backoff = if raw == 0.0 { 0.0 } else { raw };
                 let persist = !slider_resp.dragged();
                 deferred_backoff = Some((new_backoff, persist));
             } else if slider_resp.drag_stopped() {
@@ -613,6 +618,7 @@ pub fn show_deep_snr_tab(
 
             let rig_watts_str = format_power_watts(dbm_to_watts(rig_pwr_dbm as f64));
             let est_watts_str = format_power_watts(est_tx_watts);
+            let drive_str = format_ohfd_drive_db(cfg_backoff_db);
             let est_color = if est_tx_watts >= 25.0 {
                 Color32::from_rgb(245, 175, 85)
             } else {
@@ -625,7 +631,7 @@ pub fn show_deep_snr_tab(
                     .color(est_color),
             )
             .on_hover_text(format!(
-                "Estimated RF output assuming your Station Setup power ({rig_pwr_dbm} dBm / {rig_watts_str}) at 0 dB drive and linear SSB-DATA audio scaling. Always verify actual output and ALC on your rig's meter."
+                "Estimated RF output assuming your Station Setup power ({rig_pwr_dbm} dBm / {rig_watts_str}) at 0 dB drive and linear SSB-DATA audio scaling ({drive_str} drive). Always verify actual output and ALC on your rig's meter."
             ));
             ui.label(
                 RichText::new(format!("(from {rig_watts_str} rig)"))

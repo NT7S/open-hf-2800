@@ -27,10 +27,12 @@ MAX_FILE_SIZE_BYTES = 16 * 1024 * 1024
 def _sanitize_filename(name: str) -> str:
     """Bare filename from a peer-supplied name (mirrors Rust `ohf-l2` `sanitize_filename`).
 
-    Splits on both POSIX `/` and Windows `\\` separators on every platform, so a Windows path sent by
-    a peer collapses to its filename on Linux/macOS receivers too, and rejects `.`/`..`.
+    Splits on both POSIX `/` and Windows `\\` separators on every platform, strips any leading
+    Windows drive prefix (`C:foo.txt`, `C:\\`), and rejects `.`/`..`.
     """
     base = next((seg for seg in reversed(name.replace("\\", "/").split("/")) if seg), "")
+    if len(base) >= 2 and base[0].isascii() and base[0].isalpha() and base[1] == ":":
+        base = base[2:]
     base = Path(base).name
     if not base or base in (".", ".."):
         return "received_file.bin"

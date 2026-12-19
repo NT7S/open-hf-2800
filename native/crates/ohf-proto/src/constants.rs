@@ -84,6 +84,23 @@ pub fn format_power_watts(watts: f64) -> String {
     }
 }
 
+/// Format an OHFD TX drive attenuation (`0.0..=30.0 dB` backoff) for display (`0 dB`, `-10 dB`,
+/// `-6.5 dB`), avoiding `-0 dB` and preserving fractional tenths when set via config/CLI.
+pub fn format_ohfd_drive_db(backoff_db: f32) -> String {
+    let b = if backoff_db.is_finite() {
+        backoff_db.clamp(0.0, OHFD_MAX_TX_BACKOFF_DB)
+    } else {
+        OHFD_DEFAULT_TX_BACKOFF_DB
+    };
+    if b < 0.05 {
+        "0 dB".to_owned()
+    } else if (b - b.round()).abs() < 0.05 {
+        format!("-{:.0} dB", b.round())
+    } else {
+        format!("-{b:.1} dB")
+    }
+}
+
 /// Format an integer dBm value with its nominal watts readout, e.g. `40 dBm (10 W)` or
 /// `27 dBm (500 mW)`. Uses exact 1-2-5 nominal labels for the 28 canonical [`OHFD_POWER_TABLE_DBM`]
 /// entries (avoiding `501 mW` / `501 W` rounding artifacts on `*7 dBm` steps).

@@ -408,19 +408,34 @@ impl AutoCqStatus {
 }
 
 /// Notice to show instead of sending `OHFD_TX` when the operator set a non-zero OHFD drive backoff
-/// but the connected daemon's status does not advertise support for it (PR #100 review). `None`
-/// when it is safe to send (backoff `0 dB`, a supporting daemon, or no status yet: an offline send
-/// is refused elsewhere).
+/// but the connected daemon's status does not advertise support for it (PR #100 review).
+///
+/// When connected (`is_connected == true`) but `ls` has not arrived yet, fails closed for non-zero
+/// backoff so a fast send right after connect/reconnect cannot bypass the check against an older
+/// remote daemon. When offline (`is_connected == false`), returns `None` so `send_cmd_async`
+/// reports the normal offline notice.
 pub(crate) fn ohfd_backoff_unsupported_notice(
     ls: Option<&LinkStatus>,
+    is_connected: bool,
     backoff_db: f32,
 ) -> Option<String> {
-    let ls = ls?;
-    if backoff_db <= 0.0 || ls.ohfd_tx_backoff_supported {
+    if backoff_db <= 0.0 {
+        return None;
+    }
+    let drive_s = ohf_proto::format_ohfd_drive_db(backoff_db);
+    let Some(ls) = ls else {
+        if is_connected {
+            return Some(format!(
+                "OHFD TX not sent yet: waiting for daemon status before applying {drive_s} OHFD Drive. Try again in a moment."
+            ));
+        }
+        return None;
+    };
+    if ls.ohfd_tx_backoff_supported {
         return None;
     }
     Some(format!(
-        "OHFD TX not sent: this daemon is too old to apply the -{backoff_db:.0} dB OHFD Drive and \
+        "OHFD TX not sent: this daemon is too old to apply the {drive_s} OHFD Drive and \
          would transmit at full drive. Upgrade the daemon, or set OHFD Drive to 0 dB and lower \
          your rig's power by hand."
     ))
@@ -918,6 +933,7 @@ impl AppState {
             ls.nav_source = None;
             ls.csma_backoff_sec = 0.0;
             ls.bandplan_advisory = None;
+            ls.ohfd_tx_active = false;
         }
     }
 
@@ -4350,9 +4366,10 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
+        let is_connected = self.conn.lock().unwrap().is_some();
         if let Some(msg) = {
             let st = self.state.lock().unwrap();
-            ohfd_backoff_unsupported_notice(st.link_status.as_ref(), backoff_db)
+            ohfd_backoff_unsupported_notice(st.link_status.as_ref(), is_connected, backoff_db)
         } {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice(msg);
@@ -4387,11 +4404,12 @@ impl AppController {
 
     /// Update and optionally persist the OHFD-only TX audio drive backoff (`0..=30 dB`).
     pub fn set_ohfd_tx_backoff_db(&self, backoff_db: f32, persist: bool) -> f32 {
-        let clamped = if backoff_db.is_finite() {
+        let raw = if backoff_db.is_finite() {
             backoff_db.clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
         } else {
             ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
         };
+        let clamped = if raw == 0.0 { 0.0 } else { raw };
         {
             let mut st = self.state.lock().unwrap();
             st.config.ohfd_tx_backoff_db = clamped;

@@ -891,8 +891,13 @@ impl TuiApp {
                     'b',
                     &format!("Press b again within 3 s to transmit {tier} beacon."),
                 ) {
+                    let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
                     self.ctrl.send_ohfd_beacon(tier, None);
-                    self.set_notice(format!("Queued {tier} beacon transmission..."), false);
+                    self.set_command_notice(
+                        format!("Queued {tier} beacon transmission..."),
+                        false,
+                        seq_before,
+                    );
                 }
                 true
             }
@@ -912,8 +917,9 @@ impl TuiApp {
                 let est = ohf_proto::format_power_watts(
                     self.ctrl.state.lock().unwrap().config.estimated_ohfd_tx_watts(),
                 );
+                let drive_s = ohf_proto::format_ohfd_drive_db(next);
                 self.set_notice(
-                    format!("OHFD TX drive set to -{next:.0} dB (est. ~{est})."),
+                    format!("OHFD TX drive set to {drive_s} (est. ~{est})."),
                     false,
                 );
                 true

@@ -533,8 +533,9 @@ pub fn execute_input_line(
                         .take(3)
                         .map(|r| r.short_summary())
                         .collect();
+                    let drive_s = ohf_proto::format_ohfd_drive_db(backoff);
                     let mut msg = format!(
-                        "OHFD {}{} @ {hz:.0} Hz | drive -{backoff:.0} dB (~{est_w}) | pwr {pwr_s} | RX {rx} TX {tx} | scan {scan_ms:.0} ms",
+                        "OHFD {}{} @ {hz:.0} Hz | drive {drive_s} (~{est_w}) | pwr {pwr_s} | RX {rx} TX {tx} | scan {scan_ms:.0} ms",
                         if en { "ON" } else { "OFF" },
                         if tx_act { " [TX ACTIVE]" } else { "" }
                     );
@@ -570,19 +571,20 @@ pub fn execute_input_line(
                             "Usage: /ohfd backoff <0..30>  (or /ohfd drive <-30..0>)".into(),
                         );
                     };
-                    let raw = val.trim_end_matches("dB").trim_end_matches("db");
+                    let low = val.trim().to_ascii_lowercase();
+                    let raw = low.strip_suffix("db").unwrap_or(&low);
                     match raw.parse::<f32>() {
                         Ok(v) if v.is_finite() => {
                             let backoff = if sub == "drive" {
                                 if (-ohf_proto::OHFD_MAX_TX_BACKOFF_DB..=0.0).contains(&v) {
-                                    -v
+                                    if v == 0.0 { 0.0 } else { -v }
                                 } else {
                                     return CommandOutcome::Error(
                                         "Usage: /ohfd drive <-30..0> (dB attenuation)".into(),
                                     );
                                 }
                             } else if (0.0..=ohf_proto::OHFD_MAX_TX_BACKOFF_DB).contains(&v) {
-                                v
+                                if v == 0.0 { 0.0 } else { v }
                             } else {
                                 return CommandOutcome::Error(
                                     "Usage: /ohfd backoff <0..30> (dB attenuation)".into(),
@@ -592,8 +594,9 @@ pub fn execute_input_line(
                             let est_w = ohf_proto::format_power_watts(
                                 ctrl.state.lock().unwrap().config.estimated_ohfd_tx_watts(),
                             );
+                            let drive_s = ohf_proto::format_ohfd_drive_db(saved);
                             CommandOutcome::Notice(format!(
-                                "OHFD TX drive set to -{saved:.0} dB (est. out ~{est_w})."
+                                "OHFD TX drive set to {drive_s} (est. out ~{est_w})."
                             ))
                         }
                         _ => CommandOutcome::Error(
@@ -1857,12 +1860,23 @@ mod tests {
             }
             other => panic!("expected Notice, got {other:?}"),
         }
-        match execute_input_line("/ohfd drive -10", &ctrl, 1500.0) {
+        match execute_input_line("/ohfd drive -10DB", &ctrl, 1500.0) {
             CommandOutcome::Notice(n) => {
                 assert!(n.contains("-10 dB") && n.contains("10 W"), "got: {n}");
             }
             other => panic!("expected Notice, got {other:?}"),
         }
+        match execute_input_line("/ohfd drive 0", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains(" 0 dB") && !n.contains("-0 dB"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        assert!(
+            !ctrl.state.lock().unwrap().config.ohfd_tx_backoff_db.is_sign_negative(),
+            "drive 0 must not store -0.0"
+        );
+        let _ = execute_input_line("/ohfd drive -10", &ctrl, 1500.0);
         assert!(matches!(
             execute_input_line("/ohfd backoff 45", &ctrl, 1500.0),
             CommandOutcome::Error(_)

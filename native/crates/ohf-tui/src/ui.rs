@@ -1326,7 +1326,7 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Length(wf_rows_h + 3),
             Constraint::Min(5),
         ])
@@ -1354,9 +1354,10 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         wf.effective_row_sec()
     )));
     let ctrl_line = Line::from(ctrl_spans);
+    let drive_str = ohf_proto::format_ohfd_drive_db(backoff_db);
     let drive_line = Line::from(vec![
         Span::styled(
-            format!("Drive: -{backoff_db:.0} dB (~{est_w})"),
+            format!("Drive: {drive_str} (~{est_w})"),
             Style::default().fg(if st.config.estimated_ohfd_tx_watts() >= 25.0 {
                 Color::Yellow
             } else {
@@ -1861,6 +1862,49 @@ mod tests {
         // Tiny terminal degrades cleanly without panicking.
         let tiny = render_to_string(&app, 15, 5);
         assert!(tiny.contains("Terminal") || !tiny.is_empty());
+    }
+
+    #[test]
+    fn deep_snr_tab_renders_drive_power_help_and_error_without_clipping_and_preserves_refusal() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::DeepSnr;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.pwr_dbm = 50;
+            st.config.ohfd_tx_backoff_db = 10.0;
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.ohfd_tx_active = true;
+                ls.ohfd_tx_backoff_supported = false;
+                ls.ohfd_last_error = None;
+            }
+        }
+        let out_help = render_to_string(&app, 120, 30);
+        assert!(out_help.contains("[TX ACTIVE]"), "missing TX ACTIVE:\n{out_help}");
+        assert!(out_help.contains("Drive: -10 dB (~10 W)"), "missing Drive line:\n{out_help}");
+        assert!(out_help.contains("Payload Pwr: 40 dBm (10 W)"), "missing Payload Pwr:\n{out_help}");
+        assert!(out_help.contains("[x] Stop TX"), "help_line was clipped:\n{out_help}");
+
+        // Error line must also render cleanly inside the 5-row header box.
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.ohfd_last_error = Some("OHFD TX aborted by operator".into());
+            }
+        }
+        let out_err = render_to_string(&app, 120, 30);
+        assert!(
+            out_err.contains("ERR: OHFD TX aborted by operator"),
+            "ERR line was clipped:\n{out_err}"
+        );
+
+        // Pressing [b] twice against an old daemon must show the refusal notice, not "Queued...".
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('b')));
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('b')));
+        let out_refused = render_to_string(&app, 120, 30);
+        assert!(
+            out_refused.contains("too old"),
+            "old-daemon backoff refusal notice was hidden behind Queued banner:\n{out_refused}"
+        );
     }
 
     #[test]

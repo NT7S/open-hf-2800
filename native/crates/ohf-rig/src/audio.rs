@@ -2029,13 +2029,17 @@ impl SoundcardRigBackend {
     /// when the transmitter is idle or owned by an engine frame, and never touches the engine's
     /// `last_tx_*` status. Set the beacon's `abort` flag *before* calling this: together with the
     /// check in `transmit_burst` that guarantees a beacon about to key sees the request.
+    ///
+    /// Serialized under `tx_lock` against `transmit_burst()`'s ownership claim, keying, and
+    /// release so an abort racing with beacon completion can never touch a subsequent L2 frame.
     pub fn abort_long_beacon(&self) {
+        let _g = self.tx_lock.lock().unwrap();
         if !self.beacon_owns_tx.load(Ordering::SeqCst) {
             return;
         }
         self.tx_abort.store(true, Ordering::SeqCst);
         {
-            let _g = self.tx_abort_cv.0.lock().unwrap();
+            let _cv = self.tx_abort_cv.0.lock().unwrap();
             self.tx_abort_cv.1.notify_all();
         }
         let _ = self.ptt.set_ptt(false);
@@ -2157,8 +2161,11 @@ impl SoundcardRigBackend {
             self.channel_busy_flag.store(false, Ordering::Relaxed);
             self.burst_active_flag.store(false, Ordering::Relaxed);
         }
-        self.beacon_owns_tx.store(false, Ordering::SeqCst);
-        self.tx_active.store(false, Ordering::SeqCst);
+        {
+            let _g = self.tx_lock.lock().unwrap();
+            self.beacon_owns_tx.store(false, Ordering::SeqCst);
+            self.tx_active.store(false, Ordering::SeqCst);
+        }
         BurstOutcome { started: true, keyed, aborted }
     }
 

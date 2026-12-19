@@ -1269,6 +1269,25 @@ winlink_enabled = true
         ));
         let (conn, log) = FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
         ctrl.attach_connection_for_test(conn);
+
+        // Connected before first LINK_STATUS arrives: non-zero backoff fails closed so a fast send
+        // cannot hit an older remote daemon at full drive.
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "OHFD_TX"),
+            "backed-off OHFD_TX must wait for initial LINK_STATUS before transmitting"
+        );
+        let wait_notice = ctrl.state.lock().unwrap().last_notice.clone().unwrap_or_default();
+        assert!(
+            wait_notice.contains("waiting for daemon status"),
+            "expected wait notice, got: {wait_notice}"
+        );
+
+        // Once daemon advertises backoff support, OHFD_TX proceeds with split SSID + backoff.
+        let mut supported_daemon = blank_link_status();
+        supported_daemon.ohfd_tx_backoff_supported = true;
+        ctrl.state.lock().unwrap().link_status = Some(supported_daemon.clone());
         ctrl.send_ohfd_beacon("OHFD30", None);
         let cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("OHFD_TX must be sent");
         assert_eq!(cmd["callsign"], serde_json::json!("NT7S"), "{cmd}");
@@ -1314,6 +1333,7 @@ winlink_enabled = true
         assert!(FakeDaemon::wait_for_cmd(&log, "OHFD_TX").is_some(), "0 dB TX must be sent");
         ctrl.set_ohfd_tx_backoff_db(10.0, false);
         old_daemon.ohfd_tx_backoff_supported = true;
+        old_daemon.ohfd_tx_active = true;
         ctrl.state.lock().unwrap().link_status = Some(old_daemon);
         log.lock().unwrap().clear();
         ctrl.send_ohfd_beacon("OHFD30", None);
@@ -1323,6 +1343,20 @@ winlink_enabled = true
         ctrl.abort_ohfd_tx();
         let abort_cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").expect("OHFD_ABORT must be sent");
         assert_eq!(abort_cmd["cmd"], serde_json::json!("OHFD_ABORT"));
+
+        // Disconnect without clearing link_status must clear stale `ohfd_tx_active`.
+        ctrl.state.lock().unwrap().on_modem_disconnected("dropped", false);
+        assert!(
+            !ctrl
+                .state
+                .lock()
+                .unwrap()
+                .link_status
+                .as_ref()
+                .unwrap()
+                .ohfd_tx_active,
+            "disconnect must clear stale ohfd_tx_active"
+        );
     }
 
     #[test]

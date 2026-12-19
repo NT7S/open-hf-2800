@@ -225,13 +225,13 @@ impl UdpAudioBackend {
     /// audio once that time has elapsed, which is also when a real receiver could first decode it.
     /// An `abort` request, TX Hold or shutdown during the air time drops the frame, like an unkey.
     pub fn transmit_long_beacon(&self, usb_audio: &[f64], abort: &AtomicBool) -> bool {
-        let refused = |be: &Self| {
+        let refused_pre = |be: &Self| {
             abort.load(Ordering::SeqCst)
                 || be.tx_inhibit.load(Ordering::SeqCst)
                 || be.tx_stopped.load(Ordering::SeqCst)
                 || be.closed.load(Ordering::SeqCst)
         };
-        if usb_audio.is_empty() || refused(self) {
+        if usb_audio.is_empty() || refused_pre(self) {
             return false;
         }
         if self
@@ -241,16 +241,21 @@ impl UdpAudioBackend {
         {
             return false;
         }
+        // Clear any stale idle `tx_abort` once we own `tx_active`, then poll `self.tx_abort`
+        // during the air-time wait so global ABORT (`F10`/`Ctrl+A`) also stops UDP OHFD beacons.
+        self.tx_abort
+            .store(self.tx_stopped.load(Ordering::SeqCst), Ordering::SeqCst);
+        let refused_air = |be: &Self| refused_pre(be) || be.tx_abort.load(Ordering::SeqCst);
         let air = Duration::from_secs_f64(usb_audio.len() as f64 / AUDIO_FS_HZ as f64);
         let deadline = Instant::now() + air;
         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            if refused(self) {
+            if refused_air(self) {
                 self.tx_active.store(false, Ordering::SeqCst);
                 return false;
             }
             thread::sleep(rem.min(Duration::from_millis(20)));
         }
-        if refused(self) {
+        if refused_air(self) {
             self.tx_active.store(false, Ordering::SeqCst);
             return false;
         }
@@ -290,12 +295,15 @@ impl UdpAudioBackend {
     }
 
     fn begin_simple_tx(&self) -> bool {
-        // `tx_active` here means an OHFD beacon is holding its air time (PR #100 review): refuse
-        // as "not keyed, aborted" so the engine retries, as the soundcard backend does.
+        // Atomically claim `tx_active` so an engine frame and an OHFD beacon can never overlap
+        // or clobber each other's `tx_active` flag (PR #100 review).
         if self.tx_inhibit.load(Ordering::SeqCst)
             || self.tx_stopped.load(Ordering::SeqCst)
             || self.closed.load(Ordering::SeqCst)
-            || self.tx_active.load(Ordering::SeqCst)
+            || self
+                .tx_active
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
         {
             self.last_tx_aborted.store(true, Ordering::SeqCst);
             self.last_tx_keyed.store(false, Ordering::SeqCst);
@@ -328,6 +336,7 @@ impl L2RigBackend for UdpAudioBackend {
         if let Some(cb) = self.on_audio_tap.lock().unwrap().clone() {
             cb(cw_audio, true);
         }
+        self.tx_active.store(false, Ordering::SeqCst);
         true
     }
 

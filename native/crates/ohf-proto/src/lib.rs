@@ -293,6 +293,11 @@ mod tests {
         assert_eq!(format_ohfd_power_dbm(0), "0 dBm (1 mW)");
         assert_eq!(format_ohfd_power_dbm(-30), "-30 dBm (1 µW)");
         assert_eq!(format_power_watts(2.5), "2.5 W");
+        assert_eq!(format_ohfd_drive_db(0.0), "0 dB");
+        assert_eq!(format_ohfd_drive_db(-0.0), "0 dB");
+        assert_eq!(format_ohfd_drive_db(10.0), "-10 dB");
+        assert_eq!(format_ohfd_drive_db(6.5), "-6.5 dB");
+        assert_eq!(format_ohfd_drive_db(0.4), "-0.4 dB");
 
         let tx_json = serde_json::to_value(ControlCmd::OhfdTx {
             tier: "OHFD30".into(),

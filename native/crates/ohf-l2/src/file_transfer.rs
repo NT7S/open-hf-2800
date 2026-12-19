@@ -140,12 +140,16 @@ pub fn unpack_file_stream_payload(
 }
 
 fn sanitize_filename(name: &str) -> String {
-    // Split on both POSIX '/' and Windows '\' separators so Windows paths sent by a peer
-    // still collapse to the bare filename on Linux/macOS receivers too.
-    let base = name
+    // Split on both POSIX '/' and Windows '\' separators, and strip any leading Windows drive
+    // prefix (e.g. `C:foo.txt` or `C:\`) so Linux/macOS receivers behave identically to Windows.
+    let mut base = name
         .rsplit(['/', '\\'])
         .find(|seg| !seg.is_empty())
         .unwrap_or("");
+    let bytes = base.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        base = &base[2..];
+    }
     Path::new(base)
         .file_name()
         .and_then(|s| s.to_str())
@@ -740,6 +744,10 @@ mod tests {
             "k5po_qsl.png"
         );
         assert_eq!(sanitize_filename(r"..\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_filename("C:foo.txt"), "foo.txt");
+        assert_eq!(sanitize_filename("C:.."), "received_file.bin");
+        assert_eq!(sanitize_filename(r"C:\"), "received_file.bin");
+        assert_eq!(sanitize_filename("C:"), "received_file.bin");
         assert_eq!(sanitize_filename(".."), "received_file.bin");
         assert_eq!(sanitize_filename("///"), "received_file.bin");
         assert_eq!(sanitize_filename(""), "received_file.bin");

@@ -1404,9 +1404,9 @@ impl ApiInner {
                 if let Err(e) = self.engine.check_ohfd_tx_allowed(tone0_hz + 0.5 * tier.bandwidth_hz()) {
                     return json!({"ok": false, "cmd": cmd, "error": e});
                 }
-                if !svc.try_begin_tx() {
+                let Some(abort_flag) = svc.try_begin_tx() else {
                     return json!({"ok": false, "cmd": cmd, "error": "an OHFD transmission is already active"});
-                }
+                };
                 let svc_bg = Arc::clone(&svc);
                 match thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
                     struct TxSlotGuard(Arc<crate::ohfd::OhfdService>);
@@ -1416,10 +1416,9 @@ impl ApiInner {
                         }
                     }
                     let _guard = TxSlotGuard(Arc::clone(&svc_bg));
-                    let abort_flag = svc_bg.tx_abort_flag();
                     if tx_fn(&audio, &abort_flag) {
                         svc_bg.record_tx();
-                    } else if svc_bg.take_tx_abort_requested() {
+                    } else if abort_flag.load(Ordering::SeqCst) {
                         svc_bg.record_error("OHFD TX aborted by operator".to_owned());
                     } else {
                         svc_bg.record_error("OHFD TX skipped (rig busy, held, or no TX backend)".to_owned());
@@ -1449,12 +1448,12 @@ impl ApiInner {
                 let Some(svc) = self.ohfd.lock().unwrap().clone() else {
                     return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
                 };
-                if !svc.is_tx_running() {
+                // Request first (atomically verifying an active slot), then stop the backend:
+                // the backend re-checks the flag when it claims the transmitter, so an abort
+                // landing before keying is never lost.
+                if !svc.request_tx_abort() {
                     return json!({"ok": false, "cmd": cmd, "error": "no OHFD transmission is currently active"});
                 }
-                // Request first, then stop the backend: the backend re-checks the request when it
-                // claims the transmitter, so an abort that lands before keying is never lost.
-                svc.request_tx_abort();
                 if let Some(abort_fn) = self.ohfd_abort_fn.lock().unwrap().clone() {
                     abort_fn();
                 }

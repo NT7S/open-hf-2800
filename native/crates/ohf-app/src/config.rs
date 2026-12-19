@@ -675,14 +675,15 @@ impl ClientConfig {
         clamped
     }
 
-    /// Clamped OHFD-only TX audio backoff in dB (`0.0..=30.0`).
+    /// Clamped OHFD-only TX audio backoff in dB (`0.0..=30.0`), normalizing `-0.0` to `0.0`.
     pub fn ohfd_tx_backoff_db_clamped(&self) -> f32 {
-        if self.ohfd_tx_backoff_db.is_finite() {
+        let v = if self.ohfd_tx_backoff_db.is_finite() {
             self.ohfd_tx_backoff_db
                 .clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
         } else {
             ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
-        }
+        };
+        if v == 0.0 { 0.0 } else { v }
     }
 
     /// Estimated OHFD RF output power in dBm assuming Station Setup `pwr_dbm` at `0 dB` drive

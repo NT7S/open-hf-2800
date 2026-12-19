@@ -532,7 +532,9 @@ pub struct OhfdService {
     rx_count: Arc<AtomicU64>,
     tx_count: Arc<AtomicU64>,
     tx_running: Arc<AtomicBool>,
-    tx_abort_requested: Arc<AtomicBool>,
+    /// Per-transmission abort flag held while an OHFD TX is active (mutex-guarded so
+    /// `try_begin_tx` and `request_tx_abort` never race across a slot transition).
+    active_tx_abort: Mutex<Option<Arc<AtomicBool>>>,
     rx_drops: Arc<AtomicU64>,
     log_dir: PathBuf,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -801,7 +803,7 @@ impl OhfdService {
             rx_count,
             tx_count,
             tx_running: Arc::new(AtomicBool::new(false)),
-            tx_abort_requested: Arc::new(AtomicBool::new(false)),
+            active_tx_abort: Mutex::new(None),
             rx_drops,
             log_dir,
             worker: Mutex::new(Some(worker)),
@@ -884,39 +886,36 @@ impl OhfdService {
         }
     }
 
-    /// Atomically claim the single OHFD TX slot. Returns `false` if a transmission is already active.
-    pub fn try_begin_tx(&self) -> bool {
-        if self
-            .tx_running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            self.tx_abort_requested.store(false, Ordering::SeqCst);
-            true
-        } else {
-            false
+    /// Atomically claim the single OHFD TX slot and return its dedicated abort flag.
+    /// Returns `None` if a transmission is already active.
+    pub fn try_begin_tx(&self) -> Option<Arc<AtomicBool>> {
+        let mut slot = self.active_tx_abort.lock().unwrap();
+        if slot.is_some() {
+            return None;
         }
+        let flag = Arc::new(AtomicBool::new(false));
+        *slot = Some(Arc::clone(&flag));
+        self.tx_running.store(true, Ordering::SeqCst);
+        Some(flag)
     }
 
     /// Release the OHFD TX slot when the TX thread completes (or if spawning fails).
     pub fn finish_tx(&self) {
+        let mut slot = self.active_tx_abort.lock().unwrap();
+        *slot = None;
         self.tx_running.store(false, Ordering::SeqCst);
     }
 
-    /// Mark that the operator explicitly requested an OHFD TX abort.
-    pub fn request_tx_abort(&self) {
-        self.tx_abort_requested.store(true, Ordering::SeqCst);
-    }
-
-    /// The active beacon's abort request, handed to the TX backend so it is checked when the
-    /// backend claims the transmitter (an abort before keying is never lost; PR #100 review).
-    pub fn tx_abort_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.tx_abort_requested)
-    }
-
-    /// Consume and return whether an operator abort was requested for the active OHFD TX.
-    pub fn take_tx_abort_requested(&self) -> bool {
-        self.tx_abort_requested.swap(false, Ordering::SeqCst)
+    /// Mark that the operator explicitly requested an abort of the currently active OHFD TX.
+    /// Returns `false` if no OHFD transmission is active.
+    pub fn request_tx_abort(&self) -> bool {
+        let slot = self.active_tx_abort.lock().unwrap();
+        if let Some(ref flag) = *slot {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_tx_running(&self) -> bool {
