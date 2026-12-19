@@ -953,8 +953,11 @@ fn main() -> ExitCode {
         None
     };
 
-    // Startup 0.5 s live RX audio check
-    if let Some((pk, rm)) = backend.probe_rx_level(Duration::from_millis(500)) {
+    // Startup 0.5 s live RX audio check (also catches attenuated upstream rail clipping)
+    if let Some(probe) = backend.probe_rx_audio(Duration::from_millis(500)) {
+        let pk = probe.peak;
+        let rm = probe.rms;
+        let upstream_clip = probe.rail_clip.filter(|r| r.clipped);
         let rx_status = if pk < 0.0002 {
             println!(
                 "[ohf-modemd] WARNING: RX audio appears SILENT (peak={pk:.4}, rms={rm:.4})! Check rig USB AF Output or --audio-in."
@@ -965,6 +968,12 @@ fn main() -> ExitCode {
                 "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
             );
             "clipping"
+        } else if let Some(rc) = upstream_clip {
+            println!(
+                "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, flat_pairs={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
+                rc.rail_samples, rc.flat_pairs, rc.density_ratio
+            );
+            "clipping_upstream"
         } else {
             println!(
                 "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} (OK — live audio detected)"
@@ -976,6 +985,16 @@ fn main() -> ExitCode {
             fields.insert("status".into(), json!(rx_status));
             fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
             fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
+            if let Some(rc) = probe.rail_clip {
+                fields.insert("rail_samples".into(), json!(rc.rail_samples));
+                fields.insert("flat_pairs".into(), json!(rc.flat_pairs));
+                if rc.density_ratio.is_finite() {
+                    fields.insert(
+                        "rail_ratio".into(),
+                        json!((rc.density_ratio * 10.0).round() / 10.0),
+                    );
+                }
+            }
             l.log_event("rx_audio_check", fields);
         }
     }

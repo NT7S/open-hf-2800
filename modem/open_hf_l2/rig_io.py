@@ -1317,7 +1317,9 @@ class ChannelBusyDetector:
             nb = len(new) // blk
             if nb:
                 e = np.mean(np.square(new[: nb * blk]).reshape(nb, blk), axis=1)
-                self._blk_hist.extend(float(v) for v in e)
+                # Ignore exact-zero / muted blocks (e.g. TX blanking) so p20 never collapses to 0.0
+                # and spikes `last_crest_db` to ~160 dB right after unkeying.
+                self._blk_hist.extend(float(v) for v in e if v > 1e-18)
                 keep = max(8, int(round(0.5 / 0.005)))
                 if len(self._blk_hist) > keep:
                     del self._blk_hist[: len(self._blk_hist) - keep]

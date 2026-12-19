@@ -52,11 +52,11 @@ use crate::mac::{
 };
 use crate::qsy::{
     freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
-    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
-    QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_ACCEPT_TX_TIMEOUT_SEC,
-    QSY_APPROVAL_TIMEOUT_SEC,
-    QSY_DEFAULT_FALLBACK_SEC, QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_PROPOSAL_RETRY_SEC,
-    QSY_PROPOSAL_TIMEOUT_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, QSY_SETTLE_DELAY_SEC,
+    qsy_proposal_timing, unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage,
+    QsyConfig, QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState,
+    QSY_ACCEPT_TX_TIMEOUT_SEC, QSY_APPROVAL_TIMEOUT_SEC, QSY_DEFAULT_FALLBACK_SEC,
+    QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ,
+    QSY_SETTLE_DELAY_SEC,
 };
 use crate::regulatory::{
     evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
@@ -4245,6 +4245,7 @@ impl OpenHFLinkEngine {
             let c_hz = st.session_carrier_hz;
             st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, true, false, Some(old_hz));
 
+            let (retry_sec, timeout_sec) = qsy_proposal_timing(ctrl_g);
             st.qsy_state = QsyState::Proposing {
                 qid,
                 peer: peer.format_call(),
@@ -4256,9 +4257,9 @@ impl OpenHFLinkEngine {
                 fallback_sec: fb_sec,
                 reason: reason_str.clone(),
                 advisory: advisory.clone(),
-                next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                next_retry_at: now + Duration::from_secs_f64(retry_sec),
                 retries_sent: 0,
-                deadline: now + Duration::from_secs_f64(QSY_PROPOSAL_TIMEOUT_SEC),
+                deadline: now + Duration::from_secs_f64(timeout_sec),
             };
             let ev = QsyPhaseEvent::new(
                 "proposed",
@@ -8912,7 +8913,8 @@ impl EngineCore {
                             fallback_sec,
                             reason,
                             advisory,
-                            next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                            next_retry_at: now
+                                + Duration::from_secs_f64(qsy_proposal_timing(st.control_gear).0),
                             retries_sent: retries_sent + 1,
                             deadline,
                         };

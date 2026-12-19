@@ -918,6 +918,28 @@ def test_set_narrow_only_preserves_configured_wide_gears_issue_89() -> None:
     print("[PASS] set_narrow_only preserves configured wide gears (#89)")
 
 
+def test_busy_crest_db_ignores_muted_zero_blocks() -> None:
+    import numpy as np
+    from open_hf_l2.rig_io import AUDIO_FS_HZ, ChannelBusyDetector
+
+    rng = np.random.default_rng(77)
+    fs = int(AUDIO_FS_HZ)
+    det = ChannelBusyDetector(fs_audio=fs)
+    noise = 0.01 * rng.normal(size=fs)
+    for i in range(0, len(noise), 2048):
+        det.push(noise[i : i + 2048])
+    assert det.last_crest_db < 15.0, det.last_crest_db
+
+    # Simulate TX blanking / exact-zero muted audio frames followed by noise.
+    zeros = np.zeros(fs // 5, dtype=np.float64)
+    for i in range(0, len(zeros), 2048):
+        det.push(zeros[i : i + 2048])
+    for i in range(0, fs // 10, 2048):
+        det.push(noise[i : i + 2048])
+    assert det.last_crest_db < 20.0, f"muted zero blocks poisoned crest_db: {det.last_crest_db}"
+    print("[PASS] busy crest_db ignores muted zero blocks after unkey")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -933,4 +955,5 @@ if __name__ == "__main__":
     test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
     test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
     test_set_narrow_only_preserves_configured_wide_gears_issue_89()
+    test_busy_crest_db_ignores_muted_zero_blocks()
     print("[PASS] All M3 review hardening tests passed!")
