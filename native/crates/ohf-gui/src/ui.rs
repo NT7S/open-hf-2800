@@ -379,6 +379,7 @@ impl OhfGuiApp {
                 }
                 pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
 
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 match &conn_state {
                     ConnectionState::Connected {
                         api_port,
@@ -397,7 +398,12 @@ impl OhfGuiApp {
                             Color32::from_rgb(20, 72, 46),
                             Color32::from_rgb(130, 250, 175),
                         );
-                        if ui.small_button("Stop").clicked() {
+                        let stop_lbl = if lifecycle_busy { "Stopping..." } else { "Stop" };
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new(stop_lbl).small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.stop_or_disconnect());
                         }
@@ -413,11 +419,15 @@ impl OhfGuiApp {
                     ConnectionState::Disconnected => {
                         pill(
                             ui,
-                            "OFFLINE",
+                            if lifecycle_busy { "BUSY..." } else { "OFFLINE" },
                             Color32::from_rgb(60, 40, 40),
                             Color32::from_rgb(230, 160, 160),
                         );
-                        if ui.small_button("Start / Connect").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Start / Connect").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -430,7 +440,11 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 200, 200),
                         )
                         .on_hover_text(msg);
-                        if ui.small_button("Retry").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Retry").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -2972,6 +2986,18 @@ impl OhfGuiApp {
                 .custom_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let active_band = st
+                .link_status
+                .as_ref()
+                .and_then(|s| s.dial_freq_hz)
+                .or_else(|| {
+                    if st.config.manual_freq_hz.is_finite() && st.config.manual_freq_hz > 0.0 {
+                        Some(st.config.manual_freq_hz)
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|hz| ohf_app::ClientConfig::normalize_tx_gain_band(freq_to_band(hz)));
             let cfg = &mut st.config;
 
             // STEP 1: Station Identity & Daemon Mode
@@ -3659,9 +3685,14 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
-                    ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
+                    let gain_lbl = match active_band.as_deref() {
+                        Some(b) => format!("Digital TX Gain ({b}, remembered per band):"),
+                        None => "Digital TX Gain (keep OS mixer ~100%, set power at rig):".to_owned(),
+                    };
+                    ui.label(gain_lbl);
                     let (gain_resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cfg.tx_gain);
                     if gain_changed || gain_resp.drag_stopped() {
+                        cfg.set_tx_gain_for_band(active_band.as_deref(), cfg.tx_gain);
                         live_gain_update = Some((cfg.tx_gain, gain_force || gain_resp.drag_stopped()));
                     }
                     ui.end_row();
@@ -4000,13 +4031,26 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
                     && self.aprs_port_err.is_none();
+                let start_label = if lifecycle_busy {
+                    "Starting / Stopping Modem..."
+                } else {
+                    "Save & Start / Restart Modem"
+                };
                 if ui
-                    .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
-                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
+                    .add_enabled(
+                        setup_valid && !lifecycle_busy,
+                        egui::Button::new(RichText::new(start_label).strong().size(13.0)),
+                    )
+                    .on_disabled_hover_text(if lifecycle_busy {
+                        "Modem start/stop transition is already in progress."
+                    } else {
+                        "Fix highlighted validation errors in Setup before saving."
+                    })
                     .clicked()
                 {
                     {
@@ -4078,16 +4122,26 @@ impl OhfGuiApp {
                 let mut step4_gain_update: Option<(f32, bool)> = None;
                 let mut save_gain_clicked = false;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Live Digital TX Gain:").strong());
+                    let active_band = self.ctrl.active_band_key();
+                    let live_lbl = match active_band.as_deref() {
+                        Some(b) => format!("Live Digital TX Gain ({b}):"),
+                        None => "Live Digital TX Gain:".to_owned(),
+                    };
+                    ui.label(RichText::new(live_lbl).strong());
                     let mut cur_gain = self.ctrl.state.lock().unwrap().config.tx_gain;
                     let (resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cur_gain);
                     if gain_changed || resp.drag_stopped() {
-                        self.ctrl.state.lock().unwrap().config.tx_gain = cur_gain;
+                        self.ctrl
+                            .state
+                            .lock()
+                            .unwrap()
+                            .config
+                            .set_tx_gain_for_band(active_band.as_deref(), cur_gain);
                         step4_gain_update = Some((cur_gain, gain_force || resp.drag_stopped()));
                     }
                     if ui
                         .small_button("Save Gain")
-                        .on_hover_text("Persist the current Digital TX Gain to client.toml without restarting the modem")
+                        .on_hover_text("Persist the current Digital TX Gain for this band to client.toml without restarting the modem")
                         .clicked()
                     {
                         save_gain_clicked = true;
@@ -4105,8 +4159,12 @@ impl OhfGuiApp {
                     self.push_live_tx_gain(g, is_connected, force);
                 }
                 if save_gain_clicked {
-                    self.ctrl.save_config();
-                    self.ctrl.state.lock().unwrap().set_last_notice("Saved Digital TX Gain to config.");
+                    let saved = self.ctrl.save_active_band_tx_gain();
+                    let msg = match saved {
+                        Some((b, g)) => format!("Saved Digital TX Gain {g:.2} for {b} to config."),
+                        None => "Saved Digital TX Gain to config.".to_owned(),
+                    };
+                    self.ctrl.state.lock().unwrap().set_last_notice(msg);
                 }
 
                 ui.add_space(4.0);
