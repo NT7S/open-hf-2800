@@ -401,6 +401,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -561,6 +566,11 @@ winlink_enabled = true
                 rx_queue_depth: 0,
                 rx_scans_shed: 0,
                 rx_scans_shed_recent: 0,
+                rx_audio_stalls: 0,
+                rx_audio_stalled: false,
+                rx_audio_silent: false,
+                tx_audio_errors: 0,
+                last_tx_audio_error: None,
                 rx_channel_seq: 0,
                 rx_doppler_hz: 0.0,
                 rx_blanked_frac: 0.0,
@@ -937,6 +947,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -1487,6 +1502,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -1963,5 +1983,102 @@ winlink_enabled = true
         assert_eq!(st.transfers.len(), 2);
         assert!(st.transfers[0].done && st.transfers[0].error.is_some());
         assert!(!st.transfers[1].done);
+    }
+
+    #[test]
+    fn link_status_audio_health_transitions_surface_rx_and_tx_warnings() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let base_json = serde_json::json!({
+            "callsign": "K5PO",
+            "state": "IDLE",
+            "peer": null,
+            "session_id": 0,
+            "last_disconnect_reason": null,
+            "tx_gear": "G2",
+            "tx_bps": 1800,
+            "narrow_only": false,
+            "narrow_locked": false,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [],
+            "monitor_dgrams": false,
+            "dial_freq_hz": 14_145_000.0,
+            "cat_live": true,
+            "rx_snr_db": null,
+            "rx_evm_db": null,
+            "tx_check": { "state": "untested", "reports": 0, "best_evm_db": null },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 0,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 0,
+            "frames_rx": 0,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0
+        });
+        let base: LinkStatus = serde_json::from_value(base_json).unwrap();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+
+        // RX stalled -> clear notice pointing to audio source / DAX
+        let mut rx_stalled = base.clone();
+        rx_stalled.rx_audio_stalled = true;
+        rx_stalled.rx_audio_stalls = 1;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_stalled)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stalled") && n.contains("DAX")),
+            "expected RX stall notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX recovered -> clear recovery notice
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stream recovered")),
+            "expected RX recovery notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX flat silent -> clear notice pointing to DAX mute/routing
+        let mut rx_silent = base.clone();
+        rx_silent.rx_audio_silent = true;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_silent)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("-120 dBFS") && n.contains("DAX")),
+            "expected RX silent notice, got {:?}",
+            st.last_notice
+        );
+
+        // TX audio error -> clear notice surfacing failure reason
+        let mut tx_err = base;
+        tx_err.tx_audio_errors = 1;
+        tx_err.last_tx_audio_error = Some("TX output stream timed out".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(tx_err)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("TX audio error") && n.contains("timed out")),
+            "expected TX audio error notice, got {:?}",
+            st.last_notice
+        );
     }
 }

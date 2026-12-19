@@ -581,6 +581,21 @@ pub struct LinkStatus {
     /// 50 ms RX blocks shed by backpressure in the last 30 seconds (used for non-sticky HUD warning).
     #[serde(default)]
     pub rx_scans_shed_recent: u64,
+    /// Cumulative RX input audio stream stalls/reopens triggered by the RX watchdog.
+    #[serde(default)]
+    pub rx_audio_stalls: u64,
+    /// True when the RX audio input stream has stopped delivering callbacks (stalled even after reopen).
+    #[serde(default)]
+    pub rx_audio_stalled: bool,
+    /// True when RX input callbacks are arriving with continuous digital silence (e.g. DAX muted/unrouted).
+    #[serde(default)]
+    pub rx_audio_silent: bool,
+    /// Cumulative TX output audio errors or timeouts in this daemon session.
+    #[serde(default)]
+    pub tx_audio_errors: u64,
+    /// Most recent active TX output audio error (cleared after a subsequent clean TX).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tx_audio_error: Option<String>,
     /// Monotonic counter incremented on each decoded RX burst with channel telemetry.
     #[serde(default)]
     pub rx_channel_seq: u64,

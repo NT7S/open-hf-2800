@@ -22,8 +22,8 @@ pub use acm::{
     GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER,
 };
 pub use backend::{
-    burst_overlaps_session, BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend, RxBurstPacket,
-    RxHealthSnapshot, SimChannelHub, SimImpairmentFn, SimRigBackend,
+    burst_overlaps_session, BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend,
+    RxBurstPacket, RxHealthSnapshot, RxProbeResult, SimChannelHub, SimImpairmentFn, SimRigBackend,
 };
 pub use bulletin::{
     pack_bulletin_op, unpack_bulletin_op, BulletinEvent, BulletinManager, BulletinOp, RxBulletin,

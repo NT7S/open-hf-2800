@@ -300,11 +300,15 @@ impl Drop for PttWatchdog {
 
 /// Rate-limited CAT dial poller shared by live backends (1 Hz, exponential backoff up to 8 s,
 /// marks CAT offline after `offline_after` consecutive failed polls).
+///
+/// Mirrors the latest valid frequency in an `AtomicU64` (`0` = `None`) so `cached_freq_hz()`,
+/// `status()`, and contended `refresh()` calls never block behind slow CAT TCP/serial I/O.
 pub struct CatPoller {
     ptt: Arc<dyn PttDriver>,
     interval_sec: f64,
     max_backoff_sec: f64,
     offline_after: u32,
+    cached_freq_bits: AtomicU64,
     state: Mutex<CatPollState>,
 }
 
@@ -330,6 +334,7 @@ impl CatPoller {
             interval_sec,
             max_backoff_sec,
             offline_after: offline_after.max(1),
+            cached_freq_bits: AtomicU64::new(0),
             state: Mutex::new(CatPollState {
                 freq_hz: None,
                 fails: 0,
@@ -338,16 +343,30 @@ impl CatPoller {
         }
     }
 
+    fn store_cached_freq(&self, freq: Option<f64>) {
+        let bits = match freq.filter(|&f| f.is_finite() && f > 0.0) {
+            Some(f) => f.to_bits(),
+            None => 0,
+        };
+        self.cached_freq_bits.store(bits, Ordering::SeqCst);
+    }
+
     pub fn cached_freq_hz(&self) -> Option<f64> {
-        self.state.lock().unwrap().freq_hz
+        let bits = self.cached_freq_bits.load(Ordering::SeqCst);
+        if bits == 0 {
+            None
+        } else {
+            Some(f64::from_bits(bits))
+        }
     }
 
     pub fn refresh(&self, tx_active: bool) -> Option<f64> {
         if tx_active || !self.ptt.supports_cat() {
-            return self.state.lock().unwrap().freq_hz;
+            return self.cached_freq_hz();
         }
         let Ok(mut st) = self.state.try_lock() else {
-            return self.state.lock().unwrap().freq_hz;
+            // Another thread is actively polling or QSYing CAT: return cached value without blocking.
+            return self.cached_freq_hz();
         };
         let now = Instant::now();
         if now < st.next_poll {
@@ -367,6 +386,7 @@ impl CatPoller {
             let backoff = (self.interval_sec * (exp as f64)).min(self.max_backoff_sec);
             st.next_poll = now + Duration::from_secs_f64(backoff);
         }
+        self.store_cached_freq(st.freq_hz);
         st.freq_hz
     }
 
@@ -374,12 +394,13 @@ impl CatPoller {
         if tx_active || !self.ptt.supports_cat() {
             return false;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock_tolerant(&self.state);
         let ok = self.ptt.set_dial_freq_hz(freq_hz);
         if ok {
             st.freq_hz = Some(freq_hz);
             st.fails = 0;
             st.next_poll = Instant::now() + Duration::from_secs_f64(self.interval_sec.min(0.25));
+            self.store_cached_freq(st.freq_hz);
         }
         ok
     }
@@ -388,7 +409,7 @@ impl CatPoller {
         if !self.ptt.supports_cat() {
             return CatStatusSnapshot::default();
         }
-        let live = self.state.lock().unwrap().freq_hz.is_some();
+        let live = self.cached_freq_hz().is_some();
         // Report the rig's identity only while CAT is actually answering: some drivers (CI-V,
         // Kenwood) derive the name from settings, which says nothing when the radio is off.
         let (model, name) = if live { self.ptt.rig_info() } else { (None, None) };
@@ -1522,5 +1543,55 @@ mod tests {
         }
         assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
         wd.close();
+    }
+
+    #[test]
+    fn cat_poller_cached_and_contended_refresh_never_block_on_slow_qsy() {
+        struct SlowCatDriver {
+            hold_ms: u64,
+            freq: Mutex<f64>,
+        }
+        impl PttDriver for SlowCatDriver {
+            fn supports_cat(&self) -> bool {
+                true
+            }
+            fn set_ptt(&self, _on: bool) -> Result<bool, PttError> {
+                Ok(true)
+            }
+            fn get_dial_freq_hz(&self) -> Option<f64> {
+                Some(*self.freq.lock().unwrap())
+            }
+            fn set_dial_freq_hz(&self, freq_hz: f64) -> bool {
+                thread::sleep(Duration::from_millis(self.hold_ms));
+                *self.freq.lock().unwrap() = freq_hz;
+                true
+            }
+        }
+        let drv = Arc::new(SlowCatDriver {
+            hold_ms: 350,
+            freq: Mutex::new(14_145_000.0),
+        });
+        let poller = Arc::new(CatPoller::new(drv));
+        assert_eq!(poller.refresh(false), Some(14_145_000.0));
+
+        let p2 = Arc::clone(&poller);
+        let qsy_thread = thread::spawn(move || p2.set_freq(7_088_000.0, false));
+        thread::sleep(Duration::from_millis(40));
+
+        // While set_freq holds `state` during slow CAT I/O, both cached_freq_hz and refresh
+        // must return promptly with the cached value instead of blocking for 350 ms.
+        let t0 = Instant::now();
+        let f_cached = poller.cached_freq_hz();
+        let f_refresh = poller.refresh(false);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "cached/contended CAT reads blocked for {elapsed:?}"
+        );
+        assert_eq!(f_cached, Some(14_145_000.0));
+        assert_eq!(f_refresh, Some(14_145_000.0));
+
+        assert!(qsy_thread.join().unwrap());
+        assert_eq!(poller.cached_freq_hz(), Some(7_088_000.0));
     }
 }
