@@ -319,6 +319,10 @@ pub trait L2RigBackend: Send + Sync {
     fn probe_rx_level(&self, _duration: Duration) -> Option<(f64, f64)> {
         None
     }
+
+    /// Exclude a narrow audio sub-band (e.g. `OHFD` at `2480..=2720 Hz`) from BUSY detection
+    /// while in Narrow mode so deep-SNR beacons do not block 500 Hz QSO slots.
+    fn set_busy_exclude_band_hz(&self, _band_hz: Option<(f64, f64)>) {}
 }
 
 // ---------------------------------------------------------------------------
