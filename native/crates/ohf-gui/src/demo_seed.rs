@@ -169,6 +169,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         ohfd_rx_count: 0,
         ohfd_tx_count: 0,
         ohfd_tx_active: false,
+        ohfd_tx_backoff_supported: false,
         ohfd_last_scan_ms: Some(12.0),
         ohfd_last_error: None,
         ohfd_log_path: None,

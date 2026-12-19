@@ -407,6 +407,25 @@ impl AutoCqStatus {
     }
 }
 
+/// Notice to show instead of sending `OHFD_TX` when the operator set a non-zero OHFD drive backoff
+/// but the connected daemon's status does not advertise support for it (PR #100 review). `None`
+/// when it is safe to send (backoff `0 dB`, a supporting daemon, or no status yet: an offline send
+/// is refused elsewhere).
+pub(crate) fn ohfd_backoff_unsupported_notice(
+    ls: Option<&LinkStatus>,
+    backoff_db: f32,
+) -> Option<String> {
+    let ls = ls?;
+    if backoff_db <= 0.0 || ls.ohfd_tx_backoff_supported {
+        return None;
+    }
+    Some(format!(
+        "OHFD TX not sent: this daemon is too old to apply the -{backoff_db:.0} dB OHFD Drive and \
+         would transmit at full drive. Upgrade the daemon, or set OHFD Drive to 0 dB and lower \
+         your rig's power by hand."
+    ))
+}
+
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
 /// Split a station callsign such as `NT7S-7` into `("NT7S", 7)` for `OHFD_TX`, whose frame
 /// carries the SSID natively. Anything that is not `BASE-<0..=15>` is returned unchanged with
@@ -4305,6 +4324,10 @@ impl AppController {
     }
 
     /// Transmit an `OHFD30` / `OHFD60` / `OHFD120` frame with explicit schema, JSON payload, and optional Hz offset.
+    ///
+    /// Refused (with a notice) when a non-zero OHFD drive backoff is set but the connected daemon
+    /// does not advertise `ohfd_tx_backoff_supported`: an older daemon would drop the field and key
+    /// the constant-envelope frame at full drive (PR #100 review).
     pub fn send_ohfd_payload(
         &self,
         tier: &str,
@@ -4324,6 +4347,15 @@ impl AppController {
         if callsign.is_empty() || callsign == "N0CALL" {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Set your callsign first before transmitting an OHFD beacon.");
+            (self.wake_ui)();
+            return;
+        }
+        if let Some(msg) = {
+            let st = self.state.lock().unwrap();
+            ohfd_backoff_unsupported_notice(st.link_status.as_ref(), backoff_db)
+        } {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(msg);
             (self.wake_ui)();
             return;
         }

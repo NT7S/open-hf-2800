@@ -6631,6 +6631,15 @@ impl FrontendParity for GuiParity {
             UiFeature::PerBandTxGain => FeatureSupport::Supported(
                 "Setup and Step 4 Digital TX Gain sliders save the gain for the active band; the saved gain is applied automatically on band change",
             ),
+            UiFeature::OhfdTxDriveAndPower => FeatureSupport::Supported(
+                "Deep-SNR tab OHFD Drive slider (0 to -30 dB) with Est. out readout and Payload Pwr dropdown (Auto / N/A / 28 table steps)",
+            ),
+            UiFeature::OhfdTxAbort => FeatureSupport::Supported(
+                "Deep-SNR tab TX ACTIVE badge and red Stop TX button while an OHFD beacon is on air",
+            ),
+            UiFeature::RigNominalPower => FeatureSupport::Supported(
+                "Setup Step 1 Rig Max / Nominal Power (dBm with watts readout and 5/10/25/50/100 W quick picks)",
+            ),
         }
     }
 }

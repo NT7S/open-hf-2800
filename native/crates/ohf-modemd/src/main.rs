@@ -1370,18 +1370,23 @@ fn main() -> ExitCode {
                         let sc_tx = Arc::clone(sc);
                         let sc_ab = Arc::clone(sc);
                         (
-                            Arc::new(move |audio: &[f64]| sc_tx.transmit_long_beacon(audio)),
-                            Arc::new(move || ohf_l2::L2RigBackend::abort_tx(&*sc_ab)),
+                            Arc::new(move |audio: &[f64], abort: &AtomicBool| {
+                                sc_tx.transmit_long_beacon(audio, abort)
+                            }),
+                            // Beacon-scoped: never aborts an engine frame (PR #100 review).
+                            Arc::new(move || sc_ab.abort_long_beacon()),
                         )
                     } else if let Some(ref ub) = udp_backend {
                         let ub_tx = Arc::clone(ub);
-                        let ub_ab = Arc::clone(ub);
                         (
-                            Arc::new(move |audio: &[f64]| ub_tx.transmit_long_beacon(audio)),
-                            Arc::new(move || ohf_l2::L2RigBackend::abort_tx(&*ub_ab)),
+                            Arc::new(move |audio: &[f64], abort: &AtomicBool| {
+                                ub_tx.transmit_long_beacon(audio, abort)
+                            }),
+                            // The UDP beacon polls its abort flag during its air time.
+                            Arc::new(|| {}),
                         )
                     } else {
-                        (Arc::new(|_audio: &[f64]| false), Arc::new(|| {}))
+                        (Arc::new(|_audio: &[f64], _abort: &AtomicBool| false), Arc::new(|| {}))
                     };
                 engine.set_ohfd_guard_band_hz(ohfd::ohfd_guard_band_hz(
                     ohfd_enabled,

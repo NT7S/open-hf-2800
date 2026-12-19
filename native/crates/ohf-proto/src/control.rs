@@ -698,6 +698,10 @@ pub struct LinkStatus {
     /// Whether an `OHFD` transmission is currently keying on air (`false` on older daemons).
     #[serde(default)]
     pub ohfd_tx_active: bool,
+    /// Whether this daemon applies `OHFD_TX.tx_backoff_db` (`false` on older daemons, which
+    /// silently ignore the field and transmit at full drive; PR #100 review).
+    #[serde(default)]
+    pub ohfd_tx_backoff_supported: bool,
     /// Wall-clock duration (ms) of the most recent `OHFD` 3-tier scan pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ohfd_last_scan_ms: Option<f32>,

@@ -908,6 +908,12 @@ impl OhfdService {
         self.tx_abort_requested.store(true, Ordering::SeqCst);
     }
 
+    /// The active beacon's abort request, handed to the TX backend so it is checked when the
+    /// backend claims the transmitter (an abort before keying is never lost; PR #100 review).
+    pub fn tx_abort_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tx_abort_requested)
+    }
+
     /// Consume and return whether an operator abort was requested for the active OHFD TX.
     pub fn take_tx_abort_requested(&self) -> bool {
         self.tx_abort_requested.swap(false, Ordering::SeqCst)
