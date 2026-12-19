@@ -66,10 +66,11 @@ pub use qso::{
     append_adif_log, format_adif_record, format_aprs_tnc2, format_qso_human, freq_hz_to_band,
     gear_1cw_user_bytes, pack_qso_cbor, unpack_qso_cbor, AdifRecordInput, QsoError, QsoMessage,
 };
+pub use backend::{RxAudioProbe, RxRailClipReport};
 pub use qsy::{
     freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
-    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
-    QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_DEFAULT_FALLBACK_SEC,
+    qsy_proposal_timing, unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage,
+    QsyConfig, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_DEFAULT_FALLBACK_SEC,
     QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, VALID_AUTO_BANDS,
 };
 pub use regulatory::{
@@ -82,5 +83,5 @@ pub use regulatory::{
     HF_AUTO_BEACON_SEGMENTS_HZ, HF_DATA_NO_PHONE_SEGMENTS_HZ, HF_PHONE_NO_DATA_SEGMENTS_HZ,
     US_60M_CHANNELS_HZ, VHF_6M_CW_ONLY_SEGMENTS_HZ,
 };
-pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger};
+pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger, DEFAULT_MAX_FAILED_WAVS};
 pub use tx_quality::{TxQualityMonitor, CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, POOR_EVM_DB};

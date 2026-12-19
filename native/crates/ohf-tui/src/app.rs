@@ -1073,14 +1073,19 @@ impl TuiApp {
                 if !presets.is_empty() {
                     let next_idx = presets
                         .iter()
-                        .position(|(_, hz, _)| (hz - cur_hz).abs() < 2_000.0)
+                        .position(|(_, hz, _)| (hz - cur_hz).abs() < 500.0)
                         .map(|i| (i + 1) % presets.len())
                         .unwrap_or(0);
                     let (label, hz, mode) = &presets[next_idx];
                     self.ctrl.select_calling_preset(*hz, *mode);
-                    let tag = if mode.is_narrow() { "500 Hz" } else { "Wide" };
+                    let short = ohf_app::calling_preset_short_label(label, *mode);
+                    let tag = if mode.is_narrow() {
+                        "Narrow+OHFD"
+                    } else {
+                        "Wide"
+                    };
                     self.set_notice(
-                        format!("QSY preset {label}: {:.4} MHz [{tag}]", hz / 1e6),
+                        format!("QSY preset {short}: {:.4} MHz [{tag}]", hz / 1e6),
                         false,
                     );
                 }
@@ -1411,7 +1416,12 @@ impl TuiApp {
                 SetupField::AudioOut => st.config.audio_out = trimmed.to_owned(),
                 SetupField::TxGain => match trimmed.parse::<f32>() {
                     Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
-                        st.config.tx_gain = g;
+                        let band = st
+                            .link_status
+                            .as_ref()
+                            .and_then(|s| s.dial_freq_hz)
+                            .map(ohf_app::freq_to_band);
+                        st.config.set_tx_gain_for_band(band, g);
                         live_gain = Some(g);
                     }
                     _ => err = Some("TX Gain must be 0.05..=1.50".into()),

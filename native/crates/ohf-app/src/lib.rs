@@ -17,8 +17,8 @@ pub mod updater;
 pub mod waterfall;
 
 pub use adif::{
-    freq_to_band, parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry,
-    CALLING_BAND_PRESETS,
+    calling_preset_mode_badge, calling_preset_short_label, freq_to_band,
+    parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS,
 };
 pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
 pub use profiles_sync::{
@@ -31,7 +31,9 @@ pub use coaching::{
     CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
-pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind, DEFAULT_RAPID_QSO_CQ};
+pub use config::{
+    ClientConfig, ColormapKind, DaemonMode, PttKind, DEFAULT_MAX_FAILED_WAVS, DEFAULT_RAPID_QSO_CQ,
+};
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,

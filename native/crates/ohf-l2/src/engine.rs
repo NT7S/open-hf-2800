@@ -52,11 +52,11 @@ use crate::mac::{
 };
 use crate::qsy::{
     freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
-    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
-    QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_ACCEPT_TX_TIMEOUT_SEC,
-    QSY_APPROVAL_TIMEOUT_SEC,
-    QSY_DEFAULT_FALLBACK_SEC, QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_PROPOSAL_RETRY_SEC,
-    QSY_PROPOSAL_TIMEOUT_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, QSY_SETTLE_DELAY_SEC,
+    qsy_proposal_timing, unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage,
+    QsyConfig, QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState,
+    QSY_ACCEPT_TX_TIMEOUT_SEC, QSY_APPROVAL_TIMEOUT_SEC, QSY_DEFAULT_FALLBACK_SEC,
+    QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ,
+    QSY_SETTLE_DELAY_SEC,
 };
 use crate::regulatory::{
     evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
@@ -773,6 +773,7 @@ struct EngineState {
     base_narrow_only: bool,
     session_forced_narrow: bool,
     narrow_locked: bool,
+    ohfd_guard_band: Option<(f64, f64)>,
     unattended: bool,
     ignore_busy: bool,
     profile: Arc<BandplanProfile>,
@@ -1370,6 +1371,41 @@ impl EngineState {
         } else {
             self.init_control_gear
         };
+    }
+
+    /// Count from the end of a `QSY_REQ` transmission, not from when it was queued: an N1 / G0
+    /// frame takes 5-10 s on air and may wait behind LBT/BUSY first, so a timer armed at queue time
+    /// could queue the retry behind the first REQ and key over the peer's `QSY_ACK` (PR #92 review).
+    /// The deadline is also kept at least one retry interval past the last REQ, so the peer always
+    /// gets a full turnaround to answer it.
+    fn rearm_qsy_proposal_after_req_tx_locked(&mut self, req_qid: Option<u16>, now: MonoTime) {
+        let (retry_sec, _) = qsy_proposal_timing(self.control_gear);
+        if let QsyState::Proposing {
+            qid,
+            next_retry_at,
+            deadline,
+            ..
+        } = &mut self.qsy_state
+        {
+            if let Some(rq) = req_qid {
+                if rq != *qid {
+                    return;
+                }
+            }
+            let after = now + Duration::from_secs_f64(retry_sec);
+            if *next_retry_at < after {
+                *next_retry_at = after;
+            }
+            if *deadline < after {
+                *deadline = after;
+            }
+        }
+    }
+
+    fn qsy_req_still_queued_locked(&self) -> bool {
+        self.pending_control_tx
+            .iter()
+            .any(|c| c.frame.ftype == FrameType::QsyReq && c.frame.session_id == self.session_id)
     }
 
     fn apply_qsy_narrow_locked(&mut self, narrow: bool) {
@@ -2293,6 +2329,7 @@ impl OpenHFLinkEngine {
             base_narrow_only: narrow_only,
             session_forced_narrow: false,
             narrow_locked,
+            ohfd_guard_band: None,
             unattended,
             ignore_busy,
             profile,
@@ -3040,9 +3077,20 @@ impl OpenHFLinkEngine {
             self.core.trace(&m);
         }
         if ok {
+            self.core.sync_busy_ohfd_guard();
             self.core.emit_status();
         }
         ok
+    }
+
+    /// Configure the `OHFD` beacon sub-band (e.g. `Some((2480.0, 2720.0))`) to exclude from BUSY
+    /// detection whenever Narrow QSO mode is active. Wide mode always monitors the full passband.
+    pub fn set_ohfd_guard_band_hz(&self, band_hz: Option<(f64, f64)>) {
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.ohfd_guard_band = band_hz;
+        }
+        self.core.sync_busy_ohfd_guard();
     }
 
     /// Replace the active regional bandplan & regulatory profile live.
@@ -4245,6 +4293,7 @@ impl OpenHFLinkEngine {
             let c_hz = st.session_carrier_hz;
             st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, true, false, Some(old_hz));
 
+            let (retry_sec, timeout_sec) = qsy_proposal_timing(ctrl_g);
             st.qsy_state = QsyState::Proposing {
                 qid,
                 peer: peer.format_call(),
@@ -4256,9 +4305,9 @@ impl OpenHFLinkEngine {
                 fallback_sec: fb_sec,
                 reason: reason_str.clone(),
                 advisory: advisory.clone(),
-                next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                next_retry_at: now + Duration::from_secs_f64(retry_sec),
                 retries_sent: 0,
-                deadline: now + Duration::from_secs_f64(QSY_PROPOSAL_TIMEOUT_SEC),
+                deadline: now + Duration::from_secs_f64(timeout_sec),
             };
             let ev = QsyPhaseEvent::new(
                 "proposed",
@@ -4622,6 +4671,7 @@ impl OpenHFLinkEngine {
 
         let core = Arc::clone(&self.core);
         let m_worker = m.clone();
+        let tx_gain_used = self.core.backend.get_tx_gain();
         let handle = thread::Builder::new()
             .name("ohf-calibrate-tx".to_owned())
             .spawn(move || {
@@ -4630,7 +4680,7 @@ impl OpenHFLinkEngine {
                     m_worker,
                     cal_gear.as_str(),
                     max_sec,
-                    core.backend.get_tx_gain()
+                    tx_gain_used
                 ));
                 core.emit_ptt(true);
                 core.emit_status();
@@ -4642,6 +4692,20 @@ impl OpenHFLinkEngine {
                     if res.keyed {
                         st.id_tracker.record_tx(core.clock.now(), false);
                     }
+                }
+                if let Some(logger) = &core.logger {
+                    let mut m = JsonMap::new();
+                    m.insert("mode".to_owned(), json!(m_worker));
+                    m.insert("gear".to_owned(), json!(cal_gear.as_str()));
+                    if m_worker == "burst_g4" {
+                        m.insert("seq".to_owned(), json!(1));
+                    }
+                    m.insert("tx_gain".to_owned(), json!(round3(tx_gain_used)));
+                    m.insert("max_sec".to_owned(), json!(round2(max_sec)));
+                    m.insert("elapsed_sec".to_owned(), json!(round2(res.elapsed_sec)));
+                    m.insert("timed_out".to_owned(), json!(res.timed_out));
+                    m.insert("keyed".to_owned(), json!(res.keyed));
+                    logger.log_event("tx_calibrate", m);
                 }
                 core.emit_ptt(false);
                 core.trace(&format!(
@@ -5037,7 +5101,20 @@ impl EngineCore {
         }
     }
 
+    fn sync_busy_ohfd_guard(&self) {
+        let exclude = {
+            let st = self.state.lock().unwrap();
+            if st.narrow_only {
+                st.ohfd_guard_band
+            } else {
+                None
+            }
+        };
+        self.backend.set_busy_exclude_band_hz(exclude);
+    }
+
     fn emit_status(&self) {
+        self.sync_busy_ohfd_guard();
         let cb = self.callbacks.lock().unwrap().on_status_update.clone();
         if let Some(f) = cb {
             f(self.get_status());
@@ -6725,6 +6802,14 @@ impl EngineCore {
 
             if sent_ctrl && frm.ftype == FrameType::QsyAck {
                 self.maybe_complete_qsy_tune_after_accept(item_id);
+            }
+            if sent_ctrl && frm.ftype == FrameType::QsyReq {
+                let req_qid = unpack_qsy_req_meta(&frm.meta).ok().map(|p| p.qid);
+                let now_req = self.clock.now();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .rearm_qsy_proposal_after_req_tx_locked(req_qid, now_req);
             }
 
             if (frm.ftype == FrameType::Disconnect || ends_disconnect)
@@ -8876,7 +8961,22 @@ impl EngineCore {
                             ),
                             format!("[QSY] Proposal qid={qid} timed out — staying on {:.4} MHz", old_freq_hz / 1e6),
                         )
-                    } else if now >= next_retry_at && retries_sent < 2 {
+                    } else if now >= next_retry_at
+                        && retries_sent < 2
+                        && st.qsy_req_still_queued_locked()
+                    {
+                        // The previous REQ hasn't gone on air yet: wait for it instead of stacking a
+                        // second one behind it (its TX end re-arms the retry).
+                        let retry_sec = qsy_proposal_timing(st.control_gear).0;
+                        if let QsyState::Proposing { next_retry_at, .. } = &mut st.qsy_state {
+                            *next_retry_at = now + Duration::from_secs_f64(retry_sec);
+                        }
+                        TimerAction::None
+                    } else if now >= next_retry_at
+                        && retries_sent < 2
+                        && now + Duration::from_secs_f64(qsy_proposal_timing(st.control_gear).0)
+                            <= deadline
+                    {
                         if let Some(peer_addr) = st.peer_addr.clone() {
                             let seq = st.alloc_seq();
                             let mut frame =
@@ -8912,7 +9012,8 @@ impl EngineCore {
                             fallback_sec,
                             reason,
                             advisory,
-                            next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                            next_retry_at: now
+                                + Duration::from_secs_f64(qsy_proposal_timing(st.control_gear).0),
                             retries_sent: retries_sent + 1,
                             deadline,
                         };
@@ -10237,6 +10338,12 @@ impl EngineCore {
         }
         if st.link_state != LinkState::Connected {
             st.unacked_aborts.clear();
+            return;
+        }
+        // Do not re-queue a STREAM_RESUME abort while a data/control frame is in flight:
+        // retransmitting it mid-exchange collides with the peer's returning SACK in half-duplex
+        // (seen in the 2026-12-19 K5PO<->NT7S 15m log, 8-13 ms behind NT7S's SACKs).
+        if st.in_flight.is_some() {
             return;
         }
         let timeout = Duration::from_secs_f64((st.ack_timeout_sec * 2.0).max(1.0));
@@ -12342,6 +12449,103 @@ mod tests {
         }
     }
 
+    /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second
+    /// REQ stacked behind it, and the retry/deadline count from the end of the REQ's TX.
+    #[test]
+    fn qsy_retry_waits_for_queued_req_and_rearms_from_req_tx_end() {
+        use crate::clock::SimClock;
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("M9IAN");
+        let clock = Arc::new(SimClock::new());
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("M9IAN"),
+            rig,
+            None,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        let t0 = clock.now();
+        let secs = |s: u64| t0 + Duration::from_secs(s);
+        let req_count = |eng: &OpenHFLinkEngine| {
+            eng.core
+                .state
+                .lock()
+                .unwrap()
+                .pending_control_tx
+                .iter()
+                .filter(|c| c.frame.ftype == FrameType::QsyReq)
+                .count()
+        };
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.session_id = 0x42;
+            st.control_gear = GearId::N1;
+            let peer = CallsignAddress::parse("GM0DYU").unwrap();
+            st.peer_addr = Some(peer.clone());
+            let mut frame = L2Frame::new(FrameType::QsyReq, st.local_addr.clone(), peer);
+            frame.session_id = 0x42;
+            st.queue_control_tx_with_reply_locked(frame, GearId::N1, 1500.0, true, false, None);
+            st.qsy_state = QsyState::Proposing {
+                qid: 2,
+                peer: "GM0DYU".into(),
+                old_freq_hz: 7_044_000.0,
+                target_freq_hz: 7_057_000.0,
+                old_narrow: true,
+                target_narrow: true,
+                is_cross_band: false,
+                fallback_sec: 30,
+                reason: String::new(),
+                advisory: None,
+                next_retry_at: secs(9),
+                retries_sent: 0,
+                deadline: secs(30),
+            };
+        }
+        // Retry is due but REQ #1 is still queued: no second REQ is stacked behind it.
+        eng.core.service_qsy_timers(secs(10));
+        assert_eq!(req_count(&eng), 1);
+        assert!(matches!(
+            eng.core.state.lock().unwrap().qsy_state,
+            QsyState::Proposing { retries_sent: 0, .. }
+        ));
+        // A stale QSY_REQ from another qid must not push back the active proposal's retry.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.pending_control_tx.clear();
+            st.rearm_qsy_proposal_after_req_tx_locked(Some(99), secs(25));
+            let QsyState::Proposing { next_retry_at, deadline, .. } = st.qsy_state.clone() else {
+                panic!("expected Proposing");
+            };
+            assert_eq!(deadline, secs(30));
+            assert!(next_retry_at < secs(34));
+        }
+        // REQ #1 finally finishes on air at 25 s: retry and deadline count from its end.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.rearm_qsy_proposal_after_req_tx_locked(Some(2), secs(25));
+            let QsyState::Proposing { next_retry_at, deadline, .. } = st.qsy_state.clone() else {
+                panic!("expected Proposing");
+            };
+            assert_eq!(next_retry_at, secs(34));
+            assert_eq!(deadline, secs(34));
+        }
+        // Past the original 30 s deadline the peer still has its turnaround to answer.
+        eng.core.service_qsy_timers(secs(31));
+        assert_eq!(eng.core.state.lock().unwrap().qsy_state.label(), "proposing");
+        // Retry due with less than one retry interval left before deadline is skipped (no doomed TX).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            if let QsyState::Proposing { next_retry_at, deadline, .. } = &mut st.qsy_state {
+                *next_retry_at = secs(29);
+                *deadline = secs(30);
+            }
+        }
+        eng.core.service_qsy_timers(secs(29));
+        assert_eq!(req_count(&eng), 0);
+    }
+
     #[test]
     fn qsy_commit_evidence_excludes_id_and_connect_setup_frames() {
         // Frames a peer may send regardless of its QSY state must not commit a probe.
@@ -13410,5 +13614,94 @@ mod tests {
             st.apply_qsy_narrow_locked(false);
             assert_eq!(st.control_gear, expected, "QSY, configured {configured:?}");
         }
+    }
+
+    #[test]
+    fn abort_retries_defer_while_in_flight_is_active() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("K5PO");
+        let mut cfg = EngineConfig::new("K5PO");
+        cfg.ack_timeout_sec = 4.0;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+        let seq = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("NT7S").unwrap());
+            st.peer_capabilities = vec![CAP_STREAM_ABORT.to_owned()];
+            st.session_id = 7;
+            st.open_stream_locked(2, "", true, false, 0).tx_buf = b"payload".to_vec();
+            drop(st);
+            eng.abort_stream(2, "tx").unwrap();
+            let mut st = eng.core.state.lock().unwrap();
+            let seq = st.unacked_aborts.last().expect("abort tracked").seq;
+            st.pending_control_tx.clear(); // mark initial send transmitted
+            let mut data = k5po_frame(FrameType::Data, 20975, 2);
+            data.session_id = 7;
+            st.set_in_flight_locked(data, GearId::N1, 57, Vec::new(), false, None);
+            seq
+        };
+
+        // Even well past 2 * ack_timeout_sec, do not re-queue STREAM_RESUME while data is in flight.
+        clock.advance(Duration::from_secs(20));
+        eng.core.service_abort_retries(clock.now());
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(
+                st.pending_control_tx.is_empty(),
+                "must defer STREAM_RESUME abort retry while a frame is in flight"
+            );
+            assert_eq!(st.unacked_aborts[0].retries, 0);
+        }
+
+        // Once in_flight clears, the abort retry runs on schedule.
+        eng.core.state.lock().unwrap().in_flight = None;
+        eng.core.service_abort_retries(clock.now()); // arms sent_at
+        clock.advance(Duration::from_secs(9));
+        eng.core.service_abort_retries(clock.now());
+        let st = eng.core.state.lock().unwrap();
+        assert!(
+            st.pending_control_tx.iter().any(|p| p.frame.seq == seq),
+            "abort retry must resume once in_flight clears"
+        );
+        assert_eq!(st.unacked_aborts[0].retries, 1);
+    }
+
+    #[test]
+    fn calibrate_tx_logs_tx_calibrate_event() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_cal_log_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let logger = Arc::new(FieldTrialLogger::new(&dir, "NT7S", false, 0).unwrap());
+        let log_path = logger.log_path.clone();
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        rig.set_cat_freq(Some(21_165_000.0), true);
+        let cfg = EngineConfig::new("NT7S");
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, Some(logger)).unwrap();
+
+        eng.start_calibrate_tx("burst_g4", Some(1.0), Some(0.25))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        eng.stop_calibrate_tx();
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let cal: JsonValue = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<JsonValue>(l).ok())
+            .find(|v| v.get("kind").and_then(JsonValue::as_str) == Some("tx_calibrate"))
+            .expect("expected tx_calibrate JSONL event");
+        assert_eq!(cal.get("mode").and_then(JsonValue::as_str), Some("burst_g4"));
+        assert_eq!(cal.get("gear").and_then(JsonValue::as_str), Some("G4"));
+        assert_eq!(cal.get("seq").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(cal.get("tx_gain").and_then(JsonValue::as_f64), Some(0.25));
+        assert_eq!(cal.get("keyed").and_then(JsonValue::as_bool), Some(true));
     }
 }

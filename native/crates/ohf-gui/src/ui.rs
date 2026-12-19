@@ -379,6 +379,7 @@ impl OhfGuiApp {
                 }
                 pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
 
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 match &conn_state {
                     ConnectionState::Connected {
                         api_port,
@@ -397,7 +398,12 @@ impl OhfGuiApp {
                             Color32::from_rgb(20, 72, 46),
                             Color32::from_rgb(130, 250, 175),
                         );
-                        if ui.small_button("Stop").clicked() {
+                        let stop_lbl = if lifecycle_busy { "Stopping..." } else { "Stop" };
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new(stop_lbl).small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.stop_or_disconnect());
                         }
@@ -413,11 +419,15 @@ impl OhfGuiApp {
                     ConnectionState::Disconnected => {
                         pill(
                             ui,
-                            "OFFLINE",
+                            if lifecycle_busy { "BUSY..." } else { "OFFLINE" },
                             Color32::from_rgb(60, 40, 40),
                             Color32::from_rgb(230, 160, 160),
                         );
-                        if ui.small_button("Start / Connect").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Start / Connect").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -430,7 +440,11 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 200, 200),
                         )
                         .on_hover_text(msg);
-                        if ui.small_button("Retry").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Retry").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -507,13 +521,23 @@ impl OhfGuiApp {
                     }
 
                     let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
-                    let cur_band = cur_dial_hz
-                        .map(freq_to_band)
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or("Band");
-                    let wide_tag = format!("{:.1}k", active_bandplan.rules.wide_max_bw_hz as f64 / 1000.0);
+                    let cur_preset_label = cur_dial_hz.and_then(|f| {
+                        active_bandplan
+                            .all_calling_presets()
+                            .into_iter()
+                            .find(|(_, p)| (p.dial_hz as f64 - f).abs() < 500.0)
+                            .map(|(_, p)| ohf_app::calling_preset_short_label(&p.label, p.mode))
+                    });
+                    let cur_band = cur_preset_label.unwrap_or_else(|| {
+                        cur_dial_hz
+                            .map(freq_to_band)
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or("Band")
+                            .to_owned()
+                    });
+                    let auto_switch_mode = self.ctrl.state.lock().unwrap().config.auto_narrow_on_preset;
                     egui::ComboBox::from_id_salt("qsy_band_pick")
-                        .width(66.0)
+                        .width(80.0)
                         .selected_text(cur_band)
                         .show_ui(ui, |ui| {
                             ui.label(
@@ -531,26 +555,49 @@ impl OhfGuiApp {
                                 let selected = cur_dial_hz
                                     .map(|f| (f - target_hz).abs() < 500.0)
                                     .unwrap_or(false);
-                                let mode_tag = if preset.mode.is_narrow() {
-                                    "500 Hz"
+                                let short_label =
+                                    ohf_app::calling_preset_short_label(&preset.label, preset.mode);
+                                let mode_badge = ohf_app::calling_preset_mode_badge(
+                                    preset.mode,
+                                    active_bandplan.rules.wide_max_bw_hz,
+                                );
+                                let badge_color = if preset.mode.is_narrow() {
+                                    Color32::from_rgb(255, 205, 110)
                                 } else {
-                                    wide_tag.as_str()
+                                    Color32::from_rgb(130, 205, 255)
                                 };
                                 let row_txt = if preset.note.is_empty() {
-                                    format!("{:<10}  {:>7.4} MHz  [{mode_tag}]", preset.label, mhz)
+                                    format!("{short_label:<8}  {:>7.4} MHz  [{mode_badge:<11}]", mhz)
                                 } else {
                                     format!(
-                                        "{:<10}  {:>7.4} MHz  [{mode_tag}]  ({})",
-                                        preset.label, mhz, preset.note
+                                        "{short_label:<8}  {:>7.4} MHz  [{mode_badge:<11}]  ({})",
+                                        mhz, preset.note
                                     )
                                 };
-                                let tip = if cat_live {
-                                    format!("QSY via CAT to {mhz:.4} MHz ({} · {mode_tag})", preset.label)
+                                let mode_action = if !auto_switch_mode {
+                                    ""
+                                } else if preset.mode.is_narrow() {
+                                    " · switches to 500 Hz Narrow+OHFD"
                                 } else {
-                                    format!("Set dial frequency to {mhz:.4} MHz ({} · {mode_tag})", preset.label)
+                                    " · switches to Wide"
+                                };
+                                let tip = if cat_live {
+                                    format!(
+                                        "QSY via CAT to {mhz:.4} MHz ({short_label} · {mode_badge}{mode_action})"
+                                    )
+                                } else {
+                                    format!(
+                                        "Set dial frequency to {mhz:.4} MHz ({short_label} · {mode_badge}{mode_action})"
+                                    )
                                 };
                                 if ui
-                                    .selectable_label(selected, RichText::new(row_txt).monospace().size(11.5))
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(row_txt)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(badge_color),
+                                    )
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
@@ -2978,6 +3025,18 @@ impl OhfGuiApp {
                 .custom_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let active_band = st
+                .link_status
+                .as_ref()
+                .and_then(|s| s.dial_freq_hz)
+                .or_else(|| {
+                    if st.config.manual_freq_hz.is_finite() && st.config.manual_freq_hz > 0.0 {
+                        Some(st.config.manual_freq_hz)
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|hz| ohf_app::ClientConfig::normalize_tx_gain_band(freq_to_band(hz)));
             let cfg = &mut st.config;
 
             // STEP 1: Station Identity & Daemon Mode
@@ -3507,10 +3566,10 @@ impl OhfGuiApp {
                             }
                             ui.checkbox(
                                 &mut cfg.auto_narrow_on_preset,
-                                "Auto-narrow on 500 Hz presets",
+                                "Auto-switch Wide/Narrow on presets",
                             )
                             .on_hover_text(
-                                "Automatically switch session mode to 500 Hz Narrow when selecting a 500 Hz calling preset (e.g. 30m N, 80m N).",
+                                "Automatically switch session mode to Wide or 500 Hz Narrow+OHFD when picking a calling preset (never overrides a permanent Setup / --narrow-only lock).",
                             );
                         });
 
@@ -3665,9 +3724,14 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
-                    ui.label("Digital TX Gain (keep OS mixer ~100%, set power at rig):");
+                    let gain_lbl = match active_band.as_deref() {
+                        Some(b) => format!("Digital TX Gain ({b}, remembered per band):"),
+                        None => "Digital TX Gain (keep OS mixer ~100%, set power at rig):".to_owned(),
+                    };
+                    ui.label(gain_lbl);
                     let (gain_resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cfg.tx_gain);
                     if gain_changed || gain_resp.drag_stopped() {
+                        cfg.set_tx_gain_for_band(active_band.as_deref(), cfg.tx_gain);
                         live_gain_update = Some((cfg.tx_gain, gain_force || gain_resp.drag_stopped()));
                     }
                     ui.end_row();
@@ -4006,13 +4070,26 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
                     && self.aprs_port_err.is_none();
+                let start_label = if lifecycle_busy {
+                    "Starting / Stopping Modem..."
+                } else {
+                    "Save & Start / Restart Modem"
+                };
                 if ui
-                    .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
-                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
+                    .add_enabled(
+                        setup_valid && !lifecycle_busy,
+                        egui::Button::new(RichText::new(start_label).strong().size(13.0)),
+                    )
+                    .on_disabled_hover_text(if lifecycle_busy {
+                        "Modem start/stop transition is already in progress."
+                    } else {
+                        "Fix highlighted validation errors in Setup before saving."
+                    })
                     .clicked()
                 {
                     {
@@ -4084,16 +4161,26 @@ impl OhfGuiApp {
                 let mut step4_gain_update: Option<(f32, bool)> = None;
                 let mut save_gain_clicked = false;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Live Digital TX Gain:").strong());
+                    let active_band = self.ctrl.active_band_key();
+                    let live_lbl = match active_band.as_deref() {
+                        Some(b) => format!("Live Digital TX Gain ({b}):"),
+                        None => "Live Digital TX Gain:".to_owned(),
+                    };
+                    ui.label(RichText::new(live_lbl).strong());
                     let mut cur_gain = self.ctrl.state.lock().unwrap().config.tx_gain;
                     let (resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cur_gain);
                     if gain_changed || resp.drag_stopped() {
-                        self.ctrl.state.lock().unwrap().config.tx_gain = cur_gain;
+                        self.ctrl
+                            .state
+                            .lock()
+                            .unwrap()
+                            .config
+                            .set_tx_gain_for_band(active_band.as_deref(), cur_gain);
                         step4_gain_update = Some((cur_gain, gain_force || resp.drag_stopped()));
                     }
                     if ui
                         .small_button("Save Gain")
-                        .on_hover_text("Persist the current Digital TX Gain to client.toml without restarting the modem")
+                        .on_hover_text("Persist the current Digital TX Gain for this band to client.toml without restarting the modem")
                         .clicked()
                     {
                         save_gain_clicked = true;
@@ -4111,8 +4198,12 @@ impl OhfGuiApp {
                     self.push_live_tx_gain(g, is_connected, force);
                 }
                 if save_gain_clicked {
-                    self.ctrl.save_config();
-                    self.ctrl.state.lock().unwrap().set_last_notice("Saved Digital TX Gain to config.");
+                    let saved = self.ctrl.save_active_band_tx_gain();
+                    let msg = match saved {
+                        Some((b, g)) => format!("Saved Digital TX Gain {g:.2} for {b} to config."),
+                        None => "Saved Digital TX Gain to config.".to_owned(),
+                    };
+                    self.ctrl.state.lock().unwrap().set_last_notice(msg);
                 }
 
                 ui.add_space(4.0);
@@ -6347,7 +6438,7 @@ mod cat_ui_tests {
         // 3.585-3.600 MHz is the 80 m Winlink ACDS segment; the calling dial must be below it.
         assert!(b80.unwrap() < 3_585_000.0);
 
-        // UK/RSGB splits 80m Wide (3.635 MHz, above 3.600-3.620 ACDS & 3.630 DV) and 80m Narrow (3.581 MHz).
+        // UK/RSGB splits 80m Wide (3.635 MHz, above 3.600-3.620 ACDS & 3.630 DV) and 80m Narrow+OHFD (3.585 MHz).
         let uk = ohf_proto::builtin_profile("uk-rsgb").unwrap();
         assert_eq!(
             parse_qsy_input_for_profile("80m", &uk),
@@ -6355,7 +6446,7 @@ mod cat_ui_tests {
         );
         assert_eq!(
             parse_qsy_input_for_profile("80m n", &uk),
-            Some((3_581_000.0, Some(CallingMode::Narrow)))
+            Some((3_585_000.0, Some(CallingMode::Narrow)))
         );
     }
 

@@ -424,12 +424,14 @@ impl ManagedRigctld {
                             }
                         };
 
-                        if !has_child {
+                        if !has_child && external_flag.load(Ordering::SeqCst) {
                             // Watching an adopted external rigctld: never kill it, but start a
                             // managed replacement if the port goes silent for 2 consecutive checks.
+                            // Poll every 3 s while healthy (limits connect/EOF churn on external
+                            // rigctld / proxies) and confirm a miss after 1 s.
                             if port_is_listening(&host, port, Duration::from_millis(300)) {
                                 ext_miss_count = 0;
-                                for _ in 0..5 {
+                                for _ in 0..15 {
                                     if stopping.load(Ordering::SeqCst) {
                                         return;
                                     }
@@ -455,11 +457,50 @@ impl ManagedRigctld {
                             if port_is_listening(&host, port, Duration::from_millis(300)) {
                                 continue;
                             }
+                            external_flag.store(false, Ordering::SeqCst);
                             log(format!(
                                 "[rigctld] Adopted external rigctld on {host}:{port} disappeared; starting managed rigctld: {} {}",
                                 exe.display(),
                                 args.join(" ")
                             ));
+                            match Self::spawn_once(&exe, &args, &win_job, &log) {
+                                Ok(c) => {
+                                    *g = Some(c);
+                                    started = Some(Instant::now());
+                                    backoff = 2.0;
+                                }
+                                Err(e) => {
+                                    log(format!(
+                                        "[rigctld] Managed takeover failed ({e}); retrying in {backoff:.0} s"
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+
+                        if !has_child {
+                            // Previous managed spawn/takeover failed (`external_flag == false`):
+                            // retry with exponential backoff instead of treating as external watch.
+                            let wake = Instant::now() + Duration::from_secs_f64(backoff);
+                            while Instant::now() < wake {
+                                if stopping.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(200));
+                            }
+                            backoff = (backoff * 2.0).min(30.0);
+                            let mut g = child.lock().unwrap();
+                            if stopping.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            if port_is_listening(&host, port, Duration::from_millis(300)) {
+                                external_flag.store(true, Ordering::SeqCst);
+                                ext_miss_count = 0;
+                                log(format!(
+                                    "[rigctld] Port {port} is now served externally; adopting it and watching for exit."
+                                ));
+                                continue;
+                            }
                             match Self::spawn_once(&exe, &args, &win_job, &log) {
                                 Ok(c) => {
                                     *g = Some(c);
@@ -469,17 +510,8 @@ impl ManagedRigctld {
                                 }
                                 Err(e) => {
                                     log(format!(
-                                        "[rigctld] Managed takeover failed ({e}); retrying in {backoff:.0} s"
+                                        "[rigctld] Managed restart failed ({e}); retrying in {backoff:.0} s"
                                     ));
-                                    drop(g);
-                                    let wake = Instant::now() + Duration::from_secs_f64(backoff);
-                                    while Instant::now() < wake {
-                                        if stopping.load(Ordering::SeqCst) {
-                                            return;
-                                        }
-                                        thread::sleep(Duration::from_millis(200));
-                                    }
-                                    backoff = (backoff * 2.0).min(30.0);
                                 }
                             }
                             continue;
@@ -590,7 +622,7 @@ mod tests {
         // Dropping the external listener simulates the external rigctld crashing/exiting.
         drop(ext_listener);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(7);
         let mut saw_takeover = false;
         while Instant::now() < deadline {
             if logs
@@ -608,6 +640,10 @@ mod tests {
             saw_takeover,
             "supervisor must detect adopted external rigctld disappearing and attempt managed takeover; logs={:?}",
             logs.lock().unwrap()
+        );
+        assert!(
+            !mgr.is_external(),
+            "after takeover starts, supervisor must leave external-watch mode so retries use managed backoff"
         );
         mgr.stop();
     }
