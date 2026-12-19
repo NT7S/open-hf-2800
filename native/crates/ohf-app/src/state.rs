@@ -1044,6 +1044,17 @@ impl AppState {
                 if let Some(summary) = self.coaching.on_link_status(&st, Instant::now()) {
                     self.push_chat("SYSTEM", summary.one_line_summary(), false, true);
                 }
+                let prev_cat_live = self.link_status.as_ref().and_then(|p| p.cat_live);
+                if st.cat_live == Some(false) && prev_cat_live != Some(false) {
+                    let msg = "CAT offline — rigctld/transceiver is not answering. Check CAT/SmartSDR connection or Settings.";
+                    self.set_last_notice(msg);
+                    if prev_cat_live == Some(true) {
+                        self.push_chat("CAT", msg, false, true);
+                    }
+                } else if st.cat_live == Some(true) && prev_cat_live == Some(false) {
+                    self.set_last_notice("CAT reconnected.");
+                    self.push_chat("CAT", "CAT reconnected.", false, true);
+                }
                 self.link_status = Some(*st);
                 self.narrow_auto_cq_gear_if_needed();
             }
