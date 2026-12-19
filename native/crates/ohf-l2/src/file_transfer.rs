@@ -140,10 +140,16 @@ pub fn unpack_file_stream_payload(
 }
 
 fn sanitize_filename(name: &str) -> String {
-    Path::new(name)
+    // Split on both POSIX '/' and Windows '\' separators so Windows paths sent by a peer
+    // still collapse to the bare filename on Linux/macOS receivers too.
+    let base = name
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    Path::new(base)
         .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or("received_file.bin")
         .to_owned()
 }
@@ -719,5 +725,23 @@ mod tests {
         assert_eq!(done_b.expect("replacement file completes").sha_ok, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_filename_strips_both_posix_and_windows_paths() {
+        assert_eq!(sanitize_filename("qsl_card.png"), "qsl_card.png");
+        assert_eq!(sanitize_filename("/tmp/dir/sub/qsl_card.png"), "qsl_card.png");
+        assert_eq!(
+            sanitize_filename(r"C:\Users\op\workspace\artifacts\qsl\k5po_qsl.png"),
+            "k5po_qsl.png"
+        );
+        assert_eq!(
+            sanitize_filename(r"workspace\artifacts\qsl\k5po_qsl.png"),
+            "k5po_qsl.png"
+        );
+        assert_eq!(sanitize_filename(r"..\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_filename(".."), "received_file.bin");
+        assert_eq!(sanitize_filename("///"), "received_file.bin");
+        assert_eq!(sanitize_filename(""), "received_file.bin");
     }
 }

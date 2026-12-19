@@ -4312,12 +4312,13 @@ impl AppController {
         payload: serde_json::Value,
         offset_hz: Option<f32>,
     ) {
-        let (callsign, grid, pwr_dbm) = {
+        let (callsign, grid, pwr_dbm, backoff_db) = {
             let st = self.state.lock().unwrap();
             (
                 st.config.callsign.trim().to_ascii_uppercase(),
                 st.config.grid.trim().to_ascii_uppercase(),
-                st.config.pwr_dbm.min(60) as i8,
+                st.config.effective_ohfd_tx_power_dbm(),
+                st.config.ohfd_tx_backoff_db_clamped(),
             )
         };
         if callsign.is_empty() || callsign == "N0CALL" {
@@ -4338,12 +4339,53 @@ impl AppController {
             callsign: Some(base_call),
             ssid,
             grid: if grid.is_empty() { None } else { Some(grid) },
-            power_dbm: Some(pwr_dbm),
+            power_dbm: pwr_dbm,
             seq: None,
             schema,
             payload,
             offset_hz,
+            tx_backoff_db: Some(backoff_db),
         });
+    }
+
+    /// Immediately abort an active `OHFD` transmission without latching global TX Hold.
+    pub fn abort_ohfd_tx(&self) {
+        self.send_cmd_async(ControlCmd::OhfdAbort);
+    }
+
+    /// Update and optionally persist the OHFD-only TX audio drive backoff (`0..=30 dB`).
+    pub fn set_ohfd_tx_backoff_db(&self, backoff_db: f32, persist: bool) -> f32 {
+        let clamped = if backoff_db.is_finite() {
+            backoff_db.clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
+        } else {
+            ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.ohfd_tx_backoff_db = clamped;
+        }
+        if persist {
+            self.save_config();
+        }
+        (self.wake_ui)();
+        clamped
+    }
+
+    /// Update and persist how the `OHFD` payload `power_dbm` field is chosen (`Auto`, `Fixed(dbm)`, or `Omit`).
+    pub fn set_ohfd_tx_power_setting(
+        &self,
+        mode: crate::config::OhfdTxPowerMode,
+        fixed_dbm: Option<i8>,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.ohfd_tx_power_mode = mode;
+            if let Some(dbm) = fixed_dbm {
+                st.config.ohfd_tx_power_dbm = ohf_proto::quantize_ohfd_power_dbm(dbm.clamp(-30, 60));
+            }
+        }
+        self.save_config();
+        (self.wake_ui)();
     }
 
     /// Clear the in-memory OHFD heard list (does not delete the durable JSONL log).

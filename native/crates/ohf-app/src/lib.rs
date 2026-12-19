@@ -32,7 +32,8 @@ pub use coaching::{
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
 pub use config::{
-    ClientConfig, ColormapKind, DaemonMode, PttKind, DEFAULT_MAX_FAILED_WAVS, DEFAULT_RAPID_QSO_CQ,
+    ClientConfig, ColormapKind, DaemonMode, OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS,
+    DEFAULT_RAPID_QSO_CQ,
 };
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
@@ -438,6 +439,7 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -598,6 +600,7 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -974,6 +977,7 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -1262,6 +1266,30 @@ winlink_enabled = true
         let cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("OHFD_TX must be sent");
         assert_eq!(cmd["callsign"], serde_json::json!("NT7S"), "{cmd}");
         assert_eq!(cmd["ssid"], serde_json::json!(7), "{cmd}");
+        // Default config: pwr_dbm=40, ohfd_tx_backoff_db=10.0, mode=Auto -> power_dbm=30, backoff=10.0.
+        assert_eq!(cmd["power_dbm"], serde_json::json!(30), "{cmd}");
+        assert_eq!(cmd["tx_backoff_db"], serde_json::json!(10.0), "{cmd}");
+
+        // Fixed power override + custom backoff + OHFD_ABORT.
+        ctrl.set_ohfd_tx_backoff_db(15.0, false);
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_mode = OhfdTxPowerMode::Fixed;
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_dbm = 37;
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD60", None);
+        let cmd2 = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("second OHFD_TX");
+        assert_eq!(cmd2["power_dbm"], serde_json::json!(37), "{cmd2}");
+        assert_eq!(cmd2["tx_backoff_db"], serde_json::json!(15.0), "{cmd2}");
+
+        // Omit power mode omits power_dbm from JSON.
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_mode = OhfdTxPowerMode::Omit;
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        let cmd3 = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("third OHFD_TX");
+        assert!(cmd3.get("power_dbm").is_none(), "Omit mode must omit power_dbm: {cmd3}");
+
+        ctrl.abort_ohfd_tx();
+        let abort_cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").expect("OHFD_ABORT must be sent");
+        assert_eq!(abort_cmd["cmd"], serde_json::json!("OHFD_ABORT"));
     }
 
     #[test]
@@ -1524,6 +1552,7 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,

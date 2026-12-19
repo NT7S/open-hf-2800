@@ -1308,7 +1308,14 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         .unwrap_or(st.config.ohfd_center_hz);
     let rx_cnt = ls.map(|l| l.ohfd_rx_count).unwrap_or(0);
     let tx_cnt = ls.map(|l| l.ohfd_tx_count).unwrap_or(0);
+    let tx_active = ls.map(|l| l.ohfd_tx_active).unwrap_or(false);
     let scan_ms = ls.and_then(|l| l.ohfd_last_scan_ms).unwrap_or(0.0);
+    let backoff_db = st.config.ohfd_tx_backoff_db_clamped();
+    let est_w = ohf_proto::format_power_watts(st.config.estimated_ohfd_tx_watts());
+    let pwr_lbl = match st.config.effective_ohfd_tx_power_dbm() {
+        Some(p) => ohf_proto::format_ohfd_power_dbm(p),
+        None => "N/A".to_owned(),
+    };
     let tier = match app.ohfd_tier_idx % 3 {
         1 => "OHFD60",
         2 => "OHFD120",
@@ -1319,24 +1326,44 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(wf_rows_h + 3),
             Constraint::Min(5),
         ])
         .split(area);
 
     // 1. Controls & status bar
-    let ctrl_line = Line::from(vec![
+    let mut ctrl_spans = vec![
         Span::styled(
             if enabled { "RX: ON " } else { "RX: OFF" },
             Style::default()
                 .fg(if enabled { Color::Green } else { Color::DarkGray })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            "  Center: {center_hz:.0} Hz (±100)  Scroll: {:.0}s/row  TX Tier: {tier}  |  RX {rx_cnt}  TX {tx_cnt}  scan {scan_ms:.0}ms",
-            wf.effective_row_sec()
-        )),
+    ];
+    if tx_active {
+        ctrl_spans.push(Span::styled(
+            "  [TX ACTIVE]",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    ctrl_spans.push(Span::raw(format!(
+        "  Center: {center_hz:.0} Hz (±100)  Scroll: {:.0}s/row  Tier: {tier}  |  RX {rx_cnt}  TX {tx_cnt}  scan {scan_ms:.0}ms",
+        wf.effective_row_sec()
+    )));
+    let ctrl_line = Line::from(ctrl_spans);
+    let drive_line = Line::from(vec![
+        Span::styled(
+            format!("Drive: -{backoff_db:.0} dB (~{est_w})"),
+            Style::default().fg(if st.config.estimated_ohfd_tx_watts() >= 25.0 {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            }),
+        ),
+        Span::raw(format!("  |  Payload Pwr: {pwr_lbl}")),
     ]);
     let help_line = if let Some(err) = ls.and_then(|l| l.ohfd_last_error.as_deref()) {
         Line::from(Span::styled(
@@ -1345,11 +1372,11 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         ))
     } else {
         Line::from(Span::styled(
-            "[b]x2 TX Beacon  [t] Tier  [e] RX On/Off  [v] Scroll 1s/2s  [d] Dump IQ  [c] Clear  |  /ohfd tx [tier] [text]",
+            "[b]x2 TX  [x] Stop TX  [-/+] Drive  [t] Tier  [e] RX  [v] Scroll  [d] Dump  [c] Clear  |  /ohfd backoff|pwr|abort",
             Style::default().fg(Color::DarkGray),
         ))
     };
-    let ctrl_box = Paragraph::new(vec![ctrl_line, help_line]).block(
+    let ctrl_box = Paragraph::new(vec![ctrl_line, drive_line, help_line]).block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Deep-SNR Asynchronous Sub-Band (OHFD30/60/120) "),

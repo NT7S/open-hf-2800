@@ -5376,6 +5376,7 @@ impl EngineCore {
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,

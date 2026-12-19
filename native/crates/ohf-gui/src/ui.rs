@@ -3051,6 +3051,37 @@ impl OhfGuiApp {
                     ui.text_edit_singleline(&mut cfg.grid);
                     ui.end_row();
 
+                    ui.label("Rig Max / Nominal Power:")
+                        .on_hover_text("Nominal full-drive rig output power (used for beacons, QSL cards, and OHFD estimated output power).");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut cfg.pwr_dbm)
+                                .range(0..=60)
+                                .suffix(" dBm"),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "≈ {}",
+                                ohf_proto::format_power_watts(ohf_proto::dbm_to_watts(
+                                    cfg.pwr_dbm as f64
+                                ))
+                            ))
+                            .monospace(),
+                        );
+                        for &(label, dbm) in &[
+                            ("5W", 37u8),
+                            ("10W", 40),
+                            ("25W", 44),
+                            ("50W", 47),
+                            ("100W", 50),
+                        ] {
+                            if ui.selectable_label(cfg.pwr_dbm == dbm, label).clicked() {
+                                cfg.pwr_dbm = dbm;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Daemon Connection Mode:");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut cfg.daemon_mode, DaemonMode::ManagedLocal, "Managed Local (Auto-Start)");

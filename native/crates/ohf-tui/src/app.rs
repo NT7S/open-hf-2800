@@ -896,6 +896,28 @@ impl TuiApp {
                 }
                 true
             }
+            KeyCode::Char('x') => {
+                self.ctrl.abort_ohfd_tx();
+                self.set_notice("Requested OHFD TX abort...", false);
+                true
+            }
+            KeyCode::Char('-') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                let delta: f32 = if matches!(key.code, KeyCode::Char('-')) {
+                    1.0 // more backoff = lower drive
+                } else {
+                    -1.0 // less backoff = higher drive
+                };
+                let cur = self.ctrl.state.lock().unwrap().config.ohfd_tx_backoff_db_clamped();
+                let next = self.ctrl.set_ohfd_tx_backoff_db(cur + delta, true);
+                let est = ohf_proto::format_power_watts(
+                    self.ctrl.state.lock().unwrap().config.estimated_ohfd_tx_watts(),
+                );
+                self.set_notice(
+                    format!("OHFD TX drive set to -{next:.0} dB (est. ~{est})."),
+                    false,
+                );
+                true
+            }
             KeyCode::Char('d') => {
                 self.ctrl.dump_ohfd_capture();
                 self.set_notice("Requested rolling 800 Hz OHFD IQ capture dump...", false);
