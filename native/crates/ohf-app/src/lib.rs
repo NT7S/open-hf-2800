@@ -198,6 +198,12 @@ mod tests {
         igate_psk_forwarded: 0,
         igate_last_error: None,
         igate_aprs_passcode_set: None,
+        ml_telemetry_enabled: None,
+        ml_telemetry_include_audio: false,
+        ml_telemetry_uploaded: 0,
+        ml_telemetry_queued: 0,
+        ml_telemetry_last_upload_utc: None,
+        ml_telemetry_last_error: None,
         }
     }
 
@@ -587,6 +593,12 @@ winlink_enabled = true
             igate_psk_forwarded: 0,
             igate_last_error: None,
             igate_aprs_passcode_set: None,
+        ml_telemetry_enabled: None,
+        ml_telemetry_include_audio: false,
+        ml_telemetry_uploaded: 0,
+        ml_telemetry_queued: 0,
+        ml_telemetry_last_upload_utc: None,
+        ml_telemetry_last_error: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -1009,6 +1021,12 @@ winlink_enabled = true
             igate_psk_forwarded: 0,
             igate_last_error: None,
             igate_aprs_passcode_set: None,
+        ml_telemetry_enabled: None,
+        ml_telemetry_include_audio: false,
+        ml_telemetry_uploaded: 0,
+        ml_telemetry_queued: 0,
+        ml_telemetry_last_upload_utc: None,
+        ml_telemetry_last_error: None,
         };
         st.link_status = Some(ls);
 
@@ -1650,6 +1668,12 @@ winlink_enabled = true
             igate_psk_forwarded: 0,
             igate_last_error: None,
             igate_aprs_passcode_set: None,
+        ml_telemetry_enabled: None,
+        ml_telemetry_include_audio: false,
+        ml_telemetry_uploaded: 0,
+        ml_telemetry_queued: 0,
+        ml_telemetry_last_upload_utc: None,
+        ml_telemetry_last_error: None,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {

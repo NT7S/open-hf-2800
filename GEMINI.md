@@ -1024,6 +1024,55 @@ Rust-only, because the Python reference has no OHFD receiver. It is commented in
 5. **The verifier reads preamble and filler LFSR parameters from the tables** instead of
    hard-coding them.
 
+## PR #102 (v0.6.1 opt-in ML telemetry collector & Cloudflare Worker/R2 ingest): Grok review & fixes (2026-12-20)
+
+Grok reviewed `feat/v0.6.1-ml-telemetry` at `153998e` (filed in PR #103) and all 10 findings were
+addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
+
+1. **Python `ohf-daemon` accepts all supervisor `--ml-telemetry*` flags.** `modem/open_hf_l2/cli.py`
+   now accepts and ignores `--ml-telemetry`, `--no-ml-telemetry`, `--ml-telemetry-audio`,
+   `--no-ml-telemetry-audio`, and `--ml-telemetry-url` (with a stderr note if `--ml-telemetry` was
+   requested). Tests: `test_python_daemon_accepts_supervisor_ml_telemetry_flags`
+   (`test_gui_telemetry_and_cat.py`) and `build_daemon_args_ml_telemetry_tokens_match_python_parser`
+   (`ohf-app/src/supervisor.rs`).
+2. **Default ingest endpoint deployed and verified live.** `DEFAULT_ML_TELEMETRY_URL` now points to
+   `https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry` (`GET /health` verified `HTTP/2 200`
+   on 2026-12-20).
+3. **Plain audio waveform privacy notice.** GUI Setup, TUI Setup, `/mltelem audio on`, operator
+   docs, and `tools/telemetry-ingest/README.md` state plainly that optional raw RX audio clips are
+   not anonymized like JSONL and can identify stations (OHF headers, voice, CW, or other modes).
+4. **Audio opt-in no longer silently enables `--save-failed-wavs`.** `effective_save_failed_wavs`
+   in `ohf-modemd/src/main.rs` respects `cli.save_failed_wavs && !cli.no_save_failed_wavs` while
+   still defaulting `log_dir` to `./ohf_logs` when `--ml-telemetry` is on. Test:
+   `ml_telemetry_audio_does_not_silently_enable_save_failed_wavs`.
+5. **Single strict URL validation across GUI Save, supervisor, and daemon.** Both
+   `ohf_app::config::is_valid_ml_telemetry_url` and `ml_telemetry::validate_endpoint_url` reject
+   empty hosts (`https://`), userinfo (`@`), bad ports, and lookalike loopback domains; GUI
+   `setup_valid` blocks Save/Start on invalid URLs; supervisor drops invalid custom URLs. Tests in
+   `config.rs`, `supervisor.rs`, and `ml_telemetry.rs`.
+6. **Hardened Worker ZIP Central Directory validation + CI test step.** `tools/telemetry-ingest/src/index.js`
+   parses EOCD + Central Directory entries to require `manifest.json` + `telemetry.jsonl`, allowlist
+   `audio/<safe>.wav`, block path traversal / zip bombs (8 MiB JSONL / 16 MiB audio uncompressed
+   caps), and enforce `X-OHF-Has-Audio` consistency. Added `node --test tools/telemetry-ingest/test/worker.test.mjs`
+   to `.github/workflows/ci.yml`.
+7. **Real loopback HTTP tests for `CurlHttpPostTransport`.** `curl_transport_posts_retries_and_cancels_promptly_on_stop`
+   verifies real `curl` POST (`202`), retryable non-2xx (`500`), and prompt cancellation on `stop()`
+   against a stalled server (`< 3 s`).
+8. **Operator docs updated.** `README.md`, `WINDOWS.md`, `docs/16-gui-operator-guide.md`, and
+   `packaging/linux/modemd.env.example` document `--ml-telemetry`, `--ml-telemetry-audio`, Preview
+   Bundle, and headless `EXTRA_ARGS`.
+9. **Explicit key allowlist in `scrub_busy_map`.** Replaced numeric/bool pass-through with explicit
+   key lists for top-level BUSY fields, `branch_margins_db`, `inputs`/`assert_inputs`/`release_inputs`,
+   and `period`. Test: `scrub_busy_snapshot_accepts_live_detector_and_drops_unknown_keys` using a
+   live `ohf_rig::ChannelBusyDetector` fixture.
+10. **`ml_install_id.txt` written with `0600` permissions on Unix** (matching `ml_callsign_salt.txt`).
+    Test: `install_id_and_salt_files_use_0600_mode_on_unix`.
+
+**Deliberate Rust/Python difference (documented):** opt-in ML training telemetry (`ml_telemetry.rs`),
+`acm_step`, session-log `spot_rx`, and `cw_notched_bins` are implemented in native `ohf-modemd` only.
+The Python reference daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*` flags
+so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

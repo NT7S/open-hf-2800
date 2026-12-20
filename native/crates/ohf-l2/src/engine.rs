@@ -5393,6 +5393,12 @@ impl EngineCore {
             igate_psk_forwarded: 0,
             igate_last_error: None,
             igate_aprs_passcode_set: None,
+            ml_telemetry_enabled: None,
+            ml_telemetry_include_audio: false,
+            ml_telemetry_uploaded: 0,
+            ml_telemetry_queued: 0,
+            ml_telemetry_last_upload_utc: None,
+            ml_telemetry_last_error: None,
         }
     }
 
@@ -5974,7 +5980,7 @@ impl EngineCore {
         }
         let lbl = label.to_ascii_uppercase();
         let tx_kind = lbl.to_ascii_lowercase();
-        let (is_reply, local_call) = {
+        let (is_reply, local_call, narrow_only_tx, peer_dst) = {
             let st = self.state.lock().unwrap();
             let rep = force_interrogation_reply
                 || match lbl.as_str() {
@@ -5990,7 +5996,23 @@ impl EngineCore {
                     }
                     _ => false,
                 };
-            (rep, st.local_addr.format_call())
+            let dst = if matches!(
+                lbl.as_str(),
+                "DATA"
+                    | "DATA_BURST"
+                    | "SACK"
+                    | "CONNECT"
+                    | "CONN_ACK"
+                    | "DISCONNECT"
+                    | "STREAM_RESUME"
+                    | "QSY_REQ"
+                    | "QSY_ACK"
+            ) {
+                st.peer_addr.as_ref().map(|p| p.format_call())
+            } else {
+                None
+            };
+            (rep, st.local_addr.format_call(), st.narrow_only, dst)
         };
         let eff_stream_id = stream_id.or_else(|| {
             if wire_bytes.len() >= 4 && matches!(lbl.as_str(), "DATA" | "DATA_BURST" | "DGRAM") {
@@ -6067,6 +6089,14 @@ impl EngineCore {
             m.insert("carrier_hz".to_owned(), json!(round1(carrier_hz)));
             m.insert("wire_bytes".to_owned(), json!(wire_bytes.len()));
             m.insert("dur_sec".to_owned(), json!(round3(tx_res.duration_sec)));
+            m.insert("tx_gain".to_owned(), json!(round3(self.backend.get_tx_gain())));
+            m.insert("narrow_only".to_owned(), json!(narrow_only_tx));
+            if let Some(ref dst) = peer_dst {
+                m.insert("dst".to_owned(), json!(dst));
+            }
+            if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+            }
             logger.log_event("tx", m);
         }
 
@@ -6256,6 +6286,11 @@ impl EngineCore {
             m.insert("pwr_dbm".to_owned(), json!(bcn.pwr_dbm));
             m.insert("caps".to_owned(), json!(bcn.caps));
             m.insert("dur_sec".to_owned(), json!(round3(tx_res.duration_sec)));
+            m.insert("tx_gain".to_owned(), json!(round3(self.backend.get_tx_gain())));
+            m.insert("narrow_only".to_owned(), json!(bcn.narrow_mode));
+            if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+            }
             logger.log_event("tx", m);
         }
         self.emit_ptt(true);
@@ -6558,7 +6593,7 @@ impl EngineCore {
         let gear_id = rx.header.as_ref().map_or(GearId::G0, |h| h.gear_id);
         let cs_key = src_call.trim().to_ascii_uppercase();
 
-        let local_call = {
+        let (local_call, rec_wide, rec_narrow) = {
             let mut st = self.state.lock().unwrap();
             let rec_wide = if !st.narrow_only {
                 st.acm.recommend_gear_for_channel(
@@ -6619,7 +6654,7 @@ impl EngineCore {
                     break;
                 }
             }
-            st.local_addr.format_call()
+            (st.local_addr.format_call(), rec_wide, rec_narrow)
         };
 
         let spot = json!({
@@ -6630,6 +6665,8 @@ impl EngineCore {
             "ftype": ftype_name,
             "stream_id": stream_id,
             "gear": gear_id.as_str(),
+            "rec_wide_gear": rec_wide.as_str(),
+            "rec_narrow_gear": rec_narrow.as_str(),
             "mode": if heard_narrow { "OHF500" } else { "OHF2800" },
             "rf_freq_hz": rf_freq_hz.map(round1),
             "dial_freq_hz": dial_hz.map(round1),
@@ -6649,6 +6686,13 @@ impl EngineCore {
             (cbs.on_spot_rx.clone(), cbs.on_burst_telemetry.clone())
         };
         if emit_spot {
+            if let Some(logger) = &self.logger {
+                if let Some(obj) = spot.as_object() {
+                    let mut m = obj.clone();
+                    m.remove("ts_utc");
+                    logger.log_event("spot_rx", m);
+                }
+            }
             if let Some(f) = spot_cb {
                 f(spot.clone());
             }
@@ -7600,6 +7644,7 @@ impl EngineCore {
                             st.last_disconnect_reason = "timeout".to_owned();
                             watchdog_drop = Some((peer_s, cycles, last_g, old_p));
                         } else {
+                            let prev_gear = st.acm.current_gear().gear_id;
                             let final_cycle =
                                 st.consecutive_link_timeouts >= st.max_link_timeouts.saturating_sub(1);
                             let new_gear = if final_cycle {
@@ -7608,6 +7653,23 @@ impl EngineCore {
                             } else {
                                 st.acm.update_from_feedback(None, None, None, false, 0)
                             };
+                            let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                            log_acm_step_locked(
+                                self.logger.as_deref(),
+                                &st.acm,
+                                if final_cycle { "timeout_reset" } else { "timeout" },
+                                prev_gear,
+                                new_gear,
+                                None,
+                                Some(inf_snapshot.gear_id),
+                                peer_cs.as_deref(),
+                                false,
+                                0,
+                                None,
+                                None,
+                                Some(inf_snapshot.seq),
+                                dial_eot,
+                            );
                             if is_data_like {
                                 if !st.rechunk_in_flight_for_current_gear_locked() {
                                     let new_seq = st.alloc_seq();
@@ -7843,8 +7905,12 @@ impl EngineCore {
                     m.insert("z".to_owned(), json!(round1(z)));
                     m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
                     m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                    m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
                     m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
                     m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+                    if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                    }
                     m.insert("saved_wav".to_owned(), json!(wav_p));
                     logger.log_event("rx", m);
                 }
@@ -7927,6 +7993,9 @@ impl EngineCore {
                     insert_rx_channel_fields(&mut m, &rx);
                     m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
                     m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
+                    if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                    }
                     logger.log_event("rx", m);
                 }
                 let cb = self.callbacks.lock().unwrap().on_beacon_rx.clone();
@@ -8026,12 +8095,23 @@ impl EngineCore {
                                 m.insert("dst".to_owned(), json!(p_hdr.dst.format_call()));
                                 m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
                                 m.insert("seq".to_owned(), json!(p_hdr.seq));
+                                m.insert("rv".to_owned(), json!(rx.rv));
                                 m.insert("salvaged".to_owned(), json!(p_valid.len()));
                                 m.insert("sub_count".to_owned(), json!(p_sc));
                                 m.insert("ack_bitmap".to_owned(), json!(p_bm));
                                 m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
                                 m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                                m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
+                                m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
                                 insert_rx_channel_fields(&mut m, &rx);
+                                m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+                                m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
+                                m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
+                                m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
+                                m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+                                if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                                    m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                                }
                                 logger.log_event("rx", m);
                             }
                             self.send_sack(
@@ -8107,7 +8187,9 @@ impl EngineCore {
                 m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
                 m.insert("seq".to_owned(), json!(hdr.seq_num));
                 m.insert("rv".to_owned(), json!(rx.rv));
+                m.insert("harq_rvs".to_owned(), json!(rx.harq_rv_count));
                 m.insert("next_rv".to_owned(), json!(rx.next_rv_needed));
+                m.insert("payload_bytes".to_owned(), json!(hdr.payload_len));
                 m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
                 m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
                 m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
@@ -8115,10 +8197,14 @@ impl EngineCore {
                 insert_rx_channel_fields(&mut m, &rx);
                 m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
                 m.insert("sro_ppm".to_owned(), json!(round1(rx.sro_ppm)));
+                m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
                 m.insert("hum_hz".to_owned(), json!(round2(rx.hum_freq_hz)));
                 m.insert("hum_gain_db".to_owned(), json!(round2(rx.hum_gain_db)));
                 m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
                 m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+                if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                    m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                }
                 m.insert("saved_wav".to_owned(), json!(wav_p));
                 logger.log_event("rx", m);
             }
@@ -8206,6 +8292,9 @@ impl EngineCore {
             m.insert("hum_gain_db".to_owned(), json!(round2(rx.hum_gain_db)));
             m.insert("rx_peak".to_owned(), json!(round4(rx_peak)));
             m.insert("rx_rms".to_owned(), json!(round4(rx_rms)));
+            if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+            }
             logger.log_event("rx", m);
         }
 
@@ -10177,8 +10266,27 @@ impl EngineCore {
                     let (reply_gear, rec_gear) =
                         st.reply_and_rec_gear_locked(rx, st.narrow_only, st.control_gear);
                     let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
-                    st.acm
+                    let prev_gear = st.acm.current_gear().gear_id;
+                    let next_gear = st
+                        .acm
                         .update_from_feedback(None, None, Some(rec_gear), true, 0);
+                    let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                    log_acm_step_locked(
+                        self.logger.as_deref(),
+                        &st.acm,
+                        "connect",
+                        prev_gear,
+                        next_gear,
+                        Some(rec_gear),
+                        None,
+                        peer_cs.as_deref(),
+                        true,
+                        0,
+                        Some(rx.est_snr_db),
+                        Some(rx.evm_db),
+                        Some(frame.seq),
+                        self.backend.cached_dial_freq_hz(),
+                    );
 
                     let comp_vals: Vec<CborValue> = supported_comp_names()
                         .into_iter()
@@ -10332,10 +10440,28 @@ impl EngineCore {
                     .meta_get("rec_gear")
                     .and_then(cbor_as_str)
                     .and_then(GearId::from_str_id);
-                st.acm.update_from_feedback(snr, evm, rec, true, 0);
+                let prev_gear = st.acm.current_gear().gear_id;
+                let mut next_gear = st.acm.update_from_feedback(snr, evm, rec, true, 0);
                 if let Some(r) = rec {
-                    st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                    next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
                 }
+                let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                log_acm_step_locked(
+                    self.logger.as_deref(),
+                    &st.acm,
+                    "conn_ack",
+                    prev_gear,
+                    next_gear,
+                    rec,
+                    None,
+                    peer_cs.as_deref(),
+                    true,
+                    0,
+                    snr,
+                    evm,
+                    Some(frame.seq),
+                    self.backend.cached_dial_freq_hz(),
+                );
                 emit_s = true;
             }
         }
@@ -10695,8 +10821,27 @@ impl EngineCore {
                     }
                     st.in_flight = None;
                     tx_check_gear = Some(inf.gear_id);
-                    st.acm
+                    let prev_gear = st.acm.current_gear().gear_id;
+                    let next_gear = st
+                        .acm
                         .update_from_feedback(acm_snr, acm_evm, rec_gear, true, rv_used);
+                    let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                    log_acm_step_locked(
+                        self.logger.as_deref(),
+                        &st.acm,
+                        "sack_ack",
+                        prev_gear,
+                        next_gear,
+                        rec_gear,
+                        Some(inf.gear_id),
+                        peer_cs.as_deref(),
+                        true,
+                        rv_used,
+                        acm_snr,
+                        acm_evm,
+                        Some(inf.seq),
+                        self.backend.cached_dial_freq_hz(),
+                    );
                 } else if inf.frame.ftype == FrameType::DataBurst
                     && sub_count == inf.subframes.len()
                     && ack_bitmap != 0
@@ -10724,9 +10869,31 @@ impl EngineCore {
                     partial_trace = Some(format!(
                         "[L2] Partial SACK seq={ack_seq}: {acked_n}/{sub_count} subframes ACKed, retrying {n_miss} selectively"
                     ));
-                    st.acm
+                    let prev_gear = st.acm.current_gear().gear_id;
+                    let next_gear = st
+                        .acm
                         .update_from_feedback(acm_snr, acm_evm, rec_gear, true, 1);
+                    let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                    log_acm_step_locked(
+                        self.logger.as_deref(),
+                        &st.acm,
+                        "sack_partial",
+                        prev_gear,
+                        next_gear,
+                        rec_gear,
+                        Some(inf.gear_id),
+                        peer_cs.as_deref(),
+                        true,
+                        1,
+                        acm_snr,
+                        acm_evm,
+                        Some(inf.seq),
+                        self.backend.cached_dial_freq_hz(),
+                    );
                 } else if let Some(inf_mut) = st.in_flight.as_mut() {
+                    let prev_rv = inf_mut.rv;
+                    let inf_seq = inf_mut.seq;
+                    let inf_gear = inf_mut.gear_id;
                     inf_mut.rv = next_rv;
                     inf_mut.peer_has_rv0 = inf_mut.rv >= 1;
                     inf_mut.had_harq_nack = true;
@@ -10734,10 +10901,30 @@ impl EngineCore {
                     // Intermediate HARQ NACK: update SNR/EVM EWMA and hold gear (rv_used=1) so the
                     // final ACK/failure applies the single intended downshift rather than downshifting
                     // repeatedly on every RV step of the same frame.
-                    if acm_snr.is_some() {
+                    let prev_gear = st.acm.current_gear().gear_id;
+                    let next_gear = if acm_snr.is_some() {
                         st.acm
-                            .update_from_feedback(acm_snr, acm_evm, None, true, 1);
-                    }
+                            .update_from_feedback(acm_snr, acm_evm, None, true, 1)
+                    } else {
+                        prev_gear
+                    };
+                    let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                    log_acm_step_locked(
+                        self.logger.as_deref(),
+                        &st.acm,
+                        "sack_nack",
+                        prev_gear,
+                        next_gear,
+                        rec_gear,
+                        Some(inf_gear),
+                        peer_cs.as_deref(),
+                        false,
+                        prev_rv,
+                        acm_snr,
+                        acm_evm,
+                        Some(inf_seq),
+                        self.backend.cached_dial_freq_hz(),
+                    );
                 }
             } else if ack_seq >= 0 {
                 let seq_u16 = ack_seq as u16;
@@ -10777,12 +10964,31 @@ impl EngineCore {
                     if sack_gear.is_some() && fb_snr.is_some() {
                         st.outbound_report_at = Some(self.clock.now());
                     }
-                    st.acm.update_from_feedback(
+                    let prev_gear = st.acm.current_gear().gear_id;
+                    let rv_u = if ok { 0 } else { 3 };
+                    let next_gear = st.acm.update_from_feedback(
                         fb_snr,
                         fb_evm,
                         rec_gear,
                         ok,
-                        if ok { 0 } else { 3 },
+                        rv_u,
+                    );
+                    let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                    log_acm_step_locked(
+                        self.logger.as_deref(),
+                        &st.acm,
+                        "sack_reverse",
+                        prev_gear,
+                        next_gear,
+                        rec_gear,
+                        sack_gear,
+                        peer_cs.as_deref(),
+                        ok,
+                        rv_u,
+                        fb_snr,
+                        fb_evm,
+                        Some(seq_u16),
+                        self.backend.cached_dial_freq_hz(),
                     );
                     // Asymmetric HF path (#39): if the peer NACKed our last SACK (e.g., we sent a
                     // G2 fast SACK over a QRP reverse path), immediately re-send that SACK at our
@@ -11049,9 +11255,75 @@ fn insert_rx_channel_fields(m: &mut JsonMap<String, JsonValue>, rx: &HarqRxResul
     }
     m.insert("doppler_hz".to_owned(), json!(round2(rx.est_doppler_hz)));
     m.insert("blanked_frac".to_owned(), json!(round4(rx.blanked_fraction)));
+    m.insert("cw_notched_bins".to_owned(), json!(rx.cw_notched_bins));
+    m.insert("cw_notched".to_owned(), json!(rx.cw_notched_bins > 0));
     if rx.est_noise_var.is_finite() && rx.est_noise_var > 0.0 {
         m.insert("noise_var".to_owned(), json!(rx.est_noise_var));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_acm_step_locked(
+    logger: Option<&FieldTrialLogger>,
+    acm: &AcmController,
+    trigger: &str,
+    prev_gear: GearId,
+    next_gear: GearId,
+    peer_rec_gear: Option<GearId>,
+    tx_gear: Option<GearId>,
+    peer: Option<&str>,
+    acked: bool,
+    rv_used: u8,
+    rx_snr_db: Option<f64>,
+    rx_evm_db: Option<f64>,
+    seq: Option<u16>,
+    dial_freq_hz: Option<f64>,
+) {
+    let Some(l) = logger else {
+        return;
+    };
+    let ladder = acm.ladder();
+    let min_gear = ladder[acm.min_idx].gear_id;
+    let max_gear = ladder[acm.max_idx].gear_id;
+    let mut m = JsonMap::new();
+    m.insert("trigger".to_owned(), json!(trigger));
+    m.insert("prev_gear".to_owned(), json!(prev_gear.as_str()));
+    m.insert("next_gear".to_owned(), json!(next_gear.as_str()));
+    if let Some(r) = peer_rec_gear {
+        m.insert("peer_rec_gear".to_owned(), json!(r.as_str()));
+    }
+    if let Some(tg) = tx_gear {
+        m.insert("tx_gear".to_owned(), json!(tg.as_str()));
+    }
+    m.insert("min_gear".to_owned(), json!(min_gear.as_str()));
+    m.insert("max_gear".to_owned(), json!(max_gear.as_str()));
+    if let Some(p) = peer.filter(|s| !s.is_empty()) {
+        m.insert("peer".to_owned(), json!(p));
+    }
+    m.insert("acked".to_owned(), json!(acked));
+    m.insert("rv_used".to_owned(), json!(rv_used));
+    if let Some(s) = rx_snr_db.filter(|v| v.is_finite()) {
+        m.insert("rx_snr_db".to_owned(), json!(round2(s)));
+    }
+    if let Some(e) = rx_evm_db.filter(|v| v.is_finite()) {
+        m.insert("rx_evm_db".to_owned(), json!(round2(e)));
+    }
+    if let Some(s) = acm.snr_ewma_db.filter(|v| v.is_finite()) {
+        m.insert("snr_ewma_db".to_owned(), json!(round2(s)));
+    }
+    if let Some(e) = acm.evm_ewma_db.filter(|v| v.is_finite()) {
+        m.insert("evm_ewma_db".to_owned(), json!(round2(e)));
+    }
+    m.insert("consecutive_rv0".to_owned(), json!(acm.consecutive_rv0_acks));
+    m.insert("consecutive_fail".to_owned(), json!(acm.consecutive_failures));
+    m.insert("narrow_only".to_owned(), json!(acm.narrow_only));
+    if let Some(q) = seq {
+        m.insert("seq".to_owned(), json!(q));
+    }
+    if let Some(d) = dial_freq_hz.filter(|&f| f > 0.0) {
+        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+    }
+    l.log_event("acm_step", m);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11269,6 +11541,7 @@ mod tests {
             ch_h_profile_db: vec![-1.2, 0.1, 0.0, 2.7],
             est_noise_var: 0.01,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,
@@ -11793,6 +12066,7 @@ mod tests {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.0,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,
@@ -12037,6 +12311,7 @@ mod tests {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.0,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,
@@ -12338,6 +12613,7 @@ mod tests {
                 ch_h_profile_db: Vec::new(),
                 est_noise_var: 0.01,
                 blanked_fraction: 0.0,
+                cw_notched_bins: 0,
                 carrier_hz: 1500.0,
                 sync: None,
                 tracking: None,
@@ -12987,6 +13263,7 @@ mod tests {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.001,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,

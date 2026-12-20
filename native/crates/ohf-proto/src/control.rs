@@ -331,6 +331,10 @@ pub enum ControlCmd {
     OhfdAbort,
     /// Dump the latest rolling 800 Hz `OHFD` IQ window to `<log_dir>/ohfd_debug/` for diagnostics.
     OhfdDumpCapture,
+    /// Build a scrubbed ML training telemetry bundle preview (does not upload).
+    MlTelemetryPreview,
+    /// Flush and upload any pending ML training telemetry bundle immediately.
+    MlTelemetryUploadNow,
     Shutdown,
 }
 
@@ -746,6 +750,24 @@ pub struct LinkStatus {
     /// use this rather than their own environment, which may not be the daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub igate_aprs_passcode_set: Option<bool>,
+    /// Whether opt-in anonymized ML training telemetry upload is enabled (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_telemetry_enabled: Option<bool>,
+    /// Whether optional short RX audio clips (failed bursts & BUSY events) are included in ML telemetry bundles.
+    #[serde(default)]
+    pub ml_telemetry_include_audio: bool,
+    /// Total ML training telemetry bundles successfully uploaded since daemon startup.
+    #[serde(default)]
+    pub ml_telemetry_uploaded: u64,
+    /// Number of ML training telemetry bundles currently spooled locally waiting for upload/retry.
+    #[serde(default)]
+    pub ml_telemetry_queued: usize,
+    /// UTC timestamp of the most recent successful ML training telemetry upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_telemetry_last_upload_utc: Option<String>,
+    /// Most recent ML training telemetry upload error, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_telemetry_last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -64,6 +64,9 @@ jobs:
       - name: Run clean-room Open Specification verifier (OHF-001..004)
         run: python spec/verify_cleanroom.py
 
+      - name: Run Cloudflare Worker ML telemetry ingest tests
+        run: node --test tools/telemetry-ingest/test/worker.test.mjs
+
       - name: Run Phase 3 L2 & Winlink integration tests
         run: python modem/tests/test_phase3.py
 

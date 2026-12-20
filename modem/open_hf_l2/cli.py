@@ -434,6 +434,16 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--pskreporter-ohfd", dest="pskreporter_ohfd", action="store_true", default=False,
                    help=argparse.SUPPRESS)
     p.add_argument("--no-pskreporter-ohfd", dest="pskreporter_ohfd", action="store_false")
+    # Opt-in ML training telemetry collector (plus acm_step, session-log spot_rx, and cw_notched_bins)
+    # is implemented in native `ohf-modemd` only. ohf-gui/ohf-tui always emit --ml-telemetry /
+    # --no-ml-telemetry, so accept (and ignore) these flags here or the Python daemon exits at startup.
+    p.add_argument("--ml-telemetry", dest="ml_telemetry", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-ml-telemetry", dest="ml_telemetry", action="store_false")
+    p.add_argument("--ml-telemetry-audio", dest="ml_telemetry_audio", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-ml-telemetry-audio", dest="ml_telemetry_audio", action="store_false")
+    p.add_argument("--ml-telemetry-url", default="", help=argparse.SUPPRESS)
     return p
 
 
@@ -474,6 +484,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         print(
             "[ohf-daemon] WARNING: PSKReporter spotting is only implemented in ohf-modemd; "
             "the Python reference daemon ignores --pskreporter.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if args.ml_telemetry:
+        print(
+            "[ohf-daemon] NOTE: Opt-in ML training telemetry is only implemented in ohf-modemd; "
+            "--ml-telemetry ignored.",
             file=sys.stderr,
             flush=True,
         )

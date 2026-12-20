@@ -91,6 +91,8 @@ pub struct HarqRxResult {
     pub ch_h_profile_db: Vec<f32>,
     pub est_noise_var: f64,
     pub blanked_fraction: f64,
+    /// Number of narrowband CW QRM FFT bins notched on the winning demodulation stream (`0` if un-notched).
+    pub cw_notched_bins: usize,
     pub carrier_hz: f64,
     pub sync: Option<SyncAcquisition>,
     pub tracking: Option<TrackingEstimate>,
@@ -124,6 +126,7 @@ impl HarqRxResult {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.0,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz,
             sync: Some(sync),
             tracking: None,
@@ -164,6 +167,7 @@ impl HarqRxResult {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.0,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz,
             sync: Some(sync),
             tracking: Some(tracking),
@@ -628,7 +632,7 @@ impl HarqPhyModem {
             geom.n_uw + geom.hdr_blocks * n_block,
             geom.sps,
         );
-        let (hdr_rx_syms, _) = suppress_narrowband_qrm(&hdr_rx_syms_raw, narrow);
+        let (hdr_rx_syms, hdr_notches) = suppress_narrowband_qrm(&hdr_rx_syms_raw, narrow);
         let (hdr_opt, est_snr_hdr, evm_hdr) = self.decode_header_with_combining(
             &hdr_rx_syms,
             geom.hdr_blocks,
@@ -700,6 +704,7 @@ impl HarqPhyModem {
                 ch_h_profile_db: h_prof,
                 est_noise_var: cir_hdr.est_noise_var,
                 blanked_fraction: hdr_blanked_frac,
+                cw_notched_bins: hdr_notches,
                 carrier_hz,
                 sync: Some(sync),
                 tracking: Some(trk_hdr),
@@ -865,7 +870,7 @@ impl HarqPhyModem {
 
         // Fast path: fresh self-decodable RV0 or RV3 tries 3-pass Turbo TV-MMSE/FDE first
         if (rv == 0 || rv == 3) && !has_existing {
-            for prep in &preps {
+            for (prep_idx, prep) in preps.iter().enumerate() {
                 let fast = equalize_and_decode_blocks(
                     &prep.all_rx_syms[pay_start..],
                     n_pay_blocks,
@@ -908,6 +913,7 @@ impl HarqPhyModem {
                         ch_h_profile_db: fast.ch_h_profile_db,
                         est_noise_var: fast.est_noise_var,
                         blanked_fraction: burst_blanked_frac,
+                        cw_notched_bins: if prep_idx == 0 { n_notches } else { 0 },
                         carrier_hz,
                         sync: Some(sync),
                         tracking: Some(trk_full),
@@ -1013,6 +1019,7 @@ impl HarqPhyModem {
             ch_h_profile_db: eq.ch_h_profile_db,
             est_noise_var: eq.est_noise_var,
             blanked_fraction: burst_blanked_frac,
+            cw_notched_bins: if prep_idx == 0 { n_notches } else { 0 },
             carrier_hz,
             sync: Some(sync),
             tracking: Some(trk_full),

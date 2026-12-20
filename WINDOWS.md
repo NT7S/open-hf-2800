@@ -171,6 +171,8 @@ See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the f
 ohf-modemd --callsign N0CALL --audio-in "DAX Audio RX 1" --audio-out "DAX Audio TX" --ptt vox --tnc-ctrl-port 8300 --tnc-data-port 8301 --kiss-port 8100
 ```
 
+- **Optional ML Training Telemetry (OFF by default):** Add `--ml-telemetry` (and optionally `--ml-telemetry-audio` for short 12 kHz mono RX clips) on `ohf-modemd`, or toggle it in **Setup & Calibration** (`ohf-gui`) / `/mltelem` (`ohf-tui`) and inspect a local `ml_telemetry_preview.zip` with **Preview Bundle** before opting in. Note that JSONL callsigns are salted-hashed and grids truncated to 4 chars, while optional raw RX audio clips can still identify stations on the band.
+
 ---
 
 ## 5. On-Air Licensing & Regulatory Note

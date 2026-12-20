@@ -2993,6 +2993,8 @@ impl OhfGuiApp {
         egui::ScrollArea::vertical().id_salt("setup_scroll").show(ui, |ui| {
             let mut refresh_clicked = false;
             let mut open_deep_snr_clicked = false;
+            let mut ml_telem_preview_clicked = false;
+            let mut ml_telem_upload_clicked = false;
             let mut st = self.ctrl.state.lock().unwrap();
             let ohfd_status_snap = st.link_status.as_ref().map(|ls| {
                 (
@@ -3009,6 +3011,16 @@ impl OhfGuiApp {
                     ls.igate_sondehub_sent,
                     ls.igate_psk_forwarded,
                     ls.igate_last_error.clone(),
+                )
+            });
+            let ml_telem_status_snap = st.link_status.as_ref().map(|ls| {
+                (
+                    ls.ml_telemetry_enabled.unwrap_or(false),
+                    ls.ml_telemetry_include_audio,
+                    ls.ml_telemetry_uploaded,
+                    ls.ml_telemetry_queued,
+                    ls.ml_telemetry_last_upload_utc.clone(),
+                    ls.ml_telemetry_last_error.clone(),
                 )
             });
             let aprs_pass_status = ohf_app::config::aprs_passcode_status(
@@ -3443,6 +3455,113 @@ impl OhfGuiApp {
                             if let Some(err) = last_err {
                                 ui.label(
                                     RichText::new(format!("iGate: {err}"))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(245, 180, 100)),
+                                );
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("ML Training Data (opt-in):");
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut cfg.ml_telemetry_enabled,
+                                "Upload anonymized link, ACM, BUSY & propagation telemetry",
+                            )
+                            .on_hover_text(
+                                "Automatically bundle and upload scrubbed PHY/L2/ACM/BUSY/propagation JSONL telemetry when idle/after QSOs to help train future ML models (Save & Restart to apply).",
+                            );
+                        });
+                        ui.add_enabled_ui(cfg.ml_telemetry_enabled, |ui| {
+                            ui.checkbox(
+                                &mut cfg.ml_telemetry_include_audio,
+                                "Also include short RX audio clips (raw audio can identify stations, <= 2.5 MB)",
+                            )
+                            .on_hover_text(
+                                "Captures short 3 s 12 kHz mono clips on BUSY transitions and clear background noise (plus failed-burst WAVs when 'Save failed-burst WAVs' is also enabled). Unlike JSONL, raw RX audio waveforms are NOT anonymized and can contain decodable OHF headers, voice, CW, or other digital modes.",
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "JSONL privacy: strict allowlist — callsigns salted-hashed, grids truncated to 4 chars; never uploads chat, files, filenames, passcodes, or local paths. Optional audio clips carry raw band audio.",
+                            )
+                            .size(10.0)
+                            .color(Color32::from_rgb(145, 165, 185)),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Endpoint:");
+                            let url_resp = ui.add(
+                                egui::TextEdit::singleline(&mut cfg.ml_telemetry_url)
+                                    .desired_width(270.0)
+                                    .hint_text(ohf_app::config::DEFAULT_ML_TELEMETRY_URL),
+                            );
+                            if url_resp.changed() {
+                                cfg.ml_telemetry_url
+                                    .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                            }
+                            if ui
+                                .small_button("Preview Bundle")
+                                .on_hover_text("Build a local scrubbed ml_telemetry_preview.zip without uploading")
+                                .clicked()
+                            {
+                                ml_telem_preview_clicked = true;
+                            }
+                            let live_ml_enabled = ml_telem_status_snap
+                                .as_ref()
+                                .is_some_and(|s| s.0);
+                            if ui
+                                .add_enabled(
+                                    live_ml_enabled,
+                                    egui::Button::new("Upload Now").small(),
+                                )
+                                .on_hover_text(if live_ml_enabled {
+                                    "Flush and upload any pending ML telemetry bundle immediately"
+                                } else {
+                                    "Enable ML training telemetry and Save & Restart before uploading"
+                                })
+                                .clicked()
+                            {
+                                ml_telem_upload_clicked = true;
+                            }
+                        });
+                        if !cfg.ml_telemetry_url.trim().is_empty()
+                            && !ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url)
+                        {
+                            ui.label(
+                                RichText::new(
+                                    "Endpoint URL must be https://... with no userinfo (or http://localhost / http://127.0.0.1 for local testing).",
+                                )
+                                .size(10.0)
+                                .color(Color32::from_rgb(245, 165, 95)),
+                            );
+                        }
+                        if let Some((en, aud, up, q, last_utc, last_err)) = &ml_telem_status_snap {
+                            let mode_txt = if *en {
+                                if *aud {
+                                    "Active (+audio)"
+                                } else {
+                                    "Active (JSONL only)"
+                                }
+                            } else {
+                                "Disabled (Save & Restart after enabling)"
+                            };
+                            let last_s = last_utc
+                                .as_deref()
+                                .map(|t| format!(" · last {t}"))
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{mode_txt} · Uploaded {up} · Queued {q}{last_s}"
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .color(Color32::from_rgb(155, 180, 205)),
+                            );
+                            if let Some(err) = last_err {
+                                ui.label(
+                                    RichText::new(format!("ML telemetry: {err}"))
                                         .size(10.5)
                                         .color(Color32::from_rgb(245, 180, 100)),
                                 );
@@ -4048,6 +4167,8 @@ impl OhfGuiApp {
             });
 
             let busy_fields = (cfg.busy_sensitivity.clone(), cfg.busy_threshold_offset_db);
+            let ml_telem_url_ok = cfg.ml_telemetry_url.trim().is_empty()
+                || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url);
             drop(st);
             if let Some((g, force)) = live_gain_update.take() {
                 self.push_live_tx_gain(g, is_connected, force);
@@ -4067,6 +4188,12 @@ impl OhfGuiApp {
             }
             if open_deep_snr_clicked {
                 self.tab = ActiveTab::DeepSnr;
+            }
+            if ml_telem_preview_clicked {
+                self.ctrl.ml_telemetry_preview();
+            }
+            if ml_telem_upload_clicked {
+                self.ctrl.ml_telemetry_upload_now();
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
@@ -4154,7 +4281,8 @@ impl OhfGuiApp {
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
-                    && self.aprs_port_err.is_none();
+                    && self.aprs_port_err.is_none()
+                    && ml_telem_url_ok;
                 let start_label = if lifecycle_busy {
                     "Starting / Stopping Modem..."
                 } else {
@@ -6691,6 +6819,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::AudioHealthWatchdog => FeatureSupport::Supported(
                 "Top bar RX AUDIO STALLED / RX SILENT / TX AUDIO ERROR pills + chat/notice alerts",
+            ),
+            UiFeature::MlTrainingTelemetry => FeatureSupport::Supported(
+                "Setup opt-in ML training telemetry + separate RX audio clips checkbox, configurable endpoint URL, Preview Bundle & Upload Now buttons, and live upload counters",
             ),
         }
     }

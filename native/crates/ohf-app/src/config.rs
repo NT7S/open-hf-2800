@@ -299,6 +299,15 @@ pub struct ClientConfig {
     /// Opt-in forwarding of `OHFD30/60/120` decodes to the PSKReporter IPFIX worker.
     #[serde(default)]
     pub pskreporter_ohfd_enabled: bool,
+    /// Opt-in upload of anonymized PHY/L2/ACM/BUSY/propagation telemetry for ML training (default OFF).
+    #[serde(default)]
+    pub ml_telemetry_enabled: bool,
+    /// Opt-in inclusion of short 12 kHz RX audio clips (BUSY assert/clear & failed bursts) in ML telemetry bundles (default OFF).
+    #[serde(default)]
+    pub ml_telemetry_include_audio: bool,
+    /// Write-only HTTPS endpoint URL for ML training telemetry uploads (default: Cloudflare Worker + R2).
+    #[serde(default = "default_ml_telemetry_url")]
+    pub ml_telemetry_url: String,
 }
 
 impl Default for ClientConfig {
@@ -409,6 +418,9 @@ impl Default for ClientConfig {
             aprs_port: default_aprs_port(),
             sondehub_enabled: false,
             pskreporter_ohfd_enabled: false,
+            ml_telemetry_enabled: false,
+            ml_telemetry_include_audio: false,
+            ml_telemetry_url: default_ml_telemetry_url(),
         }
     }
 }
@@ -445,12 +457,88 @@ fn default_ohfd_tx_power_dbm() -> i8 {
 
 pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
 pub const DEFAULT_APRS_PORT: u16 = 14580;
+pub const DEFAULT_ML_TELEMETRY_URL: &str =
+    "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry";
 
 fn default_aprs_host() -> String {
     DEFAULT_APRS_HOST.to_owned()
 }
 fn default_aprs_port() -> u16 {
     DEFAULT_APRS_PORT
+}
+fn default_ml_telemetry_url() -> String {
+    DEFAULT_ML_TELEMETRY_URL.to_owned()
+}
+
+/// Exact host-boundary validator for the ML telemetry ingest URL: accepts `https://` with a
+/// non-empty host (and no embedded `user:pass@` userinfo), or plain `http://` ONLY for exact
+/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) — rejecting lookalikes such as
+/// `http://localhost.evil.com/...` and empty hosts like `https://`.
+pub fn is_valid_ml_telemetry_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_ascii_control()) {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                return false;
+            };
+            let after_bracket = &after_open[close + 1..];
+            if !after_bracket.is_empty()
+                && !after_bracket
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return false;
+            }
+            &after_open[..close]
+        } else {
+            match authority.split_once(':') {
+                Some((h, p))
+                    if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    h
+                }
+                Some(_) => return false,
+                None => authority,
+            }
+        };
+        return !host.is_empty() && !host.starts_with('.') && !host.ends_with('.');
+    }
+    if let Some(rest) = s.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return false;
+        }
+        let host = if let Some(after) = authority.strip_prefix("[::1]") {
+            if after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                "[::1]"
+            } else {
+                return false;
+            }
+        } else {
+            match authority.split_once(':') {
+                Some((h, p))
+                    if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    h
+                }
+                Some(_) => return false,
+                None => authority,
+            }
+        };
+        return matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    }
+    false
 }
 
 /// The APRS-IS passcode lives only in the *daemon's* environment (`OHF_APRS_PASSCODE`, e.g. in
@@ -1285,5 +1373,26 @@ mod tests {
         assert_eq!(legacy.ohfd_tx_backoff_db, 10.0);
         assert_eq!(legacy.ohfd_tx_power_mode, OhfdTxPowerMode::Auto);
         assert_eq!(legacy.effective_ohfd_tx_power_dbm(), Some(40));
+    }
+
+    #[test]
+    fn ml_telemetry_url_validator_enforces_https_and_exact_loopback() {
+        assert!(is_valid_ml_telemetry_url(DEFAULT_ML_TELEMETRY_URL));
+        assert!(is_valid_ml_telemetry_url("https://example.com/v1/telemetry"));
+        assert!(is_valid_ml_telemetry_url("http://127.0.0.1:8787/v1/telemetry"));
+        assert!(is_valid_ml_telemetry_url("http://localhost:8787/v1/telemetry"));
+        assert!(is_valid_ml_telemetry_url("http://[::1]:8787/v1/telemetry"));
+
+        assert!(!is_valid_ml_telemetry_url(""));
+        assert!(!is_valid_ml_telemetry_url("https://"));
+        assert!(!is_valid_ml_telemetry_url("https:///v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("https://user:pass@example.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("https://example.com:badport/v1"));
+        assert!(!is_valid_ml_telemetry_url("http://example.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("http://localhost.evil.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("http://127.0.0.1.evil.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("http://localhost@evil.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("https://:443/v1"));
+        assert!(!is_valid_ml_telemetry_url("file:///etc/passwd"));
     }
 }

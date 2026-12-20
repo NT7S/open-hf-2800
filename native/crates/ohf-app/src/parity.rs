@@ -42,6 +42,8 @@ pub enum UiFeature {
     RigNominalPower,
     /// PR #97: RX audio stall/silence watchdog & TX audio error telemetry badges/alerts.
     AudioHealthWatchdog,
+    /// Opt-in anonymized ML training telemetry upload (with separate RX audio clip opt-in & bundle preview).
+    MlTrainingTelemetry,
 }
 
 impl UiFeature {
@@ -76,6 +78,7 @@ impl UiFeature {
         Self::OhfdTxAbort,
         Self::RigNominalPower,
         Self::AudioHealthWatchdog,
+        Self::MlTrainingTelemetry,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -110,6 +113,7 @@ impl UiFeature {
             Self::OhfdTxAbort => "OHFD Stop TX (abort an OHFD beacon mid-transmission)",
             Self::RigNominalPower => "Rig Nominal Output Power (dBm / W)",
             Self::AudioHealthWatchdog => "RX Audio Stall/Silence Watchdog & TX Audio Error Alerts",
+            Self::MlTrainingTelemetry => "Opt-In ML Training Telemetry & Audio Clip Upload",
         }
     }
 }
@@ -211,7 +215,8 @@ mod tests {
                 | UiFeature::OhfdTxDriveAndPower
                 | UiFeature::OhfdTxAbort
                 | UiFeature::RigNominalPower
-                | UiFeature::AudioHealthWatchdog => seen.contains(&f),
+                | UiFeature::AudioHealthWatchdog
+                | UiFeature::MlTrainingTelemetry => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

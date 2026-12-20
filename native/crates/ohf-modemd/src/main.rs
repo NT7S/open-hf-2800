@@ -6,6 +6,7 @@
 
 mod api_srv;
 mod kiss;
+mod ml_telemetry;
 mod ohfd;
 mod pskreporter;
 mod telemetry_srv;
@@ -145,8 +146,10 @@ struct Cli {
     rx_dir: String,
     #[arg(long, default_value = "")]
     log_dir: String,
-    #[arg(long)]
+    #[arg(long = "save-failed-wavs", action = ArgAction::SetTrue, overrides_with = "no_save_failed_wavs")]
     save_failed_wavs: bool,
+    #[arg(long = "no-save-failed-wavs", action = ArgAction::SetTrue, overrides_with = "save_failed_wavs")]
+    no_save_failed_wavs: bool,
     /// Maximum number of failed-burst WAV snippets saved per session (0 = unlimited).
     #[arg(long, default_value_t = DEFAULT_MAX_FAILED_WAVS)]
     max_failed_wavs: usize,
@@ -287,6 +290,37 @@ struct Cli {
     pskreporter_ohfd: bool,
     #[arg(long = "no-pskreporter-ohfd", action = ArgAction::SetTrue, overrides_with = "pskreporter_ohfd")]
     no_pskreporter_ohfd: bool,
+
+    /// Opt-in upload of anonymized PHY/L2/ACM/BUSY/propagation telemetry for ML model training (off by default).
+    #[arg(long = "ml-telemetry", action = ArgAction::SetTrue, overrides_with = "no_ml_telemetry")]
+    ml_telemetry: bool,
+    #[arg(long = "no-ml-telemetry", action = ArgAction::SetTrue, overrides_with = "ml_telemetry")]
+    no_ml_telemetry: bool,
+    /// Opt-in inclusion of short 12 kHz RX audio clips (BUSY assert/clear & failed bursts) in ML telemetry bundles (off by default).
+    #[arg(long = "ml-telemetry-audio", action = ArgAction::SetTrue, overrides_with = "no_ml_telemetry_audio")]
+    ml_telemetry_audio: bool,
+    #[arg(long = "no-ml-telemetry-audio", action = ArgAction::SetTrue, overrides_with = "ml_telemetry_audio")]
+    no_ml_telemetry_audio: bool,
+    /// Write-only HTTPS endpoint URL for ML training telemetry uploads (default: Cloudflare Worker + R2 ingest).
+    #[arg(long, default_value = crate::ml_telemetry::DEFAULT_ML_TELEMETRY_URL)]
+    ml_telemetry_url: String,
+}
+
+fn effective_save_failed_wavs(cli: &Cli) -> bool {
+    // Never silently re-enable local failed-burst WAV saving when the operator opted into
+    // `--ml-telemetry-audio` without `--save-failed-wavs`.
+    cli.save_failed_wavs && !cli.no_save_failed_wavs
+}
+
+fn effective_log_dir(cli: &Cli) -> String {
+    let ml_telem_enabled = cli.ml_telemetry && !cli.no_ml_telemetry;
+    if !cli.log_dir.trim().is_empty() {
+        cli.log_dir.trim().to_owned()
+    } else if effective_save_failed_wavs(cli) || ml_telem_enabled {
+        "./ohf_logs".to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn build_version() -> String {
@@ -869,19 +903,20 @@ fn main() -> ExitCode {
         }
     }
 
+    // Deliberate Rust/Python split (PR #102): opt-in ML training telemetry (`ml_telemetry.rs`),
+    // `acm_step`, session-log `spot_rx`, and `cw_notched_bins` are implemented in native
+    // `ohf-modemd` only; Python `ohf-daemon` accepts and ignores `--ml-telemetry*` flags.
+    let ml_telem_enabled = cli.ml_telemetry && !cli.no_ml_telemetry;
+    let ml_telem_audio = ml_telem_enabled && cli.ml_telemetry_audio && !cli.no_ml_telemetry_audio;
+    let effective_save_failed_wavs = effective_save_failed_wavs(&cli);
+
     // Optional UTC JSONL field-trial logger
-    let log_dir_str = if !cli.log_dir.trim().is_empty() {
-        cli.log_dir.trim().to_owned()
-    } else if cli.save_failed_wavs {
-        "./ohf_logs".to_owned()
-    } else {
-        String::new()
-    };
+    let log_dir_str = effective_log_dir(&cli);
     let logger: Option<Arc<FieldTrialLogger>> = if !log_dir_str.is_empty() {
         match FieldTrialLogger::new(
             &log_dir_str,
             &cli.callsign,
-            cli.save_failed_wavs,
+            effective_save_failed_wavs,
             cli.max_failed_wavs,
         ) {
             Ok(l) => {
@@ -913,8 +948,15 @@ fn main() -> ExitCode {
                 fields.insert("max_gear".into(), json!(cli.max_gear));
                 fields.insert("ack_timeout".into(), json!(cli.ack_timeout));
                 fields.insert("tx_timeout".into(), json!(cli.tx_timeout));
-                fields.insert("save_failed_wavs".into(), json!(cli.save_failed_wavs));
+                fields.insert("save_failed_wavs".into(), json!(effective_save_failed_wavs));
                 fields.insert("max_failed_wavs".into(), json!(cli.max_failed_wavs));
+                fields.insert("unattended".into(), json!(cli.unattended));
+                fields.insert("pwr_dbm".into(), json!(cli.pwr_dbm));
+                if !cli.grid.trim().is_empty() {
+                    fields.insert("grid".into(), json!(cli.grid.trim()));
+                }
+                fields.insert("ohfd_enabled".into(), json!(cli.ohfd && !cli.no_ohfd));
+                fields.insert("ohfd_center_hz".into(), json!(cli.ohfd_center_hz));
                 fields.insert(
                     "tx_expire_sec".into(),
                     if cli.tx_expire_sec > 0.0 {
@@ -1500,15 +1542,69 @@ fn main() -> ExitCode {
         }
     };
 
-    if telemetry.is_some() || ohfd_service.is_some() {
+    let ml_telemetry_svc = logger.as_ref().map(|l| {
+        let eng_cat = Arc::clone(&engine);
+        let svc = crate::ml_telemetry::MlTelemetryService::start(
+            crate::ml_telemetry::MlTelemetryConfig {
+                enabled: ml_telem_enabled,
+                include_audio: ml_telem_audio,
+                endpoint_url: cli.ml_telemetry_url.trim().to_owned(),
+                log_dir: l.log_dir.clone(),
+                session_log_path: Some(l.log_path.clone()),
+                software_version: build_version(),
+                local_grid: cli.grid.trim().to_owned(),
+                cat_info_fn: Some(Arc::new(move || {
+                    let s = eng_cat.get_status();
+                    if s.cat_live == Some(true) {
+                        (s.cat_rig_model, s.cat_rig_name)
+                    } else {
+                        (None, None)
+                    }
+                })),
+                simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+            },
+            None,
+        );
+        api.set_ml_telemetry(Arc::clone(&svc));
+        if ml_telem_enabled {
+            let ml_state = Arc::clone(&svc);
+            let seen_connected = Arc::new(AtomicBool::new(false));
+            engine.update_callbacks(|cbs| {
+                let prev_cb = cbs.on_state_change.take();
+                cbs.on_state_change = Some(Arc::new(move |state, peer| {
+                    if state.eq_ignore_ascii_case("CONNECTED") {
+                        seen_connected.store(true, Ordering::Relaxed);
+                    } else if state.eq_ignore_ascii_case("IDLE")
+                        && seen_connected.swap(false, Ordering::Relaxed)
+                    {
+                        ml_state.notify_qso_ended();
+                    }
+                    if let Some(ref prev) = prev_cb {
+                        prev(state, peer);
+                    }
+                }));
+            });
+        }
+        svc
+    });
+
+    if telemetry.is_some() || ohfd_service.is_some() || ml_telem_audio {
         let t_tap = telemetry.clone();
         let o_tap = ohfd_service.clone();
+        let ml_tap = if ml_telem_audio {
+            ml_telemetry_svc.clone()
+        } else {
+            None
+        };
         let tap_cb: ohf_rig::AudioTapFn = Arc::new(move |samples: &[f64], is_tx: bool| {
             if let Some(ref t) = t_tap {
                 t.push_audio(samples, is_tx);
             }
             if let Some(ref o) = o_tap {
                 o.push_audio(samples, is_tx);
+            }
+            if let Some(ref ml) = ml_tap {
+                ml.push_audio(samples, is_tx);
             }
         });
         if let Some(ref sc) = soundcard_backend {
@@ -1735,6 +1831,13 @@ fn main() -> ExitCode {
     if igate.is_some() {
         banner.push_str(" | iGate=active");
     }
+    if ml_telem_enabled && ml_telemetry_svc.is_some() {
+        banner.push_str(if ml_telem_audio {
+            " | ML-Telem=active(+audio)"
+        } else {
+            " | ML-Telem=active"
+        });
+    }
     if let Some(ref d) = rx_dir {
         banner.push_str(&format!(" | Inbox={}", d.display()));
     }
@@ -1841,6 +1944,9 @@ fn main() -> ExitCode {
     if let Some(ref l) = logger {
         l.log_event("shutdown_complete", JsonMap::new());
         l.close();
+    }
+    if let Some(ref ml) = ml_telemetry_svc {
+        ml.stop();
     }
     ExitCode::SUCCESS
 }
@@ -2203,6 +2309,7 @@ mod tests {
             ch_h_profile_db: Vec::new(),
             est_noise_var: 0.0,
             blanked_fraction: 0.0,
+            cw_notched_bins: 0,
             carrier_hz: 1500.0,
             sync: None,
             tracking: None,
@@ -2251,5 +2358,45 @@ mod tests {
             !has_call(b"W7AW"),
             "DATA burst must not be double-submitted via on_burst_telemetry"
         );
+    }
+
+    #[test]
+    fn ml_telemetry_audio_does_not_silently_enable_save_failed_wavs() {
+        use clap::Parser;
+        let cli = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(cli.ml_telemetry && !cli.no_ml_telemetry);
+        assert!(cli.ml_telemetry_audio && !cli.no_ml_telemetry_audio);
+        assert!(
+            !super::effective_save_failed_wavs(&cli),
+            "--ml-telemetry-audio must not silently enable --save-failed-wavs"
+        );
+        assert_eq!(super::effective_log_dir(&cli), "./ohf_logs");
+
+        let cli_on = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--save-failed-wavs",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(super::effective_save_failed_wavs(&cli_on));
+
+        let cli_off = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--save-failed-wavs",
+            "--no-save-failed-wavs",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(!super::effective_save_failed_wavs(&cli_off));
     }
 }
