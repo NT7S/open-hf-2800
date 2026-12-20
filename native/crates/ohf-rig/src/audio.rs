@@ -715,6 +715,13 @@ impl RxStallWatchdog {
         }
     }
 
+    /// Re-anchor `last_reopen_ms` after the old input stream has been torn down (and/or after a
+    /// failed reopen attempt) so a dying callback from the old stream can never satisfy
+    /// `last_cb_ms > last_reopen_ms` and falsely report recovery.
+    fn note_reopen_anchor(&mut self, now_ms: u64) {
+        self.last_reopen_ms = Some(now_ms);
+    }
+
     fn evaluate(
         &mut self,
         now_ms: u64,
@@ -764,9 +771,13 @@ impl RxStallWatchdog {
             }
             let stalled_ms = now_ms.saturating_sub(last_cb_ms.max(grace_base));
             self.last_reopen_ms = Some(now_ms);
-            self.reopen_pending_cb = true;
-            self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
-                .clamp(self.reopen_base_ms, self.reopen_max_ms);
+            if self.reopen_pending_cb {
+                self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
+                    .clamp(self.reopen_base_ms, self.reopen_max_ms);
+            } else {
+                self.reopen_backoff_ms = self.reopen_base_ms;
+                self.reopen_pending_cb = true;
+            }
             return (
                 true,
                 false,
@@ -813,8 +824,7 @@ impl RxStallWatchdog {
         if since_cb >= self.stall_timeout_ms {
             self.last_reopen_ms = Some(now_ms);
             self.reopen_pending_cb = true;
-            self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
-                .clamp(self.reopen_base_ms, self.reopen_max_ms);
+            self.reopen_backoff_ms = self.reopen_base_ms;
             self.silent_notified = false;
             self.last_stalled = true;
             self.last_silent = false;
@@ -892,7 +902,6 @@ impl RxHealthState {
             .fetch_add(n_samples as u64, Ordering::Relaxed);
         self.last_callback_ms
             .store(self.elapsed_ms(), Ordering::Relaxed);
-        self.rx_stalled.store(false, Ordering::Relaxed);
     }
 
     fn note_rx_level(&self, peak: f64) {
@@ -1607,14 +1616,20 @@ fn run_alsa_capture_thread(
                 info.insert("stalls".into(), json!(stalls));
                 info.insert("reopen_count".into(), json!(reopens));
                 emit_rx_warning(&on_warning, "rx_audio_stall", info);
+                let mut reopened = false;
                 if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Capture) {
+                    watchdog.note_reopen_anchor(rx_health.elapsed_ms());
                     if new_pcm.start().is_ok() {
                         if new_meta.rate != meta.rate {
                             handle = make_handler(new_meta.rate);
                         }
                         pcm = new_pcm;
                         meta = new_meta;
+                        reopened = true;
                     }
+                }
+                if !reopened {
+                    watchdog.note_reopen_anchor(rx_health.elapsed_ms());
                 }
             }
             RxWatchdogAction::SilentAlert { silent_ms } => {
@@ -2162,6 +2177,10 @@ impl SoundcardRigBackend {
 
                                     stream_opt.take();
                                     thread::sleep(Duration::from_millis(200));
+                                    // Anchor `last_reopen_ms` after tearing down the old stream so
+                                    // any final callback from the dying stream can never satisfy
+                                    // `last_cb_ms > last_reopen_ms` and falsely claim recovery.
+                                    watchdog.note_reopen_anchor(health_in.elapsed_ms());
                                     if !closed_in.load(Ordering::Relaxed) {
                                         match build_cpal_input_stream(
                                             &in_dev,
@@ -2179,6 +2198,7 @@ impl SoundcardRigBackend {
                                                 eprintln!(
                                                     "[ohf-rx] Input audio stream reopen failed: {e}"
                                                 );
+                                                watchdog.note_reopen_anchor(health_in.elapsed_ms());
                                             }
                                         }
                                     }
@@ -4205,9 +4225,63 @@ mod tests {
         h.note_rx_callback(2400);
         h.note_rx_level(0.05);
         let snap2 = h.snapshot();
-        assert!(!snap2.rx_audio_stalled, "callback must clear stalled flag");
+        // `rx_stalled` is owned solely by `RxStallWatchdog::evaluate` so a dying pre-reopen
+        // callback cannot flicker the stall badge between watchdog ticks.
+        assert!(snap2.rx_audio_stalled, "callback alone must not bypass watchdog to clear stalled");
         assert!(!snap2.rx_audio_silent, "non-silent sample must clear silent flag");
         assert_eq!(h.rx_callbacks.load(Ordering::Relaxed), 1);
         assert_eq!(h.rx_samples_seen.load(Ordering::Relaxed), 2400);
+    }
+
+    /// PR #97 final review: a dying callback right before stream teardown must not falsely claim
+    /// recovery when `note_reopen_anchor` is recorded after teardown, and the first retry cooldown
+    /// must start at `reopen_base_ms` (3 s -> 6 s -> 12 s -> 15 s).
+    #[test]
+    fn rx_stall_watchdog_reopen_anchor_prevents_false_recovery_and_uses_3s_base_backoff_pr97() {
+        let mut wd = RxStallWatchdog::new(2_500, 5_000, 3_000, 15_000);
+        // Prime healthy RX so `idle_rx_since_ms` is anchored before the stream error.
+        assert_eq!(
+            wd.evaluate(500, false, false, 480, 480, 0),
+            (false, false, RxWatchdogAction::None)
+        );
+        // OS StreamError at t=1_000 triggers first reopen.
+        assert_eq!(
+            wd.evaluate(1_000, false, true, 980, 980, 0),
+            (
+                true,
+                false,
+                RxWatchdogAction::Reopen {
+                    reason: "stream_error",
+                    stalled_ms: 20,
+                }
+            )
+        );
+        // Simulate a dying callback arriving at t=1_005 right before stream_opt.take(), followed
+        // by teardown + 200 ms sleep + failed reopen finishing at t=1_210.
+        wd.note_reopen_anchor(1_210);
+        // Next tick at t=1_400 sees last_cb_ms=1_005 (<= 1_210): MUST stay stalled, NOT recover.
+        assert_eq!(
+            wd.evaluate(1_400, false, false, 1_005, 980, 0),
+            (true, false, RxWatchdogAction::None)
+        );
+        // First retry waits base cooldown (3_000 ms from anchor 1_210 -> 4_210 ms).
+        assert_eq!(
+            wd.evaluate(4_200, false, false, 1_005, 980, 0),
+            (true, false, RxWatchdogAction::None)
+        );
+        assert!(matches!(
+            wd.evaluate(4_210, false, false, 1_005, 980, 0),
+            (true, false, RxWatchdogAction::Reopen { reason: "callback_stall", .. })
+        ));
+        wd.note_reopen_anchor(4_410);
+        // Second retry doubles to 6_000 ms (4_410 + 6_000 = 10_410 ms).
+        assert_eq!(
+            wd.evaluate(10_400, false, false, 1_005, 980, 0),
+            (true, false, RxWatchdogAction::None)
+        );
+        assert!(matches!(
+            wd.evaluate(10_410, false, false, 1_005, 980, 0),
+            (true, false, RxWatchdogAction::Reopen { reason: "callback_stall", .. })
+        ));
     }
 }

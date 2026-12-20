@@ -1592,4 +1592,48 @@ mod tests {
         assert!(qsy_thread.join().unwrap());
         assert_eq!(poller.cached_freq_hz(), Some(7_088_000.0));
     }
+
+    /// PR #97 final review: when `inner.set_ptt(true)` returns `Ok(false)` (unconfirmed key), the
+    /// soundcard backend still transmits, so `PttWatchdog` must stay armed and force an unkey +
+    /// invoke `on_timeout` if the transmitter stays keyed past `max_tx_sec`.
+    #[test]
+    fn ptt_watchdog_trips_on_timeout_after_unconfirmed_key_pr97() {
+        struct UnconfirmedPtt {
+            unkeys: std::sync::atomic::AtomicU64,
+        }
+        impl PttDriver for UnconfirmedPtt {
+            fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
+                if !on {
+                    self.unkeys.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(!on)
+            }
+        }
+        let drv = Arc::new(UnconfirmedPtt {
+            unkeys: std::sync::atomic::AtomicU64::new(0),
+        });
+        let tripped = Arc::new(AtomicBool::new(false));
+        let tripped_cb = Arc::clone(&tripped);
+        let wd = PttWatchdog::new(
+            Arc::clone(&drv) as Arc<dyn PttDriver>,
+            0.15,
+            Some(Arc::new(move || {
+                tripped_cb.store(true, Ordering::SeqCst);
+            })),
+        )
+        .unwrap();
+
+        assert!(!wd.set_ptt(true).unwrap());
+        let t0 = Instant::now();
+        while wd.trip_count() == 0 && t0.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(wd.trip_count(), 1, "watchdog must trip even after Ok(false) key");
+        assert!(tripped.load(Ordering::SeqCst), "on_timeout callback must run");
+        assert!(
+            drv.unkeys.load(Ordering::SeqCst) >= 1,
+            "watchdog must issue forced set_ptt(false) on timeout"
+        );
+        wd.close();
+    }
 }
