@@ -9,7 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ciborium::Value as CborValue;
-use ohf_l2::bulletin::{pack_bulletin_op, BulletinOp};
+use ohf_l2::bulletin::TxBulletin;
+use ohf_l2::clock::MonoTime;
 use ohf_l2::callsign::{pack_callsign_8b, CallsignAddress};
 use ohf_l2::cbor::{
     cbor_dumps, cbor_kv, compress_payload, decompress_payload, COMP_NONE, COMP_ZLIB, COMP_ZSTD,
@@ -34,6 +35,19 @@ fn repo_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("repo root")
         .to_path_buf()
+}
+
+/// Frozen RFC 8878 zstd (level 3, no dictionary) and RFC 1950 zlib (level 6) streams of the
+/// compression vector input, produced once by the reference encoder. Decode-only.
+const FROZEN_ZSTD_HEX: &str =
+    "28b52ffd2043450100e84351204445204e543753434e38356b63204f50454e2d48462d32383030030061da8082b7831b02";
+const FROZEN_ZLIB_HEX: &str = "789c75c7310a00200840d1ab78014182c8dd8c262bea068ddd7f0f6a163e1f9e0c905756b095e69f18c7b3a17535ac050313f9b832f41036";
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -324,20 +338,28 @@ fn build_l2_v2_vectors() -> Value {
         push_frame("dgram_aprs_tnc2", f);
     }
     {
-        let hdr_op = BulletinOp::Header {
-            bid: 0x1234,
-            orig: "NT7S".to_owned(),
-            title: "WX ALERT".to_owned(),
-            total_bytes: 512,
-            total_blocks: 2,
-            block_size: 256,
-            comp: COMP_NONE,
-            sha8: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
-        };
+        // Built through the real TX path so `bid` = max(1, crc16(orig || title || sha8)) and
+        // `sha8` is the true SHA-256 prefix of the payload (OHF-003 Section 6, BULLETIN).
+        let body: Vec<u8> = b"WX ALERT: HIGH WIND WARNING CN85 UNTIL 2200Z. "
+            .iter()
+            .copied()
+            .cycle()
+            .take(512)
+            .collect();
+        let tx = TxBulletin::prepare(
+            "NT7S",
+            "QST",
+            "WX ALERT",
+            &body,
+            256,
+            false,
+            MonoTime::from_duration(std::time::Duration::ZERO),
+        )
+        .unwrap();
         let mut f = L2Frame::new(FrameType::Dgram, src.clone(), group.clone());
         f.seq = 13;
         f.stream_id = StreamId::Bulletin as u8;
-        f.payload = pack_bulletin_op(&hdr_op).unwrap();
+        f.payload = tx.pack_header().unwrap();
         push_frame("dgram_bulletin_hdr", f);
     }
     {
@@ -414,12 +436,16 @@ fn build_l2_v2_vectors() -> Value {
     let (file_stream, file_sha256) = pack_file_bytes_payload("hello.txt", file_body);
 
     let comp_input = b"CQ CQ CQ DE NT7S NT7S CN85kc OPEN-HF-2800 OPEN-HF-2800 OPEN-HF-2800";
-    let (zstd_bytes, zstd_alg) = compress_payload(comp_input, true, 4);
-    assert_eq!(zstd_alg, COMP_ZSTD);
+    // Decode-only vectors: the compressed bytes are frozen here, not regenerated, because
+    // compressor output changes with the zstd / flate2 version while the format does not
+    // (PR #101 review). The live encoder must still compress, and both frozen streams must
+    // decompress to the input.
+    let zstd_bytes = hex_decode(FROZEN_ZSTD_HEX);
+    let zlib_bytes = hex_decode(FROZEN_ZLIB_HEX);
     assert_eq!(decompress_payload(&zstd_bytes, COMP_ZSTD).unwrap(), comp_input);
-    let (zlib_bytes, zlib_alg) = compress_payload(comp_input, false, 4);
-    assert_eq!(zlib_alg, COMP_ZLIB);
     assert_eq!(decompress_payload(&zlib_bytes, COMP_ZLIB).unwrap(), comp_input);
+    assert_eq!(compress_payload(comp_input, true, 4).1, COMP_ZSTD);
+    assert_eq!(compress_payload(comp_input, false, 4).1, COMP_ZLIB);
 
     json!({
         "spec": "OHF-003",
@@ -444,6 +470,7 @@ fn build_l2_v2_vectors() -> Value {
         "compression_vectors": {
             "input_utf8": std::str::from_utf8(comp_input).unwrap(),
             "input_hex": hex_encode(comp_input),
+            "decode_only": true,
             "zstd_alg_tag": COMP_ZSTD,
             "zstd_custom_dict": false,
             "zstd_level": 3,

@@ -29,6 +29,7 @@ use ohf_phy::framing::{
     pack_hdr_callsign, pack_header, pack_maidenhead_grid, pack_payload_with_crc32, BeaconInfo,
     BurstHeader,
 };
+use ohf_phy::filters::{design_rrc_taps, kaiser_lpf};
 use ohf_phy::harq::get_ir_harq_codec;
 use ohf_phy::ldpc::get_ldpc_code;
 use ohf_phy::modem::HarqPhyModem;
@@ -72,6 +73,15 @@ fn bits_to_hex(bits: &[u8]) -> String {
 
 fn round12(v: f64) -> f64 {
     let r = (v * 1e12).round() / 1e12;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn round9(v: f64) -> f64 {
+    let r = (v * 1e9).round() / 1e9;
     if r == 0.0 {
         0.0
     } else {
@@ -554,6 +564,15 @@ fn build_l1_v2_vectors() -> Value {
                 "usb_audio_samples_48000hz": b.usb_audio.len(),
                 "duration_sec": round12(b.duration_sec),
                 "usb_audio_q1e9_sha256": sha256_f64_le(&b.usb_audio),
+                // Tolerance reference for independent encoders (OHF-004 §1.2): 64 samples from the
+                // middle of the burst, rounded to 1e-9 like the digest.
+                "usb_audio_excerpt": {
+                    "start": b.usb_audio.len() / 2,
+                    "samples": b.usb_audio[b.usb_audio.len() / 2..b.usb_audio.len() / 2 + 64]
+                        .iter()
+                        .map(|&v| round9(v))
+                        .collect::<Vec<f64>>(),
+                },
             })
         })
         .collect();
@@ -574,6 +593,13 @@ fn build_l1_v2_vectors() -> Value {
         "sample_payload_utf8": std::str::from_utf8(sample_payload).unwrap(),
         "sample_payload_with_crc32_hex": hex_encode(&sample_payload_crc),
         "bursts_all_11_gears": burst_vecs,
+        // OHF-001 §7.3 pulse-shaping and 5/2 resampler taps, so independent encoders can check
+        // their filter design against the reference before comparing waveforms.
+        "filter_taps": {
+            "rrc_wide_193": design_rrc_taps(8, 0.15, RRC_SPAN_SYM).iter().map(|&v| round12(v)).collect::<Vec<f64>>(),
+            "rrc_narrow_1153": design_rrc_taps(48, 0.18, RRC_SPAN_SYM).iter().map(|&v| round12(v)).collect::<Vec<f64>>(),
+            "kaiser_resample_5_2_121": kaiser_lpf(0.45 / 5.0, 121, 8.0).iter().map(|&v| round12(v)).collect::<Vec<f64>>(),
+        },
         "cw_id_vector": {
             "callsign": "NT7S-7",
             "prefix": "DE",

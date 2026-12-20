@@ -318,10 +318,11 @@ def closed_form_interleaver(n_bits: int, tag: int, multipliers: list[int]) -> li
     return [(stride * i + offset) % n_bits for i in range(n_bits)]
 
 
-def lfsr_filler_bits(n_bits: int, rv: int) -> list[int]:
-    state = (0x4A80 ^ ((rv & 3) * 0x1357)) & 0x7FFF
+def lfsr_filler_bits(n_bits: int, rv: int, tbl: dict) -> list[int]:
+    base = int(tbl["filler_lfsr_init_base_hex"], 16)
+    state = (base ^ ((rv & 3) * int(tbl["filler_lfsr_rv_xor_hex"], 16))) & 0x7FFF
     if state == 0:
-        state = 0x4A80
+        state = base
     out = []
     for _ in range(n_bits):
         bit = ((state >> 14) ^ (state >> 13)) & 1
@@ -351,6 +352,147 @@ def zadoff_chu(length: int, root: int) -> list[tuple[float, float]]:
         phase = -math.pi * root * (n * n) / length
         out.append((math.cos(phase), math.sin(phase)))
     return out
+
+
+# ---------------------------------------------------------------------------
+# OHF-001 Sections 7.3-7.4: filters & complete burst audio synthesis
+# ---------------------------------------------------------------------------
+
+
+def sinc(x: float) -> float:
+    return 1.0 if x == 0.0 else math.sin(math.pi * x) / (math.pi * x)
+
+
+def bessel_i0(x: float) -> float:
+    total, term, k = 1.0, 1.0, 1
+    while True:
+        term *= (x / 2.0) ** 2 / (k * k)
+        total += term
+        if term < total * 1e-17:
+            return total
+        k += 1
+
+
+def rrc_taps(sps: int, alpha: float, span: int) -> list[float]:
+    n_taps = span * sps + 1
+    mid = (n_taps - 1) / 2.0
+    h = []
+    for n in range(n_taps):
+        t = (n - mid) / sps
+        if abs(t) < 1e-12:
+            v = 1.0 - alpha + 4.0 * alpha / math.pi
+        elif abs(abs(t) - 1.0 / (4.0 * alpha)) < 1e-12:
+            a = math.pi / (4.0 * alpha)
+            v = (alpha / math.sqrt(2.0)) * ((1 + 2 / math.pi) * math.sin(a) + (1 - 2 / math.pi) * math.cos(a))
+        else:
+            num = math.sin(math.pi * t * (1 - alpha)) + 4 * alpha * t * math.cos(math.pi * t * (1 + alpha))
+            v = num / (math.pi * t * (1 - (4 * alpha * t) ** 2))
+        h.append(v)
+    norm = math.sqrt(sum(v * v for v in h))
+    return [v / norm for v in h]
+
+
+def kaiser_lpf(fc: float, n_taps: int, beta: float) -> list[float]:
+    mid = (n_taps - 1) / 2.0
+    den = bessel_i0(beta)
+    h = []
+    for n in range(n_taps):
+        r = 2.0 * n / (n_taps - 1) - 1.0
+        w = bessel_i0(beta * math.sqrt(max(0.0, 1.0 - r * r))) / den
+        h.append(2.0 * fc * sinc(2.0 * fc * (n - mid)) * w)
+    total = sum(h)
+    return [v / total for v in h]
+
+
+def map_symbols(bits: list[int], const: dict) -> list[tuple[float, float]]:
+    m = const["bits_per_symbol"]
+    pts = {p["index"]: (p["re"], p["im"]) for p in const["points"]}
+    out = []
+    for s in range(len(bits) // m):
+        idx = 0
+        for b in bits[s * m : (s + 1) * m]:
+            idx = (idx << 1) | b
+        re, im = pts[idx]
+        if const["pi2_rotate_odd_symbols"] and (s & 1):
+            re, im = -im, re
+        out.append((re, im))
+    return out
+
+
+def synthesize_burst_audio(tbl: dict, gear: dict, hdr_raw: bytes, payload: bytes, carrier_hz: float, peak_dbfs: float) -> list[float]:
+    """OHF-001 Section 7 transmitter (RV0), from the published tables only."""
+    geom = tbl["geometries"]["narrow" if gear["narrow_mode"] else "wide"]
+    mults = tbl["interleaver_multipliers"]
+    const_hdr = tbl["constellations"]["pi2_bpsk"]
+    const_pay = tbl["constellations"][gear["modulation"]]
+    code = tbl["ldpc_codes"][gear["code_rate"]]
+    k_bits = code["k_b"] * code["z"]
+    # 7.1 payload
+    bits = bytes_to_bits(payload + struct.pack(">I", crc32_ieee(payload)))
+    n_cw = max(1, math.ceil(len(bits) / k_bits))
+    bits += [0] * (n_cw * k_bits - len(bits))
+    coded: list[int] = []
+    for c in range(n_cw):
+        coded += ldpc_z24_encode_rv0(bits[c * k_bits : (c + 1) * k_bits], code)
+    m = const_pay["bits_per_symbol"]
+    n_data = geom["n_data_symbols"]
+    n_blocks = max(1, math.ceil(math.ceil(len(coded) / m) / n_data))
+    perm = closed_form_interleaver(len(coded), 1, mults)
+    tx_bits = [coded[i] for i in perm]
+    tx_bits += lfsr_filler_bits(n_blocks * n_data * m - len(coded), 0, tbl)
+    pay_syms = map_symbols(tx_bits, const_pay)
+    # 7.3 header + stream
+    hdr_coded = ldpc_z24_encode_rv0(bytes_to_bits(hdr_raw), tbl["ldpc_codes"]["1/4"])
+    perm_h = closed_form_interleaver(len(hdr_coded), tbl["interleaver_tag_header"], mults)
+    hdr_syms = map_symbols([hdr_coded[i] for i in perm_h], const_hdr)
+    seq = tbl["sequences"]
+    pre = [(p[0], p[1]) for p in seq["narrow_preamble_256" if gear["narrow_mode"] else "wide_preamble_256"]]
+    uw = [(p[0], p[1]) for p in seq["zc_uw_narrow_16" if gear["narrow_mode"] else "zc_uw_wide_32"]]
+    data = hdr_syms + pay_syms
+    stream = pre + uw
+    for b in range(len(data) // n_data):
+        stream += data[b * n_data : (b + 1) * n_data] + uw
+    # Pulse shaping (polyphase: only every sps-th upsampled sample is non-zero)
+    sps = geom["sps_at_19200hz"]
+    h = rrc_taps(sps, geom["rrc_alpha"], geom["rrc_span_symbols"])
+    gain = math.sqrt(sps)
+    n_out = len(stream) * sps + len(h) - 1
+    bb_re = [0.0] * n_out
+    bb_im = [0.0] * n_out
+    for i, (sr, si) in enumerate(stream):
+        sr *= gain
+        si *= gain
+        base = i * sps
+        for j, hj in enumerate(h):
+            bb_re[base + j] += hj * sr
+            bb_im[base + j] += hj * si
+    trim = geom["rrc_span_symbols"] * sps
+    steady = range(trim, n_out - trim)
+    rms = math.sqrt(sum(bb_re[i] ** 2 + bb_im[i] ** 2 for i in steady) / len(steady))
+    bb_re = [v / rms for v in bb_re]
+    bb_im = [v / rms for v in bb_im]
+    # 5/2 resampler: y_up[5i] = 5 x[i]; same-slice [60 .. 60+5N]; keep every 2nd sample
+    hk = kaiser_lpf(0.45 / 5.0, 121, 8.0)
+    n_bb = n_out
+    raw = []
+    w = 2.0 * math.pi * carrier_hz / tbl["audio_fs_hz"]
+    for k in range((5 * n_bb + 1) // 2):
+        pos = 60 + 2 * k  # index into the full convolution
+        acc_re = acc_im = 0.0
+        # taps j with (pos - j) a multiple of 5 inside [0, 5N)
+        j = pos % 5
+        while j < 121:
+            src = (pos - j) // 5
+            if 0 <= src < n_bb:
+                acc_re += hk[j] * bb_re[src]
+                acc_im += hk[j] * bb_im[src]
+            j += 5
+        acc_re *= 5.0
+        acc_im *= 5.0
+        raw.append(acc_re * math.cos(w * k) - acc_im * math.sin(w * k))
+    peak = max(abs(v) for v in raw)
+    scale = 10.0 ** (peak_dbfs / 20.0) / peak
+    return [v * scale for v in raw]
 
 
 # ---------------------------------------------------------------------------
@@ -425,11 +567,14 @@ def verify_ohf_001() -> None:
         assert code == g["code"] and is_6 == g["is_6char"], f"grid mismatch: {g}"
 
     # 3. Preambles & ZC Unique Words match published tables
-    for name, poly, init, key in [
-        ("wide", 0x11D, 0xA5, "wide_preamble_256"),
-        ("narrow", 0x171, 0x5A, "narrow_preamble_256"),
-    ]:
-        got = lfsr_preamble_symbols(poly, init, 256)
+    for name in ("wide", "narrow"):
+        geom = tbl["geometries"][name]
+        key = f"{name}_preamble_256"
+        got = lfsr_preamble_symbols(
+            int(geom["preamble_lfsr_poly_hex"], 16),
+            int(geom["preamble_lfsr_init_hex"], 16),
+            geom["preamble_symbols"],
+        )
         exp = tbl["sequences"][key]
         assert len(got) == len(exp) == 256
         for i, ((gr, gi), (er, ei)) in enumerate(zip(got, exp)):
@@ -504,7 +649,7 @@ def verify_ohf_001() -> None:
         assert perm[:16] == iv["first_16"] and perm[-8:] == iv["last_8"], iv
 
     for fv in vec["filler_lfsr"]:
-        bits = lfsr_filler_bits(fv["n_bits"], fv["rv"])
+        bits = lfsr_filler_bits(fv["n_bits"], fv["rv"], tbl)
         assert bits_to_bytes(bits).hex() == fv["bits_hex"], fv
 
     # 8. Payload CRC-32 + Burst header CRC/consistency across all 11 gears
@@ -519,6 +664,25 @@ def verify_ohf_001() -> None:
         exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"])
         assert exp_blocks == b["n_payload_blocks"] == raw_hdr[10], b["gear"]
 
+    # 8b. OHF-001 Section 7.4 filters and a complete G1 burst synthesized from the spec
+    taps = vec["filter_taps"]
+    for key, got in (
+        ("rrc_wide_193", rrc_taps(8, 0.15, 24)),
+        ("rrc_narrow_1153", rrc_taps(48, 0.18, 24)),
+        ("kaiser_resample_5_2_121", kaiser_lpf(0.45 / 5.0, 121, 8.0)),
+    ):
+        exp = taps[key]
+        assert len(got) == len(exp), key
+        assert max(abs(a - b) for a, b in zip(got, exp)) < 1e-10, f"{key} taps differ from OHF-001 7.4"
+    b1 = next(b for b in vec["bursts_all_11_gears"] if b["gear"] == "G1")
+    audio = synthesize_burst_audio(
+        tbl, gears_by_id["G1"], bytes.fromhex(b1["header_18b_hex"]), pay, b1["carrier_hz"], b1["peak_dbfs"]
+    )
+    assert len(audio) == b1["usb_audio_samples_48000hz"], f"G1 audio length {len(audio)}"
+    ex = b1["usb_audio_excerpt"]
+    err = max(abs(audio[ex["start"] + i] - v) for i, v in enumerate(ex["samples"]))
+    assert err < 1e-6, f"G1 audio excerpt differs by {err:.3e}"
+
     # 9. CW ID sample length check
     cw_v = vec["cw_id_vector"]
     cw_tbl = tbl["cw_id"]
@@ -531,7 +695,7 @@ def verify_ohf_001() -> None:
     )
     assert exp_cw_n == cw_v["samples"], f"CW ID samples mismatch: {exp_cw_n} vs {cw_v['samples']}"
 
-    print("  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, 11 gears, CW ID")
+    print("  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, 11 gears, RRC + Kaiser taps, full G1 burst audio (excerpt within 1e-6), CW ID")
 
 
 def verify_ohf_002() -> None:
@@ -602,6 +766,87 @@ def verify_ohf_002() -> None:
     print("  [PASS] OHF-002 (OHFD30/60/120): whitening LFSR, CRC-24Q, Z=8 QC-LDPC (G_circ + H_base syndrome), interleaver, Gray 8-FSK, Costas (8 schemas x 3 tiers)")
 
 
+def cbor_head(major: int, val: int) -> bytes:
+    if val < 24:
+        return bytes([(major << 5) | val])
+    for ai, n in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if val < (1 << (8 * n)):
+            return bytes([(major << 5) | ai]) + val.to_bytes(n, "big")
+    raise ValueError(val)
+
+
+def cbor_decode(buf: bytes, pos: int = 0):
+    """Minimal RFC 8949 decoder (definite lengths); maps keep their wire key order."""
+    ib = buf[pos]
+    major, ai = ib >> 5, ib & 0x1F
+    pos += 1
+    if major == 7:
+        if ai in (20, 21):
+            return ai == 21, pos
+        raise ValueError(f"unsupported simple/float 0x{ib:02x}")
+    if ai < 24:
+        val = ai
+    else:
+        n = {24: 1, 25: 2, 26: 4, 27: 8}[ai]
+        val = int.from_bytes(buf[pos : pos + n], "big")
+        pos += n
+    if major == 0:
+        return val, pos
+    if major == 1:
+        return -1 - val, pos
+    if major in (2, 3):
+        raw = buf[pos : pos + val]
+        return (bytes(raw) if major == 2 else raw.decode("utf-8")), pos + val
+    if major == 4:
+        out = []
+        for _ in range(val):
+            item, pos = cbor_decode(buf, pos)
+            out.append(item)
+        return out, pos
+    if major == 5:
+        out = {}
+        for _ in range(val):
+            k, pos = cbor_decode(buf, pos)
+            v, pos = cbor_decode(buf, pos)
+            out[k] = v
+        return out, pos
+    raise ValueError(f"unsupported CBOR major type {major}")
+
+
+def cbor_encode(obj) -> bytes:
+    """OHF-003 Section 3.4 encoder: definite lengths, shortest heads, keys in given order."""
+    if obj is True or obj is False:
+        return b"\xf5" if obj else b"\xf4"
+    if isinstance(obj, int):
+        return cbor_head(0, obj) if obj >= 0 else cbor_head(1, -1 - obj)
+    if isinstance(obj, bytes):
+        return cbor_head(2, len(obj)) + obj
+    if isinstance(obj, str):
+        b = obj.encode("utf-8")
+        return cbor_head(3, len(b)) + b
+    if isinstance(obj, list):
+        return cbor_head(4, len(obj)) + b"".join(cbor_encode(x) for x in obj)
+    if isinstance(obj, dict):
+        return cbor_head(5, len(obj)) + b"".join(cbor_encode(k) + cbor_encode(v) for k, v in obj.items())
+    raise TypeError(type(obj))
+
+
+# OHF-003 Section 3.4: key order of each CBOR body, as listed in the Section 4 table / Section 6 registry.
+CBOR_KEY_ORDER = {
+    0x01: ["gear", "proto", "comp", "caps"],
+    0x02: ["ack_seq", "snr", "evm", "rec_gear", "comp", "caps"],
+    0x05: ["rx_offset", "abort", "side", "epoch"],
+    0x07: ["id"],
+    0x08: ["id"],
+    0x09: ["ack_seq", "reason", "peer"],
+    0x0B: ["qid", "freq_hz", "fallback_sec", "narrow", "reason"],
+    0x0C: ["qid", "ok", "stage", "freq_hz", "reason"],
+    ("dgram", 10): ["m", "x", "u", "r", "s", "g", "n"],
+    ("dgram", 13): ["op", "bid", "orig", "title", "size", "nblk", "bsz", "comp", "sha8"],
+    ("dgram", 14): ["v", "orig", "seq", "hop", "sid", "data"],
+}
+
+
 def verify_ohf_003() -> None:
     phy_tbl = load_json("tables/ohf_phy_v2_tables.json")
     vec = load_json("vectors/l2_v2_vectors.json")
@@ -631,6 +876,31 @@ def verify_ohf_003() -> None:
             assert struct.unpack(">H", raw[6:8])[0] == f["session_id"]
             assert raw[8:16] == pack_l2_formatted_addr(f["src"], alpha), f"src mismatch: {f['name']}"
             assert raw[16:24] == pack_l2_formatted_addr(f["dst"], alpha), f"dst mismatch: {f['name']}"
+
+    # OHF-003 Section 3.4: every CBOR body decodes, uses the listed key order, and re-encodes
+    # byte-exactly under the shortest-head / definite-length rules.
+    n_cbor = 0
+    for f in vec["frames"]:
+        raw = bytes.fromhex(f["wire_hex"])
+        if f["ftype"] == 0x06:
+            key = ("dgram", f["stream_id"])
+            body = raw[22:]
+        else:
+            key = f["ftype"]
+            body = raw[24:]
+        if key not in CBOR_KEY_ORDER:
+            continue
+        obj, end = cbor_decode(body)
+        assert end == len(body) and isinstance(obj, dict), f"CBOR body: {f['name']}"
+        order = CBOR_KEY_ORDER[key]
+        keys = list(obj)
+        assert keys == [k for k in order if k in obj], f"CBOR key order {keys} != OHF-003 order {order}: {f['name']}"
+        assert cbor_encode(obj) == body, f"CBOR re-encode mismatch: {f['name']}"
+        if key == ("dgram", 13) and obj["op"] == "hdr":
+            seed = obj.get("orig", "").encode() + obj["title"].encode() + obj["sha8"]
+            assert obj["bid"] == max(1, crc16_ccitt(seed)), f"BULLETIN bid != max(1, crc16(orig||title||sha8)): {f['name']}"
+        n_cbor += 1
+    assert n_cbor >= 12, n_cbor
 
     # Verify compact 32-byte SACK binary decoding (wide & narrow)
     for name, exp_ok, exp_sub, exp_bm, exp_rv, exp_narrow, exp_gnum, exp_snr2, exp_evm2 in [
@@ -692,7 +962,7 @@ def verify_ohf_003() -> None:
             assert bytes.fromhex(cv["zstd_hex"])[:4] == b"\x28\xb5\x2f\xfd"
 
     z_note = "zlib + zstd decompressed" if zstd_checked else "zlib decompressed + zstd magic verified"
-    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, 32B SACK, DATA_BURST CRCs, FILE framing, {z_note}")
+    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, CBOR encoding + key order + bulletin bid, 32B SACK, DATA_BURST CRCs, FILE framing, {z_note}")
 
 
 def main() -> int:

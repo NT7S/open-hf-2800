@@ -1006,6 +1006,24 @@ Rust-only, because the Python reference has no OHFD receiver. It is commented in
    TX-refused-during-CAT-QSY guard and `ptt_unconfirmed` warning are Rust-soundcard-only; the
    Python soundcard backend has none of them.
 
+## PR #101 (v0.6.1 Open Specification OHF-001..004): Claude's review fixes (2026-12-19)
+
+1. **Waveform conformance is tolerance-based.** OHF-001 §7.4 now defines the RRC and Kaiser
+   filters exactly; `l1_v2_vectors.json` publishes `filter_taps` and a 64-sample
+   `usb_audio_excerpt` per burst. OHF-004 requires the excerpt within `1e-6` (or EVM ≤ −35 dB);
+   `usb_audio_q1e9_sha256` is informative only (it pins the Rust reference). `verify_cleanroom.py`
+   rebuilds both filters from the formulas and synthesizes the whole G1 burst from the tables.
+2. **CBOR encoding is specified** (OHF-003 §3.4): definite lengths, shortest heads, keys in the
+   order the spec lists them (not RFC 8949 sorted order). The verifier checks key order and
+   re-encodes every CBOR body byte-exactly. Keep `CBOR_KEY_ORDER` in the verifier in step with
+   the spec tables when adding keys.
+3. **Bulletin vector goes through `TxBulletin::prepare`**, so `bid` and `sha8` follow the spec
+   formula; the verifier checks `bid = max(1, crc16(orig || title || sha8))`.
+4. **Compression vectors are frozen and decode-only** (`FROZEN_ZSTD_HEX` / `FROZEN_ZLIB_HEX` in
+   `ohf-l2/tests/spec_conformance.rs`), so a zstd or flate2 bump no longer breaks the drift guard.
+5. **The verifier reads preamble and filler LFSR parameters from the tables** instead of
+   hard-coding them.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

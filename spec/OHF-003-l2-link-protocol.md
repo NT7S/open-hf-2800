@@ -12,7 +12,7 @@
 - Fail-safe 2-phase coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`).
 - Shared-channel Virtual Carrier Sense (NAV) + CSMA/CA backoff and centralized 47 CFR § 97.119 station identification.
 
-All multi-byte integers are **big-endian**. Control-frame metadata uses **RFC 8949 CBOR** maps.
+All multi-byte integers are **big-endian**. Control-frame metadata uses **RFC 8949 CBOR** maps encoded as described in Section 3.4.
 
 ## 2. 8-Byte Layer 2 Address Encoding
 
@@ -72,6 +72,14 @@ Bits   | Mask | Name / Context-Specific Meaning
   7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY / SACK narrow rec_gear)
        |      | FLAG_TX_EPOCH (DATA / SubFrame 1-bit transfer epoch toggle)
 ```
+
+### 3.4 CBOR Encoding Rules
+Every CBOR body in this document (control frames, and the `QSO`, `BULLETIN`, `RELAY` and `FILE` metadata maps) is encoded as follows, so that encoders produce the byte-exact `wire_hex` vectors:
+- A single top-level **map** with **definite lengths** for every map, array, byte string and text string.
+- Integers, lengths and map sizes in the **shortest** RFC 8949 head form (preferred serialization, §4.2.1).
+- Map keys are text strings, emitted **in the order the keys are listed** in this document for that body (Section 4 table and Section 6 registry); optional keys that are absent are simply omitted. This is *not* the RFC 8949 §4.2.1 bytewise-sorted "core deterministic" order.
+- Booleans are `0xF4` / `0xF5`; byte strings (e.g. `sha8`, `data`) are major type 2.
+- No floating-point values appear in the published vectors. Receivers MUST accept half-, single- and double-precision floats wherever a numeric field is allowed, and MUST accept map keys in any order.
 
 ## 4. Frame Types (`ftype`) & Wire Payloads
 

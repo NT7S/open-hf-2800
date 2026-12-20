@@ -186,14 +186,33 @@ Bits are grouped MSB-first into `m`-bit indices `idx ∈ 0..2^m - 1` and mapped 
    ```text
    stream = [pre (256)] [uw] [blk_0] [uw] [blk_1] [uw] ... [blk_(n_total_blocks-1)] [uw]
    ```
-4. Upsample `stream` into an array of length `stream.len() * sps` (placing `stream[i] * √sps` at index `i * sps`, leaving `sps - 1` trailing zeros after the last symbol) and perform full linear convolution with unit-energy RRC taps (`len = 24 * sps + 1`, `sum(h^2) = 1.0`).
+4. Upsample `stream` into an array of length `stream.len() * sps` (placing `stream[i] * √sps` at index `i * sps`, leaving `sps - 1` trailing zeros after the last symbol) and perform full linear convolution with unit-energy RRC taps `h` (Section 7.4, `len = 24 * sps + 1`, `sum(h^2) = 1.0`).
 5. Normalize `tx_bb` by the RMS of the steady-state interior `tx_bb[24*sps .. len - 24*sps]`.
 6. Resample `tx_bb` (`N` samples at `19,200 Hz`) by exact rational factor `5 / 2` to `48,000 Hz`:
    - Zero-insert into length `5 * N` placing `tx_bb[i] * 5.0` at index `5 * i`.
-   - Perform full linear convolution with a `121`-tap (`24 * 5 + 1`) Kaiser-windowed sinc LPF (`cutoff = 0.45 / 5 = 0.09`, `beta = 8.0`, DC-normalized to `sum(h) = 1.0`), take the centered `'same'` slice `[60 .. 60 + 5*N]`, and decimate by `2` (`step_by(2)`).
+   - Perform full linear convolution with the `121`-tap (`24 * 5 + 1`) Kaiser-windowed sinc LPF of Section 7.4 (`cutoff = 0.45 / 5 = 0.09`, `beta = 8.0`, DC-normalized to `sum(h) = 1.0`), take the centered `'same'` slice `[60 .. 60 + 5*N]`, and decimate by `2` (`step_by(2)`).
 7. Mix to real USB passband at `carrier_hz`:
    `raw[i] = Re(x_48[i] * exp(+j * 2π * carrier_hz * i / 48000))`
    and normalize to target `peak_dbfs` (default `-3.0 dBFS` in conformance vectors): if `max(|raw|) > 1e-12`, `audio[i] = raw[i] * 10^(peak_dbfs / 20) / max(|raw|)`.
+
+### 7.4 Filter Definitions
+Both filters are linear-phase with an odd tap count `L` and center `mid = (L - 1) / 2`. `sinc(x) = sin(πx) / (πx)` with `sinc(0) = 1`, and `I0` is the zeroth-order modified Bessel function of the first kind. Reference taps are published in `vectors/l1_v2_vectors.json` (`filter_taps`).
+
+- **Root-raised-cosine** (`sps`, roll-off `α`, `L = 24 * sps + 1`): for tap `n = 0..L-1` let `t = (n - mid) / sps` (in symbols) and
+  ```text
+  t == 0              : h[n] = 1 - α + 4α/π
+  |t| == 1 / (4α)     : h[n] = (α / √2) * ((1 + 2/π) * sin(π / (4α)) + (1 - 2/π) * cos(π / (4α)))
+  otherwise           : h[n] = (sin(π t (1 - α)) + 4 α t cos(π t (1 + α))) / (π t (1 - (4 α t)^2))
+  ```
+  then scale so that `sum(h^2) = 1`.
+- **Kaiser-windowed sinc lowpass** (`L = 121`, `cutoff fc = 0.09` cycles/sample, `β = 8.0`): for tap `n = 0..L-1` let `k = n - mid` and `r = 2n / (L - 1) - 1`, then
+  ```text
+  w[n] = I0(β * sqrt(1 - r^2)) / I0(β)
+  h[n] = 2 fc * sinc(2 fc * k) * w[n]
+  ```
+  then scale so that `sum(h) = 1`.
+
+Floating-point audio is not bit-reproducible across implementations (summation order, fused multiply-add and libm differences change the last bits), so waveform conformance is judged by tolerance (`OHF-004` Section 1).
 
 ## 8. § 97.119(b)(1) Raised-Cosine CW Station ID
 
