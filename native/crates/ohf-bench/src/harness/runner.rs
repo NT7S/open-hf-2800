@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ohf_l2::{
-    pack_file_bytes_payload, AutoFileReceiver, Clock, EngineCallbacks, EngineConfig, LinkState,
-    OpenHFLinkEngine, SimClock, FILE_STREAM_ID,
+    pack_file_bytes_payload, AcmMode, AutoFileReceiver, Clock, EngineCallbacks, EngineConfig,
+    LinkState, OpenHFLinkEngine, SimClock, FILE_STREAM_ID,
 };
 use ohf_phy::{DecodeMode, HarqRxResult};
 use ohf_proto::GearId;
@@ -44,6 +44,10 @@ pub struct QsoScenario {
     pub reverse_chat_msgs: Vec<(f64, String)>,
     pub max_sim_sec: f64,
     pub seed: u64,
+    #[serde(default)]
+    pub acm_mode_a: AcmMode,
+    #[serde(default)]
+    pub acm_mode_b: AcmMode,
     #[serde(skip)]
     pub empirical_a_to_b: Option<EmpiricalChannelTrace>,
     #[serde(skip)]
@@ -145,6 +149,7 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         cfg_a.id_interval_sec = id_iv;
     }
     cfg_a.deterministic_seed = Some(scenario.seed ^ 0x4141_4141_A1A1_0001);
+    cfg_a.acm_mode = scenario.acm_mode_a;
 
     let mut cfg_b = EngineConfig::new("W7AW");
     cfg_b.narrow_only = scenario.narrow_only;
@@ -156,6 +161,7 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         cfg_b.id_interval_sec = id_iv;
     }
     cfg_b.deterministic_seed = Some(scenario.seed ^ 0x4242_4242_B2B2_0002);
+    cfg_b.acm_mode = scenario.acm_mode_b;
 
     let eng_a =
         OpenHFLinkEngine::new_with_clock(cfg_a, rig_a.clone(), None, None, Arc::clone(&clock) as _)

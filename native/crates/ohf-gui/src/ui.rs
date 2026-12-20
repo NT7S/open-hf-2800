@@ -2995,6 +2995,7 @@ impl OhfGuiApp {
             let mut open_deep_snr_clicked = false;
             let mut ml_telem_preview_clicked = false;
             let mut ml_telem_upload_clicked = false;
+            let mut live_acm_mode_update: Option<String> = None;
             let mut st = self.ctrl.state.lock().unwrap();
             let ohfd_status_snap = st.link_status.as_ref().map(|ls| {
                 (
@@ -3023,6 +3024,10 @@ impl OhfGuiApp {
                     ls.ml_telemetry_last_error.clone(),
                 )
             });
+            let ml_acm_model_ver = st
+                .link_status
+                .as_ref()
+                .and_then(|ls| ls.ml_acm_model_version.clone());
             let aprs_pass_status = ohf_app::config::aprs_passcode_status(
                 st.link_status.as_ref().and_then(|ls| ls.igate_aprs_passcode_set),
                 st.config.aprs_igate_enabled,
@@ -3568,6 +3573,44 @@ impl OhfGuiApp {
                             }
                         }
                     });
+                    ui.end_row();
+
+                    ui.label("ACM Policy (Gear Adaptation):");
+                    ui.horizontal_wrapped(|ui| {
+                        let cur_acm = ohf_app::config::normalize_acm_mode(&cfg.acm_mode);
+                        let acm_label = |m: &str| match m {
+                            "shadow" => "ML Shadow (Classic active + log ML)",
+                            "ml" => "ML Active (Compiled GBDT)",
+                            _ => "Classic (Rule-based, default)",
+                        };
+                        egui::ComboBox::from_id_salt("setup_acm_mode")
+                            .selected_text(acm_label(cur_acm))
+                            .width(245.0)
+                            .show_ui(ui, |ui| {
+                                for m in ["classic", "shadow", "ml"] {
+                                    if ui
+                                        .selectable_label(cur_acm == m, acm_label(m))
+                                        .clicked()
+                                        && cur_acm != m
+                                    {
+                                        cfg.acm_mode = m.to_owned();
+                                        live_acm_mode_update = Some(m.to_owned());
+                                    }
+                                }
+                            });
+                        if let Some(ref ver) = ml_acm_model_ver {
+                            ui.label(
+                                RichText::new(format!("model {ver}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(145, 175, 200)),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Classic: deterministic v0.6.0 rules. Shadow: runs the compiled GBDT predictor alongside Classic and logs predictions to acm_step telemetry. ML Active: uses the pure-Rust GBDT predictor with deterministic survival and bandplan guardrails (pushes live when connected).",
+                    );
                     ui.end_row();
 
                     ui.label("Auto-Join Talkgroups:");
@@ -4194,6 +4237,11 @@ impl OhfGuiApp {
             }
             if ml_telem_upload_clicked {
                 self.ctrl.ml_telemetry_upload_now();
+            }
+            if let Some(acm_m) = live_acm_mode_update {
+                if is_connected {
+                    self.ctrl.set_acm_mode_live(&acm_m);
+                }
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
@@ -6822,6 +6870,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::MlTrainingTelemetry => FeatureSupport::Supported(
                 "Setup opt-in ML training telemetry + separate RX audio clips checkbox, configurable endpoint URL, Preview Bundle & Upload Now buttons, and live upload counters",
+            ),
+            UiFeature::MlAcmMode => FeatureSupport::Supported(
+                "Setup Step 1 ACM Policy selector (Classic / ML Shadow / ML Active GBDT) with live push and model version readout",
             ),
         }
     }

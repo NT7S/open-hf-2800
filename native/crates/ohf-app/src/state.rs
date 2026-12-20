@@ -4703,6 +4703,46 @@ impl AppController {
         });
     }
 
+    /// Switch ACM policy mode (`"classic"`, `"shadow"`, or `"ml"`) live on the running daemon.
+    pub fn set_acm_mode_live(&self, mode: &str) {
+        let norm = crate::config::normalize_acm_mode(mode).to_owned();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.acm_mode = norm.clone();
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.acm_mode = Some(norm.clone());
+            }
+        }
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            if let Some(c) = conn {
+                match c.send_cmd(&ControlCmd::SetAcmMode { mode: norm.clone() }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.set_last_notice(format!("ACM policy mode set to {norm}."));
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.set_last_notice(
+                                resp.error
+                                    .unwrap_or_else(|| "Failed to set ACM policy mode".into()),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.set_last_notice(e.to_string());
+                        }
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
     /// Attach an already-open daemon connection without the normal connect handshake.
     /// For frontend tests that run against a scripted fake daemon.
     #[doc(hidden)]

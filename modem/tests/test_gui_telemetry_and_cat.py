@@ -796,9 +796,13 @@ def test_python_daemon_accepts_supervisor_ml_telemetry_flags():
     toggled_off = build_daemon_parser().parse_args([
         "--ml-telemetry", "--no-ml-telemetry",
         "--ml-telemetry-audio", "--no-ml-telemetry-audio",
+        "--acm-mode=ml",
     ])
     assert toggled_off.ml_telemetry is False
     assert toggled_off.ml_telemetry_audio is False
+    assert toggled_off.acm_mode == "ml"
+    assert build_daemon_parser().parse_args(["--acm-mode=shadow"]).acm_mode == "shadow"
+    assert build_daemon_parser().parse_args([]).acm_mode == "classic"
 
 
 if __name__ == "__main__":

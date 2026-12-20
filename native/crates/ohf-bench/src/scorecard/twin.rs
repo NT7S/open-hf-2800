@@ -128,6 +128,8 @@ pub fn run_digital_twin(
         reverse_chat_msgs: Vec::new(),
         max_sim_sec: (on_air.transfer_time_sec * 3.0).clamp(90.0, 300.0),
         seed,
+        acm_mode_a: ohf_l2::AcmMode::Classic,
+        acm_mode_b: ohf_l2::AcmMode::Classic,
         empirical_a_to_b: None,
         empirical_b_to_a: None,
     };

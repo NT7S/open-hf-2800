@@ -1074,6 +1074,8 @@ mod tests {
             ml_telemetry_queued: 0,
             ml_telemetry_last_upload_utc: None,
             ml_telemetry_last_error: None,
+            acm_mode: None,
+            ml_acm_model_version: None,
         });
         st
     }

@@ -308,6 +308,9 @@ pub struct ClientConfig {
     /// Write-only HTTPS endpoint URL for ML training telemetry uploads (default: Cloudflare Worker + R2).
     #[serde(default = "default_ml_telemetry_url")]
     pub ml_telemetry_url: String,
+    /// ACM policy mode: `"classic"` (rule-based default), `"shadow"` (log ML alongside classic), or `"ml"` (active GBDT).
+    #[serde(default = "default_acm_mode")]
+    pub acm_mode: String,
 }
 
 impl Default for ClientConfig {
@@ -421,6 +424,7 @@ impl Default for ClientConfig {
             ml_telemetry_enabled: false,
             ml_telemetry_include_audio: false,
             ml_telemetry_url: default_ml_telemetry_url(),
+            acm_mode: default_acm_mode(),
         }
     }
 }
@@ -468,6 +472,18 @@ fn default_aprs_port() -> u16 {
 }
 fn default_ml_telemetry_url() -> String {
     DEFAULT_ML_TELEMETRY_URL.to_owned()
+}
+
+pub fn normalize_acm_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "shadow" => "shadow",
+        "ml" | "active" => "ml",
+        _ => "classic",
+    }
+}
+
+fn default_acm_mode() -> String {
+    "classic".to_owned()
 }
 
 /// Exact host-boundary validator for the ML telemetry ingest URL: accepts `https://` with a

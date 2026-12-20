@@ -30,6 +30,9 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
 use crate::acm::{recommend_narrow_gear_for_channel, AcmController};
+use crate::ml_acm::{
+    ml_recommend_gear, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
+};
 use crate::backend::{L2RigBackend, RxBurstPacket};
 use crate::bulletin::{
     unpack_bulletin_op, BulletinEvent, BulletinManager, BulletinOp, TxBulletin,
@@ -308,6 +311,8 @@ pub struct EngineConfig {
     pub qsy_config: QsyConfig,
     /// Optional deterministic seed for internal L2 sequence/session PRNG (tests & virtual-time benchmarks).
     pub deterministic_seed: Option<u64>,
+    /// ACM policy mode (`Classic`, `Shadow`, or `Ml`; defaults to `Classic`).
+    pub acm_mode: AcmMode,
 }
 
 /// Station-ID tracker interval for `profile`: one minute of margin under its legal ID interval.
@@ -343,6 +348,7 @@ impl EngineConfig {
             enforce_bandplan: false,
             qsy_config: QsyConfig::default(),
             deterministic_seed: None,
+            acm_mode: AcmMode::Classic,
         }
     }
 }
@@ -813,7 +819,10 @@ struct EngineState {
     init_min_gear: GearId,
     init_max_gear: GearId,
     init_control_gear: GearId,
+    acm_mode: AcmMode,
     acm: AcmController,
+    rx_channel_tracker: RxChannelTracker,
+    last_ml_decision: Option<MlAcmDecision>,
     control_gear: GearId,
 
     ack_timeout_sec: f64,
@@ -1154,6 +1163,8 @@ impl EngineState {
         self.last_committed_qsy = None;
         self.unacked_aborts.clear();
         self.peer_abort_seqs.clear();
+        self.rx_channel_tracker.reset();
+        self.last_ml_decision = None;
         for st in self.streams.values_mut() {
             st.tx_offset = 0;
             st.tx_acked_offset = 0;
@@ -1185,7 +1196,8 @@ impl EngineState {
                 true,
                 self.narrow_only,
                 0.35,
-            );
+            )
+            .with_mode(self.acm_mode);
             self.control_gear = if self.narrow_only && !self.init_control_gear.is_narrow() {
                 GearId::N1
             } else {
@@ -1384,7 +1396,8 @@ impl EngineState {
             true,
             false,
             0.35,
-        );
+        )
+        .with_mode(self.acm_mode);
         // Only the 500 Hz `N*` gears are invalid on the wide ladder. G0 is a valid wide control
         // gear (startup and Python keep it), even though `GearId::is_narrow()` counts it as narrow.
         self.control_gear = if matches!(self.init_control_gear, GearId::N1 | GearId::N2 | GearId::N3)
@@ -1437,7 +1450,8 @@ impl EngineState {
         if narrow != self.narrow_only {
             self.narrow_only = narrow;
             if narrow {
-                self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                    .with_mode(self.acm_mode);
                 self.control_gear = GearId::N1;
                 if self.in_flight.is_some() {
                     self.rechunk_in_flight_for_current_gear_locked();
@@ -2097,6 +2111,37 @@ impl EngineState {
         )
     }
 
+    /// Session-aware receiver gear recommendation: updates the causal `RxChannelTracker` and runs
+    /// the compiled GBDT (`ml_recommend_gear`) when `acm_mode` is `Shadow` or `Ml`.
+    /// Always preserves `reply_gear` (control SACK robustness) and bandplan `min_idx..=max_idx`.
+    fn reply_and_rec_gear_for_session_locked(
+        &mut self,
+        t_sec: f64,
+        rx: &HarqRxResult,
+        use_narrow: bool,
+        wide_reply: GearId,
+    ) -> (GearId, GearId) {
+        let (reply_gear, classic_rec) = self.reply_and_rec_gear_locked(rx, use_narrow, wide_reply);
+        if self.acm_mode == AcmMode::Classic {
+            self.last_ml_decision = None;
+            return (reply_gear, classic_rec);
+        }
+        let hist = self.rx_channel_tracker.observe(t_sec, rx, use_narrow);
+        let (lo, hi) = if use_narrow == self.acm.narrow_only {
+            (self.acm.min_idx, self.acm.max_idx)
+        } else if use_narrow {
+            (0, crate::acm::NARROW_GEAR_LADDER.len() - 1)
+        } else {
+            (0, crate::acm::GEAR_LADDER.len() - 1)
+        };
+        let ml_dec = ml_recommend_gear(rx, &hist, use_narrow, lo, hi);
+        self.last_ml_decision = Some(ml_dec);
+        match self.acm_mode {
+            AcmMode::Ml => (reply_gear, ml_dec.rec_gear),
+            AcmMode::Shadow | AcmMode::Classic => (reply_gear, classic_rec),
+        }
+    }
+
     fn queued_tx_items_locked(&self) -> Vec<String> {
         let mut items = Vec::new();
         for d in &self.pending_dgrams_tx {
@@ -2320,6 +2365,7 @@ impl OpenHFLinkEngine {
         let narrow_locked = config.narrow_locked.unwrap_or(narrow_only);
         let unattended = config.unattended;
         let ignore_busy = config.ignore_busy && !unattended;
+        let acm_mode = config.acm_mode;
         let acm = AcmController::new(
             config.initial_gear,
             config.min_gear,
@@ -2327,7 +2373,8 @@ impl OpenHFLinkEngine {
             true,
             narrow_only,
             0.35,
-        );
+        )
+        .with_mode(acm_mode);
         let control_gear = if narrow_only && !config.control_gear.is_narrow() {
             GearId::N1
         } else {
@@ -2369,7 +2416,10 @@ impl OpenHFLinkEngine {
             init_min_gear: config.min_gear,
             init_max_gear: config.max_gear,
             init_control_gear: config.control_gear,
+            acm_mode,
             acm,
+            rx_channel_tracker: RxChannelTracker::new(),
+            last_ml_decision: None,
             control_gear,
 
             ack_timeout_sec: config.ack_timeout_sec,
@@ -2838,7 +2888,8 @@ impl OpenHFLinkEngine {
             if (st.session_carrier_hz - USB_CARRIER_HZ as f64).abs() > 50.0 && !st.narrow_only {
                 st.session_forced_narrow = true;
                 st.narrow_only = true;
-                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                    .with_mode(st.acm_mode);
                 st.control_gear = GearId::N1;
             }
             st.link_state = LinkState::Connecting;
@@ -2846,7 +2897,8 @@ impl OpenHFLinkEngine {
             if let Some(ig) = initial_gear {
                 let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
                 let max_g = st.acm.ladder()[st.acm.max_idx].gear_id;
-                st.acm = AcmController::new(ig, min_g, max_g, true, st.narrow_only, 0.35);
+                st.acm = AcmController::new(ig, min_g, max_g, true, st.narrow_only, 0.35)
+                    .with_mode(st.acm_mode);
             }
             let seq = st.alloc_seq();
             let comp_vals: Vec<CborValue> = supported_comp_names()
@@ -3087,7 +3139,8 @@ impl OpenHFLinkEngine {
                 st.base_narrow_only = true;
                 st.session_forced_narrow = false;
                 if !was_narrow {
-                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                        .with_mode(st.acm_mode);
                     st.control_gear = GearId::N1;
                     if st.in_flight.is_some() {
                         st.rechunk_in_flight_for_current_gear_locked();
@@ -4878,6 +4931,31 @@ impl OpenHFLinkEngine {
             && st.streams.values().all(|s| s.tx_buf.is_empty())
     }
 
+    pub fn set_acm_mode(&self, mode: AcmMode) {
+        let changed = {
+            let mut st = self.core.state.lock().unwrap();
+            let prev = st.acm_mode;
+            st.acm_mode = mode;
+            st.acm.mode = mode;
+            if mode == AcmMode::Classic {
+                st.last_ml_decision = None;
+            }
+            prev != mode
+        };
+        if changed {
+            self.core.trace(&format!(
+                "[ACM] Policy mode set to {} (model {})",
+                mode.as_str(),
+                ML_ACM_MODEL_VERSION
+            ));
+            self.core.emit_status();
+        }
+    }
+
+    pub fn acm_mode(&self) -> AcmMode {
+        self.core.state.lock().unwrap().acm_mode
+    }
+
     pub fn get_status(&self) -> LinkStatus {
         self.core.get_status()
     }
@@ -5399,6 +5477,8 @@ impl EngineCore {
             ml_telemetry_queued: 0,
             ml_telemetry_last_upload_utc: None,
             ml_telemetry_last_error: None,
+            acm_mode: Some(st.acm_mode.as_str().to_owned()),
+            ml_acm_model_version: Some(ML_ACM_MODEL_VERSION.to_owned()),
         }
     }
 
@@ -6402,7 +6482,30 @@ impl EngineCore {
             && g2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
             && !heard_narrow;
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
-        let (mut ack_gear, rec_gear) = st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply);
+        let now_sec = self.clock.now().as_secs_f64();
+        let (mut ack_gear, rec_gear) =
+            st.reply_and_rec_gear_for_session_locked(now_sec, rx_res, use_narrow, wide_reply);
+        if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
+            if st.acm_mode != AcmMode::Classic {
+                let mut m = JsonMap::new();
+                m.insert("trigger".to_owned(), json!("rx_ml_shadow"));
+                m.insert("acm_mode".to_owned(), json!(st.acm_mode.as_str()));
+                m.insert("ml_model_ver".to_owned(), json!(ML_ACM_MODEL_VERSION));
+                m.insert("ml_rec_gear".to_owned(), json!(ml_dec.rec_gear.as_str()));
+                m.insert("ml_p_rv0".to_owned(), json!(round3(f64::from(ml_dec.p_rv0))));
+                m.insert("ml_p_rv01".to_owned(), json!(round3(f64::from(ml_dec.p_rv01))));
+                m.insert("peer_rec_gear".to_owned(), json!(rec_gear.as_str()));
+                m.insert("rx_snr_db".to_owned(), json!(round2(rx_res.est_snr_db)));
+                m.insert("rx_evm_db".to_owned(), json!(round2(rx_res.evm_db)));
+                m.insert("narrow_only".to_owned(), json!(use_narrow));
+                m.insert("acked".to_owned(), json!(ok));
+                m.insert("rv_used".to_owned(), json!(rx_res.rv));
+                if let Some(d) = dial_hz.filter(|&f| f > 0.0) {
+                    m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                }
+                l.log_event("acm_step", m);
+            }
+        }
         let rec_gear = st.rec_gear_for_peer_locked(rec_gear, use_narrow);
         let sess_bound = session_id != 0
             || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
@@ -10223,7 +10326,8 @@ impl EngineCore {
                     if force_session_narrow && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                            .with_mode(st.acm_mode);
                         st.control_gear = GearId::N1;
                     }
                     if !is_dup_connect {
@@ -10263,8 +10367,13 @@ impl EngineCore {
                     st.peer_capabilities = peer_caps_with_flags(frame);
                     st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
 
-                    let (reply_gear, rec_gear) =
-                        st.reply_and_rec_gear_locked(rx, st.narrow_only, st.control_gear);
+                    let (narrow_c, ctrl_c) = (st.narrow_only, st.control_gear);
+                    let (reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
+                        now_i.as_secs_f64(),
+                        rx,
+                        narrow_c,
+                        ctrl_c,
+                    );
                     let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
                     let prev_gear = st.acm.current_gear().gear_id;
                     let next_gear = st
@@ -10426,7 +10535,8 @@ impl EngineCore {
                 if frame.is_narrow() && !st.narrow_only {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
-                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                        .with_mode(st.acm_mode);
                     st.control_gear = GearId::N1;
                 }
                 st.peer_supports_zstd = meta_string_list(frame, "comp")
@@ -11317,6 +11427,10 @@ fn log_acm_step_locked(
     m.insert("consecutive_rv0".to_owned(), json!(acm.consecutive_rv0_acks));
     m.insert("consecutive_fail".to_owned(), json!(acm.consecutive_failures));
     m.insert("narrow_only".to_owned(), json!(acm.narrow_only));
+    m.insert("acm_mode".to_owned(), json!(acm.mode.as_str()));
+    if acm.mode != AcmMode::Classic {
+        m.insert("ml_model_ver".to_owned(), json!(ML_ACM_MODEL_VERSION));
+    }
     if let Some(q) = seq {
         m.insert("seq".to_owned(), json!(q));
     }

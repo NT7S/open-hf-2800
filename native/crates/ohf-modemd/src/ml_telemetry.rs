@@ -929,6 +929,7 @@ pub fn scrub_session_event(
                 "profile_id",
                 "profile_revision",
                 "busy_sensitivity",
+                "acm_mode",
             ] {
                 copy_safe_token(src, &mut out, k, 64);
             }
@@ -1059,6 +1060,9 @@ pub fn scrub_session_event(
                 "tx_gear",
                 "min_gear",
                 "max_gear",
+                "acm_mode",
+                "ml_model_ver",
+                "ml_rec_gear",
             ] {
                 copy_safe_token(src, &mut out, k, 32);
             }
@@ -1075,6 +1079,8 @@ pub fn scrub_session_event(
                 "consecutive_fail",
                 "seq",
                 "dial_freq_hz",
+                "ml_p_rv0",
+                "ml_p_rv01",
             ] {
                 copy_num(src, &mut out, k);
             }

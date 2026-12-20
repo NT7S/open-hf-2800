@@ -43,6 +43,8 @@ fn make_scenario(
         reverse_chat_msgs: Vec::new(),
         max_sim_sec,
         seed,
+        acm_mode_a: ohf_l2::AcmMode::Classic,
+        acm_mode_b: ohf_l2::AcmMode::Classic,
         empirical_a_to_b: None,
         empirical_b_to_a: None,
     }

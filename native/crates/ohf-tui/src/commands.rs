@@ -815,6 +815,34 @@ pub fn execute_input_line(
             }
         }
 
+        "/acm" => {
+            let sub = rest.first().copied().unwrap_or("status").to_ascii_lowercase();
+            match sub.as_str() {
+                "status" | "" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let live = st
+                        .link_status
+                        .as_ref()
+                        .and_then(|ls| ls.acm_mode.as_deref())
+                        .unwrap_or("(offline)");
+                    let ver = st
+                        .link_status
+                        .as_ref()
+                        .and_then(|ls| ls.ml_acm_model_version.as_deref())
+                        .unwrap_or("-");
+                    let cfg_m = ohf_app::config::normalize_acm_mode(&st.config.acm_mode);
+                    CommandOutcome::Notice(format!(
+                        "ACM policy: live={live} | cfg={cfg_m} | model={ver}"
+                    ))
+                }
+                "classic" | "shadow" | "ml" => {
+                    ctrl.set_acm_mode_live(&sub);
+                    CommandOutcome::Notice(format!("ACM policy mode set to {sub}."))
+                }
+                _ => CommandOutcome::Error("Usage: /acm [status|classic|shadow|ml]".into()),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {

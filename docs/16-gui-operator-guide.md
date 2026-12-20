@@ -109,6 +109,12 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Privacy & Local Preview:** JSONL uploads use a strict allowlist — callsigns are salted-SHA-256 hashed with a secret local `0600` key that never leaves your machine, grids are truncated to 4 characters, and chat text, files, filenames, APRS passcodes, and local paths are never included. **Audio note:** unlike JSONL, optional RX audio clips are raw audio waveforms and can identify stations via decodable OHF headers, voice, CW, or other digital modes. Click **Preview Bundle** (or `/mltelem preview`) anytime — even while upload is OFF — to generate and inspect `ml_telemetry_preview.zip` locally without uploading.
 - **Endpoint & Safety:** Defaults to the write-only Cloudflare Worker ingest (`https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry`). Custom endpoints must use `https://` with no embedded credentials (`http://localhost` / `127.0.0.1` allowed for local testing). Simulated `--backend udp` sessions never upload to public endpoints. Click **Save & Start / Restart Modem** to apply changes; **Upload Now** flushes pending bundles immediately once active.
 
+### ML ACM Policy Mode (Classic / Shadow / ML Active)
+- **Three Modes in Step 1 (`ohf-gui` / `ohf-tui` `/acm` / `ohf-modemd --acm-mode`):**
+  - **`Classic` (default):** Deterministic rule-based ACM from `v0.6.0`.
+  - **`ML Shadow`:** Runs the compiled pure-Rust GBDT channel predictor alongside Classic and logs `ml_rec_gear` / `ml_p_rv0` / `ml_p_rv01` into `acm_step` telemetry without changing on-air gear decisions — ideal for validating ML predictions on your real HF antennas.
+  - **`ML Active`:** Uses the pure-Rust GBDT (`gbdt-v1`, zero external runtime, `< 5 µs`/burst) to predict per-gear RV0 and RV0+RV1 decode probabilities from SNR, EVM, delay spread, Doppler, impulse blanking, CW notching, `|H(f)|` profile shape, and causal QSO history, maximizing renewal-reward goodput under hard bandplan and survival guardrails. Changes push live without restarting the daemon and are 100% over-the-air compatible with Classic peers.
+
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
 - Pick your radio's input and output from the **RX Audio Input** and **TX Audio Output** dropdowns (saved by device name and audio API, e.g. `USB Audio CODEC (IC-7300) — ALSA`, so USB re-indexing won't shift your choice), or type a unique name substring in **or type a name**.

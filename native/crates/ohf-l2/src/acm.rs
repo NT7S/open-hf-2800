@@ -4,6 +4,8 @@
 
 use ohf_proto::GearId;
 
+use crate::ml_acm::AcmMode;
+
 /// Operational ACM thresholds, PHY rates, and burst-aggregation limits for each gear.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GearProfile {
@@ -103,6 +105,7 @@ pub struct AcmController {
     pub evm_ewma_db: Option<f64>,
     pub consecutive_rv0_acks: u32,
     pub consecutive_failures: u32,
+    pub mode: AcmMode,
 }
 
 impl AcmController {
@@ -150,7 +153,13 @@ impl AcmController {
             evm_ewma_db: None,
             consecutive_rv0_acks: 0,
             consecutive_failures: 0,
+            mode: AcmMode::Classic,
         }
+    }
+
+    pub fn with_mode(mut self, mode: AcmMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub fn ladder(&self) -> &'static [GearProfile] {
@@ -332,9 +341,13 @@ impl AcmController {
             // below the current gear's hysteresis floor (`min_snr_db`). A 1-gear dip inside
             // `[min_snr_db, upshift_snr_db)` on a subsequent clean RV0 ACK holds steady so
             // normal fading/estimation jitter does not ping-pong a proven working gear.
+            // In active ML mode, also obey proactive receiver-side drops when instantaneous SNR
+            // already fell below `cur_min_snr` (e.g. start of a QSB fade or CW/QRN onset).
             let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
             let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
-            if is_initial_feedback || deep_drop || below_hysteresis_floor {
+            let ml_proactive_drop = self.mode == AcmMode::Ml
+                && rx_snr_db.is_some_and(|s| s < cur_min_snr);
+            if is_initial_feedback || deep_drop || below_hysteresis_floor || ml_proactive_drop {
                 self.current_idx = target_idx;
             }
             self.consecutive_rv0_acks = 0;
@@ -348,25 +361,66 @@ impl AcmController {
                     GearId::G0 | GearId::N1 | GearId::G1
                 )
             };
-            let fast_survival_escape = survival_floor
-                && self.consecutive_rv0_acks == 1
-                && target_idx >= self.current_idx + 2
-                && rx_snr_db.is_some_and(|s| {
-                    self.current_idx + 1 < ladder.len()
-                        && s >= ladder[self.current_idx + 1].upshift_snr_db + 3.0
-                });
-            if fast_survival_escape {
-                self.current_idx = (self.current_idx + 1).min(target_idx);
-                self.consecutive_rv0_acks = 0;
-            } else if self.consecutive_rv0_acks >= 2 {
-                let big_headroom = target_idx >= self.current_idx + 2
-                    && self.snr_ewma_db.is_some_and(|s| {
-                        self.current_idx + 2 < ladder.len()
-                            && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+            if self.mode == AcmMode::Ml {
+                // In ML mode, receiver-side GBDT recommendations already embed EWMA, trend,
+                // volatility, Doppler, multipath, PA distortion, QRN, and CW-QRM margins.
+                if is_initial_feedback {
+                    // Initial handshake (CONNECT/CONN_ACK): jump directly to the peer's
+                    // calibrated ML recommendation instead of wasting 4-6 bursts ramping from G2.
+                    self.current_idx = target_idx;
+                    self.consecutive_rv0_acks = 0;
+                } else if survival_floor && self.consecutive_rv0_acks == 1 {
+                    let step = if target_idx >= self.current_idx + 2
+                        && rx_snr_db.is_some_and(|s| {
+                            self.current_idx + 2 < ladder.len()
+                                && s >= ladder[self.current_idx + 2].min_snr_db + 2.5
+                        }) {
+                        2
+                    } else {
+                        1
+                    };
+                    self.current_idx = (self.current_idx + step).min(target_idx);
+                    self.consecutive_rv0_acks = 0;
+                } else if self.consecutive_rv0_acks >= 1 {
+                    let jump2 = target_idx >= self.current_idx + 2
+                        && rx_snr_db.is_some_and(|s| {
+                            self.current_idx + 2 < ladder.len()
+                                && s >= ladder[self.current_idx + 2].min_snr_db + 2.0
+                        });
+                    let step1_confident = self.consecutive_rv0_acks >= 2
+                        || self.snr_ewma_db.is_some_and(|s| {
+                            self.current_idx + 1 < ladder.len()
+                                && s >= ladder[self.current_idx + 1].min_snr_db + 1.5
+                        });
+                    if jump2 {
+                        self.current_idx = (self.current_idx + 2).min(target_idx);
+                        self.consecutive_rv0_acks = 0;
+                    } else if step1_confident {
+                        self.current_idx = (self.current_idx + 1).min(target_idx);
+                        self.consecutive_rv0_acks = 0;
+                    }
+                }
+            } else {
+                let fast_survival_escape = survival_floor
+                    && self.consecutive_rv0_acks == 1
+                    && target_idx >= self.current_idx + 2
+                    && rx_snr_db.is_some_and(|s| {
+                        self.current_idx + 1 < ladder.len()
+                            && s >= ladder[self.current_idx + 1].upshift_snr_db + 3.0
                     });
-                let step = if big_headroom { 2 } else { 1 };
-                self.current_idx = (self.current_idx + step).min(target_idx);
-                self.consecutive_rv0_acks = 0;
+                if fast_survival_escape {
+                    self.current_idx = (self.current_idx + 1).min(target_idx);
+                    self.consecutive_rv0_acks = 0;
+                } else if self.consecutive_rv0_acks >= 2 {
+                    let big_headroom = target_idx >= self.current_idx + 2
+                        && self.snr_ewma_db.is_some_and(|s| {
+                            self.current_idx + 2 < ladder.len()
+                                && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                        });
+                    let step = if big_headroom { 2 } else { 1 };
+                    self.current_idx = (self.current_idx + step).min(target_idx);
+                    self.consecutive_rv0_acks = 0;
+                }
             }
         }
 

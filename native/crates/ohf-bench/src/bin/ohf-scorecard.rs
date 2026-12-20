@@ -45,6 +45,9 @@ enum Cmd {
         /// Print per-burst receiver telemetry trace (gear, true SNR, est SNR, EVM, tau, coh).
         #[arg(long, default_value_t = false)]
         verbose: bool,
+        /// ACM policy mode: "classic", "shadow", "ml", or "ml-vs-classic" (ML sender, Classic receiver).
+        #[arg(long, default_value = "classic")]
+        acm_mode: String,
         /// Optional path to write machine-readable scorecard JSON.
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -129,10 +132,22 @@ fn main() {
             scenario,
             empirical,
             verbose,
+            acm_mode,
             json_out,
             md_out,
             html_out,
         } => {
+            let (mode_a, mode_b) = match acm_mode.trim().to_ascii_lowercase().as_str() {
+                "classic" => (ohf_l2::AcmMode::Classic, ohf_l2::AcmMode::Classic),
+                "shadow" => (ohf_l2::AcmMode::Shadow, ohf_l2::AcmMode::Shadow),
+                "ml" => (ohf_l2::AcmMode::Ml, ohf_l2::AcmMode::Ml),
+                "ml-vs-classic" => (ohf_l2::AcmMode::Ml, ohf_l2::AcmMode::Classic),
+                "classic-vs-ml" => (ohf_l2::AcmMode::Classic, ohf_l2::AcmMode::Ml),
+                other => {
+                    eprintln!("Unknown --acm-mode: {other} (expected classic|shadow|ml|ml-vs-classic|classic-vs-ml)");
+                    std::process::exit(2);
+                }
+            };
             let mut scenarios = if let Some(name) = scenario {
                 match scenario_by_name(&name) {
                     Some(s) => vec![s],
@@ -167,6 +182,10 @@ fn main() {
                 }
             }
 
+            for sc in &mut scenarios {
+                sc.acm_mode_a = mode_a;
+                sc.acm_mode_b = mode_b;
+            }
             let mut cards = Vec::with_capacity(scenarios.len());
             for sc in &scenarios {
                 let res = run_qso_scenario(sc);
