@@ -10,6 +10,7 @@ Exit status 0 = all clean-room checks passed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import pathlib
@@ -179,9 +180,9 @@ def ldpc_z24_verify_h_syndrome(cw_bits: list[int], code_tbl: dict) -> None:
             assert acc == 0, f"Z=24 QC-LDPC syndrome != 0 at rate={code_tbl['rate']} r={r} i={i}"
 
 
-def expected_payload_blocks(gear: dict, geom: dict, payload_len: int, rv: int) -> int:
+def expected_payload_blocks(gear: dict, geom: dict, payload_len: int, rv: int, tbl: dict) -> int:
     n_cw = max(1, math.ceil((payload_len + 4) * 8 / gear["ldpc_k_bits"]))
-    rv_bits = 576 if (rv & 3) in (0, 3) else 288
+    rv_bits = tbl["qc_ldpc_n"] if (rv & 3) in (0, 3) else tbl["ir_ext_bits"]
     total_coded_bits = n_cw * rv_bits
     return max(1, math.ceil(math.ceil(total_coded_bits / gear["bits_per_symbol"]) / geom["n_data_symbols"]))
 
@@ -530,12 +531,17 @@ def ohfd_verify_h_syndrome(cw: bytes, h_base: list[list[list[int]]]) -> None:
             assert parity == 0, f"OHFD LDPC parity check failed at block_row={rb} row={r}"
 
 
-def ohfd_whitening_mask() -> list[int]:
-    lfsr = 0xACE1
+def ohfd_whitening_mask(tbl: dict) -> list[int]:
+    w_tbl = tbl["whitening_lfsr"]
+    lfsr = int(w_tbl["init_hex"], 16)
+    taps = w_tbl["taps_right_shift"]
     mask = []
-    for _ in range(432):
+    for _ in range(tbl["code_bits"]):
         mask.append(lfsr & 1)
-        fb = (lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1
+        fb = 0
+        for sh in taps:
+            fb ^= lfsr >> sh
+        fb &= 1
         lfsr = (lfsr >> 1) | (fb << 15)
     return mask
 
@@ -580,9 +586,11 @@ def verify_ohf_001() -> None:
         for i, ((gr, gi), (er, ei)) in enumerate(zip(got, exp)):
             assert abs(gr - er) < 1e-11 and abs(gi - ei) < 1e-11, f"{name} pre[{i}]"
 
-    for length, key in [(32, "zc_uw_wide_32"), (16, "zc_uw_narrow_16")]:
+    for name, key in [("wide", "zc_uw_wide_32"), ("narrow", "zc_uw_narrow_16")]:
+        length = tbl["geometries"][name]["n_uw_symbols"]
         got = zadoff_chu(length, tbl["zc_root"])
         exp = tbl["sequences"][key]
+        assert len(got) == len(exp) == length
         for i, ((gr, gi), (er, ei)) in enumerate(zip(got, exp)):
             assert abs(gr - er) < 1e-11 and abs(gi - ei) < 1e-11, f"{key}[{i}]"
 
@@ -614,7 +622,7 @@ def verify_ohf_001() -> None:
             g = gears_by_id[h["gear"]]
             assert g["narrow_mode"] == h["narrow_mode"], f"mode mismatch: {h['name']}"
             geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
-            exp_blk = expected_payload_blocks(g, geom, h["payload_len"], h["rv"])
+            exp_blk = expected_payload_blocks(g, geom, h["payload_len"], h["rv"], tbl)
             assert exp_blk == h["n_payload_blocks"], f"header block count mismatch: {h['name']} ({exp_blk} vs {h['n_payload_blocks']})"
             gidx = g["index"]
             body[1] = (gidx & 0x0F) | ((h["rv"] & 0x03) << 4) | narrow_flag
@@ -661,14 +669,16 @@ def verify_ohf_001() -> None:
         assert raw_hdr[0] == 0x42 and crc24q(raw_hdr[:15]) == int.from_bytes(raw_hdr[15:18], "big")
         g = gears_by_id[b["gear"]]
         geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
-        exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"])
+        exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"], tbl)
         assert exp_blocks == b["n_payload_blocks"] == raw_hdr[10], b["gear"]
 
     # 8b. OHF-001 Section 7.4 filters and a complete G1 burst synthesized from the spec
     taps = vec["filter_taps"]
+    g_wide = tbl["geometries"]["wide"]
+    g_narrow = tbl["geometries"]["narrow"]
     for key, got in (
-        ("rrc_wide_193", rrc_taps(8, 0.15, 24)),
-        ("rrc_narrow_1153", rrc_taps(48, 0.18, 24)),
+        ("rrc_wide_193", rrc_taps(g_wide["sps_at_19200hz"], g_wide["rrc_alpha"], g_wide["rrc_span_symbols"])),
+        ("rrc_narrow_1153", rrc_taps(g_narrow["sps_at_19200hz"], g_narrow["rrc_alpha"], g_narrow["rrc_span_symbols"])),
         ("kaiser_resample_5_2_121", kaiser_lpf(0.45 / 5.0, 121, 8.0)),
     ):
         exp = taps[key]
@@ -702,7 +712,7 @@ def verify_ohf_002() -> None:
     tbl = load_json("tables/ohfd_tables.json")
     vec = load_json("vectors/ohfd_vectors.json")
 
-    mask = ohfd_whitening_mask()
+    mask = ohfd_whitening_mask(tbl)
     assert bits_to_bytes(mask).hex() == tbl["whitening_lfsr"]["mask_432b_hex"]
 
     g_circ = [bytes.fromhex(h) for h in tbl["ldpc_g_circ_hex"]]
@@ -777,6 +787,8 @@ def cbor_head(major: int, val: int) -> bytes:
 
 def cbor_decode(buf: bytes, pos: int = 0):
     """Minimal RFC 8949 decoder (definite lengths); maps keep their wire key order."""
+    if pos >= len(buf):
+        raise ValueError("truncated CBOR input")
     ib = buf[pos]
     major, ai = ib >> 5, ib & 0x1F
     pos += 1
@@ -788,6 +800,8 @@ def cbor_decode(buf: bytes, pos: int = 0):
         val = ai
     else:
         n = {24: 1, 25: 2, 26: 4, 27: 8}[ai]
+        if pos + n > len(buf):
+            raise ValueError("truncated CBOR integer/length")
         val = int.from_bytes(buf[pos : pos + n], "big")
         pos += n
     if major == 0:
@@ -795,6 +809,8 @@ def cbor_decode(buf: bytes, pos: int = 0):
     if major == 1:
         return -1 - val, pos
     if major in (2, 3):
+        if pos + val > len(buf):
+            raise ValueError("truncated CBOR byte/text string")
         raw = buf[pos : pos + val]
         return (bytes(raw) if major == 2 else raw.decode("utf-8")), pos + val
     if major == 4:
@@ -842,8 +858,11 @@ CBOR_KEY_ORDER = {
     0x0B: ["qid", "freq_hz", "fallback_sec", "narrow", "reason"],
     0x0C: ["qid", "ok", "stage", "freq_hz", "reason"],
     ("dgram", 10): ["m", "x", "u", "r", "s", "g", "n"],
-    ("dgram", 13): ["op", "bid", "orig", "title", "size", "nblk", "bsz", "comp", "sha8"],
+    ("dgram", 13, "hdr"): ["op", "bid", "orig", "title", "size", "nblk", "bsz", "comp", "sha8"],
+    ("dgram", 13, "blk"): ["op", "bid", "orig", "idx", "nblk", "data"],
+    ("dgram", 13, "req"): ["op", "bid", "orig", "hdr", "miss"],
     ("dgram", 14): ["v", "orig", "seq", "hop", "sid", "data"],
+    "file_meta": ["name", "size", "sha256"],
 }
 
 
@@ -888,11 +907,17 @@ def verify_ohf_003() -> None:
         else:
             key = f["ftype"]
             body = raw[24:]
-        if key not in CBOR_KEY_ORDER:
-            continue
-        obj, end = cbor_decode(body)
-        assert end == len(body) and isinstance(obj, dict), f"CBOR body: {f['name']}"
-        order = CBOR_KEY_ORDER[key]
+        if key == ("dgram", 13):
+            obj, end = cbor_decode(body)
+            assert end == len(body) and isinstance(obj, dict), f"CBOR body: {f['name']}"
+            order_key = ("dgram", 13, obj["op"])
+        else:
+            if key not in CBOR_KEY_ORDER:
+                continue
+            obj, end = cbor_decode(body)
+            assert end == len(body) and isinstance(obj, dict), f"CBOR body: {f['name']}"
+            order_key = key
+        order = CBOR_KEY_ORDER[order_key]
         keys = list(obj)
         assert keys == [k for k in order if k in obj], f"CBOR key order {keys} != OHF-003 order {order}: {f['name']}"
         assert cbor_encode(obj) == body, f"CBOR re-encode mismatch: {f['name']}"
@@ -936,11 +961,19 @@ def verify_ohf_003() -> None:
         pos += 10 + slen
     assert pos == len(burst)
 
-    # Verify FILE framing `[4B meta_len][CBOR][raw]`
+    # Verify FILE framing `[4B meta_len][CBOR {name, size, sha256}][raw]`
     fv = vec["file_stream_vector"]
     framed = bytes.fromhex(fv["framed_hex"])
     raw_file = bytes.fromhex(fv["raw_hex"])
     meta_len = struct.unpack(">I", framed[:4])[0]
+    meta_bytes = framed[4 : 4 + meta_len]
+    meta, end = cbor_decode(meta_bytes)
+    assert end == len(meta_bytes) and isinstance(meta, dict), "FILE CBOR metadata"
+    assert list(meta) == CBOR_KEY_ORDER["file_meta"], f"FILE CBOR key order: {list(meta)}"
+    assert cbor_encode(meta) == meta_bytes, "FILE CBOR re-encode mismatch"
+    exp_sha = hashlib.sha256(raw_file).hexdigest()
+    assert meta["name"] == fv["name"] and meta["size"] == len(raw_file)
+    assert meta["sha256"] == fv["sha256"] == exp_sha
     assert framed[4 + meta_len :] == raw_file
 
     # Verify RFC 1950 zlib (and RFC 8878 zstd if stdlib compression.zstd or zstandard is present)

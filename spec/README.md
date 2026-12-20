@@ -20,7 +20,7 @@ Every normative lookup table and golden vector is generated directly from the co
 
 - **`tables/ohf_phy_v2_tables.json`** — All 11 gears (`G0`, `N1`–`N3`, `G1`–`G7`), Wide/Narrow geometries, exact normalized coordinates and Gray bit labels for all 7 constellations, all 6 `Z=24` QC-LDPC `H_d` matrices, all 5 IR-HARQ `(H_ext1, H_ext2)` pairs, LFSR preambles, and Zadoff-Chu Unique Words.
 - **`tables/ohfd_tables.json`** — `OHFD30`/`OHFD60`/`OHFD120` tier parameters, Base-38 & 6-bit text alphabets, 5-bit extended dBm power table, Gray 8-FSK map, Costas sync arrays, 432-bit whitening mask, and `Z=8` `QC-LDPC(432,144)` `H_base` & `G_circ` matrices.
-- **`vectors/l1_v2_vectors.json`** — CRC, Base-38 callsign, Maidenhead grid, `BurstHeader` / Micro-Beacon, QC-LDPC & IR-HARQ (`RV0`–`RV2`), interleaver, filler LFSR, CW ID, and full 11-gear burst digests.
+- **`vectors/l1_v2_vectors.json`** — CRC, Base-38 callsign, Maidenhead grid, `BurstHeader` / Micro-Beacon, QC-LDPC & IR-HARQ (`RV0`–`RV2`), interleaver, filler LFSR, CW ID, reference RRC/Kaiser `filter_taps`, and all 11 gear bursts (with 64-sample `usb_audio_excerpt` references and informative digests).
 - **`vectors/ohfd_vectors.json`** — End-to-end intermediate vectors (`info`, `CRC-24Q`, `LDPC`, `whitened+interleaved`, `172 symbols`) across all 8 schemas and 3 tiers.
 - **`vectors/l2_v2_vectors.json`** — 8-byte L2 addresses, all 12 L2 `FrameType` wire encodings, `FILE` stream framing, and raw `zstd`/`zlib` compression vectors.
 - **`verify_cleanroom.py`** — Standalone, zero-dependency Python 3 clean-room verifier implementing the normative bit-level algorithms strictly from `spec/tables/*.json` and checking every bit against `spec/vectors/*.json`.

@@ -69,7 +69,8 @@ Bits   | Mask | Name / Context-Specific Meaning
   4    | 0x10 | FLAG_URGENT (DATA preemptive chat priority)
        |      | FLAG_STREAM_ABORT_CAP (CONNECT / CONN_ACK file-transfer abort cap)
  6..5  | 0x60 | FLAG_RV (2-bit redundancy version hint, shifted by 5)
-  7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY / SACK narrow rec_gear)
+  7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY narrow-only session mode;
+       |      |              SACK narrow rec_gear qualifier)
        |      | FLAG_TX_EPOCH (DATA / SubFrame 1-bit transfer epoch toggle)
 ```
 
@@ -79,7 +80,7 @@ Every CBOR body in this document (control frames, and the `QSO`, `BULLETIN`, `RE
 - Integers, lengths and map sizes in the **shortest** RFC 8949 head form (preferred serialization, §4.2.1).
 - Map keys are text strings, emitted **in the order the keys are listed** in this document for that body (Section 4 table and Section 6 registry); optional keys that are absent are simply omitted. This is *not* the RFC 8949 §4.2.1 bytewise-sorted "core deterministic" order.
 - Booleans are `0xF4` / `0xF5`; byte strings (e.g. `sha8`, `data`) are major type 2.
-- No floating-point values appear in the published vectors. Receivers MUST accept half-, single- and double-precision floats wherever a numeric field is allowed, and MUST accept map keys in any order.
+- Integer fields MUST be encoded as CBOR integers (major types `0`/`1`). No floating-point values appear in the published vectors; receivers MUST accept half-, single- and double-precision floats (as well as integers) on dB/metric fields where floating-point values are permitted (`snr` and `evm` in `CONN_ACK` and legacy CBOR `SACK`), and MUST accept map keys in any order.
 
 ## 4. Frame Types (`ftype`) & Wire Payloads
 

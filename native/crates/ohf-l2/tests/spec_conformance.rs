@@ -444,8 +444,12 @@ fn build_l2_v2_vectors() -> Value {
     let zlib_bytes = hex_decode(FROZEN_ZLIB_HEX);
     assert_eq!(decompress_payload(&zstd_bytes, COMP_ZSTD).unwrap(), comp_input);
     assert_eq!(decompress_payload(&zlib_bytes, COMP_ZLIB).unwrap(), comp_input);
-    assert_eq!(compress_payload(comp_input, true, 4).1, COMP_ZSTD);
-    assert_eq!(compress_payload(comp_input, false, 4).1, COMP_ZLIB);
+    let (live_zstd, live_zstd_alg) = compress_payload(comp_input, true, 4);
+    assert_eq!(live_zstd_alg, COMP_ZSTD);
+    assert_eq!(decompress_payload(&live_zstd, COMP_ZSTD).unwrap(), comp_input);
+    let (live_zlib, live_zlib_alg) = compress_payload(comp_input, false, 4);
+    assert_eq!(live_zlib_alg, COMP_ZLIB);
+    assert_eq!(decompress_payload(&live_zlib, COMP_ZLIB).unwrap(), comp_input);
 
     json!({
         "spec": "OHF-003",
