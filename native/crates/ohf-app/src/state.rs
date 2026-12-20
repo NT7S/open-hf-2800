@@ -4623,6 +4623,86 @@ impl AppController {
         self.send_cmd_async(ControlCmd::OhfdDumpCapture);
     }
 
+    /// Ask the running daemon to build a local scrubbed ML telemetry preview `.zip` (does not upload).
+    pub fn ml_telemetry_preview(&self) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice("Modem is offline — start the modem first to preview a scrubbed ML bundle.");
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::MlTelemetryPreview) {
+                Ok(resp) if resp.ok => {
+                    let msg = if let Some(sum) = resp.extra.get("summary") {
+                        let path = sum.get("bundle_path").and_then(|v| v.as_str()).unwrap_or("ml_telemetry_preview.zip");
+                        let evs = sum.get("event_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let clips = sum.get("audio_clip_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let bytes = sum.get("zip_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                        format!(
+                            "ML telemetry preview saved to {path} ({evs} events, {clips} audio clips, {:.1} KB — not uploaded)",
+                            bytes as f64 / 1024.0
+                        )
+                    } else {
+                        "ML telemetry preview bundle generated (not uploaded).".to_owned()
+                    };
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(msg);
+                    }
+                }
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(resp.error.unwrap_or_else(|| "ML telemetry preview failed".into()));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(e.to_string());
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Trigger an immediate flush & upload of spooled ML training telemetry bundles.
+    pub fn ml_telemetry_upload_now(&self) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice("Modem is offline — start the modem first.");
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::MlTelemetryUploadNow) {
+                Ok(resp) if resp.ok => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice("ML telemetry upload queued — flushing spooled bundles in background.");
+                    }
+                }
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(resp.error.unwrap_or_else(|| "ML telemetry upload rejected".into()));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.set_last_notice(e.to_string());
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
     /// Attach an already-open daemon connection without the normal connect handshake.
     /// For frontend tests that run against a scripted fake daemon.
     #[doc(hidden)]

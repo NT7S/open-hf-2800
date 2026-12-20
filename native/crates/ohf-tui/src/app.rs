@@ -123,6 +123,9 @@ pub enum SetupField {
     AprsPort,
     SondeHubEnabled,
     PskReporterOhfdEnabled,
+    MlTelemetryEnabled,
+    MlTelemetryIncludeAudio,
+    MlTelemetryUrl,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -165,6 +168,9 @@ impl SetupField {
         Self::AprsPort,
         Self::SondeHubEnabled,
         Self::PskReporterOhfdEnabled,
+        Self::MlTelemetryEnabled,
+        Self::MlTelemetryIncludeAudio,
+        Self::MlTelemetryUrl,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -207,6 +213,9 @@ impl SetupField {
             Self::AprsPort => "APRS-IS Port",
             Self::SondeHubEnabled => "SondeHub Amateur Upload (Enter=toggle)",
             Self::PskReporterOhfdEnabled => "PSKReporter OHFD Spots (Enter=toggle)",
+            Self::MlTelemetryEnabled => "ML Training Telemetry Upload (Enter=toggle, opt-in)",
+            Self::MlTelemetryIncludeAudio => "ML Training RX Audio Clips (Enter=toggle, opt-in)",
+            Self::MlTelemetryUrl => "ML Training Telemetry Endpoint URL",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -330,6 +339,9 @@ impl SetupField {
             Self::AprsPort => cfg.aprs_port.to_string(),
             Self::SondeHubEnabled => yes_no(cfg.sondehub_enabled).into(),
             Self::PskReporterOhfdEnabled => yes_no(cfg.pskreporter_ohfd_enabled).into(),
+            Self::MlTelemetryEnabled => yes_no(cfg.ml_telemetry_enabled).into(),
+            Self::MlTelemetryIncludeAudio => yes_no(cfg.ml_telemetry_include_audio).into(),
+            Self::MlTelemetryUrl => cfg.ml_telemetry_url.clone(),
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1329,6 +1341,14 @@ impl TuiApp {
                 st.config.pskreporter_ohfd_enabled = !st.config.pskreporter_ohfd_enabled;
                 self.setup_dirty = true;
             }
+            SetupField::MlTelemetryEnabled => {
+                st.config.ml_telemetry_enabled = !st.config.ml_telemetry_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::MlTelemetryIncludeAudio => {
+                st.config.ml_telemetry_include_audio = !st.config.ml_telemetry_include_audio;
+                self.setup_dirty = true;
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1545,6 +1565,23 @@ impl TuiApp {
                     Ok(p) if p > 0 => st.config.aprs_port = p,
                     _ => err = Some("APRS-IS port must be 1..=65535".into()),
                 },
+                SetupField::MlTelemetryUrl => {
+                    let clean: String = trimmed
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+                        .collect();
+                    if clean.is_empty() {
+                        st.config.ml_telemetry_url =
+                            ohf_app::config::DEFAULT_ML_TELEMETRY_URL.to_owned();
+                    } else if ohf_app::config::is_valid_ml_telemetry_url(&clean) {
+                        st.config.ml_telemetry_url = clean;
+                    } else {
+                        err = Some(
+                            "ML telemetry URL must be https://... (or http://127.0.0.1 / http://localhost)"
+                                .into(),
+                        );
+                    }
+                }
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
             }
@@ -1582,7 +1619,10 @@ impl TuiApp {
         if matches!(outcome, CommandOutcome::Notice(_))
             && (trimmed.starts_with("/igate aprs")
                 || trimmed.starts_with("/igate sondehub")
-                || trimmed.starts_with("/igate psk"))
+                || trimmed.starts_with("/igate psk")
+                || trimmed.starts_with("/mltelem on")
+                || trimmed.starts_with("/mltelem off")
+                || trimmed.starts_with("/mltelem audio"))
         {
             self.setup_dirty = true;
         }
@@ -2271,6 +2311,27 @@ mod tests {
         assert_eq!(
             SetupField::PskReporterRig.value_from(&ctrl.state.lock().unwrap().config),
             "IC-7300"
+        );
+
+        // /mltelem config toggles mark setup_dirty; lookalike loopback URLs are rejected.
+        app.setup_dirty = false;
+        let (out, _) = app.run_command("/mltelem on");
+        assert!(matches!(out, CommandOutcome::Notice(_)));
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.ml_telemetry_enabled);
+
+        app.setup_dirty = false;
+        let (out, _) = app.run_command("/mltelem audio on");
+        assert!(matches!(out, CommandOutcome::Notice(_)));
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.ml_telemetry_include_audio);
+
+        app.setup_dirty = false;
+        app.apply_setup_text_edit(SetupField::MlTelemetryUrl, "http://localhost.evil.com/v1");
+        assert!(!app.setup_dirty);
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.ml_telemetry_url,
+            ohf_app::config::DEFAULT_ML_TELEMETRY_URL
         );
     }
 }

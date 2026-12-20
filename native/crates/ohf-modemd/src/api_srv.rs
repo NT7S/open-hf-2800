@@ -54,6 +54,7 @@ struct ApiInner {
     igate: Mutex<Option<Arc<ohf_igate::OhfIgate>>>,
     /// `(aprs passcode present, startup notice)` reported by the daemon for the iGate.
     igate_daemon_status: Mutex<(Option<bool>, Option<String>)>,
+    ml_telemetry: Mutex<Option<Arc<crate::ml_telemetry::MlTelemetryService>>>,
 }
 
 impl ApiInner {
@@ -83,6 +84,15 @@ impl ApiInner {
         } else {
             st.igate_active = Some(false);
             st.igate_last_error = notice;
+        }
+        if let Some(ref ml) = *self.ml_telemetry.lock().unwrap() {
+            let snap = ml.status();
+            st.ml_telemetry_enabled = Some(snap.enabled);
+            st.ml_telemetry_include_audio = snap.include_audio;
+            st.ml_telemetry_uploaded = snap.uploaded;
+            st.ml_telemetry_queued = snap.queued;
+            st.ml_telemetry_last_upload_utc = snap.last_upload_utc;
+            st.ml_telemetry_last_error = snap.last_error;
         }
         st
     }
@@ -131,7 +141,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -197,6 +207,10 @@ impl ApiInner {
             st.ohfd_tx_count,
             st.ohfd_rx_count,
             st.ohfd_last_error,
+            st.ml_telemetry_enabled,
+            st.ml_telemetry_uploaded,
+            st.ml_telemetry_queued,
+            st.ml_telemetry_last_error,
         )
     }
 
@@ -229,6 +243,10 @@ impl ApiInner {
         fields.insert("reason".into(), json!(reason));
         fields.insert("channel_busy".into(), json!(busy));
         fields.insert("ignore_busy".into(), json!(self.engine.is_ignore_busy()));
+        fields.insert("narrow_only".into(), json!(self.engine.is_narrow_only()));
+        if let Some(d) = self.engine.backend().cached_dial_freq_hz().filter(|&f| f > 0.0) {
+            fields.insert("dial_freq_hz".into(), json!(d.round() as i64));
+        }
         for (k, v) in &levels.fields {
             fields.insert(k.clone(), v.clone());
         }
@@ -266,6 +284,27 @@ impl ApiInner {
             let levels = backend.busy_levels();
             let period = backend.take_busy_period_stats();
             self.log_busy_snapshot(busy, &levels, "periodic", period);
+        }
+        let ml_opt = self.ml_telemetry.lock().unwrap().clone();
+        if let Some(ml) = ml_opt {
+            if let Some((label, clip_path, dur_sec)) = ml.maybe_capture_busy_clip(busy) {
+                let levels = backend.busy_levels();
+                let st = self.engine.get_status();
+                let mut fields = JsonMap::new();
+                fields.insert("label".into(), json!(label));
+                fields.insert("clip_file".into(), json!(clip_path.display().to_string()));
+                fields.insert("fs_hz".into(), json!(crate::ml_telemetry::ML_AUDIO_FS_HZ));
+                fields.insert("dur_sec".into(), json!((dur_sec * 1000.0).round() / 1000.0));
+                fields.insert("narrow_only".into(), json!(st.narrow_only));
+                if let Some(d) = st.dial_freq_hz.filter(|&f| f > 0.0) {
+                    fields.insert("dial_freq_hz".into(), json!(d.round() as i64));
+                }
+                fields.insert(
+                    "busy_levels".into(),
+                    JsonValue::Object(levels.fields.into_iter().collect()),
+                );
+                self.engine.log_event("busy_clip", fields);
+            }
         }
     }
 
@@ -1260,6 +1299,32 @@ impl ApiInner {
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
             }
+            "ML_TELEMETRY_PREVIEW" => {
+                let Some(ml) = self.ml_telemetry.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "ML telemetry collector is not initialized (logging disabled?)"});
+                };
+                match ml.build_preview() {
+                    Ok(summary) => json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "summary": summary,
+                    }),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "ML_TELEMETRY_UPLOAD_NOW" => {
+                let Some(ml) = self.ml_telemetry.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "ML telemetry collector is not initialized"});
+                };
+                match ml.trigger_upload_now() {
+                    Ok(st) => json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "status": st,
+                    }),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
             "OHFD_TX" => {
                 // Cheap early refusals; the full gate (`check_ohfd_tx_allowed`) runs once the
                 // carrier is known, just before keying.
@@ -1585,6 +1650,7 @@ impl L2ApiServer {
             ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
+            ml_telemetry: Mutex::new(None),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1894,6 +1960,10 @@ impl L2ApiServer {
         *self.inner.igate.lock().unwrap() = Some(ig);
     }
 
+    pub fn set_ml_telemetry(&self, ml: Arc<crate::ml_telemetry::MlTelemetryService>) {
+        *self.inner.ml_telemetry.lock().unwrap() = Some(ml);
+    }
+
     pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
         if let Ok(v) = serde_json::to_value(evt) {
             self.inner.broadcast(&v);
@@ -2082,6 +2152,7 @@ mod tests {
             ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
+            ml_telemetry: Mutex::new(None),
         };
         (api, engine)
     }
@@ -2573,6 +2644,7 @@ mod tests {
             ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
+            ml_telemetry: Mutex::new(None),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(

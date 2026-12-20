@@ -3176,6 +3176,7 @@ name = "ohf-modemd"
 version = "0.6.0"
 dependencies = [
  "base64",
+ "chrono",
  "clap",
  "ctrlc",
  "directories",
@@ -3190,6 +3191,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "zip",
 ]
 
 [[package]]

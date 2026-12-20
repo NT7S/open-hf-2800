@@ -179,6 +179,27 @@ fn live_cat_rig_name(state: &AppState) -> Option<&str> {
     ls.cat_rig_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Strip any embedded userinfo (`user:pass@`), query string (`?...`), or fragment (`#...`)
+/// from a URL before including it in diagnostics so credentials/tokens cannot leak.
+fn redact_url_for_diagnostics(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    if let Some((scheme, rest)) = no_query.split_once("://") {
+        let (auth, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host = auth.rsplit('@').next().unwrap_or(auth);
+        format!("{scheme}://{host}{path}")
+    } else {
+        no_query.to_owned()
+    }
+}
+
 /// Effective rig name for diagnostics: user-supplied `rig_model` if non-empty,
 /// otherwise the live CAT-detected `cat_rig_name`.
 fn effective_rig_model(state: &AppState, input: &DiagnosticReportInput) -> String {
@@ -250,6 +271,9 @@ pub fn capture_diagnostics_snapshot(
             "aprs_igate_enabled": state.config.aprs_igate_enabled,
             "sondehub_enabled": state.config.sondehub_enabled,
             "pskreporter_ohfd_enabled": state.config.pskreporter_ohfd_enabled,
+            "ml_telemetry_enabled": state.config.ml_telemetry_enabled,
+            "ml_telemetry_include_audio": state.config.ml_telemetry_include_audio,
+            "ml_telemetry_url": redact_url_for_diagnostics(&state.config.ml_telemetry_url),
         },
         "igate": {
             "active": state.link_status.as_ref().and_then(|s| s.igate_active),
@@ -715,5 +739,18 @@ mod tests {
             "zip missing OHFD debug json: {names:?}"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_diagnostics("https://user:secret@ohf-telemetry.nt7s.com/v1/telemetry?key=abc#frag"),
+            "https://ohf-telemetry.nt7s.com/v1/telemetry"
+        );
+        assert_eq!(
+            redact_url_for_diagnostics("https://ohf-telemetry.nt7s.com/v1/telemetry"),
+            "https://ohf-telemetry.nt7s.com/v1/telemetry"
+        );
+        assert_eq!(redact_url_for_diagnostics("  "), "");
     }
 }

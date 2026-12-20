@@ -184,6 +184,12 @@ pub fn seed_demo_state(st: &mut AppState) {
         igate_psk_forwarded: 0,
         igate_last_error: None,
         igate_aprs_passcode_set: None,
+        ml_telemetry_enabled: None,
+        ml_telemetry_include_audio: false,
+        ml_telemetry_uploaded: 0,
+        ml_telemetry_queued: 0,
+        ml_telemetry_last_upload_utc: None,
+        ml_telemetry_last_error: None,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

@@ -1,0 +1,59 @@
+# `open-hf-2800` Cloudflare Worker + R2 Telemetry Ingest
+
+Write-only HTTPS ingest receiver for opt-in, anonymized `open-hf-2800` ML training telemetry bundles (`POST /v1/telemetry`).
+
+- **Zero secrets in client binaries** — the endpoint is strictly write-only (never lists or reads R2).
+- **Free-tier friendly** — Cloudflare R2 includes 10 GB/month storage and zero egress fees; Workers free tier includes 100k requests/day.
+- **Hard validation** — enforces `X-OHF-Schema: 1`, UUID `X-OHF-Install-Id`, ZIP magic bytes (`PK\x03\x04`), and strict size caps (`512 KiB` JSONL-only, `3 MiB` with optional RX audio clips).
+- **No IP logging** — client IP addresses are never written to R2 metadata.
+
+## 1. Local Unit Tests
+
+```bash
+node --test tools/telemetry-ingest/test/worker.test.mjs
+```
+
+## 2. Deploy to Cloudflare Workers + R2
+
+```bash
+cd tools/telemetry-ingest
+
+# Sign in to Cloudflare (one-time)
+npx wrangler login
+
+# Create the private write-only R2 bucket (one-time)
+npx wrangler r2 bucket create ohf-ml-telemetry
+
+# Deploy the Worker
+npx wrangler deploy
+```
+
+### Attach Custom Domain (Recommended)
+In the Cloudflare Dashboard → **Workers & Pages** → `ohf-telemetry-ingest` → **Settings → Domains & Routes**, add a Custom Domain such as:
+
+```text
+ohf-telemetry.nt7s.com
+```
+
+Then verify:
+
+```bash
+curl -sS https://ohf-telemetry.nt7s.com/health
+# {"ok":true,"service":"ohf-telemetry-ingest","schema":1}
+```
+
+### Recommended Cloudflare WAF Rate-Limit Rule (Free Tier)
+Add one Cloudflare WAF rate-limiting rule on `ohf-telemetry.nt7s.com/v1/telemetry` (e.g., max **20 requests / 10 minutes per IP**) to guard against accidental client loops or spam.
+
+## 3. Sync Collected Data onto `random` for ML Training
+
+Create a read-only R2 API token in Cloudflare Dashboard → **R2 → Manage R2 API Tokens**, configure an `rclone` remote named `ohf-r2`, and sync down whenever you want to retrain:
+
+```bash
+rclone sync ohf-r2:ohf-ml-telemetry ~/datasets/open-hf-2800/raw/
+```
+
+Each uploaded `.zip` contains:
+- `manifest.json` — schema version, `open-hf-2800` version, OS/arch, CAT rig model, coarse 4-char `rx_grid4`, `install_id`, event counts, and audio clip inventory.
+- `telemetry.jsonl` — strict allowlist of scrubbed PHY/L2/ACM/BUSY/propagation JSONL events (callsigns salted-SHA256 hashed, grids truncated to 4 chars, zero chat/files/filenames/passcodes/paths).
+- `audio/*.wav` *(only when the operator explicitly opts into audio clips)* — short 12 kHz mono 16-bit WAV clips of `BUSY` assert events, clear-channel background noise references, and failed bursts.

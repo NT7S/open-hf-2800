@@ -815,6 +815,20 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     } else {
         args.push("--no-pskreporter-ohfd".into());
     }
+    if cfg.ml_telemetry_enabled {
+        args.push("--ml-telemetry".into());
+        if cfg.ml_telemetry_include_audio {
+            args.push("--ml-telemetry-audio".into());
+        } else {
+            args.push("--no-ml-telemetry-audio".into());
+        }
+        let url = cfg.ml_telemetry_url.trim();
+        if !url.is_empty() && url != crate::config::DEFAULT_ML_TELEMETRY_URL {
+            args.push(format!("--ml-telemetry-url={url}"));
+        }
+    } else {
+        args.push("--no-ml-telemetry".into());
+    }
 
     match cfg.ptt_kind {
         PttKind::Flrig => {
@@ -1561,6 +1575,27 @@ mod tests {
         assert!(on.iter().any(|a| a == "--sondehub"));
         assert!(on.iter().any(|a| a == "--pskreporter-ohfd"));
         assert!(!on.iter().any(|a| a.contains("passcode")));
+    }
+
+    #[test]
+    fn ml_telemetry_flags_default_off_and_forward_audio_and_custom_url() {
+        let mut cfg = ClientConfig::default();
+        assert!(!cfg.ml_telemetry_enabled);
+        assert!(!cfg.ml_telemetry_include_audio);
+        let def = build_daemon_args(&cfg, None);
+        assert!(def.iter().any(|a| a == "--no-ml-telemetry"));
+        assert!(!def.iter().any(|a| a == "--ml-telemetry"));
+        assert!(!def.iter().any(|a| a == "--ml-telemetry-audio"));
+
+        cfg.ml_telemetry_enabled = true;
+        cfg.ml_telemetry_include_audio = true;
+        cfg.ml_telemetry_url = "https://collector.example.org/v1/telemetry".into();
+        let on = build_daemon_args(&cfg, None);
+        assert!(on.iter().any(|a| a == "--ml-telemetry"));
+        assert!(on.iter().any(|a| a == "--ml-telemetry-audio"));
+        assert!(on
+            .iter()
+            .any(|a| a == "--ml-telemetry-url=https://collector.example.org/v1/telemetry"));
     }
 
     #[test]

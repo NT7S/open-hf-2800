@@ -12,6 +12,7 @@ ohf-l2.workspace = true
 ohf-rig.workspace = true
 ohf-igate.workspace = true
 base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 directories.workspace = true
@@ -19,6 +20,8 @@ num-complex.workspace = true
 realfft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

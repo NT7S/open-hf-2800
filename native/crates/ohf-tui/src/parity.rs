@@ -103,6 +103,9 @@ impl FrontendParity for TuiParity {
             UiFeature::AudioHealthWatchdog => FeatureSupport::Supported(
                 "Header bar RX STALLED / RX SILENT / TX AUDIO ERR badges + chat/notice alerts",
             ),
+            UiFeature::MlTrainingTelemetry => FeatureSupport::Supported(
+                "Tab 5 Setup opt-in ML telemetry + audio clip toggles & endpoint URL + /mltelem [status|on|off|audio|preview|upload]",
+            ),
         }
     }
 }

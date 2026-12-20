@@ -1,0 +1,18 @@
+name = "ohf-telemetry-ingest"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Write-only R2 bucket storing anonymized open-hf-2800 ML training telemetry bundles.
+# Create once with:
+#   npx wrangler r2 bucket create ohf-ml-telemetry
+[[r2_buckets]]
+binding = "TELEMETRY_BUCKET"
+bucket_name = "ohf-ml-telemetry"
+
+[vars]
+# Maximum allowed bundle size in bytes when X-OHF-Has-Audio != "1" (JSONL-only).
+MAX_JSONL_BYTES = "524288"
+# Maximum allowed bundle size in bytes when X-OHF-Has-Audio == "1" (JSONL + WAV clips).
+MAX_AUDIO_BYTES = "3145728"
+# Minimum accepted telemetry schema version.
+SUPPORTED_SCHEMA = "1"

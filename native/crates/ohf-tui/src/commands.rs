@@ -739,6 +739,81 @@ pub fn execute_input_line(
             }
         }
 
+        "/mltelem" => {
+            let sub = rest.first().copied().unwrap_or("status").to_ascii_lowercase();
+            match sub.as_str() {
+                "status" | "" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let (active, audio_on, up, q, last_utc, err) = st
+                        .link_status
+                        .as_ref()
+                        .map(|ls| {
+                            (
+                                ls.ml_telemetry_enabled.unwrap_or(false),
+                                ls.ml_telemetry_include_audio,
+                                ls.ml_telemetry_uploaded,
+                                ls.ml_telemetry_queued,
+                                ls.ml_telemetry_last_upload_utc.clone(),
+                                ls.ml_telemetry_last_error.clone(),
+                            )
+                        })
+                        .unwrap_or((false, false, 0, 0, None, None));
+                    let mut msg = format!(
+                        "ML Telemetry {} | cfg: {} (audio: {}) | uploaded {up}, queued {q}",
+                        if active {
+                            if audio_on { "ON+AUDIO" } else { "ON" }
+                        } else {
+                            "OFF"
+                        },
+                        if st.config.ml_telemetry_enabled { "on" } else { "off" },
+                        if st.config.ml_telemetry_include_audio { "on" } else { "off" },
+                    );
+                    if let Some(t) = last_utc {
+                        msg.push_str(&format!(" | last {t}"));
+                    }
+                    if let Some(e) = err {
+                        msg.push_str(&format!(" | err: {e}"));
+                    }
+                    CommandOutcome::Notice(msg)
+                }
+                "on" | "off" => {
+                    let next = sub == "on";
+                    {
+                        let mut st = ctrl.state.lock().unwrap();
+                        st.config.ml_telemetry_enabled = next;
+                    }
+                    CommandOutcome::Notice(format!(
+                        "ML training telemetry set to {} — Save & Reconnect in Setup (5) to apply.",
+                        if next { "ON" } else { "OFF" }
+                    ))
+                }
+                "audio" => {
+                    let mut st = ctrl.state.lock().unwrap();
+                    let next = match parse_on_off(rest.get(1).copied(), st.config.ml_telemetry_include_audio) {
+                        Ok(v) => v,
+                        Err(e) => return CommandOutcome::Error(e),
+                    };
+                    st.config.ml_telemetry_include_audio = next;
+                    drop(st);
+                    CommandOutcome::Notice(format!(
+                        "ML training RX audio clips set to {} — Save & Reconnect in Setup (5) to apply.",
+                        if next { "ON" } else { "OFF" }
+                    ))
+                }
+                "preview" => {
+                    ctrl.ml_telemetry_preview();
+                    CommandOutcome::Notice("Building local scrubbed ML telemetry preview bundle...".into())
+                }
+                "upload" => {
+                    ctrl.ml_telemetry_upload_now();
+                    CommandOutcome::Notice("Triggering ML telemetry spool flush & upload...".into())
+                }
+                _ => CommandOutcome::Error(
+                    "Usage: /mltelem [status|on|off|audio on|off|preview|upload]".into(),
+                ),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {
