@@ -310,13 +310,53 @@ pub fn is_loopback_url(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
-/// Validate endpoint URL scheme (`https://`, or `http://` only for exact loopback testing).
+/// Validate endpoint URL scheme (`https://` with non-empty host and no userinfo, or `http://`
+/// ONLY for exact loopback hosts `127.0.0.1`, `localhost`, `[::1]`).
 pub fn validate_endpoint_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("ML telemetry endpoint URL is empty".into());
     }
-    if trimmed.starts_with("https://") || is_loopback_url(trimmed) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err("ML telemetry endpoint URL must not contain whitespace or control chars".into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("ML telemetry https:// URL must specify a host without userinfo".into());
+        }
+        let host = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                return Err("ML telemetry https:// URL has invalid IPv6 host".into());
+            };
+            let after_bracket = &after_open[close + 1..];
+            if !after_bracket.is_empty()
+                && !after_bracket
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err("ML telemetry https:// URL has invalid port".into());
+            }
+            &after_open[..close]
+        } else {
+            match authority.split_once(':') {
+                Some((h, p))
+                    if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    h
+                }
+                Some(_) => return Err("ML telemetry https:// URL has invalid port".into()),
+                None => authority,
+            }
+        };
+        if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+            return Err("ML telemetry https:// URL must specify a valid host".into());
+        }
+        Ok(())
+    } else if is_loopback_url(trimmed) {
         Ok(())
     } else {
         Err("ML telemetry endpoint URL must use https:// (http:// is allowed only for localhost)".into())
@@ -397,7 +437,7 @@ pub fn load_or_create_install_id(log_dir: &Path) -> String {
     }
     let id = generate_uuid_v4();
     let _ = fs::create_dir_all(log_dir);
-    let _ = fs::write(&path, format!("{id}\n"));
+    let _ = write_private_file(&path, format!("{id}\n").as_bytes());
     id
 }
 
@@ -620,7 +660,8 @@ fn is_valid_busy_branch(s: &str) -> bool {
         && s.split('+').all(|part| {
             matches!(
                 part,
-                "wideband"
+                "startup_tonal"
+                    | "wideband"
                     | "tonal"
                     | "peak"
                     | "slow"
@@ -659,46 +700,172 @@ fn is_valid_busy_band(s: &str) -> bool {
     band_ok && mode_ok
 }
 
-/// Strictly scrub a BUSY levels / period / inputs map: numeric & boolean values ONLY, plus the
-/// three exact enum string keys `branch` (`tonal+peak`), `votes` (`3/5`), and `band` (`40m|narrow`).
-fn scrub_busy_map(map: &JsonMap<String, JsonValue>, depth: usize) -> JsonMap<String, JsonValue> {
+const BUSY_TOP_NUMERIC_KEYS: &[&str] = &[
+    "dial_freq_hz",
+    "in_band_dbfs",
+    "floor_dbfs",
+    "tonal_db",
+    "peak_db",
+    "wideband_thresh_db",
+    "tonal_thresh_db",
+    "startup_tonal_thresh_db",
+    "peak_thresh_db",
+    "votes_needed",
+    "peak_stat_db",
+    "tonal_learned_db",
+    "tonal_noise_p50_db",
+    "peak_learned_db",
+    "peak_noise_p50_db",
+    "tonal_noise_p99_db",
+    "peak_noise_p99_db",
+    "busy_hold_sec",
+    "tonal_base_db",
+    "peak_base_db",
+    "learned_hops",
+    "learned_slots",
+    "signal_evidence",
+    "slow_contrast_db",
+    "slow_thresh_db",
+    "crest_db",
+];
+
+const BUSY_TOP_BOOL_KEYS: &[&str] = &[
+    "channel_busy",
+    "ignore_busy",
+    "narrow_only",
+    "adaptive",
+    "adapt_ready",
+    "adapt_held",
+    "band_restored",
+    "impulsive_static",
+];
+
+const BUSY_BRANCH_MARGIN_KEYS: &[&str] = &[
+    "startup_tonal",
+    "wideband",
+    "tonal",
+    "peak",
+    "evidence",
+    "slow",
+];
+
+const BUSY_INPUT_NUMERIC_KEYS: &[&str] = &[
+    "tonal_margin_db",
+    "peak_margin_db",
+    "wideband_margin_db",
+    "slow_margin_db",
+    "slow_confirm_db",
+    "crest_db",
+];
+
+const BUSY_INPUT_BOOL_KEYS: &[&str] = &["impulsive_static", "evidence_hit", "frame_busy"];
+
+const BUSY_PERIOD_NUMERIC_KEYS: &[&str] = &["period_sec", "busy_share", "flips"];
+
+const BUSY_HOT_BRANCH_KEYS: &[&str] = &[
+    "startup_tonal",
+    "wideband",
+    "tonal",
+    "peak",
+    "evidence",
+    "slow",
+    "?",
+];
+
+fn scrub_busy_branch_margins(map: &JsonMap<String, JsonValue>) -> JsonMap<String, JsonValue> {
     let mut out = JsonMap::new();
-    if depth > 3 {
-        return out;
+    for &k in BUSY_BRANCH_MARGIN_KEYS {
+        copy_num(map, &mut out, k);
     }
-    for (k, v) in map {
-        if k.len() > 48 || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            continue;
+    out
+}
+
+fn scrub_busy_inputs(map: &JsonMap<String, JsonValue>) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for &k in BUSY_INPUT_NUMERIC_KEYS {
+        copy_num(map, &mut out, k);
+    }
+    for &k in BUSY_INPUT_BOOL_KEYS {
+        copy_bool(map, &mut out, k);
+    }
+    if let Some(s) = map.get("branch").and_then(JsonValue::as_str) {
+        let t = s.trim();
+        if is_valid_busy_branch(t) {
+            out.insert("branch".into(), JsonValue::String(t.to_owned()));
         }
-        match v {
-            JsonValue::Number(_) | JsonValue::Bool(_) => {
-                out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+fn scrub_busy_period(map: &JsonMap<String, JsonValue>) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for &k in BUSY_PERIOD_NUMERIC_KEYS {
+        copy_num(map, &mut out, k);
+    }
+    if let Some(hot) = map.get("hot_share_by_branch").and_then(JsonValue::as_object) {
+        let mut sub = JsonMap::new();
+        for &k in BUSY_HOT_BRANCH_KEYS {
+            copy_num(hot, &mut sub, k);
+        }
+        if !sub.is_empty() {
+            out.insert("hot_share_by_branch".into(), JsonValue::Object(sub));
+        }
+    }
+    out
+}
+
+/// Strictly scrub a BUSY snapshot / `busy_levels` map using an explicit per-key allowlist so no
+/// unreviewed future field (numeric, bool, or string) can pass through into uploaded bundles.
+fn scrub_busy_map(map: &JsonMap<String, JsonValue>, _depth: usize) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for &k in BUSY_TOP_NUMERIC_KEYS {
+        copy_num(map, &mut out, k);
+    }
+    for &k in BUSY_TOP_BOOL_KEYS {
+        copy_bool(map, &mut out, k);
+    }
+    if let Some(s) = map.get("branch").and_then(JsonValue::as_str) {
+        let t = s.trim();
+        if is_valid_busy_branch(t) {
+            out.insert("branch".into(), JsonValue::String(t.to_owned()));
+        }
+    }
+    if let Some(s) = map.get("votes").and_then(JsonValue::as_str) {
+        let t = s.trim();
+        if is_valid_busy_votes(t) {
+            out.insert("votes".into(), JsonValue::String(t.to_owned()));
+        }
+    }
+    if let Some(s) = map.get("band").and_then(JsonValue::as_str) {
+        let t = s.trim();
+        if is_valid_busy_band(t) {
+            out.insert("band".into(), JsonValue::String(t.to_owned()));
+        }
+    }
+    if let Some(s) = map.get("reason").and_then(JsonValue::as_str) {
+        let t = s.trim();
+        if matches!(t, "busy_change" | "periodic") {
+            out.insert("reason".into(), JsonValue::String(t.to_owned()));
+        }
+    }
+    if let Some(bm) = map.get("branch_margins_db").and_then(JsonValue::as_object) {
+        let cleaned = scrub_busy_branch_margins(bm);
+        if !cleaned.is_empty() {
+            out.insert("branch_margins_db".into(), JsonValue::Object(cleaned));
+        }
+    }
+    for k in ["inputs", "assert_inputs", "release_inputs"] {
+        if let Some(sub) = map.get(k).and_then(JsonValue::as_object) {
+            let cleaned = scrub_busy_inputs(sub);
+            if !cleaned.is_empty() {
+                out.insert(k.into(), JsonValue::Object(cleaned));
             }
-            JsonValue::String(s) => {
-                let t = s.trim();
-                let ok = match k.as_str() {
-                    "branch" => is_valid_busy_branch(t),
-                    "votes" => is_valid_busy_votes(t),
-                    "band" => is_valid_busy_band(t),
-                    "reason" => matches!(t, "busy_change" | "periodic"),
-                    _ => false,
-                };
-                if ok {
-                    out.insert(k.clone(), JsonValue::String(t.to_owned()));
-                }
-            }
-            JsonValue::Object(sub) => {
-                let cleaned = scrub_busy_map(sub, depth + 1);
-                if !cleaned.is_empty() {
-                    out.insert(k.clone(), JsonValue::Object(cleaned));
-                }
-            }
-            JsonValue::Array(arr) => {
-                if arr.len() <= 64 && arr.iter().all(|x| x.is_number() || x.is_boolean()) {
-                    out.insert(k.clone(), JsonValue::Array(arr.clone()));
-                }
-            }
-            JsonValue::Null => {}
+        }
+    }
+    if let Some(period) = map.get("period").and_then(JsonValue::as_object) {
+        let cleaned = scrub_busy_period(period);
+        if !cleaned.is_empty() {
+            out.insert("period".into(), JsonValue::Object(cleaned));
         }
     }
     out
@@ -2309,7 +2476,237 @@ mod tests {
         assert!(!is_loopback_url("http://localhost@attacker.com/v1/telemetry"));
         assert!(!is_loopback_url("http://evil.example/v1/telemetry"));
         assert!(validate_endpoint_url(DEFAULT_ML_TELEMETRY_URL).is_ok());
+        assert!(validate_endpoint_url("https://").is_err());
+        assert!(validate_endpoint_url("https:///v1/telemetry").is_err());
+        assert!(validate_endpoint_url("https://user:pass@example.com/v1/telemetry").is_err());
+        assert!(validate_endpoint_url("https://example.com:bad/v1/telemetry").is_err());
         assert!(validate_endpoint_url("http://localhost.attacker.com/v1/telemetry").is_err());
+    }
+
+    #[test]
+    fn install_id_and_salt_files_use_0600_mode_on_unix() {
+        let dir = temp_dir("priv_perms");
+        let id = load_or_create_install_id(&dir);
+        let salt = load_or_create_callsign_salt(&dir);
+        assert!(is_valid_uuid(&id));
+        assert_eq!(salt.len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let id_mode = fs::metadata(dir.join("ml_install_id.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let salt_mode = fs::metadata(dir.join("ml_callsign_salt.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(id_mode, 0o600, "ml_install_id.txt must be 0600");
+            assert_eq!(salt_mode, 0o600, "ml_callsign_salt.txt must be 0600");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_busy_snapshot_accepts_live_detector_and_drops_unknown_keys() {
+        let mut det = ohf_rig::ChannelBusyDetector::new(ohf_rig::BusyDetectorConfig::default());
+        det.request_band_context(Some("40m|narrow"), true);
+        // Deterministic pseudo-white noise so the detector learns a real sub-band floor, then a
+        // strong 1 kHz tone so wideband+tonal+peak branches trip.
+        let mut lcg: u64 = 0x1234_5678_9abc_def0;
+        let mut next_noise = || -> f64 {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((lcg >> 33) as f64) / ((1u64 << 31) as f64) - 0.5;
+            u * 0.002
+        };
+        // First exercise startup_tonal before floor history settles, then warm up and trip wideband+tonal+peak.
+        let loud: Vec<f64> = (0..4800)
+            .map(|i| 0.35 * (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 48_000.0).sin())
+            .collect();
+        det.push(&loud);
+        let startup_snap = det.busy_levels_snapshot();
+        let mut raw_startup = JsonMap::new();
+        raw_startup.insert("ts_utc".into(), json!("2026-12-20T12:00:00Z"));
+        raw_startup.insert("kind".into(), json!("busy_snapshot"));
+        for (k, v) in startup_snap.fields {
+            raw_startup.insert(k, v);
+        }
+        let scrubbed_startup =
+            scrub_session_event(&JsonValue::Object(raw_startup).to_string(), "salt", &HashSet::new())
+                .expect("startup busy_snapshot");
+        assert_eq!(
+            scrubbed_startup.get("branch").and_then(JsonValue::as_str),
+            Some("startup_tonal")
+        );
+
+        let mut det2 = ohf_rig::ChannelBusyDetector::new(ohf_rig::BusyDetectorConfig::default());
+        det2.request_band_context(Some("40m|narrow"), true);
+        for _ in 0..35 {
+            let quiet: Vec<f64> = (0..4800).map(|_| next_noise()).collect();
+            det2.push(&quiet);
+        }
+        for _ in 0..6 {
+            det2.push(&loud);
+        }
+        let snap = det2.busy_levels_snapshot();
+        let period = det2.take_period_stats();
+        let mut raw = JsonMap::new();
+        raw.insert("ts_utc".into(), json!("2026-12-20T12:00:00Z"));
+        raw.insert("kind".into(), json!("busy_snapshot"));
+        raw.insert("reason".into(), json!("periodic"));
+        raw.insert("channel_busy".into(), json!(true));
+        raw.insert("ignore_busy".into(), json!(false));
+        raw.insert("narrow_only".into(), json!(true));
+        raw.insert("dial_freq_hz".into(), json!(7_104_000));
+        for (k, v) in snap.fields {
+            raw.insert(k, v);
+        }
+        raw.insert("period".into(), period);
+        // Inject unreviewed numeric, boolean, and string keys: all MUST be dropped by the allowlist.
+        raw.insert("unreviewed_numeric".into(), json!(12345));
+        raw.insert("unreviewed_bool".into(), json!(true));
+        raw.insert("secret_leak".into(), json!("TOP_SECRET"));
+
+        let line = JsonValue::Object(raw).to_string();
+        let scrubbed = scrub_session_event(&line, "salt", &HashSet::new()).expect("busy_snapshot");
+        let obj = scrubbed.as_object().unwrap();
+        assert_eq!(obj.get("reason").and_then(JsonValue::as_str), Some("periodic"));
+        assert_eq!(obj.get("band").and_then(JsonValue::as_str), Some("40m|narrow"));
+        assert!(obj.get("in_band_dbfs").is_some());
+        assert!(obj.get("votes").and_then(JsonValue::as_str).is_some());
+        assert!(obj.get("branch").and_then(JsonValue::as_str).is_some_and(|b| b.contains("tonal")));
+        assert!(obj.get("branch_margins_db").and_then(JsonValue::as_object).is_some());
+        assert!(obj.get("inputs").and_then(JsonValue::as_object).is_some());
+        assert!(obj.get("period").and_then(JsonValue::as_object).is_some());
+        assert!(!obj.contains_key("unreviewed_numeric"));
+        assert!(!obj.contains_key("unreviewed_bool"));
+        assert!(!obj.contains_key("secret_leak"));
+    }
+
+    #[test]
+    fn curl_transport_posts_retries_and_cancels_promptly_on_stop() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let dir = temp_dir("curl_loopback");
+        let zip_path = dir.join("bundle.zip");
+        fs::write(&zip_path, b"PK\x03\x04test-zip-payload").unwrap();
+        let mut transport = CurlHttpPostTransport::new("0.6.1", 25);
+        let headers = [
+            ("X-OHF-Schema", "1".to_owned()),
+            ("X-OHF-Install-Id", "11111111-2222-4333-8444-555555555555".to_owned()),
+            ("X-OHF-Has-Audio", "0".to_owned()),
+        ];
+
+        // 1) Happy-path 202 Accepted: verify real curl POST headers + body bytes.
+        let listener_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_ok = listener_ok.local_addr().unwrap().port();
+        let req_capture = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cap_clone = Arc::clone(&req_capture);
+        let srv_ok = thread::spawn(move || {
+            let (mut stream, _) = listener_ok.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let mut all = Vec::new();
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if all.windows(16).any(|w| w == b"test-zip-payload") {
+                    break;
+                }
+            }
+            *cap_clone.lock().unwrap() = all;
+            let body = r#"{"ok":true,"id":"test"}"#;
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let cancel_ok = AtomicBool::new(false);
+        let res_ok = transport.post_zip(
+            &format!("http://127.0.0.1:{port_ok}/v1/telemetry"),
+            &zip_path,
+            &headers,
+            &cancel_ok,
+        );
+        let _ = srv_ok.join();
+        assert!(res_ok.is_ok(), "real curl POST should succeed: {res_ok:?}");
+        let raw_req = String::from_utf8_lossy(&req_capture.lock().unwrap()).to_string();
+        assert!(raw_req.starts_with("POST /v1/telemetry "), "{raw_req}");
+        assert!(raw_req.to_ascii_lowercase().contains("x-ohf-schema: 1"));
+        assert!(raw_req.contains("test-zip-payload"));
+
+        // 2) Non-2xx (500) returns Err so the worker keeps the bundle queued for retry.
+        let listener_err = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_err = listener_err.local_addr().unwrap().port();
+        let srv_err = thread::spawn(move || {
+            let (mut stream, _) = listener_err.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+            );
+        });
+        let res_err = transport.post_zip(
+            &format!("http://127.0.0.1:{port_err}/v1/telemetry"),
+            &zip_path,
+            &headers,
+            &cancel_ok,
+        );
+        let _ = srv_err.join();
+        assert!(
+            res_err.as_ref().is_err_and(|e| e.contains("HTTP 500")),
+            "expected HTTP 500 err, got: {res_err:?}"
+        );
+
+        // 3) Stalled server: flipping cancel kills in-flight curl promptly (well below --max-time).
+        let listener_stall = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_stall = listener_stall.local_addr().unwrap().port();
+        let release_stall = Arc::new(AtomicBool::new(false));
+        let rel_clone = Arc::clone(&release_stall);
+        let srv_stall = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener_stall.accept() {
+                while !rel_clone.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let cancel_stall = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_stall);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let res_cancel = transport.post_zip(
+            &format!("http://127.0.0.1:{port_stall}/v1/telemetry"),
+            &zip_path,
+            &headers,
+            &cancel_stall,
+        );
+        let elapsed = t0.elapsed();
+        release_stall.store(true, Ordering::Relaxed);
+        let _ = trigger.join();
+        let _ = srv_stall.join();
+        assert!(
+            res_cancel
+                .as_ref()
+                .is_err_and(|e| e.contains("cancelled")),
+            "expected cancel error, got: {res_cancel:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stop() cancel took too long ({elapsed:?})"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

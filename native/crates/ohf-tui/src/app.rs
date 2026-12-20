@@ -214,7 +214,9 @@ impl SetupField {
             Self::SondeHubEnabled => "SondeHub Amateur Upload (Enter=toggle)",
             Self::PskReporterOhfdEnabled => "PSKReporter OHFD Spots (Enter=toggle)",
             Self::MlTelemetryEnabled => "ML Training Telemetry Upload (Enter=toggle, opt-in)",
-            Self::MlTelemetryIncludeAudio => "ML Training RX Audio Clips (Enter=toggle, opt-in)",
+            Self::MlTelemetryIncludeAudio => {
+                "ML Training RX Audio Clips (Enter=toggle, raw audio can identify stations)"
+            }
             Self::MlTelemetryUrl => "ML Training Telemetry Endpoint URL",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",

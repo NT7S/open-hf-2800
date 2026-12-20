@@ -3477,15 +3477,15 @@ impl OhfGuiApp {
                         ui.add_enabled_ui(cfg.ml_telemetry_enabled, |ui| {
                             ui.checkbox(
                                 &mut cfg.ml_telemetry_include_audio,
-                                "Also include short RX audio clips (BUSY assert/clear & failed bursts, <= 2.5 MB)",
+                                "Also include short RX audio clips (raw audio can identify stations, <= 2.5 MB)",
                             )
                             .on_hover_text(
-                                "Captures short 3 s 12 kHz mono clips on BUSY transitions, clear background noise, and failed bursts for ML Channel-Busy training. Audio may contain nearby band signals.",
+                                "Captures short 3 s 12 kHz mono clips on BUSY transitions and clear background noise (plus failed-burst WAVs when 'Save failed-burst WAVs' is also enabled). Unlike JSONL, raw RX audio waveforms are NOT anonymized and can contain decodable OHF headers, voice, CW, or other digital modes.",
                             );
                         });
                         ui.label(
                             RichText::new(
-                                "Privacy: strict allowlist — callsigns salted-hashed, grids truncated to 4 chars; never uploads chat, files, filenames, passcodes, or local paths.",
+                                "JSONL privacy: strict allowlist — callsigns salted-hashed, grids truncated to 4 chars; never uploads chat, files, filenames, passcodes, or local paths. Optional audio clips carry raw band audio.",
                             )
                             .size(10.0)
                             .color(Color32::from_rgb(145, 165, 185)),
@@ -3531,7 +3531,7 @@ impl OhfGuiApp {
                         {
                             ui.label(
                                 RichText::new(
-                                    "Endpoint URL must be https://... (or http://localhost / http://127.0.0.1 for local testing).",
+                                    "Endpoint URL must be https://... with no userinfo (or http://localhost / http://127.0.0.1 for local testing).",
                                 )
                                 .size(10.0)
                                 .color(Color32::from_rgb(245, 165, 95)),
@@ -4167,6 +4167,8 @@ impl OhfGuiApp {
             });
 
             let busy_fields = (cfg.busy_sensitivity.clone(), cfg.busy_threshold_offset_db);
+            let ml_telem_url_ok = cfg.ml_telemetry_url.trim().is_empty()
+                || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url);
             drop(st);
             if let Some((g, force)) = live_gain_update.take() {
                 self.push_live_tx_gain(g, is_connected, force);
@@ -4279,7 +4281,8 @@ impl OhfGuiApp {
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
-                    && self.aprs_port_err.is_none();
+                    && self.aprs_port_err.is_none()
+                    && ml_telem_url_ok;
                 let start_label = if lifecycle_busy {
                     "Starting / Stopping Modem..."
                 } else {

@@ -471,8 +471,9 @@ fn default_ml_telemetry_url() -> String {
 }
 
 /// Exact host-boundary validator for the ML telemetry ingest URL: accepts `https://` with a
-/// non-empty host, or plain `http://` ONLY for exact loopback hosts (`127.0.0.1`, `localhost`,
-/// `[::1]`) — rejecting lookalikes such as `http://localhost.evil.com/...`.
+/// non-empty host (and no embedded `user:pass@` userinfo), or plain `http://` ONLY for exact
+/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) — rejecting lookalikes such as
+/// `http://localhost.evil.com/...` and empty hosts like `https://`.
 pub fn is_valid_ml_telemetry_url(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_ascii_control()) {
@@ -480,7 +481,34 @@ pub fn is_valid_ml_telemetry_url(raw: &str) -> bool {
     }
     if let Some(rest) = s.strip_prefix("https://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return !authority.is_empty() && !authority.starts_with(':');
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                return false;
+            };
+            let after_bracket = &after_open[close + 1..];
+            if !after_bracket.is_empty()
+                && !after_bracket
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return false;
+            }
+            &after_open[..close]
+        } else {
+            match authority.split_once(':') {
+                Some((h, p))
+                    if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    h
+                }
+                Some(_) => return false,
+                None => authority,
+            }
+        };
+        return !host.is_empty() && !host.starts_with('.') && !host.ends_with('.');
     }
     if let Some(rest) = s.strip_prefix("http://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1356,6 +1384,10 @@ mod tests {
         assert!(is_valid_ml_telemetry_url("http://[::1]:8787/v1/telemetry"));
 
         assert!(!is_valid_ml_telemetry_url(""));
+        assert!(!is_valid_ml_telemetry_url("https://"));
+        assert!(!is_valid_ml_telemetry_url("https:///v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("https://user:pass@example.com/v1/telemetry"));
+        assert!(!is_valid_ml_telemetry_url("https://example.com:badport/v1"));
         assert!(!is_valid_ml_telemetry_url("http://example.com/v1/telemetry"));
         assert!(!is_valid_ml_telemetry_url("http://localhost.evil.com/v1/telemetry"));
         assert!(!is_valid_ml_telemetry_url("http://127.0.0.1.evil.com/v1/telemetry"));

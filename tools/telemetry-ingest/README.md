@@ -4,7 +4,7 @@ Write-only HTTPS ingest receiver for opt-in, anonymized `open-hf-2800` ML traini
 
 - **Zero secrets in client binaries** — the endpoint is strictly write-only (never lists or reads R2).
 - **Free-tier friendly** — Cloudflare R2 includes 10 GB/month storage and zero egress fees; Workers free tier includes 100k requests/day.
-- **Hard validation** — enforces `X-OHF-Schema: 1`, UUID `X-OHF-Install-Id`, ZIP magic bytes (`PK\x03\x04`), and strict size caps (`512 KiB` JSONL-only, `3 MiB` with optional RX audio clips).
+- **Hard validation** — enforces `X-OHF-Schema: 1`, UUID `X-OHF-Install-Id`, full ZIP Central Directory entry allowlisting (`manifest.json`, `telemetry.jsonl`, `audio/<safe>.wav` — blocking path traversal, zip bombs, and mismatched `X-OHF-Has-Audio` flags), and strict size caps (`512 KiB` JSONL-only, `3 MiB` with optional RX audio clips).
 - **No IP logging** — client IP addresses are never written to R2 metadata.
 
 ## 1. Local Unit Tests
@@ -50,4 +50,4 @@ rclone sync ohf-r2:ohf-ml-telemetry ~/datasets/open-hf-2800/raw/
 Each uploaded `.zip` contains:
 - `manifest.json` — schema version, `open-hf-2800` version, OS/arch, CAT rig model, coarse 4-char `rx_grid4`, `install_id`, event counts, and audio clip inventory.
 - `telemetry.jsonl` — strict allowlist of scrubbed PHY/L2/ACM/BUSY/propagation JSONL events (callsigns salted-SHA256 hashed, grids truncated to 4 chars, zero chat/files/filenames/passcodes/paths).
-- `audio/*.wav` *(only when the operator explicitly opts into audio clips)* — short 12 kHz mono 16-bit WAV clips of `BUSY` assert events, clear-channel background noise references, and failed bursts.
+- `audio/*.wav` *(only when the operator explicitly opts into audio clips)* — short 12 kHz mono 16-bit WAV clips of `BUSY` assert events, clear-channel background noise references, and failed bursts (when local failed-burst WAV saving is also enabled). **Privacy note:** unlike JSONL, raw RX audio waveforms are not hashed and can identify stations via decodable OHF headers, voice, CW, or other digital modes.

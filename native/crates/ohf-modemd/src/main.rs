@@ -306,6 +306,23 @@ struct Cli {
     ml_telemetry_url: String,
 }
 
+fn effective_save_failed_wavs(cli: &Cli) -> bool {
+    // Never silently re-enable local failed-burst WAV saving when the operator opted into
+    // `--ml-telemetry-audio` without `--save-failed-wavs`.
+    cli.save_failed_wavs && !cli.no_save_failed_wavs
+}
+
+fn effective_log_dir(cli: &Cli) -> String {
+    let ml_telem_enabled = cli.ml_telemetry && !cli.no_ml_telemetry;
+    if !cli.log_dir.trim().is_empty() {
+        cli.log_dir.trim().to_owned()
+    } else if effective_save_failed_wavs(cli) || ml_telem_enabled {
+        "./ohf_logs".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 fn build_version() -> String {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -886,19 +903,15 @@ fn main() -> ExitCode {
         }
     }
 
+    // Deliberate Rust/Python split (PR #102): opt-in ML training telemetry (`ml_telemetry.rs`),
+    // `acm_step`, session-log `spot_rx`, and `cw_notched_bins` are implemented in native
+    // `ohf-modemd` only; Python `ohf-daemon` accepts and ignores `--ml-telemetry*` flags.
     let ml_telem_enabled = cli.ml_telemetry && !cli.no_ml_telemetry;
     let ml_telem_audio = ml_telem_enabled && cli.ml_telemetry_audio && !cli.no_ml_telemetry_audio;
-    let effective_save_failed_wavs =
-        (cli.save_failed_wavs || ml_telem_audio) && !cli.no_save_failed_wavs;
+    let effective_save_failed_wavs = effective_save_failed_wavs(&cli);
 
     // Optional UTC JSONL field-trial logger
-    let log_dir_str = if !cli.log_dir.trim().is_empty() {
-        cli.log_dir.trim().to_owned()
-    } else if effective_save_failed_wavs || ml_telem_enabled {
-        "./ohf_logs".to_owned()
-    } else {
-        String::new()
-    };
+    let log_dir_str = effective_log_dir(&cli);
     let logger: Option<Arc<FieldTrialLogger>> = if !log_dir_str.is_empty() {
         match FieldTrialLogger::new(
             &log_dir_str,
@@ -2345,5 +2358,45 @@ mod tests {
             !has_call(b"W7AW"),
             "DATA burst must not be double-submitted via on_burst_telemetry"
         );
+    }
+
+    #[test]
+    fn ml_telemetry_audio_does_not_silently_enable_save_failed_wavs() {
+        use clap::Parser;
+        let cli = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(cli.ml_telemetry && !cli.no_ml_telemetry);
+        assert!(cli.ml_telemetry_audio && !cli.no_ml_telemetry_audio);
+        assert!(
+            !super::effective_save_failed_wavs(&cli),
+            "--ml-telemetry-audio must not silently enable --save-failed-wavs"
+        );
+        assert_eq!(super::effective_log_dir(&cli), "./ohf_logs");
+
+        let cli_on = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--save-failed-wavs",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(super::effective_save_failed_wavs(&cli_on));
+
+        let cli_off = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--save-failed-wavs",
+            "--no-save-failed-wavs",
+            "--ml-telemetry",
+            "--ml-telemetry-audio",
+        ]);
+        assert!(!super::effective_save_failed_wavs(&cli_off));
     }
 }

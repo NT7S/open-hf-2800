@@ -765,6 +765,42 @@ def test_python_daemon_accepts_supervisor_ohfd_flags():
     assert ig_off.pskreporter_ohfd is False
 
 
+def test_python_daemon_accepts_supervisor_ml_telemetry_flags():
+    """ohf-gui/ohf-tui's build_daemon_args always emits --no-ml-telemetry (default) or
+    --ml-telemetry + --ml-telemetry-audio/--no-ml-telemetry-audio + optional --ml-telemetry-url=...
+    (ohf-modemd only). The Python reference daemon must accept every token cleanly."""
+    from open_hf_l2.cli import build_daemon_parser
+
+    default_args = build_daemon_parser().parse_args([
+        "--supervised", "--callsign", "NT7S", "--no-ml-telemetry",
+    ])
+    assert default_args.ml_telemetry is False
+    assert default_args.ml_telemetry_audio is False
+
+    on = build_daemon_parser().parse_args([
+        "--supervised", "--callsign", "NT7S",
+        "--ml-telemetry",
+        "--ml-telemetry-audio",
+        "--ml-telemetry-url=https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry",
+    ])
+    assert on.ml_telemetry is True
+    assert on.ml_telemetry_audio is True
+    assert on.ml_telemetry_url == "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry"
+
+    no_audio = build_daemon_parser().parse_args([
+        "--ml-telemetry", "--no-ml-telemetry-audio",
+    ])
+    assert no_audio.ml_telemetry is True
+    assert no_audio.ml_telemetry_audio is False
+
+    toggled_off = build_daemon_parser().parse_args([
+        "--ml-telemetry", "--no-ml-telemetry",
+        "--ml-telemetry-audio", "--no-ml-telemetry-audio",
+    ])
+    assert toggled_off.ml_telemetry is False
+    assert toggled_off.ml_telemetry_audio is False
+
+
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
     print("[PASS] Override BUSY broadcasts LINK_STATUS")
@@ -784,6 +820,8 @@ if __name__ == "__main__":
     print("[PASS] Python daemon accepts the supervisor's --pskreporter* flags (PR #66)")
     test_python_daemon_accepts_supervisor_ohfd_flags()
     print("[PASS] Python daemon accepts the supervisor's --ohfd* flags (Deep-SNR)")
+    test_python_daemon_accepts_supervisor_ml_telemetry_flags()
+    print("[PASS] Python daemon accepts the supervisor's --ml-telemetry* flags (PR #102)")
     test_tnc_mycall_alias_pending_and_ping_pong()
     print("[PASS] TCP 8300 TNC MYCALL alias, PENDING, CONNECTED, and PING/PONG (#22)")
     test_tnc_alias_data_transfer_and_abort_cancelpending()

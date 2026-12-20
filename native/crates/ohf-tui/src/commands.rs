@@ -795,10 +795,11 @@ pub fn execute_input_line(
                     };
                     st.config.ml_telemetry_include_audio = next;
                     drop(st);
-                    CommandOutcome::Notice(format!(
-                        "ML training RX audio clips set to {} — Save & Reconnect in Setup (5) to apply.",
-                        if next { "ON" } else { "OFF" }
-                    ))
+                    CommandOutcome::Notice(if next {
+                        "ML training RX audio clips set to ON (note: raw RX audio waveforms can identify stations via OHF headers, voice, or CW) — Save & Reconnect in Setup (5) to apply.".into()
+                    } else {
+                        "ML training RX audio clips set to OFF — Save & Reconnect in Setup (5) to apply.".into()
+                    })
                 }
                 "preview" => {
                     ctrl.ml_telemetry_preview();

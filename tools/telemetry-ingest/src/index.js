@@ -13,6 +13,10 @@
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VERSION_RE = /^[0-9A-Za-z._+-]{1,40}$/;
 const DIGITS_RE = /^\d+$/;
+const AUDIO_ENTRY_RE = /^audio\/[A-Za-z0-9_.-]{12,80}\.wav$/;
+const MAX_ZIP_ENTRIES = 64;
+const MAX_UNCOMPRESSED_JSONL_BYTES = 8 * 1024 * 1024;
+const MAX_UNCOMPRESSED_AUDIO_BYTES = 16 * 1024 * 1024;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -43,12 +47,34 @@ function hasZipLocalHeader(bytes) {
   );
 }
 
-/** Check for ZIP End-of-Central-Directory (PK\x05\x06) within the last 65,557 bytes. */
-function hasZipEocd(bytes) {
-  if (bytes.length < 22) {
-    return false;
+function readU16LE(bytes, off) {
+  return bytes[off] | (bytes[off + 1] << 8);
+}
+
+function readU32LE(bytes, off) {
+  return (
+    (bytes[off] |
+      (bytes[off + 1] << 8) |
+      (bytes[off + 2] << 16) |
+      (bytes[off + 3] << 24)) >>>
+    0
+  );
+}
+
+/**
+ * Parse the ZIP End-of-Central-Directory (PK\x05\x06) and every Central Directory entry
+ * (PK\x01\x02) to validate archive structure before storing in R2:
+ * - Rejects fake magic-byte blobs, Zip64 overflow sentinels, path traversal (`..`, `/`, `\`),
+ *   unknown filenames, excessive entry counts, and zip-bomb uncompressed sizes.
+ * - Requires both `manifest.json` and `telemetry.jsonl`.
+ * - Enforces consistency between `X-OHF-Has-Audio` and `audio/*.wav` entries.
+ */
+function validateTelemetryZip(bytes, hasAudio, maxJsonlBytes) {
+  if (!hasZipLocalHeader(bytes) || bytes.length < 22) {
+    return { ok: false, error: "invalid_zip_archive" };
   }
   const minPos = Math.max(0, bytes.length - 65557);
+  let eocdPos = -1;
   for (let i = bytes.length - 22; i >= minPos; i--) {
     if (
       bytes[i] === 0x50 &&
@@ -56,10 +82,120 @@ function hasZipEocd(bytes) {
       bytes[i + 2] === 0x05 &&
       bytes[i + 3] === 0x06
     ) {
-      return true;
+      const commentLen = readU16LE(bytes, i + 20);
+      if (i + 22 + commentLen === bytes.length) {
+        eocdPos = i;
+        break;
+      }
     }
   }
-  return false;
+  if (eocdPos < 0) {
+    return { ok: false, error: "invalid_zip_archive" };
+  }
+
+  const diskNum = readU16LE(bytes, eocdPos + 4);
+  const cdDisk = readU16LE(bytes, eocdPos + 6);
+  const diskEntries = readU16LE(bytes, eocdPos + 8);
+  const totalEntries = readU16LE(bytes, eocdPos + 10);
+  const cdSize = readU32LE(bytes, eocdPos + 12);
+  const cdOffset = readU32LE(bytes, eocdPos + 16);
+
+  if (
+    diskNum !== 0 ||
+    cdDisk !== 0 ||
+    diskEntries !== totalEntries ||
+    totalEntries < 2 ||
+    totalEntries > MAX_ZIP_ENTRIES ||
+    cdOffset + cdSize > eocdPos
+  ) {
+    return { ok: false, error: "invalid_zip_structure" };
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const maxUncompressed = hasAudio
+    ? MAX_UNCOMPRESSED_AUDIO_BYTES
+    : MAX_UNCOMPRESSED_JSONL_BYTES;
+
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  let seenManifest = false;
+  let seenTelemetry = false;
+  let audioCount = 0;
+  let totalUncompressed = 0;
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (pos + 46 > cdEnd) {
+      return { ok: false, error: "invalid_zip_structure" };
+    }
+    if (
+      bytes[pos] !== 0x50 ||
+      bytes[pos + 1] !== 0x4b ||
+      bytes[pos + 2] !== 0x01 ||
+      bytes[pos + 3] !== 0x02
+    ) {
+      return { ok: false, error: "invalid_zip_structure" };
+    }
+    const compSize = readU32LE(bytes, pos + 20);
+    const uncompSize = readU32LE(bytes, pos + 24);
+    const nameLen = readU16LE(bytes, pos + 28);
+    const extraLen = readU16LE(bytes, pos + 30);
+    const commentLen = readU16LE(bytes, pos + 32);
+    const localHeaderOff = readU32LE(bytes, pos + 42);
+
+    if (
+      compSize === 0xffffffff ||
+      uncompSize === 0xffffffff ||
+      localHeaderOff === 0xffffffff ||
+      localHeaderOff + 30 > cdOffset ||
+      pos + 46 + nameLen + extraLen + commentLen > cdEnd
+    ) {
+      return { ok: false, error: "invalid_zip_structure" };
+    }
+
+    let name;
+    try {
+      name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    } catch {
+      return { ok: false, error: "invalid_zip_entry_name" };
+    }
+
+    if (
+      name.includes("..") ||
+      name.includes("\\") ||
+      name.startsWith("/") ||
+      /[\x00-\x1f\x7f]/.test(name)
+    ) {
+      return { ok: false, error: "unsafe_zip_entry_name" };
+    }
+
+    if (name === "manifest.json") {
+      seenManifest = true;
+    } else if (name === "telemetry.jsonl") {
+      seenTelemetry = true;
+    } else if (AUDIO_ENTRY_RE.test(name)) {
+      if (!hasAudio) {
+        return { ok: false, error: "undeclared_audio_entry" };
+      }
+      audioCount += 1;
+    } else {
+      return { ok: false, error: "disallowed_zip_entry_name" };
+    }
+
+    totalUncompressed += uncompSize;
+    if (totalUncompressed > maxUncompressed) {
+      return { ok: false, error: "zip_uncompressed_too_large" };
+    }
+
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  if (pos !== cdEnd || !seenManifest || !seenTelemetry) {
+    return { ok: false, error: "missing_required_zip_entries" };
+  }
+  if (hasAudio && bytes.length > maxJsonlBytes && audioCount === 0) {
+    return { ok: false, error: "has_audio_flag_without_audio_entries" };
+  }
+  return { ok: true, entryCount: totalEntries, audioCount };
 }
 
 function randomHex(nBytes) {
@@ -157,9 +293,10 @@ export async function handleRequest(request, env) {
   }
 
   const hasAudio = (request.headers.get("x-ohf-has-audio") ?? "0").trim() === "1";
+  const maxJsonlBytes = parsePositiveInt(env.MAX_JSONL_BYTES, 512 * 1024);
   const maxBytes = hasAudio
     ? parsePositiveInt(env.MAX_AUDIO_BYTES, 3 * 1024 * 1024)
-    : parsePositiveInt(env.MAX_JSONL_BYTES, 512 * 1024);
+    : maxJsonlBytes;
 
   const declaredLen = request.headers.get("content-length");
   if (declaredLen !== null) {
@@ -191,8 +328,9 @@ export async function handleRequest(request, env) {
   }
 
   const bytes = readRes.bytes;
-  if (!hasZipLocalHeader(bytes) || !hasZipEocd(bytes)) {
-    return jsonResponse({ ok: false, error: "invalid_zip_archive" }, 400);
+  const zipCheck = validateTelemetryZip(bytes, hasAudio, maxJsonlBytes);
+  if (!zipCheck.ok) {
+    return jsonResponse({ ok: false, error: zipCheck.error }, 400);
   }
 
   const now = new Date();
