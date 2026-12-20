@@ -22,6 +22,12 @@ if [ -d "${SCRIPT_DIR}/../.github/ISSUE_TEMPLATE" ]; then
   rsync -az --delete \
     "${SCRIPT_DIR}/../.github/ISSUE_TEMPLATE/" "${REMOTE_HOST}:${REMOTE_DIR}/../.github/ISSUE_TEMPLATE/"
 fi
+# ohf-phy and ohf-l2 spec_conformance tests verify published spec/tables & spec/vectors.
+if [ -d "${SCRIPT_DIR}/../spec" ]; then
+  ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/../spec"
+  rsync -az --delete \
+    "${SCRIPT_DIR}/../spec/" "${REMOTE_HOST}:${REMOTE_DIR}/../spec/"
+fi
 
 echo "[cargo] Running 'cargo ${CARGO_CMD}' on ${REMOTE_HOST} ..."
 ssh "${REMOTE_HOST}" "bash -lc '

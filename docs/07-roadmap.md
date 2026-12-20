@@ -107,7 +107,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 ---
 
 ### Phase 5 — Open Spec Publication, IP Gateway, DTN, Gateways, ML, BBS Games & Frontier SDR Modes
-- [ ] **Public Open Specification (RFC):** Publish complete wire format, FEC parity matrices, framing, and public `zstd` dictionary for **§ 97.309(a)(4)** compliance and independent third-party decoders.
+- [x] **Public Open Specification (RFC) (`v0.6.1` — see [`spec/`](../spec/README.md)):** Published normative over-the-air specifications ([`OHF-001`](../spec/OHF-001-l1-phy-wire-v2.md) L1 Wire v2 `0x42`, [`OHF-002`](../spec/OHF-002-ohfd-deep-snr.md) `OHFD30/60/120` Deep-SNR, [`OHF-003`](../spec/OHF-003-l2-link-protocol.md) L2 Wire v2 `0x32` with raw RFC 8878 `zstd` / no custom dictionary, [`OHF-004`](../spec/OHF-004-conformance-and-vectors.md) conformance guide), machine-readable JSON FEC/constellation tables (`spec/tables/`), CI-verified golden test vectors (`spec/vectors/`), and a zero-dependency clean-room Python verifier (`spec/verify_cleanroom.py`) for **47 CFR § 97.309(a)(4)** compliance and independent third-party decoders.
 - [ ] **Profile 2 (`ohf-ipd`):** User-space `tun0` IP gateway with Split-TCP PEP, ROHC/SCHC UDP/ICMP compression, and strict Part 97 outbound firewall (blocking OS chatter & encrypted transports under § 97.113(a)(4)).
 - [ ] **Profile 3 (Cleartext Amateur DTN):** Bundle Protocol v7 convergence layer with store-and-forward custody transfer and optional Ed25519 authentication signatures (100% cleartext payload).
 - [x] **Deep-SNR Asynchronous Beacon Mode (`OHFD30/60/120`) & APRS / Telemetry Gateway (`v0.6.0` — see [docs/21-ohfd-deep-snr-and-igate-guide.md](21-ohfd-deep-snr-and-igate-guide.md)):**

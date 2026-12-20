@@ -61,6 +61,9 @@ jobs:
       - name: Run cross-platform packaging helper unit tests
         run: python packaging/windows/test_packaging_helpers.py
 
+      - name: Run clean-room Open Specification verifier (OHF-001..004)
+        run: python spec/verify_cleanroom.py
+
       - name: Run Phase 3 L2 & Winlink integration tests
         run: python modem/tests/test_phase3.py
 

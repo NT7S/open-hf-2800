@@ -86,6 +86,7 @@ ohf-modemd --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt 
 - **HF Channel Benchmark & Gap-to-Capacity Scorecard (`ohf-scorecard`):** **[docs/18-channel-benchmark-and-scorecard-guide.md](docs/18-channel-benchmark-and-scorecard-guide.md)**
 - **Embedding via the C ABI SDK (`libohf` + `ohf.h`):** **[docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md)**
 - **OHFD Deep-SNR Beacons, Telemetry Schemas, `ohf-igate` & Si5351 QRP Beacons:** **[docs/21-ohfd-deep-snr-and-igate-guide.md](docs/21-ohfd-deep-snr-and-igate-guide.md)**
+- **Public Open Specification (`OHF-001`..`OHF-004`, machine-readable FEC/constellation tables, golden test vectors & clean-room verifier for § 97.309(a)(4)):** **[spec/README.md](spec/README.md)**
 - **Calling frequencies (profile-driven in `v0.5.2+`, split Wide / Narrow+OHFD in `v0.6.0+`):** Built-in regional profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) supply separate Wide (`2.8`/`2.7 kHz`) and Narrow+OHFD (`500 Hz` slots + `2500–2700 Hz` `OHFD30/60/120` sub-band) calling presets so wide transmissions never wipe out `OHFD` beacons — see the **[full multi-profile frequency table](docs/08-operator-setup-guide.md#6-recommended-operating-frequencies--regional-bandplan-profiles)**. Default US/FCC Wide USB-D frequencies: 160 m `1.845`, 80 m `3.581`, 60 m Ch 1–5 (`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035`), 40 m `7.088`, 20 m `14.145`, 17 m `18.095`, 15 m `21.165`, 12 m `24.908`, 10 m `28.110`, 6 m `50.330 MHz`. Unified global Narrow+OHFD frequencies: 160 m `1.850`, 80 m `3.585`, 60 m `5.354` (non-US; US shares Ch 2/Ch 4), 40 m `7.044`, 30 m `10.145`, 20 m `14.085`, 17 m `18.1062`, 15 m `21.085`, 12 m `24.926`, 10 m `28.105`, 6 m `50.335 MHz` (UK 4 m `70.275 MHz`).
 - **Beta-tester feedback:** In `ohf-gui`, click **`Report`** (top-right) → **`Export Diagnostics .zip`** and either click **`Open GitHub Issue`** or **`Email Report`** (`milldrum@gmail.com` with `[open-hf-2800]` in the subject if you don't have a GitHub account). Headless CLI users: pass `--log-dir ./ohf_logs --save-failed-wavs`. Reports from **Yaesu, Kenwood, Elecraft, FlexRadio, and Hermes-Lite 2 / ANAN (PureSignal DPD)** across Windows, macOS, and Linux are especially helpful!
 
@@ -150,6 +151,15 @@ open-hf-2800/
 │   ├── macos/                           # Apple Silicon `.app`, `.dmg` & `.tar.gz` builder
 │   └── sdk/                             # Cross-platform C ABI SDK (`libohf` + `ohf.h` + `ohf.pc`) packager & smoke tester
 ├── profiles/                            # Verified country/regional TOML bandplan profiles (`us-fcc`, `uk-rsgb`, `iaru-r1/r2/r3`, `unrestricted`) + `manifest.json`
+├── spec/                                # Normative Public Open Specification (47 CFR § 97.309(a)(4))
+│   ├── README.md                        # Spec index, regulatory notice & license
+│   ├── OHF-001-l1-phy-wire-v2.md        # Layer 1 Wire v2 (0x42) PHY, QC-LDPC, IR-HARQ, Micro-Beacons & CW ID
+│   ├── OHF-002-ohfd-deep-snr.md         # Deep-SNR OHFD30/60/120 bit-level spec & 8 telemetry schemas
+│   ├── OHF-003-l2-link-protocol.md      # Layer 2 Wire v2 (0x32) framing, SACK, DATA_BURST, CBOR, MAC & QSY
+│   ├── OHF-004-conformance-and-vectors.md # Conformance profiles, tables, vectors & verification guide
+│   ├── tables/                          # Machine-readable JSON FEC/constellation/sequence tables (CI-locked)
+│   ├── vectors/                         # Deterministic golden conformance vectors (CI-locked)
+│   └── verify_cleanroom.py              # Zero-dependency stdlib Python clean-room verifier
 ├── scripts/
 │   └── capture_field_trial.py           # Zero-dependency on-air WAV + NOAA SWPC field-trial capture helper
 ├── docs/
