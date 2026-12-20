@@ -218,6 +218,12 @@ fn resolve_audio_target(
     if let Some(pcm) = selector.and_then(|q| q.trim().strip_prefix("alsa-pcm:")) {
         return Ok(AudioTarget::AlsaPipeWire { pcm_name: pcm.to_owned() });
     }
+    #[cfg(all(test, not(target_os = "linux")))]
+    if selector.and_then(|q| q.trim().strip_prefix("alsa-pcm:")).is_some() {
+        return Err(AudioError::DeviceNotFound(
+            "alsa-pcm: test selector is Linux-only".into(),
+        ));
+    }
     #[cfg(target_os = "linux")]
     if let Some(q) = selector.map(str::trim).filter(|s| !s.is_empty()) {
         if crate::pipewire::selector_may_be_pipewire(q) {
@@ -3536,24 +3542,43 @@ mod tests {
 
     /// Opens a backend on ALSA's `null` PCM (real-time sink, no hardware); `None` when unavailable.
     fn open_null_backend() -> Option<SoundcardRigBackend> {
-        open_null_backend_with_lead(0.0)
+        open_null_backend_with(0.0, None)
     }
 
     /// As [`open_null_backend`], with a PTT lead time. The `null` sink drains faster than real
     /// time, so tests that need a burst to stay "on air" use the (abortable) lead wait instead.
     fn open_null_backend_with_lead(ptt_lead_ms: f64) -> Option<SoundcardRigBackend> {
-        let cfg = SoundcardConfig {
-            input_device: Some("alsa-pcm:null".into()),
-            output_device: Some("alsa-pcm:null".into()),
-            ptt_lead_ms,
-            ptt_tail_ms: 0.0,
-            ..Default::default()
-        };
-        match SoundcardRigBackend::open(cfg) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("skipping: ALSA null device unavailable ({e})");
-                None
+        open_null_backend_with(ptt_lead_ms, None)
+    }
+
+    /// Linux-only ALSA `null` PCM test helper. Returning `None` immediately on non-Linux avoids
+    /// invoking `cpal::default_host()` (WASAPI COM enumeration) concurrently across parallel tests
+    /// for a Linux-only selector.
+    fn open_null_backend_with(
+        ptt_lead_ms: f64,
+        ptt: Option<Arc<dyn PttDriver>>,
+    ) -> Option<SoundcardRigBackend> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ptt_lead_ms, ptt);
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cfg = SoundcardConfig {
+                input_device: Some("alsa-pcm:null".into()),
+                output_device: Some("alsa-pcm:null".into()),
+                ptt,
+                ptt_lead_ms,
+                ptt_tail_ms: 0.0,
+                ..Default::default()
+            };
+            match SoundcardRigBackend::open(cfg) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("skipping: ALSA null device unavailable ({e})");
+                    None
+                }
             }
         }
     }
@@ -3605,18 +3630,8 @@ mod tests {
                 }
             }
         }
-        let open = |fail: bool| {
-            SoundcardRigBackend::open(SoundcardConfig {
-                input_device: Some("alsa-pcm:null".into()),
-                output_device: Some("alsa-pcm:null".into()),
-                ptt: Some(Arc::new(Ptt(fail))),
-                ptt_lead_ms: 0.0,
-                ptt_tail_ms: 0.0,
-                ..Default::default()
-            })
-        };
-        let Ok(be) = open(false) else {
-            eprintln!("skipping: ALSA null device unavailable");
+        let open = |fail: bool| open_null_backend_with(0.0, Some(Arc::new(Ptt(fail))));
+        let Some(be) = open(false) else {
             return;
         };
         let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3640,7 +3655,7 @@ mod tests {
         assert_eq!(n, 1, "warn once per run of unconfirmed keys: {:?}", warnings.lock().unwrap());
         drop(be);
 
-        let Ok(be) = open(true) else { return };
+        let Some(be) = open(true) else { return };
         L2RigBackend::transmit(&be, &[], &tone);
         assert!(be.was_tx_aborted(), "a PTT driver error must refuse the burst");
         assert!(be.last_tx_error().is_some_and(|e| e.contains("PTT key failed")));
