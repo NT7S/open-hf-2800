@@ -37,7 +37,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 /// Default write-only Cloudflare Worker + R2 ingest URL.
-pub const DEFAULT_ML_TELEMETRY_URL: &str = "https://ohf-telemetry.nt7s.com/v1/telemetry";
+pub const DEFAULT_ML_TELEMETRY_URL: &str =
+    "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry";
 /// Wire schema version sent in `X-OHF-Schema` and `manifest.json`.
 pub const ML_TELEMETRY_SCHEMA_VERSION: u32 = 1;
 /// Hard client-side bundle size cap for JSONL-only bundles (leaves margin under Worker's 512 KiB).
@@ -2307,7 +2308,7 @@ mod tests {
         assert!(!is_loopback_url("http://127.0.0.1.nip.io/v1/telemetry"));
         assert!(!is_loopback_url("http://localhost@attacker.com/v1/telemetry"));
         assert!(!is_loopback_url("http://evil.example/v1/telemetry"));
-        assert!(validate_endpoint_url("https://ohf-telemetry.nt7s.com/v1/telemetry").is_ok());
+        assert!(validate_endpoint_url(DEFAULT_ML_TELEMETRY_URL).is_ok());
         assert!(validate_endpoint_url("http://localhost.attacker.com/v1/telemetry").is_err());
     }
 
@@ -2372,7 +2373,7 @@ mod tests {
             MlTelemetryConfig {
                 enabled: true,
                 include_audio: false,
-                endpoint_url: "https://ohf-telemetry.nt7s.com/v1/telemetry".into(),
+                endpoint_url: DEFAULT_ML_TELEMETRY_URL.into(),
                 log_dir: dir.clone(),
                 session_log_path: Some(log_path.clone()),
                 software_version: "0.6.1".into(),

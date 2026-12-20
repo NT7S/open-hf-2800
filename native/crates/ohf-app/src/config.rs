@@ -457,7 +457,8 @@ fn default_ohfd_tx_power_dbm() -> i8 {
 
 pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
 pub const DEFAULT_APRS_PORT: u16 = 14580;
-pub const DEFAULT_ML_TELEMETRY_URL: &str = "https://ohf-telemetry.nt7s.com/v1/telemetry";
+pub const DEFAULT_ML_TELEMETRY_URL: &str =
+    "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry";
 
 fn default_aprs_host() -> String {
     DEFAULT_APRS_HOST.to_owned()

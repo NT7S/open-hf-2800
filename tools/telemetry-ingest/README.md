@@ -28,22 +28,16 @@ npx wrangler r2 bucket create ohf-ml-telemetry
 npx wrangler deploy
 ```
 
-### Attach Custom Domain (Recommended)
-In the Cloudflare Dashboard → **Workers & Pages** → `ohf-telemetry-ingest` → **Settings → Domains & Routes**, add a Custom Domain such as:
-
-```text
-ohf-telemetry.nt7s.com
-```
-
-Then verify:
+### Verify the Deployed Endpoint
+By default, Wrangler deploys the Worker to your `*.workers.dev` HTTPS URL (e.g. `https://ohf-telemetry-ingest.nt7s.workers.dev`):
 
 ```bash
-curl -sS https://ohf-telemetry.nt7s.com/health
+curl -sS https://ohf-telemetry-ingest.nt7s.workers.dev/health
 # {"ok":true,"service":"ohf-telemetry-ingest","schema":1}
 ```
 
-### Recommended Cloudflare WAF Rate-Limit Rule (Free Tier)
-Add one Cloudflare WAF rate-limiting rule on `ohf-telemetry.nt7s.com/v1/telemetry` (e.g., max **20 requests / 10 minutes per IP**) to guard against accidental client loops or spam.
+### Optional: Custom Domain & WAF Rate-Limit Rule
+If you manage your own domain's DNS on Cloudflare, you can also attach a Custom Domain in **Workers & Pages** → `ohf-telemetry-ingest` → **Settings → Domains & Routes**, and add a Cloudflare WAF rate-limiting rule on `/v1/telemetry` (e.g., max **20 requests / 10 minutes per IP**) to guard against accidental client loops or spam.
 
 ## 3. Sync Collected Data onto `random` for ML Training
 

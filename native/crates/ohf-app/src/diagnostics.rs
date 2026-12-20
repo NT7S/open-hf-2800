@@ -744,12 +744,12 @@ mod tests {
     #[test]
     fn redact_url_strips_userinfo_query_and_fragment() {
         assert_eq!(
-            redact_url_for_diagnostics("https://user:secret@ohf-telemetry.nt7s.com/v1/telemetry?key=abc#frag"),
-            "https://ohf-telemetry.nt7s.com/v1/telemetry"
+            redact_url_for_diagnostics("https://user:secret@ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry?key=abc#frag"),
+            "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry"
         );
         assert_eq!(
-            redact_url_for_diagnostics("https://ohf-telemetry.nt7s.com/v1/telemetry"),
-            "https://ohf-telemetry.nt7s.com/v1/telemetry"
+            redact_url_for_diagnostics("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry"),
+            "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry"
         );
         assert_eq!(redact_url_for_diagnostics("  "), "");
     }

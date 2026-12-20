@@ -45,7 +45,7 @@ const VALID_HEADERS = {
 
 test("GET /health returns 200 ok with configured schema", async () => {
   const { env } = makeMockEnv({ SUPPORTED_SCHEMA: "2" });
-  const res = await handleRequest(new Request("https://ohf-telemetry.nt7s.com/health"), env);
+  const res = await handleRequest(new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/health"), env);
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
@@ -55,7 +55,7 @@ test("GET /health returns 200 ok with configured schema", async () => {
 test("POST /v1/telemetry accepts valid ZIP bundle and stores under dated R2 key", async () => {
   const { env, stored } = makeMockEnv();
   const payload = validZipBytes(120);
-  const req = new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+  const req = new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
     method: "POST",
     headers: VALID_HEADERS,
     body: payload,
@@ -78,7 +78,7 @@ test("POST /v1/telemetry accepts valid ZIP bundle and stores under dated R2 key"
 test("rejects non-ZIP magic bytes and truncated ZIP without EOCD", async () => {
   const { env, stored } = makeMockEnv();
   const r1 = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: VALID_HEADERS,
       body: new TextEncoder().encode("not a zip file"),
@@ -90,7 +90,7 @@ test("rejects non-ZIP magic bytes and truncated ZIP without EOCD", async () => {
 
   const truncated = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5, 6]);
   const r2 = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: VALID_HEADERS,
       body: truncated,
@@ -115,7 +115,7 @@ test("streams bounded body and aborts chunked upload over cap without Content-Le
       }
     },
   });
-  const req = new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+  const req = new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
     method: "POST",
     headers: { ...VALID_HEADERS, "x-ohf-has-audio": "0" },
     body: stream,
@@ -129,7 +129,7 @@ test("streams bounded body and aborts chunked upload over cap without Content-Le
   // Audio cap allows 126-byte valid ZIP
   const payload = validZipBytes(100);
   const r2 = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: { ...VALID_HEADERS, "x-ohf-has-audio": "1" },
       body: payload,
@@ -144,7 +144,7 @@ test("rejects malformed Content-Length, invalid install ID, wrong schema, and R2
   const { env } = makeMockEnv();
 
   const rLen = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: { ...VALID_HEADERS, "content-length": "100abc" },
       body: validZipBytes(),
@@ -155,13 +155,13 @@ test("rejects malformed Content-Length, invalid install ID, wrong schema, and R2
   assert.equal((await rLen.json()).error, "invalid_content_length");
 
   const rMethod = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", { method: "GET" }),
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", { method: "GET" }),
     env,
   );
   assert.equal(rMethod.status, 405);
 
   const rInstall = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: { ...VALID_HEADERS, "x-ohf-install-id": "NT7S" },
       body: validZipBytes(),
@@ -172,7 +172,7 @@ test("rejects malformed Content-Length, invalid install ID, wrong schema, and R2
   assert.equal((await rInstall.json()).error, "invalid_install_id");
 
   const rSchema = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: { ...VALID_HEADERS, "x-ohf-schema": "99" },
       body: validZipBytes(),
@@ -190,7 +190,7 @@ test("rejects malformed Content-Length, invalid install ID, wrong schema, and R2
     },
   }).env;
   const rFail = await handleRequest(
-    new Request("https://ohf-telemetry.nt7s.com/v1/telemetry", {
+    new Request("https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry", {
       method: "POST",
       headers: VALID_HEADERS,
       body: validZipBytes(),
