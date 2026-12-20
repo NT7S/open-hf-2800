@@ -45,7 +45,7 @@ enum Cmd {
         /// Print per-burst receiver telemetry trace (gear, true SNR, est SNR, EVM, tau, coh).
         #[arg(long, default_value_t = false)]
         verbose: bool,
-        /// ACM policy mode: "classic", "shadow", "ml", or "ml-vs-classic" (ML sender, Classic receiver).
+        /// ACM policy mode: "classic", "shadow", "ml", "ml-vs-classic", or "classic-vs-ml".
         #[arg(long, default_value = "classic")]
         acm_mode: String,
         /// Optional path to write machine-readable scorecard JSON.

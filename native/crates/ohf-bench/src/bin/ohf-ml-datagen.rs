@@ -19,7 +19,7 @@ use ohf_bench::channel::{
     apply_path_profile_at, ChannelConfig, ChannelPreset, CwQrmConfig, IfFilterConfig, PaPreset,
     PathProfile, QrnPreset, QsbProfile, Rng64, WattersonPath,
 };
-use ohf_l2::acm::{GEAR_LADDER, NARROW_GEAR_LADDER};
+use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER};
 use ohf_l2::ml_acm::{
     extract_ml_features, RxChannelTracker, ML_ACM_FEATURE_NAMES, ML_ACM_NUM_FEATURES,
 };
@@ -48,25 +48,19 @@ struct Cli {
 
 struct PreEncodedGear {
     gear: GearId,
+    seq: u16,
     rv0_bb: Vec<Complex64>,
     rv1_bb: Vec<Complex64>,
+    rv2_bb: Vec<Complex64>,
     dur_sec: f64,
 }
 
 fn preencode_gear(phy: &HarqPhyModem, gear: GearId, seq: u16) -> PreEncodedGear {
-    let payload_len = match gear {
-        GearId::G0 => 48,
-        GearId::N1 => 96,
-        GearId::N2 => 160,
-        GearId::N3 => 224,
-        GearId::G1 => 128,
-        GearId::G2 => 256,
-        GearId::G3 => 448,
-        GearId::G4 => 640,
-        GearId::G5 => 832,
-        GearId::G6 => 960,
-        GearId::G7 => 1080,
-    };
+    // Match live full `DATA_BURST` framing (`max_chunk_bytes * max_subframes`) so both
+    // candidate RV0/RV0+RV1 labels and probe `dur_sec` / `dt_since_prev_sec` align with
+    // `ml_acm::expected_cycle_sec` and real on-air file transfers.
+    let gp = gear_profile(gear);
+    let payload_len = gp.max_chunk_bytes * gp.max_subframes;
     let mut rng = Rng64::from_seed(0xC0DE_0000 ^ (gear as u64) ^ ((seq as u64) << 16));
     let mut payload = vec![0u8; payload_len];
     rng.fill_bytes(&mut payload);
@@ -76,10 +70,15 @@ fn preencode_gear(phy: &HarqPhyModem, gear: GearId, seq: u16) -> PreEncodedGear 
     let rv1 = phy
         .encode_harq_burst(&payload, gear, "NT7S", seq, 1, USB_CARRIER_HZ as f64, -1.5)
         .expect("encode rv1");
+    let rv2 = phy
+        .encode_harq_burst(&payload, gear, "NT7S", seq, 2, USB_CARRIER_HZ as f64, -1.5)
+        .expect("encode rv2");
     PreEncodedGear {
         gear,
+        seq,
         rv0_bb: rv0.baseband_iq,
         rv1_bb: rv1.baseband_iq,
+        rv2_bb: rv2.baseband_iq,
         dur_sec: rv0.duration_sec,
     }
 }
@@ -270,7 +269,6 @@ fn main() {
             let next_traj = Arc::clone(&next_traj);
             let total_rows = Arc::clone(&total_rows);
             s.spawn(move || {
-                let mut phy = HarqPhyModem::default();
                 let mut local_buf = String::with_capacity(64 * 1024);
 
                 loop {
@@ -290,15 +288,28 @@ fn main() {
                     let mut tracker = RxChannelTracker::new();
                     let mut t_cur = rand_uniform(&mut rng, 0.2, 4.0);
                     let mut cur_probe_idx = if narrow_only { 1usize } else { 3usize }; // N1 or G2
-                    let mut seq_counter: u16 = 100;
+                    // Fresh decoder per RV0 burst (retained ONLY across RV0 -> RV1 -> RV2 of the
+                    // same burst so stale soft LLRs can never leak across steps or trajectories).
+                    let mut probe_phy = HarqPhyModem::default();
+                    let mut pending_rv: Option<u8> = None;
 
                     for step in 0..steps {
                         let probe_gear = ladder[cur_probe_idx].gear_id;
                         let probe_enc = find_preencoded(&bank, probe_gear);
+                        let cur_rv = pending_rv.unwrap_or(0);
+                        if cur_rv == 0 {
+                            probe_phy = HarqPhyModem::default();
+                            probe_phy.clear_harq_entry("NT7S", probe_enc.seq);
+                        }
+                        let probe_bb = match cur_rv {
+                            0 => &probe_enc.rv0_bb,
+                            1 => &probe_enc.rv1_bb,
+                            _ => &probe_enc.rv2_bb,
+                        };
                         let rx_bb = apply_path_profile_at(
                             &prof,
                             &watterson,
-                            &probe_enc.rv0_bb,
+                            probe_bb,
                             t_cur,
                             &mut rng,
                         );
@@ -307,8 +318,7 @@ fn main() {
                         } else {
                             DecodeMode::Wide
                         };
-                        phy.clear_harq_entry("NT7S", probe_gear as u16 + 1);
-                        let rx_probe = phy.decode_harq_baseband(
+                        let rx_probe = probe_phy.decode_harq_baseband(
                             &rx_bb,
                             decode_mode,
                             250.0,
@@ -318,14 +328,18 @@ fn main() {
                         );
 
                         if !rx_probe.detected || !rx_probe.header_ok {
-                            // Step probe gear down on missed header and advance virtual time.
+                            // Step probe gear down on missed header, clear any HARQ chain, and
+                            // advance virtual time by a realistic burst + timeout/turnaround interval.
                             cur_probe_idx = cur_probe_idx.saturating_sub(1);
-                            t_cur += probe_enc.dur_sec + rand_uniform(&mut rng, 1.0, 2.0);
+                            pending_rv = None;
+                            probe_phy = HarqPhyModem::default();
+                            t_cur += probe_enc.dur_sec + rand_uniform(&mut rng, 1.8, 3.2);
                             continue;
                         }
 
                         let hist = tracker.observe(t_cur, &rx_probe, narrow_only);
-                        let t_next = t_cur + probe_enc.dur_sec + rand_uniform(&mut rng, 0.9, 1.7);
+                        // Full burst duration + realistic SACK air + RX/TX turnaround (~1.4..2.6 s).
+                        let t_next = t_cur + probe_enc.dur_sec + rand_uniform(&mut rng, 1.4, 2.6);
 
                         // Evaluate EVERY candidate gear on the active ladder against the true future
                         // channel state at `t_next`.
@@ -337,7 +351,7 @@ fn main() {
                             } else {
                                 DecodeMode::Wide
                             };
-                            // Fresh decoder instance / cleared HARQ entry for exact RV0 + RV1 test
+                            // Fresh decoder instance for exact isolated RV0 + RV1 test
                             let mut c_phy = HarqPhyModem::default();
                             let mut cand_rng = Rng64::from_seed(
                                 seed_base
@@ -365,7 +379,7 @@ fn main() {
                             let rv01_ok = if rv0_ok {
                                 true
                             } else if res0.detected && res0.header_ok {
-                                let t_rv1 = t_next + cand_enc.dur_sec + 1.1;
+                                let t_rv1 = t_next + cand_enc.dur_sec + 1.8;
                                 let bb1 = apply_path_profile_at(
                                     &prof,
                                     &watterson,
@@ -404,17 +418,22 @@ fn main() {
                             total_rows.fetch_add(1, Ordering::Relaxed);
                         }
 
-                        // Move probe gear toward a realistic neighborhood of best_ok_idx (+ random exploration)
-                        let jitter = if rng.next_f64() < 0.25 {
-                            if rng.next_f64() < 0.5 { 1isize } else { -1isize }
+                        // Follow realistic HARQ repair chains (RV0 fail -> RV1 -> RV2) so the
+                        // tracker observes real non-zero `rx_rv` and decoupled RV0/fail rates;
+                        // otherwise advance to a realistic neighborhood of `best_ok_idx`.
+                        if !rx_probe.payload_ok && cur_rv < 2 && rng.next_f64() < 0.70 {
+                            pending_rv = Some(cur_rv + 1);
                         } else {
-                            0
-                        };
-                        cur_probe_idx = ((best_ok_idx as isize) + jitter)
-                            .clamp(0, (ladder.len() - 1) as isize)
-                            as usize;
-                        seq_counter = seq_counter.wrapping_add(1);
-                        let _ = seq_counter;
+                            pending_rv = None;
+                            let jitter = if rng.next_f64() < 0.25 {
+                                if rng.next_f64() < 0.5 { 1isize } else { -1isize }
+                            } else {
+                                0
+                            };
+                            cur_probe_idx = ((best_ok_idx as isize) + jitter)
+                                .clamp(0, (ladder.len() - 1) as isize)
+                                as usize;
+                        }
                         t_cur = t_next;
 
                         if local_buf.len() >= 48 * 1024 {

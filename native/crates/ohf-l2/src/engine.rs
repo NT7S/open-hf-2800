@@ -1203,6 +1203,8 @@ impl EngineState {
             } else {
                 self.init_control_gear
             };
+            self.rx_channel_tracker.reset();
+            self.last_ml_decision = None;
         }
     }
 
@@ -1406,6 +1408,8 @@ impl EngineState {
         } else {
             self.init_control_gear
         };
+        self.rx_channel_tracker.reset();
+        self.last_ml_decision = None;
     }
 
     /// Count from the end of a `QSY_REQ` transmission, not from when it was queued: an N1 / G0
@@ -1453,6 +1457,8 @@ impl EngineState {
                 self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
                     .with_mode(self.acm_mode);
                 self.control_gear = GearId::N1;
+                self.rx_channel_tracker.reset();
+                self.last_ml_decision = None;
                 if self.in_flight.is_some() {
                     self.rechunk_in_flight_for_current_gear_locked();
                 }
@@ -3142,6 +3148,8 @@ impl OpenHFLinkEngine {
                     st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
                         .with_mode(st.acm_mode);
                     st.control_gear = GearId::N1;
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     if st.in_flight.is_some() {
                         st.rechunk_in_flight_for_current_gear_locked();
                     }
@@ -6482,33 +6490,54 @@ impl EngineCore {
             && g2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
             && !heard_narrow;
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
-        let now_sec = self.clock.now().as_secs_f64();
-        let (mut ack_gear, rec_gear) =
-            st.reply_and_rec_gear_for_session_locked(now_sec, rx_res, use_narrow, wide_reply);
-        if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
-            if st.acm_mode != AcmMode::Classic {
-                let mut m = JsonMap::new();
-                m.insert("trigger".to_owned(), json!("rx_ml_shadow"));
-                m.insert("acm_mode".to_owned(), json!(st.acm_mode.as_str()));
-                m.insert("ml_model_ver".to_owned(), json!(ML_ACM_MODEL_VERSION));
-                m.insert("ml_rec_gear".to_owned(), json!(ml_dec.rec_gear.as_str()));
-                m.insert("ml_p_rv0".to_owned(), json!(round3(f64::from(ml_dec.p_rv0))));
-                m.insert("ml_p_rv01".to_owned(), json!(round3(f64::from(ml_dec.p_rv01))));
-                m.insert("peer_rec_gear".to_owned(), json!(rec_gear.as_str()));
-                m.insert("rx_snr_db".to_owned(), json!(round2(rx_res.est_snr_db)));
-                m.insert("rx_evm_db".to_owned(), json!(round2(rx_res.evm_db)));
-                m.insert("narrow_only".to_owned(), json!(use_narrow));
-                m.insert("acked".to_owned(), json!(ok));
-                m.insert("rv_used".to_owned(), json!(rx_res.rv));
-                if let Some(d) = dial_hz.filter(|&f| f > 0.0) {
-                    m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
-                }
-                l.log_event("acm_step", m);
-            }
-        }
-        let rec_gear = st.rec_gear_for_peer_locked(rec_gear, use_narrow);
         let sess_bound = session_id != 0
             || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
+        let now_sec = self.clock.now().as_secs_f64();
+        let (mut ack_gear, raw_rec_gear) = if sess_bound {
+            st.reply_and_rec_gear_for_session_locked(now_sec, rx_res, use_narrow, wide_reply)
+        } else {
+            // Connectionless DGRAM ACK: never mutate the active QSO peer's RxChannelTracker
+            // or log a spurious session ML evaluation.
+            st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply)
+        };
+        let rec_gear = st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow);
+        if sess_bound {
+            if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
+                if st.acm_mode != AcmMode::Classic {
+                    let mut m = JsonMap::new();
+                    let trigger = if st.acm_mode == AcmMode::Ml {
+                        "rx_ml_active"
+                    } else {
+                        "rx_ml_shadow"
+                    };
+                    m.insert("trigger".to_owned(), json!(trigger));
+                    m.insert("acm_mode".to_owned(), json!(st.acm_mode.as_str()));
+                    m.insert("ml_model_ver".to_owned(), json!(ML_ACM_MODEL_VERSION));
+                    m.insert("ml_rec_gear".to_owned(), json!(ml_dec.rec_gear.as_str()));
+                    m.insert("ml_p_rv0".to_owned(), json!(round3(f64::from(ml_dec.p_rv0))));
+                    m.insert("ml_p_rv01".to_owned(), json!(round3(f64::from(ml_dec.p_rv01))));
+                    m.insert("peer_rec_gear".to_owned(), json!(rec_gear.as_str()));
+                    let peer_cs = dst.format_call();
+                    if !peer_cs.is_empty() {
+                        m.insert("peer".to_owned(), json!(peer_cs));
+                    }
+                    m.insert("seq".to_owned(), json!(ack_seq));
+                    if rx_res.est_snr_db.is_finite() {
+                        m.insert("rx_snr_db".to_owned(), json!(round2(rx_res.est_snr_db)));
+                    }
+                    if rx_res.evm_db.is_finite() {
+                        m.insert("rx_evm_db".to_owned(), json!(round2(rx_res.evm_db)));
+                    }
+                    m.insert("narrow_only".to_owned(), json!(use_narrow));
+                    m.insert("acked".to_owned(), json!(ok));
+                    m.insert("rv_used".to_owned(), json!(rx_res.rv));
+                    if let Some(d) = dial_hz.filter(|&f| f > 0.0) {
+                        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                    }
+                    l.log_event("acm_step", m);
+                }
+            }
+        }
         // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
         // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
         // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
@@ -10380,13 +10409,13 @@ impl EngineCore {
                         .acm
                         .update_from_feedback(None, None, Some(rec_gear), true, 0);
                     let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
-                    log_acm_step_locked(
+                    log_acm_step_with_ml_locked(
                         self.logger.as_deref(),
                         &st.acm,
                         "connect",
                         prev_gear,
                         next_gear,
-                        Some(rec_gear),
+                        Some(peer_rec),
                         None,
                         peer_cs.as_deref(),
                         true,
@@ -10395,6 +10424,7 @@ impl EngineCore {
                         Some(rx.evm_db),
                         Some(frame.seq),
                         self.backend.cached_dial_freq_hz(),
+                        st.last_ml_decision,
                     );
 
                     let comp_vals: Vec<CborValue> = supported_comp_names()
@@ -11389,6 +11419,43 @@ fn log_acm_step_locked(
     seq: Option<u16>,
     dial_freq_hz: Option<f64>,
 ) {
+    log_acm_step_with_ml_locked(
+        logger,
+        acm,
+        trigger,
+        prev_gear,
+        next_gear,
+        peer_rec_gear,
+        tx_gear,
+        peer,
+        acked,
+        rv_used,
+        rx_snr_db,
+        rx_evm_db,
+        seq,
+        dial_freq_hz,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_acm_step_with_ml_locked(
+    logger: Option<&FieldTrialLogger>,
+    acm: &AcmController,
+    trigger: &str,
+    prev_gear: GearId,
+    next_gear: GearId,
+    peer_rec_gear: Option<GearId>,
+    tx_gear: Option<GearId>,
+    peer: Option<&str>,
+    acked: bool,
+    rv_used: u8,
+    rx_snr_db: Option<f64>,
+    rx_evm_db: Option<f64>,
+    seq: Option<u16>,
+    dial_freq_hz: Option<f64>,
+    ml_decision: Option<MlAcmDecision>,
+) {
     let Some(l) = logger else {
         return;
     };
@@ -11430,14 +11497,25 @@ fn log_acm_step_locked(
     m.insert("acm_mode".to_owned(), json!(acm.mode.as_str()));
     if acm.mode != AcmMode::Classic {
         m.insert("ml_model_ver".to_owned(), json!(ML_ACM_MODEL_VERSION));
+        if let Some(ml_dec) = ml_decision {
+            m.insert("ml_rec_gear".to_owned(), json!(ml_dec.rec_gear.as_str()));
+            m.insert("ml_p_rv0".to_owned(), json!(round3(f64::from(ml_dec.p_rv0))));
+            m.insert("ml_p_rv01".to_owned(), json!(round3(f64::from(ml_dec.p_rv01))));
+        }
     }
     if let Some(q) = seq {
         m.insert("seq".to_owned(), json!(q));
     }
-    if let Some(d) = dial_freq_hz.filter(|&f| f > 0.0) {
-        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+    if let Some(d) = dial_hz_opt(dial_freq_hz) {
+        m.insert("dial_freq_hz".to_owned(), json!(d));
     }
     l.log_event("acm_step", m);
+}
+
+fn dial_hz_opt(dial_freq_hz: Option<f64>) -> Option<i64> {
+    dial_freq_hz
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .map(|f| f.round() as i64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14228,5 +14306,99 @@ mod tests {
         assert_eq!(cal.get("seq").and_then(JsonValue::as_i64), Some(1));
         assert_eq!(cal.get("tx_gain").and_then(JsonValue::as_f64), Some(0.25));
         assert_eq!(cal.get("keyed").and_then(JsonValue::as_bool), Some(true));
+    }
+
+    #[test]
+    fn ml_acm_dgram_isolation_bandwidth_reset_and_shadow_invariance() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.acm_mode = AcmMode::Shadow;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+
+        let make_rx = |snr: f64, evm: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.1,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+
+        // Active QSO with W7AW on +24 dB clean path.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+            st.session_id = 42;
+            let rx_hi = make_rx(24.0, -24.0);
+            let classic_pair = st.reply_and_rec_gear_locked(&rx_hi, false, GearId::G2);
+            let shadow_pair =
+                st.reply_and_rec_gear_for_session_locked(10.0, &rx_hi, false, GearId::G2);
+            assert_eq!(
+                shadow_pair, classic_pair,
+                "Shadow mode must return identical on-air gears to Classic"
+            );
+            assert!(
+                st.last_ml_decision.is_some(),
+                "Shadow mode must still compute last_ml_decision"
+            );
+        }
+        let ml_before_dgram = eng.core.state.lock().unwrap().last_ml_decision.unwrap();
+
+        // Connectionless DGRAM ACK from a third-party weak station (session_id = 0, dst != W7AW)
+        // must NOT pollute the active QSO's RxChannelTracker or overwrite last_ml_decision.
+        let rx_third_party = make_rx(-6.0, 3.0);
+        eng.core.send_sack(
+            CallsignAddress::parse("K7XYZ").unwrap(),
+            99,
+            true,
+            0,
+            &rx_third_party,
+            None,
+            USB_CARRIER_HZ as f64,
+            0,
+            None,
+            0,
+            false,
+            false,
+        );
+        {
+            let st = eng.core.state.lock().unwrap();
+            let ml_after = st.last_ml_decision.expect("session ML decision preserved");
+            assert_eq!(ml_after.rec_gear, ml_before_dgram.rec_gear);
+            assert_eq!(ml_after.p_rv0, ml_before_dgram.p_rv0);
+        }
+
+        // Switching narrow_only mid-session resets RxChannelTracker and clears last_ml_decision.
+        assert!(eng.set_narrow_only(true));
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(
+                st.last_ml_decision.is_none(),
+                "set_narrow_only must clear stale ML decision"
+            );
+        }
     }
 }

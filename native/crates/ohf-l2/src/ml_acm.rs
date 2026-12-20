@@ -108,23 +108,36 @@ pub struct GbdtModel {
 
 impl GbdtModel {
     /// Evaluate raw log-odds margin for a feature vector.
+    ///
+    /// Uses checked slice/index lookups so even a caller-constructed malformed table can never panic.
     #[inline]
     pub fn predict_margin(&self, features: &[f32; ML_ACM_NUM_FEATURES]) -> f32 {
         let mut sum = self.base_score;
         for &(start, len) in self.trees {
-            let slice = &self.nodes[start as usize..(start as usize + len as usize)];
+            let Some(end) = (start as usize).checked_add(len as usize) else {
+                continue;
+            };
+            let Some(slice) = self.nodes.get(start as usize..end) else {
+                continue;
+            };
             if slice.is_empty() {
                 continue;
             }
             let mut idx = 0usize;
             // Bounded loop guarantees termination even if a table were malformed.
             for _ in 0..32 {
-                let node = slice[idx];
+                let Some(&node) = slice.get(idx) else {
+                    break;
+                };
                 if node.feature == 0xFF {
-                    sum += node.value;
+                    if node.value.is_finite() {
+                        sum += node.value;
+                    }
                     break;
                 }
-                let fval = features[node.feature as usize];
+                let Some(&fval) = features.get(node.feature as usize) else {
+                    break;
+                };
                 let next = if fval <= node.value {
                     node.left as usize
                 } else {
@@ -142,7 +155,12 @@ impl GbdtModel {
     /// Evaluate calibrated probability in `(0.0, 1.0)`.
     #[inline]
     pub fn predict_proba(&self, features: &[f32; ML_ACM_NUM_FEATURES]) -> f32 {
-        let z = self.predict_margin(features).clamp(-20.0, 20.0);
+        let margin = self.predict_margin(features);
+        let z = if margin.is_finite() {
+            margin.clamp(-20.0, 20.0)
+        } else {
+            0.0
+        };
         1.0 / (1.0 + (-z).exp())
     }
 }
@@ -235,11 +253,17 @@ impl RxChannelTracker {
         let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
         let (snr, evm) = Self::normalize_snr_evm(rx.est_snr_db, rx.evm_db, heard_narrow, use_narrow);
         let prev_snr = self.history.back().map(|o| o.snr_db);
-        let dt_sec = self
-            .last_t_sec
-            .map(|lt| (t_sec - lt).clamp(0.0, 30.0) as f32)
-            .unwrap_or(0.0);
-        self.last_t_sec = Some(t_sec);
+        let (safe_t, dt_sec) = if t_sec.is_finite() {
+            let dt = self
+                .last_t_sec
+                .filter(|lt| lt.is_finite())
+                .map(|lt| (t_sec - lt).clamp(0.0, 30.0) as f32)
+                .unwrap_or(0.0);
+            self.last_t_sec = Some(t_sec);
+            (t_sec, dt)
+        } else {
+            (self.last_t_sec.unwrap_or(0.0), 0.0)
+        };
 
         let snr_ewma = match self.snr_ewma {
             None => snr,
@@ -264,7 +288,7 @@ impl RxChannelTracker {
             self.history.pop_front();
         }
         self.history.push_back(RxObs {
-            t_sec,
+            t_sec: safe_t,
             snr_db: snr,
             evm_db: evm,
             payload_ok: rx.payload_ok,
@@ -441,6 +465,8 @@ pub fn extract_ml_features(
 /// air + turnaround + SACK cycle duration (seconds) for renewal-reward goodput scoring.
 fn expected_cycle_sec(gear: GearId, narrow_session: bool) -> (f64, f64) {
     // (full_burst_payload_bytes, single_rv0_round_trip_sec)
+    // Note: in a wide session, N1 carries extra narrow-bridge turnaround/fallback overhead
+    // relative to wide G1, intentionally biasing wide sessions to prefer G1 when both decode.
     match gear {
         GearId::G0 => (48.0, if narrow_session { 14.5 } else { 13.8 }),
         GearId::N1 => (96.0, if narrow_session { 9.2 } else { 11.8 }),
@@ -485,7 +511,7 @@ pub fn ml_recommend_gear(
     // Hard physical safety guardrail: delay spread >= 2.25 ms exceeds the wide 4.58 ms equalizer
     // horizon (same invariant as Classic ACM's long-path echo G0 hold).
     let mut eff_hi = hi;
-    if !use_narrow && rx.delay_spread_ms >= 2.25 {
+    if !use_narrow && rx.delay_spread_ms.is_finite() && rx.delay_spread_ms >= 2.25 {
         if let Some(n1_i) = ladder.iter().position(|g| g.gear_id == GearId::N1) {
             eff_hi = eff_hi.min(n1_i.max(lo));
         } else {
@@ -494,12 +520,21 @@ pub fn ml_recommend_gear(
     }
 
     let mut best_safe: Option<(usize, f64, f32, f32)> = None;
-    let mut best_fallback: Option<(usize, f64, f32, f32)> = None;
 
     for (idx, gp) in ladder.iter().enumerate().take(eff_hi + 1).skip(lo) {
         let feats = extract_ml_features(rx, hist, use_narrow, idx, gp);
-        let p0 = ML_ACM_RV0_MODEL.predict_proba(&feats).clamp(0.0, 1.0);
-        let p01 = ML_ACM_RV01_MODEL.predict_proba(&feats).clamp(p0, 1.0);
+        let p0_raw = ML_ACM_RV0_MODEL.predict_proba(&feats);
+        let p0 = if p0_raw.is_finite() {
+            p0_raw.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let p01_raw = ML_ACM_RV01_MODEL.predict_proba(&feats);
+        let p01 = if p01_raw.is_finite() {
+            p01_raw.max(p0).min(1.0)
+        } else {
+            p0
+        };
 
         let (bytes, t0) = expected_cycle_sec(gp.gear_id, use_narrow);
         let p_fail = (1.0 - p01 as f64).max(0.0);
@@ -508,20 +543,16 @@ pub fn ml_recommend_gear(
         let exp_time = t0 + (1.0 - p0 as f64) * t0 + p_fail * (1.8 * t0 + 4.5);
         let exp_bps = (bytes * 8.0 * (p01 as f64)) / exp_time.max(0.5);
 
-        if best_fallback.is_none_or(|(_, b, _, _)| exp_bps > b) {
-            best_fallback = Some((idx, exp_bps, p0, p01));
-        }
-        // Survival guardrail: require solid RV0+RV1 reliability and reasonable RV0 chance
-        // for any gear above the floor (`lo`).
-        let safe = idx == lo || (p01 >= 0.72 && p0 >= 0.35);
+        // Survival guardrail: require solid RV0+RV1 reliability and non-trivial RV0 chance
+        // for any gear above the floor (`lo`), calibrated for full multi-subframe `DATA_BURST`
+        // probabilities. `idx == lo` is always eligible.
+        let safe = idx == lo || (p01 >= 0.60 && p0 >= 0.25);
         if safe && best_safe.is_none_or(|(_, b, _, _)| exp_bps > b) {
             best_safe = Some((idx, exp_bps, p0, p01));
         }
     }
 
-    let (chosen_idx, exp_bps, p0, p01) = best_safe
-        .or(best_fallback)
-        .unwrap_or((lo, 0.0, 0.5, 0.5));
+    let (chosen_idx, exp_bps, p0, p01) = best_safe.unwrap_or((lo, 0.0, 0.5, 0.5));
     MlAcmDecision {
         rec_gear: ladder[chosen_idx].gear_id,
         p_rv0: p0,
@@ -590,7 +621,10 @@ mod tests {
             "expected G6/G7 at +28 dB clean, got {:?}",
             d_hi
         );
-        assert!(d_hi.p_rv0 > 0.75, "expected high p_rv0 at +28 dB: {d_hi:?}");
+        assert!(
+            d_hi.p_rv0 > 0.65 && d_hi.p_rv01 > 0.85,
+            "expected high RV0/RV01 confidence at +28 dB: {d_hi:?}"
+        );
 
         // 2. Weak -4 dB channel -> picks survival floor (G0/N1).
         let mut tr_lo = RxChannelTracker::new();
@@ -641,5 +675,49 @@ mod tests {
         assert!(span >= 13.9);
         assert!(edge >= 10.0, "expected strong edge rolloff, got {edge}");
         assert!(std > 3.0);
+    }
+
+    #[test]
+    fn malformed_gbdt_and_nan_timestamps_do_not_panic_or_poison_tracker() {
+        static BAD_TREES: &[(u32, u16)] = &[
+            (0, 10),   // out-of-bounds slice
+            (0, 2),    // invalid feature index 200
+            (u32::MAX, 5), // u32 overflow on start+len
+        ];
+        static BAD_NODES: &[GbdtNode] = &[
+            GbdtNode {
+                feature: 200,
+                value: 0.0,
+                left: 1,
+                right: 1,
+            },
+            GbdtNode {
+                feature: 0xFF,
+                value: f32::NAN,
+                left: 0,
+                right: 0,
+            },
+        ];
+        let bad_model = GbdtModel {
+            base_score: 0.0,
+            trees: BAD_TREES,
+            nodes: BAD_NODES,
+        };
+        let feats = [0.0f32; ML_ACM_NUM_FEATURES];
+        let p = bad_model.predict_proba(&feats);
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+
+        let mut tr = RxChannelTracker::new();
+        let rx = make_rx(18.0, -18.0, 0.2, 0.99, 0.0, 0, vec![0.0; 16]);
+        let h1 = tr.observe(10.0, &rx, false);
+        assert_eq!(h1.dt_since_prev_sec, 0.0);
+        let h_nan = tr.observe(f64::NAN, &rx, false);
+        assert_eq!(h_nan.dt_since_prev_sec, 0.0);
+        let h2 = tr.observe(16.0, &rx, false);
+        assert!(
+            (h2.dt_since_prev_sec - 6.0).abs() < 1e-4,
+            "NaN timestamp must not poison last_t_sec: got {}",
+            h2.dt_since_prev_sec
+        );
     }
 }

@@ -4239,9 +4239,7 @@ impl OhfGuiApp {
                 self.ctrl.ml_telemetry_upload_now();
             }
             if let Some(acm_m) = live_acm_mode_update {
-                if is_connected {
-                    self.ctrl.set_acm_mode_live(&acm_m);
-                }
+                self.ctrl.set_acm_mode_live(&acm_m);
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();

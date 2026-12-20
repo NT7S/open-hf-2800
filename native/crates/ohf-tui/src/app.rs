@@ -1633,6 +1633,30 @@ impl TuiApp {
         let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
         let outcome = execute_input_line(line, &self.ctrl, self.active_slot_hz());
         let trimmed = line.trim_start();
+        let is_acm_change = {
+            let mut parts = trimmed.split_whitespace();
+            matches!(
+                (
+                    parts.next().map(str::to_ascii_lowercase).as_deref(),
+                    parts.next().map(str::to_ascii_lowercase).as_deref(),
+                ),
+                (
+                    Some("/acm"),
+                    Some(
+                        "classic"
+                            | "rule"
+                            | "rules"
+                            | "off"
+                            | "shadow"
+                            | "log"
+                            | "eval"
+                            | "ml"
+                            | "active"
+                            | "on"
+                    )
+                )
+            )
+        };
         if matches!(outcome, CommandOutcome::Notice(_))
             && (trimmed.starts_with("/igate aprs")
                 || trimmed.starts_with("/igate sondehub")
@@ -1640,9 +1664,7 @@ impl TuiApp {
                 || trimmed.starts_with("/mltelem on")
                 || trimmed.starts_with("/mltelem off")
                 || trimmed.starts_with("/mltelem audio")
-                || trimmed.starts_with("/acm classic")
-                || trimmed.starts_with("/acm shadow")
-                || trimmed.starts_with("/acm ml"))
+                || is_acm_change)
         {
             self.setup_dirty = true;
         }

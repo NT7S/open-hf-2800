@@ -476,8 +476,8 @@ fn default_ml_telemetry_url() -> String {
 
 pub fn normalize_acm_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "shadow" => "shadow",
-        "ml" | "active" => "ml",
+        "shadow" | "log" | "eval" => "shadow",
+        "ml" | "active" | "on" => "ml",
         _ => "classic",
     }
 }

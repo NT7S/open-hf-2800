@@ -105,6 +105,10 @@ pub struct AcmController {
     pub evm_ewma_db: Option<f64>,
     pub consecutive_rv0_acks: u32,
     pub consecutive_failures: u32,
+    /// Consecutive clean RV0 ACKs where the peer recommended a gear lower than `current_idx`.
+    /// Used in `AcmMode::Ml` so persistent non-SNR impairments (CW QRM, IF filter rolloff,
+    /// Doppler flutter, impulsive QRN) proactively step down even when `est_snr_db >= min_snr_db`.
+    pub consecutive_lower_recs: u32,
     pub mode: AcmMode,
 }
 
@@ -153,6 +157,7 @@ impl AcmController {
             evm_ewma_db: None,
             consecutive_rv0_acks: 0,
             consecutive_failures: 0,
+            consecutive_lower_recs: 0,
             mode: AcmMode::Classic,
         }
     }
@@ -283,6 +288,7 @@ impl AcmController {
 
         if !acked {
             self.consecutive_rv0_acks = 0;
+            self.consecutive_lower_recs = 0;
             self.consecutive_failures += 1;
             // Step down over the loss rungs (on the wide ladder these skip the N1 bridge, so a lost
             // burst at G2 lands on G1, not narrow N1): 1st failure 1 rung (2 from 3+ above the
@@ -310,11 +316,13 @@ impl AcmController {
         self.consecutive_failures = 0;
         if rv_used >= 2 {
             self.consecutive_rv0_acks = 0;
+            self.consecutive_lower_recs = 0;
             self.current_idx = self.current_idx.saturating_sub(1).max(self.min_idx);
             return self.current_gear().gear_id;
         }
         if rv_used == 1 {
             self.consecutive_rv0_acks = 0;
+            self.consecutive_lower_recs = 0;
             return self.current_gear().gear_id;
         }
 
@@ -334,6 +342,7 @@ impl AcmController {
         target_idx = target_idx.clamp(self.min_idx, self.max_idx);
 
         if target_idx < self.current_idx {
+            self.consecutive_lower_recs += 1;
             let ladder = self.ladder();
             let cur_min_snr = ladder[self.current_idx].min_snr_db;
             // Always obey the peer's initial recommendation (e.g. CONN_ACK before the default
@@ -342,16 +351,25 @@ impl AcmController {
             // `[min_snr_db, upshift_snr_db)` on a subsequent clean RV0 ACK holds steady so
             // normal fading/estimation jitter does not ping-pong a proven working gear.
             // In active ML mode, also obey proactive receiver-side drops when instantaneous SNR
-            // already fell below `cur_min_snr` (e.g. start of a QSB fade or CW/QRN onset).
+            // falls below `cur_min_snr`, post-EQ EVM is degraded (e.g. PA clipping / multipath),
+            // or the GBDT persistently recommends a lower gear for 2 consecutive clean ACKs
+            // (catching non-SNR impairments like CW QRM, narrow IF rolloff, or Doppler flutter).
             let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
             let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
+            let evm_degraded = rx_evm_db
+                .filter(|e| e.is_finite() && *e < 0.0)
+                .is_some_and(|e| -e < cur_min_snr + 4.5);
             let ml_proactive_drop = self.mode == AcmMode::Ml
-                && rx_snr_db.is_some_and(|s| s < cur_min_snr);
+                && (rx_snr_db.is_some_and(|s| s < cur_min_snr)
+                    || evm_degraded
+                    || self.consecutive_lower_recs >= 2);
             if is_initial_feedback || deep_drop || below_hysteresis_floor || ml_proactive_drop {
                 self.current_idx = target_idx;
+                self.consecutive_lower_recs = 0;
             }
             self.consecutive_rv0_acks = 0;
         } else if target_idx > self.current_idx {
+            self.consecutive_lower_recs = 0;
             let ladder = self.ladder();
             let survival_floor = if self.narrow_only {
                 self.current_idx == 0
@@ -422,6 +440,8 @@ impl AcmController {
                     self.consecutive_rv0_acks = 0;
                 }
             }
+        } else {
+            self.consecutive_lower_recs = 0;
         }
 
         self.current_gear().gear_id
@@ -572,5 +592,62 @@ mod tests {
         // When narrow fallback is disabled, min_idx starts at G1 (excluding both G0 and N1)
         let wide_only = AcmController::new(GearId::G2, GearId::G0, GearId::G7, false, false, 0.35);
         assert_eq!(wide_only.ladder()[wide_only.min_idx].gear_id, GearId::G1);
+    }
+
+    #[test]
+    fn ml_mode_proactively_downshifts_on_non_snr_impairments_and_shadow_matches_classic() {
+        // 1. Shadow must execute bit-identical gear transitions to Classic.
+        let mut classic =
+            AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Classic);
+        let mut shadow =
+            AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Shadow);
+        let seq = [
+            (Some(22.0), Some(-22.0), Some(GearId::G5), true, 0u8),
+            (Some(23.0), Some(-23.0), Some(GearId::G5), true, 0),
+            (Some(21.0), Some(-12.0), Some(GearId::G3), true, 0),
+            (Some(14.0), Some(-12.0), Some(GearId::G3), false, 0),
+            (Some(19.0), Some(-18.0), Some(GearId::G4), true, 1),
+            (Some(25.0), Some(-24.0), Some(GearId::G6), true, 0),
+            (Some(26.0), Some(-25.0), Some(GearId::G6), true, 0),
+        ];
+        for (snr, evm, rec, acked, rv) in seq {
+            assert_eq!(
+                classic.update_from_feedback(snr, evm, rec, acked, rv),
+                shadow.update_from_feedback(snr, evm, rec, acked, rv),
+            );
+        }
+
+        // 2. ML mode proactively obeys a 1-gear downshift on PA/EVM degradation even when SNR stays high.
+        let mut ml_evm =
+            AcmController::new(GearId::G5, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        ml_evm.update_from_feedback(Some(24.0), Some(-23.0), Some(GearId::G5), true, 0);
+        // SNR still 22 dB (> G5 min_snr 18.5 dB), but PA clipping drives EVM to -14 dB.
+        let after_evm =
+            ml_evm.update_from_feedback(Some(22.0), Some(-14.0), Some(GearId::G4), true, 0);
+        assert_eq!(
+            after_evm,
+            GearId::G4,
+            "ML mode should immediately obey 1-gear downshift on degraded EVM"
+        );
+
+        // 3. ML mode obeys a persistent 1-gear downshift for non-SNR/non-EVM impairments (e.g. CW/QRN)
+        // on 2 consecutive lower recs without ping-ponging on a single noisy blip.
+        let mut ml_persist =
+            AcmController::new(GearId::G5, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        ml_persist.update_from_feedback(Some(24.0), Some(-24.0), Some(GearId::G5), true, 0);
+        let first_blip =
+            ml_persist.update_from_feedback(Some(23.5), Some(-24.0), Some(GearId::G4), true, 0);
+        assert_eq!(first_blip, GearId::G5, "single blip with high SNR/EVM holds steady");
+        let second_rec =
+            ml_persist.update_from_feedback(Some(23.5), Some(-24.0), Some(GearId::G4), true, 0);
+        assert_eq!(
+            second_rec,
+            GearId::G4,
+            "2nd consecutive lower ML recommendation must step down"
+        );
     }
 }
