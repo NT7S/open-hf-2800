@@ -441,6 +441,98 @@ pub(crate) fn ohfd_backoff_unsupported_notice(
     ))
 }
 
+/// Auto-CQ hold after a QSY (CAT settle, mode switch, AGC recovery).
+const QSY_AUTO_CQ_SETTLE: Duration = Duration::from_millis(2500);
+
+/// Push an active Auto-CQ's next transmission out to at least `settle` from now.
+fn defer_auto_cq_locked(st: &mut AppState, settle: Duration) {
+    if st.auto_cq.active {
+        let hold_until = Instant::now() + settle;
+        if st.auto_cq.next_tx_at.is_none_or(|t| t < hold_until) {
+            st.auto_cq.next_tx_at = Some(hold_until);
+        }
+    }
+}
+
+/// Send `SET_FREQ` and apply the daemon's reply (dial, manual fallback, notice). Returns whether
+/// the QSY succeeded. Shared by `set_freq_hz` and `select_calling_preset`.
+fn send_set_freq_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, freq_hz: f64) -> bool {
+    let reply = c.send_cmd(&ControlCmd::SetFreq {
+        freq_hz: Some(freq_hz),
+    });
+    let Ok(mut s) = st_c.lock() else {
+        return false;
+    };
+    match reply {
+        Ok(resp) if resp.ok => {
+            let actual = resp
+                .extra
+                .get("freq_hz")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(freq_hz);
+            let source = resp
+                .extra
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            if source != "cat" {
+                s.config.manual_freq_hz = actual;
+            }
+            if let Some(ls) = &mut s.link_status {
+                ls.dial_freq_hz = Some(actual);
+            }
+            s.set_last_notice(if source == "cat" {
+                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
+            } else {
+                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
+            });
+            true
+        }
+        Ok(resp) => {
+            s.set_last_notice(
+                resp.error
+                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
+            );
+            false
+        }
+        Err(e) => {
+            s.set_last_notice(format!("QSY failed: {e}"));
+            false
+        }
+    }
+}
+
+/// Send `SET_NARROW_ONLY` and apply the daemon's reply to `link_status`. Returns whether the
+/// daemon accepted it (the caller restores its optimistic state otherwise).
+fn send_narrow_only_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, enabled: bool) -> bool {
+    let reply = c.send_cmd(&ControlCmd::SetNarrowOnly { enabled });
+    let Ok(mut s) = st_c.lock() else {
+        return false;
+    };
+    match reply {
+        Ok(resp) if resp.ok => {
+            if let (Some(ls), Some(actual)) = (
+                s.link_status.as_mut(),
+                resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
+            ) {
+                ls.narrow_only = actual;
+            }
+            true
+        }
+        Ok(resp) => {
+            s.set_last_notice(
+                resp.error
+                    .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
+            );
+            false
+        }
+        Err(e) => {
+            s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
+            false
+        }
+    }
+}
+
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
 /// Split a station callsign such as `NT7S-7` into `("NT7S", 7)` for `OHFD_TX`, whose frame
 /// carries the SSID natively. Anything that is not `BASE-<0..=15>` is returned unchanged with
@@ -3022,12 +3114,7 @@ impl AppController {
     /// never keys the transmitter concurrently with a CAT QSY / mode switch / AGC settle.
     fn defer_auto_cq_for_qsy(&self, settle: Duration) {
         if let Ok(mut st) = self.state.lock() {
-            if st.auto_cq.active {
-                let hold_until = Instant::now() + settle;
-                if st.auto_cq.next_tx_at.is_none_or(|t| t < hold_until) {
-                    st.auto_cq.next_tx_at = Some(hold_until);
-                }
-            }
+            defer_auto_cq_locked(&mut st, settle);
         }
     }
 
@@ -3043,7 +3130,7 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
-        self.defer_auto_cq_for_qsy(Duration::from_millis(2500));
+        self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3058,49 +3145,13 @@ impl AppController {
                 wake();
                 return;
             };
-            match c.send_cmd(&ControlCmd::SetFreq {
-                freq_hz: Some(freq_hz),
-            }) {
-                Ok(resp) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        if resp.ok {
-                            let actual = resp
-                                .extra
-                                .get("freq_hz")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(freq_hz);
-                            let source = resp
-                                .extra
-                                .get("source")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("manual");
-                            if source != "cat" {
-                                s.config.manual_freq_hz = actual;
-                            }
-                            if let Some(ls) = &mut s.link_status {
-                                ls.dial_freq_hz = Some(actual);
-                            }
-                            s.set_last_notice(if source == "cat" {
-                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
-                            } else {
-                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
-                            });
-                        } else {
-                            s.set_last_notice(
-                                resp.error
-                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
-                            );
-                        }
-                    }
-                    wake();
-                }
-                Err(e) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        s.set_last_notice(format!("QSY failed: {e}"));
-                    }
-                    wake();
+            if send_set_freq_and_apply(&c, &st_c, freq_hz) {
+                // Re-anchor the Auto-CQ settle window to the QSY's completion (PR #97 review).
+                if let Ok(mut s) = st_c.lock() {
+                    defer_auto_cq_locked(&mut s, QSY_AUTO_CQ_SETTLE);
                 }
             }
+            wake();
         });
     }
 
@@ -4606,6 +4657,12 @@ impl AppController {
 
     /// QSY to a calling preset and optionally auto-switch session narrow/wide mode
     /// (never overrides a hard `--narrow-only` lock or Setup's permanent `narrow_only`).
+    ///
+    /// PR #97 review: the two daemon commands are ordered by direction so no wide burst can key
+    /// on the new band before the mode switch. Narrow TX is legal on any segment, wide TX on a
+    /// narrow segment is not, and the engine services its TX queue as soon as a QSY completes:
+    /// going narrow switches first and then tunes (reverting the switch if tuning fails); going
+    /// wide tunes first and then switches. A failed QSY also restores the Auto-CQ gear.
     pub fn select_calling_preset(&self, dial_hz: f64, mode: CallingMode) {
         if !dial_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&dial_hz) {
             if let Ok(mut s) = self.state.lock() {
@@ -4617,8 +4674,8 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
-        self.defer_auto_cq_for_qsy(Duration::from_millis(2500));
-        let (switch_to, prev_narrow) = {
+        self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
+        let (switch_to, prev_narrow, prev_gear) = {
             let mut st = self.state.lock().unwrap();
             let switch_to = if !st.config.auto_narrow_on_preset {
                 None
@@ -4635,18 +4692,18 @@ impl AppController {
             } else {
                 None
             };
-            let prev = if let Some(en) = switch_to {
+            if let Some(en) = switch_to {
+                let prev_gear = st.auto_cq.gear.clone();
                 let old = st.link_status.as_mut().map(|ls| {
                     let prev_v = ls.narrow_only;
                     ls.narrow_only = en;
                     prev_v
                 });
                 st.narrow_auto_cq_gear_if_needed();
-                old
+                (switch_to, old, Some(prev_gear))
             } else {
-                None
-            };
-            (switch_to, prev)
+                (None, None, None)
+            }
         };
         (self.wake_ui)();
 
@@ -4654,11 +4711,18 @@ impl AppController {
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
         thread::spawn(move || {
+            // Undo the optimistic narrow flag and any Auto-CQ gear change it caused.
+            let restore = |s: &mut AppState| {
+                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                    ls.narrow_only = old;
+                }
+                if let Some(g) = &prev_gear {
+                    s.auto_cq.gear = g.clone();
+                }
+            };
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                        ls.narrow_only = old;
-                    }
+                    restore(&mut s);
                     s.config.manual_freq_hz = dial_hz;
                     s.set_last_notice(
                         "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY.",
@@ -4667,99 +4731,35 @@ impl AppController {
                 wake();
                 return;
             };
-            // Run SET_FREQ strictly before SET_NARROW_ONLY so QSY and mode switches never race.
-            // If SET_FREQ fails or is refused, restore `prev_narrow` and do NOT flip narrow/wide
-            // on the wrong band.
-            let mut freq_ok = false;
-            match c.send_cmd(&ControlCmd::SetFreq {
-                freq_hz: Some(dial_hz),
-            }) {
-                Ok(resp) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        if resp.ok {
-                            freq_ok = true;
-                            let actual = resp
-                                .extra
-                                .get("freq_hz")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(dial_hz);
-                            let source = resp
-                                .extra
-                                .get("source")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("manual");
-                            if source != "cat" {
-                                s.config.manual_freq_hz = actual;
-                            }
-                            if let Some(ls) = &mut s.link_status {
-                                ls.dial_freq_hz = Some(actual);
-                            }
-                            s.set_last_notice(if source == "cat" {
-                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
-                            } else {
-                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
-                            });
-                        } else {
-                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                                ls.narrow_only = old;
-                            }
-                            s.set_last_notice(
-                                resp.error
-                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
-                            );
-                        }
-                    }
-                    wake();
+            if switch_to == Some(true) && !send_narrow_only_and_apply(&c, &st_c, true) {
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
                 }
-                Err(e) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                            ls.narrow_only = old;
-                        }
-                        s.set_last_notice(format!("QSY failed: {e}"));
-                    }
-                    wake();
+                wake();
+                return;
+            }
+            if !send_set_freq_and_apply(&c, &st_c, dial_hz) {
+                if switch_to == Some(true) {
+                    // Tuning failed: put the daemon back in the mode it had on this band.
+                    let _ = c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: false });
+                }
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
+                }
+                wake();
+                return;
+            }
+            // Re-anchor the Auto-CQ settle window to the QSY's completion: a slow CAT QSY can
+            // outlast a window counted from the click.
+            if let Ok(mut s) = st_c.lock() {
+                defer_auto_cq_locked(&mut s, QSY_AUTO_CQ_SETTLE);
+            }
+            if switch_to == Some(false) && !send_narrow_only_and_apply(&c, &st_c, false) {
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
                 }
             }
-            if freq_ok {
-                if let Some(en) = switch_to {
-                    match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: en }) {
-                        Ok(resp) if resp.ok => {
-                            if let Ok(mut s) = st_c.lock() {
-                                if let (Some(ls), Some(actual)) = (
-                                    s.link_status.as_mut(),
-                                    resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
-                                ) {
-                                    ls.narrow_only = actual;
-                                }
-                            }
-                            wake();
-                        }
-                        Ok(resp) => {
-                            if let Ok(mut s) = st_c.lock() {
-                                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                                    ls.narrow_only = old;
-                                }
-                                s.set_last_notice(
-                                    resp.error.unwrap_or_else(|| {
-                                        "Modem refused narrow/wide mode change".into()
-                                    }),
-                                );
-                            }
-                            wake();
-                        }
-                        Err(e) => {
-                            if let Ok(mut s) = st_c.lock() {
-                                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                                    ls.narrow_only = old;
-                                }
-                                s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
-                            }
-                            wake();
-                        }
-                    }
-                }
-            }
+            wake();
         });
     }
 

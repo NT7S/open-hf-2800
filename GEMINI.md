@@ -973,6 +973,39 @@ Rust-only, because the Python reference has no OHFD receiver. It is commented in
    (`poll_status_and_key`), and the fingerprint now includes `ohfd_tx_active`, `ohfd_tx_count`,
    `ohfd_rx_count` and `ohfd_last_error`, so TX ACTIVE / Stop TX update within one 1 s poll.
 
+## PR #97 (RX audio watchdog, TX audio error telemetry, mid-CQ QSY hardening): Claude's review fixes (2026-12-19)
+
+1. **An unconfirmed PTT key still transmits.** `set_ptt(true)` returning `Ok(false)` (CI-V ACK
+   missed or `1C 00` NAK'd on a VOX-keyed rig, rigctld non-`RPRT 0`, Kenwood CAT write failure)
+   plays the burst as before PR #97 and as Python's soundcard `transmit` does (it ignores the
+   result); only a driver `Err` refuses the burst with a TX audio error. One `ptt_unconfirmed`
+   warning per run of unconfirmed keys (broadcast as a DaemonAlert). `PttWatchdog` now stays armed
+   on `Ok(false)` so the stuck-key timeout still covers that burst. Test:
+   `unconfirmed_ptt_key_still_transmits_and_warns_once_pr97` (ohf-rig).
+2. **The RX audio tap has its own queue.** Each captured block goes to a dedicated `ohf-rig-tap`
+   worker through its own bounded queue (`RX_TAP_QUEUE_CAPACITY`), not behind the detector
+   queue, so a detector backlog never drops waterfall/OHFD audio (OHFD frames are coherent
+   27.5–110 s captures). Tap drops count in `rx_audio_drops`. Test:
+   `rx_tap_keeps_flowing_when_detector_is_stalled_pr97`.
+3. **Preset QSY orders the narrow/wide switch by direction.** Narrow TX is legal on any segment
+   and the engine services its TX queue as soon as a QSY completes, so `select_calling_preset`
+   sends `SET_NARROW_ONLY true` *before* `SET_FREQ` (reverting it if the QSY fails) and
+   `SET_NARROW_ONLY false` *after* it. The 2.5 s Auto-CQ settle is re-anchored to the QSY's
+   completion in both `set_freq_hz` and `select_calling_preset`, which now share
+   `send_set_freq_and_apply`. Test: `select_calling_preset_orders_narrow_switch_by_direction_pr97`.
+4. **A failed preset QSY restores the Auto-CQ gear** that the optimistic narrow switch forced to
+   N1 (same test).
+5. **RX stall alerts are rate-limited.** The daemon logs every `rx_audio_stall` to JSONL but
+   broadcasts it as a DaemonAlert at most once per 5 minutes (`AudioAlertThrottle`); the client
+   still sees every stall/recovery transition through `LinkStatus`. Test:
+   `rx_stall_alerts_are_rate_limited_but_other_alerts_are_not_pr97` (modemd).
+6. **Recorded Rust/Python differences (deliberate):** the Rust engine ends a DGRAM/beacon as
+   `failed` with reason `TX audio error: …` when `backend.last_tx_error()` is set; Python reaches
+   the same `failed` state through its `tx_exc` path (reason `TX error: …`), because the Python
+   backend raises where the Rust backend records. The RX stall/silence watchdog, stream reopen,
+   TX-refused-during-CAT-QSY guard and `ptt_unconfirmed` warning are Rust-soundcard-only; the
+   Python soundcard backend has none of them.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

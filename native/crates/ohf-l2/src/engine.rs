@@ -7235,6 +7235,8 @@ impl EngineCore {
 
             if started.load(Ordering::SeqCst) {
                 let aborted = self.backend.was_tx_aborted();
+                // Deliberate difference: Python reaches "failed" through its `tx_exc` path
+                // (backend raises, reason "TX error: ..."); see GEMINI.md PR #97.
                 let tx_err = self.backend.last_tx_error();
                 let tx_hold_now = self.state.lock().unwrap().tx_hold;
                 let (end_state, end_reason): (&str, String) = if let Some(ref err) = tx_err {

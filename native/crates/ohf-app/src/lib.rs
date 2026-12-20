@@ -2265,6 +2265,85 @@ winlink_enabled = true
         );
     }
 
+    /// PR #97 review: narrow TX is legal anywhere but wide TX on a narrow segment is not, and the
+    /// engine services its TX queue as soon as a QSY completes. Going narrow must switch before
+    /// tuning; going wide must tune before switching. A failed narrow QSY reverts the switch on
+    /// the daemon and restores the Auto-CQ gear the optimistic switch changed.
+    #[test]
+    fn select_calling_preset_orders_narrow_switch_by_direction_pr97() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::CallingMode;
+
+        let order = |log: &crate::testkit::CmdLog| -> Vec<String> {
+            log.lock()
+                .unwrap()
+                .iter()
+                .map(|v| match v["cmd"].as_str().unwrap_or("") {
+                    "SET_NARROW_ONLY" => format!("NARROW={}", v["enabled"]),
+                    other => other.to_owned(),
+                })
+                .collect()
+        };
+        let wait_n = |log: &crate::testkit::CmdLog, n: usize| {
+            let t0 = std::time::Instant::now();
+            while log.lock().unwrap().len() < n && t0.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        };
+        let setup = |narrow_now: bool, fail_freq: bool| {
+            let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+                ClientConfig::default(),
+                std::sync::Arc::new(|| {}),
+            ));
+            let mut ls = blank_link_status();
+            ls.narrow_only = narrow_now;
+            ctrl.state.lock().unwrap().link_status = Some(ls);
+            let (conn, log) = FakeDaemon::spawn(move |req| {
+                if req["cmd"] == "SET_FREQ" && fail_freq {
+                    serde_json::json!({"ok": false, "error": "CAT QSY failed"})
+                } else if req["cmd"] == "SET_NARROW_ONLY" {
+                    serde_json::json!({"ok": true, "narrow_only": req["enabled"]})
+                } else {
+                    serde_json::json!({"ok": true, "freq_hz": req["freq_hz"], "source": "cat"})
+                }
+            });
+            ctrl.attach_connection_for_test(conn);
+            (ctrl, log)
+        };
+
+        // Wide -> narrow preset: switch first, then tune.
+        let (ctrl, log) = setup(false, false);
+        ctrl.select_calling_preset(10_145_000.0, CallingMode::Narrow);
+        wait_n(&log, 2);
+        assert_eq!(order(&log), vec!["NARROW=true", "SET_FREQ"]);
+        assert!(ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only);
+
+        // Narrow -> wide preset: tune first, then switch.
+        let (ctrl, log) = setup(true, false);
+        ctrl.select_calling_preset(14_145_000.0, CallingMode::Wide);
+        wait_n(&log, 2);
+        assert_eq!(order(&log), vec!["SET_FREQ", "NARROW=false"]);
+
+        // Narrow preset whose QSY fails: the switch is reverted on the daemon, and the Auto-CQ
+        // gear forced to N1 by the optimistic switch is restored.
+        let (ctrl, log) = setup(false, true);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.auto_cq.active = true;
+            st.auto_cq.gear = "G3".into();
+        }
+        ctrl.select_calling_preset(10_145_000.0, CallingMode::Narrow);
+        wait_n(&log, 3);
+        assert_eq!(order(&log), vec!["NARROW=true", "SET_FREQ", "NARROW=false"]);
+        let (narrow, gear) = {
+            let st = ctrl.state.lock().unwrap();
+            (st.link_status.as_ref().unwrap().narrow_only, st.auto_cq.gear.clone())
+        };
+        assert!(!narrow, "narrow flag must be restored");
+        assert_eq!(gear, "G3", "Auto-CQ gear must be restored after a failed QSY");
+    }
+
     #[test]
     fn select_calling_preset_does_not_switch_narrow_mode_when_set_freq_fails() {
         use crate::testkit::FakeDaemon;

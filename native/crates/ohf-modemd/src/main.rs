@@ -1303,9 +1303,15 @@ fn main() -> ExitCode {
         let _ = thread::Builder::new()
             .name("ohf-audio-alert".into())
             .spawn(move || {
+                let mut throttle = AudioAlertThrottle::default();
                 while let Ok((kind, info)) = alert_rx.recv() {
                     if let Some(ref l) = log_opt {
                         l.log_event(&kind, info.clone());
+                    }
+                    // Every event stays in the JSONL log; only the operator-facing broadcast is
+                    // rate-limited (PR #97 review: a missing device re-alerted on every reopen).
+                    if !throttle.allow(&kind, std::time::Instant::now()) {
+                        continue;
                     }
                     let alert_msg = match kind.as_str() {
                         "tx_audio_error" => {
@@ -1335,6 +1341,10 @@ fn main() -> ExitCode {
                         "rx_audio_silent" => Some((
                             "warning",
                             "RX audio callbacks are active but flat silent (< -100 dBFS) — check audio input mute/routing or rig AF level.".to_owned(),
+                        )),
+                        "ptt_unconfirmed" => Some((
+                            "warning",
+                            "The rig did not confirm the PTT key command; transmitting anyway (VOX or the rig may still key). Check your PTT method in Setup if nothing goes out.".to_owned(),
                         )),
                         _ => None,
                     };
@@ -1835,8 +1845,52 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Rate limit for operator-facing audio alerts. A missing or powered-off RX device makes the
+/// watchdog retry a reopen every 3–15 s, each emitting `rx_audio_stall`; broadcasting each one
+/// filled chat with ~240 identical lines an hour (PR #97 review). The client still gets every
+/// stall/recovery transition through `LinkStatus`.
+#[derive(Default)]
+struct AudioAlertThrottle {
+    last_stall_broadcast: Option<std::time::Instant>,
+}
+
+impl AudioAlertThrottle {
+    const STALL_REPEAT: Duration = Duration::from_secs(300);
+
+    fn allow(&mut self, kind: &str, now: std::time::Instant) -> bool {
+        if kind != "rx_audio_stall" {
+            return true;
+        }
+        if self
+            .last_stall_broadcast
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::STALL_REPEAT)
+        {
+            return false;
+        }
+        self.last_stall_broadcast = Some(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rx_stall_alerts_are_rate_limited_but_other_alerts_are_not_pr97() {
+        let mut t = super::AudioAlertThrottle::default();
+        let t0 = std::time::Instant::now();
+        assert!(t.allow("rx_audio_stall", t0), "first stall must alert");
+        // Watchdog reopen retries every 3-15 s while the device is gone.
+        for s in [3u64, 9, 24, 39, 120, 299] {
+            assert!(
+                !t.allow("rx_audio_stall", t0 + std::time::Duration::from_secs(s)),
+                "repeat stall alert at {s} s must be suppressed"
+            );
+        }
+        assert!(t.allow("rx_audio_stall", t0 + std::time::Duration::from_secs(300)));
+        assert!(t.allow("tx_audio_error", t0));
+        assert!(t.allow("rx_audio_silent", t0));
+    }
+
     use super::build_version_from;
     use std::fs;
 

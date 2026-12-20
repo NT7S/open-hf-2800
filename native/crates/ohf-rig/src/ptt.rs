@@ -235,12 +235,10 @@ impl PttDriver for PttWatchdog {
         if on {
             *guard = Some(Instant::now());
             match self.inner.set_ptt(true) {
-                Ok(ok) => {
-                    if !ok {
-                        *guard = None;
-                    }
-                    Ok(ok)
-                }
+                // An unconfirmed key (`Ok(false)`) stays armed: the soundcard backend still
+                // transmits in that case (the rig may be keyed anyway, PR #97 review), so the
+                // stuck-key timeout must keep watching until `set_ptt(false)`.
+                Ok(ok) => Ok(ok),
                 Err(e) => {
                     *guard = None;
                     let _ = self.inner.set_ptt(false);

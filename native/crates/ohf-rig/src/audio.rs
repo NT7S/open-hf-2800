@@ -39,6 +39,9 @@ use crate::{AudioTapFn, AudioWarningFn};
 
 const RX_BLOCK_SAMPLES: usize = (AUDIO_FS_HZ as usize) / 20; // 2400 samples = 50 ms
 const RX_QUEUE_CAPACITY: usize = 256;
+/// Blocks buffered for the RX audio tap (waterfall + OHFD) worker, independent of the detector
+/// queue so a detector backlog never drops tap audio (PR #97 review). 256 x 50 ms = 12.8 s.
+const RX_TAP_QUEUE_CAPACITY: usize = 256;
 const RX_SHED_BLOCKS: usize = 12; // ~600 ms backlog
 const RX_SHED_RECENT_WINDOW_SEC: f64 = 30.0;
 const RX_STALL_TIMEOUT_MS: u64 = 2_500;
@@ -610,6 +613,8 @@ struct RxHealthState {
     input_overflows: AtomicU64,
     input_stream_error: AtomicBool,
     rx_queue_drops: AtomicU64,
+    /// Blocks the RX audio tap worker could not take (its own queue full).
+    rx_tap_drops: AtomicU64,
     rx_scans_shed: AtomicU64,
     rx_backlog_blocks: AtomicUsize,
     rx_callbacks: AtomicU64,
@@ -854,6 +859,7 @@ impl RxHealthState {
             input_overflows: AtomicU64::new(0),
             input_stream_error: AtomicBool::new(false),
             rx_queue_drops: AtomicU64::new(0),
+            rx_tap_drops: AtomicU64::new(0),
             rx_scans_shed: AtomicU64::new(0),
             rx_backlog_blocks: AtomicUsize::new(0),
             rx_callbacks: AtomicU64::new(0),
@@ -983,7 +989,8 @@ impl RxHealthState {
     fn snapshot(&self) -> RxHealthSnapshot {
         RxHealthSnapshot {
             rx_audio_drops: self.input_overflows.load(Ordering::Relaxed)
-                + self.rx_queue_drops.load(Ordering::Relaxed),
+                + self.rx_queue_drops.load(Ordering::Relaxed)
+                + self.rx_tap_drops.load(Ordering::Relaxed),
             rx_queue_depth: self.rx_backlog_blocks.load(Ordering::Relaxed) as u32,
             rx_scans_shed: self.rx_scans_shed.load(Ordering::Relaxed),
             rx_scans_shed_recent: self.recent_sheds(),
@@ -1855,6 +1862,8 @@ pub struct SoundcardRigBackend {
     last_tx_aborted: AtomicBool,
     last_tx_keyed: AtomicBool,
     tx_audio_errors: Arc<AtomicU64>,
+    /// Set after warning about an unconfirmed PTT key; cleared by the next confirmed key.
+    ptt_unconfirmed_warned: AtomicBool,
     last_tx_error: Arc<Mutex<Option<String>>>,
     active_tx_audio_error: Arc<Mutex<Option<String>>>,
     tx_lock: Mutex<()>,
@@ -1881,6 +1890,7 @@ pub struct SoundcardRigBackend {
     in_stream_thread: Mutex<Option<JoinHandle<()>>>,
     out_stream_thread: Mutex<Option<JoinHandle<()>>>,
     proc_thread: Mutex<Option<JoinHandle<()>>>,
+    tap_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SoundcardRigBackend {
@@ -1941,6 +1951,7 @@ impl SoundcardRigBackend {
 
         let rx_q = Arc::new(RxBurstQueue::new());
         let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<f64>>(RX_QUEUE_CAPACITY);
+        let (tap_tx, tap_rx) = mpsc::sync_channel::<Vec<f64>>(RX_TAP_QUEUE_CAPACITY);
         let raw_rx_depth = Arc::new(AtomicUsize::new(0));
         let rx_health = Arc::new(RxHealthState::new());
         let levels = Arc::new(Mutex::new((VecDeque::new(), VecDeque::new())));
@@ -1961,6 +1972,7 @@ impl SoundcardRigBackend {
         let closed_c = Arc::clone(&closed);
         let tx_act_c = Arc::clone(&tx_active);
         let raw_tx_c = raw_tx;
+        let tap_tx_c = tap_tx;
         let depth_c = Arc::clone(&raw_rx_depth);
         let health_c = Arc::clone(&rx_health);
         let levels_c = Arc::clone(&levels);
@@ -1972,6 +1984,7 @@ impl SoundcardRigBackend {
             let closed_h = Arc::clone(&closed_c);
             let tx_act_h = Arc::clone(&tx_act_c);
             let raw_tx_h = raw_tx_c.clone();
+            let tap_tx_h = tap_tx_c.clone();
             let depth_h = Arc::clone(&depth_c);
             let health_h = Arc::clone(&health_c);
             let levels_h = Arc::clone(&levels_c);
@@ -2052,6 +2065,11 @@ impl SoundcardRigBackend {
                             lv.0.pop_front();
                             lv.1.pop_front();
                         }
+                    }
+                    // Every captured RX block goes to the tap worker on its own queue: the waterfall and the coherent OHFD receiver must not lose
+                    // blocks when the burst detector falls behind (PR #97 review).
+                    if tap_tx_h.try_send(blk.clone()).is_err() {
+                        health_h.rx_tap_drops.fetch_add(1, Ordering::Relaxed);
                     }
                     match raw_tx_h.try_send(blk) {
                         Ok(()) => {
@@ -2306,7 +2324,27 @@ impl SoundcardRigBackend {
         let depth_w = Arc::clone(&raw_rx_depth);
         let health_w = Arc::clone(&rx_health);
         let warn_w = Arc::clone(&on_audio_warning);
+
+        // RX audio tap worker (waterfall + OHFD): runs the tap off the real-time capture callback
+        // so telemetry/OHFD locks can never stall capture, and off the detector worker so a
+        // detector backlog can never starve it.
         let tap_w = Arc::clone(&on_audio_tap);
+        let closed_tap = Arc::clone(&closed);
+        let tap_thread = thread::Builder::new()
+            .name("ohf-rig-tap".into())
+            .spawn(move || {
+                while !closed_tap.load(Ordering::Relaxed) {
+                    let blk = match tap_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(b) => b,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Some(cb) = tap_w.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                        cb(&blk, false);
+                    }
+                }
+            })
+            .map_err(|e| AudioError::Stream(e.to_string()))?;
 
         let proc_thread = thread::Builder::new()
             .name("ohf-rig-rx".into())
@@ -2332,12 +2370,6 @@ impl SoundcardRigBackend {
                         burst_w.store(false, Ordering::Relaxed);
                         spans_w.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         continue;
-                    }
-                    // Run downstream RX audio taps (waterfall + OHFD) on this worker thread rather
-                    // than inside the real-time OS WASAPI/CoreAudio/ALSA capture callback so
-                    // telemetry/OHFD locks can never stall audio capture.
-                    if let Some(cb) = tap_w.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                        cb(&blk, false);
                     }
                     let depth = depth_w.load(Ordering::Relaxed);
                     let shed = health_w.note_backlog(depth);
@@ -2384,6 +2416,7 @@ impl SoundcardRigBackend {
             last_tx_aborted: AtomicBool::new(false),
             last_tx_keyed: AtomicBool::new(false),
             tx_audio_errors,
+            ptt_unconfirmed_warned: AtomicBool::new(false),
             last_tx_error,
             active_tx_audio_error,
             tx_lock: Mutex::new(()),
@@ -2404,6 +2437,7 @@ impl SoundcardRigBackend {
             in_stream_thread: Mutex::new(Some(in_stream_thread)),
             out_stream_thread: Mutex::new(Some(out_stream_thread)),
             proc_thread: Mutex::new(Some(proc_thread)),
+            tap_thread: Mutex::new(Some(tap_thread)),
         })
     }
 
@@ -2479,6 +2513,35 @@ impl SoundcardRigBackend {
                 .last_tx_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Key PTT for a burst. An unconfirmed key (`Ok(false)`) still transmits, as before PR #97:
+    /// CI-V without an ACK in time (or an Icom that NAKs `1C 00` and is keyed by VOX), rigctld
+    /// answering anything but `RPRT 0`, or a Kenwood CAT write failure can all return it while
+    /// the rig is keyed some other way. Only a driver error refuses the burst. The operator is
+    /// warned once per run of unconfirmed keys (PR #97 review).
+    fn key_ptt_for_tx(&self) -> Result<(), String> {
+        let outcome = classify_ptt_key(self.ptt.set_ptt(true));
+        match &outcome {
+            PttKeyOutcome::Keyed => {
+                self.ptt_unconfirmed_warned.store(false, Ordering::SeqCst);
+            }
+            PttKeyOutcome::Unconfirmed => {
+                if !self.ptt_unconfirmed_warned.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "[ohf-tx] WARNING: PTT key not confirmed by the rig; sending audio anyway (VOX or rig may still key)."
+                    );
+                    let mut info = JsonMap::new();
+                    info.insert("stage".into(), json!("ptt_key"));
+                    emit_rx_warning(&self.on_audio_warning, "ptt_unconfirmed", info);
+                }
+            }
+            PttKeyOutcome::Failed(_) => {}
+        }
+        match outcome {
+            PttKeyOutcome::Keyed | PttKeyOutcome::Unconfirmed => Ok(()),
+            PttKeyOutcome::Failed(e) => Err(e),
         }
     }
 
@@ -2583,6 +2646,9 @@ impl SoundcardRigBackend {
         }
         self.ptt.close();
         if let Some(h) = self.proc_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tap_thread.lock().unwrap().take() {
             let _ = h.join();
         }
     }
@@ -2730,24 +2796,18 @@ impl SoundcardRigBackend {
             } else {
                 ptt_attempted = true;
                 tx_guard.ptt_keyed = true;
-                match self.ptt.set_ptt(true) {
-                    Ok(true) => {
+                match self.key_ptt_for_tx() {
+                    Ok(()) => {
                         keyed = true;
                         if publish {
                             self.last_tx_keyed.store(true, Ordering::SeqCst);
                         }
                         true
                     }
-                    Ok(false) => {
-                        aborted = true;
-                        had_tx_error = true;
-                        ptt_key_err = Some("PTT driver refused to key".to_owned());
-                        false
-                    }
                     Err(e) => {
                         aborted = true;
                         had_tx_error = true;
-                        ptt_key_err = Some(format!("PTT key failed: {e}"));
+                        ptt_key_err = Some(e);
                         false
                     }
                 }
@@ -2854,6 +2914,25 @@ impl Drop for TxActiveGuard<'_> {
             self.backend.beacon_owns_tx.store(false, Ordering::SeqCst);
             self.backend.tx_active.store(false, Ordering::SeqCst);
         }
+    }
+}
+
+/// How a PTT key attempt ended (PR #97 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PttKeyOutcome {
+    /// The driver confirmed the key.
+    Keyed,
+    /// The driver reported no confirmation (`Ok(false)`); the burst still transmits.
+    Unconfirmed,
+    /// The driver returned an I/O or protocol error; the burst is refused.
+    Failed(String),
+}
+
+fn classify_ptt_key(res: Result<bool, crate::ptt::PttError>) -> PttKeyOutcome {
+    match res {
+        Ok(true) => PttKeyOutcome::Keyed,
+        Ok(false) => PttKeyOutcome::Unconfirmed,
+        Err(e) => PttKeyOutcome::Failed(format!("PTT key failed: {e}")),
     }
 }
 
@@ -2984,17 +3063,13 @@ impl L2RigBackend for SoundcardRigBackend {
                 false
             } else {
                 tx_guard.ptt_keyed = true;
-                match self.ptt.set_ptt(true) {
-                    Ok(true) => {
+                match self.key_ptt_for_tx() {
+                    Ok(()) => {
                         self.last_tx_keyed.store(true, Ordering::SeqCst);
                         true
                     }
-                    Ok(false) => {
-                        cont_ptt_err = Some("PTT driver refused to key".to_owned());
-                        false
-                    }
                     Err(e) => {
-                        cont_ptt_err = Some(format!("PTT key failed: {e}"));
+                        cont_ptt_err = Some(e);
                         false
                     }
                 }
@@ -3461,6 +3536,94 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// PR #97 review: the waterfall/OHFD tap must keep receiving every captured block when the
+    /// burst detector is stalled (its queue overflowing), as it did before the tap moved behind
+    /// the detector queue.
+    #[test]
+    fn rx_tap_keeps_flowing_when_detector_is_stalled_pr97() {
+        let Some(be) = open_null_backend() else { return };
+        let got = Arc::new(AtomicU64::new(0));
+        let g = Arc::clone(&got);
+        be.set_audio_tap(Some(Arc::new(move |s: &[f64], is_tx: bool| {
+            if !is_tx {
+                g.fetch_add(s.len() as u64, Ordering::Relaxed);
+            }
+        })));
+        let wait_growth = |what: &str| {
+            let start = got.load(Ordering::Relaxed);
+            let t0 = Instant::now();
+            while got.load(Ordering::Relaxed) < start + 4 * RX_BLOCK_SAMPLES as u64 {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "RX tap stopped receiving blocks {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_growth("at idle");
+        {
+            // Stall the detector worker.
+            let _det = be.detector.lock().unwrap();
+            wait_growth("while the detector is stalled");
+        }
+    }
+
+    /// PR #97 review: a PTT driver that answers `Ok(false)` (CI-V ACK missed or NAK'd on a VOX
+    /// rig, rigctld non-zero RPRT, Kenwood CAT write failure) must still transmit, as before the
+    /// PR, warning once per run; only a driver `Err` refuses the burst.
+    #[test]
+    fn unconfirmed_ptt_key_still_transmits_and_warns_once_pr97() {
+        struct Ptt(bool);
+        impl PttDriver for Ptt {
+            fn set_ptt(&self, on: bool) -> Result<bool, crate::ptt::PttError> {
+                if on && self.0 {
+                    Err(crate::ptt::PttError::Io(std::io::Error::other("port gone")))
+                } else {
+                    Ok(!on)
+                }
+            }
+        }
+        let open = |fail: bool| {
+            SoundcardRigBackend::open(SoundcardConfig {
+                input_device: Some("alsa-pcm:null".into()),
+                output_device: Some("alsa-pcm:null".into()),
+                ptt: Some(Arc::new(Ptt(fail))),
+                ptt_lead_ms: 0.0,
+                ptt_tail_ms: 0.0,
+                ..Default::default()
+            })
+        };
+        let Ok(be) = open(false) else {
+            eprintln!("skipping: ALSA null device unavailable");
+            return;
+        };
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let w = Arc::clone(&warnings);
+        be.set_audio_warning(Some(Arc::new(move |k: &str, _| {
+            w.lock().unwrap().push(k.to_owned());
+        })));
+        let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize / 5);
+        for _ in 0..2 {
+            L2RigBackend::transmit(&be, &[], &tone);
+            assert!(!be.was_tx_aborted(), "unconfirmed PTT must not abort the burst");
+            assert!(be.was_tx_keyed(), "unconfirmed PTT burst must count as sent");
+            assert_eq!(be.last_tx_error(), None);
+        }
+        let n = warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.as_str() == "ptt_unconfirmed")
+            .count();
+        assert_eq!(n, 1, "warn once per run of unconfirmed keys: {:?}", warnings.lock().unwrap());
+        drop(be);
+
+        let Ok(be) = open(true) else { return };
+        L2RigBackend::transmit(&be, &[], &tone);
+        assert!(be.was_tx_aborted(), "a PTT driver error must refuse the burst");
+        assert!(be.last_tx_error().is_some_and(|e| e.contains("PTT key failed")));
     }
 
     /// Deep-SNR review: an engine `transmit()` refused because an OHFD beacon owns the
