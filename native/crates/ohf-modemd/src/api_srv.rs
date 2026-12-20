@@ -131,7 +131,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -166,6 +166,11 @@ impl ApiInner {
             st.rx_scans_shed,
             st.rx_scans_shed_recent > 0,
             st.rx_queue_depth >= 8,
+            st.rx_audio_stalls,
+            st.rx_audio_stalled,
+            st.rx_audio_silent,
+            st.tx_audio_errors,
+            st.last_tx_audio_error,
             hist_tail,
             st.busy_sensitivity,
             st.busy_threshold_offset_db,

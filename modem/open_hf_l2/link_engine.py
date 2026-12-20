@@ -3445,6 +3445,8 @@ class OpenHFLinkEngine:
 
                 if dgram_started:
                     aborted = bool(getattr(self.backend, "was_tx_aborted", lambda: False)())
+                    # Rust records backend TX audio errors (`last_tx_error`) instead of raising and
+                    # reaches this same "failed" state with "TX audio error: ..." (GEMINI.md PR #97).
                     if tx_exc is not None:
                         end_state = "failed"
                         end_reason = f"TX error: {tx_exc}"

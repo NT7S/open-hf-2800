@@ -147,6 +147,11 @@ mod tests {
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -531,6 +536,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -948,6 +958,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -1584,6 +1599,11 @@ winlink_enabled = true
             rx_queue_depth: 0,
             rx_scans_shed: 0,
             rx_scans_shed_recent: 0,
+            rx_audio_stalls: 0,
+            rx_audio_stalled: false,
+            rx_audio_silent: false,
+            tx_audio_errors: 0,
+            last_tx_audio_error: None,
             rx_channel_seq: 0,
             rx_doppler_hz: 0.0,
             rx_blanked_frac: 0.0,
@@ -2165,5 +2185,364 @@ winlink_enabled = true
             st_cold.chat.is_empty(),
             "initial offline status should not push a disconnect chat line"
         );
+    }
+
+    #[test]
+    fn link_status_audio_health_transitions_surface_rx_and_tx_warnings() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let base: LinkStatus = blank_link_status();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+
+        // RX stalled -> clear notice pointing to audio source
+        let mut rx_stalled = base.clone();
+        rx_stalled.rx_audio_stalled = true;
+        rx_stalled.rx_audio_stalls = 1;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_stalled)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stalled")),
+            "expected RX stall notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX recovered -> clear recovery notice
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("RX audio stream recovered")),
+            "expected RX recovery notice, got {:?}",
+            st.last_notice
+        );
+
+        // RX flat silent -> clear notice
+        let mut rx_silent = base.clone();
+        rx_silent.rx_audio_silent = true;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(rx_silent)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("flat silent")),
+            "expected RX silent notice, got {:?}",
+            st.last_notice
+        );
+
+        // TX audio error -> clear notice surfacing failure reason
+        let mut tx_err = base.clone();
+        tx_err.tx_audio_errors = 1;
+        tx_err.last_tx_audio_error = Some("TX output stream timed out".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(tx_err)));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("TX audio error") && n.contains("timed out")),
+            "expected TX audio error notice, got {:?}",
+            st.last_notice
+        );
+
+        // DaemonAlert followed immediately by matching LinkStatus must NOT duplicate chat alerts.
+        let mut st_dedup = AppState::new(ClientConfig::default(), None);
+        st_dedup.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        st_dedup.apply_event(ServerEvent::DaemonAlert {
+            level: "warning".into(),
+            code: "rx_audio_stall".into(),
+            message: "RX audio input stalled (2500 ms without callbacks); reopening input stream...".into(),
+        });
+        let chat_after_alert = st_dedup.chat.len();
+        let mut stalled2 = base;
+        st_dedup.apply_event(ServerEvent::LinkStatus(Box::new({
+            stalled2.rx_audio_stalled = true;
+            stalled2.rx_audio_stalls = 1;
+            stalled2
+        })));
+        assert_eq!(
+            st_dedup.chat.len(),
+            chat_after_alert,
+            "LinkStatus must not push a duplicate [AUDIO] chat line right after matching DaemonAlert"
+        );
+    }
+
+    /// PR #97 review: narrow TX is legal anywhere but wide TX on a narrow segment is not, and the
+    /// engine services its TX queue as soon as a QSY completes. Going narrow must switch before
+    /// tuning; going wide must tune before switching. A failed narrow QSY reverts the switch on
+    /// the daemon and restores the Auto-CQ gear the optimistic switch changed.
+    #[test]
+    fn select_calling_preset_orders_narrow_switch_by_direction_pr97() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::CallingMode;
+
+        let order = |log: &crate::testkit::CmdLog| -> Vec<String> {
+            log.lock()
+                .unwrap()
+                .iter()
+                .map(|v| match v["cmd"].as_str().unwrap_or("") {
+                    "SET_NARROW_ONLY" => format!("NARROW={}", v["enabled"]),
+                    other => other.to_owned(),
+                })
+                .collect()
+        };
+        let wait_n = |log: &crate::testkit::CmdLog, n: usize| {
+            let t0 = std::time::Instant::now();
+            while log.lock().unwrap().len() < n && t0.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        };
+        let setup = |narrow_now: bool, fail_freq: bool| {
+            let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+                ClientConfig::default(),
+                std::sync::Arc::new(|| {}),
+            ));
+            let mut ls = blank_link_status();
+            ls.narrow_only = narrow_now;
+            ctrl.state.lock().unwrap().link_status = Some(ls);
+            let (conn, log) = FakeDaemon::spawn(move |req| {
+                if req["cmd"] == "SET_FREQ" && fail_freq {
+                    serde_json::json!({"ok": false, "error": "CAT QSY failed"})
+                } else if req["cmd"] == "SET_NARROW_ONLY" {
+                    serde_json::json!({"ok": true, "narrow_only": req["enabled"]})
+                } else {
+                    serde_json::json!({"ok": true, "freq_hz": req["freq_hz"], "source": "cat"})
+                }
+            });
+            ctrl.attach_connection_for_test(conn);
+            (ctrl, log)
+        };
+
+        // Wide -> narrow preset: switch first, then tune.
+        let (ctrl, log) = setup(false, false);
+        ctrl.select_calling_preset(10_145_000.0, CallingMode::Narrow);
+        wait_n(&log, 2);
+        assert_eq!(order(&log), vec!["NARROW=true", "SET_FREQ"]);
+        assert!(ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only);
+
+        // Narrow -> wide preset: tune first, then switch.
+        let (ctrl, log) = setup(true, false);
+        ctrl.select_calling_preset(14_145_000.0, CallingMode::Wide);
+        wait_n(&log, 2);
+        assert_eq!(order(&log), vec!["SET_FREQ", "NARROW=false"]);
+
+        // Narrow preset whose QSY fails: the switch is reverted on the daemon, and the Auto-CQ
+        // gear forced to N1 by the optimistic switch is restored.
+        let (ctrl, log) = setup(false, true);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.auto_cq.active = true;
+            st.auto_cq.gear = "G3".into();
+        }
+        ctrl.select_calling_preset(10_145_000.0, CallingMode::Narrow);
+        wait_n(&log, 3);
+        assert_eq!(order(&log), vec!["NARROW=true", "SET_FREQ", "NARROW=false"]);
+        let (narrow, gear) = {
+            let st = ctrl.state.lock().unwrap();
+            (st.link_status.as_ref().unwrap().narrow_only, st.auto_cq.gear.clone())
+        };
+        assert!(!narrow, "narrow flag must be restored");
+        assert_eq!(gear, "G3", "Auto-CQ gear must be restored after a failed QSY");
+    }
+
+    #[test]
+    fn select_calling_preset_does_not_switch_narrow_mode_when_set_freq_fails() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::CallingMode;
+
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        let mut ls = blank_link_status();
+        ls.narrow_only = true;
+        ls.dial_freq_hz = Some(10_145_000.0);
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        let (conn, log) = FakeDaemon::spawn(|req| {
+            if req["cmd"] == "SET_FREQ" {
+                serde_json::json!({"ok": false, "error": "Cannot QSY while transmitting"})
+            } else {
+                serde_json::json!({"ok": true})
+            }
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        // Attempt to select a Wide 20m preset while SET_FREQ is refused.
+        ctrl.select_calling_preset(14_145_000.0, CallingMode::Wide);
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some(),
+            "SET_FREQ must be attempted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "SET_NARROW_ONLY"),
+            "SET_NARROW_ONLY must NOT be sent when SET_FREQ fails: {:?}",
+            log.lock().unwrap()
+        );
+        assert!(
+            ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only,
+            "optimistic narrow_only change must be rolled back when SET_FREQ fails"
+        );
+    }
+
+    /// PR #97 final review: `on_modem_disconnected(..., false)` must clear TX audio error state
+    /// and alert dedup maps so offline UI never shows a stale error badge and a restarted daemon's
+    /// first TX error (`tx_audio_errors == 1`) is still surfaced.
+    #[test]
+    fn on_modem_disconnected_clears_tx_audio_error_and_rearms_transition_pr97() {
+        use ohf_proto::ServerEvent;
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let mut s1 = blank_link_status();
+        s1.tx_audio_errors = 2;
+        s1.rx_audio_stalls = 3;
+        s1.rx_audio_stalled = true;
+        s1.last_tx_audio_error = Some("TX output stream timed out".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(s1)));
+        assert_eq!(st.link_status.as_ref().unwrap().tx_audio_errors, 2);
+
+        st.on_modem_disconnected("daemon restarted", false);
+        let ls = st.link_status.as_ref().unwrap();
+        assert_eq!(ls.tx_audio_errors, 0);
+        assert_eq!(ls.rx_audio_stalls, 0);
+        assert!(ls.last_tx_audio_error.is_none());
+        assert!(!ls.rx_audio_stalled);
+
+        // Fresh daemon hits its first TX error (count 1 <= prior 2): must still emit [AUDIO].
+        let before = st.chat.len();
+        let mut s2 = blank_link_status();
+        s2.tx_audio_errors = 1;
+        s2.last_tx_audio_error = Some("device unplugged".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(s2)));
+        assert!(
+            st.chat.iter().skip(before).any(|m| m.from == "AUDIO" && m.text.contains("device unplugged")),
+            "first TX error after reconnect must not be suppressed by pre-disconnect count or dedup"
+        );
+    }
+
+    /// PR #97 final review: dedup must work in both arrival orders (`LinkStatus -> DaemonAlert`
+    /// and `DaemonAlert -> LinkStatus`), while two consecutive genuine `DaemonAlert`s both show.
+    #[test]
+    fn link_status_and_daemon_alert_dedup_both_directions_pr97() {
+        use ohf_proto::ServerEvent;
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(blank_link_status())));
+
+        // Order 1: LinkStatus arrives first, then matching DaemonAlert -> only 1 chat line.
+        let mut err1 = blank_link_status();
+        err1.tx_audio_errors = 1;
+        err1.last_tx_audio_error = Some("timeout 1".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(err1)));
+        st.apply_event(ServerEvent::DaemonAlert {
+            level: "error".into(),
+            code: "tx_audio_error".into(),
+            message: "TX audio error (oneshot_playback): timeout 1".into(),
+        });
+        let audio_lines = st
+            .chat
+            .iter()
+            .filter(|m| m.from == "AUDIO" || m.from == "ALERT")
+            .count();
+        assert_eq!(audio_lines, 1, "LinkStatus -> DaemonAlert must not duplicate: {:?}", st.chat);
+
+        // Order 2: Next genuine DaemonAlert arrives first, then matching LinkStatus -> +1 chat line.
+        st.apply_event(ServerEvent::DaemonAlert {
+            level: "error".into(),
+            code: "tx_audio_error".into(),
+            message: "TX audio error (oneshot_playback): timeout 2".into(),
+        });
+        let mut err2 = blank_link_status();
+        err2.tx_audio_errors = 2;
+        err2.last_tx_audio_error = Some("timeout 2".into());
+        st.apply_event(ServerEvent::LinkStatus(Box::new(err2)));
+        let audio_lines = st
+            .chat
+            .iter()
+            .filter(|m| m.from == "AUDIO" || m.from == "ALERT")
+            .count();
+        assert_eq!(audio_lines, 2, "DaemonAlert -> LinkStatus must not duplicate: {:?}", st.chat);
+
+        // Two consecutive genuine DaemonAlerts within 5 s must both be surfaced.
+        st.apply_event(ServerEvent::DaemonAlert {
+            level: "error".into(),
+            code: "tx_audio_error".into(),
+            message: "TX audio error (oneshot_playback): timeout 3".into(),
+        });
+        let audio_lines = st
+            .chat
+            .iter()
+            .filter(|m| m.from == "AUDIO" || m.from == "ALERT")
+            .count();
+        assert_eq!(audio_lines, 3, "second genuine DaemonAlert must not be suppressed");
+    }
+
+    /// PR #97 final review: rapid `select_calling_preset` clicks while CAT is tuning must
+    /// serialize cleanly without interleaving `SET_NARROW_ONLY`/`SET_FREQ` or leaving the rig on
+    /// the wrong mode.
+    #[test]
+    fn rapid_select_calling_preset_clicks_serialize_without_interleaving_pr97() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::CallingMode;
+
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        let mut ls = blank_link_status();
+        ls.narrow_only = false;
+        ls.dial_freq_hz = Some(14_145_000.0);
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        let (conn, log) = FakeDaemon::spawn(|req| {
+            if req["cmd"] == "SET_FREQ" {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                serde_json::json!({"ok": true, "freq_hz": req["freq_hz"], "source": "cat"})
+            } else if req["cmd"] == "SET_NARROW_ONLY" {
+                serde_json::json!({"ok": true, "narrow_only": req["enabled"]})
+            } else {
+                serde_json::json!({"ok": true})
+            }
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        // Click Narrow 30m, then immediately click Wide 20m while 30m QSY is in flight.
+        ctrl.select_calling_preset(10_145_000.0, CallingMode::Narrow);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ctrl.select_calling_preset(14_145_000.0, CallingMode::Wide);
+
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) {
+            let done = {
+                let l = log.lock().unwrap();
+                l.last().is_some_and(|v| v["cmd"] == "SET_NARROW_ONLY" && v["enabled"] == false)
+                    || (l.len() == 1 && l[0]["cmd"] == "SET_FREQ" && l[0]["freq_hz"] == 14_145_000.0)
+            };
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let cmds: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| match v["cmd"].as_str().unwrap_or("") {
+                "SET_NARROW_ONLY" => format!("NARROW={}", v["enabled"]),
+                "SET_FREQ" => format!("FREQ={}", v["freq_hz"].as_f64().unwrap_or(0.0) as u64),
+                other => other.to_owned(),
+            })
+            .collect();
+        // Either Click 1 ran completely before Click 2, or Click 1 was skipped as superseded:
+        // in both cases no interleaving is possible and final state is Wide on 14.145 MHz.
+        assert!(
+            cmds == vec!["NARROW=true", "FREQ=10145000", "FREQ=14145000", "NARROW=false"]
+                || cmds == vec!["FREQ=14145000"],
+            "unexpected interleaved command sequence: {cmds:?}"
+        );
+        let st = ctrl.state.lock().unwrap();
+        let ls = st.link_status.as_ref().unwrap();
+        assert!(!ls.narrow_only, "final mode must be Wide");
+        assert_eq!(ls.dial_freq_hz, Some(14_145_000.0));
     }
 }

@@ -250,7 +250,36 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
 
     frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
 
-    // Row 2: Tab strip
+    // Row 2: Tab strip (plus right-aligned urgent audio health badges when active so they
+    // stay visible even when Row 1 is full during a connected QSO).
+    let mut audio_badges: Vec<Span<'static>> = Vec::new();
+    let mut audio_badge_width: u16 = 0;
+    if let Some(ls) = st.link_status.as_ref() {
+        if ls.rx_audio_stalled {
+            let lbl = if ls.rx_audio_stalls > 0 {
+                format!("RX STALLED ({})", ls.rx_audio_stalls)
+            } else {
+                "RX STALLED".to_owned()
+            };
+            audio_badge_width = audio_badge_width.saturating_add(lbl.len() as u16 + 3);
+            audio_badges.push(Span::raw(" "));
+            audio_badges.push(badge(&lbl, Color::White, Color::Red));
+        } else if ls.rx_audio_silent {
+            audio_badge_width = audio_badge_width.saturating_add("RX SILENT".len() as u16 + 3);
+            audio_badges.push(Span::raw(" "));
+            audio_badges.push(badge("RX SILENT", Color::Black, Color::Yellow));
+        }
+        if ls.last_tx_audio_error.is_some() {
+            let lbl = if ls.tx_audio_errors > 1 {
+                format!("TX AUDIO ERR ({})", ls.tx_audio_errors)
+            } else {
+                "TX AUDIO ERR".to_owned()
+            };
+            audio_badge_width = audio_badge_width.saturating_add(lbl.len() as u16 + 3);
+            audio_badges.push(Span::raw(" "));
+            audio_badges.push(badge(&lbl, Color::White, Color::Red));
+        }
+    }
     let titles: Vec<Line> = TuiTab::ALL.iter().map(|t| Line::from(t.title())).collect();
     let tabs = Tabs::new(titles)
         .select(app.active_tab as usize)
@@ -262,7 +291,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
                 .add_modifier(Modifier::BOLD),
         )
         .divider(" | ");
-    frame.render_widget(tabs, rows[1]);
+    if audio_badges.is_empty() {
+        frame.render_widget(tabs, rows[1]);
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(10),
+                Constraint::Length(audio_badge_width.min(rows[1].width)),
+            ])
+            .split(rows[1]);
+        frame.render_widget(tabs, cols[0]);
+        frame.render_widget(Paragraph::new(Line::from(audio_badges)), cols[1]);
+    }
 }
 
 fn render_rf_deck(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
@@ -1905,6 +1946,34 @@ mod tests {
             out_refused.contains("too old"),
             "old-daemon backoff refusal notice was hidden behind Queued banner:\n{out_refused}"
         );
+    }
+
+    #[test]
+    fn tui_header_shows_audio_health_badges_pr97() {
+        let app = seeded_app();
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.rx_audio_stalled = true;
+                ls.rx_audio_stalls = 2;
+                ls.tx_audio_errors = 1;
+                ls.last_tx_audio_error = Some("TX timeout".into());
+            }
+        }
+        let out1 = render_to_string(&app, 140, 30);
+        assert!(out1.contains("RX STALLED (2)"), "missing RX STALLED badge:\n{out1}");
+        assert!(out1.contains("TX AUDIO ERR"), "missing TX AUDIO ERR badge:\n{out1}");
+
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.rx_audio_stalled = false;
+                ls.rx_audio_silent = true;
+                ls.last_tx_audio_error = None;
+            }
+        }
+        let out2 = render_to_string(&app, 140, 30);
+        assert!(out2.contains("RX SILENT"), "missing RX SILENT badge:\n{out2}");
     }
 
     #[test]

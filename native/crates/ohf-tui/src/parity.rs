@@ -100,6 +100,9 @@ impl FrontendParity for TuiParity {
             UiFeature::RigNominalPower => {
                 FeatureSupport::Supported("Tab 5 Setup TX Power (dBm) field")
             }
+            UiFeature::AudioHealthWatchdog => FeatureSupport::Supported(
+                "Header bar RX STALLED / RX SILENT / TX AUDIO ERR badges + chat/notice alerts",
+            ),
         }
     }
 }

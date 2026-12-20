@@ -441,6 +441,98 @@ pub(crate) fn ohfd_backoff_unsupported_notice(
     ))
 }
 
+/// Auto-CQ hold after a QSY (CAT settle, mode switch, AGC recovery).
+const QSY_AUTO_CQ_SETTLE: Duration = Duration::from_millis(2500);
+
+/// Push an active Auto-CQ's next transmission out to at least `settle` from now.
+fn defer_auto_cq_locked(st: &mut AppState, settle: Duration) {
+    if st.auto_cq.active {
+        let hold_until = Instant::now() + settle;
+        if st.auto_cq.next_tx_at.is_none_or(|t| t < hold_until) {
+            st.auto_cq.next_tx_at = Some(hold_until);
+        }
+    }
+}
+
+/// Send `SET_FREQ` and apply the daemon's reply (dial, manual fallback, notice). Returns whether
+/// the QSY succeeded. Shared by `set_freq_hz` and `select_calling_preset`.
+fn send_set_freq_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, freq_hz: f64) -> bool {
+    let reply = c.send_cmd(&ControlCmd::SetFreq {
+        freq_hz: Some(freq_hz),
+    });
+    let Ok(mut s) = st_c.lock() else {
+        return false;
+    };
+    match reply {
+        Ok(resp) if resp.ok => {
+            let actual = resp
+                .extra
+                .get("freq_hz")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(freq_hz);
+            let source = resp
+                .extra
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            if source != "cat" {
+                s.config.manual_freq_hz = actual;
+            }
+            if let Some(ls) = &mut s.link_status {
+                ls.dial_freq_hz = Some(actual);
+            }
+            s.set_last_notice(if source == "cat" {
+                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
+            } else {
+                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
+            });
+            true
+        }
+        Ok(resp) => {
+            s.set_last_notice(
+                resp.error
+                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
+            );
+            false
+        }
+        Err(e) => {
+            s.set_last_notice(format!("QSY failed: {e}"));
+            false
+        }
+    }
+}
+
+/// Send `SET_NARROW_ONLY` and apply the daemon's reply to `link_status`. Returns whether the
+/// daemon accepted it (the caller restores its optimistic state otherwise).
+fn send_narrow_only_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, enabled: bool) -> bool {
+    let reply = c.send_cmd(&ControlCmd::SetNarrowOnly { enabled });
+    let Ok(mut s) = st_c.lock() else {
+        return false;
+    };
+    match reply {
+        Ok(resp) if resp.ok => {
+            if let (Some(ls), Some(actual)) = (
+                s.link_status.as_mut(),
+                resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
+            ) {
+                ls.narrow_only = actual;
+            }
+            true
+        }
+        Ok(resp) => {
+            s.set_last_notice(
+                resp.error
+                    .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
+            );
+            false
+        }
+        Err(e) => {
+            s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
+            false
+        }
+    }
+}
+
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
 /// Split a station callsign such as `NT7S-7` into `("NT7S", 7)` for `OHFD_TX`, whose frame
 /// carries the SSID natively. Anything that is not `BASE-<0..=15>` is returned unchanged with
@@ -614,6 +706,12 @@ pub struct AppState {
     pub ohfd_waterfall: OhfdWaterfallStore,
     last_applied_tx_gain_band: Option<String>,
     pending_band_tx_gain: Option<(String, f32)>,
+    /// Recent `DaemonAlert` and `LinkStatus` audio alert codes (`rx_audio_stall`,
+    /// `rx_audio_silent`, `tx_audio_error`) tracked separately for two-way 5 s deduplication so
+    /// neither arrival order (`DaemonAlert -> LinkStatus` or `LinkStatus -> DaemonAlert`) prints
+    /// duplicate notice/chat lines while consecutive genuine `DaemonAlert`s are never suppressed.
+    recent_daemon_audio_alerts: BTreeMap<String, Instant>,
+    recent_link_audio_alerts: BTreeMap<String, Instant>,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -708,6 +806,8 @@ impl AppState {
             ohfd_waterfall: OhfdWaterfallStore::default(),
             last_applied_tx_gain_band: None,
             pending_band_tx_gain: None,
+            recent_daemon_audio_alerts: BTreeMap::new(),
+            recent_link_audio_alerts: BTreeMap::new(),
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
@@ -916,6 +1016,8 @@ impl AppState {
                 m.tx_status = Some(term);
             }
         }
+        self.recent_daemon_audio_alerts.clear();
+        self.recent_link_audio_alerts.clear();
         if clear_link_status {
             self.link_status = None;
         } else if let Some(ls) = &mut self.link_status {
@@ -934,6 +1036,11 @@ impl AppState {
             ls.csma_backoff_sec = 0.0;
             ls.bandplan_advisory = None;
             ls.ohfd_tx_active = false;
+            ls.rx_audio_stalled = false;
+            ls.rx_audio_silent = false;
+            ls.rx_audio_stalls = 0;
+            ls.tx_audio_errors = 0;
+            ls.last_tx_audio_error = None;
         }
     }
 
@@ -1112,6 +1219,63 @@ impl AppState {
                                     self.pending_band_tx_gain = Some((norm, saved_gain));
                                 }
                             }
+                        }
+                    }
+                }
+                let prev_rx_stalled = self.link_status.as_ref().is_some_and(|p| p.rx_audio_stalled);
+                let prev_rx_silent = self.link_status.as_ref().is_some_and(|p| p.rx_audio_silent);
+                let prev_tx_err_count = self
+                    .link_status
+                    .as_ref()
+                    .map(|p| p.tx_audio_errors)
+                    .unwrap_or(0);
+                let now_alert = Instant::now();
+                let take_recent_alert = |map: &mut BTreeMap<String, Instant>, code: &str| {
+                    if map
+                        .get(code)
+                        .is_some_and(|&t| now_alert.saturating_duration_since(t) < Duration::from_secs(5))
+                    {
+                        map.remove(code);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if st.rx_audio_stalled && !prev_rx_stalled {
+                    if !take_recent_alert(&mut self.recent_daemon_audio_alerts, "rx_audio_stall") {
+                        let msg = if st.rx_audio_stalls > 1 {
+                            "RX audio still stalled after reopen — no input callbacks received. Check your audio input or virtual audio routing."
+                        } else {
+                            "RX audio stalled — no input callbacks received; attempting automatic reopen. Check your audio input or virtual audio routing."
+                        };
+                        self.recent_link_audio_alerts
+                            .insert("rx_audio_stall".into(), now_alert);
+                        self.set_last_notice(msg);
+                        self.push_chat("AUDIO", msg, false, true);
+                    }
+                } else if st.rx_audio_silent && !prev_rx_silent {
+                    if !take_recent_alert(&mut self.recent_daemon_audio_alerts, "rx_audio_silent") {
+                        let msg = "RX audio is flat silent (< -100 dBFS) — check your audio input mute/routing or rig USB AF output level.";
+                        self.recent_link_audio_alerts
+                            .insert("rx_audio_silent".into(), now_alert);
+                        self.set_last_notice(msg);
+                        self.push_chat("AUDIO", msg, false, true);
+                    }
+                } else if !st.rx_audio_stalled && prev_rx_stalled {
+                    self.set_last_notice("RX audio stream recovered.");
+                    self.push_chat("AUDIO", "RX audio stream recovered.", false, true);
+                }
+                if st.tx_audio_errors > prev_tx_err_count {
+                    if let Some(ref err) = st.last_tx_audio_error {
+                        if !take_recent_alert(&mut self.recent_daemon_audio_alerts, "tx_audio_error")
+                        {
+                            let msg = format!(
+                                "TX audio error: {err} — check your TX audio output device or virtual audio routing."
+                            );
+                            self.recent_link_audio_alerts
+                                .insert("tx_audio_error".into(), now_alert);
+                            self.set_last_notice(msg.clone());
+                            self.push_chat("AUDIO", msg, false, true);
                         }
                     }
                 }
@@ -1421,7 +1585,29 @@ impl AppState {
                 self.winlink_connected = client_connected;
                 self.winlink_buffer_bytes = buffer_bytes;
             }
-            ServerEvent::DaemonAlert { level, message, .. } => {
+            ServerEvent::DaemonAlert {
+                level,
+                code,
+                message,
+            } => {
+                let now_alert = Instant::now();
+                let is_audio_code = matches!(
+                    code.as_str(),
+                    "rx_audio_stall" | "rx_audio_silent" | "tx_audio_error"
+                );
+                if is_audio_code {
+                    let already_emitted_by_status = self
+                        .recent_link_audio_alerts
+                        .get(&code)
+                        .is_some_and(|&t| {
+                            now_alert.saturating_duration_since(t) < Duration::from_secs(5)
+                        });
+                    if already_emitted_by_status {
+                        self.recent_link_audio_alerts.remove(&code);
+                        return;
+                    }
+                    self.recent_daemon_audio_alerts.insert(code, now_alert);
+                }
                 self.set_last_notice(format!("[{level}] {message}"));
                 self.push_chat("ALERT", message, false, true);
             }
@@ -2092,6 +2278,12 @@ pub struct AppController {
     lifecycle_busy: AtomicBool,
     supervisor: Mutex<Option<SupervisedDaemon>>,
     conn: Mutex<Option<Arc<OhfConnection>>>,
+    /// Serializes `set_freq_hz` and `select_calling_preset` RPC sequences so rapid clicks never
+    /// interleave `SET_NARROW_ONLY`, `SET_FREQ`, and failure rollbacks.
+    qsy_mu: Arc<Mutex<()>>,
+    /// Monotonic generation bumped on every `set_freq_hz` / `select_calling_preset` call so
+    /// superseded clicks skip queued RPCs cleanly.
+    qsy_gen: Arc<AtomicU64>,
     auto_cq_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
     /// Whether an applied update restarts this program automatically (true for `ohf-gui`).
@@ -2117,6 +2309,8 @@ impl AppController {
             lifecycle_busy: AtomicBool::new(false),
             supervisor: Mutex::new(None),
             conn: Mutex::new(None),
+            qsy_mu: Arc::new(Mutex::new(())),
+            qsy_gen: Arc::new(AtomicU64::new(0)),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
             update_relaunch: AtomicBool::new(true),
             wake_ui,
@@ -2959,6 +3153,14 @@ impl AppController {
         self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
     }
 
+    /// Defer any active Auto-CQ transmission past a brief post-QSY settle window so Auto-CQ
+    /// never keys the transmitter concurrently with a CAT QSY / mode switch / AGC settle.
+    fn defer_auto_cq_for_qsy(&self, settle: Duration) {
+        if let Ok(mut st) = self.state.lock() {
+            defer_auto_cq_locked(&mut st, settle);
+        }
+    }
+
     /// Tune transceiver via CAT (when live) or update manual dial frequency, surfacing daemon feedback.
     pub fn set_freq_hz(&self, freq_hz: f64) {
         if !freq_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&freq_hz) {
@@ -2971,10 +3173,18 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
+        self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
+        let my_gen = self.qsy_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let qsy_mu = Arc::clone(&self.qsy_mu);
+        let qsy_gen = Arc::clone(&self.qsy_gen);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
         thread::spawn(move || {
+            let _qsy_guard = qsy_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if qsy_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
                     s.config.manual_freq_hz = freq_hz;
@@ -2985,49 +3195,13 @@ impl AppController {
                 wake();
                 return;
             };
-            match c.send_cmd(&ControlCmd::SetFreq {
-                freq_hz: Some(freq_hz),
-            }) {
-                Ok(resp) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        if resp.ok {
-                            let actual = resp
-                                .extra
-                                .get("freq_hz")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(freq_hz);
-                            let source = resp
-                                .extra
-                                .get("source")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("manual");
-                            if source != "cat" {
-                                s.config.manual_freq_hz = actual;
-                            }
-                            if let Some(ls) = &mut s.link_status {
-                                ls.dial_freq_hz = Some(actual);
-                            }
-                            s.set_last_notice(if source == "cat" {
-                                format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
-                            } else {
-                                format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
-                            });
-                        } else {
-                            s.set_last_notice(
-                                resp.error
-                                    .unwrap_or_else(|| "Daemon refused QSY request".into()),
-                            );
-                        }
-                    }
-                    wake();
-                }
-                Err(e) => {
-                    if let Ok(mut s) = st_c.lock() {
-                        s.set_last_notice(format!("QSY failed: {e}"));
-                    }
-                    wake();
+            if send_set_freq_and_apply(&c, &st_c, freq_hz) {
+                // Re-anchor the Auto-CQ settle window to the QSY's completion (PR #97 review).
+                if let Ok(mut s) = st_c.lock() {
+                    defer_auto_cq_locked(&mut s, QSY_AUTO_CQ_SETTLE);
                 }
             }
+            wake();
         });
     }
 
@@ -4533,29 +4707,116 @@ impl AppController {
 
     /// QSY to a calling preset and optionally auto-switch session narrow/wide mode
     /// (never overrides a hard `--narrow-only` lock or Setup's permanent `narrow_only`).
+    ///
+    /// PR #97 review: the two daemon commands are ordered by direction so no wide burst can key
+    /// on the new band before the mode switch. Narrow TX is legal on any segment, wide TX on a
+    /// narrow segment is not, and the engine services its TX queue as soon as a QSY completes:
+    /// going narrow switches first and then tunes (reverting the switch if tuning fails); going
+    /// wide tunes first and then switches. A failed QSY also restores the Auto-CQ gear.
     pub fn select_calling_preset(&self, dial_hz: f64, mode: CallingMode) {
-        self.set_freq_hz(dial_hz);
-        let switch_to = {
-            let st = self.state.lock().unwrap();
-            if !st.config.auto_narrow_on_preset {
-                None
-            } else if let Some(ls) = &st.link_status {
-                if ls.narrow_locked {
+        if !dial_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&dial_hz) {
+            if let Ok(mut s) = self.state.lock() {
+                s.set_last_notice(format!(
+                    "Invalid QSY frequency ({:.4} MHz — expected 0.1–1500 MHz).",
+                    dial_hz / 1e6
+                ));
+            }
+            (self.wake_ui)();
+            return;
+        }
+        self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
+        let my_gen = self.qsy_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let qsy_mu = Arc::clone(&self.qsy_mu);
+        let qsy_gen = Arc::clone(&self.qsy_gen);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let _qsy_guard = qsy_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if qsy_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.config.manual_freq_hz = dial_hz;
+                    s.set_last_notice(
+                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY.",
+                    );
+                }
+                wake();
+                return;
+            };
+            let (switch_to, prev_narrow, prev_gear) = {
+                let mut st = st_c.lock().unwrap_or_else(|e| e.into_inner());
+                let switch_to = if !st.config.auto_narrow_on_preset {
                     None
-                } else if mode.is_narrow() && !ls.narrow_only {
-                    Some(true)
-                } else if !mode.is_narrow() && ls.narrow_only && !st.config.narrow_only {
-                    Some(false)
+                } else if let Some(ls) = &st.link_status {
+                    if ls.narrow_locked {
+                        None
+                    } else if mode.is_narrow() && !ls.narrow_only {
+                        Some(true)
+                    } else if !mode.is_narrow() && ls.narrow_only && !st.config.narrow_only {
+                        Some(false)
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                if let Some(en) = switch_to {
+                    let prev_gear = st.auto_cq.gear.clone();
+                    let old = st.link_status.as_mut().map(|ls| {
+                        let prev_v = ls.narrow_only;
+                        ls.narrow_only = en;
+                        prev_v
+                    });
+                    st.narrow_auto_cq_gear_if_needed();
+                    (switch_to, old, Some(prev_gear))
+                } else {
+                    (None, None, None)
                 }
-            } else {
-                None
+            };
+            wake();
+
+            // Undo the optimistic narrow flag and any Auto-CQ gear change it caused.
+            let restore = |s: &mut AppState| {
+                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                    ls.narrow_only = old;
+                }
+                if let Some(g) = &prev_gear {
+                    s.auto_cq.gear = g.clone();
+                }
+            };
+            if switch_to == Some(true) && !send_narrow_only_and_apply(&c, &st_c, true) {
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
+                }
+                wake();
+                return;
             }
-        };
-        if let Some(en) = switch_to {
-            self.set_narrow_only_live(en);
-        }
+            if !send_set_freq_and_apply(&c, &st_c, dial_hz) {
+                if switch_to == Some(true) {
+                    // Tuning failed: put the daemon back in the mode it had on this band.
+                    let _ = c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: false });
+                }
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
+                }
+                wake();
+                return;
+            }
+            // Re-anchor the Auto-CQ settle window to the QSY's completion: a slow CAT QSY can
+            // outlast a window counted from the click.
+            if let Ok(mut s) = st_c.lock() {
+                defer_auto_cq_locked(&mut s, QSY_AUTO_CQ_SETTLE);
+            }
+            if switch_to == Some(false) && !send_narrow_only_and_apply(&c, &st_c, false) {
+                if let Ok(mut s) = st_c.lock() {
+                    restore(&mut s);
+                }
+            }
+            wake();
+        });
     }
 
     fn push_profile_to_daemon(&self, profile: BandplanProfile, enforce_bandplan: Option<bool>) {
@@ -5578,6 +5839,29 @@ mod rapid_qso_gear_tests {
         st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
         assert_eq!(st.pending_band_tx_gain.take(), Some(("17m".into(), 0.05)));
         assert_eq!(st.config.tx_gain, 0.05);
+    }
+
+    #[test]
+    fn qsy_defers_active_auto_cq_past_settle_window() {
+        let ctrl = AppController::new(ClientConfig::default(), Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.auto_cq.active = true;
+            st.auto_cq.next_tx_at = Some(Instant::now());
+        }
+        let before = Instant::now();
+        ctrl.defer_auto_cq_for_qsy(Duration::from_millis(2500));
+        let next = ctrl
+            .state
+            .lock()
+            .unwrap()
+            .auto_cq
+            .next_tx_at
+            .expect("next_tx_at set");
+        assert!(
+            next.saturating_duration_since(before) >= Duration::from_millis(2000),
+            "QSY must hold Auto-CQ TX past the settle window"
+        );
     }
 }
 

@@ -24,7 +24,7 @@ use clap::{ArgAction, Parser};
 use directories::ProjectDirs;
 use ohf_l2::{
     busy_sensitivity_settings, evaluate_tx_policy_with_profile, EngineConfig, FieldTrialLogger,
-    L2RigBackend, OpenHFLinkEngine, TxPolicyInput, DEFAULT_MAX_FAILED_WAVS,
+    L2RigBackend, OpenHFLinkEngine, RxProbeResult, TxPolicyInput, DEFAULT_MAX_FAILED_WAVS,
 };
 use ohf_phy::HarqPhyModem;
 use ohf_proto::telemetry::{state_flags, tag_flags};
@@ -962,52 +962,76 @@ fn main() -> ExitCode {
         None
     };
 
-    // Startup 0.5 s live RX audio check (also catches attenuated upstream rail clipping)
+    // Startup 0.5 s live RX audio check (distinguishes no-callbacks from silent samples, and
+    // catches attenuated upstream rail clipping).
     if let Some(probe) = backend.probe_rx_audio(Duration::from_millis(500)) {
-        let pk = probe.peak;
-        let rm = probe.rms;
-        let upstream_clip = probe.rail_clip.filter(|r| r.clipped);
-        let rx_status = if pk < 0.0002 {
-            println!(
-                "[ohf-modemd] WARNING: RX audio appears SILENT (peak={pk:.4}, rms={rm:.4})! Check rig USB AF Output or --audio-in."
-            );
-            "silent"
-        } else if pk > 0.95 {
-            println!(
-                "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
-            );
-            "clipping"
-        } else if let Some(rc) = upstream_clip {
-            println!(
-                "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, near_rail={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
-                rc.rail_samples, rc.near_rail_samples, rc.density_ratio
-            );
-            "clipping_upstream"
-        } else {
-            println!(
-                "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} (OK — live audio detected)"
-            );
-            "ok"
-        };
-        if let Some(ref l) = logger {
-            let mut fields = JsonMap::new();
-            fields.insert("status".into(), json!(rx_status));
-            fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
-            fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
-            if let Some(rc) = probe.rail_clip {
-                fields.insert("rail_samples".into(), json!(rc.rail_samples));
-                fields.insert("near_rail_samples".into(), json!(rc.near_rail_samples));
-                if rc.skipped_tonal {
-                    fields.insert("rail_check".into(), json!("skipped_tonal"));
-                }
-                if rc.density_ratio.is_finite() {
-                    fields.insert(
-                        "rail_ratio".into(),
-                        json!((rc.density_ratio * 10.0).round() / 10.0),
-                    );
+        match probe.result {
+            RxProbeResult::NoCallbacks => {
+                println!(
+                    "[ohf-modemd] WARNING: RX audio STALLED — no input callbacks or samples received during startup check! Check audio input device, OS microphone privacy, or virtual audio routing."
+                );
+                if let Some(ref l) = logger {
+                    let mut fields = JsonMap::new();
+                    fields.insert("status".into(), json!("no_callbacks"));
+                    fields.insert("callbacks".into(), json!(0));
+                    fields.insert("samples".into(), json!(0));
+                    fields.insert("peak".into(), JsonValue::Null);
+                    fields.insert("rms".into(), JsonValue::Null);
+                    l.log_event("rx_audio_check", fields);
                 }
             }
-            l.log_event("rx_audio_check", fields);
+            RxProbeResult::Samples {
+                peak: pk,
+                rms: rm,
+                callbacks,
+                samples,
+            } => {
+                let upstream_clip = probe.rail_clip.filter(|r| r.clipped);
+                let rx_status = if pk < 0.0002 {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio callbacks active ({callbacks} callbacks, {samples} samples) but SILENT (peak={pk:.4}, rms={rm:.4})! Check audio input mute/routing, rig USB AF Output, or --audio-in."
+                    );
+                    "silent"
+                } else if pk > 0.95 {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio CLIPPING (peak={pk:.3}, rms={rm:.3})! Lower rig USB AF output level or OS capture volume."
+                    );
+                    "clipping"
+                } else if let Some(rc) = upstream_clip {
+                    println!(
+                        "[ohf-modemd] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4}, rms={rm:.4}, rail_samples={}, near_rail={}, ratio={:.1}x)! Lower rig USB AF Output or virtual-cable input, then bring OS Recording level closer to 0 dB.",
+                        rc.rail_samples, rc.near_rail_samples, rc.density_ratio
+                    );
+                    "clipping_upstream"
+                } else {
+                    println!(
+                        "[ohf-modemd] RX Audio Check: peak={pk:.3} rms={rm:.3} ({callbacks} callbacks — OK, live audio detected)"
+                    );
+                    "ok"
+                };
+                if let Some(ref l) = logger {
+                    let mut fields = JsonMap::new();
+                    fields.insert("status".into(), json!(rx_status));
+                    fields.insert("callbacks".into(), json!(callbacks));
+                    fields.insert("samples".into(), json!(samples));
+                    fields.insert("peak".into(), json!((pk * 10000.0).round() / 10000.0));
+                    fields.insert("rms".into(), json!((rm * 10000.0).round() / 10000.0));
+                    if let Some(rc) = probe.rail_clip {
+                        fields.insert("rail_samples".into(), json!(rc.rail_samples));
+                        fields.insert("near_rail_samples".into(), json!(rc.near_rail_samples));
+                        if rc.skipped_tonal {
+                            fields.insert("rail_check".into(), json!("skipped_tonal"));
+                        }
+                        if rc.density_ratio.is_finite() {
+                            fields.insert(
+                                "rail_ratio".into(),
+                                json!((rc.density_ratio * 10.0).round() / 10.0),
+                            );
+                        }
+                    }
+                    l.log_event("rx_audio_check", fields);
+                }
+            }
         }
     }
 
@@ -1267,6 +1291,76 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     });
+
+    // Upgrade soundcard audio warnings so `tx_audio_error`, `rx_audio_stall`, and `rx_audio_silent`
+    // are logged to the session JSONL and broadcast as DaemonAlert events on a bounded background
+    // worker (never blocking ALSA capture or audio callback threads on slow TCP clients).
+    if let Some(ref sc) = soundcard_backend {
+        let log_opt = logger.clone();
+        let api_warn = Arc::clone(&api);
+        let (alert_tx, alert_rx) =
+            std::sync::mpsc::sync_channel::<(String, JsonMap<String, JsonValue>)>(32);
+        let _ = thread::Builder::new()
+            .name("ohf-audio-alert".into())
+            .spawn(move || {
+                let mut throttle = AudioAlertThrottle::default();
+                while let Ok((kind, info)) = alert_rx.recv() {
+                    if let Some(ref l) = log_opt {
+                        l.log_event(&kind, info.clone());
+                    }
+                    // Every event stays in the JSONL log; only the operator-facing broadcast is
+                    // rate-limited (PR #97 review: a missing device re-alerted on every reopen).
+                    if !throttle.allow(&kind, std::time::Instant::now()) {
+                        continue;
+                    }
+                    let alert_msg = match kind.as_str() {
+                        "tx_audio_error" => {
+                            let err = info
+                                .get("error")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("TX output audio error");
+                            Some((
+                                "error",
+                                format!(
+                                    "TX audio failed ({err}) — check your TX audio output device or virtual audio routing."
+                                ),
+                            ))
+                        }
+                        "rx_audio_stall" => {
+                            let ms = info
+                                .get("stalled_ms")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0);
+                            Some((
+                                "warning",
+                                format!(
+                                    "RX audio input stalled ({ms} ms without callbacks); reopening input stream..."
+                                ),
+                            ))
+                        }
+                        "rx_audio_silent" => Some((
+                            "warning",
+                            "RX audio callbacks are active but flat silent (< -100 dBFS) — check audio input mute/routing or rig AF level.".to_owned(),
+                        )),
+                        "ptt_unconfirmed" => Some((
+                            "warning",
+                            "The rig did not confirm the PTT key command; transmitting anyway (VOX or the rig may still key). Check your PTT method in Setup if nothing goes out.".to_owned(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((level, message)) = alert_msg {
+                        api_warn.broadcast_server_event(&ohf_proto::ServerEvent::DaemonAlert {
+                            level: level.to_owned(),
+                            code: kind,
+                            message,
+                        });
+                    }
+                }
+            });
+        sc.set_audio_warning(Some(Arc::new(move |kind, info| {
+            let _ = alert_tx.try_send((kind.to_owned(), info));
+        })));
+    }
 
     // Parallel Deep-SNR OHFD30/60/120 RX worker + durable JSONL decode logger + rolling IQ debug capture.
     let ohfd_log_dir = if !log_dir_str.is_empty() {
@@ -1751,8 +1845,52 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Rate limit for operator-facing audio alerts. A missing or powered-off RX device makes the
+/// watchdog retry a reopen every 3–15 s, each emitting `rx_audio_stall`; broadcasting each one
+/// filled chat with ~240 identical lines an hour (PR #97 review). The client still gets every
+/// stall/recovery transition through `LinkStatus`.
+#[derive(Default)]
+struct AudioAlertThrottle {
+    last_stall_broadcast: Option<std::time::Instant>,
+}
+
+impl AudioAlertThrottle {
+    const STALL_REPEAT: Duration = Duration::from_secs(300);
+
+    fn allow(&mut self, kind: &str, now: std::time::Instant) -> bool {
+        if kind != "rx_audio_stall" {
+            return true;
+        }
+        if self
+            .last_stall_broadcast
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::STALL_REPEAT)
+        {
+            return false;
+        }
+        self.last_stall_broadcast = Some(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rx_stall_alerts_are_rate_limited_but_other_alerts_are_not_pr97() {
+        let mut t = super::AudioAlertThrottle::default();
+        let t0 = std::time::Instant::now();
+        assert!(t.allow("rx_audio_stall", t0), "first stall must alert");
+        // Watchdog reopen retries every 3-15 s while the device is gone.
+        for s in [3u64, 9, 24, 39, 120, 299] {
+            assert!(
+                !t.allow("rx_audio_stall", t0 + std::time::Duration::from_secs(s)),
+                "repeat stall alert at {s} s must be suppressed"
+            );
+        }
+        assert!(t.allow("rx_audio_stall", t0 + std::time::Duration::from_secs(300)));
+        assert!(t.allow("tx_audio_error", t0));
+        assert!(t.allow("rx_audio_silent", t0));
+    }
+
     use super::build_version_from;
     use std::fs;
 

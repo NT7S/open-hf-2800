@@ -97,6 +97,23 @@ pub struct RxHealthSnapshot {
     pub rx_queue_depth: u32,
     pub rx_scans_shed: u64,
     pub rx_scans_shed_recent: u64,
+    pub rx_audio_stalls: u64,
+    pub rx_audio_stalled: bool,
+    pub rx_audio_silent: bool,
+}
+
+/// Outcome of sampling live RX audio during startup or diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RxProbeResult {
+    /// No input audio callbacks or samples arrived during the probe window (stream stalled or unrouted).
+    NoCallbacks,
+    /// Input audio callbacks arrived with measured peak and RMS levels across the probe window.
+    Samples {
+        peak: f64,
+        rms: f64,
+        callbacks: u64,
+        samples: u64,
+    },
 }
 
 /// Result of a bounded continuous calibration TX (`CALIBRATE_TX`).
@@ -191,6 +208,17 @@ pub trait L2RigBackend: Send + Sync {
     /// True if the most recent `transmit*` call actually keyed PTT before completing or aborting.
     fn was_tx_keyed(&self) -> bool {
         true
+    }
+
+    /// Non-`None` error description if the most recent `transmit*` call failed due to TX audio or
+    /// PTT I/O error/timeout (cleared on the next clean transmission).
+    fn last_tx_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Cumulative TX output audio errors and active error message (cleared after a clean TX).
+    fn tx_audio_health(&self) -> (u64, Option<String>) {
+        (0, None)
     }
 
     /// Abort any active transmission immediately and drop PTT.
@@ -315,8 +343,9 @@ pub trait L2RigBackend: Send + Sync {
     /// Update or clear the manual fallback dial frequency (Hz).
     fn set_manual_freq_hz(&self, _freq_hz: Option<f64>) {}
 
-    /// Sample live RX audio for `duration` and return `(peak, rms)`, or `None` if not a live audio backend.
-    fn probe_rx_level(&self, _duration: Duration) -> Option<(f64, f64)> {
+    /// Sample live RX audio for `duration` and return whether callbacks arrived plus `(peak, rms)`,
+    /// or `None` if not a live audio backend.
+    fn probe_rx_level(&self, _duration: Duration) -> Option<RxProbeResult> {
         None
     }
 
@@ -324,11 +353,10 @@ pub trait L2RigBackend: Send + Sync {
     /// while in Narrow mode so deep-SNR beacons do not block 500 Hz QSO slots.
     fn set_busy_exclude_band_hz(&self, _band_hz: Option<(f64, f64)>) {}
 
-    /// Sample live RX audio for `duration` and return level + upstream rail-clipping diagnostics.
+    /// Sample live RX audio for `duration` and return level + callback liveness + upstream rail-clipping diagnostics.
     fn probe_rx_audio(&self, duration: Duration) -> Option<RxAudioProbe> {
-        self.probe_rx_level(duration).map(|(peak, rms)| RxAudioProbe {
-            peak,
-            rms,
+        self.probe_rx_level(duration).map(|result| RxAudioProbe {
+            result,
             rail_clip: None,
         })
     }
@@ -353,11 +381,10 @@ pub struct RxRailClipReport {
     pub tonal_fraction: f64,
 }
 
-/// Result of the startup live RX audio probe.
+/// Result of the startup live RX audio probe (combining callback liveness with upstream rail-clip check).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RxAudioProbe {
-    pub peak: f64,
-    pub rms: f64,
+    pub result: RxProbeResult,
     pub rail_clip: Option<RxRailClipReport>,
 }
 
