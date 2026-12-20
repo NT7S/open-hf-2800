@@ -1024,6 +1024,126 @@ Rust-only, because the Python reference has no OHFD receiver. It is commented in
 5. **The verifier reads preamble and filler LFSR parameters from the tables** instead of
    hard-coding them.
 
+## PR #102 (v0.6.1 opt-in ML telemetry collector & Cloudflare ingest): review notes (2026-12-20)
+
+Reviewed `feat/v0.6.1-ml-telemetry` at `153998e` against `main` (`4550a89`). Do the fixes on
+`feat/v0.6.1-ml-telemetry`. Every fix gets a regression test that fails without the fix.
+
+**Verified correct:**
+- Both opt-ins default OFF in `ClientConfig`, GUI Setup, TUI Setup, `/mltelem`, and `ohf-modemd`.
+  Supervisor emits `--no-ml-telemetry` when disabled. Audio requires the JSONL opt-in as well.
+- Disabled service creates neither `ml_install_id.txt` nor `ml_callsign_salt.txt` until Preview
+  or opt-in. Salt is 256-bit hex, written `0600` on Unix, and the privacy test checks it never
+  appears in the preview ZIP. Callsigns become `anon_` + 12 hex of salted SHA-256; grids keep
+  4 characters. `ohfd_rx` `payload` / `raw_hex` and `file_rx_complete` are dropped.
+- `UiFeature::MlTrainingTelemetry` is wired in both `GuiParity` and `TuiParity`.
+- Overlap-save 48→12 kHz matches single-shot (`max_err < 1e-12`). BUSY clips are 3.0 s at 12 kHz.
+- Simulated `--backend udp` refuses a non-loopback upload URL. `stop()` cancels curl via the
+  stopped flag and only spools; it does not wait on the network.
+- `cw_notched_bins` is recorded on PHY results; the un-notched fallback reports `0`.
+- Local checks on this review VM: `ohf-modemd` ML telemetry unit tests 6/6; `ohf-app`
+  URL/supervisor tests 2/2; TUI Setup tests including `/mltelem` 5/5;
+  `node --test tools/telemetry-ingest/test/worker.test.mjs` 5/5.
+- Diagnostics packs JSONL / failed WAVs / OHFD debug from `log_dir`; it does not pack
+  `ml_callsign_salt.txt`. URL userinfo/query/fragment are stripped in the diagnostics snapshot.
+
+**Must fix:**
+
+1. **Python `ohf-daemon` exits on the new supervisor flags (startup break).**
+   `build_daemon_args` always appends `--no-ml-telemetry` when the opt-in is off (the default),
+   and `--ml-telemetry` / `--ml-telemetry-audio` / `--no-ml-telemetry-audio` /
+   `--ml-telemetry-url=...` when it is on. `modem/open_hf_l2/cli.py` does not accept any of
+   those tokens. Confirmed:
+   `build_daemon_parser().parse_args(["--supervised","--callsign","NT7S","--no-ml-telemetry"])`
+   exits 2 with `unrecognized arguments: --no-ml-telemetry`. The other four tokens also exit 2.
+   CI Python job `test_gui_telemetry_and_cat.py` stayed green because it never launches
+   `ohf-daemon` with the new supervisor flags.
+   GUI/TUI still fall back to Python `ohf-daemon` when `ohf-modemd` is missing
+   (`discover_daemon` tries `ohf-daemon` and `.venv/bin/ohf-daemon`). This is the same class of
+   bug as `--ohfd` / `--pskreporter` / iGate flags, which the Python parser already accepts and
+   ignores. Accept (and ignore, with a one-line warning if telemetry was requested) every
+   supervisor ML token. Add `test_python_daemon_accepts_supervisor_ml_telemetry_flags` next to
+   `test_python_daemon_accepts_supervisor_ohfd_flags` in
+   `modem/tests/test_gui_telemetry_and_cat.py`, covering both the default `--no-ml-telemetry`
+   line and the enabled `--ml-telemetry --ml-telemetry-audio --no-ml-telemetry-audio
+   --ml-telemetry-url=...` lines.
+   Also add a `build_daemon_args` unit test that the emitted tokens match that parser, like
+   `build_daemon_args_ohfd_tokens_match_python_parser`.
+
+2. **Default ingest host does not resolve.** `DEFAULT_ML_TELEMETRY_URL` is
+   `https://ohf-telemetry.nt7s.com/v1/telemetry`. On 2026-12-20,
+   `curl https://ohf-telemetry.nt7s.com/health` failed with `Could not resolve host`. An
+   operator who opts in with the default URL will queue bundles and record upload errors until
+   the Worker, R2 bucket, and DNS exist. Deploy that endpoint before merging, or keep the
+   collector OFF and refuse Upload Now until a reachable URL is configured. Ship a default
+   hostname only after `/health` answers.
+
+**Should fix:**
+
+3. **Audio opt-in still carries callsigns in the waveform.** JSONL hashing does not apply to
+   WAV samples. Failed-burst clips are the received USB audio of an OHF burst; a decoder can
+   read `src`/`dst` from the header. The 3 s BUSY / clear clips can also contain voice, CW, or
+   other digital modes. The GUI hover text mentions nearby band signals; say plainly that
+   audio clips can identify stations, and keep the second opt-in. Prefer documenting this in
+   Setup, `/mltelem`, and the ingest README.
+
+4. **Audio opt-in silently turns failed-WAV saving back on.** In `ohf-modemd` `main.rs`,
+   `effective_save_failed_wavs = (cli.save_failed_wavs || ml_telem_audio) && !cli.no_save_failed_wavs`.
+   An operator who turned Save Failed WAVs off still gets `failed_bursts/*.wav` written locally
+   when ML audio is on. If that is required for the collector, say so in Setup; otherwise
+   collect clips without changing the operator's failed-WAV setting. Add a CLI/supervisor test.
+
+5. **Invalid endpoint URL can still be saved.** GUI Setup paints a warning; `setup_valid`
+   ignores the ML URL, so Save & Start and Save Only still call `save_config` with whatever
+   is in the field. TUI Setup rejects a bad URL in the editor. `/mltelem` has no URL setter.
+   Supervisor forwards a non-default URL as `--ml-telemetry-url=...` with no validation.
+   Daemon `validate_endpoint_url` accepts any string starting with `https://`, including
+   `https://` with an empty host. `is_valid_ml_telemetry_url` also accepts `https://` URLs
+   that contain userinfo (`@`). Use one shared validator on Save, in the supervisor, and in
+   the daemon before the first POST. Reject `https://` URLs that contain userinfo.
+
+6. **Ingest Worker is an unauthenticated public write endpoint.** Anyone who can POST a ZIP
+   with the expected headers can fill the R2 bucket. ZIP acceptance is `PK\x03\x04` plus an
+   EOCD scan, so a non-archive can pass. `X-OHF-Has-Audio: 1` is client-controlled and raises
+   the cap from 512 KiB to 3 MiB even for JSONL-only bodies. README asks for a Cloudflare WAF
+   rate-limit rule; `wrangler.toml` does not create one. CI never runs
+   `node --test tools/telemetry-ingest/test/worker.test.mjs`. Add that step to
+   `.github/workflows/ci.yml`. Tighten ZIP checks if the training pipeline will unzip
+   untrusted objects (reject path traversal names, cap uncompressed size).
+
+7. **`CurlHttpPostTransport` has no test.** Upload tests inject `MockPostTransport`. Add a
+   loopback HTTP test that a real curl POST of a spool ZIP succeeds, a non-2xx is retried,
+   and `stop()` kills an in-flight curl without waiting for `--max-time`.
+
+8. **Operator docs were not updated.** README, `WINDOWS.md`, GUI operator guide, and
+   `packaging/linux/modemd.env.example` do not mention `--ml-telemetry`, the audio opt-in, or
+   Preview. Headless installs need an `EXTRA_ARGS` example. Record here that ML telemetry,
+   `acm_step`, session-log `spot_rx`, and `cw_notched_bins` are **native `ohf-modemd` only**;
+   the Python engine still emits spots only through `on_spot_rx` and does not write
+   `acm_step`. That split is acceptable if it is commented in both daemons and in this file.
+
+9. **`busy_snapshot` scrubbing is numeric/bool pass-through.** `scrub_busy_map` copies every
+   numeric or boolean key (and nested maps) from the session event, plus validated
+   `branch` / `votes` / `band` / `reason`. Nested strings are dropped. Prefer an explicit
+   key allowlist so a future field has to be reviewed before it is uploaded. Keep the
+   `secret_leak` test, and add one live `busy_levels_snapshot()` fixture so `branch` tokens
+   such as `wideband+tonal+peak` stay accepted.
+
+10. **Install id file mode.** `load_or_create_install_id` uses `fs::write` (typically `0644`).
+    The salt uses `0600`. Match the salt for the install id as well; it is a long-lived
+    correlator sent in `X-OHF-Install-Id` and stored in R2 custom metadata.
+
+**Not changed / residual:**
+- Preview is allowed while upload is still disabled, so the operator can inspect a bundle
+  before opting in. That creates the salt and install id on disk; the privacy test covers
+  the disabled-start case.
+- Each daemon start opens a new `ohf_session_*.jsonl`, so the in-memory session offset
+  starting at 0 is correct for the current file. A crash before `stop()` can lose the
+  unflushed tail of that session (idle flush is 30 minutes).
+- `hash_callsign` keeps 48 bits. With a per-install secret salt this is a local pseudonym.
+- Worker `/health` reports schema from `SUPPORTED_SCHEMA`; ingest compares the header to
+  that same value.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
