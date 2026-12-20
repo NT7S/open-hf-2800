@@ -614,6 +614,9 @@ pub struct AppState {
     pub ohfd_waterfall: OhfdWaterfallStore,
     last_applied_tx_gain_band: Option<String>,
     pending_band_tx_gain: Option<(String, f32)>,
+    /// Recent `DaemonAlert` codes (`rx_audio_stall`, `rx_audio_silent`, `tx_audio_error`) so
+    /// subsequent `LinkStatus` transitions within 5 s do not duplicate the notice/chat alert.
+    recent_audio_alerts: BTreeMap<String, Instant>,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -708,6 +711,7 @@ impl AppState {
             ohfd_waterfall: OhfdWaterfallStore::default(),
             last_applied_tx_gain_band: None,
             pending_band_tx_gain: None,
+            recent_audio_alerts: BTreeMap::new(),
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
@@ -934,6 +938,8 @@ impl AppState {
             ls.csma_backoff_sec = 0.0;
             ls.bandplan_advisory = None;
             ls.ohfd_tx_active = false;
+            ls.rx_audio_stalled = false;
+            ls.rx_audio_silent = false;
         }
     }
 
@@ -1122,23 +1128,40 @@ impl AppState {
                     .as_ref()
                     .map(|p| p.tx_audio_errors)
                     .unwrap_or(0);
+                let now_alert = Instant::now();
+                let recently_alerted = |map: &BTreeMap<String, Instant>, code: &str| {
+                    map.get(code)
+                        .is_some_and(|&t| now_alert.saturating_duration_since(t) < Duration::from_secs(5))
+                };
                 if st.rx_audio_stalled && !prev_rx_stalled {
-                    let msg = "RX audio stalled — no input callbacks received even after reopen. Check your audio source / Flex DAX RX routing.";
-                    self.set_last_notice(msg);
-                    self.push_chat("AUDIO", msg, false, true);
+                    if !recently_alerted(&self.recent_audio_alerts, "rx_audio_stall") {
+                        let msg = if st.rx_audio_stalls > 1 {
+                            "RX audio still stalled after reopen — no input callbacks received. Check your audio input or virtual audio routing."
+                        } else {
+                            "RX audio stalled — no input callbacks received; attempting automatic reopen. Check your audio input or virtual audio routing."
+                        };
+                        self.set_last_notice(msg);
+                        self.push_chat("AUDIO", msg, false, true);
+                    }
                 } else if st.rx_audio_silent && !prev_rx_silent {
-                    let msg = "RX audio is flat silent (-120 dBFS) — check Flex DAX RX channel mute/routing or rig USB AF output level.";
-                    self.set_last_notice(msg);
-                    self.push_chat("AUDIO", msg, false, true);
+                    if !recently_alerted(&self.recent_audio_alerts, "rx_audio_silent") {
+                        let msg = "RX audio is flat silent (< -100 dBFS) — check your audio input mute/routing or rig USB AF output level.";
+                        self.set_last_notice(msg);
+                        self.push_chat("AUDIO", msg, false, true);
+                    }
                 } else if !st.rx_audio_stalled && prev_rx_stalled {
                     self.set_last_notice("RX audio stream recovered.");
                     self.push_chat("AUDIO", "RX audio stream recovered.", false, true);
                 }
                 if st.tx_audio_errors > prev_tx_err_count {
                     if let Some(ref err) = st.last_tx_audio_error {
-                        let msg = format!("TX audio error: {err} — check TX audio output / Flex DAX TX.");
-                        self.set_last_notice(msg.clone());
-                        self.push_chat("AUDIO", msg, false, true);
+                        if !recently_alerted(&self.recent_audio_alerts, "tx_audio_error") {
+                            let msg = format!(
+                                "TX audio error: {err} — check your TX audio output device or virtual audio routing."
+                            );
+                            self.set_last_notice(msg.clone());
+                            self.push_chat("AUDIO", msg, false, true);
+                        }
                     }
                 }
                 self.link_status = Some(*st);
@@ -1447,7 +1470,17 @@ impl AppState {
                 self.winlink_connected = client_connected;
                 self.winlink_buffer_bytes = buffer_bytes;
             }
-            ServerEvent::DaemonAlert { level, message, .. } => {
+            ServerEvent::DaemonAlert {
+                level,
+                code,
+                message,
+            } => {
+                if matches!(
+                    code.as_str(),
+                    "rx_audio_stall" | "rx_audio_silent" | "tx_audio_error"
+                ) {
+                    self.recent_audio_alerts.insert(code, Instant::now());
+                }
                 self.set_last_notice(format!("[{level}] {message}"));
                 self.push_chat("ALERT", message, false, true);
             }
@@ -4635,12 +4668,16 @@ impl AppController {
                 return;
             };
             // Run SET_FREQ strictly before SET_NARROW_ONLY so QSY and mode switches never race.
+            // If SET_FREQ fails or is refused, restore `prev_narrow` and do NOT flip narrow/wide
+            // on the wrong band.
+            let mut freq_ok = false;
             match c.send_cmd(&ControlCmd::SetFreq {
                 freq_hz: Some(dial_hz),
             }) {
                 Ok(resp) => {
                     if let Ok(mut s) = st_c.lock() {
                         if resp.ok {
+                            freq_ok = true;
                             let actual = resp
                                 .extra
                                 .get("freq_hz")
@@ -4663,6 +4700,9 @@ impl AppController {
                                 format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
                             });
                         } else {
+                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                                ls.narrow_only = old;
+                            }
                             s.set_last_notice(
                                 resp.error
                                     .unwrap_or_else(|| "Daemon refused QSY request".into()),
@@ -4673,44 +4713,50 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
+                        if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                            ls.narrow_only = old;
+                        }
                         s.set_last_notice(format!("QSY failed: {e}"));
                     }
                     wake();
                 }
             }
-            if let Some(en) = switch_to {
-                match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: en }) {
-                    Ok(resp) if resp.ok => {
-                        if let Ok(mut s) = st_c.lock() {
-                            if let (Some(ls), Some(actual)) = (
-                                s.link_status.as_mut(),
-                                resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
-                            ) {
-                                ls.narrow_only = actual;
+            if freq_ok {
+                if let Some(en) = switch_to {
+                    match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled: en }) {
+                        Ok(resp) if resp.ok => {
+                            if let Ok(mut s) = st_c.lock() {
+                                if let (Some(ls), Some(actual)) = (
+                                    s.link_status.as_mut(),
+                                    resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
+                                ) {
+                                    ls.narrow_only = actual;
+                                }
                             }
+                            wake();
                         }
-                        wake();
-                    }
-                    Ok(resp) => {
-                        if let Ok(mut s) = st_c.lock() {
-                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                                ls.narrow_only = old;
+                        Ok(resp) => {
+                            if let Ok(mut s) = st_c.lock() {
+                                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                                    ls.narrow_only = old;
+                                }
+                                s.set_last_notice(
+                                    resp.error.unwrap_or_else(|| {
+                                        "Modem refused narrow/wide mode change".into()
+                                    }),
+                                );
                             }
-                            s.set_last_notice(
-                                resp.error
-                                    .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
-                            );
+                            wake();
                         }
-                        wake();
-                    }
-                    Err(e) => {
-                        if let Ok(mut s) = st_c.lock() {
-                            if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
-                                ls.narrow_only = old;
+                        Err(e) => {
+                            if let Ok(mut s) = st_c.lock() {
+                                if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev_narrow) {
+                                    ls.narrow_only = old;
+                                }
+                                s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
                             }
-                            s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
+                            wake();
                         }
-                        wake();
                     }
                 }
             }

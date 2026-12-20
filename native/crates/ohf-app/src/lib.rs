@@ -2231,7 +2231,7 @@ winlink_enabled = true
         );
 
         // TX audio error -> clear notice surfacing failure reason
-        let mut tx_err = base;
+        let mut tx_err = base.clone();
         tx_err.tx_audio_errors = 1;
         tx_err.last_tx_audio_error = Some("TX output stream timed out".into());
         st.apply_event(ServerEvent::LinkStatus(Box::new(tx_err)));
@@ -2241,6 +2241,68 @@ winlink_enabled = true
                 .is_some_and(|n| n.contains("TX audio error") && n.contains("timed out")),
             "expected TX audio error notice, got {:?}",
             st.last_notice
+        );
+
+        // DaemonAlert followed immediately by matching LinkStatus must NOT duplicate chat alerts.
+        let mut st_dedup = AppState::new(ClientConfig::default(), None);
+        st_dedup.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        st_dedup.apply_event(ServerEvent::DaemonAlert {
+            level: "warning".into(),
+            code: "rx_audio_stall".into(),
+            message: "RX audio input stalled (2500 ms without callbacks); reopening input stream...".into(),
+        });
+        let chat_after_alert = st_dedup.chat.len();
+        let mut stalled2 = base;
+        st_dedup.apply_event(ServerEvent::LinkStatus(Box::new({
+            stalled2.rx_audio_stalled = true;
+            stalled2.rx_audio_stalls = 1;
+            stalled2
+        })));
+        assert_eq!(
+            st_dedup.chat.len(),
+            chat_after_alert,
+            "LinkStatus must not push a duplicate [AUDIO] chat line right after matching DaemonAlert"
+        );
+    }
+
+    #[test]
+    fn select_calling_preset_does_not_switch_narrow_mode_when_set_freq_fails() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::CallingMode;
+
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        let mut ls = blank_link_status();
+        ls.narrow_only = true;
+        ls.dial_freq_hz = Some(10_145_000.0);
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        let (conn, log) = FakeDaemon::spawn(|req| {
+            if req["cmd"] == "SET_FREQ" {
+                serde_json::json!({"ok": false, "error": "Cannot QSY while transmitting"})
+            } else {
+                serde_json::json!({"ok": true})
+            }
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        // Attempt to select a Wide 20m preset while SET_FREQ is refused.
+        ctrl.select_calling_preset(14_145_000.0, CallingMode::Wide);
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some(),
+            "SET_FREQ must be attempted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "SET_NARROW_ONLY"),
+            "SET_NARROW_ONLY must NOT be sent when SET_FREQ fails: {:?}",
+            log.lock().unwrap()
+        );
+        assert!(
+            ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only,
+            "optimistic narrow_only change must be rolled back when SET_FREQ fails"
         );
     }
 }

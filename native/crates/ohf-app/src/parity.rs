@@ -40,6 +40,8 @@ pub enum UiFeature {
     OhfdTxAbort,
     /// PR #100: rig nominal output power (`pwr_dbm`), which feeds OHFD Auto payload power.
     RigNominalPower,
+    /// PR #97: RX audio stall/silence watchdog & TX audio error telemetry badges/alerts.
+    AudioHealthWatchdog,
 }
 
 impl UiFeature {
@@ -73,6 +75,7 @@ impl UiFeature {
         Self::OhfdTxDriveAndPower,
         Self::OhfdTxAbort,
         Self::RigNominalPower,
+        Self::AudioHealthWatchdog,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -106,6 +109,7 @@ impl UiFeature {
             Self::OhfdTxDriveAndPower => "OHFD-Only TX Drive Backoff & Payload Power Selector",
             Self::OhfdTxAbort => "OHFD Stop TX (abort an OHFD beacon mid-transmission)",
             Self::RigNominalPower => "Rig Nominal Output Power (dBm / W)",
+            Self::AudioHealthWatchdog => "RX Audio Stall/Silence Watchdog & TX Audio Error Alerts",
         }
     }
 }
@@ -206,7 +210,8 @@ mod tests {
                 | UiFeature::PerBandTxGain
                 | UiFeature::OhfdTxDriveAndPower
                 | UiFeature::OhfdTxAbort
-                | UiFeature::RigNominalPower => seen.contains(&f),
+                | UiFeature::RigNominalPower
+                | UiFeature::AudioHealthWatchdog => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

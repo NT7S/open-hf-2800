@@ -45,7 +45,8 @@ const RX_STALL_TIMEOUT_MS: u64 = 2_500;
 const RX_REOPEN_BASE_COOLDOWN_MS: u64 = 3_000;
 const RX_REOPEN_MAX_COOLDOWN_MS: u64 = 15_000;
 const RX_SILENT_WARN_MS: u64 = 5_000;
-const RX_SILENT_PEAK_THRESH: f64 = 0.0002;
+/// Flat digital silence threshold (`1e-5` ≈ `-100 dBFS`, ~0.3 LSB on 16-bit PCM).
+const RX_SILENT_PEAK_THRESH: f64 = 1e-5;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -678,10 +679,12 @@ struct RxStallWatchdog {
     reopen_max_ms: u64,
     idle_rx_since_ms: Option<u64>,
     last_tx_active_ms: u64,
-    last_reopen_ms: u64,
+    last_reopen_ms: Option<u64>,
     reopen_backoff_ms: u64,
     reopen_pending_cb: bool,
     silent_notified: bool,
+    last_stalled: bool,
+    last_silent: bool,
 }
 
 impl RxStallWatchdog {
@@ -698,10 +701,12 @@ impl RxStallWatchdog {
             reopen_max_ms: reopen_max_ms.max(reopen_base_ms),
             idle_rx_since_ms: None,
             last_tx_active_ms: 0,
-            last_reopen_ms: 0,
+            last_reopen_ms: None,
             reopen_backoff_ms: reopen_base_ms,
             reopen_pending_cb: false,
             silent_notified: false,
+            last_stalled: false,
+            last_silent: false,
         }
     }
 
@@ -717,7 +722,15 @@ impl RxStallWatchdog {
         if tx_active {
             self.last_tx_active_ms = self.last_tx_active_ms.max(now_ms);
             self.idle_rx_since_ms = None;
-            return (false, false, RxWatchdogAction::None);
+            // Clear stalled only if a genuine callback actually arrived after the last reopen;
+            // otherwise hold the prior (stalled, silent) flags across TX so Auto-CQ/beacons
+            // never emit a false "RX recovered" notice on every key-down.
+            if self.reopen_pending_cb && self.last_reopen_ms.is_some_and(|r| last_cb_ms > r) {
+                self.reopen_pending_cb = false;
+                self.reopen_backoff_ms = self.reopen_base_ms;
+                self.last_stalled = false;
+            }
+            return (self.last_stalled, self.last_silent, RxWatchdogAction::None);
         }
         let idle_since = *self.idle_rx_since_ms.get_or_insert_with(|| {
             // Anchor the post-TX grace window to when TX actually ended (not the arbitrary time of
@@ -729,15 +742,26 @@ impl RxStallWatchdog {
                 now_ms
             }
         });
-        let grace_base = idle_since.max(last_tx_end_ms).max(self.last_reopen_ms);
+        let reopen_anchor = self.last_reopen_ms.unwrap_or(0);
+        let grace_base = idle_since.max(last_tx_end_ms).max(reopen_anchor);
 
         if stream_error {
+            self.silent_notified = false;
+            self.last_stalled = true;
+            self.last_silent = false;
+            // Respect exponential backoff if a previous reopen just happened, preventing a
+            // tight 5 Hz reopen/alert storm when a broken device errors immediately on open.
+            if let Some(prev_reopen) = self.last_reopen_ms {
+                if now_ms.saturating_sub(prev_reopen) < self.reopen_backoff_ms {
+                    self.reopen_pending_cb = true;
+                    return (true, false, RxWatchdogAction::None);
+                }
+            }
             let stalled_ms = now_ms.saturating_sub(last_cb_ms.max(grace_base));
-            self.last_reopen_ms = now_ms;
+            self.last_reopen_ms = Some(now_ms);
             self.reopen_pending_cb = true;
             self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
                 .clamp(self.reopen_base_ms, self.reopen_max_ms);
-            self.silent_notified = false;
             return (
                 true,
                 false,
@@ -751,14 +775,20 @@ impl RxStallWatchdog {
         // If we already reopened and still haven't received a single callback since, stay stalled
         // without flickering and retry reopening on backoff.
         if self.reopen_pending_cb {
-            if last_cb_ms > self.last_reopen_ms {
+            if self.last_reopen_ms.is_some_and(|r| last_cb_ms > r) {
                 self.reopen_pending_cb = false;
                 self.reopen_backoff_ms = self.reopen_base_ms;
+                self.last_stalled = false;
             } else {
-                let waited = now_ms.saturating_sub(self.last_reopen_ms);
+                let waited = self
+                    .last_reopen_ms
+                    .map(|r| now_ms.saturating_sub(r))
+                    .unwrap_or(0);
+                self.last_stalled = true;
+                self.last_silent = false;
                 if waited >= self.reopen_backoff_ms {
                     let stalled_ms = now_ms.saturating_sub(last_cb_ms);
-                    self.last_reopen_ms = now_ms;
+                    self.last_reopen_ms = Some(now_ms);
                     self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
                         .clamp(self.reopen_base_ms, self.reopen_max_ms);
                     return (
@@ -776,11 +806,13 @@ impl RxStallWatchdog {
 
         let since_cb = now_ms.saturating_sub(last_cb_ms.max(grace_base));
         if since_cb >= self.stall_timeout_ms {
-            self.last_reopen_ms = now_ms;
+            self.last_reopen_ms = Some(now_ms);
             self.reopen_pending_cb = true;
             self.reopen_backoff_ms = (self.reopen_backoff_ms.saturating_mul(2))
                 .clamp(self.reopen_base_ms, self.reopen_max_ms);
             self.silent_notified = false;
+            self.last_stalled = true;
+            self.last_silent = false;
             return (
                 true,
                 false,
@@ -792,8 +824,10 @@ impl RxStallWatchdog {
         }
 
         self.reopen_backoff_ms = self.reopen_base_ms;
+        self.last_stalled = false;
         let since_nz = now_ms.saturating_sub(last_nonzero_ms.max(grace_base));
         if since_nz >= self.silent_timeout_ms {
+            self.last_silent = true;
             if !self.silent_notified {
                 self.silent_notified = true;
                 return (
@@ -808,6 +842,7 @@ impl RxStallWatchdog {
         }
 
         self.silent_notified = false;
+        self.last_silent = false;
         (false, false, RxWatchdogAction::None)
     }
 }
@@ -1577,7 +1612,7 @@ fn run_alsa_capture_thread(
             }
             RxWatchdogAction::SilentAlert { silent_ms } => {
                 eprintln!(
-                    "[ohf-rx] WARNING: RX audio callbacks active but flat silent for {silent_ms} ms; check audio source / DAX routing."
+                    "[ohf-rx] WARNING: RX audio callbacks active but flat silent (< -100 dBFS) for {silent_ms} ms; check audio input / virtual audio routing."
                 );
                 let mut info = JsonMap::new();
                 info.insert("silent_ms".into(), json!(silent_ms));
@@ -1718,6 +1753,22 @@ fn run_alsa_playback_thread(
     let mut out_i16: Vec<i16> = Vec::new();
 
     while !closed.load(Ordering::Relaxed) {
+        // Reopen immediately if a TX playback timeout flagged `stream_error` externally.
+        if tx_out.stream_error.load(Ordering::SeqCst) {
+            eprintln!("[ohf-tx] ALSA PipeWire output stream flagged for recovery; reopening...");
+            thread::sleep(Duration::from_millis(250));
+            if closed.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Playback) {
+                tx_out.out_sr.store(new_meta.rate, Ordering::Relaxed);
+                tx_out.stream_error.store(false, Ordering::SeqCst);
+                pcm = new_pcm;
+                meta = new_meta;
+            }
+            continue;
+        }
+
         let ch = meta.channels;
         let frames = meta.period_frames;
         let total_samples = frames * ch;
@@ -1733,6 +1784,10 @@ fn run_alsa_playback_thread(
         let mut written_frames = 0usize;
         let mut need_reopen = false;
         while written_frames < frames && !closed.load(Ordering::Relaxed) {
+            if tx_out.stream_error.load(Ordering::SeqCst) {
+                need_reopen = true;
+                break;
+            }
             if pcm.state() == State::Running {
                 match pcm.wait(Some(100)) {
                     Ok(false) => continue,
@@ -1792,7 +1847,7 @@ pub struct SoundcardRigBackend {
 
     closed: Arc<AtomicBool>,
     tx_active: Arc<AtomicBool>,
-    qsy_in_progress: Arc<AtomicBool>,
+    qsy_in_progress: Arc<AtomicUsize>,
     tx_abort: Arc<AtomicBool>,
     tx_abort_cv: Arc<(Mutex<()>, Condvar)>,
     tx_inhibit: AtomicBool,
@@ -1836,7 +1891,7 @@ impl SoundcardRigBackend {
 
         let closed = Arc::new(AtomicBool::new(false));
         let tx_active = Arc::new(AtomicBool::new(false));
-        let qsy_in_progress = Arc::new(AtomicBool::new(false));
+        let qsy_in_progress = Arc::new(AtomicUsize::new(0));
         let tx_abort = Arc::new(AtomicBool::new(false));
         let tx_abort_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let tx_audio_errors = Arc::new(AtomicU64::new(0));
@@ -2051,11 +2106,17 @@ impl SoundcardRigBackend {
                             if closed_in.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let stream_err =
-                                health_in.input_stream_error.swap(false, Ordering::SeqCst);
+                            let tx_act = tx_act_in.load(Ordering::SeqCst);
+                            // Only consume `input_stream_error` when not transmitting so an OS
+                            // stream error arriving mid-TX is handled right after TX ends.
+                            let stream_err = if tx_act {
+                                false
+                            } else {
+                                health_in.input_stream_error.swap(false, Ordering::SeqCst)
+                            };
                             let (stalled, silent, action) = watchdog.evaluate(
                                 health_in.elapsed_ms(),
-                                tx_act_in.load(Ordering::SeqCst),
+                                tx_act,
                                 stream_err,
                                 health_in.last_callback_ms.load(Ordering::Relaxed),
                                 health_in.last_nonzero_rx_ms.load(Ordering::Relaxed),
@@ -2108,7 +2169,7 @@ impl SoundcardRigBackend {
                                 RxWatchdogAction::SilentAlert { silent_ms } => {
                                     drop(g);
                                     eprintln!(
-                                        "[ohf-rx] WARNING: RX audio callbacks active but flat silent (-120 dBFS) for {silent_ms} ms; check audio source / DAX channel mute or routing."
+                                        "[ohf-rx] WARNING: RX audio callbacks active but flat silent (< -100 dBFS) for {silent_ms} ms; check audio input mute/routing or rig AF level."
                                     );
                                     let mut info = JsonMap::new();
                                     info.insert("silent_ms".into(), json!(silent_ms));
@@ -2423,7 +2484,7 @@ impl SoundcardRigBackend {
 
     fn try_acquire_tx_guard(&self) -> Option<TxActiveGuard<'_>> {
         let _g = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.qsy_in_progress.load(Ordering::SeqCst) {
+        if self.qsy_in_progress.load(Ordering::SeqCst) > 0 {
             return None;
         }
         if self
@@ -2584,7 +2645,7 @@ impl SoundcardRigBackend {
         let mut aborted;
         let mut tx_guard = {
             let _g = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if self.qsy_in_progress.load(Ordering::SeqCst)
+            if self.qsy_in_progress.load(Ordering::SeqCst) > 0
                 || self
                     .tx_active
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2653,6 +2714,7 @@ impl SoundcardRigBackend {
         }
         out.resize(out.len() + tail_n, 0.0);
 
+        let mut ptt_key_err: Option<String> = None;
         let can_key = {
             let _g = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.tx_abort.load(Ordering::SeqCst)
@@ -2679,22 +2741,21 @@ impl SoundcardRigBackend {
                     Ok(false) => {
                         aborted = true;
                         had_tx_error = true;
-                        self.record_tx_audio_error("ptt_key", "PTT driver refused to key", publish);
+                        ptt_key_err = Some("PTT driver refused to key".to_owned());
                         false
                     }
                     Err(e) => {
                         aborted = true;
                         had_tx_error = true;
-                        self.record_tx_audio_error(
-                            "ptt_key",
-                            &format!("PTT key failed: {e}"),
-                            publish,
-                        );
+                        ptt_key_err = Some(format!("PTT key failed: {e}"));
                         false
                     }
                 }
             }
         };
+        if let Some(err) = ptt_key_err {
+            self.record_tx_audio_error("ptt_key", &err, publish);
+        }
 
         if can_key {
             if self.ptt_lead_ms > 0.0 {
@@ -2796,14 +2857,21 @@ impl Drop for TxActiveGuard<'_> {
     }
 }
 
-/// RAII guard preventing TX from keying concurrently while a CAT QSY is in flight.
+/// RAII guard preventing TX from keying concurrently while one or more CAT QSYs are in flight.
 struct QsyInProgressGuard<'a> {
-    flag: &'a AtomicBool,
+    count: &'a AtomicUsize,
+}
+
+impl<'a> QsyInProgressGuard<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count }
+    }
 }
 
 impl Drop for QsyInProgressGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2841,10 +2909,14 @@ impl L2RigBackend for SoundcardRigBackend {
     fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
         let out = self.transmit_burst(usb_audio, None);
         if !out.started {
-            // Refused because an OHFD beacon (or another burst) owns the transmitter: report this
-            // call as not keyed / aborted so `account_tx` retries rather than counting a lost frame.
+            // Refused because an OHFD beacon, CAT QSY, or another burst owns the transmitter:
+            // report not keyed / aborted with NO stale TX error so `engine` retries cleanly.
             self.last_tx_keyed.store(false, Ordering::SeqCst);
             self.last_tx_aborted.store(true, Ordering::SeqCst);
+            *self
+                .last_tx_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
@@ -2860,12 +2932,16 @@ impl L2RigBackend for SoundcardRigBackend {
         let limit = max_sec.min(self.get_tx_timeout_sec()).max(0.2);
         let mut tx_guard = {
             let _g = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if self.qsy_in_progress.load(Ordering::SeqCst)
+            if self.qsy_in_progress.load(Ordering::SeqCst) > 0
                 || self
                     .tx_active
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_err()
             {
+                *self
+                    .last_tx_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 return ContinuousTxResult {
                     keyed: false,
                     aborted: true,
@@ -2896,6 +2972,7 @@ impl L2RigBackend for SoundcardRigBackend {
             .unwrap_or_else(|e| e.into_inner())
             .reset();
 
+        let mut cont_ptt_err: Option<String> = None;
         let ptt_attempted = {
             let _g = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.tx_abort.load(Ordering::SeqCst)
@@ -2913,24 +2990,19 @@ impl L2RigBackend for SoundcardRigBackend {
                         true
                     }
                     Ok(false) => {
-                        self.record_tx_audio_error(
-                            "continuous_ptt_key",
-                            "PTT driver refused to key",
-                            true,
-                        );
+                        cont_ptt_err = Some("PTT driver refused to key".to_owned());
                         false
                     }
                     Err(e) => {
-                        self.record_tx_audio_error(
-                            "continuous_ptt_key",
-                            &format!("PTT key failed: {e}"),
-                            true,
-                        );
+                        cont_ptt_err = Some(format!("PTT key failed: {e}"));
                         false
                     }
                 }
             }
         };
+        if let Some(err) = cont_ptt_err {
+            self.record_tx_audio_error("continuous_ptt_key", &err, true);
+        }
 
         if !ptt_attempted {
             drop(tx_guard);
@@ -3141,10 +3213,7 @@ impl L2RigBackend for SoundcardRigBackend {
             if self.tx_active.load(Ordering::SeqCst) {
                 return (false, "Cannot QSY while transmitting".to_owned());
             }
-            self.qsy_in_progress.store(true, Ordering::SeqCst);
-            QsyInProgressGuard {
-                flag: &self.qsy_in_progress,
-            }
+            QsyInProgressGuard::enter(&self.qsy_in_progress)
         };
         if self.ptt.supports_cat() {
             if self.cat.set_freq(freq_hz, false) {
@@ -3841,7 +3910,7 @@ mod tests {
             wd.evaluate(21_200, false, false, 21_180, 21_180, 13_000),
             (false, false, RxWatchdogAction::None)
         );
-        // OS StreamError triggers immediate reopen regardless of recent callbacks.
+        // OS StreamError triggers immediate reopen once previous reopen backoff has elapsed.
         assert_eq!(
             wd.evaluate(21_300, false, true, 21_280, 21_280, 13_000),
             (
@@ -3852,6 +3921,21 @@ mod tests {
                     stalled_ms: 20,
                 }
             )
+        );
+        // Another OS StreamError 200 ms later must be throttled by backoff (no 5 Hz reopen storm).
+        assert_eq!(
+            wd.evaluate(21_500, false, true, 21_280, 21_280, 13_000),
+            (true, false, RxWatchdogAction::None)
+        );
+        // Entering TX while stalled must preserve `stalled == true` (no false "RX recovered").
+        assert_eq!(
+            wd.evaluate(22_000, true, false, 21_280, 21_280, 13_000),
+            (true, false, RxWatchdogAction::None)
+        );
+        // Only a genuine callback *after* the last reopen clears stalled during TX.
+        assert_eq!(
+            wd.evaluate(22_200, true, false, 22_100, 22_100, 13_000),
+            (false, false, RxWatchdogAction::None)
         );
     }
 
@@ -3913,17 +3997,34 @@ mod tests {
 
     #[test]
     fn qsy_in_progress_guard_always_resets_even_on_panic() {
-        let qsy_flag = AtomicBool::new(false);
+        let qsy_count = AtomicUsize::new(0);
+        // Overlapping QSYs keep the refcount > 0 until every guard drops.
+        {
+            let g1 = QsyInProgressGuard::enter(&qsy_count);
+            assert_eq!(qsy_count.load(Ordering::SeqCst), 1);
+            {
+                let _g2 = QsyInProgressGuard::enter(&qsy_count);
+                assert_eq!(qsy_count.load(Ordering::SeqCst), 2);
+            }
+            assert_eq!(
+                qsy_count.load(Ordering::SeqCst),
+                1,
+                "dropping inner QSY guard must not clear outer in-flight QSY"
+            );
+            drop(g1);
+        }
+        assert_eq!(qsy_count.load(Ordering::SeqCst), 0);
+
         let res = catch_unwind(AssertUnwindSafe(|| {
-            qsy_flag.store(true, Ordering::SeqCst);
-            let _guard = QsyInProgressGuard { flag: &qsy_flag };
-            assert!(qsy_flag.load(Ordering::SeqCst));
+            let _guard = QsyInProgressGuard::enter(&qsy_count);
+            assert_eq!(qsy_count.load(Ordering::SeqCst), 1);
             panic!("simulated panic during CAT QSY");
         }));
         assert!(res.is_err());
-        assert!(
-            !qsy_flag.load(Ordering::SeqCst),
-            "QsyInProgressGuard must clear qsy_in_progress on unwind"
+        assert_eq!(
+            qsy_count.load(Ordering::SeqCst),
+            0,
+            "QsyInProgressGuard must decrement qsy_in_progress on unwind"
         );
     }
 

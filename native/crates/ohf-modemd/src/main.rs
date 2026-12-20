@@ -1293,53 +1293,62 @@ fn main() -> ExitCode {
     });
 
     // Upgrade soundcard audio warnings so `tx_audio_error`, `rx_audio_stall`, and `rx_audio_silent`
-    // are both logged to the session JSONL (when logging is enabled) and broadcast as DaemonAlert
-    // events to connected GUI/TUI clients.
+    // are logged to the session JSONL and broadcast as DaemonAlert events on a bounded background
+    // worker (never blocking ALSA capture or audio callback threads on slow TCP clients).
     if let Some(ref sc) = soundcard_backend {
         let log_opt = logger.clone();
         let api_warn = Arc::clone(&api);
+        let (alert_tx, alert_rx) =
+            std::sync::mpsc::sync_channel::<(String, JsonMap<String, JsonValue>)>(32);
+        let _ = thread::Builder::new()
+            .name("ohf-audio-alert".into())
+            .spawn(move || {
+                while let Ok((kind, info)) = alert_rx.recv() {
+                    if let Some(ref l) = log_opt {
+                        l.log_event(&kind, info.clone());
+                    }
+                    let alert_msg = match kind.as_str() {
+                        "tx_audio_error" => {
+                            let err = info
+                                .get("error")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("TX output audio error");
+                            Some((
+                                "error",
+                                format!(
+                                    "TX audio failed ({err}) — check your TX audio output device or virtual audio routing."
+                                ),
+                            ))
+                        }
+                        "rx_audio_stall" => {
+                            let ms = info
+                                .get("stalled_ms")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0);
+                            Some((
+                                "warning",
+                                format!(
+                                    "RX audio input stalled ({ms} ms without callbacks); reopening input stream..."
+                                ),
+                            ))
+                        }
+                        "rx_audio_silent" => Some((
+                            "warning",
+                            "RX audio callbacks are active but flat silent (< -100 dBFS) — check audio input mute/routing or rig AF level.".to_owned(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((level, message)) = alert_msg {
+                        api_warn.broadcast_server_event(&ohf_proto::ServerEvent::DaemonAlert {
+                            level: level.to_owned(),
+                            code: kind,
+                            message,
+                        });
+                    }
+                }
+            });
         sc.set_audio_warning(Some(Arc::new(move |kind, info| {
-            if let Some(ref l) = log_opt {
-                l.log_event(kind, info.clone());
-            }
-            let alert_msg = match kind {
-                "tx_audio_error" => {
-                    let err = info
-                        .get("error")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("TX output audio error");
-                    Some((
-                        "error",
-                        format!(
-                            "TX audio failed ({err}) — check TX audio output / Flex DAX TX routing."
-                        ),
-                    ))
-                }
-                "rx_audio_stall" => {
-                    let ms = info
-                        .get("stalled_ms")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(0);
-                    Some((
-                        "warning",
-                        format!(
-                            "RX audio input stalled ({ms} ms without callbacks); reopening input stream..."
-                        ),
-                    ))
-                }
-                "rx_audio_silent" => Some((
-                    "warning",
-                    "RX audio callbacks are active but flat silent (-120 dBFS) — check Flex DAX RX mute/routing or rig AF level.".to_owned(),
-                )),
-                _ => None,
-            };
-            if let Some((level, message)) = alert_msg {
-                api_warn.broadcast_server_event(&ohf_proto::ServerEvent::DaemonAlert {
-                    level: level.to_owned(),
-                    code: kind.to_owned(),
-                    message,
-                });
-            }
+            let _ = alert_tx.try_send((kind.to_owned(), info));
         })));
     }
 

@@ -1016,20 +1016,20 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 220, 220),
                         )
                         .on_hover_text(
-                            "No audio callbacks are arriving from the RX input device even after automatic stream reopen. \
-                             Check your audio input source / Flex DAX RX stream routing, Windows microphone privacy permissions, \
+                            "No audio callbacks are arriving from the RX input device; automatic stream reopen is in progress. \
+                             Check your audio input source, virtual audio routing, OS microphone privacy permissions, \
                              USB audio cable, or restart the modem in Setup.",
                         );
                     } else if st.rx_audio_silent {
                         pill(
                             ui,
-                            "RX SILENT (-120 dBFS)",
+                            "RX SILENT (< -100 dBFS)",
                             Color32::from_rgb(138, 76, 16),
                             Color32::from_rgb(255, 234, 165),
                         )
                         .on_hover_text(
-                            "RX audio callbacks are active, but samples are flat digital silence (-120 dBFS). \
-                             Check that Flex DAX RX channel is enabled/unmuted and routed to your active slice, \
+                            "RX audio callbacks are active, but samples are flat digital silence (< -100 dBFS). \
+                             Check that your audio input / virtual audio channel is enabled and unmuted, \
                              or check your rig's USB AF Output level and Audio Input selection in Setup.",
                         );
                     }
@@ -1047,7 +1047,7 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 220, 220),
                         )
                         .on_hover_text(format!(
-                            "TX audio output failed: {tx_err}. Check your TX audio output device / Flex DAX TX routing \
+                            "TX audio output failed: {tx_err}. Check your TX audio output device or virtual audio routing \
                              and Logs pane. This warning clears after the next clean transmission."
                         ));
                     }
@@ -6688,6 +6688,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::RigNominalPower => FeatureSupport::Supported(
                 "Setup Step 1 Rig Max / Nominal Power (dBm with watts readout and 5/10/25/50/100 W quick picks)",
+            ),
+            UiFeature::AudioHealthWatchdog => FeatureSupport::Supported(
+                "Top bar RX AUDIO STALLED / RX SILENT / TX AUDIO ERROR pills + chat/notice alerts",
             ),
         }
     }
