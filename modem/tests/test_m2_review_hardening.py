@@ -359,6 +359,125 @@ def test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged() -> None:
     assert any("unparseable SACK rec_gear='N7'" in t for t in traces), f"Expected trace in {traces}"
 
 
+def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -> None:
+    be = _CatSimBackend(28_311_000.0)
+    eng = OpenHFLinkEngine("HB9BRJ", be, cw_id_enabled=False)
+    events: list[str] = []
+    eng.on_state_change = lambda st, peer: events.append(f"state:{st}:{peer or ''}")
+    eng.on_stream_data = lambda sid, _off, data, _fin: events.append(f"data:{sid}:{data.decode('latin1')}")
+
+    eng.connect("HB9AK-1")
+    with eng._lock:
+        eng.session_id = 0x2345
+        eng.state = "CONNECTING"
+    events.clear()
+
+    phy = HARQPhyModem()
+    rms = CallsignAddress.parse("HB9AK-1")
+    me = CallsignAddress.parse("HB9BRJ")
+
+    # Wrong/zero session_id must NOT promote while CONNECTING
+    for bad_sid in (0, 0x9999):
+        bad = L2Frame(
+            ftype=FrameType.DATA,
+            src=rms,
+            dst=me,
+            seq=100,
+            session_id=bad_sid,
+            stream_id=5,
+            payload=b"[WL2K-STALE]\r",
+        )
+        tx = phy.encode_harq_burst(pack_l2_frame(bad), gear_id="G1", callsign="HB9AK-1", seq_num=100, rv=0)
+        eng._handle_rx_packet(RxBurstPacket(samples=tx.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+        assert eng.state == "CONNECTING", f"bad sid {bad_sid:#x} must not promote"
+        assert events == []
+
+    # Matching non-zero session_id DATA promotes CONNECTING -> CONNECTED before delivering banner
+    banner = L2Frame(
+        ftype=FrameType.DATA,
+        src=rms,
+        dst=me,
+        seq=16362,
+        session_id=0x2345,
+        stream_id=5,
+        payload=b"[WL2K-5.0-B2FWIHJM$]\r",
+    )
+    tx = phy.encode_harq_burst(pack_l2_frame(banner), gear_id="G1", callsign="HB9AK-1", seq_num=16362, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng.state == "CONNECTED"
+    assert eng._in_flight is None
+    assert events == [
+        "state:CONNECTED:HB9AK-1",
+        "data:5:[WL2K-5.0-B2FWIHJM$]\r",
+    ], events
+
+    # Late matching-session CONN_ACK after implicit promotion hydrates caps/zstd/bridge/ACM
+    # without re-emitting a duplicate CONNECTED state event.
+    from open_hf_l2.link_engine import FLAG_STREAM_ABORT_CAP, FLAG_WIDE_N1_BRIDGE
+
+    events.clear()
+    late_ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=rms,
+        dst=me,
+        seq=16363,
+        session_id=0x2345,
+        flags=FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP,
+        meta={"comp": ["zstd", "zlib"], "caps": ["winlink"], "snr": 19, "rec_gear": "G5"},
+    )
+    tx_ack = phy.encode_harq_burst(pack_l2_frame(late_ack), gear_id="G1", callsign="HB9AK-1", seq_num=16363, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_ack.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng._conn_ack_received is True
+    assert eng.peer_supports_zstd is True
+    assert eng.peer_wide_n1_bridge is True
+    assert "winlink" in eng.peer_capabilities and "stream_abort" in eng.peer_capabilities
+    assert eng.acm.current_gear.gear_id == "G4", eng.acm.current_gear.gear_id
+    assert events == [], f"late CONN_ACK must not re-emit CONNECTED: {events}"
+
+    # Duplicate second CONN_ACK after hydration must be ignored.
+    dup_ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=rms,
+        dst=me,
+        seq=16364,
+        session_id=0x2345,
+        meta={"comp": ["zlib"]},
+    )
+    tx_dup = phy.encode_harq_burst(pack_l2_frame(dup_ack), gear_id="G1", callsign="HB9AK-1", seq_num=16364, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_dup.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng.peer_supports_zstd is True
+
+    # Same implicit promotion for DATA_BURST (including narrow-mode promotion)
+    from open_hf_l2.frames import SubFrame
+
+    eng.abort()
+    eng.connect("HB9AK-1")
+    with eng._lock:
+        eng.session_id = 0x5678
+        eng.state = "CONNECTING"
+        eng.narrow_only = False
+    events.clear()
+
+    burst = L2Frame(
+        ftype=FrameType.DATA_BURST,
+        src=rms,
+        dst=me,
+        seq=16401,
+        session_id=0x5678,
+        flags=make_flags(narrow=True),
+        subframes=[SubFrame(stream_id=5, flags=0, stream_offset=0, payload=b"PQ 12345678\r")],
+    )
+    tx_b = phy.encode_harq_burst(pack_l2_frame(burst), gear_id="N1", callsign="HB9AK-1", seq_num=16401, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_b.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng.state == "CONNECTED"
+    assert eng.narrow_only is True, "narrow DATA_BURST implicit promotion must switch session to narrow"
+    assert events == [
+        "state:CONNECTED:HB9AK-1",
+        "data:5:PQ 12345678\r",
+    ], events
+    print("[PASS] Issue #110: CONNECTING promotes to CONNECTED on matching-session DATA & DATA_BURST")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -366,4 +485,5 @@ if __name__ == "__main__":
     test_auto_file_receiver_caps_size_avoids_overwrite_and_marks_corrupt()
     test_oversized_file_refused_by_sender_and_reported_by_receiver()
     test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged()
+    test_connecting_promotes_to_connected_on_matching_session_data_issue_110()
     print("[PASS] All M2 review hardening tests passed!")

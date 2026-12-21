@@ -1057,7 +1057,7 @@ pub struct OhfEngineConfig {
     pub cw_id_enabled: i32,
     pub enforce_bandplan: i32,
     /// Half-duplex RX→TX turnaround guard (seconds) after a received burst before keying a reply.
-    /// Default 0.38 s (real radio); set 0.0 for in-process loopback. Negative/non-finite = default.
+    /// Default 0.68 s (real radio); set 0.0 for in-process loopback. Negative/non-finite = default.
     pub rx_turnaround_sec: f64,
     /// Yield (seconds) after a mid-transfer SACK / HARQ NACK. Default 1.8 s; 0.0 for loopback.
     pub post_sack_yield_sec: f64,
@@ -1070,7 +1070,7 @@ pub struct OhfEngineConfig {
     pub num_narrow_slots: usize,
 }
 
-const DEFAULT_RX_TURNAROUND_SEC: f64 = 0.38;
+const DEFAULT_RX_TURNAROUND_SEC: f64 = 0.68;
 const DEFAULT_POST_SACK_YIELD_SEC: f64 = 1.8;
 const DEFAULT_PTT_LEAD_SEC: f64 = 0.12;
 /// Longest single guard/yield/lead the C config may request (keeps a typo from stalling the link).
@@ -2728,14 +2728,14 @@ mod tests {
         unsafe {
             let call = CString::new("NT7S").unwrap();
             let cfg = ohf_engine_config_default(call.as_ptr());
-            assert_eq!(cfg.rx_turnaround_sec, 0.38);
+            assert_eq!(cfg.rx_turnaround_sec, 0.68);
             assert_eq!(cfg.post_sack_yield_sec, 1.8);
             assert_eq!(cfg.ptt_lead_sec, 0.12);
             let cbs = no_callbacks();
             let eng = ohf_engine_new(&cfg, &cbs, ptr::null_mut());
             assert!(!eng.is_null());
             let be = backend_of(eng);
-            assert_eq!(be.rx_turnaround_guard(), Duration::from_millis(380));
+            assert_eq!(be.rx_turnaround_guard(), Duration::from_millis(680));
             assert_eq!(be.post_sack_yield(), Duration::from_millis(1800));
             assert_eq!(be.timing.ptt_lead, Duration::from_millis(120));
             ohf_engine_free(eng);
@@ -2752,7 +2752,7 @@ mod tests {
             bad.ptt_lead_sec = 1e9;
             let eng = ohf_engine_new(&bad, &cbs, ptr::null_mut());
             let t = backend_of(eng).timing;
-            assert_eq!(t.rx_turnaround, Duration::from_millis(380));
+            assert_eq!(t.rx_turnaround, Duration::from_millis(680));
             assert_eq!(t.post_sack_yield, Duration::from_millis(1800));
             assert_eq!(t.ptt_lead, Duration::from_secs(10));
             ohf_engine_free(eng);

@@ -3003,11 +3003,13 @@ impl Drop for SoundcardRigBackend {
 
 impl L2RigBackend for SoundcardRigBackend {
     fn rx_turnaround_guard(&self) -> Duration {
-        // Peer rigs hold PTT + RX-mute for 250 ms tail_n + 180 ms ptt_tail + 80 ms post-PTT
-        // (~510 ms + OS buffer drain). Waiting 380 ms from burst-end (+ 120 ms ptt_lead +
-        // 100 ms lead_n = 600 ms total, overlapping with LDPC encode) ensures reply preambles
-        // never clip into the peer's unkeying window.
-        Duration::from_millis(380)
+        // Peer rigs hold PTT + RX-mute (`tx_active` + `detector.reset()`) for 250 ms tail_n +
+        // 180 ms ptt_tail + 80 ms post-PTT (~510 ms) plus OS audio buffer drain and CAT/rigctld
+        // PTT-off latency (~200-450 ms on Windows WASAPI + rigctld, Issue #110). Waiting 680 ms
+        // from burst-end (+ 120 ms ptt_lead + 100 ms lead_n = 900 ms + RX/CAT latency) ensures
+        // fast-keying responders (e.g. direct-CAT Winlink RMS) never clip their CONN_ACK/SACK
+        // preamble into the peer's unkeying window.
+        Duration::from_millis(680)
     }
 
     fn post_sack_yield(&self) -> Duration {

@@ -860,6 +860,7 @@ struct EngineState {
     last_data_ack_seq: Option<u16>,
     accept_inbound_connects: bool,
     peer_supports_zstd: bool,
+    conn_ack_received: bool,
 
     rng: FastRng,
     next_seq: u16,
@@ -1154,6 +1155,7 @@ impl EngineState {
         self.peer_capabilities.clear();
         self.peer_wide_n1_bridge = false;
         self.peer_supports_zstd = false;
+        self.conn_ack_received = false;
         self.last_connect_seq = None;
         self.last_sent_sack = None;
         self.outbound_report_at = None;
@@ -2495,6 +2497,7 @@ impl OpenHFLinkEngine {
             last_data_ack_seq: None,
             accept_inbound_connects: true,
             peer_supports_zstd: false,
+            conn_ack_received: false,
 
             rng,
             next_seq,
@@ -10668,21 +10671,35 @@ impl EngineCore {
 
     fn handle_conn_ack(&self, frame: &L2Frame) {
         let mut emit_s = false;
+        let mut emit_status_only = false;
         {
             let mut st = self.state.lock().unwrap();
             let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64);
-            let matched = st.link_state == LinkState::Connecting
+            let initial_connect = st.link_state == LinkState::Connecting
                 && st.peer_addr.as_ref() == Some(&frame.src)
                 && st.in_flight.as_ref().is_some_and(|inf| {
                     ack_seq == Some(inf.seq as i64)
                         || (st.session_id != 0 && frame.session_id == st.session_id)
                 });
-            if matched {
-                if frame.session_id != 0 {
-                    st.session_id = frame.session_id;
+            // Issue #110: if we already promoted CONNECTING -> CONNECTED implicitly on a matching
+            // peer DATA / DATA_BURST before a delayed or retransmitted CONN_ACK arrived, still
+            // hydrate peer capabilities/zstd/bridge/narrow/ACM once without re-emitting CONNECTED.
+            let late_conn_ack = !initial_connect
+                && st.link_state == LinkState::Connected
+                && !st.conn_ack_received
+                && st.connect_originator == "local"
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && st.session_id != 0
+                && frame.session_id == st.session_id;
+            if initial_connect || late_conn_ack {
+                st.conn_ack_received = true;
+                if initial_connect {
+                    if frame.session_id != 0 {
+                        st.session_id = frame.session_id;
+                    }
+                    st.in_flight = None;
+                    st.link_state = LinkState::Connected;
                 }
-                st.in_flight = None;
-                st.link_state = LinkState::Connected;
                 if frame.is_narrow() && !st.narrow_only {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
@@ -10723,11 +10740,17 @@ impl EngineCore {
                     Some(frame.seq),
                     self.backend.cached_dial_freq_hz(),
                 );
-                emit_s = true;
+                if initial_connect {
+                    emit_s = true;
+                } else {
+                    emit_status_only = true;
+                }
             }
         }
         if emit_s {
             self.emit_state();
+        } else if emit_status_only {
+            self.emit_status();
         }
     }
 
@@ -11307,16 +11330,41 @@ impl EngineCore {
 
     fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, stale_trace, force_robust) = {
+        let (ok, reply_slot, sess_id, trace_msg, force_robust, promoted, aborted_early) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
-            if st.link_state != LinkState::Connected
-                || st.peer_addr.as_ref() != Some(&frame.src)
-                || !sess_ok
+            // Issue #110: if CONN_ACK was lost (QSB, collision, or slow peer T/R unkey), a valid
+            // DATA frame from our target peer carrying our exact non-zero session_id proves the
+            // peer accepted CONNECT (e.g., Winlink RMS immediately sending its B2F banner).
+            let can_promote = st.link_state == LinkState::Connecting
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && st.session_id != 0
+                && frame.session_id == st.session_id;
+            if !can_promote
+                && (st.link_state != LinkState::Connected
+                    || st.peer_addr.as_ref() != Some(&frame.src)
+                    || !sess_ok)
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr, false)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false)
             } else {
+                let mut promo_trace = None;
+                if can_promote {
+                    st.in_flight = None;
+                    st.link_state = LinkState::Connected;
+                    if frame.is_narrow() && !st.narrow_only {
+                        st.session_forced_narrow = true;
+                        st.narrow_only = true;
+                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                            .with_mode(st.acm_mode);
+                        st.control_gear = GearId::N1;
+                    }
+                    promo_trace = Some(format!(
+                        "[L2] Implicitly completed CONNECT with {} on matching-session DATA (sid=0x{:04x}); CONN_ACK was missed",
+                        frame.src.format_call(),
+                        st.session_id
+                    ));
+                }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
                     && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
@@ -11336,16 +11384,25 @@ impl EngineCore {
                 if let Some(next_ep) = aborted_next {
                     st.sack_yield_until = None;
                     st.queue_rx_abort_reply_locked(frame.stream_id, next_ep, cached_dial);
-                    return;
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, false, can_promote, true)
+                } else {
+                    st.last_data_ack_seq = Some(frame.seq);
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, can_promote, false)
                 }
-                st.last_data_ack_seq = Some(frame.seq);
-                (true, st.session_carrier_hz, st.session_id, None, is_dup)
             }
         };
-        if let Some(m) = stale_trace {
+        if let Some(m) = trace_msg {
             self.trace(&m);
         }
         if !ok {
+            return;
+        }
+        // Emit CONNECTED state before delivering stream bytes (or returning on an aborted stream)
+        // so Winlink / Pat / UI clients always observe CONNECTED cleanly.
+        if promoted {
+            self.emit_state();
+        }
+        if aborted_early {
             return;
         }
         let expect_followup = !frame.is_urgent() && !frame.is_fin();
@@ -11389,16 +11446,38 @@ impl EngineCore {
 
     fn handle_data_burst(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, stale_trace, force_robust, has_aborted_sub) = {
+        let (ok, reply_slot, sess_id, trace_msg, force_robust, has_aborted_sub, promoted, aborted_early) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
-            if st.link_state != LinkState::Connected
-                || st.peer_addr.as_ref() != Some(&frame.src)
-                || !sess_ok
+            let can_promote = st.link_state == LinkState::Connecting
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && st.session_id != 0
+                && frame.session_id == st.session_id;
+            if !can_promote
+                && (st.link_state != LinkState::Connected
+                    || st.peer_addr.as_ref() != Some(&frame.src)
+                    || !sess_ok)
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr, false, false)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false, false)
             } else {
+                let mut promo_trace = None;
+                if can_promote {
+                    st.in_flight = None;
+                    st.link_state = LinkState::Connected;
+                    if frame.is_narrow() && !st.narrow_only {
+                        st.session_forced_narrow = true;
+                        st.narrow_only = true;
+                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+                            .with_mode(st.acm_mode);
+                        st.control_gear = GearId::N1;
+                    }
+                    promo_trace = Some(format!(
+                        "[L2] Implicitly completed CONNECT with {} on matching-session DATA_BURST (sid=0x{:04x}); CONN_ACK was missed",
+                        frame.src.format_call(),
+                        st.session_id
+                    ));
+                }
                 let mut aborted_streams: Vec<(u8, u8)> = Vec::new();
                 let mut non_aborted_count = 0usize;
                 for sf in &frame.subframes {
@@ -11423,28 +11502,35 @@ impl EngineCore {
                     for (sid, next_ep) in aborted_streams {
                         st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
                     }
-                    return;
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, false, true, can_promote, true)
+                } else {
+                    let had_aborted = !aborted_streams.is_empty();
+                    for (sid, next_ep) in aborted_streams {
+                        st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
+                    }
+                    let is_dup = st.last_data_ack_seq == Some(frame.seq);
+                    if is_dup
+                        && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                        && st.acm.snr_ewma_db.is_none()
+                    {
+                        let cg = st.control_gear;
+                        st.acm.set_gear(cg);
+                    }
+                    st.last_data_ack_seq = Some(frame.seq);
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, had_aborted, can_promote, false)
                 }
-                let had_aborted = !aborted_streams.is_empty();
-                for (sid, next_ep) in aborted_streams {
-                    st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
-                }
-                let is_dup = st.last_data_ack_seq == Some(frame.seq);
-                if is_dup
-                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
-                    && st.acm.snr_ewma_db.is_none()
-                {
-                    let cg = st.control_gear;
-                    st.acm.set_gear(cg);
-                }
-                st.last_data_ack_seq = Some(frame.seq);
-                (true, st.session_carrier_hz, st.session_id, None, is_dup, had_aborted)
             }
         };
-        if let Some(m) = stale_trace {
+        if let Some(m) = trace_msg {
             self.trace(&m);
         }
         if !ok {
+            return;
+        }
+        if promoted {
+            self.emit_state();
+        }
+        if aborted_early {
             return;
         }
         let n_subs = frame.subframes.len();
@@ -14739,5 +14825,221 @@ mod tests {
                 "ml -> classic -> ml must reset RxChannelTracker"
             );
         }
+    }
+
+    #[test]
+    fn connecting_promotes_to_connected_on_matching_session_data_and_data_burst_issue_110() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("HB9BRJ");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_st = Arc::clone(&events);
+        let ev_rx = Arc::clone(&events);
+        let cfg = EngineConfig::new("HB9BRJ");
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+        eng.update_callbacks(|cbs| {
+            cbs.on_state_change = Some(Arc::new(move |state, peer| {
+                ev_st
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{state}:{}", peer.unwrap_or("")));
+            }));
+            cbs.on_stream_data = Some(Arc::new(move |sid, _off, data, _fin| {
+                ev_rx
+                    .lock()
+                    .unwrap()
+                    .push(format!("data:{sid}:{}", String::from_utf8_lossy(&data)));
+            }));
+        });
+
+        let rx_ok = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(ohf_phy::BurstHeader {
+                callsign: "HB9AK-1".to_owned(),
+                gear_id: GearId::G1,
+                narrow_mode: false,
+                n_payload_blocks: 1,
+                seq_num: 16362,
+                version: 2,
+                rv: 0,
+                payload_len: 118,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 18.0,
+            evm_db: -14.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.4,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pkt = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+        let rms = CallsignAddress::parse("HB9AK-1").unwrap();
+        let me = CallsignAddress::parse("HB9BRJ").unwrap();
+
+        // Put engine into CONNECTING with an active in-flight CONNECT and sid=0x2345.
+        eng.connect("HB9AK-1", None, None).unwrap();
+        let sid = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_id = 0x2345;
+            st.link_state = LinkState::Connecting;
+            st.session_id
+        };
+        events.lock().unwrap().clear();
+
+        // 1. Stale/wrong session_id (and sid=0) while CONNECTING must NOT promote or deliver.
+        for bad_sid in [0u16, 0x9999u16] {
+            let mut bad = L2Frame::new(FrameType::Data, rms.clone(), me.clone());
+            bad.session_id = bad_sid;
+            bad.seq = 100;
+            bad.stream_id = StreamId::Winlink as u8;
+            bad.payload = b"[WL2K-STALE]\r".to_vec();
+            eng.core.handle_data(&bad, &rx_ok, &pkt);
+            assert_eq!(eng.link_state(), LinkState::Connecting);
+            assert!(events.lock().unwrap().is_empty());
+        }
+
+        // 2. Valid DATA from target peer matching exact non-zero session_id promotes CONNECTING -> CONNECTED,
+        //    clears in-flight CONNECT, emits CONNECTED *before* delivering the banner, and queues SACK.
+        let mut banner = L2Frame::new(FrameType::Data, rms.clone(), me.clone());
+        banner.session_id = sid;
+        banner.seq = 16362;
+        banner.stream_id = StreamId::Winlink as u8;
+        banner.payload = b"[WL2K-5.0-B2FWIHJM$]\r".to_vec();
+        eng.core.handle_data(&banner, &rx_ok, &pkt);
+
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "in-flight CONNECT must be cleared on implicit promotion");
+            assert!(
+                st.pending_control_tx
+                    .iter()
+                    .any(|c| c.frame.ftype == FrameType::Sack),
+                "SACK must be queued for the banner DATA frame"
+            );
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "state:CONNECTED:HB9AK-1".to_owned(),
+                "data:5:[WL2K-5.0-B2FWIHJM$]\r".to_owned(),
+            ],
+            "CONNECTED state event must fire strictly before B2F stream data"
+        );
+
+        // 2b. A late matching-session CONN_ACK arriving after implicit promotion must hydrate
+        //     peer capabilities, zstd, wide-N1 bridge, and ACM feedback without re-emitting CONNECTED.
+        events.lock().unwrap().clear();
+        let mut late_ack = L2Frame::new(FrameType::ConnAck, rms.clone(), me.clone());
+        late_ack.session_id = sid;
+        late_ack.seq = 16363;
+        late_ack.flags = FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP;
+        late_ack.meta = vec![
+            (
+                CborValue::Text("comp".to_owned()),
+                CborValue::Array(vec![
+                    CborValue::Text("zstd".to_owned()),
+                    CborValue::Text("zlib".to_owned()),
+                ]),
+            ),
+            (
+                CborValue::Text("caps".to_owned()),
+                CborValue::Array(vec![CborValue::Text("winlink".to_owned())]),
+            ),
+            (CborValue::Text("snr".to_owned()), CborValue::Integer(19.into())),
+            (
+                CborValue::Text("rec_gear".to_owned()),
+                CborValue::Text("G5".to_owned()),
+            ),
+        ];
+        eng.core.handle_conn_ack(&late_ack);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.conn_ack_received);
+            assert!(st.peer_supports_zstd, "late CONN_ACK must hydrate peer_supports_zstd");
+            assert!(st.peer_wide_n1_bridge, "late CONN_ACK must hydrate peer_wide_n1_bridge");
+            assert!(
+                st.peer_capabilities.iter().any(|c| c == "winlink")
+                    && st.peer_capabilities.iter().any(|c| c == "stream_abort"),
+                "late CONN_ACK must hydrate peer_capabilities: {:?}",
+                st.peer_capabilities
+            );
+            assert_eq!(
+                st.acm.current_gear().gear_id,
+                GearId::G4,
+                "late CONN_ACK must apply peer rec_gear"
+            );
+        }
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "late CONN_ACK must NOT re-emit a duplicate CONNECTED state event"
+        );
+        // A duplicate second CONN_ACK must be ignored (must not overwrite hydrated caps).
+        let mut dup_ack = L2Frame::new(FrameType::ConnAck, rms.clone(), me.clone());
+        dup_ack.session_id = sid;
+        dup_ack.seq = 16364;
+        eng.core.handle_conn_ack(&dup_ack);
+        assert!(
+            eng.core.state.lock().unwrap().peer_supports_zstd,
+            "duplicate CONN_ACK after hydration must be ignored"
+        );
+
+        // 3. Same implicit promotion for DATA_BURST (including narrow mode promotion).
+        eng.abort();
+        eng.connect("HB9AK-1", None, None).unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_id = 0x5678;
+            st.link_state = LinkState::Connecting;
+            st.narrow_only = false;
+        }
+        events.lock().unwrap().clear();
+
+        let mut burst = L2Frame::new(FrameType::DataBurst, rms, me);
+        burst.session_id = 0x5678;
+        burst.seq = 16401;
+        burst.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        burst.subframes = vec![SubFrame {
+            stream_id: StreamId::Winlink as u8,
+            flags: 0,
+            stream_offset: 0,
+            payload: b"PQ 12345678\r".to_vec(),
+        }];
+        eng.core.handle_data_burst(&burst, &rx_ok, &pkt);
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        assert!(
+            eng.is_narrow_only(),
+            "narrow DATA_BURST implicit promotion must switch session to narrow"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "state:CONNECTED:HB9AK-1".to_owned(),
+                "data:5:PQ 12345678\r".to_owned(),
+            ]
+        );
     }
 }

@@ -239,7 +239,7 @@ pub trait L2RigBackend: Send + Sync {
     fn notify_peer_frame_decoded(&self) {}
 
     /// Minimum half-duplex RX-to-TX turnaround guard after receiving a burst before keying TX.
-    /// Real soundcard rigs override this (e.g. 380 ms) so replies arrive cleanly after the peer's
+    /// Real soundcard rigs override this (e.g. 680 ms) so replies arrive cleanly after the peer's
     /// post-TX tail, PTT drop, and RX unmute window; simulated/UDP backends return zero.
     fn rx_turnaround_guard(&self) -> Duration {
         Duration::ZERO

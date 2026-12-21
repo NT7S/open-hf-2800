@@ -37,6 +37,10 @@ pub struct CliArgs {
     #[arg(short = 'p', long)]
     pub profile: Option<String>,
 
+    /// Store `client.toml`, `inbox/`, and `ohf_logs/` next to the executable (folder-local portable mode).
+    #[arg(long)]
+    pub portable: bool,
+
     /// Maximum terminal redraw / spectrum refresh rate in Hz (2..=30, default 12).
     #[arg(long, default_value_t = 12)]
     pub fps: u16,
@@ -130,5 +134,13 @@ mod tests {
         assert_eq!(cfg.remote_host, "10.0.0.42");
         assert_eq!(cfg.remote_api_port, 7450);
         assert_eq!(cfg.remote_telemetry_port, 7451);
+    }
+
+    #[test]
+    fn portable_flag_parses_cleanly() {
+        let cli = CliArgs::parse_from(["ohf-tui", "--local", "--portable"]);
+        assert!(cli.local);
+        assert!(cli.portable);
+        assert_eq!(cli.profile, None);
     }
 }

@@ -3951,7 +3951,7 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         self._detector.clear_busy_hang()
 
     def rx_turnaround_guard_sec(self) -> float:
-        return 0.38
+        return 0.68
 
     def post_sack_yield_sec(self) -> float:
         return 1.8
@@ -4819,7 +4819,7 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         self._detector.clear_busy_hang()
 
     def rx_turnaround_guard_sec(self) -> float:
-        return 0.38
+        return 0.68
 
     def post_sack_yield_sec(self) -> float:
         return 1.8

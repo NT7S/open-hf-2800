@@ -370,8 +370,8 @@ typedef struct ohf_engine_config_t {
     int32_t     monitor_dgrams;   /**< Non-zero to deliver overheard third-party datagrams. */
     int32_t     cw_id_enabled;    /**< Non-zero to enable automatic § 97.119 CW station ID. */
     int32_t     enforce_bandplan; /**< Non-zero to hard-enforce advisory bandplan limits. */
-    /** RX->TX turnaround guard (s) after a received burst before keying a reply. Default 0.38 s
-     *  (covers a peer radio's PTT tail + RX mute); use 0.0 only for in-process loopback.
+    /** RX->TX turnaround guard (s) after a received burst before keying a reply. Default 0.68 s
+     *  (covers a peer radio's PTT tail + OS drain + CAT PTT-off); use 0.0 only for in-process loopback.
      *  Negative/non-finite = default; capped at 10 s. */
     double        rx_turnaround_sec;
     /** Yield (s) after a mid-transfer SACK / HARQ NACK so the peer's next burst goes first.

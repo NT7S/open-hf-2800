@@ -314,7 +314,7 @@ static int start_radio(radio_host_t *host) {
     cfg.narrow_slots_hz  = narrow_slots;
     cfg.num_narrow_slots = 4;
     /* Keep real-radio timing defaults:
-     *   cfg.rx_turnaround_sec   == 0.38
+     *   cfg.rx_turnaround_sec   == 0.68
      *   cfg.post_sack_yield_sec == 1.80
      *   cfg.ptt_lead_sec        == 0.12
      * Set these to 0.0 ONLY for in-process loopback tests. */
@@ -571,7 +571,7 @@ All JSON payloads are UTF-8 NUL-terminated strings valid **only for the duration
 
 1. **Never call `ohf_engine_stop()` or `ohf_engine_free()` from inside an engine callback.** Callbacks execute on the engine's worker thread(s), so stopping/freeing inside a callback attempts to join the current thread. Signal your main/control thread instead.
 2. **Keep `user_data` alive until `ohf_engine_stop()` or `ohf_engine_free()` returns.** If you bridge two engines in-process (like `c_smoke.c`), null out cross-references under a mutex and stop *both* engines before freeing either context.
-3. **Never zero out `rx_turnaround_sec`, `post_sack_yield_sec`, or `ptt_lead_sec` on a real radio.** Defaults (`0.38 s`, `1.8 s`, `0.12 s`) protect against peer PTT tails, RX mute blanking, and relay settle time. Use `0.0` only in virtual loopback tests.
+3. **Never zero out `rx_turnaround_sec`, `post_sack_yield_sec`, or `ptt_lead_sec` on a real radio.** Defaults (`0.68 s`, `1.8 s`, `0.12 s`) protect against peer PTT tails, OS audio drain / CAT unkey, RX mute blanking, and relay settle time. Use `0.0` only in virtual loopback tests.
 4. **Always wire `on_tx_abort` (or poll `ohf_engine_tx_abort_requested()`) AND add a host PTT watchdog.** `on_tx_audio` is synchronous — if your audio write blocks without checking abort, `ohf_engine_abort()`, `ohf_engine_set_tx_hold(eng, 1)`, and `ohf_engine_stop()` cannot cut PTT mid-burst.
 5. **External locking for Tiers 1–2:** `ohf_engine_t` is internally thread-safe (`ohf_engine_feed_audio_f32`, `ohf_engine_send_*`, `ohf_engine_abort`, etc. may be called concurrently from any thread). `ohf_phy_t`, `ohf_busy_t`, and `ohf_detector_t` are **not** internally locked; synchronize them if shared across threads.
 6. **Check `ohf_abi_version()` and set `struct_size`:** Always initialize `ohf_engine_config_t` via `ohf_engine_config_default(callsign)` and set `cbs.struct_size = (uint32_t)sizeof(ohf_engine_callbacks_t)`.

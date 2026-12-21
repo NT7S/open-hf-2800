@@ -41,8 +41,8 @@ pub use coaching::{
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
 pub use config::{
-    ClientConfig, ColormapKind, DaemonMode, OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS,
-    DEFAULT_RAPID_QSO_CQ,
+    normalize_profile_opt, sanitize_profile, ClientConfig, ColormapKind, DaemonMode,
+    OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS, DEFAULT_RAPID_QSO_CQ,
 };
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,

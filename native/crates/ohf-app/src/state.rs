@@ -671,6 +671,8 @@ impl OhfdRxRecord {
 
 pub struct AppState {
     pub profile_name: Option<String>,
+    /// Folder-local portable directory when running in portable mode (Issue #111).
+    pub portable_dir: Option<PathBuf>,
     pub config: ClientConfig,
     pub conn_state: ConnectionState,
     /// True while a daemon start/connect or stop/disconnect transition is actively running.
@@ -763,6 +765,14 @@ impl AppState {
             .unwrap_or(self.config.narrow_only)
     }
 
+    /// Resolved path of the active `client.toml` file (portable directory, named profile, or OS config dir).
+    pub fn active_config_path(&self) -> PathBuf {
+        ClientConfig::config_path_for_location(
+            self.profile_name.as_deref(),
+            self.portable_dir.as_deref(),
+        )
+    }
+
     /// True whenever the modem is currently transmitting (waterfall PTT flag, calibration TX,
     /// or OHFD transmission). Used to guard QSY / mode-switch controls against mid-TX races.
     pub fn is_tx_active(&self) -> bool {
@@ -796,8 +806,17 @@ impl AppState {
     }
 
     pub fn new(config: ClientConfig, profile_name: Option<String>) -> Self {
+        Self::with_location(config, profile_name, None)
+    }
+
+    pub fn with_location(
+        config: ClientConfig,
+        profile_name: Option<String>,
+        portable_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             profile_name,
+            portable_dir,
             config,
             conn_state: ConnectionState::Disconnected,
             lifecycle_busy: false,
@@ -2396,8 +2415,21 @@ impl AppController {
         profile_name: Option<String>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::with_config_location(config, profile_name, None, wake_ui)
+    }
+
+    pub fn with_config_location(
+        config: ClientConfig,
+        profile_name: Option<String>,
+        portable_dir: Option<PathBuf>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
-            state: Arc::new(Mutex::new(AppState::new(config, profile_name))),
+            state: Arc::new(Mutex::new(AppState::with_location(
+                config,
+                profile_name,
+                portable_dir,
+            ))),
             daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             lifecycle_mu: Mutex::new(()),
             lifecycle_starting: AtomicBool::new(false),
@@ -2664,7 +2696,10 @@ impl AppController {
         let mut notice = String::new();
         if changed && applied {
             // Saved under the state lock like every other profile save here, so saves cannot land out of order.
-            notice = match st.config.save_profile(st.profile_name.as_deref()) {
+            notice = match st
+                .config
+                .save_to_location(st.profile_name.as_deref(), st.portable_dir.as_deref())
+            {
                 Ok(_) => format!(
                     "Audio devices saved by name: in \"{}\", out \"{}\"",
                     st.config.audio_in, st.config.audio_out
@@ -3263,8 +3298,11 @@ impl AppController {
         {
             let mut st = self.state.lock().unwrap();
             let prof = st.profile_name.clone();
+            let portable = st.portable_dir.clone();
             st.config.waterfall_fps = fps;
-            let _ = st.config.save_profile(prof.as_deref());
+            let _ = st
+                .config
+                .save_to_location(prof.as_deref(), portable.as_deref());
         }
         self.send_cmd_async(ControlCmd::SetWaterfallFps { fps });
     }
@@ -3491,10 +3529,17 @@ impl AppController {
     /// The Setup tab edits `st.config` directly, so saving all of it would also write other edits the operator
     /// has not saved yet. Instead only the edited fields are copied into the profile file as it is on disk
     /// (see `persist_settings_fields`, run off the UI thread and without the state lock held).
-    fn stage_settings_fields(&self, edit: &dyn Fn(&mut ClientConfig)) -> (Option<String>, ClientConfig) {
+    fn stage_settings_fields(
+        &self,
+        edit: &dyn Fn(&mut ClientConfig),
+    ) -> (Option<String>, Option<PathBuf>, ClientConfig) {
         let mut st = self.state.lock().unwrap();
         edit(&mut st.config);
-        (st.profile_name.clone(), st.config.clone())
+        (
+            st.profile_name.clone(),
+            st.portable_dir.clone(),
+            st.config.clone(),
+        )
     }
 
     /// fix11: apply BUSY sensitivity / extra offset to the running daemon now, and save them to client.toml.
@@ -3505,7 +3550,7 @@ impl AppController {
             cfg.busy_sensitivity = sens_c.clone();
             cfg.busy_threshold_offset_db = extra_offset_db;
         };
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3515,7 +3560,12 @@ impl AppController {
             if LIVE_BUSY_SEQ.load(Ordering::SeqCst) != seq {
                 return; // a newer live edit is queued; it carries the latest values
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = format!(
                 "BUSY sensitivity {} ({:+.1} dB extra)",
                 sensitivity, extra_offset_db
@@ -3560,7 +3610,7 @@ impl AppController {
     /// fix11: apply the pending-TX auto-expire to the running daemon now, and save it to client.toml.
     pub fn set_tx_expire_live(&self, tx_expire_sec: Option<f32>) {
         let edit = move |cfg: &mut ClientConfig| cfg.tx_expire_sec = tx_expire_sec;
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3570,7 +3620,12 @@ impl AppController {
             if LIVE_EXPIRE_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = match tx_expire_sec {
                 Some(v) => format!("Auto-expire pending TX {v:.0} s"),
                 None => "Auto-expire pending TX: never".to_string(),
@@ -3604,7 +3659,7 @@ impl AppController {
     /// Issue #69: toggle 4-Slot 500 Hz RX live on the running daemon and persist to client.toml.
     pub fn set_narrow_slots_live(&self, enabled: bool) {
         let edit = move |cfg: &mut ClientConfig| cfg.narrow_slots_enabled = enabled;
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3614,7 +3669,12 @@ impl AppController {
             if LIVE_NARROW_SLOTS_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = if enabled {
                 "4-Slot 500 Hz RX enabled"
             } else {
@@ -3670,7 +3730,7 @@ impl AppController {
     /// Toggle Monitor All QSOs live on the running daemon and persist to client.toml.
     pub fn set_monitor_dgrams_live(&self, enabled: bool) {
         let edit = move |cfg: &mut ClientConfig| cfg.monitor_dgrams = enabled;
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3680,7 +3740,12 @@ impl AppController {
             if LIVE_MONITOR_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = if enabled {
                 "Monitor All QSOs enabled"
             } else {
@@ -3721,7 +3786,7 @@ impl AppController {
     /// Toggle audio CW ID live on the running daemon and persist to client.toml.
     pub fn set_cw_id_live(&self, enabled: bool) {
         let edit = move |cfg: &mut ClientConfig| cfg.cw_id_enabled = enabled;
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3731,7 +3796,12 @@ impl AppController {
             if LIVE_CW_ID_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = if enabled {
                 "CW ID enabled"
             } else {
@@ -3773,7 +3843,7 @@ impl AppController {
     /// daemon permits (a daemon started with `--narrow-only` stays locked until restarted).
     pub fn set_narrow_only_setup(&self, enabled: bool) {
         let edit = move |cfg: &mut ClientConfig| cfg.narrow_only = enabled;
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -3783,7 +3853,12 @@ impl AppController {
             if LIVE_NARROW_ONLY_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let label = if enabled {
                 "500 Hz Narrow Only enabled"
             } else {
@@ -3957,7 +4032,8 @@ impl AppController {
         }
         let res = {
             let st = self.state.lock().unwrap();
-            st.config.save_profile(st.profile_name.as_deref())
+            st.config
+                .save_to_location(st.profile_name.as_deref(), st.portable_dir.as_deref())
         };
         if let Err(e) = res {
             self.state.lock().unwrap().set_last_notice(format!("Config save failed: {e}"));
@@ -4826,7 +4902,7 @@ impl AppController {
     pub fn set_acm_mode_live(&self, mode: &str) {
         let norm = crate::config::normalize_acm_mode(mode);
         let edit = move |cfg: &mut ClientConfig| cfg.acm_mode = norm.to_owned();
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -4836,7 +4912,12 @@ impl AppController {
             if LIVE_ACM_MODE_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let saved_note = if saved.is_ok() {
                 ""
             } else {
@@ -4893,7 +4974,7 @@ impl AppController {
     pub fn set_busy_ml_mode_live(&self, mode: &str) {
         let norm = crate::config::normalize_busy_ml_mode(mode);
         let edit = move |cfg: &mut ClientConfig| cfg.busy_ml_mode = norm.to_owned();
-        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let (profile, portable_dir, fallback) = self.stage_settings_fields(&edit);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -4903,7 +4984,12 @@ impl AppController {
             if LIVE_BUSY_ML_MODE_SEQ.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved = persist_settings_fields(
+                profile.as_deref(),
+                portable_dir.as_deref(),
+                &fallback,
+                &edit,
+            );
             let saved_note = if saved.is_ok() {
                 ""
             } else {
@@ -5453,7 +5539,10 @@ impl AppController {
             st.config.auto_cq_timeout_min = timeout;
             st.config.auto_cq_stop_on_reply = stop_on_reply;
             let prof = st.profile_name.clone();
-            let _ = st.config.save_profile(prof.as_deref());
+            let portable = st.portable_dir.clone();
+            let _ = st
+                .config
+                .save_to_location(prof.as_deref(), portable.as_deref());
 
             st.auto_cq = AutoCqStatus {
                 active: true,
@@ -5637,7 +5726,10 @@ impl AppController {
             st.config.qsl_selected_template = template_filename.to_owned();
             st.config.qsl_card_counter = st.config.qsl_card_counter.saturating_add(1);
             let prof = st.profile_name.clone();
-            let _ = st.config.save_profile(prof.as_deref());
+            let portable = st.portable_dir.clone();
+            let _ = st
+                .config
+                .save_to_location(prof.as_deref(), portable.as_deref());
         }
 
         self.send_file_bytes(
@@ -5680,7 +5772,10 @@ impl AppController {
             st.config.qsl_selected_template = template_filename.to_owned();
             st.set_last_notice(format!("Saved QSL card -> {}", dest.display()));
             let prof = st.profile_name.clone();
-            let _ = st.config.save_profile(prof.as_deref());
+            let portable = st.portable_dir.clone();
+            let _ = st
+                .config
+                .save_to_location(prof.as_deref(), portable.as_deref());
         }
         (self.wake_ui)();
         Ok((dest, rendered))
@@ -6065,13 +6160,18 @@ static LIVE_BUSY_ML_MODE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// a worker thread, never with the state mutex held).
 fn persist_settings_fields(
     profile: Option<&str>,
+    portable_dir: Option<&std::path::Path>,
     fallback: &ClientConfig,
     edit: &dyn Fn(&mut ClientConfig),
 ) -> Result<PathBuf, std::io::Error> {
-    let path = ClientConfig::config_path_for(profile);
-    let mut to_save = if path.exists() { ClientConfig::load_profile(profile) } else { fallback.clone() };
+    let path = ClientConfig::config_path_for_location(profile, portable_dir);
+    let mut to_save = if path.exists() {
+        ClientConfig::load_from_location(profile, portable_dir)
+    } else {
+        fallback.clone()
+    };
     edit(&mut to_save);
-    to_save.save_profile(profile)
+    to_save.save_to_location(profile, portable_dir)
 }
 
 /// Extract a 4- or 6-character Maidenhead grid locator (e.g. `CN85` or `CN85kb`) from a QSO/CQ
@@ -6573,5 +6673,54 @@ mod lifecycle_tests {
         ctrl.stop_or_disconnect();
         stop_srv.store(true, Ordering::SeqCst);
         let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn portable_mode_live_settings_and_direct_saves_write_only_to_portable_dir_issue_111() {
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_state_portable_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ClientConfig::default_for_portable_dir(&dir);
+        cfg.set_winlink_ctrl_port(8340).unwrap();
+        cfg.save_to_location(None, Some(&dir)).unwrap();
+
+        let ctrl = AppController::with_config_location(
+            cfg,
+            None,
+            Some(dir.clone()),
+            Arc::new(|| {}),
+        );
+        // Direct save (set_waterfall_fps) + background persist_settings_fields (set_busy_settings_live)
+        // must both persist into `<dir>/client.toml`.
+        ctrl.set_waterfall_fps(45);
+        ctrl.set_busy_settings_live("low".to_owned(), 2.5);
+        // Wait for the background live-settings save thread to finish.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let reloaded = ClientConfig::load_from_location(None, Some(&dir));
+            if reloaded.waterfall_fps == 45
+                && reloaded.busy_sensitivity == "low"
+                && (reloaded.busy_threshold_offset_db - 2.5).abs() < 1e-3
+            {
+                assert_eq!(
+                    (reloaded.winlink_ctrl_port, reloaded.winlink_data_port),
+                    (8340, 8341)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for portable live-settings persistence: {reloaded:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

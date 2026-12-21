@@ -271,6 +271,12 @@ pub fn capture_diagnostics_snapshot(
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": state.profile_name,
+        "portable_mode": state.portable_dir.is_some(),
+        "config_filename": state
+            .active_config_path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("client.toml"),
         "report_kind": input.kind,
         "rig_model": rig_model,
         "cat_rig_model": cat_rig_model,

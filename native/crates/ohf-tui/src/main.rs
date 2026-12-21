@@ -64,9 +64,12 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> io::Result<()> {
-    let cli = CliArgs::parse();
+    let mut cli = CliArgs::parse();
+    cli.profile = ohf_app::normalize_profile_opt(cli.profile.as_deref());
 
-    let mut cfg = ClientConfig::load_profile(cli.profile.as_deref());
+    let portable_dir =
+        ClientConfig::detect_portable_dir(cli.portable, cli.profile.as_deref(), None);
+    let mut cfg = ClientConfig::load_from_location(cli.profile.as_deref(), portable_dir.as_deref());
     // Remember the attach settings as saved on disk: CLI overrides apply to this session
     // only, and Setup save must not write them into the profile `ohf-gui` shares.
     let saved_conn = ConnSettings::from_config(&cfg);
@@ -101,9 +104,10 @@ fn main() -> io::Result<()> {
 
     let wake_dirty = Arc::new(AtomicBool::new(true));
     let wake_cb_flag = Arc::clone(&wake_dirty);
-    let ctrl = Arc::new(AppController::with_profile(
+    let ctrl = Arc::new(AppController::with_config_location(
         cfg,
         cli.profile.clone(),
+        portable_dir,
         Arc::new(move || {
             wake_cb_flag.store(true, Ordering::Release);
         }),
