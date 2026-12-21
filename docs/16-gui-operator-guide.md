@@ -115,6 +115,12 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
   - **`ML Shadow`:** Runs the compiled pure-Rust GBDT channel predictor alongside Classic and logs `ml_rec_gear` / `ml_p_rv0` / `ml_p_rv01` into `acm_step` telemetry without changing on-air gear decisions — ideal for validating ML predictions on your real HF antennas.
   - **`ML Active`:** Uses the pure-Rust GBDT (`gbdt-v1`, zero external runtime, `< 5 µs`/burst) to predict per-gear RV0 and RV0+RV1 decode probabilities from SNR, EVM, delay spread, Doppler, impulse blanking, CW notching, `|H(f)|` profile shape, and causal QSO history, maximizing renewal-reward goodput under hard bandplan and survival guardrails. Changes push live without restarting the daemon and are 100% over-the-air compatible with Classic peers.
 
+### ML Channel-BUSY Classifier Mode (Classic / Shadow / ML Active)
+- **Three Modes in Step 1 (`ohf-gui` / `ohf-tui` `/busyml` / `ohf-modemd --busy-ml-mode`):**
+  - **`Classic` (default):** Deterministic `fix11` multi-branch channel-busy detector.
+  - **`ML Shadow`:** Runs the compiled pure-Rust GBDT hop classifier (`busy-gbdt-v1`, 24 level-invariant causal spectral/temporal features) alongside Classic with zero change to on-air TX inhibit, logging `ml_busy_prob` / `ml_busy_pred` into BUSY telemetry for live field evaluation.
+  - **`ML Active`:** Uses the compiled pure-Rust GBDT hop classifier with deterministic strong-signal and cold-start guardrails to distinguish weak HF signals (FT8/JS8/CW/PSK31/SSB/OHF) from 80m/40m static crashes and persistent local birdies. Changes push live without restarting the daemon and respect your **BUSY Sensitivity** (`Normal` / `Low`) and **Extra offset (dB)** trim.
+
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
 - Pick your radio's input and output from the **RX Audio Input** and **TX Audio Output** dropdowns (saved by device name and audio API, e.g. `USB Audio CODEC (IC-7300) — ALSA`, so USB re-indexing won't shift your choice), or type a unique name substring in **or type a name**.

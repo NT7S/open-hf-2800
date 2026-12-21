@@ -339,6 +339,8 @@ pub enum ControlCmd {
     MlTelemetryUploadNow,
     /// Switch ACM policy mode live (`"classic"`, `"shadow"`, or `"ml"`).
     SetAcmMode { mode: String },
+    /// Switch ML channel-busy policy mode live (`"classic"`, `"shadow"`, or `"ml"`).
+    SetBusyMlMode { mode: String },
     Shutdown,
 }
 
@@ -778,6 +780,12 @@ pub struct LinkStatus {
     /// Compiled ML ACM GBDT model version string (e.g. `"gbdt-v1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_acm_model_version: Option<String>,
+    /// Active ML channel-busy policy mode (`"classic"`, `"shadow"`, or `"ml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_ml_mode: Option<String>,
+    /// Compiled ML BUSY GBDT model version string (e.g. `"busy-gbdt-v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_busy_model_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

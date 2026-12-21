@@ -843,6 +843,34 @@ pub fn execute_input_line(
             }
         }
 
+        "/busyml" => {
+            let sub = rest.first().copied().unwrap_or("status").to_ascii_lowercase();
+            match sub.as_str() {
+                "status" | "" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let live = st
+                        .link_status
+                        .as_ref()
+                        .and_then(|ls| ls.busy_ml_mode.as_deref())
+                        .unwrap_or("(offline)");
+                    let ver = st
+                        .link_status
+                        .as_ref()
+                        .and_then(|ls| ls.ml_busy_model_version.as_deref())
+                        .unwrap_or("-");
+                    let cfg_m = ohf_app::config::normalize_busy_ml_mode(&st.config.busy_ml_mode);
+                    CommandOutcome::Notice(format!(
+                        "Channel-BUSY policy: live={live} | cfg={cfg_m} | model={ver}"
+                    ))
+                }
+                "classic" | "shadow" | "ml" => {
+                    ctrl.set_busy_ml_mode_live(&sub);
+                    CommandOutcome::Notice(format!("Setting Channel-BUSY policy mode to {sub}..."))
+                }
+                _ => CommandOutcome::Error("Usage: /busyml [status|classic|shadow|ml]".into()),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {

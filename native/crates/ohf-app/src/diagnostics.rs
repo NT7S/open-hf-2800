@@ -261,6 +261,7 @@ pub fn capture_diagnostics_snapshot(
         "ml_telemetry_include_audio": state.config.ml_telemetry_include_audio,
         "ml_telemetry_url": redact_url_for_diagnostics(&state.config.ml_telemetry_url),
         "acm_mode": crate::config::normalize_acm_mode(&state.config.acm_mode),
+        "busy_ml_mode": crate::config::normalize_busy_ml_mode(&state.config.busy_ml_mode),
     });
     let report = serde_json::json!({
         "schema_version": 1,

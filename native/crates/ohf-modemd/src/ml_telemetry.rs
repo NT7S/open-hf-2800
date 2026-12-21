@@ -671,6 +671,7 @@ fn is_valid_busy_branch(s: &str) -> bool {
                     | "hold"
                     | "none"
                     | "static"
+                    | "ml"
             )
         })
 }
@@ -727,6 +728,7 @@ const BUSY_TOP_NUMERIC_KEYS: &[&str] = &[
     "slow_contrast_db",
     "slow_thresh_db",
     "crest_db",
+    "ml_busy_prob",
 ];
 
 const BUSY_TOP_BOOL_KEYS: &[&str] = &[
@@ -738,6 +740,7 @@ const BUSY_TOP_BOOL_KEYS: &[&str] = &[
     "adapt_held",
     "band_restored",
     "impulsive_static",
+    "ml_busy_pred",
 ];
 
 const BUSY_BRANCH_MARGIN_KEYS: &[&str] = &[
@@ -747,6 +750,7 @@ const BUSY_BRANCH_MARGIN_KEYS: &[&str] = &[
     "peak",
     "evidence",
     "slow",
+    "ml",
 ];
 
 const BUSY_INPUT_NUMERIC_KEYS: &[&str] = &[
@@ -769,6 +773,7 @@ const BUSY_HOT_BRANCH_KEYS: &[&str] = &[
     "peak",
     "evidence",
     "slow",
+    "ml",
     "?",
 ];
 
@@ -847,6 +852,9 @@ fn scrub_busy_map(map: &JsonMap<String, JsonValue>, _depth: usize) -> JsonMap<St
         if matches!(t, "busy_change" | "periodic") {
             out.insert("reason".into(), JsonValue::String(t.to_owned()));
         }
+    }
+    for k in ["busy_ml_mode", "ml_busy_model_ver"] {
+        copy_safe_token(map, &mut out, k, 32);
     }
     if let Some(bm) = map.get("branch_margins_db").and_then(JsonValue::as_object) {
         let cleaned = scrub_busy_branch_margins(bm);
@@ -930,6 +938,7 @@ pub fn scrub_session_event(
                 "profile_revision",
                 "busy_sensitivity",
                 "acm_mode",
+                "busy_ml_mode",
             ] {
                 copy_safe_token(src, &mut out, k, 64);
             }
@@ -2931,5 +2940,28 @@ mod tests {
             "peer must be hashed into anon_<12-hex> peer_hash, got {ph:?}"
         );
         assert!(!scrubbed.to_string().contains("W7AW"));
+    }
+
+    #[test]
+    fn scrub_session_event_preserves_ml_busy_fields_and_ml_branch() {
+        let empty = HashSet::new();
+        let startup = r#"{"ts_utc":"2026-12-20T21:00:00Z","kind":"startup","version":"0.6.1","acm_mode":"classic","busy_ml_mode":"ml","callsign":"NT7S","grid":"CN85kb"}"#;
+        let scrubbed_start = scrub_session_event(startup, "salt-test", &empty).unwrap();
+        assert_eq!(scrubbed_start["busy_ml_mode"], "ml");
+        assert!(scrubbed_start.get("callsign").is_none());
+
+        let busy_ev = r#"{"ts_utc":"2026-12-20T21:00:10Z","kind":"busy_snapshot","busy_ml_mode":"ml","ml_busy_model_ver":"busy-gbdt-v1","ml_busy_prob":0.9123,"ml_busy_pred":true,"branch":"ml","branch_margins_db":{"ml":2.4,"tonal":-1.1,"bogus":9.9},"period":{"hot_share_by_branch":{"ml":0.25,"tonal":0.05,"bogus":0.9}},"secret_note":"NT7S"}"#;
+        let scrubbed = scrub_session_event(busy_ev, "salt-test", &empty).unwrap();
+        assert_eq!(scrubbed["busy_ml_mode"], "ml");
+        assert_eq!(scrubbed["ml_busy_model_ver"], "busy-gbdt-v1");
+        assert_eq!(scrubbed["ml_busy_prob"], 0.9123);
+        assert_eq!(scrubbed["ml_busy_pred"], true);
+        assert_eq!(scrubbed["branch"], "ml");
+        assert_eq!(scrubbed["branch_margins_db"]["ml"], 2.4);
+        assert!(scrubbed["branch_margins_db"].get("bogus").is_none());
+        assert_eq!(scrubbed["period"]["hot_share_by_branch"]["ml"], 0.25);
+        assert!(scrubbed["period"]["hot_share_by_branch"].get("bogus").is_none());
+        assert!(scrubbed.get("secret_note").is_none());
+        assert!(!scrubbed.to_string().contains("NT7S"));
     }
 }

@@ -1076,6 +1076,8 @@ mod tests {
             ml_telemetry_last_error: None,
             acm_mode: None,
             ml_acm_model_version: None,
+            busy_ml_mode: None,
+            ml_busy_model_version: None,
         });
         st
     }

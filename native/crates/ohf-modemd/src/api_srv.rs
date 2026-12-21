@@ -141,7 +141,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -212,6 +212,7 @@ impl ApiInner {
             st.ml_telemetry_queued,
             st.ml_telemetry_last_error,
             st.acm_mode,
+            st.busy_ml_mode,
         )
     }
 
@@ -1343,6 +1344,23 @@ impl ApiInner {
                     "acm_mode": mode.as_str(),
                     "ml_acm_model_version": ohf_l2::ML_ACM_MODEL_VERSION,
                 })
+            }
+            "SET_BUSY_ML_MODE" => {
+                let raw = match req.get("mode").and_then(JsonValue::as_str) {
+                    Some(s) => s,
+                    None => {
+                        return json!({"ok": false, "cmd": cmd, "error": "mode must be 'classic', 'shadow', or 'ml'"});
+                    }
+                };
+                match self.engine.set_busy_ml_mode(raw) {
+                    Ok(norm) => json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "busy_ml_mode": norm,
+                        "ml_busy_model_version": ohf_rig::ML_BUSY_MODEL_VERSION,
+                    }),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
             }
             "OHFD_TX" => {
                 // Cheap early refusals; the full gate (`check_ohfd_tx_allowed`) runs once the
@@ -2974,5 +2992,40 @@ mod tests {
             assert_eq!(r["ok"], json!(false), "expected failure for {bad}: {r}");
         }
         assert_eq!(eng.get_status().acm_mode.as_deref(), Some("ml"));
+    }
+
+    #[test]
+    fn set_busy_ml_mode_switches_live_and_rejects_invalid_values() {
+        let (inner, eng) = make_test_api(false);
+        let fp0 = ApiInner::status_change_fingerprint(&eng.get_status());
+        assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("classic"));
+
+        let r_shadow = inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"shadow"}"#, 1);
+        assert_eq!(r_shadow["ok"], json!(true));
+        assert_eq!(r_shadow["busy_ml_mode"], json!("shadow"));
+        assert_eq!(
+            r_shadow["ml_busy_model_version"],
+            json!(ohf_rig::ML_BUSY_MODEL_VERSION)
+        );
+        assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("shadow"));
+        assert_ne!(
+            fp0,
+            ApiInner::status_change_fingerprint(&eng.get_status()),
+            "busy_ml_mode change must update status_change_fingerprint"
+        );
+
+        let r_ml = inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"ml"}"#, 1);
+        assert_eq!(r_ml["ok"], json!(true));
+        assert_eq!(r_ml["busy_ml_mode"], json!("ml"));
+
+        for bad in [
+            r#"{"cmd":"SET_BUSY_ML_MODE"}"#,
+            r#"{"cmd":"SET_BUSY_ML_MODE","mode":123}"#,
+            r#"{"cmd":"SET_BUSY_ML_MODE","mode":"invalid"}"#,
+        ] {
+            let r = inner.handle_cmd(bad, 1);
+            assert_eq!(r["ok"], json!(false), "expected failure for {bad}: {r}");
+        }
+        assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("ml"));
     }
 }

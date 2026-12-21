@@ -836,6 +836,10 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     if acm_mode != "classic" {
         args.push(format!("--acm-mode={acm_mode}"));
     }
+    let busy_ml_mode = crate::config::normalize_busy_ml_mode(&cfg.busy_ml_mode);
+    if busy_ml_mode != "classic" {
+        args.push(format!("--busy-ml-mode={busy_ml_mode}"));
+    }
 
     match cfg.ptt_kind {
         PttKind::Flrig => {
@@ -1438,6 +1442,14 @@ mod tests {
         assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--acm-mode=shadow"));
         cfg.acm_mode = "ml".into();
         assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--acm-mode=ml"));
+
+        // BUSY ML mode flag omitted for default "classic", passed as --busy-ml-mode=<mode> for shadow/ml.
+        cfg.busy_ml_mode = "classic".into();
+        assert!(!build_daemon_args(&cfg, None).iter().any(|s| s.starts_with("--busy-ml-mode")));
+        cfg.busy_ml_mode = "shadow".into();
+        assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--busy-ml-mode=shadow"));
+        cfg.busy_ml_mode = "ml".into();
+        assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--busy-ml-mode=ml"));
     }
 
     #[test]

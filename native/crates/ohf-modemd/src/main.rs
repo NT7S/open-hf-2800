@@ -307,6 +307,9 @@ struct Cli {
     /// ACM policy mode: `classic` (rule-based default), `shadow` (log ML predictions alongside classic), or `ml` (active GBDT).
     #[arg(long, default_value = "classic")]
     acm_mode: String,
+    /// ML channel-busy policy mode: `classic` (fix11 rules default), `shadow` (log ML predictions alongside classic), or `ml` (active GBDT).
+    #[arg(long, default_value = "classic")]
+    busy_ml_mode: String,
 }
 
 fn effective_save_failed_wavs(cli: &Cli) -> bool {
@@ -739,6 +742,21 @@ fn main() -> ExitCode {
         );
     }
 
+    // Validate --busy-ml-mode once for both UDP and soundcard backends (exit 2 on invalid).
+    let parsed_busy_ml_mode = match ohf_rig::BusyMlMode::parse(&cli.busy_ml_mode) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "[ohf-modemd] Invalid --busy-ml-mode {:?}: expected classic, shadow, or ml",
+                cli.busy_ml_mode
+            );
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::from(2);
+        }
+    };
+
     // Build rig backend (UDP or cross-platform cpal soundcard)
     let udp_backend: Option<Arc<UdpAudioBackend>>;
     let soundcard_backend: Option<Arc<SoundcardRigBackend>>;
@@ -798,6 +816,7 @@ fn main() -> ExitCode {
             narrow_slots_hz: narrow_slots,
             manual_freq_hz: manual_freq,
             busy_sensitivity: Some(busy_sens),
+            busy_ml_mode: parsed_busy_ml_mode,
         };
         match SoundcardRigBackend::open(scfg) {
             Ok(b) => {
@@ -974,6 +993,7 @@ fn main() -> ExitCode {
                 fields.insert("ohfd_enabled".into(), json!(cli.ohfd && !cli.no_ohfd));
                 fields.insert("ohfd_center_hz".into(), json!(cli.ohfd_center_hz));
                 fields.insert("acm_mode".into(), json!(parsed_acm_mode.as_str()));
+                fields.insert("busy_ml_mode".into(), json!(parsed_busy_ml_mode.as_str()));
                 fields.insert(
                     "tx_expire_sec".into(),
                     if cli.tx_expire_sec > 0.0 {
@@ -1126,6 +1146,7 @@ fn main() -> ExitCode {
     ecfg.qsy_config.auto_accept_same_band = !cli.no_qsy_auto_same_band;
     ecfg.qsy_config.auto_bands = norm_auto_bands;
     ecfg.acm_mode = parsed_acm_mode;
+    ecfg.busy_ml_mode = parsed_busy_ml_mode.as_str().to_owned();
 
     let engine = match OpenHFLinkEngine::new(ecfg, Arc::clone(&backend), None, logger.clone()) {
         Ok(e) => Arc::new(e),

@@ -2,6 +2,7 @@
 //! Gap-to-Capacity engine (Shannon -> Genie-PHY -> Genie-L2 -> Actual), propagation/space-weather
 //! envelope estimator, passive ZC-UW WAV channel sounder, and on-air QSO scorecard.
 
+pub mod busy_sim;
 pub mod capacity;
 pub mod channel;
 pub mod harness;

@@ -313,6 +313,8 @@ pub struct EngineConfig {
     pub deterministic_seed: Option<u64>,
     /// ACM policy mode (`Classic`, `Shadow`, or `Ml`; defaults to `Classic`).
     pub acm_mode: AcmMode,
+    /// ML channel-busy policy mode (`"classic"`, `"shadow"`, or `"ml"`; defaults to `"classic"`).
+    pub busy_ml_mode: String,
 }
 
 /// Station-ID tracker interval for `profile`: one minute of margin under its legal ID interval.
@@ -349,6 +351,7 @@ impl EngineConfig {
             qsy_config: QsyConfig::default(),
             deterministic_seed: None,
             acm_mode: AcmMode::Classic,
+            busy_ml_mode: "classic".to_owned(),
         }
     }
 }
@@ -820,6 +823,7 @@ struct EngineState {
     init_max_gear: GearId,
     init_control_gear: GearId,
     acm_mode: AcmMode,
+    busy_ml_mode: String,
     acm: AcmController,
     rx_channel_tracker: RxChannelTracker,
     last_ml_decision: Option<MlAcmDecision>,
@@ -2401,6 +2405,11 @@ impl OpenHFLinkEngine {
         let unattended = config.unattended;
         let ignore_busy = config.ignore_busy && !unattended;
         let acm_mode = config.acm_mode;
+        let busy_ml_mode = match config.busy_ml_mode.trim().to_ascii_lowercase().as_str() {
+            "shadow" | "log" | "eval" => "shadow".to_owned(),
+            "ml" | "active" | "on" => "ml".to_owned(),
+            _ => "classic".to_owned(),
+        };
         let acm = AcmController::new(
             config.initial_gear,
             config.min_gear,
@@ -2452,6 +2461,7 @@ impl OpenHFLinkEngine {
             init_max_gear: config.max_gear,
             init_control_gear: config.control_gear,
             acm_mode,
+            busy_ml_mode,
             acm,
             rx_channel_tracker: RxChannelTracker::new(),
             last_ml_decision: None,
@@ -4994,6 +5004,42 @@ impl OpenHFLinkEngine {
         self.core.state.lock().unwrap().acm_mode
     }
 
+    /// Switch ML channel-busy classification policy live (`"classic"`, `"shadow"`, or `"ml"`).
+    pub fn set_busy_ml_mode(&self, mode: &str) -> Result<String, String> {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "classic" | "rule" | "rules" | "off" => "classic",
+            "shadow" | "log" | "eval" => "shadow",
+            "ml" | "active" | "on" => "ml",
+            _ => {
+                return Err(format!(
+                    "invalid BUSY ML mode {mode:?} (expected classic|shadow|ml)"
+                ));
+            }
+        };
+        let changed = {
+            let mut st = self.core.state.lock().unwrap();
+            let prev = st.busy_ml_mode.clone();
+            st.busy_ml_mode = norm.to_owned();
+            prev != norm
+        };
+        let _ = self.core.backend.request_busy_ml_mode(norm);
+        if changed {
+            self.core.trace(&format!(
+                "[BUSY] ML policy mode set to {norm} (model {})",
+                self.core
+                    .backend
+                    .busy_ml_model_version()
+                    .unwrap_or("n/a")
+            ));
+            self.core.emit_status();
+        }
+        Ok(norm.to_owned())
+    }
+
+    pub fn busy_ml_mode(&self) -> String {
+        self.core.state.lock().unwrap().busy_ml_mode.clone()
+    }
+
     pub fn get_status(&self) -> LinkStatus {
         self.core.get_status()
     }
@@ -5517,6 +5563,8 @@ impl EngineCore {
             ml_telemetry_last_error: None,
             acm_mode: Some(st.acm_mode.as_str().to_owned()),
             ml_acm_model_version: Some(ML_ACM_MODEL_VERSION.to_owned()),
+            busy_ml_mode: Some(st.busy_ml_mode.clone()),
+            ml_busy_model_version: self.backend.busy_ml_model_version().map(str::to_owned),
         }
     }
 

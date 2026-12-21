@@ -319,6 +319,9 @@ pub struct ClientConfig {
     /// ACM policy mode: `"classic"` (rule-based default), `"shadow"` (log ML alongside classic), or `"ml"` (active GBDT).
     #[serde(default = "default_acm_mode")]
     pub acm_mode: String,
+    /// Channel-BUSY classifier mode: `"classic"` (deterministic fix11 default), `"shadow"` (log ML alongside classic), or `"ml"` (compiled GBDT with strong-signal guardrails).
+    #[serde(default = "default_busy_ml_mode")]
+    pub busy_ml_mode: String,
 }
 
 impl Default for ClientConfig {
@@ -433,6 +436,7 @@ impl Default for ClientConfig {
             ml_telemetry_include_audio: false,
             ml_telemetry_url: default_ml_telemetry_url(),
             acm_mode: default_acm_mode(),
+            busy_ml_mode: default_busy_ml_mode(),
         }
     }
 }
@@ -491,6 +495,18 @@ pub fn normalize_acm_mode(raw: &str) -> &'static str {
 }
 
 fn default_acm_mode() -> String {
+    "classic".to_owned()
+}
+
+pub fn normalize_busy_ml_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "shadow" | "log" | "eval" => "shadow",
+        "ml" | "active" | "on" => "ml",
+        _ => "classic",
+    }
+}
+
+fn default_busy_ml_mode() -> String {
     "classic".to_owned()
 }
 

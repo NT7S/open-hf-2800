@@ -42,6 +42,7 @@ pub struct StreamingDetectorConfig {
     pub enable_narrow: bool,
     pub enable_busy_detector: bool,
     pub busy_sensitivity: Option<BusySensitivitySettings>,
+    pub busy_ml_mode: crate::ml_busy::BusyMlMode,
 }
 
 impl Default for StreamingDetectorConfig {
@@ -56,6 +57,7 @@ impl Default for StreamingDetectorConfig {
             enable_narrow: true,
             enable_busy_detector: true,
             busy_sensitivity: None,
+            busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
         }
     }
 }
@@ -107,6 +109,7 @@ impl StreamingBurstDetector {
                 bcfg.votes_needed = bs.votes_needed;
                 bcfg.votes_window = bs.votes_window;
             }
+            bcfg.ml_mode = cfg.busy_ml_mode;
             Some(ChannelBusyDetector::new(bcfg))
         } else {
             None
@@ -508,6 +511,7 @@ impl MultiSlotBurstDetector {
                 enable_narrow: true,
                 enable_busy_detector: false,
                 busy_sensitivity: None,
+                busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
             }));
         } else {
             if enable_wide {
@@ -521,6 +525,7 @@ impl MultiSlotBurstDetector {
                     enable_narrow: false,
                     enable_busy_detector: false,
                     busy_sensitivity: None,
+                    busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
                 }));
             }
             let mut narrow_idx = 0usize;
@@ -535,6 +540,7 @@ impl MultiSlotBurstDetector {
                     enable_narrow: true,
                     enable_busy_detector: false,
                     busy_sensitivity: None,
+                    busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
                 });
                 nd.scan_count = narrow_idx % nd.check_narrow_every;
                 narrow_idx += 1;
@@ -554,6 +560,7 @@ impl MultiSlotBurstDetector {
                     enable_narrow: true,
                     enable_busy_detector: false,
                     busy_sensitivity: None,
+                    busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
                 });
                 nd.scan_count = narrow_idx % nd.check_narrow_every;
                 detectors.push(nd);

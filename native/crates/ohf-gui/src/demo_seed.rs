@@ -192,6 +192,8 @@ pub fn seed_demo_state(st: &mut AppState) {
         ml_telemetry_last_error: None,
         acm_mode: Some("classic".into()),
         ml_acm_model_version: Some("gbdt-v1".into()),
+        busy_ml_mode: Some("classic".into()),
+        ml_busy_model_version: Some("busy-gbdt-v1".into()),
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

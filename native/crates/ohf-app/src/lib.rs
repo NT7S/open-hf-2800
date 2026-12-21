@@ -206,6 +206,8 @@ mod tests {
         ml_telemetry_last_error: None,
         acm_mode: None,
         ml_acm_model_version: None,
+        busy_ml_mode: None,
+        ml_busy_model_version: None,
         }
     }
 
@@ -603,6 +605,8 @@ winlink_enabled = true
         ml_telemetry_last_error: None,
         acm_mode: None,
         ml_acm_model_version: None,
+        busy_ml_mode: None,
+        ml_busy_model_version: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -1033,6 +1037,8 @@ winlink_enabled = true
         ml_telemetry_last_error: None,
         acm_mode: None,
         ml_acm_model_version: None,
+        busy_ml_mode: None,
+        ml_busy_model_version: None,
         };
         st.link_status = Some(ls);
 
@@ -1682,6 +1688,8 @@ winlink_enabled = true
         ml_telemetry_last_error: None,
         acm_mode: None,
         ml_acm_model_version: None,
+        busy_ml_mode: None,
+        ml_busy_model_version: None,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
