@@ -476,6 +476,7 @@ class OpenHFLinkEngine:
         self._last_data_ack_seq: int | None = None
         self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
+        self._conn_ack_received: bool = False
         # Random start: a restarted station must not reuse its old CONNECT seq and look like a duplicate (#2)
         self._next_seq: int = random.randint(1, 0xFFFF)
         self._beacon_seq: int = 0
@@ -676,6 +677,7 @@ class OpenHFLinkEngine:
         self.peer_capabilities = []
         self.peer_supports_zstd = False
         self.peer_wide_n1_bridge = False
+        self._conn_ack_received = False
         self._last_connect_seq = None
         self._last_sent_sack = None
         self._outbound_report_mono = None
@@ -4820,17 +4822,37 @@ class OpenHFLinkEngine:
             if not addressed_to_us:
                 return
             with self._lock:
-                if (
+                initial_connect = (
                     self.state == "CONNECTING"
                     and self.peer_addr is not None
                     and frame.src == self.peer_addr
                     and self._in_flight is not None
-                    and (frame.meta.get("ack_seq") == self._in_flight.seq or (self.session_id != 0 and frame.session_id == self.session_id))
-                ):
-                    if frame.session_id != 0:
-                        self.session_id = frame.session_id  # differs from ours if the peer was calling us too
-                    self._in_flight = None
-                    self.state = "CONNECTED"
+                    and (
+                        frame.meta.get("ack_seq") == self._in_flight.seq
+                        or (self.session_id != 0 and frame.session_id == self.session_id)
+                    )
+                )
+                # Issue #110: if we already promoted CONNECTING -> CONNECTED implicitly on a
+                # matching peer DATA / DATA_BURST before a delayed or retransmitted CONN_ACK
+                # arrived, still hydrate peer capabilities/zstd/bridge/narrow/ACM once without
+                # re-emitting CONNECTED.
+                late_conn_ack = (
+                    not initial_connect
+                    and self.state == "CONNECTED"
+                    and not self._conn_ack_received
+                    and self.connect_originator == "local"
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and self.session_id != 0
+                    and frame.session_id == self.session_id
+                )
+                if initial_connect or late_conn_ack:
+                    self._conn_ack_received = True
+                    if initial_connect:
+                        if frame.session_id != 0:
+                            self.session_id = frame.session_id  # differs from ours if the peer was calling us too
+                        self._in_flight = None
+                        self.state = "CONNECTED"
                     if frame.is_narrow and not self.narrow_only:
                         # Responder requires 500 Hz narrow (e.g. --narrow-only or §97.221(c)(2) gateway): lock this session narrow
                         self._session_forced_narrow = True
@@ -4853,7 +4875,10 @@ class OpenHFLinkEngine:
                     rec = frame.meta.get("rec_gear")
                     if rec:
                         self.acm.update_from_feedback(peer_recommended_gear=rec, acked=True, rv_used=0)
-                    self._emit_state()
+                    if initial_connect:
+                        self._emit_state()
+                    else:
+                        self._emit_status()
             return
 
         if frame.ftype == FrameType.DISCONNECT:

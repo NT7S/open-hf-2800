@@ -860,6 +860,7 @@ struct EngineState {
     last_data_ack_seq: Option<u16>,
     accept_inbound_connects: bool,
     peer_supports_zstd: bool,
+    conn_ack_received: bool,
 
     rng: FastRng,
     next_seq: u16,
@@ -1154,6 +1155,7 @@ impl EngineState {
         self.peer_capabilities.clear();
         self.peer_wide_n1_bridge = false;
         self.peer_supports_zstd = false;
+        self.conn_ack_received = false;
         self.last_connect_seq = None;
         self.last_sent_sack = None;
         self.outbound_report_at = None;
@@ -2495,6 +2497,7 @@ impl OpenHFLinkEngine {
             last_data_ack_seq: None,
             accept_inbound_connects: true,
             peer_supports_zstd: false,
+            conn_ack_received: false,
 
             rng,
             next_seq,
@@ -10668,21 +10671,35 @@ impl EngineCore {
 
     fn handle_conn_ack(&self, frame: &L2Frame) {
         let mut emit_s = false;
+        let mut emit_status_only = false;
         {
             let mut st = self.state.lock().unwrap();
             let ack_seq = frame.meta_get("ack_seq").and_then(cbor_as_i64);
-            let matched = st.link_state == LinkState::Connecting
+            let initial_connect = st.link_state == LinkState::Connecting
                 && st.peer_addr.as_ref() == Some(&frame.src)
                 && st.in_flight.as_ref().is_some_and(|inf| {
                     ack_seq == Some(inf.seq as i64)
                         || (st.session_id != 0 && frame.session_id == st.session_id)
                 });
-            if matched {
-                if frame.session_id != 0 {
-                    st.session_id = frame.session_id;
+            // Issue #110: if we already promoted CONNECTING -> CONNECTED implicitly on a matching
+            // peer DATA / DATA_BURST before a delayed or retransmitted CONN_ACK arrived, still
+            // hydrate peer capabilities/zstd/bridge/narrow/ACM once without re-emitting CONNECTED.
+            let late_conn_ack = !initial_connect
+                && st.link_state == LinkState::Connected
+                && !st.conn_ack_received
+                && st.connect_originator == "local"
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && st.session_id != 0
+                && frame.session_id == st.session_id;
+            if initial_connect || late_conn_ack {
+                st.conn_ack_received = true;
+                if initial_connect {
+                    if frame.session_id != 0 {
+                        st.session_id = frame.session_id;
+                    }
+                    st.in_flight = None;
+                    st.link_state = LinkState::Connected;
                 }
-                st.in_flight = None;
-                st.link_state = LinkState::Connected;
                 if frame.is_narrow() && !st.narrow_only {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
@@ -10723,11 +10740,17 @@ impl EngineCore {
                     Some(frame.seq),
                     self.backend.cached_dial_freq_hz(),
                 );
-                emit_s = true;
+                if initial_connect {
+                    emit_s = true;
+                } else {
+                    emit_status_only = true;
+                }
             }
         }
         if emit_s {
             self.emit_state();
+        } else if emit_status_only {
+            self.emit_status();
         }
     }
 
@@ -14921,6 +14944,63 @@ mod tests {
                 "data:5:[WL2K-5.0-B2FWIHJM$]\r".to_owned(),
             ],
             "CONNECTED state event must fire strictly before B2F stream data"
+        );
+
+        // 2b. A late matching-session CONN_ACK arriving after implicit promotion must hydrate
+        //     peer capabilities, zstd, wide-N1 bridge, and ACM feedback without re-emitting CONNECTED.
+        events.lock().unwrap().clear();
+        let mut late_ack = L2Frame::new(FrameType::ConnAck, rms.clone(), me.clone());
+        late_ack.session_id = sid;
+        late_ack.seq = 16363;
+        late_ack.flags = FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP;
+        late_ack.meta = vec![
+            (
+                CborValue::Text("comp".to_owned()),
+                CborValue::Array(vec![
+                    CborValue::Text("zstd".to_owned()),
+                    CborValue::Text("zlib".to_owned()),
+                ]),
+            ),
+            (
+                CborValue::Text("caps".to_owned()),
+                CborValue::Array(vec![CborValue::Text("winlink".to_owned())]),
+            ),
+            (CborValue::Text("snr".to_owned()), CborValue::Integer(19.into())),
+            (
+                CborValue::Text("rec_gear".to_owned()),
+                CborValue::Text("G5".to_owned()),
+            ),
+        ];
+        eng.core.handle_conn_ack(&late_ack);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.conn_ack_received);
+            assert!(st.peer_supports_zstd, "late CONN_ACK must hydrate peer_supports_zstd");
+            assert!(st.peer_wide_n1_bridge, "late CONN_ACK must hydrate peer_wide_n1_bridge");
+            assert!(
+                st.peer_capabilities.iter().any(|c| c == "winlink")
+                    && st.peer_capabilities.iter().any(|c| c == "stream_abort"),
+                "late CONN_ACK must hydrate peer_capabilities: {:?}",
+                st.peer_capabilities
+            );
+            assert_eq!(
+                st.acm.current_gear().gear_id,
+                GearId::G4,
+                "late CONN_ACK must apply peer rec_gear"
+            );
+        }
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "late CONN_ACK must NOT re-emit a duplicate CONNECTED state event"
+        );
+        // A duplicate second CONN_ACK must be ignored (must not overwrite hydrated caps).
+        let mut dup_ack = L2Frame::new(FrameType::ConnAck, rms.clone(), me.clone());
+        dup_ack.session_id = sid;
+        dup_ack.seq = 16364;
+        eng.core.handle_conn_ack(&dup_ack);
+        assert!(
+            eng.core.state.lock().unwrap().peer_supports_zstd,
+            "duplicate CONN_ACK after hydration must be ignored"
         );
 
         // 3. Same implicit promotion for DATA_BURST (including narrow mode promotion).

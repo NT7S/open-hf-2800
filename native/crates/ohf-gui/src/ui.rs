@@ -3152,8 +3152,21 @@ impl OhfGuiApp {
         });
 
         if restart_modem && is_managed_local {
-            let c = Arc::clone(&self.ctrl);
-            std::thread::spawn(move || c.start_or_connect());
+            let blocked_by_tx = {
+                let mut st = self.ctrl.state.lock().unwrap();
+                if st.is_tx_active() {
+                    st.set_last_notice(
+                        "Cannot restart modem while transmitting or calibrating TX.",
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if !blocked_by_tx {
+                let c = Arc::clone(&self.ctrl);
+                std::thread::spawn(move || c.start_or_connect());
+            }
         }
     }
 

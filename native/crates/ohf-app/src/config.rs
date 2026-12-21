@@ -1233,6 +1233,58 @@ impl ClientConfig {
         Self::load_from_location(profile, None)
     }
 
+    /// Convert a path inside `portable_dir` to a portable-relative path for saving in `client.toml`
+    /// so copying a configured folder to stand up a second transceiver never carries stale absolute
+    /// paths back to the original directory (Issue #111). External paths outside `portable_dir`
+    /// remain absolute.
+    fn portable_relativize_path(raw: &str, dir: &std::path::Path) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let p = std::path::Path::new(trimmed);
+        if !p.is_absolute() {
+            return trimmed.to_owned();
+        }
+        if let Ok(rel) = p.strip_prefix(dir) {
+            if !rel.as_os_str().is_empty() {
+                return rel.to_string_lossy().into_owned();
+            }
+        }
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if let Ok(rel) = p.strip_prefix(&canon_dir) {
+                if !rel.as_os_str().is_empty() {
+                    return rel.to_string_lossy().into_owned();
+                }
+            }
+            if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if let Ok(rel_parent) = canon_parent.strip_prefix(&canon_dir) {
+                        let rel = if rel_parent.as_os_str().is_empty() {
+                            PathBuf::from(fname)
+                        } else {
+                            rel_parent.join(fname)
+                        };
+                        return rel.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        trimmed.to_owned()
+    }
+
+    /// Resolve a folder-relative path stored in a portable `client.toml` against `portable_dir`.
+    /// Explicit absolute paths are returned unchanged.
+    fn portable_resolve_path(raw: &str, dir: &std::path::Path) -> String {
+        let trimmed = raw.trim();
+        let p = std::path::Path::new(trimmed);
+        if p.is_absolute() {
+            trimmed.to_owned()
+        } else {
+            dir.join(p).to_string_lossy().into_owned()
+        }
+    }
+
     pub fn load_from_location(
         profile: Option<&str>,
         portable_dir: Option<&std::path::Path>,
@@ -1245,6 +1297,8 @@ impl ClientConfig {
                         // In portable mode, an empty or partial `client.toml` (e.g. only setting
                         // `winlink_ctrl_port`) must inherit folder-local defaults for omitted path
                         // fields rather than falling back to global %LOCALAPPDATA% / ~/.local/share.
+                        // Relative paths saved in `client.toml` are resolved against `dir` so a
+                        // copied portable folder automatically targets its own subdirectories.
                         let pdef = Self::default_for_portable_dir(dir);
                         let raw_tbl = toml::from_str::<toml::Value>(&raw)
                             .ok()
@@ -1258,18 +1312,29 @@ impl ClientConfig {
                         };
                         if !has_non_empty_key("rx_dir") {
                             cfg.rx_dir = pdef.rx_dir;
+                        } else {
+                            cfg.rx_dir = Self::portable_resolve_path(&cfg.rx_dir, dir);
                         }
                         if !has_non_empty_key("log_dir") {
                             cfg.log_dir = pdef.log_dir;
+                        } else {
+                            cfg.log_dir = Self::portable_resolve_path(&cfg.log_dir, dir);
                         }
                         if !has_non_empty_key("adif_log_path") {
                             cfg.adif_log_path = pdef.adif_log_path;
+                        } else {
+                            cfg.adif_log_path = Self::portable_resolve_path(&cfg.adif_log_path, dir);
                         }
                         if !has_non_empty_key("qsl_templates_dir") {
                             cfg.qsl_templates_dir = pdef.qsl_templates_dir;
+                        } else {
+                            cfg.qsl_templates_dir =
+                                Self::portable_resolve_path(&cfg.qsl_templates_dir, dir);
                         }
                         if !has_non_empty_key("qsl_sent_dir") {
                             cfg.qsl_sent_dir = pdef.qsl_sent_dir;
+                        } else {
+                            cfg.qsl_sent_dir = Self::portable_resolve_path(&cfg.qsl_sent_dir, dir);
                         }
                     }
                     for note in cfg.sanitize_tnc_ports() {
@@ -1303,8 +1368,21 @@ impl ClientConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = toml::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let body = if let Some(dir) = portable_dir {
+            let mut portable_cfg = self.clone();
+            portable_cfg.rx_dir = Self::portable_relativize_path(&portable_cfg.rx_dir, dir);
+            portable_cfg.log_dir = Self::portable_relativize_path(&portable_cfg.log_dir, dir);
+            portable_cfg.adif_log_path =
+                Self::portable_relativize_path(&portable_cfg.adif_log_path, dir);
+            portable_cfg.qsl_templates_dir =
+                Self::portable_relativize_path(&portable_cfg.qsl_templates_dir, dir);
+            portable_cfg.qsl_sent_dir =
+                Self::portable_relativize_path(&portable_cfg.qsl_sent_dir, dir);
+            toml::to_string_pretty(&portable_cfg)
+        } else {
+            toml::to_string_pretty(self)
+        }
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&path, body)?;
         Ok(path)
     }
@@ -1840,6 +1918,31 @@ mod tests {
         assert_eq!(cfg_partial.rx_dir, "/custom/rx", "explicit path in partial TOML must be preserved");
         assert_eq!(cfg_partial.log_dir, dir_partial.join("ohf_logs").to_string_lossy());
         assert_eq!(cfg_partial.qsl_sent_dir, dir_partial.join("qsl_sent").to_string_lossy());
+
+        // Copying a saved portable folder's client.toml into a brand-new folder must re-root
+        // all folder-local paths under the destination folder (never pointing back to dir_a).
+        let raw_a = fs::read_to_string(dir_a.join("client.toml")).unwrap();
+        assert!(raw_a.contains("rx_dir = \"inbox\""), "{raw_a}");
+        assert!(raw_a.contains("log_dir = \"ohf_logs\""), "{raw_a}");
+        assert!(raw_a.contains("adif_log_path = \"ohf_qso_log.adi\""), "{raw_a}");
+        assert!(raw_a.contains("qsl_templates_dir = \"qsl_templates\""), "{raw_a}");
+        assert!(raw_a.contains("qsl_sent_dir = \"qsl_sent\""), "{raw_a}");
+
+        let dir_copy = root.join("trx_10m_copy");
+        fs::create_dir_all(&dir_copy).unwrap();
+        fs::copy(dir_a.join("client.toml"), dir_copy.join("client.toml")).unwrap();
+        let re_copy = ClientConfig::load_from_location(None, Some(&dir_copy));
+        assert_eq!(re_copy.rx_dir, dir_copy.join("inbox").to_string_lossy());
+        assert_eq!(re_copy.log_dir, dir_copy.join("ohf_logs").to_string_lossy());
+        assert_eq!(
+            re_copy.adif_log_path,
+            dir_copy.join("ohf_qso_log.adi").to_string_lossy()
+        );
+        assert_eq!(
+            re_copy.qsl_templates_dir,
+            dir_copy.join("qsl_templates").to_string_lossy()
+        );
+        assert_eq!(re_copy.qsl_sent_dir, dir_copy.join("qsl_sent").to_string_lossy());
 
         // Punctuation-only profile normalizes to None so config & single-instance agree.
         assert_eq!(normalize_profile_opt(Some("!!!")), None);

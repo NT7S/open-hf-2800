@@ -411,6 +411,42 @@ def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -
         "data:5:[WL2K-5.0-B2FWIHJM$]\r",
     ], events
 
+    # Late matching-session CONN_ACK after implicit promotion hydrates caps/zstd/bridge/ACM
+    # without re-emitting a duplicate CONNECTED state event.
+    from open_hf_l2.link_engine import FLAG_STREAM_ABORT_CAP, FLAG_WIDE_N1_BRIDGE
+
+    events.clear()
+    late_ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=rms,
+        dst=me,
+        seq=16363,
+        session_id=0x2345,
+        flags=FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP,
+        meta={"comp": ["zstd", "zlib"], "caps": ["winlink"], "snr": 19, "rec_gear": "G5"},
+    )
+    tx_ack = phy.encode_harq_burst(pack_l2_frame(late_ack), gear_id="G1", callsign="HB9AK-1", seq_num=16363, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_ack.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng._conn_ack_received is True
+    assert eng.peer_supports_zstd is True
+    assert eng.peer_wide_n1_bridge is True
+    assert "winlink" in eng.peer_capabilities and "stream_abort" in eng.peer_capabilities
+    assert eng.acm.current_gear.gear_id == "G4", eng.acm.current_gear.gear_id
+    assert events == [], f"late CONN_ACK must not re-emit CONNECTED: {events}"
+
+    # Duplicate second CONN_ACK after hydration must be ignored.
+    dup_ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=rms,
+        dst=me,
+        seq=16364,
+        session_id=0x2345,
+        meta={"comp": ["zlib"]},
+    )
+    tx_dup = phy.encode_harq_burst(pack_l2_frame(dup_ack), gear_id="G1", callsign="HB9AK-1", seq_num=16364, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_dup.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng.peer_supports_zstd is True
+
     # Same implicit promotion for DATA_BURST (including narrow-mode promotion)
     from open_hf_l2.frames import SubFrame
 
