@@ -720,6 +720,7 @@ pub struct AppState {
     pub solar_indices: crate::advisor::SolarIndices,
     pub solar_fetching: bool,
     pub solar_last_error: Option<String>,
+    solar_gen: u64,
     pub band_advisor_report: Option<crate::advisor::BandAdvisorReport>,
     pub band_advisor_error: Option<String>,
     last_applied_tx_gain_band: Option<String>,
@@ -826,6 +827,7 @@ impl AppState {
             solar_indices: crate::advisor::SolarIndices::default(),
             solar_fetching: false,
             solar_last_error: None,
+            solar_gen: 0,
             band_advisor_report: None,
             band_advisor_error: None,
             last_applied_tx_gain_band: None,
@@ -4998,6 +5000,7 @@ impl AppController {
         };
         {
             let mut st = self.state.lock().unwrap();
+            st.solar_gen = st.solar_gen.wrapping_add(1);
             st.solar_indices = idx.clone();
             st.solar_last_error = None;
         }
@@ -5006,21 +5009,28 @@ impl AppController {
     }
 
     /// Fetch live SFI & Kp from NOAA SWPC off the UI thread (graceful offline fallback on error).
+    /// Guarded by monotonic `solar_gen` so an in-flight fetch never overwrites a newer manual override.
     pub fn refresh_solar_indices(&self) {
-        {
+        let my_gen = {
             let mut st = self.state.lock().unwrap();
             if st.solar_fetching {
                 return;
             }
             st.solar_fetching = true;
             st.solar_last_error = None;
-        }
+            st.solar_gen = st.solar_gen.wrapping_add(1);
+            st.solar_gen
+        };
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
         thread::spawn(move || {
             let res = crate::advisor::fetch_noaa_solar_indices();
             if let Ok(mut st) = st_c.lock() {
                 st.solar_fetching = false;
+                if st.solar_gen != my_gen {
+                    // Operator manually overrode solar indices while fetch was in flight.
+                    return;
+                }
                 match res {
                     Ok(idx) => {
                         let msg = format!(

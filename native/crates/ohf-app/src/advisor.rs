@@ -209,14 +209,58 @@ pub fn parse_noaa_f107_json(raw: &[u8]) -> Result<f32, String> {
         .ok_or_else(|| "no valid F10.7 flux entry found".to_owned())
 }
 
-/// Parse latest `(kp, a_index)` from NOAA SWPC `noaa-planetary-k-index.json`
-/// (2D array where row 0 is header `["time_tag","Kp","a_running","station_count"]`).
+/// Parse latest `(kp, a_index)` from NOAA SWPC `noaa-planetary-k-index.json`.
+///
+/// Supports both the current SCN 26-21 array-of-objects schema
+/// (`[{"time_tag":"...","Kp":2.33,"a_running":9,"station_count":6}, ...]`)
+/// and the legacy 2D-array schema (`[["time_tag","Kp","a_running","station_count"], ...]`).
 pub fn parse_noaa_kp_json(raw: &[u8]) -> Result<(f32, u16), String> {
     let val: serde_json::Value =
         serde_json::from_slice(raw).map_err(|e| format!("invalid Kp JSON: {e}"))?;
     let arr = val
         .as_array()
         .ok_or_else(|| "expected JSON array for Kp index".to_owned())?;
+
+    let parse_num = |v: &serde_json::Value| -> Option<f64> {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    };
+
+    // 1. Current SCN 26-21 object-array format (pick maximum time_tag).
+    let mut best_obj: Option<(&str, f32, u16)> = None;
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let kp_val = obj
+            .get("Kp")
+            .or_else(|| obj.get("kp"))
+            .and_then(parse_num);
+        let Some(kp) = kp_val else {
+            continue;
+        };
+        if !kp.is_finite() || !(0.0..=9.0).contains(&kp) {
+            continue;
+        }
+        let a = obj
+            .get("a_running")
+            .or_else(|| obj.get("a_index"))
+            .and_then(parse_num)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round().clamp(0.0, 400.0) as u16)
+            .unwrap_or_else(|| kp_to_approx_a(kp as f32));
+        let tag = obj.get("time_tag").and_then(|v| v.as_str()).unwrap_or("");
+        match best_obj {
+            None => best_obj = Some((tag, kp as f32, a)),
+            Some((prev_tag, _, _)) if tag >= prev_tag => best_obj = Some((tag, kp as f32, a)),
+            _ => {}
+        }
+    }
+    if let Some((_, kp, a)) = best_obj {
+        return Ok((kp, a));
+    }
+
+    // 2. Legacy 2D-array fallback.
     for row in arr.iter().rev() {
         let Some(cols) = row.as_array() else {
             continue;
@@ -224,12 +268,8 @@ pub fn parse_noaa_kp_json(raw: &[u8]) -> Result<(f32, u16), String> {
         if cols.len() < 3 {
             continue;
         }
-        let kp_val = cols[1]
-            .as_f64()
-            .or_else(|| cols[1].as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-        let a_val = cols[2]
-            .as_f64()
-            .or_else(|| cols[2].as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+        let kp_val = parse_num(&cols[1]);
+        let a_val = parse_num(&cols[2]);
         if let Some(kp) = kp_val {
             if kp.is_finite() && (0.0..=9.0).contains(&kp) {
                 let a = a_val
@@ -254,9 +294,11 @@ pub fn kp_to_approx_a(kp: f32) -> u16 {
 }
 
 /// Fetch live SFI & Kp from NOAA SWPC using the existing `curl` transport (off the UI thread).
+/// Uses a bounded 15-second network timeout so stalled connections never wedge the UI.
 pub fn fetch_noaa_solar_indices() -> Result<SolarIndices, String> {
-    let f107_raw = crate::updater::curl_get_bytes_plain(NOAA_F107_URL, 256 * 1024)?;
-    let kp_raw = crate::updater::curl_get_bytes_plain(NOAA_KP_URL, 256 * 1024)?;
+    const NOAA_TIMEOUT_SEC: u32 = 15;
+    let f107_raw = crate::updater::curl_get_bytes_plain(NOAA_F107_URL, NOAA_TIMEOUT_SEC)?;
+    let kp_raw = crate::updater::curl_get_bytes_plain(NOAA_KP_URL, NOAA_TIMEOUT_SEC)?;
     let sfi = parse_noaa_f107_json(&f107_raw)?;
     let (kp, a_index) = parse_noaa_kp_json(&kp_raw)?;
     Ok(SolarIndices {
@@ -363,6 +405,26 @@ pub fn slerp_latlon(tx: (f64, f64), rx: (f64, f64), frac: f64) -> (f64, f64) {
             a[0] * (1.0 - f) + b[0] * f,
             a[1] * (1.0 - f) + b[1] * f,
             a[2] * (1.0 - f) + b[2] * f,
+        ]
+    } else if (PI - omega).abs() < 1e-5 {
+        // Antipodal / near-antipodal fallback: rotate in a great circle perpendicular to `a`.
+        let ref_axis = if a[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let ux = a[1] * ref_axis[2] - a[2] * ref_axis[1];
+        let uy = a[2] * ref_axis[0] - a[0] * ref_axis[2];
+        let uz = a[0] * ref_axis[1] - a[1] * ref_axis[0];
+        let un = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-12);
+        let u = [ux / un, uy / un, uz / un];
+        let ang = f * PI;
+        let ca = ang.cos();
+        let sa = ang.sin();
+        [
+            ca * a[0] + sa * u[0],
+            ca * a[1] + sa * u[1],
+            ca * a[2] + sa * u[2],
         ]
     } else {
         let s = omega.sin();
@@ -625,30 +687,62 @@ pub struct SpotObservation {
     pub is_ohfd: bool,
 }
 
+/// Bandwidth offset converting 400 Hz narrow-gear in-band SNR (`G0`/`N1`/`N2`/`N3`) to 2500 Hz
+/// reference bandwidth (`10*log10(2500/400) ≈ 7.8 dB`, matching `ohf-l2` and `pskreporter.rs`).
+pub const NARROW_SNR_OFFSET_DB: f32 = 7.8;
+
+fn is_narrow_gear_name(gear: &str) -> bool {
+    matches!(
+        gear.trim().to_ascii_uppercase().as_str(),
+        "G0" | "N1" | "N2" | "N3"
+    )
+}
+
 /// Collect recent (`<= 45 min`) live spot observations from `AppState.heard` and `ohfd_rx_log`.
+///
+/// Normalizes narrow-gear (`G0`/`N1`/`N2`/`N3`) in-band SNR to 2500 Hz reference bandwidth,
+/// drops non-finite SNRs and timestamps >5 min in the future, and deduplicates by `(band, callsign)`
+/// keeping the freshest valid observation per station per band.
 pub fn collect_live_spots(
     heard: &BTreeMap<String, HeardEntry>,
     ohfd_log: &VecDeque<OhfdRxRecord>,
     now: DateTime<Utc>,
 ) -> Vec<SpotObservation> {
-    let mut out = Vec::new();
+    let mut dedup: BTreeMap<(String, String), SpotObservation> = BTreeMap::new();
+    let mut insert_spot = |obs: SpotObservation| {
+        let key = (obs.band.clone(), obs.callsign.clone());
+        match dedup.get(&key) {
+            Some(prev) if prev.age_min <= obs.age_min => {}
+            _ => {
+                dedup.insert(key, obs);
+            }
+        }
+    };
+
     for entry in heard.values() {
         let Some(hz) = entry.rf_freq_hz else {
             continue;
         };
         let band = freq_to_band(hz);
-        if band.is_empty() {
+        if band.is_empty() || !entry.snr_db.is_finite() {
             continue;
         }
-        let age_min = ((now - entry.last_seen).num_seconds().max(0) as f32) / 60.0;
-        if age_min > 45.0 {
+        let delta_sec = (now - entry.last_seen).num_seconds();
+        if !(-300..=2700).contains(&delta_sec) {
             continue;
         }
-        out.push(SpotObservation {
+        let age_min = (delta_sec.max(0) as f32) / 60.0;
+        let snr_2500_db = if is_narrow_gear_name(&entry.gear) {
+            entry.snr_db - NARROW_SNR_OFFSET_DB
+        } else {
+            entry.snr_db
+        }
+        .clamp(-30.0, 35.0);
+        insert_spot(SpotObservation {
             band: band.to_owned(),
             callsign: entry.callsign.trim().to_ascii_uppercase(),
             grid: normalize_grid(&entry.grid),
-            snr_2500_db: entry.snr_db,
+            snr_2500_db,
             age_min,
             is_ohfd: false,
         });
@@ -658,26 +752,27 @@ pub fn collect_live_spots(
             continue;
         };
         let band = freq_to_band(hz);
-        if band.is_empty() {
+        if band.is_empty() || !rec.snr_2500_db.is_finite() {
             continue;
         }
         let Ok(ts) = DateTime::parse_from_rfc3339(&rec.ts_utc) else {
             continue;
         };
-        let age_min = ((now - ts.with_timezone(&Utc)).num_seconds().max(0) as f32) / 60.0;
-        if age_min > 45.0 {
+        let delta_sec = (now - ts.with_timezone(&Utc)).num_seconds();
+        if !(-300..=2700).contains(&delta_sec) {
             continue;
         }
-        out.push(SpotObservation {
+        let age_min = (delta_sec.max(0) as f32) / 60.0;
+        insert_spot(SpotObservation {
             band: band.to_owned(),
             callsign: rec.full_callsign.trim().to_ascii_uppercase(),
             grid: rec.grid.as_deref().and_then(normalize_grid),
-            snr_2500_db: rec.snr_2500_db,
+            snr_2500_db: rec.snr_2500_db.clamp(-30.0, 35.0),
             age_min,
             is_ohfd: true,
         });
     }
-    out
+    dedup.into_values().collect()
 }
 
 /// Resolved target description for an advisor query.
@@ -982,6 +1077,10 @@ pub fn advise_bands(
             .map(|g| &g[..4]);
 
         for sp in live_spots.iter().filter(|s| s.band.eq_ignore_ascii_case(&bdef.band)) {
+            if !sp.snr_2500_db.is_finite() || !sp.age_min.is_finite() || sp.age_min < 0.0 {
+                continue;
+            }
+            let obs_snr_c = sp.snr_2500_db.clamp(-30.0, 35.0);
             band_cnt += 1;
             let recency = (-sp.age_min / 20.0).exp().clamp(0.05, 1.0);
             let is_call_match = target
@@ -998,7 +1097,7 @@ pub fn advise_bands(
                 let w = 0.85 * recency;
                 let age_u = sp.age_min.round() as u32;
                 if target_best.is_none_or(|(bw, _, _)| w > bw) {
-                    target_best = Some((w, sp.snr_2500_db, age_u));
+                    target_best = Some((w, obs_snr_c, age_u));
                 }
                 continue;
             }
@@ -1009,7 +1108,7 @@ pub fn advise_bands(
                 let dist_ratio = (d_sp.max(50.0)) / target.distance_km.max(50.0);
                 if brg_ok && (0.45..=2.0).contains(&dist_ratio) {
                     corridor_w_sum += recency;
-                    corridor_snr_sum += recency * sp.snr_2500_db;
+                    corridor_snr_sum += recency * obs_snr_c;
                     corridor_cnt += 1;
                 }
             }
@@ -1039,7 +1138,12 @@ pub fn advise_bands(
 
         let (rec_mode_gear, rec_calling_mode) =
             recommend_mode_and_gear(expected_snr_db, open_prob, wide_allowed, narrow_locked);
-        let chosen = match rec_calling_mode {
+        let effective_calling_mode = if narrow_locked {
+            CallingMode::Narrow
+        } else {
+            rec_calling_mode
+        };
+        let chosen = match effective_calling_mode {
             CallingMode::Wide => wide_preset.or(narrow_preset).unwrap(),
             CallingMode::Narrow => narrow_preset.or(wide_preset).unwrap(),
         };
@@ -1049,7 +1153,7 @@ pub fn advise_bands(
             BandEvidence::BandActive { .. } => 0.8,
             BandEvidence::PhysicsMl => 0.0,
         };
-        let wide_bonus = if chosen.mode == CallingMode::Wide && expected_snr_db >= 2.0 {
+        let wide_bonus = if effective_calling_mode == CallingMode::Wide && expected_snr_db >= 2.0 {
             1.5
         } else {
             0.0
@@ -1062,7 +1166,7 @@ pub fn advise_bands(
             band_mhz: (chosen.dial_hz as f64) / 1e6,
             dial_hz: chosen.dial_hz as f64,
             preset_label: chosen.label.clone(),
-            calling_mode: chosen.mode,
+            calling_mode: effective_calling_mode,
             open_prob,
             expected_snr_db,
             rec_mode_gear,
@@ -1144,17 +1248,155 @@ mod tests {
         ]"#;
         assert!((parse_noaa_f107_json(f107).unwrap() - 171.2).abs() < 1e-3);
 
-        let kp = br#"[
+        let kp_legacy = br#"[
             ["time_tag","Kp","a_running","station_count"],
             ["2026-12-20 18:00:00.000","2.33","9","8"],
             ["2026-12-20 21:00:00.000","3.67","22","8"]
         ]"#;
-        let (k, a) = parse_noaa_kp_json(kp).unwrap();
+        let (k, a) = parse_noaa_kp_json(kp_legacy).unwrap();
         assert!((k - 3.67).abs() < 1e-2);
         assert_eq!(a, 22);
 
+        // Current SCN 26-21 NOAA SWPC object-array schema (out-of-order time_tag check)
+        let kp_obj = br#"[
+            {"time_tag":"2026-12-20T21:00:00","Kp":4.33,"a_running":32,"station_count":8},
+            {"time_tag":"2026-12-20T18:00:00","Kp":2.00,"a_running":7,"station_count":8}
+        ]"#;
+        let (k2, a2) = parse_noaa_kp_json(kp_obj).unwrap();
+        assert!((k2 - 4.33).abs() < 1e-2);
+        assert_eq!(a2, 32);
+
         assert!(parse_noaa_f107_json(b"{}").is_err());
         assert!(parse_noaa_kp_json(b"[]").is_err());
+    }
+
+    #[test]
+    fn slerp_latlon_handles_antipodal_paths_without_cancellation() {
+        // Exact antipodal 4-char Maidenhead pair: CN85 (45.5, -123.0) <-> LE84 (-45.5, +57.0).
+        let tx = maidenhead_to_latlon("CN85").unwrap();
+        let rx = maidenhead_to_latlon("LE84").unwrap();
+        for frac in [0.25, 0.5, 0.75] {
+            let pt = slerp_latlon(tx, rx, frac);
+            assert!(pt.0.is_finite() && pt.1.is_finite());
+            let (d_tx, _) = great_circle_path(tx, pt);
+            let (d_rx, _) = great_circle_path(rx, pt);
+            let exp_tx = frac * 20_015.0;
+            let exp_rx = (1.0 - frac) * 20_015.0;
+            assert!((d_tx - exp_tx).abs() < 50.0, "frac={frac} d_tx={d_tx}");
+            assert!((d_rx - exp_rx).abs() < 50.0, "frac={frac} d_rx={d_rx}");
+        }
+    }
+
+    #[test]
+    fn collect_live_spots_normalizes_narrow_snr_dedups_and_rejects_nan_and_future() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 20, 0, 0).unwrap();
+        let mut heard = BTreeMap::new();
+        heard.insert(
+            "W7NAR".into(),
+            HeardEntry {
+                callsign: "W7NAR".into(),
+                last_seen: now - chrono::Duration::minutes(3),
+                snr_db: 0.0, // 0 dB in 400 Hz -> -7.8 dB in 2500 Hz
+                evm_db: -5.0,
+                carrier_hz: 1500.0,
+                rf_freq_hz: Some(10_130_000.0),
+                gear: "G0".into(),
+                grid: "EM12".into(),
+                caps: vec![],
+                last_kind: "BEACON".into(),
+                rx_count: 1,
+            },
+        );
+        heard.insert(
+            "W7BAD".into(),
+            HeardEntry {
+                callsign: "W7BAD".into(),
+                last_seen: now - chrono::Duration::minutes(1),
+                snr_db: f32::NAN,
+                evm_db: -5.0,
+                carrier_hz: 1500.0,
+                rf_freq_hz: Some(14_115_000.0),
+                gear: "G2".into(),
+                grid: "EM12".into(),
+                caps: vec![],
+                last_kind: "DATA".into(),
+                rx_count: 1,
+            },
+        );
+        heard.insert(
+            "W7FUT".into(),
+            HeardEntry {
+                callsign: "W7FUT".into(),
+                last_seen: now + chrono::Duration::minutes(15),
+                snr_db: 12.0,
+                evm_db: -12.0,
+                carrier_hz: 1500.0,
+                rf_freq_hz: Some(14_115_000.0),
+                gear: "G4".into(),
+                grid: "EM12".into(),
+                caps: vec![],
+                last_kind: "DATA".into(),
+                rx_count: 1,
+            },
+        );
+        let mut ohfd = VecDeque::new();
+        for (mins_ago, snr) in [(10, -16.0_f32), (2, -12.5_f32)] {
+            ohfd.push_back(OhfdRxRecord {
+                ts_utc: (now - chrono::Duration::minutes(mins_ago)).to_rfc3339(),
+                tier: "OHFD30".into(),
+                full_callsign: "K7DUP".into(),
+                grid: Some("EM12ab".into()),
+                power_dbm: Some(30),
+                seq: 1,
+                schema: 0,
+                payload: serde_json::json!({}),
+                carrier_hz: 2600.0,
+                rf_freq_hz: Some(14_115_000.0),
+                snr_2500_db: snr,
+                drift_hz_per_min: 0.0,
+                decoder_stage: "ldpc".into(),
+                raw_hex: String::new(),
+            });
+        }
+        let spots = collect_live_spots(&heard, &ohfd, now);
+        assert_eq!(spots.len(), 2, "expected W7NAR + 1 deduped K7DUP, got {spots:?}");
+        let nar = spots.iter().find(|s| s.callsign == "W7NAR").unwrap();
+        assert!((nar.snr_2500_db - (-NARROW_SNR_OFFSET_DB)).abs() < 1e-3);
+        let dup = spots.iter().find(|s| s.callsign == "K7DUP").unwrap();
+        assert!((dup.snr_2500_db - (-12.5)).abs() < 1e-3, "must keep freshest decode");
+    }
+
+    #[test]
+    fn advise_bands_respects_us_60m_narrow_mode_and_clamps_non_finite_spots() {
+        let profile = ohf_proto::builtin_profile("us-fcc").expect("us-fcc");
+        let utc = Utc.with_ymd_and_hms(2026, 12, 20, 19, 0, 0).unwrap();
+        let solar = SolarIndices::default();
+        let heard = BTreeMap::new();
+        let ohfd = VecDeque::new();
+        let target = resolve_target("EM12", "CN85kc", &heard, &ohfd).unwrap();
+
+        let bad_spots = vec![SpotObservation {
+            band: "160m".into(),
+            callsign: "N0NAN".into(),
+            grid: Some("EM12".into()),
+            snr_2500_db: f32::NAN,
+            age_min: 1.0,
+            is_ohfd: false,
+        }];
+        let rep = advise_bands(&profile, "CN85kc", target, utc, &solar, 40.0, true, &bad_spots);
+        for b in &rep.bands {
+            assert!(b.score.is_finite() && b.expected_snr_db.is_finite());
+            assert_eq!(
+                b.calling_mode,
+                CallingMode::Narrow,
+                "band {} must respect narrow_locked=true even when presets are wide-only",
+                b.band
+            );
+        }
+        assert_ne!(
+            rep.bands[0].band, "160m",
+            "NaN spot on 160m must never poison ranking to #1"
+        );
     }
 
     #[test]

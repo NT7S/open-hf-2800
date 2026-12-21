@@ -1,7 +1,8 @@
 //! Synthetic HF ionospheric propagation dataset generator for `ohf-app::advisor` (`prop-gbdt-v1`).
 //!
-//! Uses strictly disjoint seeds (`300_000+`, never seen by `ohf-prop-bench` at `70_000..72_999`)
-//! and extracts features directly via `ohf_app::advisor::extract_prop_features` (zero train-serve skew).
+//! Uses a strictly disjoint high-bit seed domain (`0x1000_0000_0000_0000 | path_id`, never
+//! overlapping `ohf-prop-bench` at `0x2000_0000_0000_0000 | path_id`) and extracts features
+//! directly via `ohf_app::advisor::extract_prop_features` (zero train-serve skew).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -20,8 +21,8 @@ struct Cli {
     /// Number of independent global HF path scenarios (each evaluated across all 11 bands).
     #[arg(long, default_value_t = 8000)]
     paths: usize,
-    /// Base PRNG seed (disjoint from held-out ohf-prop-bench seeds 70_000..79_999).
-    #[arg(long, default_value_t = 300_000)]
+    /// High-bit domain prefix (disjoint from held-out ohf-prop-bench prefix 0x2000_0000_0000_0000).
+    #[arg(long, default_value_t = 0x1000_0000_0000_0000)]
     seed_base: u64,
     /// Output CSV path.
     #[arg(long, default_value = "/tmp/ohf_ml_prop_train.csv")]
@@ -40,7 +41,7 @@ fn main() {
 
     let mut rows = 0usize;
     for pid in 0..cli.paths {
-        let mut rng = Rng64::from_seed(cli.seed_base + (pid as u64) * 7919);
+        let mut rng = Rng64::from_seed(cli.seed_base ^ (pid as u64));
         let (tx, rx, utc, solar, pwr_dbm) = random_hf_scenario(&mut rng);
         let mid = slerp_latlon(tx, rx, 0.5);
         let draw = draw_ionosphere(mid.0, utc.ordinal(), &solar, &mut rng);

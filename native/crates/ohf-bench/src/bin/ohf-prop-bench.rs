@@ -1,9 +1,10 @@
 //! Held-out 3,000-path (33,000 band-path) HF Propagation Advisor A/B benchmark & CI gate.
 //!
-//! Uses strictly disjoint PRNG seeds (`70_000..72_999`, never seen by `ohf-prop-datagen` at
-//! `300_000+`) to compare `prop-gbdt-v1` (`ohf_app::advisor`) against a classic distance +
-//! day/night amateur heuristic baseline across all 11 HF+6m bands, seasons, latitudes, solar
-//! flux levels, and geomagnetic conditions.
+//! Uses a strictly disjoint high-bit PRNG seed domain (`0x2000_0000_0000_0000 | path_id`,
+//! never overlapping `ohf-prop-datagen` at `0x1000_0000_0000_0000 | path_id`) to compare
+//! `prop-gbdt-v1` (`ohf_app::advisor`) against a classic distance + day/night amateur heuristic
+//! baseline across all 11 HF+6m bands, seasons, latitudes, solar flux levels, and geomagnetic
+//! conditions.
 
 use chrono::Datelike;
 use clap::Parser;
@@ -20,8 +21,8 @@ struct Cli {
     /// Number of held-out global HF path scenarios (each evaluated across all 11 bands).
     #[arg(long, default_value_t = 3000)]
     paths: usize,
-    /// Base PRNG seed (strictly disjoint from training seeds 300_000+).
-    #[arg(long, default_value_t = 70_000)]
+    /// High-bit PRNG domain prefix (strictly disjoint from training prefix 0x1000_0000_0000_0000).
+    #[arg(long, default_value_t = 0x2000_0000_0000_0000)]
     seed_base: u64,
     /// Enforce CI regression gates (exit non-zero on failure).
     #[arg(long, default_value_t = false)]
@@ -78,7 +79,7 @@ fn main() {
     let mut n_open_paths = 0u64;
 
     for pid in 0..cli.paths {
-        let mut rng = Rng64::from_seed(cli.seed_base + (pid as u64) * 1009);
+        let mut rng = Rng64::from_seed(cli.seed_base ^ (pid as u64));
         let (tx, rx, utc, solar, pwr_dbm) = random_hf_scenario(&mut rng);
         let mid = slerp_latlon(tx, rx, 0.5);
         let draw = draw_ionosphere(mid.0, utc.ordinal(), &solar, &mut rng);

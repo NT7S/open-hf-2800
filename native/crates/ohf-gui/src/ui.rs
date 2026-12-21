@@ -139,6 +139,8 @@ pub struct OhfGuiApp {
     advisor_query: String,
     advisor_sfi_input: String,
     advisor_kp_input: String,
+    advisor_solar_err: Option<String>,
+    advisor_last_solar_sync: Option<chrono::DateTime<chrono::Utc>>,
     // Setup: opt-in iGate / reporting fan-out port validation state.
     aprs_port_input: String,
     aprs_port_err: Option<String>,
@@ -305,6 +307,8 @@ impl OhfGuiApp {
             advisor_query: String::new(),
             advisor_sfi_input: "145".into(),
             advisor_kp_input: "2.0".into(),
+            advisor_solar_err: None,
+            advisor_last_solar_sync: None,
             aprs_port_input: aprs_port_text,
             aprs_port_err: None,
             cal_mode: CalibrateMode::BurstG4,
@@ -7104,6 +7108,17 @@ impl OhfGuiApp {
             )
         };
 
+        // Keep manual SFI/Kp inputs in sync whenever live NOAA (or /solar) updates arrive.
+        if solar.updated_utc.is_some() && solar.updated_utc != self.advisor_last_solar_sync {
+            self.advisor_sfi_input = format!("{:.0}", solar.sfi);
+            self.advisor_kp_input = format!("{:.1}", solar.kp);
+            self.advisor_last_solar_sync = solar.updated_utc;
+            self.advisor_solar_err = None;
+            if report.is_some() {
+                run_query = Some(self.advisor_query.clone());
+            }
+        }
+
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Best-Band & Propagation Advisor")
@@ -7179,11 +7194,18 @@ impl OhfGuiApp {
             ui.label(RichText::new("Kp:").size(11.0));
             ui.add(egui::TextEdit::singleline(&mut self.advisor_kp_input).desired_width(34.0));
             if ui.small_button("Apply").clicked() {
-                if let (Ok(s), Ok(k)) = (
+                match (
                     self.advisor_sfi_input.trim().parse::<f32>(),
                     self.advisor_kp_input.trim().parse::<f32>(),
                 ) {
-                    apply_manual_solar = Some((s, k));
+                    (Ok(s), Ok(k)) => {
+                        self.advisor_solar_err = None;
+                        apply_manual_solar = Some((s, k));
+                    }
+                    _ => {
+                        self.advisor_solar_err =
+                            Some("Enter numeric SFI (60..300) and Kp (0..9).".into());
+                    }
                 }
             }
         });
@@ -7193,6 +7215,9 @@ impl OhfGuiApp {
                 Color32::from_rgb(255, 195, 90),
                 "Tip: Set your station Maidenhead Grid in Setup (Step 1) to enable Band Advisor predictions.",
             );
+        }
+        if let Some(ref err) = self.advisor_solar_err {
+            ui.colored_label(Color32::from_rgb(255, 120, 120), err);
         }
         if let Some(err) = solar_err {
             ui.colored_label(
@@ -7210,12 +7235,14 @@ impl OhfGuiApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} -> {}  ({:.0} km, {:.0} deg)  ·  Profile: {}  ·  UTC {}",
+                        "{} -> {}  ({:.0} km, {:.0} deg)  ·  Profile: {}  ·  SFI {:.0} Kp {:.1}  ·  UTC {}",
                         rep.my_grid,
                         rep.target.label,
                         rep.target.distance_km,
                         rep.target.bearing_deg,
                         rep.profile_id,
+                        rep.solar.sfi,
+                        rep.solar.kp,
                         rep.generated_utc.format("%H:%M:%S")
                     ))
                     .monospace()
@@ -7225,7 +7252,7 @@ impl OhfGuiApp {
             });
             ui.add_space(4.0);
 
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("band_advisor_table_scroll")
                 .show(ui, |ui| {
                     egui::Grid::new("band_advisor_grid")
@@ -7316,10 +7343,19 @@ impl OhfGuiApp {
             self.ctrl.refresh_solar_indices();
         }
         if let Some((sfi, kp)) = apply_manual_solar {
-            let _ = self.ctrl.set_solar_indices_manual(sfi, kp);
-            if run_query.is_none() && self.ctrl.state.lock().unwrap().band_advisor_report.is_some()
-            {
-                run_query = Some(self.advisor_query.clone());
+            match self.ctrl.set_solar_indices_manual(sfi, kp) {
+                Ok(idx) => {
+                    self.advisor_solar_err = None;
+                    self.advisor_last_solar_sync = idx.updated_utc;
+                    if run_query.is_none()
+                        && self.ctrl.state.lock().unwrap().band_advisor_report.is_some()
+                    {
+                        run_query = Some(self.advisor_query.clone());
+                    }
+                }
+                Err(e) => {
+                    self.advisor_solar_err = Some(e);
+                }
             }
         }
         if let Some(q) = run_query {
