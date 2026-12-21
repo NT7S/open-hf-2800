@@ -717,6 +717,12 @@ pub struct AppState {
     pub profile_sync_state: ProfileSyncState,
     pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
     pub ohfd_waterfall: OhfdWaterfallStore,
+    pub solar_indices: crate::advisor::SolarIndices,
+    pub solar_fetching: bool,
+    pub solar_last_error: Option<String>,
+    solar_gen: u64,
+    pub band_advisor_report: Option<crate::advisor::BandAdvisorReport>,
+    pub band_advisor_error: Option<String>,
     last_applied_tx_gain_band: Option<String>,
     pending_band_tx_gain: Option<(String, f32)>,
     /// Recent `DaemonAlert` and `LinkStatus` audio alert codes (`rx_audio_stall`,
@@ -755,6 +761,17 @@ impl AppState {
             .as_ref()
             .map(|ls| ls.narrow_only)
             .unwrap_or(self.config.narrow_only)
+    }
+
+    /// True whenever the modem is currently transmitting (waterfall PTT flag, calibration TX,
+    /// or OHFD transmission). Used to guard QSY / mode-switch controls against mid-TX races.
+    pub fn is_tx_active(&self) -> bool {
+        let ptt = (self.waterfall.state_flags & state_flags::PTT) != 0;
+        let ls_tx = self
+            .link_status
+            .as_ref()
+            .is_some_and(|ls| ls.calibrating_tx || ls.ohfd_tx_active);
+        ptt || ls_tx
     }
 
     /// Issue #70: a running Auto-CQ keeps the gear it was started with. Once the session goes
@@ -818,6 +835,12 @@ impl AppState {
             profile_sync_state: ProfileSyncState::Idle,
             ohfd_rx_log: VecDeque::with_capacity(200),
             ohfd_waterfall: OhfdWaterfallStore::default(),
+            solar_indices: crate::advisor::SolarIndices::default(),
+            solar_fetching: false,
+            solar_last_error: None,
+            solar_gen: 0,
+            band_advisor_report: None,
+            band_advisor_error: None,
             last_applied_tx_gain_band: None,
             pending_band_tx_gain: None,
             recent_daemon_audio_alerts: BTreeMap::new(),
@@ -4930,6 +4953,123 @@ impl AppController {
         });
     }
 
+    /// Run the strictly advisory Best-Band & Propagation Advisor (`prop-gbdt-v1`) against the
+    /// operator's active regional bandplan profile, current solar indices, and live `SPOT_RX`/
+    /// `OHFD` heard history. Never keys PTT or auto-QSYs.
+    pub fn run_band_advisor(&self, query: &str) -> Result<crate::advisor::BandAdvisorReport, String> {
+        let mut st = self.state.lock().unwrap();
+        let target = match crate::advisor::resolve_target(
+            query,
+            &st.config.grid,
+            &st.heard,
+            &st.ohfd_rx_log,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                st.band_advisor_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let now = Utc::now();
+        let live_spots = crate::advisor::collect_live_spots(&st.heard, &st.ohfd_rx_log, now);
+        let profile = st.active_bandplan().profile.clone();
+        // Use the regulatory/hardware ceiling (`narrow_locked`), not the transient session
+        // `narrow_only` toggle — merely listening in 500 Hz Narrow on 30m should not force
+        // Wide-capable bands (20m/17m/...) to Narrow in the advisor.
+        let narrow_locked = st
+            .link_status
+            .as_ref()
+            .is_some_and(|ls| ls.narrow_locked);
+        let pwr_dbm = f64::from(st.config.pwr_dbm.clamp(20, 60));
+        let rep = crate::advisor::advise_bands(
+            &profile,
+            &st.config.grid,
+            target,
+            now,
+            &st.solar_indices,
+            pwr_dbm,
+            narrow_locked,
+            &live_spots,
+        );
+        st.band_advisor_error = None;
+        st.band_advisor_report = Some(rep.clone());
+        Ok(rep)
+    }
+
+    /// Manually override solar SFI & Kp indices (for offline / field testing).
+    pub fn set_solar_indices_manual(
+        &self,
+        sfi: f32,
+        kp: f32,
+    ) -> Result<crate::advisor::SolarIndices, String> {
+        if !sfi.is_finite() || !(60.0..=300.0).contains(&sfi) {
+            return Err(format!("SFI must be in 60..=300 (got {sfi})"));
+        }
+        if !kp.is_finite() || !(0.0..=9.0).contains(&kp) {
+            return Err(format!("Kp must be in 0..=9 (got {kp})"));
+        }
+        let idx = crate::advisor::SolarIndices {
+            sfi,
+            kp,
+            a_index: crate::advisor::kp_to_approx_a(kp),
+            source: crate::advisor::SolarSource::ManualOverride,
+            updated_utc: Some(Utc::now()),
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.solar_gen = st.solar_gen.wrapping_add(1);
+            st.solar_indices = idx.clone();
+            st.solar_last_error = None;
+        }
+        (self.wake_ui)();
+        Ok(idx)
+    }
+
+    /// Fetch live SFI & Kp from NOAA SWPC off the UI thread (graceful offline fallback on error).
+    /// Guarded by monotonic `solar_gen` so an in-flight fetch never overwrites a newer manual override.
+    pub fn refresh_solar_indices(&self) {
+        let my_gen = {
+            let mut st = self.state.lock().unwrap();
+            if st.solar_fetching {
+                return;
+            }
+            st.solar_fetching = true;
+            st.solar_last_error = None;
+            st.solar_gen = st.solar_gen.wrapping_add(1);
+            st.solar_gen
+        };
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let res = crate::advisor::fetch_noaa_solar_indices();
+            if let Ok(mut st) = st_c.lock() {
+                st.solar_fetching = false;
+                if st.solar_gen != my_gen {
+                    // Operator manually overrode solar indices while fetch was in flight.
+                    return;
+                }
+                match res {
+                    Ok(idx) => {
+                        let msg = format!(
+                            "NOAA SWPC solar indices updated: SFI {:.0} | Kp {:.1} | A {}",
+                            idx.sfi, idx.kp, idx.a_index
+                        );
+                        st.solar_indices = idx;
+                        st.solar_last_error = None;
+                        st.set_last_notice(msg);
+                    }
+                    Err(e) => {
+                        st.solar_last_error = Some(e.clone());
+                        st.set_last_notice(format!(
+                            "NOAA solar fetch failed (keeping current indices): {e}"
+                        ));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
     /// Attach an already-open daemon connection without the normal connect handshake.
     /// For frontend tests that run against a scripted fake daemon.
     #[doc(hidden)]
@@ -5053,35 +5193,43 @@ impl AppController {
                 wake();
                 return;
             };
-            let (switch_to, prev_narrow, prev_gear) = {
+            let Some((switch_to, prev_narrow, prev_gear)) = ({
                 let mut st = st_c.lock().unwrap_or_else(|e| e.into_inner());
-                let switch_to = if !st.config.auto_narrow_on_preset {
+                if st.is_tx_active() {
+                    st.set_last_notice("Cannot QSY while transmitting or calibrating TX.");
                     None
-                } else if let Some(ls) = &st.link_status {
-                    if ls.narrow_locked {
+                } else {
+                    let switch_to = if !st.config.auto_narrow_on_preset {
                         None
-                    } else if mode.is_narrow() && !ls.narrow_only {
-                        Some(true)
-                    } else if !mode.is_narrow() && ls.narrow_only && !st.config.narrow_only {
-                        Some(false)
+                    } else if let Some(ls) = &st.link_status {
+                        if ls.narrow_locked {
+                            None
+                        } else if mode.is_narrow() && !ls.narrow_only {
+                            Some(true)
+                        } else if !mode.is_narrow() && ls.narrow_only && !st.config.narrow_only {
+                            Some(false)
+                        } else {
+                            None
+                        }
                     } else {
                         None
+                    };
+                    if let Some(en) = switch_to {
+                        let prev_gear = st.auto_cq.gear.clone();
+                        let old = st.link_status.as_mut().map(|ls| {
+                            let prev_v = ls.narrow_only;
+                            ls.narrow_only = en;
+                            prev_v
+                        });
+                        st.narrow_auto_cq_gear_if_needed();
+                        Some((switch_to, old, Some(prev_gear)))
+                    } else {
+                        Some((None, None, None))
                     }
-                } else {
-                    None
-                };
-                if let Some(en) = switch_to {
-                    let prev_gear = st.auto_cq.gear.clone();
-                    let old = st.link_status.as_mut().map(|ls| {
-                        let prev_v = ls.narrow_only;
-                        ls.narrow_only = en;
-                        prev_v
-                    });
-                    st.narrow_auto_cq_gear_if_needed();
-                    (switch_to, old, Some(prev_gear))
-                } else {
-                    (None, None, None)
                 }
+            }) else {
+                wake();
+                return;
             };
             wake();
 
@@ -6249,6 +6397,177 @@ mod lifecycle_tests {
         assert!(
             !ctrl.state.lock().unwrap().lifecycle_busy,
             "AppState::lifecycle_busy must clear after start completes"
+        );
+
+        ctrl.stop_or_disconnect();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+    }
+
+    fn make_test_link_status(narrow_only: bool, narrow_locked: bool) -> LinkStatus {
+        serde_json::from_value(serde_json::json!({
+            "callsign": "NT7S",
+            "state": "IDLE",
+            "peer": null,
+            "session_id": 0,
+            "last_disconnect_reason": null,
+            "tx_gear": "G2",
+            "tx_bps": 1800,
+            "narrow_only": narrow_only,
+            "narrow_locked": narrow_locked,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [],
+            "monitor_dgrams": false,
+            "dial_freq_hz": 14_105_000.0,
+            "rx_snr_db": null,
+            "rx_evm_db": null,
+            "tx_check": { "state": "no_reports", "reports": 0 },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 0,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 0,
+            "frames_rx": 0,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn run_band_advisor_uses_narrow_locked_not_session_narrow_only() {
+        let cfg = ClientConfig {
+            grid: "CN85kc".into(),
+            bandplan_profile_id: "us-fcc".into(),
+            ..Default::default()
+        };
+        let ctrl = AppController::new(cfg, Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            // Session is currently in 500 Hz Narrow (e.g., sitting on 30m), NOT narrow_locked.
+            st.link_status = Some(make_test_link_status(true, false));
+            // Strong live target spot on 20m guarantees Wide recommendation regardless of UTC hour.
+            st.heard.insert(
+                "W5TEST".into(),
+                HeardEntry {
+                    callsign: "W5TEST".into(),
+                    last_seen: Utc::now(),
+                    snr_db: 18.0,
+                    evm_db: -18.0,
+                    carrier_hz: 1500.0,
+                    rf_freq_hz: Some(14_105_000.0),
+                    gear: "G4".into(),
+                    grid: "EM12ab".into(),
+                    caps: vec![],
+                    last_kind: "DATA".into(),
+                    rx_count: 1,
+                },
+            );
+        }
+        let rep = ctrl.run_band_advisor("EM12").expect("advisor report");
+        let b20 = rep.bands.iter().find(|b| b.band == "20m").expect("20m");
+        assert_eq!(
+            b20.calling_mode,
+            CallingMode::Wide,
+            "session narrow_only=true without narrow_locked must not force 20m to Narrow"
+        );
+
+        // When narrow_locked=true, every band MUST stay Narrow.
+        ctrl.state.lock().unwrap().link_status = Some(make_test_link_status(true, true));
+        let rep_locked = ctrl.run_band_advisor("EM12").expect("advisor locked report");
+        assert!(!rep_locked.bands.is_empty());
+        assert!(
+            rep_locked
+                .bands
+                .iter()
+                .all(|b| b.calling_mode == CallingMode::Narrow),
+            "narrow_locked=true must force every band to Narrow"
+        );
+    }
+
+    #[test]
+    fn select_calling_preset_refuses_without_changing_narrow_mode_while_tx_active() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral test port");
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let received = Arc::new(Mutex::new(String::new()));
+        let received_c = Arc::clone(&received);
+        let srv_thread = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut clients = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                if let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(true);
+                    clients.push(stream);
+                }
+                for c in &mut clients {
+                    if let Ok(n) = c.read(&mut buf) {
+                        if n > 0 {
+                            received_c
+                                .lock()
+                                .unwrap()
+                                .push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let cfg = ClientConfig {
+            daemon_mode: DaemonMode::ManagedLocal,
+            auto_narrow_on_preset: true,
+            ..Default::default()
+        };
+        let ctrl = AppController::new(cfg, Arc::new(|| {}));
+        ctrl.start_or_connect_with_spawner(|_cfg, _logs, _wake| {
+            Ok((None, "127.0.0.1".to_owned(), port, 0))
+        });
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.link_status = Some(make_test_link_status(false, false));
+            st.waterfall.state_flags = state_flags::PTT;
+        }
+
+        ctrl.select_calling_preset(10_142_000.0, CallingMode::Narrow);
+        thread::sleep(Duration::from_millis(120));
+
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(
+                !st.link_status.as_ref().unwrap().narrow_only,
+                "narrow_only must not toggle during active PTT"
+            );
+            assert!(
+                st.last_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Cannot QSY while transmitting")),
+                "expected TX-active QSY refusal notice, got {:?}",
+                st.last_notice
+            );
+        }
+        let wire = received.lock().unwrap().clone();
+        assert!(
+            !wire.contains("SET_NARROW_ONLY") && !wire.contains("SET_FREQ"),
+            "must not send SET_NARROW_ONLY or SET_FREQ while PTT is active, got: {wire}"
         );
 
         ctrl.stop_or_disconnect();

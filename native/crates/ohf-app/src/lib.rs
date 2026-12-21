@@ -1,6 +1,7 @@
 //! `ohf-app` — UI-agnostic client controller, daemon supervisor, ADIF logger & waterfall store.
 
 pub mod adif;
+pub mod advisor;
 pub mod audio_select;
 pub mod client;
 #[doc(hidden)]
@@ -19,6 +20,14 @@ pub mod waterfall;
 pub use adif::{
     calling_preset_mode_badge, calling_preset_short_label, freq_to_band,
     parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS,
+};
+pub use advisor::{
+    advise_bands, collect_live_spots, extract_prop_features, fetch_noaa_solar_indices,
+    format_advisor_report_lines, great_circle_path, heuristic_band_score, maidenhead_to_latlon,
+    normalize_grid, parse_noaa_f107_json, parse_noaa_kp_json, resolve_target, solar_elevation_deg,
+    BandAdvice, BandAdvisorReport, BandEvidence, PropGbdtModel, PropGbdtNode, ResolvedTarget,
+    SolarIndices, SolarSource, SpotObservation, NOAA_F107_URL, NOAA_KP_URL, PROP_FEATURE_NAMES,
+    PROP_MODEL_VERSION, PROP_NUM_FEATURES, PROP_OPEN_MODEL, PROP_SNR_MODEL,
 };
 pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
 pub use profiles_sync::{

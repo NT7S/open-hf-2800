@@ -1326,6 +1326,7 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /mltelem [status|on|off|audio|preview|upload]"),
         Line::from("  /acm [status|classic|shadow|ml]"),
         Line::from("  /busyml [status|classic|shadow|ml]"),
+        Line::from("  /advise [CALL|GRID|local|regional|dx]  /solar [refresh|set]"),
         Line::from("  /update   /update-install     /quit"),
     ];
     let help = Paragraph::new(keys)

@@ -221,6 +221,10 @@ jobs:
           cargo run --release --locked -p ohf-bench --bin ohf-busy-bench -- --sensitivity normal --assert-gates
           cargo run --release --locked -p ohf-bench --bin ohf-busy-bench -- --sensitivity low --assert-gates
 
+      - name: Run held-out HF Propagation Advisor 3000-path benchmark gate
+        working-directory: native
+        run: cargo run --release --locked -p ohf-bench --bin ohf-prop-bench -- --assert-gates
+
       - name: Build release ohf-gui and ohf-modemd
         working-directory: native
         run: cargo build --release --locked -p ohf-gui -p ohf-modemd
