@@ -1,10 +1,10 @@
 ; Inno Setup 6 script for open-hf-2800 (Windows x64, per-user install, no admin required)
 
 #ifndef AppVersion
-  #define AppVersion "0.6.0"
+  #define AppVersion "0.6.1-beta.1"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.6.0.0"
+  #define NumericVersion "0.6.1.1"
 #endif
 #ifndef StageDir
   #error "StageDir preprocessor define is required"
