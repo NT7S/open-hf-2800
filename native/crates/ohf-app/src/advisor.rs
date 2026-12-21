@@ -115,7 +115,7 @@ impl PropGbdtModel {
     }
 
     pub fn predict_snr_db(&self, features: &[f32; PROP_NUM_FEATURES]) -> f32 {
-        self.predict_raw(features).clamp(-30.0, 35.0)
+        self.predict_raw(features).clamp(-35.0, 35.0)
     }
 }
 
@@ -1035,7 +1035,17 @@ pub fn advise_bands(
     narrow_locked: bool,
     live_spots: &[SpotObservation],
 ) -> BandAdvisorReport {
-    let my_ll = maidenhead_to_latlon(my_grid).unwrap_or((45.0, -123.0));
+    let Some(my_ll) = maidenhead_to_latlon(my_grid) else {
+        return BandAdvisorReport {
+            generated_utc: utc,
+            my_grid: my_grid.to_owned(),
+            target,
+            profile_id: profile.id.clone(),
+            solar: solar.clone(),
+            model_version: PROP_MODEL_VERSION,
+            bands: Vec::new(),
+        };
+    };
     let mut advice = Vec::new();
 
     for bdef in &profile.bands {
@@ -1068,7 +1078,9 @@ pub fn advise_bands(
         let mut corridor_w_sum = 0.0_f32;
         let mut corridor_snr_sum = 0.0_f32;
         let mut corridor_cnt = 0usize;
-        let mut band_cnt = 0usize;
+        let mut band_open_cnt = 0usize;
+        let mut band_open_w_sum = 0.0_f32;
+        let mut band_open_snr_sum = 0.0_f32;
 
         let target_grid4 = target
             .grid
@@ -1081,18 +1093,25 @@ pub fn advise_bands(
                 continue;
             }
             let obs_snr_c = sp.snr_2500_db.clamp(-30.0, 35.0);
-            band_cnt += 1;
             let recency = (-sp.age_min / 20.0).exp().clamp(0.05, 1.0);
+            if obs_snr_c >= -6.0 {
+                band_open_cnt += 1;
+                band_open_w_sum += recency;
+                band_open_snr_sum += recency * obs_snr_c;
+            }
             let is_call_match = target
                 .callsign
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&sp.callsign));
-            let is_grid4_match = target_grid4.is_some_and(|tg| {
-                sp.grid
-                    .as_deref()
-                    .filter(|sg| sg.len() >= 4)
-                    .is_some_and(|sg| sg[..4].eq_ignore_ascii_case(tg))
-            });
+            // Only treat a 4-char grid match as LiveTarget on pure grid queries; on a callsign
+            // query, another station in the same 4-char grid falls through to LiveCorridor.
+            let is_grid4_match = target.callsign.is_none()
+                && target_grid4.is_some_and(|tg| {
+                    sp.grid
+                        .as_deref()
+                        .filter(|sg| sg.len() >= 4)
+                        .is_some_and(|sg| sg[..4].eq_ignore_ascii_case(tg))
+                });
             if is_call_match || is_grid4_match {
                 let w = 0.85 * recency;
                 let age_u = sp.age_min.round() as u32;
@@ -1128,10 +1147,19 @@ pub fn advise_bands(
             BandEvidence::LiveCorridor {
                 spots: corridor_cnt,
             }
-        } else if band_cnt > 0 {
-            let boost = (0.04 * (band_cnt as f32)).min(0.14);
-            open_prob = (open_prob + boost).clamp(0.0, 0.99);
-            BandEvidence::BandActive { spots: band_cnt }
+        } else if band_open_cnt > 0 && band_open_w_sum > 0.0 {
+            let mean_active_snr = band_open_snr_sum / band_open_w_sum;
+            // Conservative SNR-aware ceiling (0.60 at -6 dB up to 0.88 at >= +8 dB):
+            // lifts pessimistic physics predictions without inflating already-open bands
+            // or promoting sub-threshold (-18 dB) gridless scrapes.
+            let active_target_p = (0.60 + 0.02 * (mean_active_snr + 6.0).max(0.0)).clamp(0.60, 0.88);
+            if open_prob < active_target_p {
+                let w = (0.10 + 0.06 * band_open_w_sum).min(0.28);
+                open_prob = ((1.0 - w) * open_prob + w * active_target_p).clamp(0.0, 0.99);
+            }
+            BandEvidence::BandActive {
+                spots: band_open_cnt,
+            }
         } else {
             BandEvidence::PhysicsMl
         };
@@ -1148,10 +1176,10 @@ pub fn advise_bands(
             CallingMode::Narrow => narrow_preset.or(wide_preset).unwrap(),
         };
         let live_bonus = match evidence {
-            BandEvidence::LiveTarget { .. } => 6.0,
-            BandEvidence::LiveCorridor { .. } => 3.0,
-            BandEvidence::BandActive { .. } => 0.8,
-            BandEvidence::PhysicsMl => 0.0,
+            BandEvidence::LiveTarget { .. } if expected_snr_db >= -6.0 => 6.0,
+            BandEvidence::LiveCorridor { .. } if expected_snr_db >= -6.0 => 3.0,
+            BandEvidence::BandActive { .. } => 0.4,
+            _ => 0.0,
         };
         let wide_bonus = if effective_calling_mode == CallingMode::Wide && expected_snr_db >= 2.0 {
             1.5
@@ -1425,7 +1453,195 @@ mod tests {
         let p = bad.predict_proba(&feats);
         let snr = bad.predict_snr_db(&feats);
         assert!(p.is_finite() && (0.0..=1.0).contains(&p));
-        assert!(snr.is_finite() && (-30.0..=35.0).contains(&snr));
+        assert!(snr.is_finite() && (-35.0..=35.0).contains(&snr));
+    }
+
+    #[test]
+    fn callsign_query_does_not_promote_other_station_in_same_grid_to_live_target() {
+        let profile = ohf_proto::builtin_profile("us-fcc").expect("us-fcc");
+        let utc = Utc.with_ymd_and_hms(2026, 12, 20, 19, 0, 0).unwrap();
+        let solar = SolarIndices::default();
+        let mut heard = BTreeMap::new();
+        heard.insert(
+            "W7AW".to_owned(),
+            HeardEntry {
+                callsign: "W7AW".into(),
+                last_seen: utc - chrono::Duration::hours(2),
+                snr_db: 5.0,
+                evm_db: -10.0,
+                carrier_hz: 1500.0,
+                rf_freq_hz: Some(14_105_000.0),
+                gear: "G4".into(),
+                grid: "EM12".into(),
+                caps: vec![],
+                last_kind: "DATA".into(),
+                rx_count: 1,
+            },
+        );
+        let ohfd = VecDeque::new();
+        let target = resolve_target("W7AW", "CN85kc", &heard, &ohfd).unwrap();
+        assert_eq!(target.callsign.as_deref(), Some("W7AW"));
+        assert_eq!(target.grid.as_deref(), Some("EM12"));
+
+        // Different station in the same 4-char grid must fuse as LiveCorridor, NOT LiveTarget.
+        let other_spot = vec![SpotObservation {
+            band: "17m".into(),
+            callsign: "K7NEAR".into(),
+            grid: Some("EM12ab".into()),
+            snr_2500_db: 18.0,
+            age_min: 2.0,
+            is_ohfd: false,
+        }];
+        let rep = advise_bands(
+            &profile,
+            "CN85kc",
+            target.clone(),
+            utc,
+            &solar,
+            40.0,
+            false,
+            &other_spot,
+        );
+        let b17 = rep.bands.iter().find(|b| b.band == "17m").expect("17m");
+        assert!(
+            matches!(b17.evidence, BandEvidence::LiveCorridor { spots: 1 }),
+            "expected LiveCorridor for neighbor K7NEAR in EM12, got {:?}",
+            b17.evidence
+        );
+        assert!(
+            !b17.rationale.contains("Heard target"),
+            "neighbor spot must not claim Heard target: {}",
+            b17.rationale
+        );
+
+        // Exact callsign match MUST still fuse as LiveTarget.
+        let exact_spot = vec![SpotObservation {
+            band: "17m".into(),
+            callsign: "W7AW".into(),
+            grid: Some("EM12ab".into()),
+            snr_2500_db: 18.0,
+            age_min: 2.0,
+            is_ohfd: false,
+        }];
+        let rep2 = advise_bands(
+            &profile,
+            "CN85kc",
+            target,
+            utc,
+            &solar,
+            40.0,
+            false,
+            &exact_spot,
+        );
+        let b17_2 = rep2.bands.iter().find(|b| b.band == "17m").expect("17m");
+        assert!(matches!(b17_2.evidence, BandEvidence::LiveTarget { .. }));
+    }
+
+    #[test]
+    fn weak_gridless_spot_does_not_boost_band_active_or_rank() {
+        let profile = ohf_proto::builtin_profile("us-fcc").expect("us-fcc");
+        let utc = Utc.with_ymd_and_hms(2026, 12, 21, 3, 0, 0).unwrap();
+        let solar = SolarIndices::default();
+        let heard = BTreeMap::new();
+        let ohfd = VecDeque::new();
+        let target = resolve_target("EM12", "CN85kc", &heard, &ohfd).unwrap();
+
+        let base = advise_bands(
+            &profile,
+            "CN85kc",
+            target.clone(),
+            utc,
+            &solar,
+            40.0,
+            false,
+            &[],
+        );
+        let base_40 = base.bands.iter().find(|b| b.band == "40m").expect("40m");
+
+        // Sub-threshold (-18 dB) gridless spot on 40m must NOT trigger BandActive or change open_prob/rank.
+        let weak_spot = vec![SpotObservation {
+            band: "40m".into(),
+            callsign: "K7WEAK".into(),
+            grid: None,
+            snr_2500_db: -18.0,
+            age_min: 1.0,
+            is_ohfd: false,
+        }];
+        let with_weak = advise_bands(
+            &profile,
+            "CN85kc",
+            target.clone(),
+            utc,
+            &solar,
+            40.0,
+            false,
+            &weak_spot,
+        );
+        let weak_40 = with_weak.bands.iter().find(|b| b.band == "40m").expect("40m");
+        assert_eq!(weak_40.evidence, BandEvidence::PhysicsMl);
+        assert!((weak_40.open_prob - base_40.open_prob).abs() < 1e-6);
+        assert_eq!(
+            base.bands.iter().map(|b| &b.band).collect::<Vec<_>>(),
+            with_weak.bands.iter().map(|b| &b.band).collect::<Vec<_>>()
+        );
+
+        // Open-band (+10 dB) gridless spot on a low-open-prob band (10m at night) tags BandActive
+        // and lifts open_prob conservatively without inflating already-open bands.
+        let base_10 = base.bands.iter().find(|b| b.band == "10m").expect("10m");
+        let strong_spot = vec![SpotObservation {
+            band: "10m".into(),
+            callsign: "K7OPEN".into(),
+            grid: None,
+            snr_2500_db: 10.0,
+            age_min: 2.0,
+            is_ohfd: false,
+        }];
+        let with_strong = advise_bands(
+            &profile,
+            "CN85kc",
+            target,
+            utc,
+            &solar,
+            40.0,
+            false,
+            &strong_spot,
+        );
+        let strong_10 = with_strong.bands.iter().find(|b| b.band == "10m").expect("10m");
+        assert_eq!(strong_10.evidence, BandEvidence::BandActive { spots: 1 });
+        if base_10.open_prob < 0.88 {
+            assert!(strong_10.open_prob > base_10.open_prob);
+            assert!(strong_10.open_prob <= 0.88);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn advise_bands_returns_empty_on_invalid_my_grid_and_preserves_deep_closed_snr() {
+        let profile = ohf_proto::builtin_profile("us-fcc").expect("us-fcc");
+        let utc = Utc.with_ymd_and_hms(2026, 12, 20, 19, 0, 0).unwrap();
+        let solar = SolarIndices::default();
+        let heard = BTreeMap::new();
+        let ohfd = VecDeque::new();
+        let target = resolve_target("EM12", "CN85kc", &heard, &ohfd).unwrap();
+
+        let rep = advise_bands(&profile, "ZZ99", target, utc, &solar, 40.0, false, &[]);
+        assert!(
+            rep.bands.is_empty(),
+            "invalid my_grid must return empty bands instead of fallback coordinates"
+        );
+
+        // Fixture row 3 (closed 6m path at night, raw SNR -33.3491 dB) must stay < -30 dB
+        // rather than collapsing at the old -30 dB floor.
+        let deep_closed: [f32; PROP_NUM_FEATURES] = [
+            50.31300, 5.65286, 1533.44385, 3.18567, 1.00000, 31.30389, 35.95854, -62.94892,
+            -69.01595, -56.57832, 0.00000, 0.00000, -0.82416, 77.17928, 0.61811, 39.47688,
+            3.96913, 4.00000, 0.00000, 0.00000,
+        ];
+        let snr = PROP_SNR_MODEL.predict_snr_db(&deep_closed);
+        assert!(
+            (-35.0..-30.5).contains(&snr),
+            "expected deep closed SNR in -35.0..-30.5, got {snr}"
+        );
     }
 
     #[test]

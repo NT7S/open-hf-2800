@@ -7095,7 +7095,7 @@ impl OhfGuiApp {
         let mut apply_manual_solar: Option<(f32, f32)> = None;
         let mut tune_preset: Option<(f64, CallingMode)> = None;
 
-        let (my_grid, solar, solar_fetching, solar_err, report, adv_err, is_conn) = {
+        let (my_grid, solar, solar_fetching, solar_err, report, adv_err, is_conn, tx_active) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.config.grid.clone(),
@@ -7105,6 +7105,7 @@ impl OhfGuiApp {
                 st.band_advisor_report.clone(),
                 st.band_advisor_error.clone(),
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
+                st.is_tx_active(),
             )
         };
 
@@ -7317,11 +7318,15 @@ impl OhfGuiApp {
                                         .color(ev_col),
                                 );
                                 ui.label(RichText::new(&b.rationale).size(11.0));
+                                let tune_enabled = is_conn && !tx_active;
+                                let tune_tip = if tx_active {
+                                    "Disabled while transmitting or calibrating TX"
+                                } else {
+                                    "CAT QSY to this band's authorized calling frequency (also syncs Wide/Narrow when Auto-narrow on preset is enabled; never transmits)"
+                                };
                                 if ui
-                                    .add_enabled(is_conn, egui::Button::new("Tune").small())
-                                    .on_hover_text(
-                                        "CAT QSY to this band's authorized calling frequency (never transmits)",
-                                    )
+                                    .add_enabled(tune_enabled, egui::Button::new("Tune").small())
+                                    .on_hover_text(tune_tip)
                                     .clicked()
                                 {
                                     tune_preset = Some((b.dial_hz, b.calling_mode));

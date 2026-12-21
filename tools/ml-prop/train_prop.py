@@ -102,7 +102,7 @@ def py_eval_flat(base: float, trees, nodes, X: np.ndarray) -> np.ndarray:
                 if feat == 0xFF:
                     acc += val
                     break
-                idx = left if row[feat] <= val else right
+                idx = left if (math.isfinite(row[feat]) and row[feat] <= val) else right
         out[r] = acc
     return out
 

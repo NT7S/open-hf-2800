@@ -6,14 +6,17 @@
 //! baseline across all 11 HF+6m bands, seasons, latitudes, solar flux levels, and geomagnetic
 //! conditions.
 
-use chrono::Datelike;
+use chrono::{Datelike, TimeZone, Utc};
 use clap::Parser;
 use ohf_app::advisor::{
-    extract_prop_features, heuristic_band_score, slerp_latlon, PROP_MODEL_VERSION, PROP_OPEN_MODEL,
+    advise_bands, extract_prop_features, heuristic_band_score, resolve_target, slerp_latlon,
+    BandEvidence, SolarIndices, SpotObservation, PROP_MODEL_VERSION, PROP_OPEN_MODEL,
     PROP_SNR_MODEL,
 };
 use ohf_bench::channel::Rng64;
 use ohf_bench::prop_sim::{draw_ionosphere, random_hf_scenario, simulate_hf_path_snr_db, PROP_BANDS};
+use ohf_proto::CallingMode;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Parser)]
 #[command(name = "ohf-prop-bench", about = "Held-out 3000-path HF Propagation Advisor A/B benchmark & CI gate")]
@@ -195,27 +198,113 @@ fn main() {
 
     if cli.assert_gates {
         let mut failures = Vec::new();
-        if m_auc < 0.90 || m_auc <= h_auc + 0.05 {
-            failures.push(format!("ML ROC-AUC {m_auc:.4} failed gate (>=0.90 and > heuristic {h_auc:.4}+0.05)"));
+        if m_auc < 0.95 || m_auc <= h_auc + 0.15 {
+            failures.push(format!(
+                "ML ROC-AUC {m_auc:.4} failed gate (>=0.95 and > heuristic {h_auc:.4}+0.15)"
+            ));
         }
-        if m_brier >= h_brier - 0.03 {
-            failures.push(format!("ML Brier {m_brier:.4} did not beat heuristic {h_brier:.4} by >= 0.03"));
+        if m_brier > 0.08 || m_brier >= h_brier - 0.10 {
+            failures.push(format!(
+                "ML Brier {m_brier:.4} failed gate (<=0.08 and < heuristic {h_brier:.4}-0.10)"
+            ));
         }
-        if m_mae >= h_mae - 2.0 {
-            failures.push(format!("ML SNR MAE {m_mae:.2} dB did not beat heuristic {h_mae:.2} dB by >= 2.0 dB"));
+        if m_mae > 6.5 || m_mae >= h_mae - 5.0 {
+            failures.push(format!(
+                "ML SNR MAE {m_mae:.2} dB failed gate (<=6.5 dB and < heuristic {h_mae:.2} dB-5.0 dB)"
+            ));
         }
-        if m_top1 < 65.0 || m_top1 <= h_top1 + 15.0 {
-            failures.push(format!("ML Top-1 {m_top1:.1}% failed gate (>=65% and > heuristic {h_top1:.1}%+15 pp)"));
+        if m_top1 < 71.0 || m_top1 <= h_top1 + 25.0 {
+            failures.push(format!(
+                "ML Top-1 {m_top1:.1}% failed gate (>=71.0% and > heuristic {h_top1:.1}%+25 pp)"
+            ));
         }
-        if m_regret >= h_regret - 2.0 {
-            failures.push(format!("ML SNR Regret {m_regret:.2} dB did not beat heuristic {h_regret:.2} dB by >= 2.0 dB"));
+        if m_top3 < 93.0 || m_top3 <= h_top3 + 15.0 {
+            failures.push(format!(
+                "ML Top-3 {m_top3:.1}% failed gate (>=93.0% and > heuristic {h_top3:.1}%+15 pp)"
+            ));
         }
+        if m_regret > 2.5 || m_regret >= h_regret - 5.0 {
+            failures.push(format!(
+                "ML SNR Regret {m_regret:.2} dB failed gate (<=2.5 dB and < heuristic {h_regret:.2} dB-5.0 dB)"
+            ));
+        }
+
+        // End-to-end operator-path gate: bandplan filtering, narrow_locked, and live-spot fusion.
+        let profile = ohf_proto::builtin_profile("us-fcc").expect("us-fcc profile");
+        let utc = Utc.with_ymd_and_hms(2026, 12, 20, 19, 0, 0).unwrap();
+        let solar = SolarIndices::default();
+        let empty_heard = BTreeMap::new();
+        let empty_ohfd = VecDeque::new();
+        let target = resolve_target("EM12", "CN85kc", &empty_heard, &empty_ohfd)
+            .expect("resolve EM12");
+        let rep_locked = advise_bands(
+            &profile,
+            "CN85kc",
+            target.clone(),
+            utc,
+            &solar,
+            40.0,
+            true,
+            &[],
+        );
+        if rep_locked.bands.is_empty()
+            || !rep_locked
+                .bands
+                .iter()
+                .all(|b| b.calling_mode == CallingMode::Narrow)
+        {
+            failures.push("Operator-path gate failed: narrow_locked did not enforce Narrow across all bands".into());
+        }
+        let spots = vec![
+            SpotObservation {
+                band: "17m".into(),
+                callsign: "W5LIVE".into(),
+                grid: Some("EM12ab".into()),
+                snr_2500_db: 16.0,
+                age_min: 2.0,
+                is_ohfd: false,
+            },
+            SpotObservation {
+                band: "40m".into(),
+                callsign: "K7WEAK".into(),
+                grid: None,
+                snr_2500_db: -18.0,
+                age_min: 1.0,
+                is_ohfd: false,
+            },
+        ];
+        let rep_live = advise_bands(&profile, "CN85kc", target, utc, &solar, 40.0, false, &spots);
+        if rep_live
+            .bands
+            .iter()
+            .find(|b| b.band == "30m")
+            .is_some_and(|b| b.calling_mode != CallingMode::Narrow)
+        {
+            failures.push("Operator-path gate failed: US 30m did not stay Narrow".into());
+        }
+        if !rep_live
+            .bands
+            .iter()
+            .find(|b| b.band == "17m")
+            .is_some_and(|b| matches!(b.evidence, BandEvidence::LiveTarget { .. }))
+        {
+            failures.push("Operator-path gate failed: 17m live grid spot did not fuse as LiveTarget".into());
+        }
+        if !rep_live
+            .bands
+            .iter()
+            .find(|b| b.band == "40m")
+            .is_some_and(|b| b.evidence == BandEvidence::PhysicsMl)
+        {
+            failures.push("Operator-path gate failed: weak -18 dB gridless spot triggered BandActive".into());
+        }
+
         if !failures.is_empty() {
             for f in &failures {
                 eprintln!("[FAIL] {f}");
             }
             std::process::exit(1);
         }
-        println!("[PASS] All HF Propagation Advisor benchmark regression gates satisfied.");
+        println!("[PASS] All HF Propagation Advisor benchmark + operator-path regression gates satisfied.");
     }
 }
