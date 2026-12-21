@@ -93,8 +93,11 @@ fn main() {
                     }
                     let mut rng = Rng64::from_seed(seed_base + (rid as u64) * 10_007);
 
-                    // 46 s recording: 20 s warm-up (floor + birdie + adaptive baseline) + 26 s eval
-                    let dur_s = 46.0;
+                    // Half early-session (46 s) and half steady-state (96 s, crossing the 60 s
+                    // `adapt_spread_sec` threshold so `adapt_ready == true` and `slow_stat` is
+                    // fully matured on both clear and active-signal rows).
+                    let steady_state = rid.is_multiple_of(2);
+                    let dur_s = if steady_state { 96.0 } else { 46.0 };
                     let n_total = (dur_s * FS) as usize;
                     let noise_dbfs = rand_uniform(&mut rng, -62.0, -24.0);
                     let noise_rms = 10.0_f64.powf(noise_dbfs / 20.0);
@@ -121,16 +124,16 @@ fn main() {
                         add_static_crashes(&mut audio, noise_rms, rate, lo_pk, hi_pk, f_lo, f_hi, &mut rng);
                     }
 
-                    // Persistent shack birdies + optional hum (present from t=0 so birdie tracker adapts)
+                    // Persistent shack birdies (1-3 harmonics) + optional 60/120 Hz hum (present from t=0)
                     let mut birdies = Vec::new();
-                    if rng.next_f64() < 0.28 {
-                        let nb = if rng.next_f64() < 0.6 { 1 } else { 2 };
+                    if rng.next_f64() < 0.34 {
+                        let nb = (rng.next_u64() % 3 + 1) as usize;
                         for _ in 0..nb {
                             birdies.push(rand_uniform(&mut rng, 500.0, 2300.0));
                         }
                     }
-                    let hum = if rng.next_f64() < 0.25 {
-                        rand_uniform(&mut rng, 0.05, 0.20)
+                    let hum = if rng.next_f64() < 0.30 {
+                        rand_uniform(&mut rng, 0.05, 0.25)
                     } else {
                         0.0
                     };
@@ -153,8 +156,16 @@ fn main() {
                     let is_clear_only = rng.next_f64() < 0.42;
                     let mut busy_windows: Vec<(f64, f64, &'static str)> = Vec::new();
                     if !is_clear_only {
-                        let sig_start = rand_uniform(&mut rng, 21.5, 25.0);
-                        let sig_dur = rand_uniform(&mut rng, 10.0, 15.0);
+                        let sig_start = if steady_state {
+                            rand_uniform(&mut rng, 66.0, 74.0)
+                        } else {
+                            rand_uniform(&mut rng, 21.5, 25.0)
+                        };
+                        let sig_dur = if steady_state {
+                            rand_uniform(&mut rng, 12.0, 16.0)
+                        } else {
+                            rand_uniform(&mut rng, 10.0, 15.0)
+                        };
                         let sig_len = (sig_dur * FS) as usize;
                         let start_idx = (sig_start * FS) as usize;
                         let max_f = if exclude_ohfd { 2320.0 } else { (f_hi - 220.0).max(1600.0) };

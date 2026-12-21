@@ -1357,7 +1357,7 @@ impl ApiInner {
                         "ok": true,
                         "cmd": cmd,
                         "busy_ml_mode": norm,
-                        "ml_busy_model_version": ohf_rig::ML_BUSY_MODEL_VERSION,
+                        "ml_busy_model_version": self.engine.busy_ml_model_version(),
                     }),
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
@@ -3003,10 +3003,8 @@ mod tests {
         let r_shadow = inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"shadow"}"#, 1);
         assert_eq!(r_shadow["ok"], json!(true));
         assert_eq!(r_shadow["busy_ml_mode"], json!("shadow"));
-        assert_eq!(
-            r_shadow["ml_busy_model_version"],
-            json!(ohf_rig::ML_BUSY_MODEL_VERSION)
-        );
+        // MockRigBackend has no BUSY detector, so ml_busy_model_version must be null (not hardcoded).
+        assert_eq!(r_shadow["ml_busy_model_version"], JsonValue::Null);
         assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("shadow"));
         assert_ne!(
             fp0,

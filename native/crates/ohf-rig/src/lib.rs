@@ -25,8 +25,8 @@ pub mod udp;
 #[cfg(feature = "hardware")]
 pub use audio::{probe_audio_devices, AudioError, SincResampler, SoundcardConfig, SoundcardRigBackend};
 pub use busy::{
-    format_busy_levels, read_wav_mono, replay_busy, BusyDetectorConfig, BusyReplaySummary,
-    ChannelBusyDetector, StatBaseline, UNKNOWN_BAND,
+    format_busy_levels, read_wav_mono, replay_busy, replay_busy_with_mode, BusyDetectorConfig,
+    BusyReplaySummary, ChannelBusyDetector, StatBaseline, UNKNOWN_BAND,
 };
 pub use ml_busy::{
     BusyGbdtModel, BusyGbdtNode, BusyHopInputs, BusyMlDecision, BusyMlMode, BusyMlTracker,

@@ -1715,6 +1715,9 @@ impl ChannelBusyDetector {
         if raw_total_db < self.min_signal_db {
             self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
             self.prev_raw_total_db = None;
+            self.ml_tracker.reset();
+            self.last_ml_features = None;
+            self.last_ml_decision = None;
             self.votes.push(false);
             if self.votes.len() > self.votes_window {
                 self.votes.remove(0);
@@ -2125,15 +2128,28 @@ impl ChannelBusyDetector {
             let (sub_flux_db, tonal_ema_db, wide_excess_ema_db, wide_excess_std_db, crest_ema_db) =
                 self.ml_tracker
                     .update(&sub_db, &ml_nba_idx, tonal_f, wide_f, crest_f);
+            // Compute the 4 threshold-relative margin features against un-offset thresholds so
+            // operator `threshold_offset_db` is applied cleanly once via `eff_logit_thresh`
+            // inside `ml_classify_busy_hop` (preventing sensitivity double-counting).
+            let off_db = if self.threshold_offset_db.is_finite() {
+                self.threshold_offset_db
+            } else {
+                0.0
+            };
+            let unoffset_wide_margin = if wide_margin_db.is_finite() {
+                wide_margin_db + off_db
+            } else {
+                wide_margin_db
+            };
             let hop_inp = BusyHopInputs {
                 tonal_db,
                 peak_db,
                 wide_excess_db,
-                tonal_margin_db: tonal_db - self.tonal_thresh_db,
-                peak_margin_db: peak_db - self.peak_thresh_db,
-                wide_margin_db,
+                tonal_margin_db: tonal_db - (self.tonal_thresh_db - off_db),
+                peak_margin_db: peak_db - (self.peak_thresh_db - off_db),
+                wide_margin_db: unoffset_wide_margin,
                 slow_contrast_db: self.slow_contrast_db,
-                slow_margin_db: self.slow_contrast_db - self.slow_thresh_db,
+                slow_margin_db: self.slow_contrast_db - (self.slow_thresh_db - off_db),
                 slow_confirm_db: self.slow_confirm_contrast_db,
                 spectral_flatness: ml_spectral_flatness,
                 active_sub_spread_db: ml_sub_spread_db,
@@ -2154,12 +2170,13 @@ impl ChannelBusyDetector {
             let feats = extract_busy_ml_features(&hop_inp);
             self.last_ml_features = Some(feats);
             if self.ml_mode != BusyMlMode::Classic {
-                let strong_guardrail = tonal_db.is_finite()
-                    && peak_db.is_finite()
-                    && (tonal_db >= self.tonal_thresh_db + 4.0
-                        || peak_db >= self.peak_thresh_db + 4.0
-                        || (wide_margin_db.is_finite() && wide_margin_db >= 4.0 && !self.last_static)
-                        || (slow_busy && self.slow_contrast_db >= self.slow_thresh_db + 3.0));
+                // Strong non-impulsive signal guardrail: never let impulsive static crashes
+                // (`self.last_static`) force BUSY when Classic suppressed them.
+                let strong_guardrail = (!self.last_static
+                    && ((tonal_db.is_finite() && tonal_db >= self.tonal_thresh_db + 4.0)
+                        || (peak_db.is_finite() && peak_db >= self.peak_thresh_db + 4.0)
+                        || (wide_margin_db.is_finite() && wide_margin_db >= 4.0)))
+                    || (slow_busy && self.slow_contrast_db >= self.slow_thresh_db + 3.0);
                 let dec = ml_classify_busy_hop(&feats, self.threshold_offset_db, strong_guardrail);
                 self.last_ml_decision = Some(dec);
                 match self.ml_mode {
@@ -2224,7 +2241,7 @@ impl ChannelBusyDetector {
             if ml_triggered_only {
                 if let Some(dec) = self.last_ml_decision {
                     branches.push("ml");
-                    margins.insert("ml".into(), round2(f64::from(dec.margin)));
+                    margins.insert("ml".into(), round2(f64::from(dec.eff_margin)));
                 }
             }
         }
@@ -2366,7 +2383,11 @@ pub fn format_busy_levels(levels: &BusyLevelsSnapshot) -> String {
             {
                 for (k, v) in obj {
                     if let Some(val) = v.as_f64() {
-                        mparts.push(format!("{k} {val:+.1} dB"));
+                        if k == "ml" {
+                            mparts.push(format!("{k} {val:+.1} logit"));
+                        } else {
+                            mparts.push(format!("{k} {val:+.1} dB"));
+                        }
                     }
                 }
             }
@@ -2571,6 +2592,27 @@ pub fn replay_busy(
     band: Option<&str>,
     every_sec: f64,
 ) -> (BusyReplaySummary, Vec<JsonMap<String, JsonValue>>) {
+    replay_busy_with_mode(
+        samples,
+        rate,
+        sensitivity,
+        offset_db,
+        band,
+        every_sec,
+        BusyMlMode::Classic,
+    )
+}
+
+/// Replay a receive buffer through [`ChannelBusyDetector`] with an explicit [`BusyMlMode`].
+pub fn replay_busy_with_mode(
+    samples: &[f64],
+    rate: u32,
+    sensitivity: &str,
+    offset_db: f64,
+    band: Option<&str>,
+    every_sec: f64,
+    ml_mode: BusyMlMode,
+) -> (BusyReplaySummary, Vec<JsonMap<String, JsonValue>>) {
     let fs = AUDIO_FS_HZ;
     let x: Vec<f64> = if rate != fs && !samples.is_empty() {
         let new_len = ((samples.len() as f64) * (fs as f64) / (rate as f64)) as usize;
@@ -2594,6 +2636,7 @@ pub fn replay_busy(
         threshold_offset_db: bs.offset_db,
         votes_needed: bs.votes_needed,
         votes_window: bs.votes_window,
+        ml_mode,
         ..BusyDetectorConfig::default()
     };
     let mut det = ChannelBusyDetector::new(cfg);
@@ -2856,5 +2899,105 @@ mod ml_busy_integration_tests {
         assert_eq!(det_hi.ml_mode(), BusyMlMode::Classic);
         assert!(det_hi.last_ml_decision().is_none());
         assert!(det_hi.last_ml_features().is_none());
+    }
+
+    #[test]
+    fn ml_busy_offset_does_not_double_count_and_silence_resets_tracker() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let mut det0 = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            threshold_offset_db: 0.0,
+            ..Default::default()
+        });
+        let mut det6 = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            threshold_offset_db: 6.0,
+            ..Default::default()
+        });
+        let frames = synth_noise_and_tone(80, hop, fs, 1.0, 50);
+        for f in &frames {
+            det0.push(f);
+            det6.push(f);
+        }
+        let f0 = det0.last_ml_features().expect("features at 0 dB offset");
+        let f6 = det6.last_ml_features().expect("features at +6 dB offset");
+        // Un-offset margin features (indices 3, 4, 5, 7) must not shift by -6 dB.
+        for idx in [3usize, 4, 5, 7] {
+            assert!(
+                (f0[idx] - f6[idx]).abs() < 1e-3,
+                "margin feature[{idx}] double-counted threshold_offset_db: f0={} f6={}",
+                f0[idx],
+                f6[idx]
+            );
+        }
+        let d0 = det0.last_ml_decision().unwrap();
+        let d6 = det6.last_ml_decision().unwrap();
+        assert!(
+            ((d0.eff_margin - d6.eff_margin) - 0.35 * 6.0).abs() < 1e-3,
+            "eff_margin should shift cleanly by -0.35*offset: d0={} d6={}",
+            d0.eff_margin,
+            d6.eff_margin
+        );
+
+        // Digital silence (< min_signal_db) across a full FFT window clears stale ML decision & features.
+        let silence = vec![0.0_f64; hop];
+        for _ in 0..6 {
+            det0.push(&silence);
+        }
+        assert!(det0.last_ml_decision().is_none());
+        assert!(det0.last_ml_features().is_none());
+
+        // format_busy_levels renders "ml" branch margin in logit, not dB.
+        let mut snap = det6.busy_levels_snapshot();
+        snap.fields.insert("branch".into(), json!("ml"));
+        snap.fields
+            .insert("branch_margins_db".into(), json!({"ml": 1.4, "tonal": -0.5}));
+        let formatted = format_busy_levels(&snap);
+        assert!(formatted.contains("ml +1.4 logit"), "got: {formatted}");
+        assert!(formatted.contains("tonal -0.5 dB"), "got: {formatted}");
+    }
+
+    #[test]
+    fn ml_busy_strong_guardrail_respects_impulsive_static_gate() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let mut det = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            ..Default::default()
+        });
+        // Warm up floor with clean noise.
+        let frames = synth_noise_and_tone(70, hop, fs, 1.0, 999);
+        for f in &frames {
+            det.push(f);
+        }
+        // Inject repeated brief 2 ms static crashes (spaced 3 hops apart so p95 rises above
+        // static_crest_db while remaining non-sustained -> det.last_static == true) containing
+        // a brief tonal ring that would previously have tripped strong_guardrail on tonal_db.
+        let mut saw_static = false;
+        for step in 0..20 {
+            let mut chunk = frames[50 + step].clone();
+            if step % 3 == 0 {
+                for (k, sample) in chunk.iter_mut().enumerate().take(96) {
+                    let env = (-((k as f64) / 24.0)).exp();
+                    *sample +=
+                        0.65 * env * (2.0 * std::f64::consts::PI * 1500.0 * (k as f64) / fs).sin();
+                }
+            }
+            det.push(&chunk);
+            if det.last_static {
+                saw_static = true;
+                let dec = det.last_ml_decision().expect("ml decision recorded");
+                assert!(
+                    !dec.guardrail_forced,
+                    "strong_guardrail must never force BUSY when impulsive static gate is active (step={step})"
+                );
+            }
+        }
+        assert!(
+            saw_static,
+            "test spikes must trip the impulsive static gate (last crest={:.1} dB)",
+            det.last_crest_db
+        );
     }
 }

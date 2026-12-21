@@ -31,7 +31,7 @@ use ohf_phy::HarqPhyModem;
 use ohf_proto::telemetry::{state_flags, tag_flags};
 use ohf_proto::{resolve_profile_arg, GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 use ohf_rig::{
-    find_rigctld, list_serial_ports, probe_audio_devices, read_wav_mono, replay_busy, CivPtt,
+    find_rigctld, list_serial_ports, probe_audio_devices, read_wav_mono, replay_busy_with_mode, CivPtt,
     FlrigPtt, KenwoodCatPtt, KenwoodPttMode, ManagedRigctld, PttDriver, RigctldPtt, SerialPin,
     SerialPtt, SoundcardConfig, SoundcardRigBackend, UdpAudioBackend, VoxPtt,
 };
@@ -476,6 +476,16 @@ fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
         eprintln!("--offset must be a finite number");
         return ExitCode::from(2);
     }
+    let ml_mode = match ohf_rig::BusyMlMode::parse(&cli.busy_ml_mode) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "[ohf-modemd] Invalid --busy-ml-mode {:?}: expected classic, shadow, or ml",
+                cli.busy_ml_mode
+            );
+            return ExitCode::from(2);
+        }
+    };
     let (samples, rate) = match read_wav_mono(wav) {
         Ok(v) => v,
         Err(e) => {
@@ -483,13 +493,14 @@ fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (summary, rows) = replay_busy(
+    let (summary, rows) = replay_busy_with_mode(
         &samples,
         rate,
         &cli.sensitivity,
         cli.offset,
         cli.band.as_deref(),
         cli.every,
+        ml_mode,
     );
     if let Some(ref csv_path) = cli.csv {
         if !rows.is_empty() {

@@ -212,6 +212,9 @@ impl BusyMlTracker {
         wide_excess_db: f32,
         crest_db: f32,
     ) -> (f32, f32, f32, f32, f32) {
+        let tonal_db = clean_f32_val(tonal_db, -10.0, 45.0, 0.0);
+        let wide_excess_db = clean_f32_val(wide_excess_db, -15.0, 45.0, 0.0);
+        let crest_db = clean_f32_val(crest_db, 0.0, 40.0, 0.0);
         let sub_flux = if self.prev_sub_db.len() == sub_db.len() && !nba_idx.is_empty() {
             let mut sum = 0.0_f64;
             let mut cnt = 0usize;
@@ -319,6 +322,15 @@ fn clean_f32(v: f64, lo: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
+#[inline]
+fn clean_f32_val(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 /// Extract the exact 24-element level-invariant feature vector for GBDT classification.
 pub fn extract_busy_ml_features(inp: &BusyHopInputs) -> [f32; ML_BUSY_NUM_FEATURES] {
     [
@@ -341,11 +353,11 @@ pub fn extract_busy_ml_features(inp: &BusyHopInputs) -> [f32; ML_BUSY_NUM_FEATUR
         if inp.impulsive_static_flag { 1.0 } else { 0.0 },
         if inp.signal_evidence_flag { 1.0 } else { 0.0 },
         clean_f32(inp.hop_pwr_jump_db, -20.0, 25.0, 0.0),
-        inp.sub_flux_db.clamp(0.0, 30.0),
-        inp.tonal_ema_db.clamp(-10.0, 45.0),
-        inp.wide_excess_ema_db.clamp(-15.0, 45.0),
-        inp.wide_excess_std_db.clamp(0.0, 25.0),
-        inp.crest_ema_db.clamp(0.0, 40.0),
+        clean_f32_val(inp.sub_flux_db, 0.0, 30.0, 0.0),
+        clean_f32_val(inp.tonal_ema_db, -10.0, 45.0, 0.0),
+        clean_f32_val(inp.wide_excess_ema_db, -15.0, 45.0, 0.0),
+        clean_f32_val(inp.wide_excess_std_db, 0.0, 25.0, 0.0),
+        clean_f32_val(inp.crest_ema_db, 0.0, 40.0, 0.0),
     ]
 }
 
@@ -354,7 +366,10 @@ pub fn extract_busy_ml_features(inp: &BusyHopInputs) -> [f32; ML_BUSY_NUM_FEATUR
 pub struct BusyMlDecision {
     pub ml_busy: bool,
     pub prob: f32,
+    /// Raw GBDT log-odds margin before operator sensitivity threshold shift.
     pub margin: f32,
+    /// Effective log-odds margin above the active sensitivity cutoff (`margin - eff_logit_thresh`).
+    pub eff_margin: f32,
     pub guardrail_forced: bool,
 }
 
@@ -362,8 +377,8 @@ pub struct BusyMlDecision {
 ///
 /// - `strong_guardrail`: when `true`, an unmistakably strong non-impulsive signal is present and
 ///   BUSY is forced `true` regardless of ML score so the detector can never suppress a clear QSO.
-/// - `threshold_offset_db`: operator sensitivity offset (`0 dB` normal, `+15 dB` low, etc.), mapped
-///   smoothly to a log-odds shift (`0.22 * offset_db`).
+/// - `threshold_offset_db`: operator sensitivity offset (`0 dB` normal, `+3 dB` low, plus optional
+///   extra offset trim), mapped smoothly to a log-odds cutoff (`0.35 * offset_db`).
 pub fn ml_classify_busy_hop(
     features: &[f32; ML_BUSY_NUM_FEATURES],
     threshold_offset_db: f64,
@@ -391,18 +406,21 @@ pub(crate) fn ml_classify_busy_hop_with_model(
         0.0
     };
     let eff_logit_thresh = 0.35 * off;
+    let eff_margin = margin - eff_logit_thresh;
     if strong_guardrail {
         return BusyMlDecision {
             ml_busy: true,
             prob,
             margin,
+            eff_margin,
             guardrail_forced: true,
         };
     }
     BusyMlDecision {
-        ml_busy: margin >= eff_logit_thresh,
+        ml_busy: eff_margin >= 0.0,
         prob,
         margin,
+        eff_margin,
         guardrail_forced: false,
     }
 }
@@ -463,8 +481,55 @@ mod tests {
             trees: &[],
             nodes: &[],
         };
-        assert!(ml_classify_busy_hop_with_model(&borderline, &feats, 0.0, false).ml_busy);
-        assert!(!ml_classify_busy_hop_with_model(&borderline, &feats, 15.0, false).ml_busy);
+        let d_norm = ml_classify_busy_hop_with_model(&borderline, &feats, 0.0, false);
+        let d_low = ml_classify_busy_hop_with_model(&borderline, &feats, 3.0, false);
+        assert!(d_norm.ml_busy && d_norm.eff_margin > 0.0);
+        assert!(!d_low.ml_busy && d_low.eff_margin < 0.0);
+        // Negative offset yields positive eff_margin whenever ML trips even if raw margin < 0.
+        let neg_margin = BusyGbdtModel {
+            base_score: -0.4,
+            trees: &[],
+            nodes: &[],
+        };
+        let d_neg = ml_classify_busy_hop_with_model(&neg_margin, &feats, -3.0, false);
+        assert!(d_neg.ml_busy && d_neg.eff_margin > 0.0);
+    }
+
+    #[test]
+    fn nan_inputs_in_tracker_and_extractor_always_produce_finite_features() {
+        let mut tr = BusyMlTracker::new();
+        let (flux, t_ema, w_ema, w_std, c_ema) =
+            tr.update(&[f64::NAN, 1.0], &[0, 1], f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        assert!(flux.is_finite() && t_ema.is_finite() && w_ema.is_finite() && w_std.is_finite() && c_ema.is_finite());
+
+        let inp = BusyHopInputs {
+            tonal_db: f64::NAN,
+            peak_db: f64::INFINITY,
+            wide_excess_db: f64::NEG_INFINITY,
+            tonal_margin_db: f64::NAN,
+            peak_margin_db: f64::NAN,
+            wide_margin_db: f64::NAN,
+            slow_contrast_db: f64::NAN,
+            slow_margin_db: f64::NAN,
+            slow_confirm_db: f64::NAN,
+            spectral_flatness: f64::NAN,
+            active_sub_spread_db: f64::NAN,
+            frac_sub_ge_3db: f64::NAN,
+            frac_sub_ge_6db: f64::NAN,
+            sub_peak_concentration: f64::NAN,
+            crest_db: f64::NAN,
+            sustained_energy: false,
+            impulsive_static_flag: false,
+            signal_evidence_flag: false,
+            hop_pwr_jump_db: f64::NAN,
+            sub_flux_db: f32::NAN,
+            tonal_ema_db: f32::INFINITY,
+            wide_excess_ema_db: f32::NEG_INFINITY,
+            wide_excess_std_db: f32::NAN,
+            crest_ema_db: f32::NAN,
+        };
+        let feats = extract_busy_ml_features(&inp);
+        assert!(feats.iter().all(|v| v.is_finite()), "all 24 features must be finite: {feats:?}");
     }
 
     #[test]
@@ -472,12 +537,15 @@ mod tests {
     fn rust_f32_busy_gbdt_evaluator_matches_sklearn_validation_fixtures() {
         assert_ne!(ML_BUSY_MODEL_VERSION, "stub-v0");
         assert!(!ML_BUSY_MODEL.trees.is_empty());
-        let fixtures: [([f32; ML_BUSY_NUM_FEATURES], f32); 5] = [
-            ([5.33881, 2.97967, 0.37798, -3.66119, -5.02033, -5.62202, 3.37700, -10.62300, 5.94127, 0.66212, 10.56783, 0.17647, 0.00000, 0.23447, 3.10748, 0.00000, 0.00000, 0.00000, 0.19442, 4.12169, 5.21915, 0.17007, 0.61236, 3.14270], 0.008316_f32),
-            ([4.01279, 1.81418, 0.66009, -4.98721, -6.18582, -5.33991, 1.25543, -12.74457, 2.71076, 0.76078, 9.09078, 0.22222, 0.00000, 0.25825, 3.69166, 0.00000, 0.00000, 0.00000, 0.09247, 3.36267, 5.53028, 0.19422, 0.63370, 3.61082], 0.009034_f32),
-            ([5.96523, 1.90716, 0.35455, -3.03477, -6.09284, -5.64545, 5.45423, -8.54577, 22.40889, 0.70782, 9.09508, 0.06452, 0.00000, 0.24470, 1.43400, 0.00000, 0.00000, 0.00000, -0.41275, 3.15446, 4.96575, 0.61541, 0.61155, 1.46552], 0.021806_f32),
-            ([8.51255, 3.77791, -1.14860, -0.48745, -4.22209, -7.14860, 2.25648, -11.74352, 1.39706, 0.69462, 8.24046, 0.08824, 0.00000, 0.29959, 2.41873, 0.00000, 0.00000, 0.00000, 0.15988, 4.42648, 6.81252, -0.64528, 0.57638, 2.26821], 0.012207_f32),
-            ([4.66302, 2.62998, -0.98672, -4.33698, -5.37002, -6.98672, 2.65529, -11.34471, 3.42480, 0.78680, 7.19458, 0.02941, 0.00000, 0.21459, 3.24454, 0.00000, 0.00000, 1.00000, -1.67570, 4.13787, 5.58898, -0.16672, 0.62506, 2.99891], 0.006748_f32),
+        // 3 clear (y=0) + 3 busy (y=1) validation rows from train_busy.py covering both
+        // early-session and steady-state (>60 s) regimes and both low/high probabilities.
+        let fixtures: [([f32; ML_BUSY_NUM_FEATURES], f32); 6] = [
+            ([6.23138, 3.00090, 0.59980, -2.76862, -4.99910, -5.40020, 2.78483, -11.21517, 2.04877, 0.75006, 7.75565, 0.20690, 0.03448, 0.25159, 1.05682, 0.00000, 0.00000, 0.00000, -0.51876, 3.36224, 5.96361, 0.62361, 0.63735, 1.05946], 0.004638_f32),
+            ([5.45864, 2.20334, 2.28012, -4.50279, -5.79666, -3.71988, 2.66176, -2.33824, 5.84531, 0.70317, 9.07185, 0.23529, 0.08824, 0.26935, 3.11736, 0.00000, 0.00000, 0.00000, 0.79205, 3.71688, 5.45942, 1.84752, 0.47664, 3.02508], 0.005171_f32),
+            ([3.29237, 3.10300, -0.11351, -6.80644, -4.89700, -6.11351, 8.15287, -3.29539, 19.66967, 0.79943, 7.56153, 0.11111, 0.00000, 0.24166, 1.66652, 0.00000, 0.00000, 0.00000, -0.54821, 3.37442, 4.99417, -0.01877, 0.54146, 1.61164], 0.009737_f32),
+            ([6.86552, 2.17281, 0.12054, -2.13448, -5.82719, -5.87946, 2.16181, -11.83819, 20.11090, 0.63538, 11.03978, 0.17241, 0.03448, 0.29608, 1.14136, 0.00000, 0.00000, 0.00000, -0.04827, 3.90150, 5.50474, 0.32932, 0.75886, 1.16467], 0.004574_f32),
+            ([21.12385, 17.98266, 6.91107, 11.21403, 9.98266, 0.91107, 14.78337, 9.78337, 14.86883, 0.20548, 7.10072, 0.23529, 0.05882, 0.81770, 6.49474, 0.00000, 0.00000, 1.00000, 0.57023, 2.93720, 18.45227, 5.30596, 2.82381, 6.40034], 0.991504_f32),
+            ([25.73509, 26.74854, 14.90370, 16.73509, 18.74854, 8.90370, 30.79938, 19.40249, 34.31697, 0.03961, 9.07742, 0.22222, 0.07407, 0.97408, 4.16484, 0.00000, 0.00000, 1.00000, 0.06289, 2.85823, 24.87986, 13.64483, 2.79876, 4.04540], 0.990086_f32),
         ];
         for (i, (feats, exp_p)) in fixtures.iter().enumerate() {
             let got = ML_BUSY_MODEL.predict_proba(feats);

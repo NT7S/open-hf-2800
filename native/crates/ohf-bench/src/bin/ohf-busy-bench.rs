@@ -1,8 +1,9 @@
-//! Held-out 20-scenario HF Channel-Busy A/B benchmark (`classic` vs `shadow` vs `ml`).
+//! Held-out 26-scenario HF Channel-Busy A/B benchmark (`classic` vs `shadow` vs `ml`).
 //!
-//! Uses strictly disjoint PRNG seeds (`50_000..50_019`, never seen by `ohf-busy-datagen` at
-//! `200_000+`) across 8 CLEAR interference/QRN/birdie scenarios and 12 weak-to-ultraweak BUSY
-//! scenarios (FT8, CW, SSB voice, RTTY, PSK31, Open-HF-2800 N1/G2 — both clean and buried in QRN).
+//! Uses strictly disjoint PRNG seeds (`50_000..50_025`, never seen by `ohf-busy-datagen` at
+//! `200_000+`) across 11 CLEAR interference/QRN/birdie scenarios and 15 weak-to-ultraweak BUSY
+//! scenarios — covering both early-session (45 s) and steady-state (96 s, `adapt_ready == true`
+//! with mature `slow_stat`) operating regimes.
 
 use clap::Parser;
 use ohf_bench::busy_sim::{
@@ -16,7 +17,7 @@ use ohf_proto::GearId;
 use ohf_rig::{BusyDetectorConfig, BusyMlMode, ChannelBusyDetector, ML_BUSY_MODEL_VERSION};
 
 #[derive(Parser)]
-#[command(name = "ohf-busy-bench", about = "Held-out 16-scenario Classic vs Shadow vs ML BUSY benchmark")]
+#[command(name = "ohf-busy-bench", about = "Held-out 26-scenario Classic vs Shadow vs ML BUSY benchmark (early + steady-state)")]
 struct Cli {
     /// Optional sensitivity preset ("normal" or "low").
     #[arg(long, default_value = "normal")]
@@ -31,6 +32,7 @@ struct BusyScenario {
     is_busy: bool,
     exclude_ohfd: bool,
     audio: Vec<f64>,
+    sig_start_s: f64,
     eval_start_s: f64,
     eval_end_s: f64,
 }
@@ -49,7 +51,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
 
     let mut out = Vec::new();
 
-    // --- 6 CLEAR scenarios (target: 0% False-BUSY) ---
+    // --- 8 early-session CLEAR scenarios (target: 0% False-BUSY) ---
     {
         let mut rng = Rng64::from_seed(50_000);
         let audio = gen_band_noise(n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
@@ -58,6 +60,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -71,6 +74,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -84,6 +88,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -97,6 +102,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -109,6 +115,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -123,6 +130,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: true,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -137,6 +145,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s: 0.0,
             eval_start_s: 8.0,
             eval_end_s: 28.0,
         });
@@ -152,12 +161,13 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: false,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
     }
 
-    // --- 10 BUSY scenarios (target: high True-BUSY Recall, fast TTD) ---
+    // --- 12 early-session BUSY scenarios (target: high True-BUSY Recall, fast TTD) ---
     {
         let mut rng = Rng64::from_seed(50_006);
         let mut audio = gen_band_noise(n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
@@ -168,6 +178,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -183,6 +194,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -197,6 +209,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -212,6 +225,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -226,6 +240,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -241,6 +256,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -255,6 +271,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -269,6 +286,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -283,6 +301,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -307,6 +326,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -322,6 +342,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
         });
@@ -337,8 +358,115 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             is_busy: true,
             exclude_ohfd: false,
             audio,
+            sig_start_s,
             eval_start_s,
             eval_end_s,
+        });
+    }
+
+    // --- 6 steady-state (96 s) scenarios evaluated at t = 70..92 s (`adapt_ready == true`,
+    // mature `slow_stat`) to verify post-adaptation stability & weak-signal recall ---
+    let ss_dur_s = 96.0;
+    let ss_n = (ss_dur_s * FS) as usize;
+    let ss_sig_start_s = 69.0;
+    let ss_eval_start_s = 70.0;
+    let ss_eval_end_s = 92.0;
+    let ss_sig_dur_s = 23.0;
+    let ss_sig_len = (ss_sig_dur_s * FS) as usize;
+    let ss_sig_idx = (ss_sig_start_s * FS) as usize;
+
+    // Steady-state CLEAR #1: AWGN band noise after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_020);
+        let audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        out.push(BusyScenario {
+            name: "steady_clear_awgn_96s",
+            is_busy: false,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
+        });
+    }
+    // Steady-state CLEAR #2: heavy 80m storm QRN after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_021);
+        let mut audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        add_static_crashes(&mut audio, noise_rms, 5.5, 13.0, 25.0, 300.0, 2700.0, &mut rng);
+        out.push(BusyScenario {
+            name: "steady_clear_80m_storm_qrn_96s",
+            is_busy: false,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
+        });
+    }
+    // Steady-state CLEAR #3: shack birdies + hum + moderate QRN after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_022);
+        let mut audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 1.5, &mut rng);
+        add_static_crashes(&mut audio, noise_rms, 3.0, 11.0, 21.0, 300.0, 2700.0, &mut rng);
+        add_birdies_and_hum(&mut audio, noise_rms, &[820.0, 1640.0], 11.0, 0.18, &mut rng);
+        out.push(BusyScenario {
+            name: "steady_clear_birdies_hum_qrn_96s",
+            is_busy: false,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
+        });
+    }
+    // Steady-state BUSY #1: weak FT8 -10 dB arriving after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_023);
+        let mut audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        let sig = gen_ft8_signal(ss_sig_len, 1410.0, -10.0, noise_rms, 0.35, &mut rng);
+        mix_segment(&mut audio, ss_sig_idx, &sig);
+        out.push(BusyScenario {
+            name: "steady_busy_ft8_neg10db_96s",
+            is_busy: true,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
+        });
+    }
+    // Steady-state BUSY #2: weak CW -4 dB in 80m QRN arriving after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_024);
+        let mut audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        add_static_crashes(&mut audio, noise_rms, 2.2, 10.0, 19.0, 300.0, 2700.0, &mut rng);
+        let sig = gen_cw_signal(ss_sig_len, 940.0, 18.0, -4.0, noise_rms, 0.4, &mut rng);
+        mix_segment(&mut audio, ss_sig_idx, &sig);
+        out.push(BusyScenario {
+            name: "steady_busy_cw_neg4db_in_qrn_96s",
+            is_busy: true,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
+        });
+    }
+    // Steady-state BUSY #3: weak SSB voice +2 dB arriving after >70 s adaptation
+    {
+        let mut rng = Rng64::from_seed(50_025);
+        let mut audio = gen_band_noise(ss_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        let sig = gen_ssb_voice(ss_sig_len, 2.0, noise_rms, 0.3, &mut rng);
+        mix_segment(&mut audio, ss_sig_idx, &sig);
+        out.push(BusyScenario {
+            name: "steady_busy_ssb_plus2db_96s",
+            is_busy: true,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: ss_sig_start_s,
+            eval_start_s: ss_eval_start_s,
+            eval_end_s: ss_eval_end_s,
         });
     }
 
@@ -349,6 +477,7 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
 struct EvalResult {
     busy_pct: f64,
     ttd_sec: Option<f64>,
+    adapt_ready_at_eval: bool,
 }
 
 fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> EvalResult {
@@ -369,15 +498,31 @@ fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> Eval
     let mut eval_hops = 0u64;
     let mut busy_hops = 0u64;
     let mut first_busy_s: Option<f64> = None;
+    let mut pre_sig_busy = false;
+    let mut adapt_ready_at_eval = false;
 
     while pos + hop <= sc.audio.len() {
         let b = det.push(&sc.audio[pos..pos + hop]);
         let t_s = ((pos + hop) as f64) / FS;
         pos += hop;
-        if sc.is_busy && t_s >= 21.0 && first_busy_s.is_none() && b {
-            first_busy_s = Some(t_s - 21.0);
+        if sc.is_busy && t_s < sc.sig_start_s {
+            pre_sig_busy = b;
+        } else if sc.is_busy && t_s >= sc.sig_start_s && first_busy_s.is_none() {
+            if !b {
+                // Once BUSY drops after a pre-signal false alarm, allow normal TTD measurement.
+                pre_sig_busy = false;
+            } else if !pre_sig_busy {
+                first_busy_s = Some(t_s - sc.sig_start_s);
+            }
         }
         if t_s >= sc.eval_start_s && t_s <= sc.eval_end_s {
+            if eval_hops == 0 {
+                adapt_ready_at_eval = det
+                    .adaptive_levels()
+                    .get("adapt_ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
             eval_hops += 1;
             if b {
                 busy_hops += 1;
@@ -387,6 +532,7 @@ fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> Eval
     EvalResult {
         busy_pct: 100.0 * (busy_hops as f64) / (eval_hops.max(1) as f64),
         ttd_sec: first_busy_s,
+        adapt_ready_at_eval,
     }
 }
 
@@ -394,14 +540,16 @@ fn main() {
     let cli = Cli::parse();
     let scenarios = build_heldout_scenarios();
     println!(
-        "=== Held-Out 20-Scenario HF BUSY A/B Benchmark (model={}, sensitivity={}) ===",
-        ML_BUSY_MODEL_VERSION, cli.sensitivity
+        "=== Held-Out {}-Scenario HF BUSY A/B Benchmark (model={}, sensitivity={}) ===",
+        scenarios.len(),
+        ML_BUSY_MODEL_VERSION,
+        cli.sensitivity
     );
     println!(
-        "{:<34} | {:>5} | {:>10} | {:>10} | {:>10} | {:>8}",
-        "Scenario", "Truth", "Classic %", "Shadow %", "ML %", "Delta"
+        "{:<34} | {:>5} | {:>5} | {:>10} | {:>10} | {:>10} | {:>8}",
+        "Scenario", "Truth", "Adapt", "Classic %", "Shadow %", "ML %", "Delta"
     );
-    println!("{}", "-".repeat(92));
+    println!("{}", "-".repeat(100));
 
     let mut cl_fprs = Vec::new();
     let mut ml_fprs = Vec::new();
@@ -417,9 +565,10 @@ fn main() {
         max_shadow_diff = max_shadow_diff.max((rs.busy_pct - rc.busy_pct).abs());
         let delta = rm.busy_pct - rc.busy_pct;
         println!(
-            "{:<34} | {:>5} | {:>9.1}% | {:>9.1}% | {:>9.1}% | {:>+7.1}%",
+            "{:<34} | {:>5} | {:>5} | {:>9.1}% | {:>9.1}% | {:>9.1}% | {:>+7.1}%",
             sc.name,
             if sc.is_busy { "BUSY" } else { "CLEAR" },
+            if rm.adapt_ready_at_eval { "yes" } else { "no" },
             rc.busy_pct,
             rs.busy_pct,
             rm.busy_pct,

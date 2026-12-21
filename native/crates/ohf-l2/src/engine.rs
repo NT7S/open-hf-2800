@@ -2575,6 +2575,10 @@ impl OpenHFLinkEngine {
             bytes_tx_wire: 0,
         };
 
+        if st.busy_ml_mode != "classic" {
+            let _ = backend.request_busy_ml_mode(&st.busy_ml_mode);
+        }
+
         Ok(Self {
             core: Arc::new(EngineCore {
                 backend,
@@ -5020,9 +5024,11 @@ impl OpenHFLinkEngine {
             let mut st = self.core.state.lock().unwrap();
             let prev = st.busy_ml_mode.clone();
             st.busy_ml_mode = norm.to_owned();
+            // Apply to backend while holding state lock so concurrent callers cannot desync
+            // `LinkStatus.busy_ml_mode` from `ChannelBusyDetector` (matches `set_busy_settings`).
+            let _ = self.core.backend.request_busy_ml_mode(norm);
             prev != norm
         };
-        let _ = self.core.backend.request_busy_ml_mode(norm);
         if changed {
             self.core.trace(&format!(
                 "[BUSY] ML policy mode set to {norm} (model {})",
@@ -5038,6 +5044,10 @@ impl OpenHFLinkEngine {
 
     pub fn busy_ml_mode(&self) -> String {
         self.core.state.lock().unwrap().busy_ml_mode.clone()
+    }
+
+    pub fn busy_ml_model_version(&self) -> Option<&'static str> {
+        self.core.backend.busy_ml_model_version()
     }
 
     pub fn get_status(&self) -> LinkStatus {

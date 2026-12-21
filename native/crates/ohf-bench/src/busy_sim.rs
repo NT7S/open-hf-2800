@@ -435,22 +435,24 @@ pub fn gen_psk31_signal(
     let mut out = vec![0.0_f64; n_samples];
     let p0 = TAU * rng.next_f64();
     let mut sign = 1.0_f64;
+    let mut prev_sign = 1.0_f64;
     let mut flip = false;
     for (i, s) in out.iter_mut().enumerate() {
         let k = i % sym_len;
         if k == 0 {
+            prev_sign = sign;
             flip = rng.next_f64() < 0.5;
             if flip {
                 sign = -sign;
             }
         }
         let env = if flip {
-            (std::f64::consts::PI * (k as f64) / (sym_len as f64)).cos()
+            prev_sign * (std::f64::consts::PI * (k as f64) / (sym_len as f64)).cos()
         } else {
-            1.0
+            sign
         };
         let t = (i as f64) / FS;
-        *s = sign * env * (TAU * carrier_hz * t + p0).sin();
+        *s = env * (TAU * carrier_hz * t + p0).sin();
     }
     apply_slow_fading(&mut out, fading_hz, rng);
     let target_rms = noise_rms * 10.0_f64.powf(snr_2500_db / 20.0);

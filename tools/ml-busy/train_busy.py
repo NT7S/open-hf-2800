@@ -192,13 +192,19 @@ def main():
     args.out.write_text(rust_src, encoding="utf-8")
     print(f"Wrote {args.out} ({len(nodes)} total BusyGbdtNode entries)")
 
-    # Print 5 validation parity fixtures for Rust f32 unit test
+    # Print 3 clear + 3 busy validation parity fixtures for Rust f32 unit test
     p_full_va = clf_full.predict_proba(X_va)[:, 1]
-    idxs = [0, len(X_va) // 5, 2 * len(X_va) // 5, 3 * len(X_va) // 5, 4 * len(X_va) // 5]
+    neg_idxs = np.where(y_va == 0)[0]
+    pos_idxs = np.where(y_va == 1)[0]
+    pick = []
+    if len(neg_idxs) >= 3:
+        pick.extend([int(neg_idxs[0]), int(neg_idxs[len(neg_idxs) // 2]), int(neg_idxs[-1])])
+    if len(pos_idxs) >= 3:
+        pick.extend([int(pos_idxs[0]), int(pos_idxs[len(pos_idxs) // 2]), int(pos_idxs[-1])])
     print("RUST_FIXTURES_BEGIN")
-    for i in idxs:
+    for i in pick:
         row_s = ", ".join(f"{float(v):.5f}" for v in X_va[i])
-        print(f"([{row_s}], {p_full_va[i]:.6f}_f32),")
+        print(f"([{row_s}], {p_full_va[i]:.6f}_f32), // y={int(y_va[i])}")
     print("RUST_FIXTURES_END")
 
 
