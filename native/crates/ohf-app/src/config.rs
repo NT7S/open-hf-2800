@@ -1908,14 +1908,15 @@ mod tests {
         assert_eq!(cfg_empty.log_dir, dir_empty.join("ohf_logs").to_string_lossy());
         assert_eq!(cfg_empty.adif_log_path, dir_empty.join("ohf_qso_log.adi").to_string_lossy());
 
+        let custom_rx = if cfg!(windows) { r"C:\custom\rx" } else { "/custom/rx" };
         fs::write(
             dir_partial.join("client.toml"),
-            "winlink_ctrl_port = 8330\nwinlink_data_port = 8331\nrx_dir = \"/custom/rx\"\n",
+            format!("winlink_ctrl_port = 8330\nwinlink_data_port = 8331\nrx_dir = '{custom_rx}'\n"),
         )
         .unwrap();
         let cfg_partial = ClientConfig::load_from_location(None, Some(&dir_partial));
         assert_eq!((cfg_partial.winlink_ctrl_port, cfg_partial.winlink_data_port), (8330, 8331));
-        assert_eq!(cfg_partial.rx_dir, "/custom/rx", "explicit path in partial TOML must be preserved");
+        assert_eq!(cfg_partial.rx_dir, custom_rx, "explicit path in partial TOML must be preserved");
         assert_eq!(cfg_partial.log_dir, dir_partial.join("ohf_logs").to_string_lossy());
         assert_eq!(cfg_partial.qsl_sent_dir, dir_partial.join("qsl_sent").to_string_lossy());
 
