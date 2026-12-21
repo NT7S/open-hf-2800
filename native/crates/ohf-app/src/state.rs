@@ -53,6 +53,15 @@ pub enum ConnectionState {
     Error(String),
 }
 
+/// TNC bridge TCP ports actually bound by the currently running managed local daemon
+/// (populated from `OHF_READY`, cleared on disconnect).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveTncPorts {
+    pub winlink_ctrl_port: Option<u16>,
+    pub winlink_data_port: Option<u16>,
+    pub kiss_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatTxStatus {
     /// Outgoing DGRAM_TX RPC is in flight; daemon has not assigned `seq` yet.
@@ -693,6 +702,10 @@ pub struct AppState {
     pub last_notice_seq: u64,
     pub winlink_connected: bool,
     pub winlink_buffer_bytes: u64,
+    /// Bound Winlink/KISS ports reported by the currently running managed daemon (`None` when
+    /// offline or attached to a remote daemon). Keeps live status & Pat snippets truthful when
+    /// the operator edits ports before restarting the modem (PR #107 review).
+    pub active_tnc_ports: Option<ActiveTncPorts>,
     pub auto_cq: AutoCqStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
@@ -793,6 +806,7 @@ impl AppState {
             last_notice_seq: 0,
             winlink_connected: false,
             winlink_buffer_bytes: 0,
+            active_tnc_ports: None,
             auto_cq: AutoCqStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
@@ -818,6 +832,63 @@ impl AppState {
     pub fn active_bandplan(&self) -> &ProfileEntry {
         self.bandplan_registry
             .resolve_or_default(&self.config.bandplan_profile_id)
+    }
+
+    /// Return `(ctrl_port, data_port, pending_restart)` for operator displays and Pat snippets.
+    ///
+    /// When a managed local daemon is running and bound Winlink ports, returns the actually bound
+    /// ports so the UI never advertises newly edited ports before the daemon restarts.
+    pub fn displayed_winlink_ports(&self) -> (u16, u16, bool) {
+        if let Some(active) = self.active_tnc_ports {
+            if let (Some(c), Some(d)) = (active.winlink_ctrl_port, active.winlink_data_port) {
+                let pending = !self.config.winlink_enabled
+                    || c != self.config.winlink_ctrl_port
+                    || d != self.config.winlink_data_port;
+                return (c, d, pending);
+            }
+            return (
+                self.config.winlink_ctrl_port,
+                self.config.winlink_data_port,
+                self.config.winlink_enabled,
+            );
+        }
+        (
+            self.config.winlink_ctrl_port,
+            self.config.winlink_data_port,
+            false,
+        )
+    }
+
+    /// True when the connected daemon is currently listening on the Winlink TNC shim.
+    pub fn is_winlink_listening_live(&self) -> bool {
+        match &self.conn_state {
+            ConnectionState::Connected { managed: true, .. } => self
+                .active_tnc_ports
+                .is_some_and(|a| a.winlink_ctrl_port.is_some() && a.winlink_data_port.is_some()),
+            ConnectionState::Connected { managed: false, .. } => {
+                self.winlink_connected || self.config.winlink_enabled
+            }
+            _ => false,
+        }
+    }
+
+    /// Return `(live_bound_kiss_port, pending_restart)` for the KISS-over-TCP bridge.
+    pub fn displayed_kiss_port(&self) -> (Option<u16>, bool) {
+        if let Some(active) = self.active_tnc_ports {
+            let live = active.kiss_port;
+            let desired = if self.config.kiss_enabled {
+                Some(self.config.kiss_port)
+            } else {
+                None
+            };
+            return (live, live != desired);
+        }
+        let configured = if self.config.kiss_enabled {
+            Some(self.config.kiss_port)
+        } else {
+            None
+        };
+        (configured, false)
     }
 
     /// Record a verified-catalog sync result. On success, reloads the live registry from disk
@@ -1016,6 +1087,7 @@ impl AppState {
                 m.tx_status = Some(term);
             }
         }
+        self.active_tnc_ports = None;
         self.recent_daemon_audio_alerts.clear();
         self.recent_link_audio_alerts.clear();
         if clear_link_status {
@@ -2361,6 +2433,20 @@ impl AppController {
         let _lifecycle_lock = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
         let _busy_guard = self.enter_lifecycle_busy();
 
+        // Refuse managed local start/restart before tearing down any active session when enabled
+        // local TNC/CAT bridge ports collide (a KISS bind failure exits `ohf-modemd`, PR #107).
+        {
+            let pre_cfg = self.state.lock().unwrap().config.clone();
+            if pre_cfg.daemon_mode == DaemonMode::ManagedLocal {
+                if let Some(conflict) = pre_cfg.tnc_port_conflict_warning() {
+                    let mut st = self.state.lock().unwrap();
+                    st.set_last_notice(format!("Cannot start modem — {conflict}"));
+                    (self.wake_ui)();
+                    return;
+                }
+            }
+        }
+
         self.stop_or_disconnect_locked();
         let cfg = {
             let mut st = self.state.lock().unwrap();
@@ -2370,7 +2456,7 @@ impl AppController {
         };
         (self.wake_ui)();
 
-        let (host, api_port, tel_port, managed) = match cfg.daemon_mode {
+        let (host, api_port, tel_port, managed, active_tnc) = match cfg.daemon_mode {
             DaemonMode::ManagedLocal => {
                 let cfg = self.migrate_legacy_audio_before_launch(cfg.clone());
                 match spawn_fn(
@@ -2379,8 +2465,13 @@ impl AppController {
                     Arc::clone(&self.wake_ui),
                 ) {
                     Ok((sup_opt, host, api_p, tel_p)) => {
+                        let tnc = sup_opt.as_ref().map(|sup| ActiveTncPorts {
+                            winlink_ctrl_port: sup.ready.winlink_ctrl_port,
+                            winlink_data_port: sup.ready.winlink_data_port,
+                            kiss_port: sup.ready.kiss_port,
+                        });
                         *self.supervisor.lock().unwrap() = sup_opt;
-                        (host, api_p, tel_p, true)
+                        (host, api_p, tel_p, true, tnc)
                     }
                     Err(e) => {
                         let mut st = self.state.lock().unwrap();
@@ -2396,6 +2487,7 @@ impl AppController {
                 cfg.remote_api_port,
                 cfg.remote_telemetry_port,
                 false,
+                None,
             ),
         };
 
@@ -2484,6 +2576,7 @@ impl AppController {
                     let mut st = self.state.lock().unwrap();
                     st.conn_epoch += 1;
                     st.stream1_queued_bytes = 0;
+                    st.active_tnc_ports = active_tnc;
                     st.conn_state = ConnectionState::Connected {
                         host,
                         api_port,

@@ -264,8 +264,8 @@ Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared 
 
 ![Winlink, Pat, and KISS TNC Bridges tab annotated walkthrough](images/gui_03_winlink.png)
 
-- **1. VARA-HF Compatible TCP TNC (`127.0.0.1:8300` / `:8301`):** Toggle **Enable VARA-HF compatible TCP TNC Shim** (applies on daemon restart), monitor live Pat / Winlink Express / BPQ32 client connection state and in-flight B2F buffer bytes, and copy the ready-to-use `varahf` JSON snippet for `pat configure`.
-- **2. Optional KISS-over-TCP TNC (`127.0.0.1:8100`):** Enable KISS-over-TCP (applies on daemon restart) to bridge APRSISCE/32, PinPoint, YAAC, or BPQ32 KISS frames onto FEC-only Stream `#12` with automatic § 97.119 ID and LBT.
+- **1. VARA-HF Compatible TCP TNC (default `127.0.0.1:8300` / `:8301`):** Toggle **Enable VARA-HF compatible TCP TNC Shim** and edit the **Control Port** (`1024..=65534`, with **Data Port** auto-following `Control + 1` unless customized; applies on daemon restart). For multi-TRX gateways, launch each instance with `--profile <name>` and assign distinct Control/Data ports. The live connection status and ready-to-use `pat configure` snippet always display the ports the running daemon is currently bound to (flagging pending changes until you restart the modem).
+- **2. Optional KISS-over-TCP TNC (default `127.0.0.1:8100`):** Enable KISS-over-TCP and choose its TCP port (`1024..=65535`, applies on daemon restart; must not collide with enabled Winlink or managed `rigctld` ports) to bridge APRSISCE/32, PinPoint, YAAC, or BPQ32 KISS frames onto FEC-only Stream `#12` with automatic § 97.119 ID and LBT. Both Winlink and KISS ports are also editable in `ohf-tui`'s **`Setup`** tab.
 - While Pat transfers P2P email or EmComm forms, you can watch the entire session live on `ohf-gui`'s waterfall, constellation, and `TX CHECK` HUD!
 
 ---

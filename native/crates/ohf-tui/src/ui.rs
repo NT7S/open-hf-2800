@@ -760,23 +760,43 @@ fn render_queue_and_logs(
         .split(area);
 
     // Top bar: Winlink / Pat + KISS + Calling Band presets
-    let wl_state = if !st.config.winlink_enabled {
-        "DISABLED".to_owned()
-    } else if st.winlink_connected {
-        format!(
-            "CONNECTED (:{}/:{} buf {} B)",
-            st.config.winlink_ctrl_port, st.config.winlink_data_port, st.winlink_buffer_bytes
-        )
+    let (live_ctrl, live_data, wl_pending) = st.displayed_winlink_ports();
+    let wl_listening = st.is_winlink_listening_live();
+    let wl_pending_tag = if wl_pending {
+        if st.config.winlink_enabled {
+            format!(
+                "; restart->{}:{}",
+                st.config.winlink_ctrl_port, st.config.winlink_data_port
+            )
+        } else {
+            "; restart->OFF".to_owned()
+        }
     } else {
-        format!(
-            "LISTENING (:{}/:{})",
-            st.config.winlink_ctrl_port, st.config.winlink_data_port
-        )
+        String::new()
     };
-    let kiss_state = if st.config.kiss_enabled {
-        format!("ON (:{} TCP)", st.config.kiss_port)
+    let wl_state = if st.winlink_connected {
+        format!(
+            "CONNECTED (:{live_ctrl}/:{live_data}{wl_pending_tag} buf {} B)",
+            st.winlink_buffer_bytes
+        )
+    } else if wl_listening {
+        format!("LISTENING (:{live_ctrl}/:{live_data}{wl_pending_tag})")
+    } else if st.config.winlink_enabled {
+        if wl_pending {
+            format!("OFF (restart->:{}/:{})", st.config.winlink_ctrl_port, st.config.winlink_data_port)
+        } else {
+            format!("OFFLINE (cfg :{live_ctrl}/:{live_data})")
+        }
     } else {
-        "OFF".into()
+        "DISABLED".to_owned()
+    };
+    let (live_kiss, kiss_pending) = st.displayed_kiss_port();
+    let kiss_state = match (live_kiss, kiss_pending, st.config.kiss_enabled) {
+        (Some(p), true, true) => format!("ON (:{p}; restart->:{})", st.config.kiss_port),
+        (Some(p), true, false) => format!("ON (:{p}; restart->OFF)"),
+        (Some(p), false, _) => format!("ON (:{p} TCP)"),
+        (None, true, true) => format!("OFF (restart->:{})", st.config.kiss_port),
+        (None, _, _) => "OFF".into(),
     };
     let active_bp = &st.active_bandplan().profile;
     let presets: String = active_bp
@@ -789,15 +809,25 @@ fn render_queue_and_logs(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let bar = Paragraph::new(format!(
-        "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
-        active_bp.id
-    ))
+    let conflict_warn = st.config.tnc_port_conflict_warning();
+    let bar_text = if let Some(ref warn) = conflict_warn {
+        format!("Winlink/Pat: {wl_state} | KISS: {kiss_state} | CONFLICT: {warn}")
+    } else {
+        format!(
+            "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
+            active_bp.id
+        )
+    };
+    let bar = Paragraph::new(bar_text)
     .block(
         Block::default()
             .title(" Winlink / KISS / Band QSY ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue)),
+            .border_style(Style::default().fg(if conflict_warn.is_some() {
+                Color::Yellow
+            } else {
+                Color::Blue
+            })),
     );
     frame.render_widget(bar, chunks[0]);
 
@@ -905,10 +935,12 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
     if let Some(warning) = st.config.pskreporter_running_mismatch_warning(running_psk) {
         psk_warnings.push(warning);
     }
-    let bottom_h = if psk_warnings.is_empty() {
+    let tnc_conflict = st.config.tnc_port_conflict_warning();
+    let total_warnings = psk_warnings.len() + usize::from(tnc_conflict.is_some());
+    let bottom_h = if total_warnings == 0 {
         4
     } else {
-        (4 + psk_warnings.len() as u16 * 2).min(area.height.saturating_sub(6).max(4))
+        (4 + total_warnings as u16 * 2).min(area.height.saturating_sub(6).max(4))
     };
     let split = Layout::default()
         .direction(Direction::Vertical)
@@ -1041,7 +1073,13 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
             Style::default().fg(Color::Yellow),
         )));
     }
-    let info_title = if psk_warnings.is_empty() {
+    if let Some(ref w) = tnc_conflict {
+        info_lines.push(Line::from(Span::styled(
+            format!("TNC Ports: {w}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    let info_title = if total_warnings == 0 {
         " Updates & Devices "
     } else {
         " Updates, Devices & Warnings "
@@ -1051,7 +1089,7 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
             Block::default()
                 .title(info_title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(if psk_warnings.is_empty() {
+                .border_style(Style::default().fg(if total_warnings == 0 {
                     Color::DarkGray
                 } else {
                     Color::Yellow
@@ -2428,5 +2466,66 @@ mod tests {
         app.input = "/bulletin req K7ARES 2".into();
         app.input_cursor = app.input.len();
         dump_buffer_json(&app, 140, 26, &out_dir.join("03_tui_roundtable.json"));
+    }
+
+    /// PR #107 review: editing Winlink/KISS ports before restarting a running managed daemon must
+    /// keep the TNC bar showing the daemon's actually bound ports (with a restart indicator) and
+    /// surface the full port-conflict reason when KISS collides with Winlink.
+    #[test]
+    fn tui_winlink_bar_shows_bound_ports_pending_restart_and_conflict_reason_pr107() {
+        use ohf_app::ActiveTncPorts;
+
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 41000,
+                telemetry_port: 41001,
+                managed: true,
+            };
+            st.active_tnc_ports = Some(ActiveTncPorts {
+                winlink_ctrl_port: Some(8300),
+                winlink_data_port: Some(8301),
+                kiss_port: None,
+            });
+            st.config.set_winlink_ctrl_port(8310).unwrap();
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), true);
+        app.active_tab = TuiTab::QueueLogs;
+
+        let backend = TestBackend::new(140, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("LISTENING (:8300/:8301; restart->8310:8311)"),
+            "TUI TNC bar must show actually bound ports until restart; got:\n{text}"
+        );
+
+        // Now introduce a KISS <-> Winlink collision and verify the full reason renders.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.kiss_enabled = true;
+            st.config.set_kiss_port(8310).unwrap();
+        }
+        term.draw(|f| render(f, &app)).unwrap();
+        let text2: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text2.contains("CONFLICT:") && text2.contains("KISS port :8310 collides"),
+            "TUI TNC bar must display the full conflict reason; got:\n{text2}"
+        );
     }
 }

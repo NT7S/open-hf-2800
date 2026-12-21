@@ -15,6 +15,8 @@ pub struct ReadyHandshake {
     pub telemetry_port: u16,
     pub winlink_ctrl_port: Option<u16>,
     pub winlink_data_port: Option<u16>,
+    #[serde(default)]
+    pub kiss_port: Option<u16>,
     pub pid: u32,
     pub version: String,
 }

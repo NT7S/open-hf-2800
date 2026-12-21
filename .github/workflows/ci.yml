@@ -130,7 +130,7 @@ jobs:
     # The ohf-phy SIMD kernels have a separate NEON path on aarch64 (Raspberry Pi, Apple Silicon)
     # with its own FMA rounding; compile, lint and test it on every PR, not only at release time.
     name: Linux ARM64 (NEON) Rust Tests & Clippy
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -161,6 +161,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: native
+          key: ubuntu-22.04-arm
 
       - name: Run workspace clippy on aarch64 (zero warnings)
         working-directory: native

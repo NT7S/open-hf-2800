@@ -50,7 +50,7 @@ pub use qsl::{
 pub use state::{
     dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz, sync_auto_cq_text,
     pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
-    AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
+    ActiveTncPorts, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
     ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord, PendingQsyConfirm,
     PendingQsyPrompt, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
     SOFTWARE_RENDERER_MAX_WAKE_FPS,
@@ -2576,5 +2576,64 @@ winlink_enabled = true
         let ls = st.link_status.as_ref().unwrap();
         assert!(!ls.narrow_only, "final mode must be Wide");
         assert_eq!(ls.dial_freq_hz, Some(14_145_000.0));
+    }
+
+    /// PR #107 review: while a managed daemon is running, editing Winlink/KISS ports in config
+    /// must keep `displayed_winlink_ports()` / `displayed_kiss_port()` anchored to the daemon's
+    /// actually bound ports (flagged `pending_restart = true`) until restart; and a conflicting
+    /// KISS/Winlink port config must refuse managed start/restart without tearing down the link.
+    #[test]
+    fn live_tnc_ports_stay_truthful_until_restart_and_conflict_blocks_start_pr107() {
+        let cfg = ClientConfig {
+            winlink_enabled: true,
+            winlink_ctrl_port: 8300,
+            winlink_data_port: 8301,
+            kiss_enabled: false,
+            kiss_port: 8100,
+            ..Default::default()
+        };
+        let ctrl = AppController::new(cfg, std::sync::Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 41000,
+                telemetry_port: 41001,
+                managed: true,
+            };
+            st.active_tnc_ports = Some(ActiveTncPorts {
+                winlink_ctrl_port: Some(8300),
+                winlink_data_port: Some(8301),
+                kiss_port: None,
+            });
+            assert_eq!(st.displayed_winlink_ports(), (8300, 8301, false));
+            assert!(st.is_winlink_listening_live());
+            assert_eq!(st.displayed_kiss_port(), (None, false));
+
+            // Edit Winlink Control to 8310 (auto-follows Data to 8311) without restarting.
+            st.config.set_winlink_ctrl_port(8310).unwrap();
+            assert_eq!(st.displayed_winlink_ports(), (8300, 8301, true));
+            assert!(st.is_winlink_listening_live());
+
+            // Enable KISS on 8310 (colliding with Winlink Control 8310): must block managed start.
+            st.config.kiss_enabled = true;
+            st.config.set_kiss_port(8310).unwrap();
+            assert_eq!(st.displayed_kiss_port(), (None, true));
+            assert!(st.config.tnc_port_conflict_warning().is_some());
+        }
+
+        ctrl.start_or_connect();
+        let st = ctrl.state.lock().unwrap();
+        assert!(
+            matches!(st.conn_state, ConnectionState::Connected { managed: true, .. }),
+            "refused start on port conflict must not tear down an active managed session"
+        );
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Cannot start modem") && n.contains("KISS")),
+            "expected port-conflict refusal notice, got {:?}",
+            st.last_notice
+        );
     }
 }

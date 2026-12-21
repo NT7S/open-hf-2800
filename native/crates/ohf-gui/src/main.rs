@@ -41,6 +41,26 @@ fn resolve_instance_backends(
     }
 }
 
+/// Build requested `wgpu::Limits` for an adapter, clamping every field against `adapter_limits`
+/// so constrained GPUs such as Raspberry Pi 5's Broadcom V3D 7.1 (`max_color_attachments = 4`
+/// on Vulkan, `max_texture_dimension_2d = 4096` on OpenGL; issue #106) never fail
+/// `request_device` with `LimitsExceeded`, while desktop GPUs still get full 8192+ textures.
+fn clamped_device_limits(
+    backend: wgpu::Backend,
+    adapter_limits: &wgpu::Limits,
+) -> wgpu::Limits {
+    let base_limits = if backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    };
+    let desired = wgpu::Limits {
+        max_texture_dimension_2d: 8192,
+        ..base_limits
+    };
+    desired.or_worse_values_from(adapter_limits)
+}
+
 /// Rank a graphics adapter by device tier and backend preference (lower is better).
 fn adapter_rank(
     device_type: wgpu::DeviceType,
@@ -306,6 +326,15 @@ fn main() -> eframe::Result<()> {
 
     let mut wgpu_setup = WgpuSetupCreateNew {
         native_adapter_selector: Some(Arc::new(select_wgpu_adapter)),
+        device_descriptor: Arc::new(|adapter| {
+            let info = adapter.get_info();
+            let adapter_limits = adapter.limits();
+            wgpu::DeviceDescriptor {
+                label: Some("ohf-gui wgpu device"),
+                required_limits: clamped_device_limits(info.backend, &adapter_limits),
+                ..Default::default()
+            }
+        }),
         ..WgpuSetupCreateNew::without_display_handle()
     };
     wgpu_setup.instance_descriptor.backends = resolve_instance_backends(
@@ -458,6 +487,65 @@ mod icon_tests {
         assert!(dgpu_dx12 < igpu_dx12, "Discrete GPU should outrank integrated GPU");
         assert!(igpu_gl < cpu_warp, "Hardware OpenGL (e.g. Iris 6100, #52) must outrank CPU WARP");
         assert!(cpu_warp < cpu_gl, "Software fallback should prefer DX12 WARP over software GL");
+    }
+
+    #[test]
+    fn clamped_device_limits_respects_pi5_v3d_caps_and_keeps_desktop_8192() {
+        // Raspberry Pi 5 Broadcom V3D 7.1 on Vulkan: max_color_attachments = 4 (issue #106).
+        let v3d_vk = wgpu::Limits {
+            max_color_attachments: 4,
+            max_texture_dimension_2d: 4096,
+            ..wgpu::Limits::default()
+        };
+        let req_vk = clamped_device_limits(wgpu::Backend::Vulkan, &v3d_vk);
+        assert!(
+            req_vk.check_limits(&v3d_vk),
+            "Vulkan limits must satisfy Pi 5 V3D caps"
+        );
+        assert_eq!(req_vk.max_color_attachments, 4);
+        assert_eq!(req_vk.max_texture_dimension_2d, 4096);
+
+        // Raspberry Pi 5 Broadcom V3D 7.1 on OpenGL: max_texture_dimension_2d = 4096 (issue #106).
+        let v3d_gl = wgpu::Limits {
+            max_texture_dimension_2d: 4096,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+        };
+        let req_gl = clamped_device_limits(wgpu::Backend::Gl, &v3d_gl);
+        assert!(
+            req_gl.check_limits(&v3d_gl),
+            "OpenGL limits must satisfy Pi 5 V3D caps"
+        );
+        assert_eq!(req_gl.max_texture_dimension_2d, 4096);
+
+        // Desktop GPU with 16384 textures keeps egui_wgpu's 8192 request and 8 color attachments.
+        let desktop = wgpu::Limits {
+            max_texture_dimension_2d: 16384,
+            max_color_attachments: 8,
+            ..wgpu::Limits::default()
+        };
+        let req_desktop = clamped_device_limits(wgpu::Backend::Vulkan, &desktop);
+        assert!(req_desktop.check_limits(&desktop));
+        assert_eq!(req_desktop.max_texture_dimension_2d, 8192);
+        assert_eq!(req_desktop.max_color_attachments, 8);
+
+        // Full-struct clamp: an adapter whose *other* limits (beyond attachments & 2D texture
+        // size) are worse than desktop defaults (lower max_*, higher min_* alignment) must also
+        // pass `check_limits` without failing `request_device`.
+        let constrained_other = wgpu::Limits {
+            max_bind_groups: 3,
+            max_uniform_buffer_binding_size: 16384,
+            max_vertex_attributes: 8,
+            min_uniform_buffer_offset_alignment: 512,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+        };
+        let req_other = clamped_device_limits(wgpu::Backend::Vulkan, &constrained_other);
+        assert!(
+            req_other.check_limits(&constrained_other),
+            "full-struct or_worse_values_from clamp must satisfy non-texture/non-attachment caps"
+        );
+        assert_eq!(req_other.max_bind_groups, 3);
+        assert_eq!(req_other.max_uniform_buffer_binding_size, 16384);
+        assert_eq!(req_other.min_uniform_buffer_offset_alignment, 512);
     }
 
     #[test]

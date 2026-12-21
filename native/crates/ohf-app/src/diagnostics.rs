@@ -516,7 +516,9 @@ pub fn format_plain_summary(
         bp.source.badge(),
         bp.profile.revision,
         state.config.enforce_bandplan,
-        state.config.ptt_kind.label(),
+        state.config
+            .ptt_kind
+            .label_for_winlink_port(state.config.winlink_ctrl_port),
         state.config.narrow_only,
         tx_evm,
         input.summary.trim(),
@@ -542,7 +544,9 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
     let rig = format!(
         "{} ({})",
         rig_label,
-        state.config.ptt_kind.label()
+        state.config
+            .ptt_kind
+            .label_for_winlink_port(state.config.winlink_ctrl_port)
     );
     let tx_evm = state
         .link_status
