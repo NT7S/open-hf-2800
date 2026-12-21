@@ -55,6 +55,14 @@ impl PttKind {
             Self::Dtr => "Serial DTR",
         }
     }
+
+    /// Display label formatted for the profile's configured Winlink TCP Control port (issue #105).
+    pub fn label_for_winlink_port(self, winlink_ctrl_port: u16) -> String {
+        match self {
+            Self::Vox => format!("VOX / SignaLink / External App (TCP {winlink_ctrl_port} PTT)"),
+            other => other.label().to_owned(),
+        }
+    }
 }
 
 /// A one-click starting point for the managed rigctld fields.
@@ -827,7 +835,7 @@ impl ClientConfig {
         Ok(())
     }
 
-    /// Return a human-readable warning when enabled TNC bridge TCP ports collide.
+    /// Return a human-readable warning when enabled local TNC/CAT bridge TCP ports collide.
     pub fn tnc_port_conflict_warning(&self) -> Option<String> {
         if self.winlink_enabled && self.winlink_ctrl_port == self.winlink_data_port {
             return Some(format!(
@@ -841,11 +849,87 @@ impl ClientConfig {
                 || self.kiss_port == self.winlink_data_port)
         {
             return Some(format!(
-                "KISS port :{} collides with Winlink TCP port (:{}/:{}) — pick distinct ports.",
+                "KISS port :{} collides with Winlink TCP port (:{}/:{}) — KISS bind failure stops the modem; pick distinct ports.",
                 self.kiss_port, self.winlink_ctrl_port, self.winlink_data_port
             ));
         }
+        if self.daemon_mode == DaemonMode::ManagedLocal
+            && self.ptt_kind == PttKind::Rigctld
+            && self.rigctld_managed
+        {
+            let rp = self.rigctld_port;
+            if self.winlink_enabled && (rp == self.winlink_ctrl_port || rp == self.winlink_data_port)
+            {
+                return Some(format!(
+                    "Managed rigctld port :{} collides with Winlink TCP port (:{}/:{}) — pick distinct ports.",
+                    rp, self.winlink_ctrl_port, self.winlink_data_port
+                ));
+            }
+            if self.kiss_enabled && rp == self.kiss_port {
+                return Some(format!(
+                    "Managed rigctld port :{} collides with KISS port :{} — KISS bind failure stops the modem; pick distinct ports.",
+                    rp, self.kiss_port
+                ));
+            }
+        }
+        if self.daemon_mode == DaemonMode::Remote
+            && matches!(
+                self.remote_host.trim().to_ascii_lowercase().as_str(),
+                "127.0.0.1" | "localhost" | "::1"
+            )
+        {
+            let fixed = [
+                ("API", self.remote_api_port),
+                ("Telemetry", self.remote_telemetry_port),
+            ];
+            for (name, p) in fixed {
+                if self.winlink_enabled && (p == self.winlink_ctrl_port || p == self.winlink_data_port)
+                {
+                    return Some(format!(
+                        "Winlink TCP port (:{}/:{}) collides with configured local {name} port :{p}.",
+                        self.winlink_ctrl_port, self.winlink_data_port
+                    ));
+                }
+                if self.kiss_enabled && p == self.kiss_port {
+                    return Some(format!(
+                        "KISS port :{} collides with configured local {name} port :{p}.",
+                        self.kiss_port
+                    ));
+                }
+            }
+        }
         None
+    }
+
+    /// Sanitize hand-edited TOML TNC bridge ports on load using the same bounds/distinctness
+    /// rules enforced by the UI setters. Returns human-readable descriptions of any corrections.
+    pub fn sanitize_tnc_ports(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !(1024..=65534).contains(&self.winlink_ctrl_port) {
+            let bad = self.winlink_ctrl_port;
+            self.winlink_ctrl_port = DEFAULT_WINLINK_CTRL_PORT;
+            notes.push(format!(
+                "winlink_ctrl_port {bad} out of range (1024..=65534); reset to {}",
+                self.winlink_ctrl_port
+            ));
+        }
+        if self.winlink_data_port < 1024 || self.winlink_data_port == self.winlink_ctrl_port {
+            let bad = self.winlink_data_port;
+            self.winlink_data_port = self.winlink_ctrl_port + 1;
+            notes.push(format!(
+                "winlink_data_port {bad} invalid or equal to ctrl port; adjusted to {}",
+                self.winlink_data_port
+            ));
+        }
+        if self.kiss_port < 1024 {
+            let bad = self.kiss_port;
+            self.kiss_port = DEFAULT_KISS_PORT;
+            notes.push(format!(
+                "kiss_port {bad} out of range (1024..=65535); reset to {}",
+                self.kiss_port
+            ));
+        }
+        notes
     }
 
     /// Quantized OHFD wire `power_dbm` (`OHFD_POWER_TABLE_DBM`) corresponding to the estimated drive.
@@ -1054,7 +1138,10 @@ impl ClientConfig {
     pub fn load_profile(profile: Option<&str>) -> Self {
         let path = Self::config_path_for(profile);
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = toml::from_str::<Self>(&raw) {
+                for note in cfg.sanitize_tnc_ports() {
+                    eprintln!("[ohf-app] config warning ({}): {note}", path.display());
+                }
                 return cfg;
             }
         }
@@ -1496,5 +1583,30 @@ mod tests {
         assert!(cfg.tnc_port_conflict_warning().is_some());
         cfg.set_kiss_port(8110).unwrap();
         assert_eq!(cfg.tnc_port_conflict_warning(), None);
+
+        // Managed rigctld collision is also flagged.
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.rigctld_managed = true;
+        cfg.rigctld_port = 8110;
+        assert!(cfg.tnc_port_conflict_warning().is_some_and(|w| w.contains("rigctld")));
+        cfg.rigctld_port = 4532;
+        assert_eq!(cfg.tnc_port_conflict_warning(), None);
+
+        // Hand-edited TOML sanitization fixes out-of-range and equal Ctrl/Data ports.
+        let mut dirty: ClientConfig = toml::from_str(
+            "winlink_ctrl_port = 8300\nwinlink_data_port = 8300\nkiss_port = 80\n",
+        )
+        .unwrap();
+        let fixes = dirty.sanitize_tnc_ports();
+        assert_eq!(fixes.len(), 2, "expected 2 corrections: {fixes:?}");
+        assert_eq!(dirty.winlink_ctrl_port, 8300);
+        assert_eq!(dirty.winlink_data_port, 8301);
+        assert_eq!(dirty.kiss_port, DEFAULT_KISS_PORT);
+
+        // Dynamic PTT Vox label tracks winlink_ctrl_port.
+        assert_eq!(
+            PttKind::Vox.label_for_winlink_port(8310),
+            "VOX / SignaLink / External App (TCP 8310 PTT)"
+        );
     }
 }

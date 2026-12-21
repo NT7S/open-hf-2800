@@ -300,7 +300,7 @@ impl SetupField {
                 }
             }
             Self::TxGain => format!("{:.2}", cfg.tx_gain),
-            Self::PttKind => cfg.ptt_kind.label().into(),
+            Self::PttKind => cfg.ptt_kind.label_for_winlink_port(cfg.winlink_ctrl_port),
             Self::RigPath => match cfg.ptt_kind {
                 PttKind::Rigctld => {
                     if cfg.rigctld_managed {

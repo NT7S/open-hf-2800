@@ -527,6 +527,25 @@ mod icon_tests {
         assert!(req_desktop.check_limits(&desktop));
         assert_eq!(req_desktop.max_texture_dimension_2d, 8192);
         assert_eq!(req_desktop.max_color_attachments, 8);
+
+        // Full-struct clamp: an adapter whose *other* limits (beyond attachments & 2D texture
+        // size) are worse than desktop defaults (lower max_*, higher min_* alignment) must also
+        // pass `check_limits` without failing `request_device`.
+        let constrained_other = wgpu::Limits {
+            max_bind_groups: 3,
+            max_uniform_buffer_binding_size: 16384,
+            max_vertex_attributes: 8,
+            min_uniform_buffer_offset_alignment: 512,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+        };
+        let req_other = clamped_device_limits(wgpu::Backend::Vulkan, &constrained_other);
+        assert!(
+            req_other.check_limits(&constrained_other),
+            "full-struct or_worse_values_from clamp must satisfy non-texture/non-attachment caps"
+        );
+        assert_eq!(req_other.max_bind_groups, 3);
+        assert_eq!(req_other.max_uniform_buffer_binding_size, 16384);
+        assert_eq!(req_other.min_uniform_buffer_offset_alignment, 512);
     }
 
     #[test]

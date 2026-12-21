@@ -193,6 +193,7 @@ mod tests {
             telemetry_port: 7351,
             winlink_ctrl_port: Some(8300),
             winlink_data_port: Some(8301),
+            kiss_port: Some(8100),
             pid: 4242,
             version: "0.4.0-alpha.1".into(),
         };

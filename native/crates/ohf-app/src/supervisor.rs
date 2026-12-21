@@ -1135,6 +1135,9 @@ impl SupervisedDaemon {
         if let Some(p) = self.ready.winlink_data_port {
             owned_ports.push(p);
         }
+        if let Some(p) = self.ready.kiss_port {
+            owned_ports.push(p);
+        }
         let _ = wait_for_ports_released(&owned_ports, Duration::from_secs(2));
     }
 }
