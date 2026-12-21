@@ -6,7 +6,10 @@ pub mod prng;
 pub mod qrn;
 pub mod watterson;
 
-pub use duplex::{BurstChannelTruth, DuplexHfLink, DuplexStationBackend, LinkDirection, PathProfile};
+pub use duplex::{
+    apply_path_profile_at, BurstChannelTruth, DuplexHfLink, DuplexStationBackend, LinkDirection,
+    PathProfile,
+};
 pub use empirical::{CirSnapshot, EmpiricalChannelTrace};
 pub use impairments::{
     add_cw_qrm, apply_if_passband_filter, apply_rf_impairments, if_filter_power_response,

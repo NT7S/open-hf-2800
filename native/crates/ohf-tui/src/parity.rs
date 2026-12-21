@@ -106,6 +106,9 @@ impl FrontendParity for TuiParity {
             UiFeature::MlTrainingTelemetry => FeatureSupport::Supported(
                 "Tab 5 Setup opt-in ML telemetry + audio clip toggles & endpoint URL + /mltelem [status|on|off|audio|preview|upload]",
             ),
+            UiFeature::MlAcmMode => FeatureSupport::Supported(
+                "Tab 5 Setup ACM Policy selector (classic/shadow/ml) + /acm [status|classic|shadow|ml]",
+            ),
         }
     }
 }

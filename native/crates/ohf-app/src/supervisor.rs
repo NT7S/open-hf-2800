@@ -832,6 +832,10 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     } else {
         args.push("--no-ml-telemetry".into());
     }
+    let acm_mode = crate::config::normalize_acm_mode(&cfg.acm_mode);
+    if acm_mode != "classic" {
+        args.push(format!("--acm-mode={acm_mode}"));
+    }
 
     match cfg.ptt_kind {
         PttKind::Flrig => {
@@ -1423,6 +1427,14 @@ mod tests {
                 "must not forward invalid ML URL {bad:?}: {a:?}"
             );
         }
+
+        // ACM mode flag omitted for default "classic", passed as --acm-mode=<mode> for shadow/ml.
+        cfg.acm_mode = "classic".into();
+        assert!(!build_daemon_args(&cfg, None).iter().any(|s| s.starts_with("--acm-mode")));
+        cfg.acm_mode = "shadow".into();
+        assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--acm-mode=shadow"));
+        cfg.acm_mode = "ml".into();
+        assert!(build_daemon_args(&cfg, None).iter().any(|s| s == "--acm-mode=ml"));
     }
 
     #[test]

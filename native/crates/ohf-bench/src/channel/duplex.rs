@@ -135,6 +135,62 @@ impl PathProfile {
     }
 }
 
+/// Apply a `PathProfile` + `WattersonPath` to a baseband IQ burst at virtual time `t_start`,
+/// returning the impaired noisy complex baseband buffer ready for `HarqPhyModem::decode_harq_baseband`.
+/// Uses the exact same PA, Watterson, QSB, CFO/SRO/hum, IF-filter, QRN, and CW-QRM chain as `DuplexHfLink`.
+pub fn apply_path_profile_at(
+    profile: &PathProfile,
+    watterson: &WattersonPath,
+    baseband_iq: &[Complex64],
+    t_start: f64,
+    rng: &mut Rng64,
+) -> Vec<Complex64> {
+    let fs_bb = BASEBAND_FS_HZ as f64;
+    let pa_cfg = profile.pa.config();
+    let papr_db = measure_burst_papr_999_db(baseband_iq);
+    let ibo_db = ibo_from_papr(profile.pa, papr_db);
+    let pa_out = apply_rapp_pa(baseband_iq, &pa_cfg, ibo_db);
+
+    let w_out = watterson.apply(&pa_out.y, fs_bb, t_start, profile.occ_bw_hz, 64);
+    let mut faded = w_out.y;
+    let _ = profile.qsb.apply_to_signal(&mut faded, fs_bb, t_start);
+
+    let mut impaired = apply_rf_impairments(
+        &faded,
+        fs_bb,
+        t_start,
+        profile.cfo_hz,
+        profile.sro_ppm,
+        profile.hum,
+    );
+    if let Some(if_cfg) = &profile.if_filter {
+        impaired = apply_if_passband_filter(&impaired, fs_bb, if_cfg);
+    }
+
+    let pad_samp = (0.060 * fs_bb).round() as usize;
+    let total_len = impaired.len() + 2 * pad_samp;
+    let sigma2_nom = pep_noise_variance_per_sample(
+        profile.snr_pep_db,
+        fs_bb,
+        REF_NOISE_BW_HZ,
+        pa_cfg.a_sat,
+    );
+    let mut rx_bb = generate_noise(total_len, sigma2_nom, &profile.qrn, rng).0;
+    for (i, &s) in impaired.iter().enumerate() {
+        rx_bb[pad_samp + i] += s;
+    }
+    if let Some(cw_cfg) = &profile.cw_qrm {
+        add_cw_qrm(
+            &mut rx_bb,
+            fs_bb,
+            (t_start - 0.060).max(0.0),
+            pa_cfg.a_sat,
+            cw_cfg,
+        );
+    }
+    rx_bb
+}
+
 /// Exact ground-truth RF channel record captured on every transmitted burst.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurstChannelTruth {

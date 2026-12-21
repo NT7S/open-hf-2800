@@ -444,6 +444,7 @@ def build_daemon_parser() -> argparse.ArgumentParser:
                    help=argparse.SUPPRESS)
     p.add_argument("--no-ml-telemetry-audio", dest="ml_telemetry_audio", action="store_false")
     p.add_argument("--ml-telemetry-url", default="", help=argparse.SUPPRESS)
+    p.add_argument("--acm-mode", default="classic", help=argparse.SUPPRESS)
     return p
 
 
@@ -491,6 +492,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         print(
             "[ohf-daemon] NOTE: Opt-in ML training telemetry is only implemented in ohf-modemd; "
             "--ml-telemetry ignored.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if (args.acm_mode or "classic").strip().lower() != "classic":
+        print(
+            f"[ohf-daemon] NOTE: --acm-mode={args.acm_mode} is only available in ohf-modemd; "
+            "using classic rule-based ACM here.",
             file=sys.stderr,
             flush=True,
         )

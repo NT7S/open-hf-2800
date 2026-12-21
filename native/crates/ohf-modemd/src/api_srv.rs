@@ -141,7 +141,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -211,6 +211,7 @@ impl ApiInner {
             st.ml_telemetry_uploaded,
             st.ml_telemetry_queued,
             st.ml_telemetry_last_error,
+            st.acm_mode,
         )
     }
 
@@ -1324,6 +1325,24 @@ impl ApiInner {
                     }),
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
+            }
+            "SET_ACM_MODE" => {
+                let raw = match req.get("mode").and_then(JsonValue::as_str) {
+                    Some(s) => s,
+                    None => {
+                        return json!({"ok": false, "cmd": cmd, "error": "mode must be 'classic', 'shadow', or 'ml'"});
+                    }
+                };
+                let Some(mode) = ohf_l2::AcmMode::parse(raw) else {
+                    return json!({"ok": false, "cmd": cmd, "error": format!("invalid ACM mode {raw:?} (expected classic|shadow|ml)")});
+                };
+                self.engine.set_acm_mode(mode);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "acm_mode": mode.as_str(),
+                    "ml_acm_model_version": ohf_l2::ML_ACM_MODEL_VERSION,
+                })
             }
             "OHFD_TX" => {
                 // Cheap early refusals; the full gate (`check_ohfd_tx_allowed`) runs once the
@@ -2924,5 +2943,36 @@ mod tests {
         assert_eq!(r_idle["stream_id"], json!(2));
         assert_eq!(r_idle["side"], json!("tx"));
         assert_eq!(r_idle["aborted"], json!(false));
+    }
+
+    #[test]
+    fn set_acm_mode_switches_live_and_rejects_invalid_values() {
+        let (inner, eng) = make_test_api(false);
+        let fp0 = ApiInner::status_change_fingerprint(&eng.get_status());
+        assert_eq!(eng.get_status().acm_mode.as_deref(), Some("classic"));
+
+        let r_shadow = inner.handle_cmd(r#"{"cmd":"SET_ACM_MODE","mode":"shadow"}"#, 1);
+        assert_eq!(r_shadow["ok"], json!(true));
+        assert_eq!(r_shadow["acm_mode"], json!("shadow"));
+        assert_eq!(eng.get_status().acm_mode.as_deref(), Some("shadow"));
+        assert_ne!(
+            fp0,
+            ApiInner::status_change_fingerprint(&eng.get_status()),
+            "acm_mode change must update status_change_fingerprint"
+        );
+
+        let r_ml = inner.handle_cmd(r#"{"cmd":"SET_ACM_MODE","mode":"ml"}"#, 1);
+        assert_eq!(r_ml["ok"], json!(true));
+        assert_eq!(r_ml["acm_mode"], json!("ml"));
+
+        for bad in [
+            r#"{"cmd":"SET_ACM_MODE"}"#,
+            r#"{"cmd":"SET_ACM_MODE","mode":123}"#,
+            r#"{"cmd":"SET_ACM_MODE","mode":"invalid"}"#,
+        ] {
+            let r = inner.handle_cmd(bad, 1);
+            assert_eq!(r["ok"], json!(false), "expected failure for {bad}: {r}");
+        }
+        assert_eq!(eng.get_status().acm_mode.as_deref(), Some("ml"));
     }
 }

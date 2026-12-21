@@ -929,6 +929,7 @@ pub fn scrub_session_event(
                 "profile_id",
                 "profile_revision",
                 "busy_sensitivity",
+                "acm_mode",
             ] {
                 copy_safe_token(src, &mut out, k, 64);
             }
@@ -1059,6 +1060,9 @@ pub fn scrub_session_event(
                 "tx_gear",
                 "min_gear",
                 "max_gear",
+                "acm_mode",
+                "ml_model_ver",
+                "ml_rec_gear",
             ] {
                 copy_safe_token(src, &mut out, k, 32);
             }
@@ -1075,6 +1079,8 @@ pub fn scrub_session_event(
                 "consecutive_fail",
                 "seq",
                 "dial_freq_hz",
+                "ml_p_rv0",
+                "ml_p_rv01",
             ] {
                 copy_num(src, &mut out, k);
             }
@@ -2897,5 +2903,33 @@ mod tests {
             12_000
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_session_event_preserves_ml_acm_fields_and_hashes_peer() {
+        let empty = HashSet::new();
+        let startup = r#"{"ts_utc":"2026-12-20T21:00:00Z","kind":"startup","version":"0.6.1","acm_mode":"shadow","callsign":"NT7S","grid":"CN85kb"}"#;
+        let scrubbed_start = scrub_session_event(startup, "salt-test", &empty).unwrap();
+        assert_eq!(scrubbed_start["acm_mode"], "shadow");
+        assert!(scrubbed_start.get("callsign").is_none());
+        assert_eq!(scrubbed_start["rx_grid4"], "CN85");
+
+        let acm_step = r#"{"ts_utc":"2026-12-20T21:00:05Z","kind":"acm_step","trigger":"rx_ml_shadow","acm_mode":"shadow","ml_model_ver":"gbdt-v1","ml_rec_gear":"G5","ml_p_rv0":0.912,"ml_p_rv01":0.988,"peer_rec_gear":"G4","peer":"W7AW","seq":7,"rx_snr_db":19.4,"rx_evm_db":-18.1,"narrow_only":false,"acked":true,"rv_used":0,"dial_freq_hz":14105000}"#;
+        let scrubbed = scrub_session_event(acm_step, "salt-test", &empty).unwrap();
+        assert_eq!(scrubbed["trigger"], "rx_ml_shadow");
+        assert_eq!(scrubbed["acm_mode"], "shadow");
+        assert_eq!(scrubbed["ml_model_ver"], "gbdt-v1");
+        assert_eq!(scrubbed["ml_rec_gear"], "G5");
+        assert_eq!(scrubbed["ml_p_rv0"], 0.912);
+        assert_eq!(scrubbed["ml_p_rv01"], 0.988);
+        assert_eq!(scrubbed["peer_rec_gear"], "G4");
+        assert_eq!(scrubbed["seq"], 7);
+        assert!(scrubbed.get("peer").is_none(), "raw peer callsign must never survive scrubbing");
+        let ph = scrubbed["peer_hash"].as_str().unwrap_or("");
+        assert!(
+            ph.starts_with("anon_") && ph.len() == 17,
+            "peer must be hashed into anon_<12-hex> peer_hash, got {ph:?}"
+        );
+        assert!(!scrubbed.to_string().contains("W7AW"));
     }
 }

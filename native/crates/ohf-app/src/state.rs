@@ -4703,6 +4703,73 @@ impl AppController {
         });
     }
 
+    /// Switch ACM policy mode (`"classic"`, `"shadow"`, or `"ml"`) live on the running daemon
+    /// and persist to `client.toml`. Serialized via `LIVE_SETTINGS_LOCK` + `LIVE_ACM_MODE_SEQ`
+    /// so rapid toggles can never land out of order, and `link_status.acm_mode` only updates
+    /// when the daemon confirms the switch.
+    pub fn set_acm_mode_live(&self, mode: &str) {
+        let norm = crate::config::normalize_acm_mode(mode);
+        let edit = move |cfg: &mut ClientConfig| cfg.acm_mode = norm.to_owned();
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_ACM_MODE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_ACM_MODE_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let saved_note = if saved.is_ok() {
+                ""
+            } else {
+                " (saving client.toml failed)"
+            };
+            let notice = match conn {
+                None => format!(
+                    "ACM policy mode set to {norm} and saved; applies on the next modem start{saved_note}."
+                ),
+                Some(c) => match c.send_cmd(&ControlCmd::SetAcmMode {
+                    mode: norm.to_owned(),
+                }) {
+                    Ok(resp) if resp.ok => {
+                        let actual = resp
+                            .extra
+                            .get("acm_mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(norm)
+                            .to_owned();
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.acm_mode = Some(actual.clone());
+                                if let Some(ver) = resp
+                                    .extra
+                                    .get("ml_acm_model_version")
+                                    .and_then(|v| v.as_str())
+                                {
+                                    ls.ml_acm_model_version = Some(ver.to_owned());
+                                }
+                            }
+                        }
+                        format!("ACM policy mode set to {actual} on the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "ACM policy mode set to {norm} and saved{saved_note}, but the running modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!(
+                        "ACM policy mode set to {norm} and saved{saved_note}, but the running modem did not answer ({e}); restart the modem to apply."
+                    ),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.set_last_notice(notice);
+            }
+            wake();
+        });
+    }
+
     /// Attach an already-open daemon connection without the normal connect handshake.
     /// For frontend tests that run against a scripted fake daemon.
     #[doc(hidden)]
@@ -5683,6 +5750,7 @@ static LIVE_NARROW_SLOTS_SEQ: AtomicU64 = AtomicU64::new(0);
 static LIVE_MONITOR_SEQ: AtomicU64 = AtomicU64::new(0);
 static LIVE_CW_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 static LIVE_NARROW_ONLY_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_ACM_MODE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
 /// a worker thread, never with the state mutex held).

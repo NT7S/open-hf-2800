@@ -11,6 +11,7 @@ pub mod engine;
 pub mod file_transfer;
 pub mod frames;
 pub mod mac;
+pub mod ml_acm;
 pub mod qso;
 pub mod qsy;
 pub mod regulatory;
@@ -49,6 +50,11 @@ pub use mac::{
     estimate_burst_airtime_sec, nav_reservation_for_overheard, normalize_talkgroup,
     pack_relay_envelope, unpack_relay_envelope, RelayEnvelope, SharedChannelMac, CSMA_CW_MAX,
     CSMA_CW_MIN, CSMA_DIFS_SEC, CSMA_SLOT_SEC, MAX_NAV_SEC, RELAY_MIN_INTERVAL_SEC,
+};
+pub use ml_acm::{
+    extract_ml_features, h_profile_stats, ml_recommend_gear, AcmMode, GbdtModel, GbdtNode,
+    MlAcmDecision, RxChannelTracker, RxHistorySummary, ML_ACM_FEATURE_NAMES, ML_ACM_MODEL_VERSION,
+    ML_ACM_NUM_FEATURES,
 };
 pub use file_transfer::{
     pack_file_bytes_payload, pack_file_stream_payload, peek_file_header,

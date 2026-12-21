@@ -335,6 +335,8 @@ pub enum ControlCmd {
     MlTelemetryPreview,
     /// Flush and upload any pending ML training telemetry bundle immediately.
     MlTelemetryUploadNow,
+    /// Switch ACM policy mode live (`"classic"`, `"shadow"`, or `"ml"`).
+    SetAcmMode { mode: String },
     Shutdown,
 }
 
@@ -768,6 +770,12 @@ pub struct LinkStatus {
     /// Most recent ML training telemetry upload error, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_telemetry_last_error: Option<String>,
+    /// Active ACM policy mode (`"classic"`, `"shadow"`, or `"ml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acm_mode: Option<String>,
+    /// Compiled ML ACM GBDT model version string (e.g. `"gbdt-v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_acm_model_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

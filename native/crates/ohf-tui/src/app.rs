@@ -126,6 +126,7 @@ pub enum SetupField {
     MlTelemetryEnabled,
     MlTelemetryIncludeAudio,
     MlTelemetryUrl,
+    AcmMode,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -171,6 +172,7 @@ impl SetupField {
         Self::MlTelemetryEnabled,
         Self::MlTelemetryIncludeAudio,
         Self::MlTelemetryUrl,
+        Self::AcmMode,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -218,6 +220,7 @@ impl SetupField {
                 "ML Training RX Audio Clips (Enter=toggle, raw audio can identify stations)"
             }
             Self::MlTelemetryUrl => "ML Training Telemetry Endpoint URL",
+            Self::AcmMode => "ACM Policy Mode (Enter=cycle classic/shadow/ml)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -344,6 +347,7 @@ impl SetupField {
             Self::MlTelemetryEnabled => yes_no(cfg.ml_telemetry_enabled).into(),
             Self::MlTelemetryIncludeAudio => yes_no(cfg.ml_telemetry_include_audio).into(),
             Self::MlTelemetryUrl => cfg.ml_telemetry_url.clone(),
+            Self::AcmMode => ohf_app::config::normalize_acm_mode(&cfg.acm_mode).to_owned(),
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1351,6 +1355,17 @@ impl TuiApp {
                 st.config.ml_telemetry_include_audio = !st.config.ml_telemetry_include_audio;
                 self.setup_dirty = true;
             }
+            SetupField::AcmMode => {
+                let next = match ohf_app::config::normalize_acm_mode(&st.config.acm_mode) {
+                    "classic" => "shadow",
+                    "shadow" => "ml",
+                    _ => "classic",
+                };
+                st.config.acm_mode = next.to_owned();
+                self.setup_dirty = true;
+                drop(st);
+                self.ctrl.set_acm_mode_live(next);
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1618,13 +1633,38 @@ impl TuiApp {
         let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
         let outcome = execute_input_line(line, &self.ctrl, self.active_slot_hz());
         let trimmed = line.trim_start();
+        let is_acm_change = {
+            let mut parts = trimmed.split_whitespace();
+            matches!(
+                (
+                    parts.next().map(str::to_ascii_lowercase).as_deref(),
+                    parts.next().map(str::to_ascii_lowercase).as_deref(),
+                ),
+                (
+                    Some("/acm"),
+                    Some(
+                        "classic"
+                            | "rule"
+                            | "rules"
+                            | "off"
+                            | "shadow"
+                            | "log"
+                            | "eval"
+                            | "ml"
+                            | "active"
+                            | "on"
+                    )
+                )
+            )
+        };
         if matches!(outcome, CommandOutcome::Notice(_))
             && (trimmed.starts_with("/igate aprs")
                 || trimmed.starts_with("/igate sondehub")
                 || trimmed.starts_with("/igate psk")
                 || trimmed.starts_with("/mltelem on")
                 || trimmed.starts_with("/mltelem off")
-                || trimmed.starts_with("/mltelem audio"))
+                || trimmed.starts_with("/mltelem audio")
+                || is_acm_change)
         {
             self.setup_dirty = true;
         }
@@ -2335,5 +2375,15 @@ mod tests {
             ctrl.state.lock().unwrap().config.ml_telemetry_url,
             ohf_app::config::DEFAULT_ML_TELEMETRY_URL
         );
+
+        // /acm sets config.acm_mode, marks setup_dirty, and rejects unknown modes.
+        app.setup_dirty = false;
+        let (out, _) = app.run_command("/acm shadow");
+        assert!(matches!(out, CommandOutcome::Notice(_)));
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.acm_mode, "shadow");
+
+        let (out_bad, _) = app.run_command("/acm turbo");
+        assert!(matches!(out_bad, CommandOutcome::Error(_)));
     }
 }

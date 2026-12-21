@@ -44,6 +44,8 @@ pub enum UiFeature {
     AudioHealthWatchdog,
     /// Opt-in anonymized ML training telemetry upload (with separate RX audio clip opt-in & bundle preview).
     MlTrainingTelemetry,
+    /// ML ACM policy mode selector (`classic`, `shadow`, or `ml` compiled GBDT).
+    MlAcmMode,
 }
 
 impl UiFeature {
@@ -79,6 +81,7 @@ impl UiFeature {
         Self::RigNominalPower,
         Self::AudioHealthWatchdog,
         Self::MlTrainingTelemetry,
+        Self::MlAcmMode,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -114,6 +117,7 @@ impl UiFeature {
             Self::RigNominalPower => "Rig Nominal Output Power (dBm / W)",
             Self::AudioHealthWatchdog => "RX Audio Stall/Silence Watchdog & TX Audio Error Alerts",
             Self::MlTrainingTelemetry => "Opt-In ML Training Telemetry & Audio Clip Upload",
+            Self::MlAcmMode => "ML ACM Policy Selector (Classic / Shadow / ML GBDT)",
         }
     }
 }
@@ -216,7 +220,8 @@ mod tests {
                 | UiFeature::OhfdTxAbort
                 | UiFeature::RigNominalPower
                 | UiFeature::AudioHealthWatchdog
-                | UiFeature::MlTrainingTelemetry => seen.contains(&f),
+                | UiFeature::MlTrainingTelemetry
+                | UiFeature::MlAcmMode => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

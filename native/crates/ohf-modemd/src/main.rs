@@ -304,6 +304,9 @@ struct Cli {
     /// Write-only HTTPS endpoint URL for ML training telemetry uploads (default: Cloudflare Worker + R2 ingest).
     #[arg(long, default_value = crate::ml_telemetry::DEFAULT_ML_TELEMETRY_URL)]
     ml_telemetry_url: String,
+    /// ACM policy mode: `classic` (rule-based default), `shadow` (log ML predictions alongside classic), or `ml` (active GBDT).
+    #[arg(long, default_value = "classic")]
+    acm_mode: String,
 }
 
 fn effective_save_failed_wavs(cli: &Cli) -> bool {
@@ -909,6 +912,19 @@ fn main() -> ExitCode {
     let ml_telem_enabled = cli.ml_telemetry && !cli.no_ml_telemetry;
     let ml_telem_audio = ml_telem_enabled && cli.ml_telemetry_audio && !cli.no_ml_telemetry_audio;
     let effective_save_failed_wavs = effective_save_failed_wavs(&cli);
+    let parsed_acm_mode = match ohf_l2::AcmMode::parse(&cli.acm_mode) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "[ohf-modemd] Invalid --acm-mode {:?}: expected classic, shadow, or ml",
+                cli.acm_mode
+            );
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::from(2);
+        }
+    };
 
     // Optional UTC JSONL field-trial logger
     let log_dir_str = effective_log_dir(&cli);
@@ -957,6 +973,7 @@ fn main() -> ExitCode {
                 }
                 fields.insert("ohfd_enabled".into(), json!(cli.ohfd && !cli.no_ohfd));
                 fields.insert("ohfd_center_hz".into(), json!(cli.ohfd_center_hz));
+                fields.insert("acm_mode".into(), json!(parsed_acm_mode.as_str()));
                 fields.insert(
                     "tx_expire_sec".into(),
                     if cli.tx_expire_sec > 0.0 {
@@ -1108,6 +1125,7 @@ fn main() -> ExitCode {
     ecfg.enforce_bandplan = cli.enforce_bandplan;
     ecfg.qsy_config.auto_accept_same_band = !cli.no_qsy_auto_same_band;
     ecfg.qsy_config.auto_bands = norm_auto_bands;
+    ecfg.acm_mode = parsed_acm_mode;
 
     let engine = match OpenHFLinkEngine::new(ecfg, Arc::clone(&backend), None, logger.clone()) {
         Ok(e) => Arc::new(e),
