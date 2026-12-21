@@ -29,8 +29,8 @@ use ohf_rig::{
 #[derive(Parser)]
 #[command(name = "ohf-busy-datagen", about = "Generate labeled HF BUSY ML training dataset")]
 struct Cli {
-    /// Number of independent 45-second randomized HF recordings to simulate.
-    #[arg(long, default_value_t = 240)]
+    /// Number of independent randomized HF recordings (half 46 s early-session, half 96 s steady-state).
+    #[arg(long, default_value_t = 360)]
     recordings: usize,
     /// Number of worker threads (0 = available_parallelism).
     #[arg(long, default_value_t = 0)]
@@ -222,9 +222,11 @@ fn main() {
                         busy_windows.push((sig_start, sig_start + sig_dur, kind_name));
                     }
 
-                    // Feed through the exact live ChannelBusyDetector
+                    // Feed through the exact live ChannelBusyDetector (capture_ml_features=true
+                    // extracts the 24 features while keeping Classic decisions intact).
                     let mut det = ChannelBusyDetector::new(BusyDetectorConfig {
                         ml_mode: BusyMlMode::Classic,
+                        capture_ml_features: true,
                         ..BusyDetectorConfig::default()
                     });
                     if exclude_ohfd {

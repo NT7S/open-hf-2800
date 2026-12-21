@@ -2431,7 +2431,7 @@ impl OpenHFLinkEngine {
         let next_seq = rng.gen_u16_nonzero();
         let tx_expire_sec = normalize_tx_expire(config.tx_expire_sec);
 
-        let st = EngineState {
+        let mut st = EngineState {
             local_addr,
             local_aliases: Vec::new(),
             active_called_addr: None,
@@ -2575,8 +2575,8 @@ impl OpenHFLinkEngine {
             bytes_tx_wire: 0,
         };
 
-        if st.busy_ml_mode != "classic" {
-            let _ = backend.request_busy_ml_mode(&st.busy_ml_mode);
+        if st.busy_ml_mode != "classic" && !backend.request_busy_ml_mode(&st.busy_ml_mode) {
+            st.busy_ml_mode = "classic".to_owned();
         }
 
         Ok(Self {
@@ -5023,10 +5023,16 @@ impl OpenHFLinkEngine {
         let changed = {
             let mut st = self.core.state.lock().unwrap();
             let prev = st.busy_ml_mode.clone();
-            st.busy_ml_mode = norm.to_owned();
             // Apply to backend while holding state lock so concurrent callers cannot desync
             // `LinkStatus.busy_ml_mode` from `ChannelBusyDetector` (matches `set_busy_settings`).
-            let _ = self.core.backend.request_busy_ml_mode(norm);
+            let applied = self.core.backend.request_busy_ml_mode(norm);
+            if !applied && norm != "classic" {
+                return Err(
+                    "channel-BUSY detector is not active on this backend (staying in classic)"
+                        .to_owned(),
+                );
+            }
+            st.busy_ml_mode = norm.to_owned();
             prev != norm
         };
         if changed {

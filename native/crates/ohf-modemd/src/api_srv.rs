@@ -141,7 +141,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -213,6 +213,7 @@ impl ApiInner {
             st.ml_telemetry_last_error,
             st.acm_mode,
             st.busy_ml_mode,
+            st.ml_busy_model_version,
         )
     }
 
@@ -2996,15 +2997,80 @@ mod tests {
 
     #[test]
     fn set_busy_ml_mode_switches_live_and_rejects_invalid_values() {
-        let (inner, eng) = make_test_api(false);
+        // 1. On a backend without a BUSY detector (SimChannelHub / UDP), non-classic modes are
+        //    refused so LinkStatus never reports "ml" with ml_busy_model_version == None.
+        let (udp_inner, udp_eng) = make_test_api(false);
+        assert_eq!(udp_eng.get_status().busy_ml_mode.as_deref(), Some("classic"));
+        assert_eq!(udp_eng.get_status().ml_busy_model_version, None);
+        let r_udp_ml = udp_inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"ml"}"#, 1);
+        assert_eq!(r_udp_ml["ok"], json!(false));
+        assert_eq!(udp_eng.get_status().busy_ml_mode.as_deref(), Some("classic"));
+        let r_udp_cl = udp_inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"classic"}"#, 1);
+        assert_eq!(r_udp_cl["ok"], json!(true));
+        assert_eq!(r_udp_cl["ml_busy_model_version"], JsonValue::Null);
+
+        // 2. On a BUSY-capable backend, live mode switching updates status, fingerprint, and
+        //    model version while rejecting missing/non-string/unknown values.
+        struct BusyCapableRig {
+            inner: Arc<dyn ohf_l2::L2RigBackend>,
+            mode: Mutex<String>,
+        }
+        impl ohf_l2::L2RigBackend for BusyCapableRig {
+            fn transmit(&self, iq: &[num_complex::Complex64], audio: &[f64]) {
+                self.inner.transmit(iq, audio)
+            }
+            fn receive(&self, timeout: Duration) -> Option<ohf_l2::RxBurstPacket> {
+                self.inner.receive(timeout)
+            }
+            fn request_busy_ml_mode(&self, mode: &str) -> bool {
+                *self.mode.lock().unwrap() = mode.to_owned();
+                true
+            }
+            fn busy_ml_model_version(&self) -> Option<&'static str> {
+                Some(ohf_rig::ML_BUSY_MODEL_VERSION)
+            }
+        }
+        let hub = SimChannelHub::new();
+        let rig: Arc<dyn ohf_l2::L2RigBackend> = Arc::new(BusyCapableRig {
+            inner: hub.attach("N0BUSY"),
+            mode: Mutex::new("classic".to_owned()),
+        });
+        let eng = Arc::new(
+            OpenHFLinkEngine::new(EngineConfig::new("N0BUSY"), rig, None, None).unwrap(),
+        );
+        let inner = ApiInner {
+            engine: Arc::clone(&eng),
+            telemetry: None,
+            on_shutdown: None,
+            file_receiver: None,
+            running: AtomicBool::new(false),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now())),
+            busy_watch: Mutex::new((None, Instant::now())),
+            pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
+            ohfd_abort_fn: Mutex::new(None),
+            igate: Mutex::new(None),
+            igate_daemon_status: Mutex::new((None, None)),
+            ml_telemetry: Mutex::new(None),
+        };
         let fp0 = ApiInner::status_change_fingerprint(&eng.get_status());
         assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("classic"));
+        assert_eq!(
+            eng.get_status().ml_busy_model_version.as_deref(),
+            Some(ohf_rig::ML_BUSY_MODEL_VERSION)
+        );
 
         let r_shadow = inner.handle_cmd(r#"{"cmd":"SET_BUSY_ML_MODE","mode":"shadow"}"#, 1);
         assert_eq!(r_shadow["ok"], json!(true));
         assert_eq!(r_shadow["busy_ml_mode"], json!("shadow"));
-        // MockRigBackend has no BUSY detector, so ml_busy_model_version must be null (not hardcoded).
-        assert_eq!(r_shadow["ml_busy_model_version"], JsonValue::Null);
+        assert_eq!(
+            r_shadow["ml_busy_model_version"],
+            json!(ohf_rig::ML_BUSY_MODEL_VERSION)
+        );
         assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("shadow"));
         assert_ne!(
             fp0,

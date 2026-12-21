@@ -82,6 +82,9 @@ pub struct BusyDetectorConfig {
     pub assert_dwell_sec: f64,
     pub strong_margin_db: f64,
     pub ml_mode: BusyMlMode,
+    /// When `true`, compute the 24-element ML feature vector even in `Classic` mode
+    /// (used by `ohf-busy-datagen`; default `false` so `Classic` has zero ML feature/tracker cost).
+    pub capture_ml_features: bool,
 }
 
 impl Default for BusyDetectorConfig {
@@ -136,6 +139,7 @@ impl Default for BusyDetectorConfig {
             assert_dwell_sec: 0.17,
             strong_margin_db: 3.0,
             ml_mode: BusyMlMode::Classic,
+            capture_ml_features: false,
         }
     }
 }
@@ -477,6 +481,7 @@ pub struct ChannelBusyDetector {
     last_wide_busy: bool,
     last_tonal_busy: bool,
     ml_mode: BusyMlMode,
+    capture_ml_features: bool,
     ml_tracker: BusyMlTracker,
     last_ml_features: Option<[f32; ML_BUSY_NUM_FEATURES]>,
     last_ml_decision: Option<BusyMlDecision>,
@@ -694,6 +699,7 @@ impl ChannelBusyDetector {
             last_wide_busy: false,
             last_tonal_busy: false,
             ml_mode: cfg.ml_mode,
+            capture_ml_features: cfg.capture_ml_features,
             ml_tracker: BusyMlTracker::new(),
             last_ml_features: None,
             last_ml_decision: None,
@@ -2065,7 +2071,9 @@ impl ChannelBusyDetector {
         self.last_peak_db = peak_db;
 
         let mut slow_busy = false;
-        if self.slow_contrast && (self.slow_hops as f64) * self.hop_sec >= 3.0 * self.slow_avg_sec {
+        let slow_mature =
+            self.slow_contrast && (self.slow_hops as f64) * self.hop_sec >= 3.0 * self.slow_avg_sec;
+        if slow_mature {
             if self.slow_stat.count() >= self.slow_stat.min_samples {
                 if self.hop_count.is_multiple_of(12) || self.slow_med.is_none() {
                     let vals: Vec<f64> = self.slow_stat.ring[..self.slow_stat.n]
@@ -2103,9 +2111,12 @@ impl ChannelBusyDetector {
             && (tonal_db >= self.tonal_thresh_db + self.strong_margin_db
                 || peak_db >= self.peak_thresh_db + self.strong_margin_db);
 
-        // Compute causal 24-feature vector whenever the per-subband floor is initialized.
+        // Compute causal 24-feature vector only when ML mode is active/shadow or explicitly
+        // requested for dataset capture (`Classic` has zero ML feature/tracker/inference cost).
         let mut ml_triggered_only = false;
-        let frame_busy = if self.sub_floor_db.is_some() {
+        let frame_busy = if self.sub_floor_db.is_some()
+            && (self.ml_mode != BusyMlMode::Classic || self.capture_ml_features)
+        {
             let wide_excess_db = match (eff_total_db_opt, eff_floor_db_opt) {
                 (Some(et), Some(ef)) => et - ef,
                 _ => 0.0,
@@ -2131,6 +2142,8 @@ impl ChannelBusyDetector {
             // Compute the 4 threshold-relative margin features against un-offset thresholds so
             // operator `threshold_offset_db` is applied cleanly once via `eff_logit_thresh`
             // inside `ml_classify_busy_hop` (preventing sensitivity double-counting).
+            // Before `slow_mature` (~0.9 s), `slow_thresh_db` has not yet absorbed `off_db`
+            // (preserving exact Python golden parity), so use `self.slow_max_db` directly.
             let off_db = if self.threshold_offset_db.is_finite() {
                 self.threshold_offset_db
             } else {
@@ -2141,6 +2154,11 @@ impl ChannelBusyDetector {
             } else {
                 wide_margin_db
             };
+            let unoffset_slow_thresh = if slow_mature {
+                self.slow_thresh_db - off_db
+            } else {
+                self.slow_max_db
+            };
             let hop_inp = BusyHopInputs {
                 tonal_db,
                 peak_db,
@@ -2149,7 +2167,7 @@ impl ChannelBusyDetector {
                 peak_margin_db: peak_db - (self.peak_thresh_db - off_db),
                 wide_margin_db: unoffset_wide_margin,
                 slow_contrast_db: self.slow_contrast_db,
-                slow_margin_db: self.slow_contrast_db - (self.slow_thresh_db - off_db),
+                slow_margin_db: self.slow_contrast_db - unoffset_slow_thresh,
                 slow_confirm_db: self.slow_confirm_contrast_db,
                 spectral_flatness: ml_spectral_flatness,
                 active_sub_spread_db: ml_sub_spread_db,
@@ -2181,8 +2199,11 @@ impl ChannelBusyDetector {
                 self.last_ml_decision = Some(dec);
                 match self.ml_mode {
                     BusyMlMode::Ml => {
+                        // Monotonic TX-inhibit safety: ML Active ALWAYS holds BUSY whenever
+                        // Classic is busy (preventing onset/marginal releases), and adds GBDT
+                        // detection for weak signals Classic missed.
                         ml_triggered_only = dec.ml_busy && !classic_frame_busy;
-                        dec.ml_busy
+                        classic_frame_busy || dec.ml_busy
                     }
                     BusyMlMode::Shadow | BusyMlMode::Classic => classic_frame_busy,
                 }
@@ -2853,6 +2874,10 @@ mod ml_busy_integration_tests {
             );
         }
         assert!(classic.last_ml_decision().is_none());
+        assert!(
+            classic.last_ml_features().is_none(),
+            "Classic mode without capture_ml_features must skip ML feature work"
+        );
         let dec = shadow
             .last_ml_decision()
             .expect("Shadow must record ML decision");
@@ -2916,21 +2941,29 @@ mod ml_busy_integration_tests {
             ..Default::default()
         });
         let frames = synth_noise_and_tone(80, hop, fs, 1.0, 50);
-        for f in &frames {
+        let mut checked_hops = 0usize;
+        for (h, f) in frames.iter().enumerate() {
             det0.push(f);
             det6.push(f);
+            if let (Some(f0), Some(f6)) = (det0.last_ml_features(), det6.last_ml_features()) {
+                checked_hops += 1;
+                // Un-offset margin features (indices 3, 4, 5, 7) must match from the VERY FIRST
+                // hop after floor init (including t < 0.9 s before slow maturity) and never
+                // double-count `threshold_offset_db`.
+                for idx in [3usize, 4, 5, 7] {
+                    assert!(
+                        (f0[idx] - f6[idx]).abs() < 1e-3,
+                        "hop {h} margin feature[{idx}] double-counted threshold_offset_db: f0={} f6={}",
+                        f0[idx],
+                        f6[idx]
+                    );
+                }
+            }
         }
-        let f0 = det0.last_ml_features().expect("features at 0 dB offset");
-        let f6 = det6.last_ml_features().expect("features at +6 dB offset");
-        // Un-offset margin features (indices 3, 4, 5, 7) must not shift by -6 dB.
-        for idx in [3usize, 4, 5, 7] {
-            assert!(
-                (f0[idx] - f6[idx]).abs() < 1e-3,
-                "margin feature[{idx}] double-counted threshold_offset_db: f0={} f6={}",
-                f0[idx],
-                f6[idx]
-            );
-        }
+        assert!(
+            checked_hops >= 70,
+            "must check margin features starting from floor init (checked {checked_hops} hops)"
+        );
         let d0 = det0.last_ml_decision().unwrap();
         let d6 = det6.last_ml_decision().unwrap();
         assert!(

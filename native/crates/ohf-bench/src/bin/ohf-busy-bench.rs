@@ -1,9 +1,10 @@
-//! Held-out 26-scenario HF Channel-Busy A/B benchmark (`classic` vs `shadow` vs `ml`).
+//! Held-out 28-scenario HF Channel-Busy A/B benchmark (`classic` vs `shadow` vs `ml`).
 //!
-//! Uses strictly disjoint PRNG seeds (`50_000..50_025`, never seen by `ohf-busy-datagen` at
-//! `200_000+`) across 11 CLEAR interference/QRN/birdie scenarios and 15 weak-to-ultraweak BUSY
-//! scenarios — covering both early-session (45 s) and steady-state (96 s, `adapt_ready == true`
-//! with mature `slow_stat`) operating regimes.
+//! Uses strictly disjoint PRNG seeds (`50_000..50_027`, never seen by `ohf-busy-datagen` at
+//! `200_000+`) across 12 CLEAR interference/QRN/birdie/first-second scenarios and 16 weak-to-
+//! ultraweak BUSY scenarios (including unexcluded wide-mode OHFD beacons) — covering first-second
+//! startup (`0.1..6 s`), early-session (45 s), and steady-state (96 s, `adapt_ready == true` on
+//! non-birdie noise/QRN clips with mature `slow_stat`) operating regimes.
 
 use clap::Parser;
 use ohf_bench::busy_sim::{
@@ -17,7 +18,7 @@ use ohf_proto::GearId;
 use ohf_rig::{BusyDetectorConfig, BusyMlMode, ChannelBusyDetector, ML_BUSY_MODEL_VERSION};
 
 #[derive(Parser)]
-#[command(name = "ohf-busy-bench", about = "Held-out 26-scenario Classic vs Shadow vs ML BUSY benchmark (early + steady-state)")]
+#[command(name = "ohf-busy-bench", about = "Held-out 28-scenario Classic vs Shadow vs ML BUSY benchmark & CI gate")]
 struct Cli {
     /// Optional sensitivity preset ("normal" or "low").
     #[arg(long, default_value = "normal")]
@@ -25,6 +26,9 @@ struct Cli {
     /// Optional JSON output path.
     #[arg(long)]
     json_out: Option<std::path::PathBuf>,
+    /// Enforce CI regression gates (exit non-zero on any failure).
+    #[arg(long, default_value_t = false)]
+    assert_gates: bool,
 }
 
 struct BusyScenario {
@@ -364,8 +368,9 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
         });
     }
 
-    // --- 6 steady-state (96 s) scenarios evaluated at t = 70..92 s (`adapt_ready == true`,
-    // mature `slow_stat`) to verify post-adaptation stability & weak-signal recall ---
+    // --- 6 steady-state (96 s) scenarios evaluated at t = 70..92 s (mature `slow_stat`;
+    // `adapt_ready == true` on the 5 non-birdie scenarios, while persistent multi-birdies
+    // intentionally hold `adapt_ready` off on `steady_clear_birdies_hum_qrn_96s`) ---
     let ss_dur_s = 96.0;
     let ss_n = (ss_dur_s * FS) as usize;
     let ss_sig_start_s = 69.0;
@@ -469,15 +474,48 @@ fn build_heldout_scenarios() -> Vec<BusyScenario> {
             eval_end_s: ss_eval_end_s,
         });
     }
+    // First-second CLEAR: AWGN + light QRN evaluated right after floor init (0.1..6.0 s)
+    {
+        let mut rng = Rng64::from_seed(50_026);
+        let fs_n = (8.0 * FS) as usize;
+        let mut audio = gen_band_noise(fs_n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        add_static_crashes(&mut audio, noise_rms, 1.5, 9.0, 17.0, 300.0, 2700.0, &mut rng);
+        out.push(BusyScenario {
+            name: "clear_first_second_0p1_to_6s",
+            is_busy: false,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s: 0.0,
+            eval_start_s: 0.1,
+            eval_end_s: 6.0,
+        });
+    }
+    // Wide-mode unexcluded OHFD beacon at 2600 Hz (+4 dB): must be detected as BUSY
+    {
+        let mut rng = Rng64::from_seed(50_027);
+        let mut audio = gen_band_noise(n, noise_rms, 300.0, 2700.0, 0.0, &mut rng);
+        let sig = gen_ohfd_subband_beacon(sig_len, 4.0, noise_rms, &mut rng);
+        mix_segment(&mut audio, sig_idx, &sig);
+        out.push(BusyScenario {
+            name: "busy_ohfd_unexcluded_wide",
+            is_busy: true,
+            exclude_ohfd: false,
+            audio,
+            sig_start_s,
+            eval_start_s,
+            eval_end_s,
+        });
+    }
 
     out
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct EvalResult {
     busy_pct: f64,
     ttd_sec: Option<f64>,
     adapt_ready_at_eval: bool,
+    hop_busy_from_onset: Vec<bool>,
 }
 
 fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> EvalResult {
@@ -500,6 +538,7 @@ fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> Eval
     let mut first_busy_s: Option<f64> = None;
     let mut pre_sig_busy = false;
     let mut adapt_ready_at_eval = false;
+    let mut hop_busy_from_onset = Vec::new();
 
     while pos + hop <= sc.audio.len() {
         let b = det.push(&sc.audio[pos..pos + hop]);
@@ -507,12 +546,15 @@ fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> Eval
         pos += hop;
         if sc.is_busy && t_s < sc.sig_start_s {
             pre_sig_busy = b;
-        } else if sc.is_busy && t_s >= sc.sig_start_s && first_busy_s.is_none() {
-            if !b {
-                // Once BUSY drops after a pre-signal false alarm, allow normal TTD measurement.
-                pre_sig_busy = false;
-            } else if !pre_sig_busy {
-                first_busy_s = Some(t_s - sc.sig_start_s);
+        } else if sc.is_busy && t_s >= sc.sig_start_s && t_s <= sc.eval_end_s {
+            hop_busy_from_onset.push(b);
+            if first_busy_s.is_none() {
+                if !b {
+                    // Once BUSY drops after a pre-signal false alarm, allow normal TTD measurement.
+                    pre_sig_busy = false;
+                } else if !pre_sig_busy {
+                    first_busy_s = Some(t_s - sc.sig_start_s);
+                }
             }
         }
         if t_s >= sc.eval_start_s && t_s <= sc.eval_end_s {
@@ -533,6 +575,7 @@ fn eval_scenario(sc: &BusyScenario, mode: BusyMlMode, sensitivity: &str) -> Eval
         busy_pct: 100.0 * (busy_hops as f64) / (eval_hops.max(1) as f64),
         ttd_sec: first_busy_s,
         adapt_ready_at_eval,
+        hop_busy_from_onset,
     }
 }
 
@@ -556,6 +599,7 @@ fn main() {
     let mut cl_tprs = Vec::new();
     let mut ml_tprs = Vec::new();
     let mut max_shadow_diff = 0.0_f64;
+    let mut total_classic_busy_ml_clear_hops = 0u64;
     let mut json_rows = Vec::new();
 
     for sc in &scenarios {
@@ -563,6 +607,13 @@ fn main() {
         let rs = eval_scenario(sc, BusyMlMode::Shadow, &cli.sensitivity);
         let rm = eval_scenario(sc, BusyMlMode::Ml, &cli.sensitivity);
         max_shadow_diff = max_shadow_diff.max((rs.busy_pct - rc.busy_pct).abs());
+        let classic_busy_ml_clear: u64 = rc
+            .hop_busy_from_onset
+            .iter()
+            .zip(rm.hop_busy_from_onset.iter())
+            .filter(|(&c, &m)| c && !m)
+            .count() as u64;
+        total_classic_busy_ml_clear_hops += classic_busy_ml_clear;
         let delta = rm.busy_pct - rc.busy_pct;
         println!(
             "{:<34} | {:>5} | {:>5} | {:>9.1}% | {:>9.1}% | {:>9.1}% | {:>+7.1}%",
@@ -584,9 +635,11 @@ fn main() {
         json_rows.push(serde_json::json!({
             "scenario": sc.name,
             "truth_busy": sc.is_busy,
+            "adapt_ready_at_eval": rm.adapt_ready_at_eval,
             "classic_busy_pct": rc.busy_pct,
             "shadow_busy_pct": rs.busy_pct,
             "ml_busy_pct": rm.busy_pct,
+            "classic_busy_ml_clear_hops": classic_busy_ml_clear,
             "classic_ttd_sec": rc.ttd_sec,
             "ml_ttd_sec": rm.ttd_sec,
         }));
@@ -599,7 +652,7 @@ fn main() {
     let ml_tpr = mean(&ml_tprs);
     let cl_bal = 0.5 * ((100.0 - cl_fpr) + cl_tpr);
     let ml_bal = 0.5 * ((100.0 - ml_fpr) + ml_tpr);
-    println!("{}", "-".repeat(92));
+    println!("{}", "-".repeat(100));
     println!(
         "SUMMARY: Clear False-BUSY: Classic={cl_fpr:.2}% -> ML={ml_fpr:.2}% ({:+.2} pp)",
         ml_fpr - cl_fpr
@@ -613,6 +666,9 @@ fn main() {
         ml_bal - cl_bal
     );
     println!("SUMMARY: Shadow vs Classic max diff = {max_shadow_diff:.6}%");
+    println!(
+        "SUMMARY: Classic-busy / ML-clear onset+eval hops = {total_classic_busy_ml_clear_hops}"
+    );
 
     if let Some(p) = cli.json_out {
         let body = serde_json::to_string_pretty(&serde_json::json!({
@@ -625,9 +681,39 @@ fn main() {
             "classic_balanced_acc_pct": cl_bal,
             "ml_balanced_acc_pct": ml_bal,
             "shadow_max_diff_pct": max_shadow_diff,
+            "classic_busy_ml_clear_hops": total_classic_busy_ml_clear_hops,
             "scenarios": json_rows,
         }))
         .unwrap();
         std::fs::write(p, body).expect("write json_out");
+    }
+
+    if cli.assert_gates {
+        let mut failures = Vec::new();
+        if max_shadow_diff > 0.0 {
+            failures.push(format!(
+                "Shadow mode diverged from Classic: max diff {max_shadow_diff:.6}%"
+            ));
+        }
+        if total_classic_busy_ml_clear_hops > 0 {
+            failures.push(format!(
+                "ML Active cleared BUSY on {total_classic_busy_ml_clear_hops} hop(s) while Classic was BUSY"
+            ));
+        }
+        if ml_fpr > 1.0 {
+            failures.push(format!("ML Clear False-BUSY {ml_fpr:.2}% > 1.00% gate"));
+        }
+        if ml_tpr < cl_tpr + 5.0 {
+            failures.push(format!(
+                "ML Signal Recall {ml_tpr:.2}% did not exceed Classic {cl_tpr:.2}% by >= 5.0 pp"
+            ));
+        }
+        if !failures.is_empty() {
+            for f in &failures {
+                eprintln!("[FAIL] {f}");
+            }
+            std::process::exit(1);
+        }
+        println!("[PASS] All ML BUSY benchmark regression gates satisfied.");
     }
 }

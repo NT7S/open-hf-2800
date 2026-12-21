@@ -119,7 +119,7 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Three Modes in Step 1 (`ohf-gui` / `ohf-tui` `/busyml` / `ohf-modemd --busy-ml-mode`):**
   - **`Classic` (default):** Deterministic `fix11` multi-branch channel-busy detector.
   - **`ML Shadow`:** Runs the compiled pure-Rust GBDT hop classifier (`busy-gbdt-v1`, 24 level-invariant causal spectral/temporal features) alongside Classic with zero change to on-air TX inhibit, logging `ml_busy_prob` / `ml_busy_pred` into BUSY telemetry for live field evaluation.
-  - **`ML Active`:** Uses the compiled pure-Rust GBDT hop classifier with deterministic strong-signal and cold-start guardrails to distinguish weak HF signals (FT8/JS8/CW/PSK31/SSB/OHF) from 80m/40m static crashes and persistent local birdies. Changes push live without restarting the daemon and respect your **BUSY Sensitivity** (`Normal` / `Low`) and **Extra offset (dB)** trim.
+  - **`ML Active`:** Uses the compiled pure-Rust GBDT hop classifier on top of Classic (`classic || ml` monotonic TX-inhibit safety: it always holds BUSY whenever Classic does, while catching weak HF signals — FT8/JS8/CW/PSK31/SSB/OHF — that Classic misses, and rejecting 80m/40m static crashes and persistent local birdies). Changes push live without restarting the daemon and respect your **BUSY Sensitivity** (`Normal` / `Low`) and **Extra offset (dB)** trim.
 
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
