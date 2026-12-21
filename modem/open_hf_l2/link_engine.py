@@ -5153,6 +5153,7 @@ class OpenHFLinkEngine:
                 return
             promoted = False
             promo_trace = None
+            aborted_early = False
             with self._lock:
                 # Issue #3: Ignore DATA from any station other than the active session peer or wrong session_id.
                 # Issue #110: If CONN_ACK was missed while CONNECTING, a valid DATA frame from our
@@ -5208,12 +5209,15 @@ class OpenHFLinkEngine:
                 ):
                     self._sack_yield_until = 0.0
                     self._queue_rx_abort_reply_locked(frame.stream_id, (int(ab_st.rx_epoch) & 1) ^ 1)
-                    return
-                self._last_data_ack_seq = frame.seq
+                    aborted_early = True
+                else:
+                    self._last_data_ack_seq = frame.seq
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:
                 self._emit_state()
+            if aborted_early:
+                return
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
             self._send_sack(
                 frame.src,
@@ -5251,6 +5255,7 @@ class OpenHFLinkEngine:
                 return
             promoted = False
             promo_trace = None
+            aborted_early = False
             with self._lock:
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
                 can_promote = (
@@ -5310,15 +5315,18 @@ class OpenHFLinkEngine:
                     self._sack_yield_until = 0.0
                     for sid, next_ep in aborted_streams:
                         self._queue_rx_abort_reply_locked(sid, next_ep)
-                    return
-                has_aborted_sub = bool(aborted_streams)
-                for sid, next_ep in aborted_streams:
-                    self._queue_rx_abort_reply_locked(sid, next_ep)
-                self._last_data_ack_seq = frame.seq
+                    aborted_early = True
+                else:
+                    has_aborted_sub = bool(aborted_streams)
+                    for sid, next_ep in aborted_streams:
+                        self._queue_rx_abort_reply_locked(sid, next_ep)
+                    self._last_data_ack_seq = frame.seq
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:
                 self._emit_state()
+            if aborted_early:
+                return
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
             any_fin = any(sf.is_fin for sf in frame.subframes)

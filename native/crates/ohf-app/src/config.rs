@@ -441,11 +441,17 @@ impl Default for ClientConfig {
     }
 }
 
-fn sanitize_profile(name: &str) -> String {
+pub fn sanitize_profile(name: &str) -> String {
     name.trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect()
+}
+
+/// Normalize an optional `--profile` CLI value using [`sanitize_profile`], returning `None`
+/// when empty or punctuation-only so config resolution and single-instance guards always agree.
+pub fn normalize_profile_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_profile).filter(|p| !p.is_empty())
 }
 
 fn default_busy_sensitivity() -> String {
@@ -1148,12 +1154,15 @@ impl ClientConfig {
     }
 
     /// Default configuration for a folder-local portable instance (Issue #111).
-    /// Keeps `inbox` and `ohf_logs` inside the portable directory so multiple copied
-    /// transceiver folders never overwrite each other's files or `client.toml`.
+    /// Keeps `inbox`, `ohf_logs`, ADIF log, and QSL directories inside the portable directory
+    /// so multiple copied transceiver folders never overwrite each other's files or `client.toml`.
     pub fn default_for_portable_dir(dir: &std::path::Path) -> Self {
         Self {
             rx_dir: dir.join("inbox").to_string_lossy().into_owned(),
             log_dir: dir.join("ohf_logs").to_string_lossy().into_owned(),
+            adif_log_path: dir.join("ohf_qso_log.adi").to_string_lossy().into_owned(),
+            qsl_templates_dir: dir.join("qsl_templates").to_string_lossy().into_owned(),
+            qsl_sent_dir: dir.join("qsl_sent").to_string_lossy().into_owned(),
             ..Self::default()
         }
     }
@@ -1230,11 +1239,44 @@ impl ClientConfig {
     ) -> Self {
         let path = Self::config_path_for_location(profile, portable_dir);
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = toml::from_str::<Self>(&raw) {
-                for note in cfg.sanitize_tnc_ports() {
-                    eprintln!("[ohf-app] config warning ({}): {note}", path.display());
+            if !raw.trim().is_empty() {
+                if let Ok(mut cfg) = toml::from_str::<Self>(&raw) {
+                    if let Some(dir) = portable_dir {
+                        // In portable mode, an empty or partial `client.toml` (e.g. only setting
+                        // `winlink_ctrl_port`) must inherit folder-local defaults for omitted path
+                        // fields rather than falling back to global %LOCALAPPDATA% / ~/.local/share.
+                        let pdef = Self::default_for_portable_dir(dir);
+                        let raw_tbl = toml::from_str::<toml::Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.as_table().cloned());
+                        let has_non_empty_key = |k: &str| {
+                            raw_tbl
+                                .as_ref()
+                                .and_then(|t| t.get(k))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                        };
+                        if !has_non_empty_key("rx_dir") {
+                            cfg.rx_dir = pdef.rx_dir;
+                        }
+                        if !has_non_empty_key("log_dir") {
+                            cfg.log_dir = pdef.log_dir;
+                        }
+                        if !has_non_empty_key("adif_log_path") {
+                            cfg.adif_log_path = pdef.adif_log_path;
+                        }
+                        if !has_non_empty_key("qsl_templates_dir") {
+                            cfg.qsl_templates_dir = pdef.qsl_templates_dir;
+                        }
+                        if !has_non_empty_key("qsl_sent_dir") {
+                            cfg.qsl_sent_dir = pdef.qsl_sent_dir;
+                        }
+                    }
+                    for note in cfg.sanitize_tnc_ports() {
+                        eprintln!("[ohf-app] config warning ({}): {note}", path.display());
+                    }
+                    return cfg;
                 }
-                return cfg;
             }
         }
         if let Some(dir) = portable_dir {
@@ -1772,6 +1814,36 @@ mod tests {
         let re_b = ClientConfig::load_from_location(None, Some(&dir_b));
         assert_eq!((re_a.winlink_ctrl_port, re_a.winlink_data_port), (8310, 8311));
         assert_eq!((re_b.winlink_ctrl_port, re_b.winlink_data_port), (8320, 8321));
+        assert_eq!(re_a.adif_log_path, dir_a.join("ohf_qso_log.adi").to_string_lossy());
+        assert_eq!(re_a.qsl_templates_dir, dir_a.join("qsl_templates").to_string_lossy());
+        assert_eq!(re_a.qsl_sent_dir, dir_a.join("qsl_sent").to_string_lossy());
+
+        // Empty (0-byte) and partial `client.toml` in a portable folder must still use folder-local
+        // defaults for omitted path fields (never global %LOCALAPPDATA% / ~/.local/share).
+        let dir_empty = root.join("trx_empty");
+        let dir_partial = root.join("trx_partial");
+        fs::create_dir_all(&dir_empty).unwrap();
+        fs::create_dir_all(&dir_partial).unwrap();
+        fs::write(dir_empty.join("client.toml"), b"").unwrap();
+        let cfg_empty = ClientConfig::load_from_location(None, Some(&dir_empty));
+        assert_eq!(cfg_empty.rx_dir, dir_empty.join("inbox").to_string_lossy());
+        assert_eq!(cfg_empty.log_dir, dir_empty.join("ohf_logs").to_string_lossy());
+        assert_eq!(cfg_empty.adif_log_path, dir_empty.join("ohf_qso_log.adi").to_string_lossy());
+
+        fs::write(
+            dir_partial.join("client.toml"),
+            "winlink_ctrl_port = 8330\nwinlink_data_port = 8331\nrx_dir = \"/custom/rx\"\n",
+        )
+        .unwrap();
+        let cfg_partial = ClientConfig::load_from_location(None, Some(&dir_partial));
+        assert_eq!((cfg_partial.winlink_ctrl_port, cfg_partial.winlink_data_port), (8330, 8331));
+        assert_eq!(cfg_partial.rx_dir, "/custom/rx", "explicit path in partial TOML must be preserved");
+        assert_eq!(cfg_partial.log_dir, dir_partial.join("ohf_logs").to_string_lossy());
+        assert_eq!(cfg_partial.qsl_sent_dir, dir_partial.join("qsl_sent").to_string_lossy());
+
+        // Punctuation-only profile normalizes to None so config & single-instance agree.
+        assert_eq!(normalize_profile_opt(Some("!!!")), None);
+        assert_eq!(normalize_profile_opt(Some("  Flex-1 ")).as_deref(), Some("Flex-1"));
 
         let _ = fs::remove_dir_all(&root);
     }

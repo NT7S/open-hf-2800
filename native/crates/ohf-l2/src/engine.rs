@@ -11307,7 +11307,7 @@ impl EngineCore {
 
     fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, trace_msg, force_robust, promoted) = {
+        let (ok, reply_slot, sess_id, trace_msg, force_robust, promoted, aborted_early) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             // Issue #110: if CONN_ACK was lost (QSB, collision, or slow peer T/R unkey), a valid
@@ -11323,7 +11323,7 @@ impl EngineCore {
                     || !sess_ok)
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr, false, false)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false)
             } else {
                 let mut promo_trace = None;
                 if can_promote {
@@ -11361,10 +11361,11 @@ impl EngineCore {
                 if let Some(next_ep) = aborted_next {
                     st.sack_yield_until = None;
                     st.queue_rx_abort_reply_locked(frame.stream_id, next_ep, cached_dial);
-                    return;
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, false, can_promote, true)
+                } else {
+                    st.last_data_ack_seq = Some(frame.seq);
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, can_promote, false)
                 }
-                st.last_data_ack_seq = Some(frame.seq);
-                (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, can_promote)
             }
         };
         if let Some(m) = trace_msg {
@@ -11373,10 +11374,13 @@ impl EngineCore {
         if !ok {
             return;
         }
-        // Emit CONNECTED state before delivering stream bytes so Winlink / Pat / UI clients
-        // always observe CONNECTED before the peer's initial banner arrives.
+        // Emit CONNECTED state before delivering stream bytes (or returning on an aborted stream)
+        // so Winlink / Pat / UI clients always observe CONNECTED cleanly.
         if promoted {
             self.emit_state();
+        }
+        if aborted_early {
+            return;
         }
         let expect_followup = !frame.is_urgent() && !frame.is_fin();
         self.send_sack(
@@ -11419,7 +11423,7 @@ impl EngineCore {
 
     fn handle_data_burst(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, trace_msg, force_robust, has_aborted_sub, promoted) = {
+        let (ok, reply_slot, sess_id, trace_msg, force_robust, has_aborted_sub, promoted, aborted_early) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             let can_promote = st.link_state == LinkState::Connecting
@@ -11432,7 +11436,7 @@ impl EngineCore {
                     || !sess_ok)
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false, false)
             } else {
                 let mut promo_trace = None;
                 if can_promote {
@@ -11475,22 +11479,23 @@ impl EngineCore {
                     for (sid, next_ep) in aborted_streams {
                         st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
                     }
-                    return;
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, false, true, can_promote, true)
+                } else {
+                    let had_aborted = !aborted_streams.is_empty();
+                    for (sid, next_ep) in aborted_streams {
+                        st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
+                    }
+                    let is_dup = st.last_data_ack_seq == Some(frame.seq);
+                    if is_dup
+                        && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                        && st.acm.snr_ewma_db.is_none()
+                    {
+                        let cg = st.control_gear;
+                        st.acm.set_gear(cg);
+                    }
+                    st.last_data_ack_seq = Some(frame.seq);
+                    (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, had_aborted, can_promote, false)
                 }
-                let had_aborted = !aborted_streams.is_empty();
-                for (sid, next_ep) in aborted_streams {
-                    st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
-                }
-                let is_dup = st.last_data_ack_seq == Some(frame.seq);
-                if is_dup
-                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
-                    && st.acm.snr_ewma_db.is_none()
-                {
-                    let cg = st.control_gear;
-                    st.acm.set_gear(cg);
-                }
-                st.last_data_ack_seq = Some(frame.seq);
-                (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, had_aborted, can_promote)
             }
         };
         if let Some(m) = trace_msg {
@@ -11501,6 +11506,9 @@ impl EngineCore {
         }
         if promoted {
             self.emit_state();
+        }
+        if aborted_early {
+            return;
         }
         let n_subs = frame.subframes.len();
         let full_bm = if n_subs > 0 {

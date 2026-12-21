@@ -2822,6 +2822,8 @@ impl OhfGuiApp {
             conflict_warn,
             is_managed_local,
             lifecycle_busy,
+            tx_active,
+            qso_active,
             active_cfg_path,
             is_portable,
         ) = {
@@ -2845,6 +2847,9 @@ impl OhfGuiApp {
                 st.config.tnc_port_conflict_warning(),
                 st.config.daemon_mode == DaemonMode::ManagedLocal,
                 st.lifecycle_busy,
+                st.is_tx_active(),
+                st.winlink_connected
+                    || st.link_status.as_ref().is_some_and(|ls| ls.state != "IDLE"),
                 st.active_config_path().to_string_lossy().to_string(),
                 st.portable_dir.is_some(),
             )
@@ -2889,11 +2894,12 @@ impl OhfGuiApp {
                         .add(
                             egui::DragValue::new(&mut w_ctrl)
                                 .range(1024..=65534)
-                                .speed(0.0),
+                                .speed(0.25)
+                                .update_while_editing(false),
                         )
                         .on_hover_text(
                             "TCP Control port for VARA-HF clients (e.g., 8300, 8310, 8320 for multi-TRX gateways). \
-                             Data port follows Control+1 automatically unless customized. Click 'Restart Modem Now' to apply.",
+                             Data port follows Control+1 automatically unless customized. Press Enter then click 'Restart Modem Now' to apply.",
                         )
                         .changed();
                     ui.strong("Data Port:");
@@ -2901,10 +2907,11 @@ impl OhfGuiApp {
                         .add(
                             egui::DragValue::new(&mut w_data)
                                 .range(1024..=65535)
-                                .speed(0.0),
+                                .speed(0.25)
+                                .update_while_editing(false),
                         )
                         .on_hover_text(
-                            "TCP Data port (VARA-HF convention is Control+1). Click 'Restart Modem Now' to apply.",
+                            "TCP Data port (VARA-HF convention is Control+1). Press Enter then click 'Restart Modem Now' to apply.",
                         )
                         .changed();
                     ui.separator();
@@ -2923,11 +2930,11 @@ impl OhfGuiApp {
                 if wl_pending_restart {
                     let pending_txt = if enabled {
                         format!(
-                            "Pending modem restart: saved :{cfg_ctrl_p}/:{cfg_data_p} (daemon currently bound to {}).",
+                            "Pending modem restart: saved :{cfg_ctrl_p}/:{cfg_data_p} (daemon currently {}).",
                             if wl_listening_live {
-                                format!(":{live_ctrl_p}/:{live_data_p}")
+                                format!("bound to :{live_ctrl_p}/:{live_data_p}")
                             } else {
-                                "disabled".to_owned()
+                                "not listening — port may be in use by another instance or disabled".to_owned()
                             }
                         )
                     } else {
@@ -2938,7 +2945,19 @@ impl OhfGuiApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(Color32::from_rgb(245, 195, 70), pending_txt);
                         if is_managed_local {
-                            let can_restart = !lifecycle_busy && conflict_warn.is_none();
+                            let can_restart = !lifecycle_busy && conflict_warn.is_none() && !tx_active;
+                            let disabled_reason = if tx_active {
+                                "Disabled while transmitting or calibrating TX"
+                            } else if conflict_warn.is_some() {
+                                "Resolve the TCP port conflict warning above before restarting"
+                            } else {
+                                "Modem start/stop transition is already in progress"
+                            };
+                            let active_tip = if qso_active {
+                                "Restart local ohf-modemd with the saved TCP ports (disconnects any active link/Winlink session)"
+                            } else {
+                                "Restart local ohf-modemd so the saved TCP ports take effect immediately"
+                            };
                             if ui
                                 .add_enabled(
                                     can_restart,
@@ -2949,6 +2968,8 @@ impl OhfGuiApp {
                                     })
                                     .small(),
                                 )
+                                .on_hover_text(active_tip)
+                                .on_disabled_hover_text(disabled_reason)
                                 .clicked()
                             {
                                 restart_modem = true;
@@ -3044,7 +3065,8 @@ impl OhfGuiApp {
                         .add(
                             egui::DragValue::new(&mut k_port)
                                 .range(1024..=65535)
-                                .speed(0.0),
+                                .speed(0.25)
+                                .update_while_editing(false),
                         )
                         .changed();
                 });
@@ -3065,7 +3087,20 @@ impl OhfGuiApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(Color32::from_rgb(245, 195, 70), pending_k);
                             if is_managed_local {
-                                let can_restart = !lifecycle_busy && conflict_warn.is_none();
+                                let can_restart =
+                                    !lifecycle_busy && conflict_warn.is_none() && !tx_active;
+                                let disabled_reason = if tx_active {
+                                    "Disabled while transmitting or calibrating TX"
+                                } else if conflict_warn.is_some() {
+                                    "Resolve the TCP port conflict warning above before restarting"
+                                } else {
+                                    "Modem start/stop transition is already in progress"
+                                };
+                                let active_tip = if qso_active {
+                                    "Restart local ohf-modemd with the saved KISS port (disconnects any active link/Winlink session)"
+                                } else {
+                                    "Restart local ohf-modemd so the saved KISS port takes effect immediately"
+                                };
                                 if ui
                                     .add_enabled(
                                         can_restart,
@@ -3076,6 +3111,8 @@ impl OhfGuiApp {
                                         })
                                         .small(),
                                     )
+                                    .on_hover_text(active_tip)
+                                    .on_disabled_hover_text(disabled_reason)
                                     .clicked()
                                 {
                                     restart_modem = true;

@@ -64,7 +64,8 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> io::Result<()> {
-    let cli = CliArgs::parse();
+    let mut cli = CliArgs::parse();
+    cli.profile = ohf_app::normalize_profile_opt(cli.profile.as_deref());
 
     let portable_dir =
         ClientConfig::detect_portable_dir(cli.portable, cli.profile.as_deref(), None);

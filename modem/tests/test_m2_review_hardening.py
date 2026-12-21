@@ -410,7 +410,36 @@ def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -
         "state:CONNECTED:HB9AK-1",
         "data:5:[WL2K-5.0-B2FWIHJM$]\r",
     ], events
-    print("[PASS] Issue #110: CONNECTING promotes to CONNECTED on matching-session DATA")
+
+    # Same implicit promotion for DATA_BURST (including narrow-mode promotion)
+    from open_hf_l2.frames import SubFrame
+
+    eng.abort()
+    eng.connect("HB9AK-1")
+    with eng._lock:
+        eng.session_id = 0x5678
+        eng.state = "CONNECTING"
+        eng.narrow_only = False
+    events.clear()
+
+    burst = L2Frame(
+        ftype=FrameType.DATA_BURST,
+        src=rms,
+        dst=me,
+        seq=16401,
+        session_id=0x5678,
+        flags=make_flags(narrow=True),
+        subframes=[SubFrame(stream_id=5, flags=0, stream_offset=0, payload=b"PQ 12345678\r")],
+    )
+    tx_b = phy.encode_harq_burst(pack_l2_frame(burst), gear_id="N1", callsign="HB9AK-1", seq_num=16401, rv=0)
+    eng._handle_rx_packet(RxBurstPacket(samples=tx_b.baseband_iq, fs_hz=19200.0, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    assert eng.state == "CONNECTED"
+    assert eng.narrow_only is True, "narrow DATA_BURST implicit promotion must switch session to narrow"
+    assert events == [
+        "state:CONNECTED:HB9AK-1",
+        "data:5:PQ 12345678\r",
+    ], events
+    print("[PASS] Issue #110: CONNECTING promotes to CONNECTED on matching-session DATA & DATA_BURST")
 
 
 if __name__ == "__main__":

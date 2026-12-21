@@ -135,4 +135,12 @@ mod tests {
         assert_eq!(cfg.remote_api_port, 7450);
         assert_eq!(cfg.remote_telemetry_port, 7451);
     }
+
+    #[test]
+    fn portable_flag_parses_cleanly() {
+        let cli = CliArgs::parse_from(["ohf-tui", "--local", "--portable"]);
+        assert!(cli.local);
+        assert!(cli.portable);
+        assert_eq!(cli.profile, None);
+    }
 }

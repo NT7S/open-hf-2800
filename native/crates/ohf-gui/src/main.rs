@@ -164,8 +164,8 @@ fn parse_cli_args() -> CliArgs {
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/open-hf-2800-256.png");
 
 /// Stable 64-bit FNV-1a hash of a portable directory path (lowercased on Windows) so each
-/// folder-local portable installation gets its own Windows single-instance mutex (Issue #111).
-#[cfg(any(windows, test))]
+/// folder-local portable installation gets its own Windows single-instance mutex and distinct
+/// window title suffix even when two folders share the same leaf name (Issue #111).
 fn portable_dir_hash(dir: &std::path::Path) -> u64 {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let raw = canon.to_string_lossy();
@@ -182,26 +182,36 @@ fn portable_dir_hash(dir: &std::path::Path) -> u64 {
     h
 }
 
+/// Build the window title for default, named-profile, or folder-local portable launches.
+/// Portable titles include a short 4-hex directory hash so two folders with the same leaf name
+/// (e.g. `C:\TRX1\open-hf-2800` vs `C:\TRX2\open-hf-2800`) never collide in Windows `FindWindowW`.
+fn window_title_for_launch(
+    profile: Option<&str>,
+    portable_dir: Option<&std::path::Path>,
+) -> String {
+    match (profile, portable_dir) {
+        (Some(p), _) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
+        (None, Some(dir)) => {
+            let folder = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("portable");
+            let tag = (portable_dir_hash(dir) & 0xFFFF) as u16;
+            format!("open-hf-2800 [portable: {folder} #{tag:04x}] — HF Digital Transceiver Client")
+        }
+        (None, None) => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
+    }
+}
+
 /// Build the per-profile / per-portable-directory named mutex identifier for the single-instance guard.
 #[cfg(any(windows, test))]
 fn single_instance_mutex_name(
     profile: Option<&str>,
     portable_dir: Option<&std::path::Path>,
 ) -> String {
-    let suffix = match profile.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => {
-            let clean: String = p
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            format!("profile-{clean}")
-        }
+    let suffix = match ohf_app::normalize_profile_opt(profile) {
+        Some(p) => format!("profile-{}", p.to_ascii_lowercase()),
         None => match portable_dir {
             Some(dir) => format!("portable-{:016x}", portable_dir_hash(dir)),
             None => "default".to_owned(),
@@ -323,24 +333,14 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let cli = parse_cli_args();
+    let mut cli = parse_cli_args();
+    cli.profile = ohf_app::normalize_profile_opt(cli.profile.as_deref());
     let portable_dir = if cli.capture_docs.is_some() {
         None
     } else {
         ClientConfig::detect_portable_dir(cli.portable, cli.profile.as_deref(), None)
     };
-    let title = match (&cli.profile, &portable_dir) {
-        (Some(p), _) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
-        (None, Some(dir)) => {
-            let folder = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("portable");
-            format!("open-hf-2800 [portable: {folder}] — HF Digital Transceiver Client")
-        }
-        (None, None) => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
-    };
+    let title = window_title_for_launch(cli.profile.as_deref(), portable_dir.as_deref());
 
     let _single_instance = if cli.capture_docs.is_none() {
         match SingleInstanceGuard::acquire(cli.profile.as_deref(), portable_dir.as_deref()) {
@@ -608,15 +608,25 @@ mod icon_tests {
         );
         assert_eq!(
             single_instance_mutex_name(Some("Flex-6400 / Slice B"), None),
-            "Local\\open-hf-2800-gui-profile-flex-6400___slice_b"
+            "Local\\open-hf-2800-gui-profile-flex-6400sliceb"
         );
-        let dir_a = PathBuf::from("/tmp/ohf-trx-10m");
-        let dir_b = PathBuf::from("/tmp/ohf-trx-40m");
+        // Punctuation-only profile normalizes to None so mutex & config.rs always agree.
+        assert_eq!(
+            single_instance_mutex_name(Some("!!!"), None),
+            "Local\\open-hf-2800-gui-default"
+        );
+        let dir_a = PathBuf::from("/tmp/trx1/open-hf-2800");
+        let dir_b = PathBuf::from("/tmp/trx2/open-hf-2800");
         let m_a = single_instance_mutex_name(None, Some(&dir_a));
         let m_b = single_instance_mutex_name(None, Some(&dir_b));
         assert!(m_a.starts_with("Local\\open-hf-2800-gui-portable-"));
         assert!(m_b.starts_with("Local\\open-hf-2800-gui-portable-"));
         assert_ne!(m_a, m_b, "distinct portable folders must get distinct mutex names");
+        // Same-leaf portable folders must also get distinct window titles for FindWindowW.
+        let t_a = window_title_for_launch(None, Some(&dir_a));
+        let t_b = window_title_for_launch(None, Some(&dir_b));
+        assert_ne!(t_a, t_b, "same-leaf portable folders must have distinct titles");
+        assert!(t_a.contains("[portable: open-hf-2800 #"));
         // Explicit profile takes precedence over portable dir.
         assert_eq!(
             single_instance_mutex_name(Some("trx1"), Some(&dir_a)),
