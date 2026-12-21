@@ -306,6 +306,16 @@ pub trait L2RigBackend: Send + Sync {
         false
     }
 
+    /// Switch ML channel-busy classification policy live (`"classic"`, `"shadow"`, or `"ml"`).
+    fn request_busy_ml_mode(&self, _mode: &str) -> bool {
+        false
+    }
+
+    /// Compiled ML channel-busy model version string if this backend hosts `ChannelBusyDetector`.
+    fn busy_ml_model_version(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Active multi-slot narrowband monitor center frequencies (Hz), or empty for single-carrier 1500 Hz mode.
     fn get_narrow_slots_hz(&self) -> Vec<f32> {
         Vec::new()

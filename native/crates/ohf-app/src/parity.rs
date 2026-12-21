@@ -46,6 +46,8 @@ pub enum UiFeature {
     MlTrainingTelemetry,
     /// ML ACM policy mode selector (`classic`, `shadow`, or `ml` compiled GBDT).
     MlAcmMode,
+    /// ML Channel-BUSY classifier selector (`classic`, `shadow`, or `ml` compiled GBDT).
+    MlBusyMode,
 }
 
 impl UiFeature {
@@ -82,6 +84,7 @@ impl UiFeature {
         Self::AudioHealthWatchdog,
         Self::MlTrainingTelemetry,
         Self::MlAcmMode,
+        Self::MlBusyMode,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -118,6 +121,7 @@ impl UiFeature {
             Self::AudioHealthWatchdog => "RX Audio Stall/Silence Watchdog & TX Audio Error Alerts",
             Self::MlTrainingTelemetry => "Opt-In ML Training Telemetry & Audio Clip Upload",
             Self::MlAcmMode => "ML ACM Policy Selector (Classic / Shadow / ML GBDT)",
+            Self::MlBusyMode => "ML Channel-BUSY Classifier Selector (Classic / Shadow / ML GBDT)",
         }
     }
 }
@@ -221,7 +225,8 @@ mod tests {
                 | UiFeature::RigNominalPower
                 | UiFeature::AudioHealthWatchdog
                 | UiFeature::MlTrainingTelemetry
-                | UiFeature::MlAcmMode => seen.contains(&f),
+                | UiFeature::MlAcmMode
+                | UiFeature::MlBusyMode => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

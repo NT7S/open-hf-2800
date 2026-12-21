@@ -109,6 +109,9 @@ impl FrontendParity for TuiParity {
             UiFeature::MlAcmMode => FeatureSupport::Supported(
                 "Tab 5 Setup ACM Policy selector (classic/shadow/ml) + /acm [status|classic|shadow|ml]",
             ),
+            UiFeature::MlBusyMode => FeatureSupport::Supported(
+                "Tab 5 Setup Channel-BUSY Policy selector (classic/shadow/ml) + /busyml [status|classic|shadow|ml]",
+            ),
         }
     }
 }

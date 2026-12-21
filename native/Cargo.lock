@@ -3109,6 +3109,7 @@ dependencies = [
  "ohf-l2",
  "ohf-phy",
  "ohf-proto",
+ "ohf-rig",
  "rustfft",
  "serde",
  "serde_json",

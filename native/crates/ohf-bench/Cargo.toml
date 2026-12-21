@@ -11,6 +11,7 @@ description = "Deterministic virtual-time HF QSO benchmark, 4-rung Gap-to-Capaci
 ohf-proto.workspace = true
 ohf-phy.workspace = true
 ohf-l2.workspace = true
+ohf-rig = { path = "../ohf-rig", default-features = false }
 num-complex.workspace = true
 rustfft.workspace = true
 serde.workspace = true

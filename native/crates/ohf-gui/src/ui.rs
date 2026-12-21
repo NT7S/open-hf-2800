@@ -3138,6 +3138,7 @@ impl OhfGuiApp {
             let mut ml_telem_preview_clicked = false;
             let mut ml_telem_upload_clicked = false;
             let mut live_acm_mode_update: Option<String> = None;
+            let mut live_busy_ml_mode_update: Option<String> = None;
             let mut st = self.ctrl.state.lock().unwrap();
             let ohfd_status_snap = st.link_status.as_ref().map(|ls| {
                 (
@@ -3170,6 +3171,10 @@ impl OhfGuiApp {
                 .link_status
                 .as_ref()
                 .and_then(|ls| ls.ml_acm_model_version.clone());
+            let ml_busy_model_ver = st
+                .link_status
+                .as_ref()
+                .and_then(|ls| ls.ml_busy_model_version.clone());
             let aprs_pass_status = ohf_app::config::aprs_passcode_status(
                 st.link_status.as_ref().and_then(|ls| ls.igate_aprs_passcode_set),
                 st.config.aprs_igate_enabled,
@@ -3752,6 +3757,44 @@ impl OhfGuiApp {
                     .response
                     .on_hover_text(
                         "Classic: deterministic v0.6.0 rules. Shadow: runs the compiled GBDT predictor alongside Classic and logs predictions to acm_step telemetry. ML Active: uses the pure-Rust GBDT predictor with deterministic survival and bandplan guardrails (pushes live when connected).",
+                    );
+                    ui.end_row();
+
+                    ui.label("Channel-BUSY Policy:");
+                    ui.horizontal_wrapped(|ui| {
+                        let cur_busy_ml = ohf_app::config::normalize_busy_ml_mode(&cfg.busy_ml_mode);
+                        let busy_ml_label = |m: &str| match m {
+                            "shadow" => "ML Shadow (Classic active + log ML)",
+                            "ml" => "ML Active (Compiled GBDT)",
+                            _ => "Classic (fix11 rules, default)",
+                        };
+                        egui::ComboBox::from_id_salt("setup_busy_ml_mode")
+                            .selected_text(busy_ml_label(cur_busy_ml))
+                            .width(245.0)
+                            .show_ui(ui, |ui| {
+                                for m in ["classic", "shadow", "ml"] {
+                                    if ui
+                                        .selectable_label(cur_busy_ml == m, busy_ml_label(m))
+                                        .clicked()
+                                        && cur_busy_ml != m
+                                    {
+                                        cfg.busy_ml_mode = m.to_owned();
+                                        live_busy_ml_mode_update = Some(m.to_owned());
+                                    }
+                                }
+                            });
+                        if let Some(ref ver) = ml_busy_model_ver {
+                            ui.label(
+                                RichText::new(format!("model {ver}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(145, 175, 200)),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Classic: deterministic fix11 multi-branch BUSY detector. Shadow: runs the compiled GBDT hop classifier alongside Classic (0% change to TX inhibit) and logs predictions to busy telemetry. ML Active: uses the pure-Rust GBDT classifier with deterministic strong-signal and cold-start guardrails (pushes live when connected).",
                     );
                     ui.end_row();
 
@@ -4386,6 +4429,9 @@ impl OhfGuiApp {
             }
             if let Some(acm_m) = live_acm_mode_update {
                 self.ctrl.set_acm_mode_live(&acm_m);
+            }
+            if let Some(busy_m) = live_busy_ml_mode_update {
+                self.ctrl.set_busy_ml_mode_live(&busy_m);
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
@@ -7017,6 +7063,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::MlAcmMode => FeatureSupport::Supported(
                 "Setup Step 1 ACM Policy selector (Classic / ML Shadow / ML Active GBDT) with live push and model version readout",
+            ),
+            UiFeature::MlBusyMode => FeatureSupport::Supported(
+                "Setup Step 1 Channel-BUSY Policy selector (Classic / ML Shadow / ML Active GBDT) with live push and model version readout",
             ),
         }
     }

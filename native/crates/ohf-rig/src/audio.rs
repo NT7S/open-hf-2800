@@ -563,6 +563,7 @@ pub struct SoundcardConfig {
     pub narrow_slots_hz: Vec<f64>,
     pub manual_freq_hz: Option<f64>,
     pub busy_sensitivity: Option<BusySensitivitySettings>,
+    pub busy_ml_mode: crate::ml_busy::BusyMlMode,
 }
 
 impl Default for SoundcardConfig {
@@ -578,6 +579,7 @@ impl Default for SoundcardConfig {
             narrow_slots_hz: Vec::new(),
             manual_freq_hz: None,
             busy_sensitivity: None,
+            busy_ml_mode: crate::ml_busy::BusyMlMode::Classic,
         }
     }
 }
@@ -1954,18 +1956,22 @@ impl SoundcardRigBackend {
         };
         let tx_gain_bits = Arc::new(AtomicU64::new(tx_gain.to_bits()));
 
-        let detector = Arc::new(Mutex::new(MultiSlotBurstDetector::new(
-            AUDIO_FS_HZ as f64,
-            USB_CARRIER_HZ as f64,
-            &cfg.narrow_slots_hz,
-            true,
-            if cfg.narrow_slots_hz.is_empty() {
-                0.25
-            } else {
-                0.35
-            },
-            cfg.busy_sensitivity,
-        )));
+        let detector = {
+            let mut msd = MultiSlotBurstDetector::new(
+                AUDIO_FS_HZ as f64,
+                USB_CARRIER_HZ as f64,
+                &cfg.narrow_slots_hz,
+                true,
+                if cfg.narrow_slots_hz.is_empty() {
+                    0.25
+                } else {
+                    0.35
+                },
+                cfg.busy_sensitivity,
+            );
+            msd.busy_detector.set_ml_mode(cfg.busy_ml_mode);
+            Arc::new(Mutex::new(msd))
+        };
         let channel_busy_flag = Arc::new(AtomicBool::new(false));
         let burst_active_flag = Arc::new(AtomicBool::new(false));
         let burst_spans = Arc::new(Mutex::new(Vec::<(f64, bool)>::new()));
@@ -3385,6 +3391,19 @@ impl L2RigBackend for SoundcardRigBackend {
         d.busy_detector
             .request_sensitivity(offset_db, votes_needed, votes_window);
         true
+    }
+
+    fn request_busy_ml_mode(&self, mode: &str) -> bool {
+        let Some(m) = crate::ml_busy::BusyMlMode::parse(mode) else {
+            return false;
+        };
+        let mut d = self.detector.lock().unwrap();
+        d.busy_detector.set_ml_mode(m);
+        true
+    }
+
+    fn busy_ml_model_version(&self) -> Option<&'static str> {
+        Some(crate::ml_busy::ML_BUSY_MODEL_VERSION)
     }
 
     fn get_narrow_slots_hz(&self) -> Vec<f32> {

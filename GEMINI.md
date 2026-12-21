@@ -1069,10 +1069,11 @@ addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
     Test: `install_id_and_salt_files_use_0600_mode_on_unix`.
 
 **Deliberate Rust/Python difference (documented):** opt-in ML training telemetry (`ml_telemetry.rs`),
-`acm_step`, session-log `spot_rx`, `cw_notched_bins`, and the compiled GBDT ML ACM (`ml_acm.rs` /
-`--acm-mode=classic|shadow|ml`) are implemented in native `ohf-modemd` only. The Python reference
-daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*` and `--acm-mode` flags so
-GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
+`acm_step`, session-log `spot_rx`, `cw_notched_bins`, the compiled GBDT ML ACM (`ml_acm.rs` /
+`--acm-mode=classic|shadow|ml`), and the compiled GBDT ML Channel-BUSY classifier (`ml_busy.rs` /
+`--busy-ml-mode=classic|shadow|ml`) are implemented in native `ohf-modemd` only. The Python reference
+daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm-mode`, and
+`--busy-ml-mode` flags so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
 
 ## Ground rules that apply to all of the above
 

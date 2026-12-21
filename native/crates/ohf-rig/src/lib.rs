@@ -11,6 +11,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 pub mod audio;
 pub mod busy;
 pub mod detector;
+pub mod ml_busy;
 pub mod rail_clip;
 #[cfg(feature = "hardware")]
 pub mod pipewire;
@@ -24,8 +25,12 @@ pub mod udp;
 #[cfg(feature = "hardware")]
 pub use audio::{probe_audio_devices, AudioError, SincResampler, SoundcardConfig, SoundcardRigBackend};
 pub use busy::{
-    format_busy_levels, read_wav_mono, replay_busy, BusyDetectorConfig, BusyReplaySummary,
-    ChannelBusyDetector, StatBaseline, UNKNOWN_BAND,
+    format_busy_levels, read_wav_mono, replay_busy, replay_busy_with_mode, BusyDetectorConfig,
+    BusyReplaySummary, ChannelBusyDetector, StatBaseline, UNKNOWN_BAND,
+};
+pub use ml_busy::{
+    BusyGbdtModel, BusyGbdtNode, BusyHopInputs, BusyMlDecision, BusyMlMode, BusyMlTracker,
+    ML_BUSY_FEATURE_NAMES, ML_BUSY_MODEL, ML_BUSY_MODEL_VERSION, ML_BUSY_NUM_FEATURES,
 };
 pub use detector::{
     DetectedBurst, MultiSlotBurstDetector, StreamingBurstDetector, StreamingDetectorConfig,

@@ -127,6 +127,7 @@ pub enum SetupField {
     MlTelemetryIncludeAudio,
     MlTelemetryUrl,
     AcmMode,
+    BusyMlMode,
     WinlinkEnabled,
     WinlinkCtrlPort,
     WinlinkDataPort,
@@ -176,6 +177,7 @@ impl SetupField {
         Self::MlTelemetryIncludeAudio,
         Self::MlTelemetryUrl,
         Self::AcmMode,
+        Self::BusyMlMode,
         Self::WinlinkEnabled,
         Self::WinlinkCtrlPort,
         Self::WinlinkDataPort,
@@ -227,6 +229,7 @@ impl SetupField {
             }
             Self::MlTelemetryUrl => "ML Training Telemetry Endpoint URL",
             Self::AcmMode => "ACM Policy Mode (Enter=cycle classic/shadow/ml)",
+            Self::BusyMlMode => "Channel-BUSY Policy Mode (Enter=cycle classic/shadow/ml)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::WinlinkCtrlPort => "Winlink Control Port (1024..65534, Data=Ctrl+1)",
             Self::WinlinkDataPort => "Winlink Data Port (1024..65535)",
@@ -357,6 +360,9 @@ impl SetupField {
             Self::MlTelemetryIncludeAudio => yes_no(cfg.ml_telemetry_include_audio).into(),
             Self::MlTelemetryUrl => cfg.ml_telemetry_url.clone(),
             Self::AcmMode => ohf_app::config::normalize_acm_mode(&cfg.acm_mode).to_owned(),
+            Self::BusyMlMode => {
+                ohf_app::config::normalize_busy_ml_mode(&cfg.busy_ml_mode).to_owned()
+            }
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1378,6 +1384,17 @@ impl TuiApp {
                 drop(st);
                 self.ctrl.set_acm_mode_live(next);
             }
+            SetupField::BusyMlMode => {
+                let next = match ohf_app::config::normalize_busy_ml_mode(&st.config.busy_ml_mode) {
+                    "classic" => "shadow",
+                    "shadow" => "ml",
+                    _ => "classic",
+                };
+                st.config.busy_ml_mode = next.to_owned();
+                self.setup_dirty = true;
+                drop(st);
+                self.ctrl.set_busy_ml_mode_live(next);
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1677,7 +1694,7 @@ impl TuiApp {
                     parts.next().map(str::to_ascii_lowercase).as_deref(),
                 ),
                 (
-                    Some("/acm"),
+                    Some("/acm") | Some("/busyml"),
                     Some(
                         "classic"
                             | "rule"
@@ -2442,5 +2459,19 @@ mod tests {
 
         let (out_bad, _) = app.run_command("/acm turbo");
         assert!(matches!(out_bad, CommandOutcome::Error(_)));
+
+        // /busyml sets config.busy_ml_mode, marks setup_dirty, and rejects unknown modes.
+        app.setup_dirty = false;
+        let (out_b, _) = app.run_command("/busyml shadow");
+        assert!(matches!(out_b, CommandOutcome::Notice(_)));
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.busy_ml_mode, "shadow");
+
+        let (out_b_ml, _) = app.run_command("/busyml ml");
+        assert!(matches!(out_b_ml, CommandOutcome::Notice(_)));
+        assert_eq!(ctrl.state.lock().unwrap().config.busy_ml_mode, "ml");
+
+        let (out_b_bad, _) = app.run_command("/busyml turbo");
+        assert!(matches!(out_b_bad, CommandOutcome::Error(_)));
     }
 }

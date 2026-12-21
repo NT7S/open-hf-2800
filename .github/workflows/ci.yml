@@ -215,6 +215,12 @@ jobs:
         working-directory: native
         run: cargo test --locked --workspace --release
 
+      - name: Run held-out ML BUSY 28-scenario A/B benchmark gates
+        working-directory: native
+        run: |
+          cargo run --release --locked -p ohf-bench --bin ohf-busy-bench -- --sensitivity normal --assert-gates
+          cargo run --release --locked -p ohf-bench --bin ohf-busy-bench -- --sensitivity low --assert-gates
+
       - name: Build release ohf-gui and ohf-modemd
         working-directory: native
         run: cargo build --release --locked -p ohf-gui -p ohf-modemd

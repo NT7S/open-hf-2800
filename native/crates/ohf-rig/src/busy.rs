@@ -19,6 +19,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ohf_l2::BusyLevelsSnapshot;
+use crate::ml_busy::{
+    extract_busy_ml_features, ml_classify_busy_hop, BusyHopInputs, BusyMlDecision, BusyMlMode,
+    BusyMlTracker, ML_BUSY_MODEL_VERSION, ML_BUSY_NUM_FEATURES,
+};
 use ohf_proto::AUDIO_FS_HZ;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
@@ -77,6 +81,10 @@ pub struct BusyDetectorConfig {
     pub evidence_trip: bool,
     pub assert_dwell_sec: f64,
     pub strong_margin_db: f64,
+    pub ml_mode: BusyMlMode,
+    /// When `true`, compute the 24-element ML feature vector even in `Classic` mode
+    /// (used by `ohf-busy-datagen`; default `false` so `Classic` has zero ML feature/tracker cost).
+    pub capture_ml_features: bool,
 }
 
 impl Default for BusyDetectorConfig {
@@ -130,6 +138,8 @@ impl Default for BusyDetectorConfig {
             evidence_trip: true,
             assert_dwell_sec: 0.17,
             strong_margin_db: 3.0,
+            ml_mode: BusyMlMode::Classic,
+            capture_ml_features: false,
         }
     }
 }
@@ -470,6 +480,11 @@ pub struct ChannelBusyDetector {
     pub static_broadband_frac: f64,
     last_wide_busy: bool,
     last_tonal_busy: bool,
+    ml_mode: BusyMlMode,
+    capture_ml_features: bool,
+    ml_tracker: BusyMlTracker,
+    last_ml_features: Option<[f32; ML_BUSY_NUM_FEATURES]>,
+    last_ml_decision: Option<BusyMlDecision>,
 }
 
 impl ChannelBusyDetector {
@@ -683,6 +698,11 @@ impl ChannelBusyDetector {
             static_broadband_frac: 0.85,
             last_wide_busy: false,
             last_tonal_busy: false,
+            ml_mode: cfg.ml_mode,
+            capture_ml_features: cfg.capture_ml_features,
+            ml_tracker: BusyMlTracker::new(),
+            last_ml_features: None,
+            last_ml_decision: None,
         }
     }
 
@@ -696,6 +716,27 @@ impl ChannelBusyDetector {
 
     pub fn band_key(&self) -> Option<&str> {
         self.band_key.as_deref()
+    }
+
+    pub fn ml_mode(&self) -> BusyMlMode {
+        self.ml_mode
+    }
+
+    pub fn set_ml_mode(&mut self, mode: BusyMlMode) {
+        if self.ml_mode != mode {
+            self.ml_mode = mode;
+            self.ml_tracker.reset();
+            self.last_ml_features = None;
+            self.last_ml_decision = None;
+        }
+    }
+
+    pub fn last_ml_features(&self) -> Option<[f32; ML_BUSY_NUM_FEATURES]> {
+        self.last_ml_features
+    }
+
+    pub fn last_ml_decision(&self) -> Option<BusyMlDecision> {
+        self.last_ml_decision
     }
 
     pub fn clear_busy_hang(&mut self) {
@@ -717,6 +758,9 @@ impl ChannelBusyDetector {
         self.last_busy_sec = -1e9;
         self.hot_run = 0;
         self.prev_raw_total_db = None;
+        self.ml_tracker.reset();
+        self.last_ml_features = None;
+        self.last_ml_decision = None;
         self.agc_settle_until = self.agc_settle_until.max(now_s + self.agc_settle_sec);
     }
 
@@ -900,6 +944,9 @@ impl ChannelBusyDetector {
         self.last_signal_evidence = false;
         self.last_evidence_hit = false;
         self.band_restored = false;
+        self.ml_tracker.reset();
+        self.last_ml_features = None;
+        self.last_ml_decision = None;
 
         let bk = self.band_key.clone();
         if self.adaptive && self.restore_band(bk.as_deref()) {
@@ -1146,6 +1193,14 @@ impl ChannelBusyDetector {
         );
         m.insert("crest_db".into(), opt_round1(Some(self.last_crest_db)));
         m.insert("impulsive_static".into(), json!(self.last_static));
+        m.insert("busy_ml_mode".into(), json!(self.ml_mode.as_str()));
+        if self.ml_mode != BusyMlMode::Classic {
+            m.insert("ml_busy_model_ver".into(), json!(ML_BUSY_MODEL_VERSION));
+            if let Some(dec) = self.last_ml_decision {
+                m.insert("ml_busy_prob".into(), json!(round3(f64::from(dec.prob))));
+                m.insert("ml_busy_pred".into(), json!(dec.ml_busy));
+            }
+        }
         m
     }
 
@@ -1248,6 +1303,9 @@ impl ChannelBusyDetector {
         self.excluded_mask = mask;
         self.slow_bin_sub.clear();
         self.slow_ema = None;
+        self.ml_tracker.reset();
+        self.last_ml_features = None;
+        self.last_ml_decision = None;
         self.clear_busy_hang();
         if self.hist_len > 0 {
             self.recompute_floor();
@@ -1663,6 +1721,9 @@ impl ChannelBusyDetector {
         if raw_total_db < self.min_signal_db {
             self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
             self.prev_raw_total_db = None;
+            self.ml_tracker.reset();
+            self.last_ml_features = None;
+            self.last_ml_decision = None;
             self.votes.push(false);
             if self.votes.len() > self.votes_window {
                 self.votes.remove(0);
@@ -1676,6 +1737,10 @@ impl ChannelBusyDetector {
         }
 
         // Falling-edge AGC ducking guard
+        let hop_pwr_jump_db = self
+            .prev_raw_total_db
+            .map(|prev| raw_total_db - prev)
+            .unwrap_or(0.0);
         if let Some(prev) = self.prev_raw_total_db {
             if (prev - raw_total_db) >= 6.0 {
                 self.agc_settle_until = self.agc_settle_until.max(now_s + self.agc_settle_sec);
@@ -1787,6 +1852,12 @@ impl ChannelBusyDetector {
         let mut agc_ducked = false;
         let mut eff_total_db_opt = None;
         let mut eff_floor_db_opt = None;
+        let mut ml_nba_idx: Vec<usize> = Vec::new();
+        let mut ml_spectral_flatness = 0.5_f64;
+        let mut ml_sub_spread_db = 0.0_f64;
+        let mut ml_frac_ge_3 = 0.0_f64;
+        let mut ml_frac_ge_6 = 0.0_f64;
+        let mut ml_peak_conc = 0.0_f64;
 
         if self.sub_floor_db.is_none() {
             let mut sorted_sub = sub_db.clone();
@@ -1904,6 +1975,36 @@ impl ChannelBusyDetector {
             eff_floor_db_opt = Some(eff_floor_db);
             wide_margin_db = eff_total_db - (eff_floor_db + self.wideband_thresh_db);
 
+            // Level-invariant spectral shape features for ML BUSY classification
+            if !nba_idx.is_empty() {
+                let n_f = nba_idx.len() as f64;
+                let mut log_sum = 0.0_f64;
+                let mut p_vals: Vec<f64> = Vec::with_capacity(nba_idx.len());
+                for &i in &nba_idx {
+                    let p = sub_pwr[i].max(1e-18);
+                    log_sum += p.ln();
+                    p_vals.push(p);
+                }
+                let mean_p = (eff_pwr_sum / n_f).max(1e-18);
+                let geo_p = (log_sum / n_f).exp();
+                ml_spectral_flatness = (geo_p / mean_p).clamp(0.0, 1.0);
+
+                p_vals.sort_by(|a, b| b.total_cmp(a));
+                let top3: f64 = p_vals.iter().take(3).sum();
+                ml_peak_conc = (top3 / eff_pwr_sum.max(1e-18)).clamp(0.0, 1.0);
+
+                let mut ds_sorted = delta_sub.clone();
+                ds_sorted.sort_by(|a, b| a.total_cmp(b));
+                let p90 = percentile_sorted(&ds_sorted, 90.0);
+                let p10 = percentile_sorted(&ds_sorted, 10.0);
+                ml_sub_spread_db = (p90 - p10).max(0.0);
+                let ge3 = delta_sub.iter().filter(|&&d| d >= 3.0).count();
+                let ge6 = delta_sub.iter().filter(|&&d| d >= 6.0).count();
+                ml_frac_ge_3 = (ge3 as f64) / n_f;
+                ml_frac_ge_6 = (ge6 as f64) / n_f;
+                ml_nba_idx = nba_idx;
+            }
+
             let impulsive_static = self.static_crest_db > 0.0
                 && self.last_crest_db >= self.static_crest_db
                 && !self.last_sustained;
@@ -1970,7 +2071,9 @@ impl ChannelBusyDetector {
         self.last_peak_db = peak_db;
 
         let mut slow_busy = false;
-        if self.slow_contrast && (self.slow_hops as f64) * self.hop_sec >= 3.0 * self.slow_avg_sec {
+        let slow_mature =
+            self.slow_contrast && (self.slow_hops as f64) * self.hop_sec >= 3.0 * self.slow_avg_sec;
+        if slow_mature {
             if self.slow_stat.count() >= self.slow_stat.min_samples {
                 if self.hop_count.is_multiple_of(12) || self.slow_med.is_none() {
                     let vals: Vec<f64> = self.slow_stat.ring[..self.slow_stat.n]
@@ -2002,11 +2105,117 @@ impl ChannelBusyDetector {
         self.last_wide_busy = wide_busy;
         self.last_tonal_busy = tonal_busy;
 
-        let frame_busy = tonal_busy || wide_busy || slow_busy;
+        let classic_frame_busy = tonal_busy || wide_busy || slow_busy;
         self.frame_strong = tonal_db.is_finite()
             && peak_db.is_finite()
             && (tonal_db >= self.tonal_thresh_db + self.strong_margin_db
                 || peak_db >= self.peak_thresh_db + self.strong_margin_db);
+
+        // Compute causal 24-feature vector only when ML mode is active/shadow or explicitly
+        // requested for dataset capture (`Classic` has zero ML feature/tracker/inference cost).
+        let mut ml_triggered_only = false;
+        let frame_busy = if self.sub_floor_db.is_some()
+            && (self.ml_mode != BusyMlMode::Classic || self.capture_ml_features)
+        {
+            let wide_excess_db = match (eff_total_db_opt, eff_floor_db_opt) {
+                (Some(et), Some(ef)) => et - ef,
+                _ => 0.0,
+            };
+            let tonal_f = if tonal_db.is_finite() {
+                (tonal_db as f32).clamp(-10.0, 45.0)
+            } else {
+                0.0
+            };
+            let wide_f = if wide_excess_db.is_finite() {
+                (wide_excess_db as f32).clamp(-15.0, 45.0)
+            } else {
+                0.0
+            };
+            let crest_f = if self.last_crest_db.is_finite() {
+                (self.last_crest_db as f32).clamp(0.0, 40.0)
+            } else {
+                0.0
+            };
+            let (sub_flux_db, tonal_ema_db, wide_excess_ema_db, wide_excess_std_db, crest_ema_db) =
+                self.ml_tracker
+                    .update(&sub_db, &ml_nba_idx, tonal_f, wide_f, crest_f);
+            // Compute the 4 threshold-relative margin features against un-offset thresholds so
+            // operator `threshold_offset_db` is applied cleanly once via `eff_logit_thresh`
+            // inside `ml_classify_busy_hop` (preventing sensitivity double-counting).
+            // Before `slow_mature` (~0.9 s), `slow_thresh_db` has not yet absorbed `off_db`
+            // (preserving exact Python golden parity), so use `self.slow_max_db` directly.
+            let off_db = if self.threshold_offset_db.is_finite() {
+                self.threshold_offset_db
+            } else {
+                0.0
+            };
+            let unoffset_wide_margin = if wide_margin_db.is_finite() {
+                wide_margin_db + off_db
+            } else {
+                wide_margin_db
+            };
+            let unoffset_slow_thresh = if slow_mature {
+                self.slow_thresh_db - off_db
+            } else {
+                self.slow_max_db
+            };
+            let hop_inp = BusyHopInputs {
+                tonal_db,
+                peak_db,
+                wide_excess_db,
+                tonal_margin_db: tonal_db - (self.tonal_thresh_db - off_db),
+                peak_margin_db: peak_db - (self.peak_thresh_db - off_db),
+                wide_margin_db: unoffset_wide_margin,
+                slow_contrast_db: self.slow_contrast_db,
+                slow_margin_db: self.slow_contrast_db - unoffset_slow_thresh,
+                slow_confirm_db: self.slow_confirm_contrast_db,
+                spectral_flatness: ml_spectral_flatness,
+                active_sub_spread_db: ml_sub_spread_db,
+                frac_sub_ge_3db: ml_frac_ge_3,
+                frac_sub_ge_6db: ml_frac_ge_6,
+                sub_peak_concentration: ml_peak_conc,
+                crest_db: self.last_crest_db,
+                sustained_energy: self.last_sustained,
+                impulsive_static_flag: self.last_static,
+                signal_evidence_flag: self.last_signal_evidence,
+                hop_pwr_jump_db,
+                sub_flux_db,
+                tonal_ema_db,
+                wide_excess_ema_db,
+                wide_excess_std_db,
+                crest_ema_db,
+            };
+            let feats = extract_busy_ml_features(&hop_inp);
+            self.last_ml_features = Some(feats);
+            if self.ml_mode != BusyMlMode::Classic {
+                // Strong non-impulsive signal guardrail: never let impulsive static crashes
+                // (`self.last_static`) force BUSY when Classic suppressed them.
+                let strong_guardrail = (!self.last_static
+                    && ((tonal_db.is_finite() && tonal_db >= self.tonal_thresh_db + 4.0)
+                        || (peak_db.is_finite() && peak_db >= self.peak_thresh_db + 4.0)
+                        || (wide_margin_db.is_finite() && wide_margin_db >= 4.0)))
+                    || (slow_busy && self.slow_contrast_db >= self.slow_thresh_db + 3.0);
+                let dec = ml_classify_busy_hop(&feats, self.threshold_offset_db, strong_guardrail);
+                self.last_ml_decision = Some(dec);
+                match self.ml_mode {
+                    BusyMlMode::Ml => {
+                        // Monotonic TX-inhibit safety: ML Active ALWAYS holds BUSY whenever
+                        // Classic is busy (preventing onset/marginal releases), and adds GBDT
+                        // detection for weak signals Classic missed.
+                        ml_triggered_only = dec.ml_busy && !classic_frame_busy;
+                        classic_frame_busy || dec.ml_busy
+                    }
+                    BusyMlMode::Shadow | BusyMlMode::Classic => classic_frame_busy,
+                }
+            } else {
+                self.last_ml_decision = None;
+                classic_frame_busy
+            }
+        } else {
+            self.last_ml_features = None;
+            self.last_ml_decision = None;
+            classic_frame_busy
+        };
 
         let mut branches: Vec<&str> = Vec::new();
         let mut margins: BTreeMap<String, f64> = BTreeMap::new();
@@ -2049,6 +2258,12 @@ impl ChannelBusyDetector {
                     "slow".into(),
                     round1(self.slow_contrast_db - self.slow_thresh_db),
                 );
+            }
+            if ml_triggered_only {
+                if let Some(dec) = self.last_ml_decision {
+                    branches.push("ml");
+                    margins.insert("ml".into(), round2(f64::from(dec.eff_margin)));
+                }
             }
         }
         self.last_branch = branches.join("+");
@@ -2189,7 +2404,11 @@ pub fn format_busy_levels(levels: &BusyLevelsSnapshot) -> String {
             {
                 for (k, v) in obj {
                     if let Some(val) = v.as_f64() {
-                        mparts.push(format!("{k} {val:+.1} dB"));
+                        if k == "ml" {
+                            mparts.push(format!("{k} {val:+.1} logit"));
+                        } else {
+                            mparts.push(format!("{k} {val:+.1} dB"));
+                        }
                     }
                 }
             }
@@ -2394,6 +2613,27 @@ pub fn replay_busy(
     band: Option<&str>,
     every_sec: f64,
 ) -> (BusyReplaySummary, Vec<JsonMap<String, JsonValue>>) {
+    replay_busy_with_mode(
+        samples,
+        rate,
+        sensitivity,
+        offset_db,
+        band,
+        every_sec,
+        BusyMlMode::Classic,
+    )
+}
+
+/// Replay a receive buffer through [`ChannelBusyDetector`] with an explicit [`BusyMlMode`].
+pub fn replay_busy_with_mode(
+    samples: &[f64],
+    rate: u32,
+    sensitivity: &str,
+    offset_db: f64,
+    band: Option<&str>,
+    every_sec: f64,
+    ml_mode: BusyMlMode,
+) -> (BusyReplaySummary, Vec<JsonMap<String, JsonValue>>) {
     let fs = AUDIO_FS_HZ;
     let x: Vec<f64> = if rate != fs && !samples.is_empty() {
         let new_len = ((samples.len() as f64) * (fs as f64) / (rate as f64)) as usize;
@@ -2417,6 +2657,7 @@ pub fn replay_busy(
         threshold_offset_db: bs.offset_db,
         votes_needed: bs.votes_needed,
         votes_window: bs.votes_window,
+        ml_mode,
         ..BusyDetectorConfig::default()
     };
     let mut det = ChannelBusyDetector::new(cfg);
@@ -2565,4 +2806,231 @@ pub fn replay_busy(
         busy_share_per_minute: per_min,
     };
     (summary, rows)
+}
+
+#[cfg(test)]
+mod ml_busy_integration_tests {
+    use super::*;
+    use crate::ml_busy::BusyMlMode;
+
+    fn synth_noise_and_tone(
+        n_frames: usize,
+        frame_len: usize,
+        fs: f64,
+        gain: f64,
+        tone_start: usize,
+    ) -> Vec<Vec<f64>> {
+        let mut s: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u = || -> f64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64) / (u64::MAX as f64)
+        };
+        let mut out = Vec::with_capacity(n_frames);
+        let mut idx = 0usize;
+        for f in 0..n_frames {
+            let mut frame = Vec::with_capacity(frame_len);
+            for _ in 0..frame_len {
+                let u1 = next_u().max(1e-12);
+                let u2 = next_u();
+                let g = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                let mut x = 0.02 * g;
+                if f >= tone_start {
+                    let t = (idx as f64) / fs;
+                    x += 0.015 * (2.0 * std::f64::consts::PI * 1500.0 * t).sin();
+                }
+                frame.push(x * gain);
+                idx += 1;
+            }
+            out.push(frame);
+        }
+        out
+    }
+
+    #[test]
+    fn ml_busy_shadow_is_bit_identical_to_classic() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let mut classic = ChannelBusyDetector::new(BusyDetectorConfig::default());
+        let shadow_cfg = BusyDetectorConfig {
+            ml_mode: BusyMlMode::Shadow,
+            ..Default::default()
+        };
+        let mut shadow = ChannelBusyDetector::new(shadow_cfg);
+
+        let frames = synth_noise_and_tone(120, hop, fs, 1.0, 70);
+        for (i, frame) in frames.iter().enumerate() {
+            let c_busy = classic.push(frame);
+            let s_busy = shadow.push(frame);
+            assert_eq!(c_busy, s_busy, "Shadow must never alter busy at hop {i}");
+            assert_eq!(
+                classic.last_branch, shadow.last_branch,
+                "Shadow must never alter last_branch at hop {i}"
+            );
+            assert_eq!(
+                classic.tonal_thresh_db, shadow.tonal_thresh_db,
+                "Shadow must never alter adaptive thresholds at hop {i}"
+            );
+        }
+        assert!(classic.last_ml_decision().is_none());
+        assert!(
+            classic.last_ml_features().is_none(),
+            "Classic mode without capture_ml_features must skip ML feature work"
+        );
+        let dec = shadow
+            .last_ml_decision()
+            .expect("Shadow must record ML decision");
+        assert!(dec.prob.is_finite() && (0.0..=1.0).contains(&dec.prob));
+        let snap = shadow.adaptive_levels();
+        assert_eq!(
+            snap.get("busy_ml_mode").and_then(|v| v.as_str()),
+            Some("shadow")
+        );
+        assert_eq!(
+            snap.get("ml_busy_model_ver").and_then(|v| v.as_str()),
+            Some(crate::ml_busy::ML_BUSY_MODEL_VERSION)
+        );
+        assert!(snap.get("ml_busy_prob").and_then(|v| v.as_f64()).is_some());
+        assert!(snap.get("ml_busy_pred").and_then(|v| v.as_bool()).is_some());
+    }
+
+    #[test]
+    fn ml_busy_is_level_invariant_and_resets_cleanly() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let cfg = BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            ..Default::default()
+        };
+        let mut det_hi = ChannelBusyDetector::new(cfg.clone());
+        let mut det_lo = ChannelBusyDetector::new(cfg);
+
+        let frames_hi = synth_noise_and_tone(100, hop, fs, 1.0, 60);
+        let frames_lo = synth_noise_and_tone(100, hop, fs, 0.1, 60); // -20 dB
+        for i in 0..frames_hi.len() {
+            let b_hi = det_hi.push(&frames_hi[i]);
+            let b_lo = det_lo.push(&frames_lo[i]);
+            assert_eq!(b_hi, b_lo, "ML BUSY decision must be level-invariant at hop {i}");
+        }
+        let p_hi = det_hi.last_ml_decision().unwrap().prob;
+        let p_lo = det_lo.last_ml_decision().unwrap().prob;
+        assert!(
+            (p_hi - p_lo).abs() < 1e-3,
+            "ML BUSY prob must be level-invariant across 20 dB gain shift: hi={p_hi} lo={p_lo}"
+        );
+
+        det_hi.set_ml_mode(BusyMlMode::Classic);
+        assert_eq!(det_hi.ml_mode(), BusyMlMode::Classic);
+        assert!(det_hi.last_ml_decision().is_none());
+        assert!(det_hi.last_ml_features().is_none());
+    }
+
+    #[test]
+    fn ml_busy_offset_does_not_double_count_and_silence_resets_tracker() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let mut det0 = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            threshold_offset_db: 0.0,
+            ..Default::default()
+        });
+        let mut det6 = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            threshold_offset_db: 6.0,
+            ..Default::default()
+        });
+        let frames = synth_noise_and_tone(80, hop, fs, 1.0, 50);
+        let mut checked_hops = 0usize;
+        for (h, f) in frames.iter().enumerate() {
+            det0.push(f);
+            det6.push(f);
+            if let (Some(f0), Some(f6)) = (det0.last_ml_features(), det6.last_ml_features()) {
+                checked_hops += 1;
+                // Un-offset margin features (indices 3, 4, 5, 7) must match from the VERY FIRST
+                // hop after floor init (including t < 0.9 s before slow maturity) and never
+                // double-count `threshold_offset_db`.
+                for idx in [3usize, 4, 5, 7] {
+                    assert!(
+                        (f0[idx] - f6[idx]).abs() < 1e-3,
+                        "hop {h} margin feature[{idx}] double-counted threshold_offset_db: f0={} f6={}",
+                        f0[idx],
+                        f6[idx]
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_hops >= 70,
+            "must check margin features starting from floor init (checked {checked_hops} hops)"
+        );
+        let d0 = det0.last_ml_decision().unwrap();
+        let d6 = det6.last_ml_decision().unwrap();
+        assert!(
+            ((d0.eff_margin - d6.eff_margin) - 0.35 * 6.0).abs() < 1e-3,
+            "eff_margin should shift cleanly by -0.35*offset: d0={} d6={}",
+            d0.eff_margin,
+            d6.eff_margin
+        );
+
+        // Digital silence (< min_signal_db) across a full FFT window clears stale ML decision & features.
+        let silence = vec![0.0_f64; hop];
+        for _ in 0..6 {
+            det0.push(&silence);
+        }
+        assert!(det0.last_ml_decision().is_none());
+        assert!(det0.last_ml_features().is_none());
+
+        // format_busy_levels renders "ml" branch margin in logit, not dB.
+        let mut snap = det6.busy_levels_snapshot();
+        snap.fields.insert("branch".into(), json!("ml"));
+        snap.fields
+            .insert("branch_margins_db".into(), json!({"ml": 1.4, "tonal": -0.5}));
+        let formatted = format_busy_levels(&snap);
+        assert!(formatted.contains("ml +1.4 logit"), "got: {formatted}");
+        assert!(formatted.contains("tonal -0.5 dB"), "got: {formatted}");
+    }
+
+    #[test]
+    fn ml_busy_strong_guardrail_respects_impulsive_static_gate() {
+        let fs = 48_000.0;
+        let hop = 1024usize;
+        let mut det = ChannelBusyDetector::new(BusyDetectorConfig {
+            ml_mode: BusyMlMode::Ml,
+            ..Default::default()
+        });
+        // Warm up floor with clean noise.
+        let frames = synth_noise_and_tone(70, hop, fs, 1.0, 999);
+        for f in &frames {
+            det.push(f);
+        }
+        // Inject repeated brief 2 ms static crashes (spaced 3 hops apart so p95 rises above
+        // static_crest_db while remaining non-sustained -> det.last_static == true) containing
+        // a brief tonal ring that would previously have tripped strong_guardrail on tonal_db.
+        let mut saw_static = false;
+        for step in 0..20 {
+            let mut chunk = frames[50 + step].clone();
+            if step % 3 == 0 {
+                for (k, sample) in chunk.iter_mut().enumerate().take(96) {
+                    let env = (-((k as f64) / 24.0)).exp();
+                    *sample +=
+                        0.65 * env * (2.0 * std::f64::consts::PI * 1500.0 * (k as f64) / fs).sin();
+                }
+            }
+            det.push(&chunk);
+            if det.last_static {
+                saw_static = true;
+                let dec = det.last_ml_decision().expect("ml decision recorded");
+                assert!(
+                    !dec.guardrail_forced,
+                    "strong_guardrail must never force BUSY when impulsive static gate is active (step={step})"
+                );
+            }
+        }
+        assert!(
+            saw_static,
+            "test spikes must trip the impulsive static gate (last crest={:.1} dB)",
+            det.last_crest_db
+        );
+    }
 }
