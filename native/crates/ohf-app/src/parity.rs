@@ -48,6 +48,8 @@ pub enum UiFeature {
     MlAcmMode,
     /// ML Channel-BUSY classifier selector (`classic`, `shadow`, or `ml` compiled GBDT).
     MlBusyMode,
+    /// Best-Band & Propagation Advisor (`prop-gbdt-v1` + live heard/OHFD spots + optional NOAA solar).
+    BandAdvisor,
 }
 
 impl UiFeature {
@@ -85,6 +87,7 @@ impl UiFeature {
         Self::MlTrainingTelemetry,
         Self::MlAcmMode,
         Self::MlBusyMode,
+        Self::BandAdvisor,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -122,6 +125,7 @@ impl UiFeature {
             Self::MlTrainingTelemetry => "Opt-In ML Training Telemetry & Audio Clip Upload",
             Self::MlAcmMode => "ML ACM Policy Selector (Classic / Shadow / ML GBDT)",
             Self::MlBusyMode => "ML Channel-BUSY Classifier Selector (Classic / Shadow / ML GBDT)",
+            Self::BandAdvisor => "Best-Band & Propagation Advisor (prop-gbdt-v1 + Live Spots + NOAA Solar)",
         }
     }
 }
@@ -226,7 +230,8 @@ mod tests {
                 | UiFeature::AudioHealthWatchdog
                 | UiFeature::MlTrainingTelemetry
                 | UiFeature::MlAcmMode
-                | UiFeature::MlBusyMode => seen.contains(&f),
+                | UiFeature::MlBusyMode
+                | UiFeature::BandAdvisor => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

@@ -2473,5 +2473,17 @@ mod tests {
 
         let (out_b_bad, _) = app.run_command("/busyml turbo");
         assert!(matches!(out_b_bad, CommandOutcome::Error(_)));
+
+        // /solar set + /advise work offline using config.grid and active bandplan profile.
+        ctrl.state.lock().unwrap().config.grid = "CN85kc".into();
+        let (out_s, _) = app.run_command("/solar set 160 2.0");
+        assert!(matches!(out_s, CommandOutcome::Notice(_)));
+        let (out_s_bad, _) = app.run_command("/solar set 999 2.0");
+        assert!(matches!(out_s_bad, CommandOutcome::Error(_)));
+        let (out_a, _) = app.run_command("/advise EM12");
+        assert!(matches!(out_a, CommandOutcome::Notice(_)));
+        assert!(ctrl.state.lock().unwrap().band_advisor_report.is_some());
+        let (out_a_bad, _) = app.run_command("/advise ZZ99BAD");
+        assert!(matches!(out_a_bad, CommandOutcome::Error(_)));
     }
 }

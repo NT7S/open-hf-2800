@@ -112,6 +112,9 @@ impl FrontendParity for TuiParity {
             UiFeature::MlBusyMode => FeatureSupport::Supported(
                 "Tab 5 Setup Channel-BUSY Policy selector (classic/shadow/ml) + /busyml [status|classic|shadow|ml]",
             ),
+            UiFeature::BandAdvisor => FeatureSupport::Supported(
+                "/advise [CALL|GRID|local|regional|dx] ranked band table + /solar [status|refresh|set <sfi> <kp>]",
+            ),
         }
     }
 }

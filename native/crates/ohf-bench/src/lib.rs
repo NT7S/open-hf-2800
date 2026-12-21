@@ -7,4 +7,5 @@ pub mod capacity;
 pub mod channel;
 pub mod harness;
 pub mod prop;
+pub mod prop_sim;
 pub mod scorecard;

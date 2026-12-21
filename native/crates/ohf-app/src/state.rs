@@ -717,6 +717,11 @@ pub struct AppState {
     pub profile_sync_state: ProfileSyncState,
     pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
     pub ohfd_waterfall: OhfdWaterfallStore,
+    pub solar_indices: crate::advisor::SolarIndices,
+    pub solar_fetching: bool,
+    pub solar_last_error: Option<String>,
+    pub band_advisor_report: Option<crate::advisor::BandAdvisorReport>,
+    pub band_advisor_error: Option<String>,
     last_applied_tx_gain_band: Option<String>,
     pending_band_tx_gain: Option<(String, f32)>,
     /// Recent `DaemonAlert` and `LinkStatus` audio alert codes (`rx_audio_stall`,
@@ -818,6 +823,11 @@ impl AppState {
             profile_sync_state: ProfileSyncState::Idle,
             ohfd_rx_log: VecDeque::with_capacity(200),
             ohfd_waterfall: OhfdWaterfallStore::default(),
+            solar_indices: crate::advisor::SolarIndices::default(),
+            solar_fetching: false,
+            solar_last_error: None,
+            band_advisor_report: None,
+            band_advisor_error: None,
             last_applied_tx_gain_band: None,
             pending_band_tx_gain: None,
             recent_daemon_audio_alerts: BTreeMap::new(),
@@ -4925,6 +4935,109 @@ impl AppController {
             };
             if let Ok(mut s) = st_c.lock() {
                 s.set_last_notice(notice);
+            }
+            wake();
+        });
+    }
+
+    /// Run the strictly advisory Best-Band & Propagation Advisor (`prop-gbdt-v1`) against the
+    /// operator's active regional bandplan profile, current solar indices, and live `SPOT_RX`/
+    /// `OHFD` heard history. Never keys PTT or auto-QSYs.
+    pub fn run_band_advisor(&self, query: &str) -> Result<crate::advisor::BandAdvisorReport, String> {
+        let mut st = self.state.lock().unwrap();
+        let target = match crate::advisor::resolve_target(
+            query,
+            &st.config.grid,
+            &st.heard,
+            &st.ohfd_rx_log,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                st.band_advisor_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let now = Utc::now();
+        let live_spots = crate::advisor::collect_live_spots(&st.heard, &st.ohfd_rx_log, now);
+        let profile = st.active_bandplan().profile.clone();
+        let narrow_locked = st.effective_narrow_only();
+        let pwr_dbm = f64::from(st.config.pwr_dbm.clamp(20, 60));
+        let rep = crate::advisor::advise_bands(
+            &profile,
+            &st.config.grid,
+            target,
+            now,
+            &st.solar_indices,
+            pwr_dbm,
+            narrow_locked,
+            &live_spots,
+        );
+        st.band_advisor_error = None;
+        st.band_advisor_report = Some(rep.clone());
+        Ok(rep)
+    }
+
+    /// Manually override solar SFI & Kp indices (for offline / field testing).
+    pub fn set_solar_indices_manual(
+        &self,
+        sfi: f32,
+        kp: f32,
+    ) -> Result<crate::advisor::SolarIndices, String> {
+        if !sfi.is_finite() || !(60.0..=300.0).contains(&sfi) {
+            return Err(format!("SFI must be in 60..=300 (got {sfi})"));
+        }
+        if !kp.is_finite() || !(0.0..=9.0).contains(&kp) {
+            return Err(format!("Kp must be in 0..=9 (got {kp})"));
+        }
+        let idx = crate::advisor::SolarIndices {
+            sfi,
+            kp,
+            a_index: crate::advisor::kp_to_approx_a(kp),
+            source: crate::advisor::SolarSource::ManualOverride,
+            updated_utc: Some(Utc::now()),
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.solar_indices = idx.clone();
+            st.solar_last_error = None;
+        }
+        (self.wake_ui)();
+        Ok(idx)
+    }
+
+    /// Fetch live SFI & Kp from NOAA SWPC off the UI thread (graceful offline fallback on error).
+    pub fn refresh_solar_indices(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.solar_fetching {
+                return;
+            }
+            st.solar_fetching = true;
+            st.solar_last_error = None;
+        }
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let res = crate::advisor::fetch_noaa_solar_indices();
+            if let Ok(mut st) = st_c.lock() {
+                st.solar_fetching = false;
+                match res {
+                    Ok(idx) => {
+                        let msg = format!(
+                            "NOAA SWPC solar indices updated: SFI {:.0} | Kp {:.1} | A {}",
+                            idx.sfi, idx.kp, idx.a_index
+                        );
+                        st.solar_indices = idx;
+                        st.solar_last_error = None;
+                        st.set_last_notice(msg);
+                    }
+                    Err(e) => {
+                        st.solar_last_error = Some(e.clone());
+                        st.set_last_notice(format!(
+                            "NOAA solar fetch failed (keeping current indices): {e}"
+                        ));
+                    }
+                }
             }
             wake();
         });

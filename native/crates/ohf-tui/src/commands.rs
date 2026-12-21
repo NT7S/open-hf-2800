@@ -871,6 +871,78 @@ pub fn execute_input_line(
             }
         }
 
+        "/advise" | "/prop" => {
+            let query = rest.join(" ");
+            match ctrl.run_band_advisor(&query) {
+                Ok(rep) => {
+                    let lines = ohf_app::format_advisor_report_lines(&rep, 6);
+                    {
+                        let mut st = ctrl.state.lock().unwrap();
+                        for line in &lines {
+                            st.push_chat("ADVISOR", line.clone(), false, true);
+                        }
+                    }
+                    let top = rep
+                        .bands
+                        .first()
+                        .map(|b| {
+                            format!(
+                                "Best band for {}: {} ({:.4} MHz, {:.0}% open, {:+.1} dB, {})",
+                                rep.target.label,
+                                b.band,
+                                b.dial_hz / 1e6,
+                                b.open_prob * 100.0,
+                                b.expected_snr_db,
+                                b.rec_mode_gear
+                            )
+                        })
+                        .unwrap_or_else(|| "No authorized HF bands in active profile.".into());
+                    CommandOutcome::Notice(top)
+                }
+                Err(e) => CommandOutcome::Error(e),
+            }
+        }
+
+        "/solar" => {
+            let sub = rest.first().copied().unwrap_or("status").to_ascii_lowercase();
+            match sub.as_str() {
+                "status" | "" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let s = &st.solar_indices;
+                    let fetching = if st.solar_fetching { " (refreshing...)" } else { "" };
+                    CommandOutcome::Notice(format!(
+                        "Solar indices: SFI {:.0} | Kp {:.1} | A {} [{}]{fetching}",
+                        s.sfi,
+                        s.kp,
+                        s.a_index,
+                        s.source.label()
+                    ))
+                }
+                "refresh" | "fetch" | "update" => {
+                    ctrl.refresh_solar_indices();
+                    CommandOutcome::Notice("Fetching live NOAA SWPC solar indices (SFI/Kp)...".into())
+                }
+                "set" => {
+                    let sfi_s = rest.get(1).copied().unwrap_or("");
+                    let kp_s = rest.get(2).copied().unwrap_or("");
+                    let Ok(sfi) = sfi_s.parse::<f32>() else {
+                        return CommandOutcome::Error("Usage: /solar set <sfi:60..300> <kp:0..9>".into());
+                    };
+                    let Ok(kp) = kp_s.parse::<f32>() else {
+                        return CommandOutcome::Error("Usage: /solar set <sfi:60..300> <kp:0..9>".into());
+                    };
+                    match ctrl.set_solar_indices_manual(sfi, kp) {
+                        Ok(s) => CommandOutcome::Notice(format!(
+                            "Solar indices set manually: SFI {:.0} | Kp {:.1} | A {}",
+                            s.sfi, s.kp, s.a_index
+                        )),
+                        Err(e) => CommandOutcome::Error(e),
+                    }
+                }
+                _ => CommandOutcome::Error("Usage: /solar [status|refresh|set <sfi> <kp>]".into()),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {

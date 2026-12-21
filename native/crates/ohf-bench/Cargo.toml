@@ -12,6 +12,7 @@ ohf-proto.workspace = true
 ohf-phy.workspace = true
 ohf-l2.workspace = true
 ohf-rig = { path = "../ohf-rig", default-features = false }
+ohf-app.workspace = true
 num-complex.workspace = true
 rustfft.workspace = true
 serde.workspace = true
@@ -25,4 +26,3 @@ zip.workspace = true
 
 [dev-dependencies]
 ciborium.workspace = true
-ohf-app.workspace = true

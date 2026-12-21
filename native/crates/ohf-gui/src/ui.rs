@@ -30,6 +30,7 @@ pub enum ActiveTab {
     RapidQso,
     Roundtable,
     DeepSnr,
+    BandAdvisor,
     Winlink,
     Setup,
 }
@@ -134,6 +135,10 @@ pub struct OhfGuiApp {
     ohfd_center_err: Option<String>,
     pending_ohfd_cfg_push: Option<(Option<bool>, Option<f32>)>,
     deep_snr_tab: DeepSnrTabState,
+    // Band Advisor tab state (strictly advisory; never auto-keys or auto-QSYs)
+    advisor_query: String,
+    advisor_sfi_input: String,
+    advisor_kp_input: String,
     // Setup: opt-in iGate / reporting fan-out port validation state.
     aprs_port_input: String,
     aprs_port_err: Option<String>,
@@ -297,6 +302,9 @@ impl OhfGuiApp {
             ohfd_center_err: None,
             pending_ohfd_cfg_push: None,
             deep_snr_tab: DeepSnrTabState::default(),
+            advisor_query: String::new(),
+            advisor_sfi_input: "145".into(),
+            advisor_kp_input: "2.0".into(),
             aprs_port_input: aprs_port_text,
             aprs_port_err: None,
             cal_mode: CalibrateMode::BurstG4,
@@ -5164,6 +5172,7 @@ impl eframe::App for OhfGuiApp {
                 ui.selectable_value(&mut self.tab, ActiveTab::RapidQso, "⚡ Rapid QSO (4-Slot)");
                 ui.selectable_value(&mut self.tab, ActiveTab::Roundtable, "🌐 Roundtable");
                 ui.selectable_value(&mut self.tab, ActiveTab::DeepSnr, "📡 Deep-SNR (OHFD)");
+                ui.selectable_value(&mut self.tab, ActiveTab::BandAdvisor, "🧭 Band Advisor");
                 ui.selectable_value(&mut self.tab, ActiveTab::Winlink, "✉ Winlink / Pat");
                 ui.selectable_value(&mut self.tab, ActiveTab::Setup, "⚙ Setup & Calibration");
             });
@@ -5187,6 +5196,7 @@ impl eframe::App for OhfGuiApp {
                         is_conn,
                     );
                 }
+                ActiveTab::BandAdvisor => self.show_band_advisor_tab(ui),
                 ActiveTab::Winlink => self.show_winlink_tab(ui),
                 ActiveTab::Setup => self.show_setup_tab(ui),
             }
@@ -7067,6 +7077,256 @@ impl FrontendParity for GuiParity {
             UiFeature::MlBusyMode => FeatureSupport::Supported(
                 "Setup Step 1 Channel-BUSY Policy selector (Classic / ML Shadow / ML Active GBDT) with live push and model version readout",
             ),
+            UiFeature::BandAdvisor => FeatureSupport::Supported(
+                "Band Advisor tab (target callsign/grid/preset query, ranked open % / expected SNR / recommended Wide-Narrow-OHFD gear, live spot fusion, optional NOAA SWPC solar fetch, and tune-only QSY buttons)",
+            ),
+        }
+    }
+}
+
+impl OhfGuiApp {
+    fn show_band_advisor_tab(&mut self, ui: &mut egui::Ui) {
+        let mut run_query: Option<String> = None;
+        let mut refresh_solar = false;
+        let mut apply_manual_solar: Option<(f32, f32)> = None;
+        let mut tune_preset: Option<(f64, CallingMode)> = None;
+
+        let (my_grid, solar, solar_fetching, solar_err, report, adv_err, is_conn) = {
+            let st = self.ctrl.state.lock().unwrap();
+            (
+                st.config.grid.clone(),
+                st.solar_indices.clone(),
+                st.solar_fetching,
+                st.solar_last_error.clone(),
+                st.band_advisor_report.clone(),
+                st.band_advisor_error.clone(),
+                matches!(st.conn_state, ConnectionState::Connected { .. }),
+            )
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Best-Band & Propagation Advisor")
+                    .strong()
+                    .size(15.0)
+                    .color(Color32::from_rgb(130, 210, 255)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "model {} · strictly advisory (never auto-keys)",
+                    ohf_app::PROP_MODEL_VERSION
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(155, 170, 185)),
+            );
+        });
+        ui.add_space(4.0);
+
+        // Target query bar
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Target (Callsign or Grid):");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.advisor_query)
+                    .desired_width(170.0)
+                    .hint_text("e.g. W7AW, EM12, CN85"),
+            );
+            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.button("Advise").clicked()
+            {
+                run_query = Some(self.advisor_query.clone());
+            }
+            ui.separator();
+            for (lbl, preset) in [
+                ("Local / NVIS", "local"),
+                ("Regional (~900 km)", "regional"),
+                ("DX (~4500 km)", "dx"),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    self.advisor_query = preset.to_owned();
+                    run_query = Some(preset.to_owned());
+                }
+            }
+        });
+
+        // Solar indices strip (offline-first + optional NOAA SWPC refresh + manual override)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Solar: SFI {:.0} · Kp {:.1} · A {} [{}]",
+                    solar.sfi,
+                    solar.kp,
+                    solar.a_index,
+                    solar.source.label()
+                ))
+                .monospace()
+                .size(11.5)
+                .color(Color32::from_rgb(235, 205, 115)),
+            );
+            let btn_lbl = if solar_fetching {
+                "Fetching NOAA..."
+            } else {
+                "Refresh NOAA Solar"
+            };
+            if ui
+                .add_enabled(!solar_fetching, egui::Button::new(btn_lbl).small())
+                .clicked()
+            {
+                refresh_solar = true;
+            }
+            ui.separator();
+            ui.label(RichText::new("Manual SFI:").size(11.0));
+            ui.add(egui::TextEdit::singleline(&mut self.advisor_sfi_input).desired_width(42.0));
+            ui.label(RichText::new("Kp:").size(11.0));
+            ui.add(egui::TextEdit::singleline(&mut self.advisor_kp_input).desired_width(34.0));
+            if ui.small_button("Apply").clicked() {
+                if let (Ok(s), Ok(k)) = (
+                    self.advisor_sfi_input.trim().parse::<f32>(),
+                    self.advisor_kp_input.trim().parse::<f32>(),
+                ) {
+                    apply_manual_solar = Some((s, k));
+                }
+            }
+        });
+
+        if my_grid.trim().is_empty() {
+            ui.colored_label(
+                Color32::from_rgb(255, 195, 90),
+                "Tip: Set your station Maidenhead Grid in Setup (Step 1) to enable Band Advisor predictions.",
+            );
+        }
+        if let Some(err) = solar_err {
+            ui.colored_label(
+                Color32::from_rgb(245, 165, 95),
+                format!("Solar fetch note: {err}"),
+            );
+        }
+        if let Some(err) = adv_err {
+            ui.colored_label(Color32::from_rgb(255, 120, 120), err);
+        }
+
+        ui.separator();
+
+        if let Some(rep) = report {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} -> {}  ({:.0} km, {:.0} deg)  ·  Profile: {}  ·  UTC {}",
+                        rep.my_grid,
+                        rep.target.label,
+                        rep.target.distance_km,
+                        rep.target.bearing_deg,
+                        rep.profile_id,
+                        rep.generated_utc.format("%H:%M:%S")
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(Color32::from_rgb(175, 220, 200)),
+                );
+            });
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("band_advisor_table_scroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("band_advisor_grid")
+                        .striped(true)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            for hdr in [
+                                "Band",
+                                "Calling MHz",
+                                "Open %",
+                                "Exp SNR",
+                                "Recommended Mode",
+                                "Evidence",
+                                "Rationale",
+                                "Tune",
+                            ] {
+                                ui.label(RichText::new(hdr).strong());
+                            }
+                            ui.end_row();
+
+                            for b in &rep.bands {
+                                let open_pct = (b.open_prob * 100.0).round();
+                                let open_col = if open_pct >= 70.0 {
+                                    Color32::from_rgb(100, 230, 130)
+                                } else if open_pct >= 35.0 {
+                                    Color32::from_rgb(245, 210, 95)
+                                } else {
+                                    Color32::from_rgb(170, 140, 140)
+                                };
+                                ui.label(RichText::new(&b.band).strong().monospace());
+                                ui.label(
+                                    RichText::new(format!("{:.4}", b.dial_hz / 1e6)).monospace(),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{open_pct:>3.0}%"))
+                                        .monospace()
+                                        .strong()
+                                        .color(open_col),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:+.1} dB", b.expected_snr_db))
+                                        .monospace(),
+                                );
+                                ui.label(RichText::new(&b.rec_mode_gear).monospace());
+                                let ev_col = match b.evidence {
+                                    ohf_app::BandEvidence::LiveTarget { .. } => {
+                                        Color32::from_rgb(110, 240, 150)
+                                    }
+                                    ohf_app::BandEvidence::LiveCorridor { .. } => {
+                                        Color32::from_rgb(130, 215, 255)
+                                    }
+                                    ohf_app::BandEvidence::BandActive { .. } => {
+                                        Color32::from_rgb(235, 205, 115)
+                                    }
+                                    ohf_app::BandEvidence::PhysicsMl => {
+                                        Color32::from_rgb(160, 175, 190)
+                                    }
+                                };
+                                ui.label(
+                                    RichText::new(b.evidence.badge())
+                                        .size(11.0)
+                                        .color(ev_col),
+                                );
+                                ui.label(RichText::new(&b.rationale).size(11.0));
+                                if ui
+                                    .add_enabled(is_conn, egui::Button::new("Tune").small())
+                                    .on_hover_text(
+                                        "CAT QSY to this band's authorized calling frequency (never transmits)",
+                                    )
+                                    .clicked()
+                                {
+                                    tune_preset = Some((b.dial_hz, b.calling_mode));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        } else {
+            ui.label(
+                RichText::new(
+                    "Enter a callsign (heard with grid), a 4/6-char Maidenhead grid, or click Local / Regional / DX to rank bands authorized by your active regional bandplan profile.",
+                )
+                .color(Color32::from_rgb(165, 180, 195)),
+            );
+        }
+
+        if refresh_solar {
+            self.ctrl.refresh_solar_indices();
+        }
+        if let Some((sfi, kp)) = apply_manual_solar {
+            let _ = self.ctrl.set_solar_indices_manual(sfi, kp);
+            if run_query.is_none() && self.ctrl.state.lock().unwrap().band_advisor_report.is_some()
+            {
+                run_query = Some(self.advisor_query.clone());
+            }
+        }
+        if let Some(q) = run_query {
+            let _ = self.ctrl.run_band_advisor(&q);
+        }
+        if let Some((dial_hz, mode)) = tune_preset {
+            self.ctrl.select_calling_preset(dial_hz, mode);
         }
     }
 }
