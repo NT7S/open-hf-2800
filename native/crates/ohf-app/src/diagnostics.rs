@@ -271,6 +271,8 @@ pub fn capture_diagnostics_snapshot(
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": state.profile_name,
+        "portable_mode": state.portable_dir.is_some(),
+        "config_path": state.active_config_path().to_string_lossy().to_string(),
         "report_kind": input.kind,
         "rig_model": rig_model,
         "cat_rig_model": cat_rig_model,

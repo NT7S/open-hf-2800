@@ -37,6 +37,10 @@ pub struct CliArgs {
     #[arg(short = 'p', long)]
     pub profile: Option<String>,
 
+    /// Store `client.toml`, `inbox/`, and `ohf_logs/` next to the executable (folder-local portable mode).
+    #[arg(long)]
+    pub portable: bool,
+
     /// Maximum terminal redraw / spectrum refresh rate in Hz (2..=30, default 12).
     #[arg(long, default_value_t = 12)]
     pub fps: u16,

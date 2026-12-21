@@ -24,7 +24,7 @@ Download the latest release from the **[Releases page](https://github.com/NT7S/o
 | Package | File Name | Best For |
 | :--- | :--- | :--- |
 | **Per-User Installer** *(Recommended)* | `open-hf-2800-<version>-windows-x64-setup.exe` | Most operators. Installs into `%LOCALAPPDATA%\Programs\open-hf-2800` with **no Administrator rights required**, adds Start Menu shortcuts, and registers a standard Windows uninstaller. |
-| **Portable ZIP** | `open-hf-2800-<version>-windows-x64-portable.zip` | Field laptops, USB sticks, or operators who prefer no installer. Extract anywhere and run `ohf-gui.exe`. |
+| **Portable ZIP** | `open-hf-2800-<version>-windows-x64-portable.zip` | Field laptops, USB sticks, or multi-transceiver Winlink/RMS setups. Extract anywhere and run `ohf-gui.exe`. Drop an empty `portable.txt` (or `client.toml`) into each copied folder — or pass `--portable` — to keep `client.toml`, `inbox\`, `ohf_logs\`, and the single-instance lock completely isolated per folder (so multiple copies run side by side on separate Winlink TCP ports without `--profile`). |
 
 *(Developers embedding the modem core in third-party C/C++ apps can also download `open-hf-2800-<version>-windows-x64-sdk.zip` — see [docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md).)*
 

@@ -2820,6 +2820,10 @@ impl OhfGuiApp {
             connected,
             buf_b,
             conflict_warn,
+            is_managed_local,
+            lifecycle_busy,
+            active_cfg_path,
+            is_portable,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             let (lc, ld, wl_pend) = st.displayed_winlink_ports();
@@ -2839,8 +2843,13 @@ impl OhfGuiApp {
                 st.winlink_connected,
                 st.winlink_buffer_bytes,
                 st.config.tnc_port_conflict_warning(),
+                st.config.daemon_mode == DaemonMode::ManagedLocal,
+                st.lifecycle_busy,
+                st.active_config_path().to_string_lossy().to_string(),
+                st.portable_dir.is_some(),
             )
         };
+        let mut restart_modem = false;
 
         egui::ScrollArea::vertical().id_salt("tnc_scroll").show(ui, |ui| {
             let kiss_hdr = live_kiss_p
@@ -2850,7 +2859,7 @@ impl OhfGuiApp {
                 "TNC Bridges — Winlink / Pat / BPQ32 (:{live_ctrl_p}/:{live_data_p}) & KISS ({kiss_hdr})"
             ));
             ui.add_space(6.0);
-            if let Some(warn) = conflict_warn {
+            if let Some(ref warn) = conflict_warn {
                 ui.colored_label(Color32::from_rgb(245, 195, 70), format!("Warning: {warn}"));
                 ui.add_space(4.0);
             }
@@ -2877,17 +2886,25 @@ impl OhfGuiApp {
                 ui.horizontal(|ui| {
                     ui.strong("Control Port (127.0.0.1):");
                     w_ctrl_changed = ui
-                        .add(egui::DragValue::new(&mut w_ctrl).range(1024..=65534))
+                        .add(
+                            egui::DragValue::new(&mut w_ctrl)
+                                .range(1024..=65534)
+                                .speed(0.0),
+                        )
                         .on_hover_text(
                             "TCP Control port for VARA-HF clients (e.g., 8300, 8310, 8320 for multi-TRX gateways). \
-                             Data port follows Control+1 automatically unless customized. Applies on daemon restart.",
+                             Data port follows Control+1 automatically unless customized. Click 'Restart Modem Now' to apply.",
                         )
                         .changed();
                     ui.strong("Data Port:");
                     w_data_changed = ui
-                        .add(egui::DragValue::new(&mut w_data).range(1024..=65535))
+                        .add(
+                            egui::DragValue::new(&mut w_data)
+                                .range(1024..=65535)
+                                .speed(0.0),
+                        )
                         .on_hover_text(
-                            "TCP Data port (VARA-HF convention is Control+1). Applies on daemon restart.",
+                            "TCP Data port (VARA-HF convention is Control+1). Click 'Restart Modem Now' to apply.",
                         )
                         .changed();
                     ui.separator();
@@ -2918,7 +2935,26 @@ impl OhfGuiApp {
                             "Pending modem restart: Winlink TNC disabled in config (daemon still listening on :{live_ctrl_p}/:{live_data_p})."
                         )
                     };
-                    ui.colored_label(Color32::from_rgb(245, 195, 70), pending_txt);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(Color32::from_rgb(245, 195, 70), pending_txt);
+                        if is_managed_local {
+                            let can_restart = !lifecycle_busy && conflict_warn.is_none();
+                            if ui
+                                .add_enabled(
+                                    can_restart,
+                                    egui::Button::new(if lifecycle_busy {
+                                        "Restarting..."
+                                    } else {
+                                        "Restart Modem Now"
+                                    })
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                restart_modem = true;
+                            }
+                        }
+                    });
                 }
                 if w_ctrl_changed || w_data_changed {
                     let mut saved = false;
@@ -2956,11 +2992,18 @@ impl OhfGuiApp {
                     RichText::new(format!(
                         "Supports MYCALL, LISTEN (ON/OFF/CQ), CONNECT, DISCONNECT, ABORT, BW500/2300/2750, \
                          PING/PONG, PENDING/CANCELPENDING, IAMALIVE, SN, BITRATE, BUFFER, BUSY, and PTT ON/OFF. \
-                         For multi-TRX gateways, launch each transceiver with `--profile <name>` and assign distinct Control/Data ports. \
+                         For multi-TRX gateways, either launch with `--profile <name>` OR drop an empty `portable.txt` (or `client.toml`) into each copied folder for VARA-style isolated config & ports. \
                          If your client app controls CAT/PTT directly, pick '{ptt_vox_label}' in Setup."
                     ))
                     .size(11.0)
                     .color(Color32::from_rgb(160, 185, 210)),
+                );
+                let cfg_tag = if is_portable { " [Portable]" } else { "" };
+                ui.label(
+                    RichText::new(format!("Active config{cfg_tag}: {active_cfg_path}"))
+                        .monospace()
+                        .size(10.5)
+                        .color(Color32::from_rgb(135, 155, 175)),
                 );
                 ui.add_space(4.0);
                 let snippet_hdr = if wl_pending_restart && wl_listening_live {
@@ -2998,7 +3041,11 @@ impl OhfGuiApp {
                     ui.separator();
                     ui.label("Port:");
                     k_port_changed = ui
-                        .add(egui::DragValue::new(&mut k_port).range(1024..=65535))
+                        .add(
+                            egui::DragValue::new(&mut k_port)
+                                .range(1024..=65535)
+                                .speed(0.0),
+                        )
                         .changed();
                 });
                 if kiss_pending_restart {
@@ -3015,7 +3062,26 @@ impl OhfGuiApp {
                         (None, false) => String::new(),
                     };
                     if !pending_k.is_empty() {
-                        ui.colored_label(Color32::from_rgb(245, 195, 70), pending_k);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(Color32::from_rgb(245, 195, 70), pending_k);
+                            if is_managed_local {
+                                let can_restart = !lifecycle_busy && conflict_warn.is_none();
+                                if ui
+                                    .add_enabled(
+                                        can_restart,
+                                        egui::Button::new(if lifecycle_busy {
+                                            "Restarting..."
+                                        } else {
+                                            "Restart Modem Now"
+                                        })
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    restart_modem = true;
+                                }
+                            }
+                        });
                     }
                 }
                 if k_en_changed || k_port_changed {
@@ -3047,6 +3113,11 @@ impl OhfGuiApp {
                 );
             });
         });
+
+        if restart_modem && is_managed_local {
+            let c = Arc::clone(&self.ctrl);
+            std::thread::spawn(move || c.start_or_connect());
+        }
     }
 
     /// Push live Digital TX Gain updates to the running daemon (throttled while dragging, immediate on release).

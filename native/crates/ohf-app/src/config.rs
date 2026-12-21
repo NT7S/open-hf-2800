@@ -1147,6 +1147,46 @@ impl ClientConfig {
         cfg
     }
 
+    /// Default configuration for a folder-local portable instance (Issue #111).
+    /// Keeps `inbox` and `ohf_logs` inside the portable directory so multiple copied
+    /// transceiver folders never overwrite each other's files or `client.toml`.
+    pub fn default_for_portable_dir(dir: &std::path::Path) -> Self {
+        Self {
+            rx_dir: dir.join("inbox").to_string_lossy().into_owned(),
+            log_dir: dir.join("ohf_logs").to_string_lossy().into_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Detect whether this launch should use folder-local portable configuration (`<exe_dir>/client.toml`).
+    ///
+    /// Portable mode activates when `--profile` is **not** explicitly specified and either:
+    /// - `--portable` was passed on the command line, OR
+    /// - `<exe_dir>/client.toml`, `<exe_dir>/portable.txt`, or `<exe_dir>/.portable` exists.
+    pub fn detect_portable_dir(
+        explicit_portable: bool,
+        profile: Option<&str>,
+        exe_dir: Option<&std::path::Path>,
+    ) -> Option<PathBuf> {
+        if profile.map(sanitize_profile).is_some_and(|p| !p.is_empty()) {
+            return None;
+        }
+        let resolved_dir = exe_dir.map(|p| p.to_path_buf()).or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })?;
+        if explicit_portable
+            || resolved_dir.join("client.toml").is_file()
+            || resolved_dir.join("portable.txt").exists()
+            || resolved_dir.join(".portable").exists()
+        {
+            Some(resolved_dir)
+        } else {
+            None
+        }
+    }
+
     pub fn config_path() -> PathBuf {
         Self::config_path_for(None)
     }
@@ -1163,12 +1203,32 @@ impl ClientConfig {
         }
     }
 
+    /// Resolve the active `client.toml` path for either a folder-local portable directory
+    /// or the standard OS config directory (`--profile` / default).
+    pub fn config_path_for_location(
+        profile: Option<&str>,
+        portable_dir: Option<&std::path::Path>,
+    ) -> PathBuf {
+        if let Some(dir) = portable_dir {
+            dir.join("client.toml")
+        } else {
+            Self::config_path_for(profile)
+        }
+    }
+
     pub fn load() -> Self {
         Self::load_profile(None)
     }
 
     pub fn load_profile(profile: Option<&str>) -> Self {
-        let path = Self::config_path_for(profile);
+        Self::load_from_location(profile, None)
+    }
+
+    pub fn load_from_location(
+        profile: Option<&str>,
+        portable_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let path = Self::config_path_for_location(profile, portable_dir);
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = toml::from_str::<Self>(&raw) {
                 for note in cfg.sanitize_tnc_ports() {
@@ -1177,7 +1237,11 @@ impl ClientConfig {
                 return cfg;
             }
         }
-        Self::default_for_profile(profile)
+        if let Some(dir) = portable_dir {
+            Self::default_for_portable_dir(dir)
+        } else {
+            Self::default_for_profile(profile)
+        }
     }
 
     pub fn save(&self) -> Result<PathBuf, std::io::Error> {
@@ -1185,7 +1249,15 @@ impl ClientConfig {
     }
 
     pub fn save_profile(&self, profile: Option<&str>) -> Result<PathBuf, std::io::Error> {
-        let path = Self::config_path_for(profile);
+        self.save_to_location(profile, None)
+    }
+
+    pub fn save_to_location(
+        &self,
+        profile: Option<&str>,
+        portable_dir: Option<&std::path::Path>,
+    ) -> Result<PathBuf, std::io::Error> {
+        let path = Self::config_path_for_location(profile, portable_dir);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1640,5 +1712,67 @@ mod tests {
             PttKind::Vox.label_for_winlink_port(8310),
             "VOX / SignaLink / External App (TCP 8310 PTT)"
         );
+    }
+
+    #[test]
+    fn portable_dir_detection_and_round_trip_isolate_directories_issue_111() {
+        let root = std::env::temp_dir().join(format!(
+            "ohf_portable_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir_a = root.join("trx_10m");
+        let dir_b = root.join("trx_40m");
+        let dir_plain = root.join("standard_install");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_plain).unwrap();
+
+        // Plain directory without markers or --portable does NOT activate portable mode.
+        assert_eq!(ClientConfig::detect_portable_dir(false, None, Some(&dir_plain)), None);
+        // Explicit --portable activates even on a clean directory.
+        assert_eq!(
+            ClientConfig::detect_portable_dir(true, None, Some(&dir_plain)).as_deref(),
+            Some(dir_plain.as_path())
+        );
+
+        // Marker file `portable.txt` activates portable mode automatically.
+        fs::write(dir_a.join("portable.txt"), b"").unwrap();
+        assert_eq!(
+            ClientConfig::detect_portable_dir(false, None, Some(&dir_a)).as_deref(),
+            Some(dir_a.as_path())
+        );
+        // Explicit --profile overrides portable detection.
+        assert_eq!(
+            ClientConfig::detect_portable_dir(true, Some("rig2"), Some(&dir_a)),
+            None
+        );
+
+        // Save distinct Winlink TCP ports in dir_a and dir_b; confirm zero cross-talk.
+        let mut cfg_a = ClientConfig::load_from_location(None, Some(&dir_a));
+        assert!(cfg_a.rx_dir.ends_with("inbox"));
+        assert!(cfg_a.log_dir.ends_with("ohf_logs"));
+        cfg_a.set_winlink_ctrl_port(8310).unwrap();
+        let saved_a = cfg_a.save_to_location(None, Some(&dir_a)).unwrap();
+        assert_eq!(saved_a, dir_a.join("client.toml"));
+
+        let mut cfg_b = ClientConfig::load_from_location(None, Some(&dir_b));
+        cfg_b.set_winlink_ctrl_port(8320).unwrap();
+        cfg_b.save_to_location(None, Some(&dir_b)).unwrap();
+        // Sibling client.toml alone activates portable mode on subsequent launches.
+        assert_eq!(
+            ClientConfig::detect_portable_dir(false, None, Some(&dir_b)).as_deref(),
+            Some(dir_b.as_path())
+        );
+
+        let re_a = ClientConfig::load_from_location(None, Some(&dir_a));
+        let re_b = ClientConfig::load_from_location(None, Some(&dir_b));
+        assert_eq!((re_a.winlink_ctrl_port, re_a.winlink_data_port), (8310, 8311));
+        assert_eq!((re_b.winlink_ctrl_port, re_b.winlink_data_port), (8320, 8321));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

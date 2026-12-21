@@ -128,11 +128,13 @@ fn select_wgpu_adapter(
 
 struct CliArgs {
     profile: Option<String>,
+    portable: bool,
     capture_docs: Option<PathBuf>,
 }
 
 fn parse_cli_args() -> CliArgs {
     let mut profile = None;
+    let mut portable = false;
     let mut capture_docs = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -142,6 +144,8 @@ fn parse_cli_args() -> CliArgs {
             if !rest.trim().is_empty() {
                 profile = Some(rest.trim().to_owned());
             }
+        } else if arg == "--portable" {
+            portable = true;
         } else if arg == "--capture-docs" {
             capture_docs = args.next().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         } else if let Some(rest) = arg.strip_prefix("--capture-docs=") {
@@ -152,17 +156,39 @@ fn parse_cli_args() -> CliArgs {
     }
     CliArgs {
         profile,
+        portable,
         capture_docs,
     }
 }
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/open-hf-2800-256.png");
 
-/// Build the per-profile named mutex identifier for the single-instance guard.
+/// Stable 64-bit FNV-1a hash of a portable directory path (lowercased on Windows) so each
+/// folder-local portable installation gets its own Windows single-instance mutex (Issue #111).
 #[cfg(any(windows, test))]
-fn single_instance_mutex_name(profile: Option<&str>) -> String {
+fn portable_dir_hash(dir: &std::path::Path) -> u64 {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let raw = canon.to_string_lossy();
+    let norm = if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.into_owned()
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Build the per-profile / per-portable-directory named mutex identifier for the single-instance guard.
+#[cfg(any(windows, test))]
+fn single_instance_mutex_name(
+    profile: Option<&str>,
+    portable_dir: Option<&std::path::Path>,
+) -> String {
     let suffix = match profile.map(str::trim).filter(|s| !s.is_empty()) {
-        None => "default".to_owned(),
         Some(p) => {
             let clean: String = p
                 .chars()
@@ -176,6 +202,10 @@ fn single_instance_mutex_name(profile: Option<&str>) -> String {
                 .collect();
             format!("profile-{clean}")
         }
+        None => match portable_dir {
+            Some(dir) => format!("portable-{:016x}", portable_dir_hash(dir)),
+            None => "default".to_owned(),
+        },
     };
     format!("Local\\open-hf-2800-gui-{suffix}")
 }
@@ -224,8 +254,8 @@ impl SingleInstanceGuard {
         }
     }
 
-    fn acquire(profile: Option<&str>) -> Option<Self> {
-        Self::acquire_named(&single_instance_mutex_name(profile))
+    fn acquire(profile: Option<&str>, portable_dir: Option<&std::path::Path>) -> Option<Self> {
+        Self::acquire_named(&single_instance_mutex_name(profile, portable_dir))
     }
 }
 
@@ -277,7 +307,7 @@ struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
 impl SingleInstanceGuard {
-    fn acquire(_profile: Option<&str>) -> Option<Self> {
+    fn acquire(_profile: Option<&str>, _portable_dir: Option<&std::path::Path>) -> Option<Self> {
         Some(Self)
     }
 }
@@ -294,13 +324,26 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let cli = parse_cli_args();
-    let title = match &cli.profile {
-        Some(p) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
-        None => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
+    let portable_dir = if cli.capture_docs.is_some() {
+        None
+    } else {
+        ClientConfig::detect_portable_dir(cli.portable, cli.profile.as_deref(), None)
+    };
+    let title = match (&cli.profile, &portable_dir) {
+        (Some(p), _) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
+        (None, Some(dir)) => {
+            let folder = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("portable");
+            format!("open-hf-2800 [portable: {folder}] — HF Digital Transceiver Client")
+        }
+        (None, None) => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
     };
 
     let _single_instance = if cli.capture_docs.is_none() {
-        match SingleInstanceGuard::acquire(cli.profile.as_deref()) {
+        match SingleInstanceGuard::acquire(cli.profile.as_deref(), portable_dir.as_deref()) {
             Some(guard) => Some(guard),
             None => {
                 eprintln!("[ohf-gui] Another open-hf-2800 instance is already running for this profile.");
@@ -312,7 +355,7 @@ fn main() -> eframe::Result<()> {
                             .set_level(rfd::MessageLevel::Info)
                             .set_title("open-hf-2800 is already running")
                             .set_description(
-                                "Another open-hf-2800 window is already open for this profile.\n\nSwitch to the existing window, or launch with --profile <name> to run a separate transceiver profile.",
+                                "Another open-hf-2800 window is already open for this profile.\n\nSwitch to the existing window, launch with --profile <name>, or place a portable.txt file in each copied folder to run multiple transceivers side by side.",
                             )
                             .show();
                     }
@@ -395,7 +438,7 @@ fn main() -> eframe::Result<()> {
             let mut cfg = if cli.capture_docs.is_some() {
                 ClientConfig::default()
             } else {
-                ClientConfig::load_profile(cli.profile.as_deref())
+                ClientConfig::load_from_location(cli.profile.as_deref(), portable_dir.as_deref())
             };
             if gpu_is_software
                 && !cfg.first_run_complete
@@ -403,7 +446,12 @@ fn main() -> eframe::Result<()> {
             {
                 cfg.waterfall_fps = ohf_app::SOFTWARE_RENDERER_MAX_WAKE_FPS;
             }
-            let ctrl = Arc::new(AppController::with_profile(cfg, cli.profile, wake_ui));
+            let ctrl = Arc::new(AppController::with_config_location(
+                cfg,
+                cli.profile,
+                portable_dir,
+                wake_ui,
+            ));
             {
                 let mut st = ctrl.state.lock().unwrap();
                 st.gpu_adapter_info = gpu_adapter_info;
@@ -549,18 +597,30 @@ mod icon_tests {
     }
 
     #[test]
-    fn single_instance_mutex_name_isolates_profiles_and_sanitizes() {
+    fn single_instance_mutex_name_isolates_profiles_and_portable_dirs() {
         assert_eq!(
-            single_instance_mutex_name(None),
+            single_instance_mutex_name(None, None),
             "Local\\open-hf-2800-gui-default"
         );
         assert_eq!(
-            single_instance_mutex_name(Some("  ")),
+            single_instance_mutex_name(Some("  "), None),
             "Local\\open-hf-2800-gui-default"
         );
         assert_eq!(
-            single_instance_mutex_name(Some("Flex-6400 / Slice B")),
+            single_instance_mutex_name(Some("Flex-6400 / Slice B"), None),
             "Local\\open-hf-2800-gui-profile-flex-6400___slice_b"
+        );
+        let dir_a = PathBuf::from("/tmp/ohf-trx-10m");
+        let dir_b = PathBuf::from("/tmp/ohf-trx-40m");
+        let m_a = single_instance_mutex_name(None, Some(&dir_a));
+        let m_b = single_instance_mutex_name(None, Some(&dir_b));
+        assert!(m_a.starts_with("Local\\open-hf-2800-gui-portable-"));
+        assert!(m_b.starts_with("Local\\open-hf-2800-gui-portable-"));
+        assert_ne!(m_a, m_b, "distinct portable folders must get distinct mutex names");
+        // Explicit profile takes precedence over portable dir.
+        assert_eq!(
+            single_instance_mutex_name(Some("trx1"), Some(&dir_a)),
+            "Local\\open-hf-2800-gui-profile-trx1"
         );
     }
 

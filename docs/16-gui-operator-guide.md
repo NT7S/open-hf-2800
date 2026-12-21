@@ -35,10 +35,11 @@ When a newer release is available on GitHub, `ohf-gui` displays an update banner
 - **Debian / Ubuntu / Raspberry Pi (`.deb`) & Arch / Omarchy (`.pkg.tar.zst`):** Runs `apt`/`pacman` via `pkexec` (polkit authentication prompt), with a clear manual-command fallback if `pkexec` is unavailable or canceled.
 - **macOS (`.app` bundle):** Stages the verified `.tar.gz`, swaps `open-hf-2800.app` with automatic rollback on failure, and relaunches.
 
-- **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
+- **Multiple Rigs / Station Profiles (`--profile <name>` or Folder-Local Portable Mode):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—or drop an empty `portable.txt` (or `client.toml`) into each copied directory (or pass `--portable`) for VARA-style folder-local config & per-folder single-instance isolation with zero CLI arguments:
   ```bash
-  ohf-gui                   # Default profile (client.toml)
+  ohf-gui                   # Default profile (%APPDATA% / ~/.config client.toml)
   ohf-gui --profile ic705   # Named profile (client_ic705.toml, Winlink off by default)
+  ohf-gui --portable        # Folder-local client.toml, inbox/, ohf_logs/ next to ohf-gui
   ohf-tui --local -p ic705  # Native Terminal UI using the exact same profile
   ```
 
@@ -155,7 +156,7 @@ Choose your PTT driver:
 | **Windows** | `%APPDATA%\open-hf-2800\open-hf-2800\config\` | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\` |
 | **macOS** | `~/Library/Application Support/org.open-hf-2800.open-hf-2800/` | `~/Library/Application Support/org.open-hf-2800.open-hf-2800/` |
 
-*(Named profiles `--profile foo` use `client_foo.toml`, `inbox_foo/`, and `logs_foo/`.)*
+*(Named profiles `--profile foo` use `client_foo.toml`, `inbox_foo/`, and `logs_foo/`. Folder-local portable mode — triggered by `--portable` or a sibling `portable.txt` / `client.toml` next to `ohf-gui` — keeps `client.toml`, `inbox/`, and `ohf_logs/` inside that directory.)*
 
 ---
 

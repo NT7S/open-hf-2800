@@ -671,6 +671,8 @@ impl OhfdRxRecord {
 
 pub struct AppState {
     pub profile_name: Option<String>,
+    /// Folder-local portable directory when running in portable mode (Issue #111).
+    pub portable_dir: Option<PathBuf>,
     pub config: ClientConfig,
     pub conn_state: ConnectionState,
     /// True while a daemon start/connect or stop/disconnect transition is actively running.
@@ -763,6 +765,14 @@ impl AppState {
             .unwrap_or(self.config.narrow_only)
     }
 
+    /// Resolved path of the active `client.toml` file (portable directory, named profile, or OS config dir).
+    pub fn active_config_path(&self) -> PathBuf {
+        ClientConfig::config_path_for_location(
+            self.profile_name.as_deref(),
+            self.portable_dir.as_deref(),
+        )
+    }
+
     /// True whenever the modem is currently transmitting (waterfall PTT flag, calibration TX,
     /// or OHFD transmission). Used to guard QSY / mode-switch controls against mid-TX races.
     pub fn is_tx_active(&self) -> bool {
@@ -796,8 +806,17 @@ impl AppState {
     }
 
     pub fn new(config: ClientConfig, profile_name: Option<String>) -> Self {
+        Self::with_location(config, profile_name, None)
+    }
+
+    pub fn with_location(
+        config: ClientConfig,
+        profile_name: Option<String>,
+        portable_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             profile_name,
+            portable_dir,
             config,
             conn_state: ConnectionState::Disconnected,
             lifecycle_busy: false,
@@ -2396,8 +2415,21 @@ impl AppController {
         profile_name: Option<String>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::with_config_location(config, profile_name, None, wake_ui)
+    }
+
+    pub fn with_config_location(
+        config: ClientConfig,
+        profile_name: Option<String>,
+        portable_dir: Option<PathBuf>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
-            state: Arc::new(Mutex::new(AppState::new(config, profile_name))),
+            state: Arc::new(Mutex::new(AppState::with_location(
+                config,
+                profile_name,
+                portable_dir,
+            ))),
             daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             lifecycle_mu: Mutex::new(()),
             lifecycle_starting: AtomicBool::new(false),
@@ -3957,7 +3989,8 @@ impl AppController {
         }
         let res = {
             let st = self.state.lock().unwrap();
-            st.config.save_profile(st.profile_name.as_deref())
+            st.config
+                .save_to_location(st.profile_name.as_deref(), st.portable_dir.as_deref())
         };
         if let Err(e) = res {
             self.state.lock().unwrap().set_last_notice(format!("Config save failed: {e}"));

@@ -5151,12 +5151,38 @@ class OpenHFLinkEngine:
         if frame.ftype == FrameType.DATA:
             if not addressed_to_us:
                 return
+            promoted = False
+            promo_trace = None
             with self._lock:
-                # Issue #3: Ignore DATA from any station other than the active session peer or wrong session_id
+                # Issue #3: Ignore DATA from any station other than the active session peer or wrong session_id.
+                # Issue #110: If CONN_ACK was missed while CONNECTING, a valid DATA frame from our
+                # target peer matching our non-zero session_id proves the peer accepted CONNECT.
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
-                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                can_promote = (
+                    self.state == "CONNECTING"
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and self.session_id != 0
+                    and frame.session_id == self.session_id
+                )
+                if not can_promote and (
+                    self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok
+                ):
                     self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
+                if can_promote:
+                    self._in_flight = None
+                    self.state = "CONNECTED"
+                    promoted = True
+                    if frame.is_narrow and not self.narrow_only:
+                        self._session_forced_narrow = True
+                        self.narrow_only = True
+                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                        self.control_gear = "N1"
+                    promo_trace = (
+                        f"[L2] Implicitly completed CONNECT with {frame.src.format()} "
+                        f"on matching-session DATA (sid=0x{self.session_id:04x}); CONN_ACK was missed"
+                    )
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
                 is_dup = self._last_data_ack_seq == frame.seq
@@ -5184,6 +5210,10 @@ class OpenHFLinkEngine:
                     self._queue_rx_abort_reply_locked(frame.stream_id, (int(ab_st.rx_epoch) & 1) ^ 1)
                     return
                 self._last_data_ack_seq = frame.seq
+            if promo_trace is not None:
+                self._trace(promo_trace)
+            if promoted:
+                self._emit_state()
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
             self._send_sack(
                 frame.src,
@@ -5219,11 +5249,35 @@ class OpenHFLinkEngine:
         if frame.ftype == FrameType.DATA_BURST:
             if not addressed_to_us:
                 return
+            promoted = False
+            promo_trace = None
             with self._lock:
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
-                if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
+                can_promote = (
+                    self.state == "CONNECTING"
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and self.session_id != 0
+                    and frame.session_id == self.session_id
+                )
+                if not can_promote and (
+                    self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok
+                ):
                     self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
+                if can_promote:
+                    self._in_flight = None
+                    self.state = "CONNECTED"
+                    promoted = True
+                    if frame.is_narrow and not self.narrow_only:
+                        self._session_forced_narrow = True
+                        self.narrow_only = True
+                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                        self.control_gear = "N1"
+                    promo_trace = (
+                        f"[L2] Implicitly completed CONNECT with {frame.src.format()} "
+                        f"on matching-session DATA_BURST (sid=0x{self.session_id:04x}); CONN_ACK was missed"
+                    )
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
                 is_dup = self._last_data_ack_seq == frame.seq
@@ -5261,6 +5315,10 @@ class OpenHFLinkEngine:
                 for sid, next_ep in aborted_streams:
                     self._queue_rx_abort_reply_locked(sid, next_ep)
                 self._last_data_ack_seq = frame.seq
+            if promo_trace is not None:
+                self._trace(promo_trace)
+            if promoted:
+                self._emit_state()
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
             any_fin = any(sf.is_fin for sf in frame.subframes)
