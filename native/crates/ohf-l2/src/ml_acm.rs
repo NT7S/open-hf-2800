@@ -329,6 +329,8 @@ impl RxChannelTracker {
             .iter()
             .filter(|o| o.payload_ok && o.rv == 0)
             .count() as f32;
+        // Non-RV0 rate (HARQ repair or payload failure: `!payload_ok || rv >= 1`).
+        // Matches `ohf-ml-datagen.rs` and `train_acm.py` feature `recent_fail_rate`.
         let fail_cnt = self
             .history
             .iter()
@@ -387,12 +389,26 @@ pub fn h_profile_stats(h_db: &[f32]) -> (f32, f32, f32) {
     let mean = sum / n;
     let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
     let span = (mx - mn).clamp(0.0, 40.0);
-    let edge_rolloff = if vals.len() >= 8 {
-        let outer = (vals[0] + vals[1] + vals[vals.len() - 2] + vals[vals.len() - 1]) * 0.25;
-        let c_lo = vals.len() / 4;
-        let c_hi = vals.len() - c_lo;
-        let center: f32 = vals[c_lo..c_hi].iter().sum::<f32>() / ((c_hi - c_lo) as f32);
-        (center - outer).clamp(-20.0, 30.0)
+    // Anchor outer/center bins to the original `h_db` spectrum indices (filtering non-finite
+    // bins in-place) so a NaN bin never shifts the edge/center band boundaries.
+    let edge_rolloff = if h_db.len() >= 8 {
+        let len = h_db.len();
+        let outer_bins = [h_db[0], h_db[1], h_db[len - 2], h_db[len - 1]];
+        let outer_f: Vec<f32> = outer_bins.into_iter().filter(|v| v.is_finite()).collect();
+        let c_lo = len / 4;
+        let c_hi = len - c_lo;
+        let center_f: Vec<f32> = h_db[c_lo..c_hi]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        if !outer_f.is_empty() && !center_f.is_empty() {
+            let outer = outer_f.iter().sum::<f32>() / (outer_f.len() as f32);
+            let center = center_f.iter().sum::<f32>() / (center_f.len() as f32);
+            (center - outer).clamp(-20.0, 30.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -500,6 +516,26 @@ pub fn ml_recommend_gear(
     min_idx: usize,
     max_idx: usize,
 ) -> MlAcmDecision {
+    ml_recommend_gear_with_models(
+        &ML_ACM_RV0_MODEL,
+        &ML_ACM_RV01_MODEL,
+        rx,
+        hist,
+        use_narrow,
+        min_idx,
+        max_idx,
+    )
+}
+
+pub(crate) fn ml_recommend_gear_with_models(
+    rv0_model: &GbdtModel,
+    rv01_model: &GbdtModel,
+    rx: &HarqRxResult,
+    hist: &RxHistorySummary,
+    use_narrow: bool,
+    min_idx: usize,
+    max_idx: usize,
+) -> MlAcmDecision {
     let ladder: &[GearProfile] = if use_narrow {
         &NARROW_GEAR_LADDER
     } else {
@@ -523,13 +559,13 @@ pub fn ml_recommend_gear(
 
     for (idx, gp) in ladder.iter().enumerate().take(eff_hi + 1).skip(lo) {
         let feats = extract_ml_features(rx, hist, use_narrow, idx, gp);
-        let p0_raw = ML_ACM_RV0_MODEL.predict_proba(&feats);
+        let p0_raw = rv0_model.predict_proba(&feats);
         let p0 = if p0_raw.is_finite() {
             p0_raw.clamp(0.0, 1.0)
         } else {
             0.5
         };
-        let p01_raw = ML_ACM_RV01_MODEL.predict_proba(&feats);
+        let p01_raw = rv01_model.predict_proba(&feats);
         let p01 = if p01_raw.is_finite() {
             p01_raw.max(p0).min(1.0)
         } else {
@@ -718,6 +754,119 @@ mod tests {
             (h2.dt_since_prev_sec - 6.0).abs() < 1e-4,
             "NaN timestamp must not poison last_t_sec: got {}",
             h2.dt_since_prev_sec
+        );
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn rust_f32_gbdt_evaluator_matches_sklearn_validation_fixtures() {
+        // Exact validation rows + float64 scikit-learn `predict_proba` outputs from
+        // `train_acm.py` on the same training dataset that produced `ml_acm_weights.rs`.
+        let fixtures: [([f32; ML_ACM_NUM_FEATURES], f32, f32); 5] = [
+            (
+                [4.74551, -1.04120, 3.70432, 0.17280, 0.99454, 0.62477, 0.00000, 0.00000, 3.80000, 2.57500, 1.17713, 0.00000, 0.00000, 4.74551, -1.04120, 0.00000, 0.00000, 0.00000, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, -10.00000, 14.74551, 14.74551],
+                0.922212_f32,
+                0.886496_f32,
+            ),
+            (
+                [23.47320, -16.63793, 6.83527, 0.60718, 1.00000, 0.00000, 0.00000, 0.00000, 11.50000, 0.38750, 3.68260, 1.00000, 0.00000, 22.28996, -16.91266, 2.52032, 3.86016, 1.22498, 0.60000, 0.40000, 7.17051, 0.00000, 5.00000, 14.50000, 8.97320, 7.78996],
+                0.870089_f32,
+                0.966857_f32,
+            ),
+            (
+                [13.80305, -12.83736, 0.96568, 0.00000, 0.99675, 0.48124, 0.00000, 0.00000, 0.40000, -0.02500, 0.09270, 1.00000, 0.00000, 13.84205, -12.88676, -0.25436, 0.76379, 0.25516, 1.00000, 0.00000, 6.38627, 0.00000, 3.00000, 4.50000, 9.30305, 9.34205],
+                0.948433_f32,
+                0.976120_f32,
+            ),
+            (
+                [15.13465, -7.44292, 7.69173, 0.92435, 0.71088, 4.93068, 0.02040, 0.00000, 1.20000, 0.45000, 0.32692, 1.00000, 0.00000, 15.13465, -7.44292, 0.00000, 0.00000, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, 5.00000, 14.50000, 0.63465, 0.63465],
+                0.073971_f32,
+                0.579564_f32,
+            ),
+            (
+                [13.78046, -9.56130, 4.21916, 0.82929, 0.97551, 1.32917, 0.01040, 1.00000, 9.10000, -1.31250, 2.06242, 1.00000, 0.00000, 12.12496, -6.51212, 2.54693, 1.27346, 2.34552, 1.00000, 0.00000, 7.63522, 0.00000, 2.00000, -2.00000, 15.78046, 14.12496],
+                0.977505_f32,
+                0.973106_f32,
+            ),
+        ];
+        for (i, (feats, exp_p0, exp_p01)) in fixtures.iter().enumerate() {
+            let got_p0 = ML_ACM_RV0_MODEL.predict_proba(feats);
+            let got_p01 = ML_ACM_RV01_MODEL.predict_proba(feats);
+            assert!(
+                (got_p0 - exp_p0).abs() < 1e-4,
+                "row {i} rv0 parity mismatch: rust={got_p0:.6} sklearn={exp_p0:.6}"
+            );
+            assert!(
+                (got_p01 - exp_p01).abs() < 1e-4,
+                "row {i} rv01 parity mismatch: rust={got_p01:.6} sklearn={exp_p01:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn survival_guardrail_rejects_below_threshold_gears_and_dt_sensitivity_is_bounded() {
+        let logit = |p: f32| (p / (1.0 - p)).ln();
+        let const_model = |p: f32| GbdtModel {
+            base_score: logit(p),
+            trees: &[],
+            nodes: &[],
+        };
+        let mut tr = RxChannelTracker::new();
+        let rx = make_rx(20.0, -20.0, 0.0, 1.0, 0.0, 0, vec![0.0; 16]);
+        let hist = tr.observe(1.0, &rx, false);
+
+        // p01 = 0.59 (< 0.60) must reject every gear above floor (`lo = 0` -> G0)
+        let d_low_p01 = ml_recommend_gear_with_models(
+            &const_model(0.50),
+            &const_model(0.59),
+            &rx,
+            &hist,
+            false,
+            0,
+            GEAR_LADDER.len() - 1,
+        );
+        assert_eq!(d_low_p01.rec_gear, GearId::G0);
+
+        // p0 = 0.24 (< 0.25) must reject every gear above floor (`lo = 2` -> G1)
+        let d_low_p0 = ml_recommend_gear_with_models(
+            &const_model(0.24),
+            &const_model(0.80),
+            &rx,
+            &hist,
+            false,
+            2,
+            GEAR_LADDER.len() - 1,
+        );
+        assert_eq!(d_low_p0.rec_gear, GearId::G1);
+
+        // Just above both thresholds (p0=0.26, p01=0.61) allows non-floor gears (G7 highest bps)
+        let d_ok = ml_recommend_gear_with_models(
+            &const_model(0.26),
+            &const_model(0.61),
+            &rx,
+            &hist,
+            false,
+            0,
+            GEAR_LADDER.len() - 1,
+        );
+        assert_eq!(d_ok.rec_gear, GearId::G7);
+
+        // Identical PHY features across dt = 0.2, 8.0, 20.0 s must not jump by more than 1 rung.
+        let mut idxs = Vec::new();
+        for dt in [0.2f32, 8.0, 20.0] {
+            let mut h = hist;
+            h.dt_since_prev_sec = dt;
+            let d = ml_recommend_gear(&rx, &h, false, 0, GEAR_LADDER.len() - 1);
+            let idx = GEAR_LADDER
+                .iter()
+                .position(|g| g.gear_id == d.rec_gear)
+                .unwrap();
+            idxs.push(idx);
+        }
+        let spread = idxs.iter().max().unwrap() - idxs.iter().min().unwrap();
+        assert!(
+            spread <= 1,
+            "dt sensitivity spread exceeded 1 rung across 0.2/8/20s: idxs={idxs:?}"
         );
     }
 }

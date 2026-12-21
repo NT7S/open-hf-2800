@@ -837,7 +837,7 @@ pub fn execute_input_line(
                 }
                 "classic" | "shadow" | "ml" => {
                     ctrl.set_acm_mode_live(&sub);
-                    CommandOutcome::Notice(format!("ACM policy mode set to {sub}."))
+                    CommandOutcome::Notice(format!("Setting ACM policy mode to {sub}..."))
                 }
                 _ => CommandOutcome::Error("Usage: /acm [status|classic|shadow|ml]".into()),
             }

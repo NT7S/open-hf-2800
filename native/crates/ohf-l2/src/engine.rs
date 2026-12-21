@@ -2119,16 +2119,30 @@ impl EngineState {
 
     /// Session-aware receiver gear recommendation: updates the causal `RxChannelTracker` and runs
     /// the compiled GBDT (`ml_recommend_gear`) when `acm_mode` is `Shadow` or `Ml`.
-    /// Always preserves `reply_gear` (control SACK robustness) and bandplan `min_idx..=max_idx`.
+    /// Always preserves `reply_gear` (control SACK robustness), Classic's narrow-in-wide bridge,
+    /// and bandplan `min_idx..=max_idx`.
+    ///
+    /// When `allow_ml_upshift_above_classic` is `false` (e.g. `CONNECT` handshake, failed/partial
+    /// bursts, or short 1-subframe tails), ML may still hold back conservatively below Classic but
+    /// never recommends a higher gear than Classic's SNR/EVM recommendation.
     fn reply_and_rec_gear_for_session_locked(
         &mut self,
         t_sec: f64,
         rx: &HarqRxResult,
         use_narrow: bool,
         wide_reply: GearId,
+        allow_ml_upshift_above_classic: bool,
     ) -> (GearId, GearId) {
         let (reply_gear, classic_rec) = self.reply_and_rec_gear_locked(rx, use_narrow, wide_reply);
         if self.acm_mode == AcmMode::Classic {
+            self.last_ml_decision = None;
+            return (reply_gear, classic_rec);
+        }
+        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+        if !use_narrow && heard_narrow {
+            // Datagen trains one ladder per trajectory and never labels a wide session hearing
+            // a 400-baud narrow (G0/N1) burst. Preserve Classic's proven narrow-in-wide bridge
+            // rather than scoring narrow |H(f)| / EVM features on the wide GBDT.
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
@@ -2142,8 +2156,23 @@ impl EngineState {
         };
         let ml_dec = ml_recommend_gear(rx, &hist, use_narrow, lo, hi);
         self.last_ml_decision = Some(ml_dec);
+        let effective_ml_rec = if allow_ml_upshift_above_classic {
+            ml_dec.rec_gear
+        } else {
+            let ladder = if use_narrow {
+                &crate::acm::NARROW_GEAR_LADDER[..]
+            } else {
+                &crate::acm::GEAR_LADDER[..]
+            };
+            let ml_i = ladder.iter().position(|g| g.gear_id == ml_dec.rec_gear);
+            let cl_i = ladder.iter().position(|g| g.gear_id == classic_rec);
+            match (ml_i, cl_i) {
+                (Some(mi), Some(ci)) if mi > ci => classic_rec,
+                _ => ml_dec.rec_gear,
+            }
+        };
         match self.acm_mode {
-            AcmMode::Ml => (reply_gear, ml_dec.rec_gear),
+            AcmMode::Ml => (reply_gear, effective_ml_rec),
             AcmMode::Shadow | AcmMode::Classic => (reply_gear, classic_rec),
         }
     }
@@ -4945,7 +4974,8 @@ impl OpenHFLinkEngine {
             let prev = st.acm_mode;
             st.acm_mode = mode;
             st.acm.mode = mode;
-            if mode == AcmMode::Classic {
+            if prev != mode {
+                st.rx_channel_tracker.reset();
                 st.last_ml_decision = None;
             }
             prev != mode
@@ -6492,16 +6522,36 @@ impl EngineCore {
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
         let sess_bound = session_id != 0
             || (st.link_state == LinkState::Connected && st.peer_addr.as_ref() == Some(&dst));
+        // Only session-tagged (`session_id != 0`), non-duplicate (`!force_robust`) bursts update
+        // `RxChannelTracker`. Connectionless `DGRAM` ACKs (always `session_id == 0`, even from the
+        // active QSO peer) and duplicate DATA SACKs must never pollute channel history or inject
+        // near-zero `dt_since_prev_sec` samples.
+        let ml_observe_ok = session_id != 0 && !force_robust;
+        // Full-burst gate: allow ML upshifts above Classic only on full `DATA_BURST`s (or single-
+        // subframe gears like G0/N1 where 1 subframe IS a full burst). Failed/partial bursts and
+        // short tails/control frames can hold back conservatively but never upshift above Classic.
+        let heard_max_subs = rx_res
+            .header
+            .as_ref()
+            .map(|h| crate::acm::gear_profile(h.gear_id).max_subframes)
+            .unwrap_or(1);
+        let allow_ml_upshift = ok
+            && (heard_max_subs <= 1
+                || (ack_bitmap.is_some() && (sub_count as usize) >= heard_max_subs));
         let now_sec = self.clock.now().as_secs_f64();
-        let (mut ack_gear, raw_rec_gear) = if sess_bound {
-            st.reply_and_rec_gear_for_session_locked(now_sec, rx_res, use_narrow, wide_reply)
+        let (mut ack_gear, raw_rec_gear) = if ml_observe_ok {
+            st.reply_and_rec_gear_for_session_locked(
+                now_sec,
+                rx_res,
+                use_narrow,
+                wide_reply,
+                allow_ml_upshift,
+            )
         } else {
-            // Connectionless DGRAM ACK: never mutate the active QSO peer's RxChannelTracker
-            // or log a spurious session ML evaluation.
             st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply)
         };
         let rec_gear = st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow);
-        if sess_bound {
+        if ml_observe_ok {
             if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
                 if st.acm_mode != AcmMode::Classic {
                     let mut m = JsonMap::new();
@@ -9106,6 +9156,8 @@ impl EngineCore {
                     st.qsy_guard = None;
                     st.last_committed_qsy = None;
                     st.apply_qsy_narrow_locked(g.old_narrow);
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     st.last_peer_rx_mono = Some(now);
                     st.consecutive_link_timeouts = 0;
                     guard_expired = Some(g);
@@ -9461,6 +9513,8 @@ impl EngineCore {
                     ..
                 } => {
                     st.last_committed_qsy = Some((role, qid));
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     st.last_peer_rx_mono = Some(now);
                     st.qsy_state = QsyState::Idle;
                     if role == QsyRole::Initiator {
@@ -9924,6 +9978,8 @@ impl EngineCore {
                             );
                         }
                         st.last_committed_qsy = Some((role, qid));
+                        st.rx_channel_tracker.reset();
+                        st.last_ml_decision = None;
                         st.last_peer_rx_mono = Some(now);
                         st.qsy_state = QsyState::Idle;
                         AckOutcome::Emit(
@@ -10402,6 +10458,7 @@ impl EngineCore {
                         rx,
                         narrow_c,
                         ctrl_c,
+                        false, // CONNECT is a short burst: never upshift above Classic on handshake alone
                     );
                     let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
                     let prev_gear = st.acm.current_gear().gear_id;
@@ -14354,8 +14411,13 @@ mod tests {
             st.session_id = 42;
             let rx_hi = make_rx(24.0, -24.0);
             let classic_pair = st.reply_and_rec_gear_locked(&rx_hi, false, GearId::G2);
-            let shadow_pair =
-                st.reply_and_rec_gear_for_session_locked(10.0, &rx_hi, false, GearId::G2);
+            let shadow_pair = st.reply_and_rec_gear_for_session_locked(
+                10.0,
+                &rx_hi,
+                false,
+                GearId::G2,
+                true,
+            );
             assert_eq!(
                 shadow_pair, classic_pair,
                 "Shadow mode must return identical on-air gears to Classic"
@@ -14398,6 +14460,219 @@ mod tests {
             assert!(
                 st.last_ml_decision.is_none(),
                 "set_narrow_only must clear stale ML decision"
+            );
+        }
+    }
+
+    #[test]
+    fn ml_acm_grok_review_guards_short_burst_bridge_same_peer_dgram_qsy_and_mode_reset() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.acm_mode = AcmMode::Ml;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+
+        let make_rx = |snr: f64, evm: f64, gear: GearId, narrow_hdr: bool| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(ohf_phy::BurstHeader {
+                callsign: "W7AW".to_owned(),
+                gear_id: gear,
+                narrow_mode: narrow_hdr,
+                n_payload_blocks: 1,
+                seq_num: 1,
+                version: 2,
+                rv: 0,
+                payload_len: 128,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.1,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+
+        // 1. Wide session hearing a narrow N1 burst at ~8 dB narrow SNR must preserve Classic's
+        //    narrow-in-wide bridge (stay N1/G0 rather than running the wide GBDT).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+            st.session_id = 42;
+            let rx_n1 = make_rx(8.0, -7.5, GearId::N1, true);
+            let (_, classic_rec) = st.reply_and_rec_gear_locked(&rx_n1, false, GearId::G2);
+            let (_, ml_rec) =
+                st.reply_and_rec_gear_for_session_locked(5.0, &rx_n1, false, GearId::G2, true);
+            assert!(
+                matches!(classic_rec, GearId::G0 | GearId::N1),
+                "Classic narrow bridge expects G0/N1 at 8 dB narrow SNR, got {classic_rec:?}"
+            );
+            assert_eq!(
+                ml_rec, classic_rec,
+                "ML mode must preserve Classic narrow-in-wide bridge"
+            );
+            assert!(st.last_ml_decision.is_none());
+        }
+
+        // 2. Short burst / CONNECT cap (`allow_ml_upshift_above_classic = false`) must never
+        //    recommend a gear above Classic's SNR/EVM recommendation.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            // Marginal SNR where Classic holds lower than an aggressive GBDT guess:
+            let rx_short = make_rx(19.5, -18.5, GearId::G2, false);
+            let (_, classic_rec) = st.reply_and_rec_gear_locked(&rx_short, false, GearId::G2);
+            let (_, capped_rec) =
+                st.reply_and_rec_gear_for_session_locked(10.0, &rx_short, false, GearId::G2, false);
+            let cl_idx = crate::acm::GEAR_LADDER
+                .iter()
+                .position(|g| g.gear_id == classic_rec)
+                .unwrap();
+            let ml_idx = crate::acm::GEAR_LADDER
+                .iter()
+                .position(|g| g.gear_id == capped_rec)
+                .unwrap();
+            assert!(
+                ml_idx <= cl_idx,
+                "CONNECT/short-tail ML rec ({capped_rec:?}) must never exceed Classic ({classic_rec:?})"
+            );
+        }
+
+        // Seed a clean high-SNR full DATA_BURST observation into the tracker.
+        let rx_hi = make_rx(26.0, -25.0, GearId::G4, false);
+        eng.core.send_sack(
+            CallsignAddress::parse("W7AW").unwrap(),
+            10,
+            true,
+            0,
+            &rx_hi,
+            None,
+            USB_CARRIER_HZ as f64,
+            42,
+            Some(0b11111),
+            5,
+            false,
+            true,
+        );
+        let ml_seeded = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .last_ml_decision
+            .expect("full DATA_BURST populates last_ml_decision");
+
+        // 3. Same-peer connectionless DGRAM (`session_id = 0`, dst == active QSO peer W7AW)
+        //    must NOT mutate RxChannelTracker or last_ml_decision.
+        let rx_weak = make_rx(-6.0, 3.0, GearId::G1, false);
+        eng.core.send_sack(
+            CallsignAddress::parse("W7AW").unwrap(),
+            77,
+            true,
+            0,
+            &rx_weak,
+            None,
+            USB_CARRIER_HZ as f64,
+            0,
+            None,
+            0,
+            false,
+            false,
+        );
+        {
+            let st = eng.core.state.lock().unwrap();
+            let after = st.last_ml_decision.expect("preserved after same-peer DGRAM");
+            assert_eq!(after.rec_gear, ml_seeded.rec_gear);
+            assert_eq!(after.p_rv0, ml_seeded.p_rv0);
+        }
+
+        // 4. Duplicate DATA SACK (`force_robust = true`) must NOT mutate tracker/last_ml_decision.
+        eng.core.send_sack(
+            CallsignAddress::parse("W7AW").unwrap(),
+            10,
+            true,
+            0,
+            &rx_weak,
+            None,
+            USB_CARRIER_HZ as f64,
+            42,
+            Some(0b11111),
+            5,
+            true,
+            false,
+        );
+        {
+            let st = eng.core.state.lock().unwrap();
+            let after = st.last_ml_decision.expect("preserved after duplicate SACK");
+            assert_eq!(after.rec_gear, ml_seeded.rec_gear);
+            assert_eq!(after.p_rv0, ml_seeded.p_rv0);
+        }
+
+        // 5. Same-bandwidth frequency QSY commit resets RxChannelTracker and last_ml_decision.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let now = eng.core.clock.now();
+            st.qsy_state = QsyState::Probing {
+                role: QsyRole::Initiator,
+                qid: 9,
+                peer: "W7AW".to_owned(),
+                old_freq_hz: 14_105_000.0,
+                old_narrow: false,
+                target_freq_hz: 14_115_000.0,
+                target_narrow: false,
+                fallback_sec: 20,
+                is_cross_band: false,
+                reason: "qrm".to_owned(),
+                advisory: None,
+                next_probe_at: Some(now + Duration::from_secs(5)),
+                probes_sent: 1,
+                deadline: now + Duration::from_secs(20),
+            };
+        }
+        eng.core.maybe_commit_qsy_from_peer_frame();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(
+                st.last_ml_decision.is_none(),
+                "same-bandwidth QSY commit must clear last_ml_decision"
+            );
+            let h = st.rx_channel_tracker.observe(50.0, &rx_hi, false);
+            assert_eq!(
+                h.dt_since_prev_sec, 0.0,
+                "same-bandwidth QSY commit must reset RxChannelTracker"
+            );
+        }
+
+        // 6. Round-tripping ml -> classic -> ml resets RxChannelTracker so stale history isn't reused.
+        eng.set_acm_mode(AcmMode::Classic);
+        eng.set_acm_mode(AcmMode::Ml);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(st.last_ml_decision.is_none());
+            let h = st.rx_channel_tracker.observe(80.0, &rx_hi, false);
+            assert_eq!(
+                h.dt_since_prev_sec, 0.0,
+                "ml -> classic -> ml must reset RxChannelTracker"
             );
         }
     }

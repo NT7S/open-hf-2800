@@ -4,7 +4,7 @@
 //! - `core` / `full` (12 canonical scenarios, ~26 s) — standard baseline & regression gate
 //! - `stress` (6 hardware/propagation/QRM stress scenarios, ~20 s) — periodic QSB, overdriven ALC,
 //!   CFO/SRO/hum shack stress, wide->G0 fallback, narrow 2.2 kHz IF filter, and in-band CW QRM
-//! - `extended` (all 26 scenarios: 12 core + 6 stress + 8 additional real-world scenarios, ~80 s) —
+//! - `extended` (all 27 scenarios: 12 core + 6 stress + 9 additional real-world scenarios, ~80 s) —
 //!   comprehensive baseline including G6/G7 peak AWGN, PureSignal/DPD, severe 80m thunderstorm QRN,
 //!   5 ms long-path echo, weak 500 Hz POTA/SOTA, LBT QRM busy hold, § 97.119 CW ID compliance, and
 //!   bidirectional chat preemption during file transfer.
