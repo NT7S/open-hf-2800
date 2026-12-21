@@ -789,15 +789,25 @@ fn render_queue_and_logs(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let conflict_warn = st.config.tnc_port_conflict_warning();
+    let conflict_tag = if conflict_warn.is_some() {
+        " [PORT CONFLICT]"
+    } else {
+        ""
+    };
     let bar = Paragraph::new(format!(
-        "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
+        "Winlink/Pat: {wl_state} | KISS: {kiss_state}{conflict_tag} | [{}] Presets (f=cycle, b=Beacon): {presets}",
         active_bp.id
     ))
     .block(
         Block::default()
             .title(" Winlink / KISS / Band QSY ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue)),
+            .border_style(Style::default().fg(if conflict_warn.is_some() {
+                Color::Yellow
+            } else {
+                Color::Blue
+            })),
     );
     frame.render_widget(bar, chunks[0]);
 

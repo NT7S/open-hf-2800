@@ -2793,7 +2793,7 @@ impl OhfGuiApp {
     }
 
     fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
-        let (enabled, ctrl_p, data_p, kiss_en, kiss_p, connected, buf_b) = {
+        let (enabled, ctrl_p, data_p, kiss_en, kiss_p, connected, buf_b, conflict_warn) = {
             let st = self.ctrl.state.lock().unwrap();
             (
                 st.config.winlink_enabled,
@@ -2803,12 +2803,19 @@ impl OhfGuiApp {
                 st.config.kiss_port,
                 st.winlink_connected,
                 st.winlink_buffer_bytes,
+                st.config.tnc_port_conflict_warning(),
             )
         };
 
         egui::ScrollArea::vertical().id_salt("tnc_scroll").show(ui, |ui| {
-            ui.heading("TNC Bridges — Winlink / Pat / BPQ32 (:8300/:8301) & KISS (:8100)");
+            ui.heading(format!(
+                "TNC Bridges — Winlink / Pat / BPQ32 (:{ctrl_p}/:{data_p}) & KISS (:{kiss_p})"
+            ));
             ui.add_space(6.0);
+            if let Some(warn) = conflict_warn {
+                ui.colored_label(Color32::from_rgb(245, 195, 70), format!("Warning: {warn}"));
+                ui.add_space(4.0);
+            }
 
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new("1. VARA-HF Compatible TCP TNC (Pat, Winlink Express, BPQ32, VarAC, RadioMail)").strong());
@@ -2825,9 +2832,26 @@ impl OhfGuiApp {
                 }
 
                 ui.add_space(4.0);
+                let mut w_ctrl = ctrl_p;
+                let mut w_data = data_p;
+                let mut w_ctrl_changed = false;
+                let mut w_data_changed = false;
                 ui.horizontal(|ui| {
-                    ui.strong("Control / Data Ports:");
-                    ui.monospace(format!("127.0.0.1:{ctrl_p} / :{data_p}"));
+                    ui.strong("Control Port (127.0.0.1):");
+                    w_ctrl_changed = ui
+                        .add(egui::DragValue::new(&mut w_ctrl).range(1024..=65534))
+                        .on_hover_text(
+                            "TCP Control port for VARA-HF clients (e.g., 8300, 8310, 8320 for multi-TRX gateways). \
+                             Data port follows Control+1 automatically unless customized. Applies on daemon restart.",
+                        )
+                        .changed();
+                    ui.strong("Data Port:");
+                    w_data_changed = ui
+                        .add(egui::DragValue::new(&mut w_data).range(1024..=65535))
+                        .on_hover_text(
+                            "TCP Data port (VARA-HF convention is Control+1). Applies on daemon restart.",
+                        )
+                        .changed();
                     ui.separator();
                     ui.strong("Client:");
                     ui.label(if connected { "Connected" } else { "Listening (idle)" });
@@ -2835,10 +2859,36 @@ impl OhfGuiApp {
                     ui.strong("In-Flight Buffer:");
                     ui.monospace(format!("{buf_b} bytes"));
                 });
+                if w_ctrl_changed || w_data_changed {
+                    let mut saved = false;
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        let res = if w_ctrl_changed {
+                            st.config.set_winlink_ctrl_port(w_ctrl)
+                        } else {
+                            st.config.set_winlink_data_port(w_data)
+                        };
+                        match res {
+                            Ok(()) => {
+                                saved = true;
+                                let msg = format!(
+                                    "Winlink TCP ports set to :{}/:{} (restart modem to apply).",
+                                    st.config.winlink_ctrl_port, st.config.winlink_data_port
+                                );
+                                st.set_last_notice(msg);
+                            }
+                            Err(e) => st.set_last_notice(e),
+                        }
+                    }
+                    if saved {
+                        self.ctrl.save_config();
+                    }
+                }
                 ui.label(
                     RichText::new(
                         "Supports MYCALL, LISTEN (ON/OFF/CQ), CONNECT, DISCONNECT, ABORT, BW500/2300/2750, \
                          PING/PONG, PENDING/CANCELPENDING, IAMALIVE, SN, BITRATE, BUFFER, BUSY, and PTT ON/OFF. \
+                         For multi-TRX gateways, launch each transceiver with `--profile <name>` and assign distinct Control/Data ports. \
                          If your client app controls CAT/PTT directly, pick 'VOX / SignaLink / External App (TCP 8300 PTT)' in Setup.",
                     )
                     .size(11.0)
@@ -2879,15 +2929,15 @@ impl OhfGuiApp {
                     {
                         let mut st = self.ctrl.state.lock().unwrap();
                         st.config.kiss_enabled = k_en;
-                        st.config.kiss_port = k_port;
+                        let _ = st.config.set_kiss_port(k_port);
                     }
                     self.ctrl.save_config();
                 }
                 ui.label(
-                    RichText::new(
+                    RichText::new(format!(
                         "Maps KISS data frames 1:1 onto open-hf-2800 FEC-only datagrams (Stream #12) with automatic § 97.119 ID and LBT. \
-                         Best for APRS / UI / short packet traffic; use TCP :8300/:8301 above for connected Winlink/BBS/bulk sessions to avoid double-ARQ.",
-                    )
+                         Best for APRS / UI / short packet traffic; use TCP :{ctrl_p}/:{data_p} above for connected Winlink/BBS/bulk sessions to avoid double-ARQ."
+                    ))
                     .size(11.0)
                     .color(Color32::from_rgb(160, 185, 210)),
                 );

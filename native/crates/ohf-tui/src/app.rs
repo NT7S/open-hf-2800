@@ -127,7 +127,10 @@ pub enum SetupField {
     MlTelemetryIncludeAudio,
     MlTelemetryUrl,
     WinlinkEnabled,
+    WinlinkCtrlPort,
+    WinlinkDataPort,
     KissEnabled,
+    KissPort,
     RxDir,
 }
 
@@ -172,7 +175,10 @@ impl SetupField {
         Self::MlTelemetryIncludeAudio,
         Self::MlTelemetryUrl,
         Self::WinlinkEnabled,
+        Self::WinlinkCtrlPort,
+        Self::WinlinkDataPort,
         Self::KissEnabled,
+        Self::KissPort,
         Self::RxDir,
     ];
 
@@ -219,7 +225,10 @@ impl SetupField {
             }
             Self::MlTelemetryUrl => "ML Training Telemetry Endpoint URL",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
+            Self::WinlinkCtrlPort => "Winlink Control Port (1024..65534, Data=Ctrl+1)",
+            Self::WinlinkDataPort => "Winlink Data Port (1024..65535)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
+            Self::KissPort => "KISS-over-TCP Port (1024..65535)",
             Self::RxDir => "Received Files Inbox Dir",
         }
     }
@@ -350,7 +359,10 @@ impl SetupField {
                 cfg.winlink_ctrl_port,
                 cfg.winlink_data_port
             ),
+            Self::WinlinkCtrlPort => cfg.winlink_ctrl_port.to_string(),
+            Self::WinlinkDataPort => cfg.winlink_data_port.to_string(),
             Self::KissEnabled => format!("{} (:{})", yes_no(cfg.kiss_enabled), cfg.kiss_port),
+            Self::KissPort => cfg.kiss_port.to_string(),
             Self::RxDir => cfg.rx_dir.clone(),
         }
     }
@@ -1584,6 +1596,30 @@ impl TuiApp {
                         );
                     }
                 }
+                SetupField::WinlinkCtrlPort => match trimmed.parse::<u16>() {
+                    Ok(p) => {
+                        if let Err(e) = st.config.set_winlink_ctrl_port(p) {
+                            err = Some(e);
+                        }
+                    }
+                    Err(_) => err = Some("Winlink Control port must be 1024..=65534".into()),
+                },
+                SetupField::WinlinkDataPort => match trimmed.parse::<u16>() {
+                    Ok(p) => {
+                        if let Err(e) = st.config.set_winlink_data_port(p) {
+                            err = Some(e);
+                        }
+                    }
+                    Err(_) => err = Some("Winlink Data port must be 1024..=65535".into()),
+                },
+                SetupField::KissPort => match trimmed.parse::<u16>() {
+                    Ok(p) => {
+                        if let Err(e) = st.config.set_kiss_port(p) {
+                            err = Some(e);
+                        }
+                    }
+                    Err(_) => err = Some("KISS port must be 1024..=65535".into()),
+                },
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
             }
@@ -2168,6 +2204,27 @@ mod tests {
             vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()],
             "invalid talkgroup edit must preserve prior config"
         );
+
+        // Winlink Control / Data & KISS port edits (issue #105).
+        app.apply_setup_text_edit(SetupField::WinlinkCtrlPort, "8310");
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert_eq!(st.config.winlink_ctrl_port, 8310);
+            assert_eq!(
+                st.config.winlink_data_port, 8311,
+                "Data port must auto-follow Control+1 when tracking adjacent"
+            );
+        }
+        app.apply_setup_text_edit(SetupField::WinlinkDataPort, "8315");
+        assert_eq!(ctrl.state.lock().unwrap().config.winlink_data_port, 8315);
+        app.apply_setup_text_edit(SetupField::WinlinkDataPort, "8310");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.winlink_data_port,
+            8315,
+            "Data == Control collision must be rejected"
+        );
+        app.apply_setup_text_edit(SetupField::KissPort, "8110");
+        assert_eq!(ctrl.state.lock().unwrap().config.kiss_port, 8110);
 
         // Coordinated QSY auto_bands whitelist & toggle
         app.activate_setup_field(SetupField::QsyAutoSameBand);

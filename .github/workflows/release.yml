@@ -447,7 +447,9 @@ jobs:
 
   build-linux-arm64:
     name: Build & Smoke-Test Linux ARM64 (Raspberry Pi 4/5)
-    runs-on: ubuntu-24.04-arm
+    # Build on Ubuntu 22.04 LTS ARM64 (glibc 2.35) so the .deb, .tar.gz, and SDK run cleanly
+    # on Raspberry Pi OS / Debian 12 Bookworm (glibc 2.36) as well as newer distros (#106).
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -523,6 +525,25 @@ jobs:
             --out-dir dist/linux/release \
             --append-checksums dist/linux/release/SHA256SUMS-linux-arm64.txt \
             --smoke-test
+
+      - name: Verify ARM64 glibc <= 2.35 floor (Debian 12 / Raspberry Pi OS Bookworm compatible)
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import pathlib, re, subprocess
+          bins = [
+              pathlib.Path('dist/linux/stage-arm64/ohf-gui'),
+              pathlib.Path('dist/linux/stage-arm64/ohf-tui'),
+              pathlib.Path('dist/linux/stage-arm64/ohf-modemd'),
+              pathlib.Path('native/target/release/libohf.so'),
+          ]
+          for p in bins:
+              out = subprocess.check_output(['objdump', '-T', str(p)], text=True)
+              vers = {tuple(map(int, m)) for m in re.findall(r'GLIBC_(\d+)\.(\d+)', out)}
+              max_v = max(vers) if vers else (0, 0)
+              print(f'{p.name}: max GLIBC = {max_v[0]}.{max_v[1]}')
+              assert max_v <= (2, 35), f'{p.name} requires GLIBC_{max_v[0]}.{max_v[1]} > 2.35'
+          "
 
       - name: Install built ARM64 .deb and verify /usr/bin/ohf-modemd
         run: |
@@ -700,7 +721,7 @@ jobs:
           | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-tui.exe\`, \`ohf-modemd.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
           | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`ohf-gui\`, \`ohf-tui\`, \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
           | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, and \`ohf-modemd\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
-          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
+          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35 — Raspberry Pi OS Bookworm / Debian 12+). Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
           | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\` and \`ohf-modemd\`. |
           | **C ABI SDK (\`libohf\` + \`ohf.h\`)** | \`open-hf-2800-${VER}-windows-x64-sdk.zip\`<br>\`open-hf-2800-${VER}-linux-x86_64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-linux-arm64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-macos-arm64-sdk.tar.gz\` | Shared & static \`libohf\`, \`include/ohf.h\`, \`ohf.pc\`, and C99 example for third-party embedding (PHY + Detector/BUSY + full L2 ARQ engine). |
 
