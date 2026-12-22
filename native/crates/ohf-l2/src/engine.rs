@@ -868,6 +868,10 @@ struct EngineState {
     beacon_seq: u16,
     in_flight: Option<InFlightFrame>,
     retry_subframes: Vec<SubframeState>,
+    /// Bounded ring of recently re-chunked/replaced in-flight `(seq, gear, subframes)` so a late
+    /// `ok=true` SACK for the just-abandoned sequence still advances the sender instead of
+    /// livelocking on offset 0 under tight `ack_timeout` / slow decode.
+    recent_rechunked_seqs: VecDeque<(u16, GearId, Vec<SubframeState>)>,
     busy_reply_sent: HashMap<String, MonoTime>,
     last_disconnected_session: Option<(String, u16, MonoTime)>,
     stale_disc_reply_mono: Option<MonoTime>,
@@ -1147,6 +1151,7 @@ impl EngineState {
         let old_peer = self.peer_addr.as_ref().map(CallsignAddress::format_call);
         self.in_flight = None;
         self.retry_subframes.clear();
+        self.recent_rechunked_seqs.clear();
         self.rx_delivered_seqs.clear();
         self.consecutive_link_timeouts = 0;
         self.busy_tx_wait_since = None;
@@ -1831,6 +1836,10 @@ impl EngineState {
     fn purge_stream_tx_locked(&mut self, stream_id: u8) -> bool {
         let before_retries = self.retry_subframes.len();
         self.retry_subframes.retain(|sf| sf.stream_id != stream_id);
+        for (_, _, subs) in &mut self.recent_rechunked_seqs {
+            subs.retain(|sf| sf.stream_id != stream_id);
+        }
+        self.recent_rechunked_seqs.retain(|(_, _, subs)| !subs.is_empty());
         let mut removed = self.retry_subframes.len() != before_retries;
         let hit = self.in_flight.as_ref().is_some_and(|inf| match inf.frame.ftype {
             FrameType::Data => inf.frame.stream_id == stream_id,
@@ -1871,6 +1880,11 @@ impl EngineState {
         if subs.is_empty() {
             return false;
         }
+        if self.recent_rechunked_seqs.len() >= 4 {
+            self.recent_rechunked_seqs.pop_front();
+        }
+        self.recent_rechunked_seqs
+            .push_back((inf.seq, inf.gear_id, subs.clone()));
         subs.append(&mut self.retry_subframes);
         self.retry_subframes = subs;
         self.in_flight = None;
@@ -1880,6 +1894,99 @@ impl EngineState {
         } else {
             false
         }
+    }
+
+    fn subtract_acked_ranges(
+        subs: Vec<SubframeState>,
+        ranges: &[(u8, u8, u64, u64)],
+    ) -> (Vec<SubframeState>, bool) {
+        let mut out = Vec::with_capacity(subs.len());
+        let mut changed = false;
+        for mut sf in subs {
+            let mut drop_sf = false;
+            for &(sid, ep, a_s, a_e) in ranges {
+                if sf.stream_id != sid || sf.epoch != ep {
+                    continue;
+                }
+                let s = sf.stream_offset;
+                let e = s + sf.raw_data.len() as u64;
+                if a_s <= s && a_e >= e {
+                    drop_sf = true;
+                    changed = true;
+                    break;
+                } else if a_s <= s && a_e > s && a_e < e {
+                    let cut = (a_e - s) as usize;
+                    sf.raw_data.drain(..cut);
+                    sf.stream_offset = a_e;
+                    changed = true;
+                } else if a_s > s && a_s < e && a_e >= e {
+                    let keep = (a_s - s) as usize;
+                    sf.raw_data.truncate(keep);
+                    sf.was_fin = false;
+                    changed = true;
+                }
+            }
+            if !drop_sf {
+                out.push(sf);
+            }
+        }
+        (out, changed)
+    }
+
+    /// Apply a late `ok=true` SACK matching a recently re-chunked/abandoned `seq`: advances
+    /// `tx_acked_offset`, strips already-ACKed byte ranges from `in_flight` and `retry_subframes`,
+    /// and returns `(old_gear, old_seq)` if matched.
+    fn apply_late_rechunk_sack_locked(&mut self, ack_seq: u16) -> Option<GearId> {
+        let pos = self
+            .recent_rechunked_seqs
+            .iter()
+            .position(|(s, _, _)| *s == ack_seq)?;
+        let (_, old_gear, old_subs) = self.recent_rechunked_seqs.remove(pos)?;
+        let mut ranges: Vec<(u8, u8, u64, u64)> = Vec::new();
+        for sf in &old_subs {
+            if let Some(s) = self.streams.get_mut(&sf.stream_id) {
+                if s.tx_epoch == sf.epoch {
+                    let start = sf.stream_offset;
+                    let end = start + sf.raw_data.len() as u64;
+                    s.tx_acked_offset = s.tx_acked_offset.max(end);
+                    ranges.push((sf.stream_id, sf.epoch, start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return Some(old_gear);
+        }
+        let retries = std::mem::take(&mut self.retry_subframes);
+        let (new_retries, _) = Self::subtract_acked_ranges(retries, &ranges);
+        self.retry_subframes = new_retries;
+        if let Some(inf) = self.in_flight.clone() {
+            let inf_subs = if !inf.subframes.is_empty() {
+                inf.subframes
+            } else if !inf.raw_data.is_empty() && inf.frame.ftype == FrameType::Data {
+                vec![SubframeState {
+                    stream_id: inf.frame.stream_id,
+                    stream_offset: inf.frame.stream_offset as u64,
+                    raw_data: inf.raw_data,
+                    was_fin: inf.was_fin,
+                    urgent: inf.frame.is_urgent(),
+                    epoch: inf.frame.tx_epoch(),
+                }]
+            } else {
+                Vec::new()
+            };
+            if !inf_subs.is_empty() {
+                let (mut rem_subs, changed) = Self::subtract_acked_ranges(inf_subs, &ranges);
+                if changed {
+                    self.in_flight = None;
+                    if !rem_subs.is_empty() {
+                        rem_subs.append(&mut self.retry_subframes);
+                        self.retry_subframes = rem_subs;
+                    }
+                }
+            }
+        }
+        self.consecutive_link_timeouts = 0;
+        Some(old_gear)
     }
 
     fn probe_silent_peer_locked(&mut self, now: MonoTime) -> (bool, Option<String>) {
@@ -2505,6 +2612,7 @@ impl OpenHFLinkEngine {
             beacon_seq: 0,
             in_flight: None,
             retry_subframes: Vec::new(),
+            recent_rechunked_seqs: VecDeque::new(),
             busy_reply_sent: HashMap::new(),
             last_disconnected_session: None,
             stale_disc_reply_mono: None,
@@ -6600,7 +6708,7 @@ impl EngineCore {
         let heard_max_subs = rx_res
             .header
             .as_ref()
-            .map(|h| crate::acm::gear_profile(h.gear_id).max_subframes)
+            .map(|h| crate::acm::gear_profile_for_mode(h.gear_id, use_narrow).max_subframes)
             .unwrap_or(1);
         let allow_ml_upshift = ok
             && (heard_max_subs <= 1
@@ -11246,7 +11354,47 @@ impl EngineCore {
                 }
             } else if ack_seq >= 0 {
                 let seq_u16 = ack_seq as u16;
-                if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
+                if ok
+                    && st.link_state == LinkState::Connected
+                    && st.peer_addr.as_ref() == Some(&frame.src)
+                    && sess_ok
+                    && st.recent_rechunked_seqs.iter().any(|(s, _, _)| *s == seq_u16)
+                {
+                    if let Some(old_gear) = st.apply_late_rechunk_sack_locked(seq_u16) {
+                        let (acm_snr, acm_evm) = if !st.narrow_only && old_gear.is_narrow() {
+                            (
+                                peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
+                                peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                            )
+                        } else {
+                            (peer_snr, peer_evm)
+                        };
+                        if acm_snr.is_some() {
+                            st.outbound_report_at = Some(self.clock.now());
+                        }
+                        tx_check_gear = Some(old_gear);
+                        let prev_gear = st.acm.current_gear().gear_id;
+                        let next_gear =
+                            st.acm.update_from_feedback(acm_snr, acm_evm, rec_gear, true, 1);
+                        let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                        log_acm_step_locked(
+                            self.logger.as_deref(),
+                            &st.acm,
+                            "sack_late_rechunk",
+                            prev_gear,
+                            next_gear,
+                            rec_gear,
+                            Some(old_gear),
+                            peer_cs.as_deref(),
+                            true,
+                            1,
+                            acm_snr,
+                            acm_evm,
+                            Some(seq_u16),
+                            self.backend.cached_dial_freq_hz(),
+                        );
+                    }
+                } else if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
                     if ok {
                         tx_check_gear = Some(dgram_gear);
                     }
@@ -13320,6 +13468,69 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         eng.core.state.lock().unwrap().outbound_report_at = Some(clock.now());
         assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+    }
+
+    #[test]
+    fn late_ok_sack_for_rechunked_seq_advances_sender_and_prevents_livelock() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let old_seq = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x414;
+            // Verify wide fallback ladder keeps nimble G0=48x1, N1=96x1 while narrow uses 96x1, 128x3.
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, false).max_chunk_bytes, 48);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_chunk_bytes, 96);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_subframes, 1);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, true).max_chunk_bytes, 96);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_chunk_bytes, 128);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_subframes, 3);
+
+            st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G4, true, false, 0.35);
+            let data: Vec<u8> = (0..1500).map(|i| (i & 0xFF) as u8).collect();
+            st.open_stream_locked(StreamId::File as u8, "file", false, false, 0)
+                .tx_buf
+                .extend_from_slice(&data);
+            // Pick a 4x256 = 1024 B G2 DATA_BURST (offset 0..1024), leaving 1024..1500 in tx_buf.
+            let (f, g, subs) = st.pick_next_data_frame_locked().unwrap();
+            let seq = f.seq;
+            assert_eq!(g, GearId::G2);
+            st.set_in_flight_locked(f, g, 0, Vec::new(), false, Some(subs));
+            // Simulate timeout & downshift rechunk to G0 (48 B), allocating a new seq while
+            // 48..1024 moves to retry_subframes.
+            st.acm.set_gear(GearId::G0);
+            assert!(st.rechunk_in_flight_for_current_gear_locked());
+            assert_ne!(st.in_flight.as_ref().unwrap().seq, seq);
+            assert_eq!(st.in_flight.as_ref().unwrap().subframes[0].raw_data.len(), 48);
+            seq
+        };
+
+        // Late ok=true SACK arrives for the just-abandoned G2 sequence `old_seq`.
+        let mut sack = L2Frame::new(FrameType::Sack, peer, CallsignAddress::parse("W1AAA").unwrap());
+        sack.seq = 99;
+        sack.session_id = 0x414;
+        sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((old_seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("snr", CborValue::Float(10.0)),
+            cbor_kv("evm", CborValue::Float(-12.0)),
+            cbor_kv("rec_gear", CborValue::Text("G2".to_owned())),
+        ];
+        eng.core.handle_sack(&sack);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "late OK SACK must clear superseded rechunked in_flight");
+            assert!(st.retry_subframes.is_empty(), "all 0..1024 retry bytes were covered by late SACK");
+            assert_eq!(st.streams.get(&(StreamId::File as u8)).unwrap().tx_acked_offset, 1024);
+            assert_eq!(st.streams.get(&(StreamId::File as u8)).unwrap().tx_buf.len(), 476);
+        }
+        // Duplicate of the same late SACK is a safe no-op.
+        eng.core.handle_sack(&sack);
+        assert_eq!(
+            eng.core.state.lock().unwrap().streams.get(&(StreamId::File as u8)).unwrap().tx_acked_offset,
+            1024
+        );
     }
 
     /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second

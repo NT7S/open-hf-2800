@@ -281,7 +281,51 @@ def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     # Fresh outbound report re-enables N3 SACK
     eng._outbound_report_mono = time.monotonic() + 1.0
     assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N3"
-    print("[PASS] OHF500 Phase A: fast narrow ACM startup/upshift and adaptive N2/N3 SACK step-down")
+
+    # 3. Wide fallback keeps nimble G0=48x1 / N1=96x1 while narrow uses 96x1 / 128x3, and a late
+    #    ok=True SACK for a just-rechunked sequence clears superseded bytes instead of livelocking.
+    assert GEAR_LADDER[GEAR_INDEX["G0"]].max_chunk_bytes == 48
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_chunk_bytes == 96
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_subframes == 1
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["G0"]].max_chunk_bytes == 96
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_chunk_bytes == 128
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_subframes == 3
+
+    hub_r = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5002)
+    eng_w = OpenHFLinkEngine("W1AAA", hub_r.register("W1AAA"), initial_gear="G2", max_gear="G4", ack_timeout_sec=1.0)
+    peer_w = CallsignAddress.parse("W2BBB")
+    eng_w.state = "CONNECTED"
+    eng_w.peer_addr = peer_w
+    eng_w.session_id = 0x414
+    eng_w.open_stream(2, name="file", urgent=False, compressible=False)
+    eng_w.send_stream_data(2, bytes(i & 0xFF for i in range(1500)), compressible=False)
+    nxt = eng_w._pick_next_data_frame()
+    assert nxt is not None
+    frm, g_id, subs = nxt
+    old_seq = frm.seq
+    eng_w._set_in_flight(frm, gear_id=g_id, subframes=subs)
+    eng_w.acm.current_idx = eng_w.acm.index_map["G0"]
+    assert eng_w._rechunk_in_flight_for_current_gear(eng_w._in_flight) is not None
+    assert eng_w._in_flight is not None and eng_w._in_flight.seq != old_seq
+    assert len(eng_w._in_flight.subframes[0].raw_data) == 48
+    late_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=peer_w,
+        dst=CallsignAddress.parse("W1AAA"),
+        seq=99,
+        session_id=0x414,
+        meta={"ack_seq": old_seq, "ok": True, "snr": 10.0, "evm": -12.0, "rec_gear": "G2"},
+    )
+    phy_w = HARQPhyModem()
+    bb_sack = phy_w.encode_harq_burst(pack_l2_frame(late_sack), "G1", "W2BBB", 99, 0).baseband_iq
+    eng_w._handle_rx_packet(
+        RxBurstPacket(samples=bb_sack, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide")
+    )
+    assert eng_w._in_flight is None, "late OK SACK must clear superseded rechunked in_flight"
+    assert not eng_w._retry_subframes, "covered 0..1024 retry bytes must be removed"
+    assert eng_w._streams[2].tx_acked_offset == 1024
+    assert len(eng_w._streams[2].tx_buf) == 476
+    print("[PASS] OHF500 Phase A: fast narrow ACM, adaptive N2/N3 SACK, wide G0/N1 isolation & late-SACK recovery")
 
 
 if __name__ == "__main__":

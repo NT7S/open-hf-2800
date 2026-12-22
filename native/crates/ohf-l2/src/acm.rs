@@ -19,9 +19,11 @@ pub struct GearProfile {
 }
 
 pub const GEAR_LADDER: [GearProfile; 9] = [
-    GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 96,   max_subframes: 1 },
+    GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
     // N1 bridge: NARROW_GEAR_LADDER's N1 thresholds (+5.0 / +6.5 dB in 400 Hz) less NARROW_SNR_OFFSET_DB.
-    GearProfile { gear_id: GearId::N1, narrow_mode: true,  net_bps: 240,   min_snr_db: -2.8,  upshift_snr_db: -1.3,  max_chunk_bytes: 128,  max_subframes: 3 },
+    // Wide sessions keep short survival bridge bursts (48 B G0 / 96 B N1) so fades recover fast;
+    // dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
+    GearProfile { gear_id: GearId::N1, narrow_mode: true,  net_bps: 240,   min_snr_db: -2.8,  upshift_snr_db: -1.3,  max_chunk_bytes: 96,   max_subframes: 1 },
     GearProfile { gear_id: GearId::G1, narrow_mode: false, net_bps: 600,   min_snr_db: -2.0,  upshift_snr_db: 0.0,   max_chunk_bytes: 128,  max_subframes: 2 },
     GearProfile { gear_id: GearId::G2, narrow_mode: false, net_bps: 1800,  min_snr_db: 4.5,   upshift_snr_db: 6.5,   max_chunk_bytes: 256,  max_subframes: 4 },
     GearProfile { gear_id: GearId::G3, narrow_mode: false, net_bps: 3600,  min_snr_db: 10.0,  upshift_snr_db: 12.0,  max_chunk_bytes: 448,  max_subframes: 4 },
@@ -38,9 +40,9 @@ pub const NARROW_GEAR_LADDER: [GearProfile; 4] = [
     GearProfile { gear_id: GearId::N3, narrow_mode: true, net_bps: 720, min_snr_db: 14.0, upshift_snr_db: 15.5,  max_chunk_bytes: 224, max_subframes: 6 },
 ];
 
-pub fn gear_profile(gear: GearId) -> GearProfile {
+pub fn gear_profile_for_mode(gear: GearId, narrow_session: bool) -> GearProfile {
     match gear {
-        GearId::G0 => NARROW_GEAR_LADDER[0],
+        GearId::G0 => if narrow_session { NARROW_GEAR_LADDER[0] } else { GEAR_LADDER[0] },
         GearId::G1 => GEAR_LADDER[2],
         GearId::G2 => GEAR_LADDER[3],
         GearId::G3 => GEAR_LADDER[4],
@@ -48,10 +50,14 @@ pub fn gear_profile(gear: GearId) -> GearProfile {
         GearId::G5 => GEAR_LADDER[6],
         GearId::G6 => GEAR_LADDER[7],
         GearId::G7 => GEAR_LADDER[8],
-        GearId::N1 => NARROW_GEAR_LADDER[1],
+        GearId::N1 => if narrow_session { NARROW_GEAR_LADDER[1] } else { GEAR_LADDER[1] },
         GearId::N2 => NARROW_GEAR_LADDER[2],
         GearId::N3 => NARROW_GEAR_LADDER[3],
     }
+}
+
+pub fn gear_profile(gear: GearId) -> GearProfile {
+    gear_profile_for_mode(gear, false)
 }
 
 /// Effective SNR combining UW `snr_db` with a fading-aware post-EQ EVM guard.

@@ -25,9 +25,11 @@ class GearProfile:
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
 # Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
+# Wide sessions keep short G0 (48 B) and N1 (96 B) survival bridges so brief fades recover fast;
+# dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
 GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,   80,   -10.0, -99.0,   96, 1),
-    GearProfile("N1", True,  240,    -2.8,  -1.3,  128, 3),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
+    GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
+    GearProfile("N1", True,  240,    -2.8,  -1.3,   96, 1),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
     GearProfile("G1", False, 600,    -2.0,   0.0,  128, 2),
     GearProfile("G2", False, 1800,    4.5,   6.5,  256, 4),
     GearProfile("G3", False, 3600,   10.0,  12.0,  448, 4),
