@@ -644,9 +644,9 @@ class BenchModem:
             h_uws[k] = pinv_lmmse @ y_obs
 
         if n_blocks >= 2:
-            num_c = float(np.abs(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
+            num_c = float(np.real(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
             den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
-            coh = num_c / den_c
+            coh = max(0.0, num_c / den_c)
         else:
             coh = 0.0
 
@@ -733,6 +733,97 @@ class BenchModem:
             H_list[k] = H_mat
         return H_list, y_clean_list
 
+    def estimate_preamble_wide_cir(
+        self,
+        pre_rx_syms: np.ndarray,
+        pay_rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre_uw: int,
+        l_post_uw: int,
+    ) -> tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None:
+        """25-tap (-8..+16) Empirical-Bayes preamble CIR + scalar UW gain/phase tracking (matches Rust)."""
+        pre = get_preamble_symbols(False)
+        if len(pre_rx_syms) < len(pre) or n_data <= 32 or n_blocks == 0:
+            return None
+        n_block = n_data + n_uw
+        if len(pay_rx_syms) < n_uw + n_blocks * n_block:
+            return None
+        l_pre, l_post = 8, 16
+        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        n_taps = len(lags)
+        row_lo = l_post
+        row_hi = len(pre) - l_pre
+        if row_hi <= row_lo + n_taps:
+            return None
+        rows = np.arange(row_lo, row_hi)
+        A = np.column_stack([pre[rows - lag] for lag in lags])
+        y_pre = pre_rx_syms[rows]
+        Ah = A.conj().T
+        gram0 = Ah @ A
+        gram_ls = gram0 + 1e-4 * np.eye(n_taps, dtype=np.complex128)
+        hp_ls = np.linalg.solve(gram_ls, Ah @ y_pre)
+        pred_pre = A @ hp_ls
+        dof = max(len(rows) - n_taps, 1)
+        res2 = float(np.sum(np.abs(y_pre - pred_pre) ** 2))
+        sig_p = float(np.sum(np.abs(hp_ls) ** 2))
+        nv_pre = max(res2 / float(dof), sig_p * 1e-6, 1e-18)
+
+        gram_inv_diag = np.maximum(np.real(np.diag(np.linalg.inv(gram_ls))), 0.0)
+        tap_floor = max(sig_p * 1e-4, 1e-18)
+        priors = np.maximum(np.abs(hp_ls) ** 2 - nv_pre * gram_inv_diag, tap_floor)
+        regs = np.clip(nv_pre / priors, 1e-4, 50.0)
+        hp = np.linalg.solve(gram0 + np.diag(regs.astype(np.complex128)), Ah @ y_pre)
+
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        uw_hat = np.zeros(n_uw, dtype=np.complex128)
+        for idx_u in range(n_uw):
+            s = 0j
+            for lag, hv in zip(lags, hp):
+                j = idx_u - int(lag)
+                if 0 <= j < n_uw:
+                    s += hv * uw[j]
+            uw_hat[idx_u] = s
+        i0 = min(14, n_uw)
+        i1 = min(29, n_uw)
+        if i1 <= i0 + 4:
+            return None
+        u_ref = uw_hat[i0:i1]
+        denom = max(float(np.vdot(u_ref, u_ref).real), 1e-18)
+
+        g_k = np.empty(n_blocks + 1, dtype=np.complex128)
+        uw_res2 = np.empty(n_blocks + 1, dtype=np.float64)
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_u = pay_rx_syms[off + i0 : off + i1]
+            gk = complex(np.vdot(u_ref, y_u)) / denom
+            g_k[k] = gk
+            uw_res2[k] = float(np.mean(np.abs(y_u - gk * u_ref) ** 2))
+        if n_blocks >= 2:
+            num_c = float(np.real(np.sum(np.conj(g_k[:-1]) * g_k[1:])))
+            den_c = max(float(np.sum(np.abs(g_k[:-1]) * np.abs(g_k[1:]))), 1e-12)
+            if max(0.0, num_c / den_c) < 0.95:
+                return None
+
+        nv_uw = max(float(np.median(uw_res2)), nv_pre * 0.25, 1e-18)
+        h_circ = np.zeros(n_block, dtype=np.complex128)
+        for lag, hv in zip(lags, hp):
+            h_circ[int(lag) % n_block] = hv
+        h_one = np.fft.fft(h_circ)
+        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
+        for k in range(n_blocks):
+            lo = max(0, k - 4)
+            hi = min(n_blocks + 1, k + 6)
+            H_blocks[k] = h_one * complex(np.mean(g_k[lo:hi]))
+
+        mean_g2 = float(np.mean(np.abs(g_k) ** 2))
+        est_sig = max(float(np.sum(np.abs(hp) ** 2)) * mean_g2, 1e-18)
+        est_snr_db = 10.0 * math.log10(est_sig / nv_uw)
+        n_uw_taps = l_pre_uw + l_post_uw + 1
+        h_uws_dummy = np.zeros((n_blocks + 1, n_uw_taps), dtype=np.complex128)
+        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.99, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
+
     def equalize_blocks_to_llrs(
         self,
         rx_syms: np.ndarray,
@@ -743,13 +834,17 @@ class BenchModem:
         l_post: int,
         const_name: str,
         llr_clip: float = 20.0,
+        cir: tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
         """1-pass adaptive equalizer (TV-MMSE on narrow/fading channels, FFT-FDE on static wide) -> bit LLRs."""
         n_block = n_data + n_uw
         const = get_constellation(const_name)
-        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
-            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
-        )
+        if cir is not None:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+        else:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+                rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+            )
         use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
@@ -800,6 +895,7 @@ class BenchModem:
         interleaver_tag: int,
         turbo_passes: int = 3,
         llr_clip: float = 20.0,
+        cir: tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
         """Blind UW-based LMMSE CIR estimation + Iterative Turbo TV-MMSE/FDE + QC-LDPC decode (#10).
 
@@ -810,9 +906,12 @@ class BenchModem:
         const = get_constellation(const_name)
         ldpc = get_ldpc_code(code_rate)
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
-        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
-            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
-        )
+        if cir is not None:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+        else:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+                rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+            )
 
         total_coded_bits = n_cw * ldpc.n_bits
         perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)

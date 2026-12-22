@@ -12,7 +12,8 @@ use thiserror::Error;
 use crate::blanker::{apply_qrn_blanker, BlankerConfig};
 use crate::constellations::{get_constellation, map_bits};
 use crate::equalizer::{
-    doppler_hz_from_coherence, equalize_and_decode_blocks, equalize_blocks_to_llrs,
+    doppler_hz_from_coherence, equalize_and_decode_blocks, equalize_and_decode_blocks_with_cir,
+    equalize_blocks_to_llrs, equalize_blocks_to_llrs_with_cir, estimate_preamble_wide_cir,
     estimate_uw_cirs, measure_uw_channel_metrics, summarize_h_profile_db, H_PROFILE_BINS,
 };
 use crate::filters::{
@@ -853,6 +854,30 @@ impl HarqPhyModem {
             preps.push(prep_stream(&all_rx_syms_raw));
         }
         let pay_start = geom.hdr_blocks * n_block;
+        let pre_rx_syms_opt: Option<Vec<Complex64>> = if !narrow && trk_full.uw_coherence >= 0.96 {
+            let pre_len = lfsr_preamble_symbols(false).len();
+            let pre_span = (pre_len * geom.sps) as f64;
+            if start_final >= pre_span {
+                Some(sample_symbols_fractional(
+                    &mf_final,
+                    start_final - pre_span,
+                    pre_len,
+                    geom.sps,
+                ))
+            } else if pay_origin >= pre_span {
+                let mf_pre = fast_matched_filter_bb(&bb_final, geom.sps, geom.alpha, RRC_SPAN_SYM);
+                Some(sample_symbols_fractional(
+                    &mf_pre,
+                    pay_origin - pre_span,
+                    pre_len,
+                    geom.sps,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // 4. Payload equalization + Type-II IR-HARQ soft-LLR combining
         let harq_codec = get_ir_harq_codec(spec.code_rate);
@@ -886,9 +911,59 @@ impl HarqPhyModem {
                     self.ldpc_max_iter,
                     blk_cfg.llr_clip,
                 );
+                let mut fast = fast;
                 let raw_bytes = bits_to_bytes(&fast.info_bits);
-                let (payload, pay_ok) =
+                let (mut payload, mut pay_ok) =
                     unpack_payload_with_crc32(&raw_bytes, hdr.payload_len as usize);
+                if let Some(ref pre_syms) = pre_rx_syms_opt {
+                    let degraded_evm = (fast.evm_db + fast.est_snr_db) > 2.5;
+                    if !pay_ok || degraded_evm {
+                        if let Some(cir_pre) = estimate_preamble_wide_cir(
+                            pre_syms,
+                            &prep.all_rx_syms[pay_start..],
+                            n_pay_blocks,
+                            geom.n_data,
+                            geom.n_uw,
+                            geom.l_pre,
+                            geom.l_post,
+                        ) {
+                            let alt = equalize_and_decode_blocks_with_cir(
+                                &prep.all_rx_syms[pay_start..],
+                                n_pay_blocks,
+                                geom.n_data,
+                                geom.n_uw,
+                                geom.l_pre,
+                                geom.l_post,
+                                spec.modulation,
+                                spec.code_rate,
+                                n_cw,
+                                rv_tag,
+                                turbo_passes,
+                                self.ldpc_max_iter,
+                                blk_cfg.llr_clip,
+                                &cir_pre,
+                            );
+                            let alt_raw = bits_to_bytes(&alt.info_bits);
+                            let (alt_pay, alt_ok) =
+                                unpack_payload_with_crc32(&alt_raw, hdr.payload_len as usize);
+                            let has_both_edges = {
+                                let p = &fast.ch_h_profile_db;
+                                p.len() >= 4 && (-p[0] >= 3.0) && (-p[p.len() - 1] >= 3.0)
+                            };
+                            if (alt_ok && !pay_ok)
+                                || (alt_ok
+                                    && pay_ok
+                                    && has_both_edges
+                                    && trk_full.uw_coherence >= 0.985
+                                    && alt.evm_db < fast.evm_db - 1.5)
+                            {
+                                fast = alt;
+                                payload = alt_pay;
+                                pay_ok = true;
+                            }
+                        }
+                    }
+                }
                 if pay_ok {
                     let eq_cap = fast.eq_data.len().min(512);
                     return HarqRxResult {
@@ -933,7 +1008,7 @@ impl HarqPhyModem {
         let plen = hdr.payload_len as usize;
         let mut chosen: Option<SoftCandidate> = None;
         for (idx, prep) in preps.iter().enumerate() {
-            let eq = equalize_blocks_to_llrs(
+            let eq_uw = equalize_blocks_to_llrs(
                 &prep.all_rx_syms[pay_start..],
                 n_pay_blocks,
                 geom.n_data,
@@ -943,27 +1018,76 @@ impl HarqPhyModem {
                 spec.modulation,
                 blk_cfg.llr_clip,
             );
-            let llrs_cw: Vec<f64> = inv_perm.iter().map(|&i| eq.llrs[i]).collect();
-            let mut entry = base_entry.clone();
-            entry.add_llrs(rv, &llrs_cw);
-            let (info_hat, _) = entry.decode_combined(self.ldpc_max_iter.max(35), blk_cfg.llr_clip);
-            let all_dec_bytes = bits_to_bytes(&info_hat);
-            let (payload, pay_ok) = unpack_payload_with_crc32(&all_dec_bytes, plen);
-            let better = match &chosen {
-                None => true,
-                Some(c) => pay_ok || (!c.pay_ok && eq.evm_db < c.eq.evm_db),
-            };
-            if better {
-                chosen = Some(SoftCandidate {
-                    prep_idx: idx,
-                    eq,
-                    entry,
-                    payload,
-                    pay_ok,
-                    raw_dec_bytes: all_dec_bytes[..plen.min(all_dec_bytes.len())].to_vec(),
-                });
+            let mut eq_candidates = vec![(eq_uw, false)];
+            if let Some(ref pre_syms) = pre_rx_syms_opt {
+                if let Some(cir_pre) = estimate_preamble_wide_cir(
+                    pre_syms,
+                    &prep.all_rx_syms[pay_start..],
+                    n_pay_blocks,
+                    geom.n_data,
+                    geom.n_uw,
+                    geom.l_pre,
+                    geom.l_post,
+                ) {
+                    let eq_pre = equalize_blocks_to_llrs_with_cir(
+                        &prep.all_rx_syms[pay_start..],
+                        n_pay_blocks,
+                        geom.n_data,
+                        geom.n_uw,
+                        geom.l_pre,
+                        geom.l_post,
+                        spec.modulation,
+                        blk_cfg.llr_clip,
+                        &cir_pre,
+                    );
+                    eq_candidates.push((eq_pre, true));
+                }
             }
-            if pay_ok {
+            let uw_both_edges = {
+                let p = &eq_candidates[0].0.ch_h_profile_db;
+                p.len() >= 4 && (-p[0] >= 3.0) && (-p[p.len() - 1] >= 3.0)
+            };
+            let mut decoded_here = false;
+            for (eq, is_pre) in eq_candidates {
+                let llrs_cw: Vec<f64> = inv_perm.iter().map(|&i| eq.llrs[i]).collect();
+                let mut entry = base_entry.clone();
+                entry.add_llrs(rv, &llrs_cw);
+                let (info_hat, _) =
+                    entry.decode_combined(self.ldpc_max_iter.max(35), blk_cfg.llr_clip);
+                let all_dec_bytes = bits_to_bytes(&info_hat);
+                let (payload, pay_ok) = unpack_payload_with_crc32(&all_dec_bytes, plen);
+                let better = match &chosen {
+                    None => true,
+                    Some(c) => {
+                        if pay_ok {
+                            !c.pay_ok
+                        } else if c.pay_ok {
+                            false
+                        } else if is_pre {
+                            uw_both_edges
+                                && trk_full.uw_coherence >= 0.985
+                                && eq.evm_db < c.eq.evm_db - 1.5
+                        } else {
+                            eq.evm_db < c.eq.evm_db
+                        }
+                    }
+                };
+                if better {
+                    chosen = Some(SoftCandidate {
+                        prep_idx: idx,
+                        eq,
+                        entry,
+                        payload,
+                        pay_ok,
+                        raw_dec_bytes: all_dec_bytes[..plen.min(all_dec_bytes.len())].to_vec(),
+                    });
+                }
+                if pay_ok {
+                    decoded_here = true;
+                    break;
+                }
+            }
+            if decoded_here {
                 break;
             }
         }
@@ -1264,5 +1388,155 @@ mod tests {
         modem.clear_peer_entries(" nt7s-7");
         assert!(modem.soft_buf.is_empty());
         assert!(modem.soft_order.is_empty());
+    }
+
+    /// Issue #113 (`10_N3` on-air failure): a mid-burst frequency step (-1.83 Hz at t=1.85 s after
+    /// preamble) leaves a steady ~-35 deg/block phase rotation across the N3 payload. Using complex
+    /// magnitude for UW coherence misclassified that rotation as static (`coh = 0.999`) and averaged
+    /// 6 rotating blocks together, wrecking EVM to -3 dB. Using `Re(sum)` fixes it cleanly.
+    #[test]
+    fn mid_burst_cfo_step_narrow_n3_decodes_cleanly() {
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x1130_0001_CAFE_BABE);
+        let payload = rng.bytes(73);
+        let tx = modem
+            .encode_harq_burst_default(&payload, GearId::N3, "HB9AK-13", 58415, 0)
+            .unwrap();
+        let fs = modem.fs_bb;
+        let pre_len = lfsr_preamble_symbols(true).len();
+        let geom = mode_geom(true);
+        // Step -1.83 Hz at 1.85 s after payload_start (halfway through the 2.4 s narrow header,
+        // matching the exact HB9BRJ 10_N3 on-air recording).
+        let step_idx = pre_len * geom.sps + (1.85 * fs).round() as usize;
+        let mut stepped = tx.baseband_iq.clone();
+        for (i, s) in stepped.iter_mut().enumerate() {
+            if i >= step_idx {
+                let dt = ((i - step_idx) as f64) / fs;
+                let ang = 2.0 * std::f64::consts::PI * (-1.83) * dt;
+                *s *= Complex64::new(ang.cos(), ang.sin());
+            }
+        }
+        let rx = channel(&stepped, Some(22.0), None, &mut rng);
+        let mut dec = HarqPhyModem::default();
+        let res = dec.decode_harq_baseband(
+            &rx,
+            DecodeMode::Narrow,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            res.header_ok && res.payload_ok,
+            "N3 with -1.83 Hz mid-burst CFO step must decode (evm={:.2} dB)",
+            res.evm_db
+        );
+        assert_eq!(res.payload, payload);
+        assert!(
+            res.evm_db < -14.0,
+            "expected clean TV-MMSE EVM < -14 dB, got {:.2} dB",
+            res.evm_db
+        );
+    }
+
+    /// Issue #113 (`06_G4`..`09_G4` on-air failures): a sharp ~2.4 kHz SSB transceiver filter rings
+    /// causally past the 15-tap UW horizon (`l_post = 11`, +4.58 ms), hitting a -9.4 dB EVM wall
+    /// even noiseless under 15-tap UW FDE. The 25-tap preamble-aided CIR fallback (`PRE25+g_k`)
+    /// equalizes the ringing tail cleanly for both RV0 fast-path and HARQ soft-combining.
+    #[test]
+    fn sharp_2400hz_ssb_filter_g4_decodes_via_preamble_cir() {
+        // Measured CIR taps (lags -3..+15 at 2400 Bd) from HB9AK-13's ~2.4 kHz SSB filter.
+        const TAPS: &[(isize, f64, f64)] = &[
+            (-3, 0.00026, -9.6),
+            (-2, 0.00073, -69.9),
+            (-1, 0.00318, -69.3),
+            (0, 0.00673, -81.6),
+            (1, 0.00089, -67.0),
+            (2, 0.00334, 91.1),
+            (3, 0.00284, -85.2),
+            (4, 0.00138, 95.5),
+            (5, 0.00025, -103.2),
+            (6, 0.00039, -125.2),
+            (7, 0.00086, 72.1),
+            (8, 0.00104, -86.1),
+            (9, 0.00077, 93.4),
+            (10, 0.00091, -99.0),
+            (11, 0.00090, 87.1),
+            (12, 0.00061, -84.3),
+            (13, 0.00054, 106.3),
+            (14, 0.00061, -58.3),
+            (15, 0.00078, 113.6),
+        ];
+        let sps = mode_geom(false).sps as isize;
+        let inv_norm = 1.0
+            / TAPS
+                .iter()
+                .map(|t| t.1 * t.1)
+                .sum::<f64>()
+                .sqrt();
+        let apply_filter = |x: &[Complex64]| -> Vec<Complex64> {
+            let mut y = vec![Complex64::new(0.0, 0.0); x.len() + (16 * sps as usize)];
+            for (n, out) in y.iter_mut().enumerate() {
+                let mut acc = Complex64::new(0.0, 0.0);
+                for &(lag, mag, deg) in TAPS {
+                    let src = (n as isize) - lag * sps;
+                    if src >= 0 && (src as usize) < x.len() {
+                        acc += Complex64::from_polar(mag * inv_norm, deg.to_radians())
+                            * x[src as usize];
+                    }
+                }
+                *out = acc;
+            }
+            y
+        };
+
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x1130_0002_DEAD_C0DE);
+        let payload = rng.bytes(1200);
+        let tx = modem
+            .encode_harq_burst_default(&payload, GearId::G4, "HB9AK-13", 58409, 0)
+            .unwrap();
+        let filtered = apply_filter(&tx.baseband_iq);
+
+        // 1. Noiseless: previously failed at -9.4 dB wall; must decode with < -25 dB EVM.
+        let rx_clean = channel(&filtered, None, None, &mut rng);
+        let mut dec = HarqPhyModem::default();
+        let r_clean = dec.decode_harq_baseband(
+            &rx_clean,
+            DecodeMode::Wide,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            r_clean.payload_ok,
+            "noiseless G4 through sharp 2.4 kHz SSB filter must decode (evm={:.2} dB)",
+            r_clean.evm_db
+        );
+        assert_eq!(r_clean.payload, payload);
+        assert!(
+            r_clean.evm_db < -25.0,
+            "expected noiseless PRE25 EVM < -25 dB, got {:.2} dB",
+            r_clean.evm_db
+        );
+
+        // 2. +16 dB SNR: previously failed at -9.4 dB wall; must decode cleanly on RV0.
+        let rx_16 = channel(&filtered, Some(16.0), None, &mut rng);
+        let mut dec2 = HarqPhyModem::default();
+        let r_16 = dec2.decode_harq_baseband(
+            &rx_16,
+            DecodeMode::Wide,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            r_16.payload_ok,
+            "+16 dB G4 through sharp 2.4 kHz SSB filter must decode (evm={:.2} dB)",
+            r_16.evm_db
+        );
+        assert_eq!(r_16.payload, payload);
     }
 }

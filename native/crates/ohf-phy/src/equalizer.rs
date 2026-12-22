@@ -321,7 +321,7 @@ pub fn estimate_uw_cirs(
                 den_c += a.norm() * b.norm();
             }
         }
-        num_c.norm() / den_c.max(1e-12)
+        (num_c.re / den_c.max(1e-12)).max(0.0)
     } else {
         0.0
     };
@@ -501,9 +501,27 @@ pub fn equalize_blocks_to_llrs(
     const_id: ConstellationId,
     llr_clip: f64,
 ) -> EqualizeLlrsResult {
+    let cir = estimate_uw_cirs(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post);
+    equalize_blocks_to_llrs_with_cir(
+        rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, const_id, llr_clip, &cir,
+    )
+}
+
+/// Same as [`equalize_blocks_to_llrs`], using a precomputed [`UwCirEstimate`].
+#[allow(clippy::too_many_arguments)]
+pub fn equalize_blocks_to_llrs_with_cir(
+    rx_syms: &[Complex64],
+    n_blocks: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre: usize,
+    l_post: usize,
+    const_id: ConstellationId,
+    llr_clip: f64,
+    cir: &UwCirEstimate,
+) -> EqualizeLlrsResult {
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
-    let cir = estimate_uw_cirs(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post);
     let use_tv = (n_data <= 32) || (cir.coh <= 0.96 && cir.est_snr_db >= 6.0);
 
     let mut eq_data = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
@@ -511,7 +529,7 @@ pub fn equalize_blocks_to_llrs(
 
     if use_tv {
         let (h_list, y_clean_list, n_y) =
-            build_tv_mmse_blocks(rx_syms, &cir, n_blocks, n_data, n_uw, l_pre, l_post);
+            build_tv_mmse_blocks(rx_syms, cir, n_blocks, n_data, n_uw, l_pre, l_post);
         for k in 0..n_blocks {
             let h = &h_list[k];
             let hh = mat_conj_t(h, n_y, n_data);
@@ -592,11 +610,47 @@ pub fn equalize_and_decode_blocks(
     ldpc_max_iter: usize,
     llr_clip: f64,
 ) -> EqualizeDecodeResult {
+    let cir = estimate_uw_cirs(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post);
+    equalize_and_decode_blocks_with_cir(
+        rx_syms,
+        n_blocks,
+        n_data,
+        n_uw,
+        l_pre,
+        l_post,
+        const_id,
+        code_rate,
+        n_cw,
+        interleaver_tag,
+        turbo_passes,
+        ldpc_max_iter,
+        llr_clip,
+        &cir,
+    )
+}
+
+/// Same as [`equalize_and_decode_blocks`], using a precomputed [`UwCirEstimate`].
+#[allow(clippy::too_many_arguments)]
+pub fn equalize_and_decode_blocks_with_cir(
+    rx_syms: &[Complex64],
+    n_blocks: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre: usize,
+    l_post: usize,
+    const_id: ConstellationId,
+    code_rate: CodeRate,
+    n_cw: usize,
+    interleaver_tag: usize,
+    turbo_passes: usize,
+    ldpc_max_iter: usize,
+    llr_clip: f64,
+    cir: &UwCirEstimate,
+) -> EqualizeDecodeResult {
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
     let ldpc = get_ldpc_code(code_rate);
     let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
-    let cir = estimate_uw_cirs(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post);
 
     let total_coded_bits = n_cw * ldpc.n_bits;
     let (perm, inv_perm) = closed_form_interleaver(total_coded_bits, interleaver_tag);
@@ -612,7 +666,7 @@ pub fn equalize_and_decode_blocks(
 
     if use_tv {
         let (h_list, y_clean_list, n_y) =
-            build_tv_mmse_blocks(rx_syms, &cir, n_blocks, n_data, n_uw, l_pre, l_post);
+            build_tv_mmse_blocks(rx_syms, cir, n_blocks, n_data, n_uw, l_pre, l_post);
         let mut soft_mean_tv = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
         let mut soft_var_tv = vec![1.0f64; n_blocks * n_data];
 
@@ -784,6 +838,171 @@ pub fn equalize_and_decode_blocks(
         evm_db,
         ch_h_profile_db,
     }
+}
+
+/// Estimate a 25-tap (`-8..+16` symbols, `-3.33..+6.67 ms`) wide-mode CIR from the 256-symbol
+/// known preamble combined with smoothed per-UW complex scalar gain/phase tracking (`g_k`).
+///
+/// Rescues sharp ~2.4 kHz SSB transceiver filters and long echoes whose impulse response rings
+/// past the 15-tap UW window (`l_post = 11`, `+4.58 ms`), while tracking preamble-to-payload AGC
+/// settle and slow phase wander on quasi-static channels. Returns `None` if scalar UW coherence
+/// drops below `0.95` (time-varying fading channels stay on the per-UW equalizer).
+pub fn estimate_preamble_wide_cir(
+    pre_rx_syms: &[Complex64],
+    pay_rx_syms: &[Complex64],
+    n_blocks: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre_uw: usize,
+    l_post_uw: usize,
+) -> Option<UwCirEstimate> {
+    let pre = crate::tables::lfsr_preamble_symbols(false);
+    if pre_rx_syms.len() < pre.len() || n_data <= 32 || n_blocks == 0 {
+        return None;
+    }
+    let n_block = n_data + n_uw;
+    if pay_rx_syms.len() < n_uw + n_blocks * n_block {
+        return None;
+    }
+    let l_pre: isize = 8;
+    let l_post: isize = 16;
+    let n_taps = (l_pre + l_post + 1) as usize; // 25
+    let row_lo = l_post as usize;
+    let row_hi = pre.len().saturating_sub(l_pre as usize);
+    if row_hi <= row_lo + n_taps {
+        return None;
+    }
+    let n_obs = row_hi - row_lo;
+    let mut a = vec![Complex64::new(0.0, 0.0); n_obs * n_taps];
+    let mut y_pre = vec![Complex64::new(0.0, 0.0); n_obs];
+    for r in 0..n_obs {
+        let idx = row_lo + r;
+        y_pre[r] = pre_rx_syms[idx];
+        for t in 0..n_taps {
+            let lag = (t as isize) - l_pre;
+            let src = ((idx as isize) - lag) as usize;
+            a[r * n_taps + t] = pre[src];
+        }
+    }
+    let ah = mat_conj_t(&a, n_obs, n_taps);
+    let gram0 = matmul(&ah, &a, n_taps, n_obs, n_taps);
+    let mut gram_ls = gram0.clone();
+    for i in 0..n_taps {
+        gram_ls[i * n_taps + i].re += 1e-4;
+    }
+    let pinv_ls = solve_hpd_multi(&gram_ls, n_taps, &ah, n_obs);
+    let hp_ls = matvec(&pinv_ls, &y_pre, n_taps, n_obs);
+    let pred_pre = matvec(&a, &hp_ls, n_obs, n_taps);
+    let dof = (n_obs - n_taps).max(1) as f64;
+    let mut res2 = 0.0f64;
+    for i in 0..n_obs {
+        res2 += (y_pre[i] - pred_pre[i]).norm_sqr();
+    }
+    let sig_p: f64 = hp_ls.iter().map(|v| v.norm_sqr()).sum();
+    let nv_pre = (res2 / dof).max(sig_p * 1e-6).max(1e-18);
+
+    // Empirical-Bayes per-tap prior on the 207-dof preamble LS estimate
+    let gram_inv = invert_hpd(&gram_ls, n_taps);
+    let mut gram_eb = gram0;
+    let tap_floor = (sig_p * 1e-4).max(1e-18);
+    for t in 0..n_taps {
+        let ng = gram_inv[t * n_taps + t].re.max(0.0);
+        let prior = (hp_ls[t].norm_sqr() - nv_pre * ng).max(tap_floor);
+        let reg = (nv_pre / prior).clamp(1e-4, 50.0);
+        gram_eb[t * n_taps + t].re += reg;
+    }
+    let pinv_eb = solve_hpd_multi(&gram_eb, n_taps, &ah, n_obs);
+    let hp = matvec(&pinv_eb, &y_pre, n_taps, n_obs);
+
+    // Predicted UW response on ISI-free interior [14..29] for scalar complex gain/phase tracking
+    let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+    let mut uw_hat = vec![Complex64::new(0.0, 0.0); n_uw];
+    for (idx_u, slot) in uw_hat.iter_mut().enumerate() {
+        let mut s = Complex64::new(0.0, 0.0);
+        for (t, &hv) in hp.iter().enumerate() {
+            let lag = (t as isize) - l_pre;
+            let j = (idx_u as isize) - lag;
+            if j >= 0 && (j as usize) < n_uw {
+                s += hv * uw[j as usize];
+            }
+        }
+        *slot = s;
+    }
+    let i0 = 14usize.min(n_uw);
+    let i1 = 29usize.min(n_uw);
+    if i1 <= i0 + 4 {
+        return None;
+    }
+    let u_ref = &uw_hat[i0..i1];
+    let denom: f64 = u_ref.iter().map(|v| v.norm_sqr()).sum::<f64>().max(1e-18);
+
+    let mut g_k = Vec::with_capacity(n_blocks + 1);
+    let mut uw_res2 = Vec::with_capacity(n_blocks + 1);
+    for k in 0..=n_blocks {
+        let off = k * n_block;
+        let y_u = &pay_rx_syms[off + i0..off + i1];
+        let mut num = Complex64::new(0.0, 0.0);
+        for (ur, yu) in u_ref.iter().zip(y_u.iter()) {
+            num += ur.conj() * (*yu);
+        }
+        let gk = num / denom;
+        let mut r2 = 0.0f64;
+        for (ur, yu) in u_ref.iter().zip(y_u.iter()) {
+            r2 += (*yu - gk * (*ur)).norm_sqr();
+        }
+        g_k.push(gk);
+        uw_res2.push(r2 / ((i1 - i0) as f64));
+    }
+    if n_blocks >= 2 {
+        let mut num_c = Complex64::new(0.0, 0.0);
+        let mut den_c = 0.0f64;
+        for k in 0..n_blocks {
+            num_c += g_k[k].conj() * g_k[k + 1];
+            den_c += g_k[k].norm() * g_k[k + 1].norm();
+        }
+        let g_coh = (num_c.re / den_c.max(1e-12)).max(0.0);
+        if g_coh < 0.95 {
+            return None;
+        }
+    }
+
+    let nv_uw = median_f64(&uw_res2).max(nv_pre * 0.25).max(1e-18);
+    let mut h_circ = vec![Complex64::new(0.0, 0.0); n_block];
+    for (t, &hv) in hp.iter().enumerate() {
+        let lag = (t as isize) - l_pre;
+        let idx = lag.rem_euclid(n_block as isize) as usize;
+        h_circ[idx] = hv;
+    }
+    let h_one = fft_c64(&h_circ, n_block);
+    let mut h_blocks = vec![Complex64::new(0.0, 0.0); n_blocks * n_block];
+    for k in 0..n_blocks {
+        let lo = k.saturating_sub(4);
+        let hi = (k + 6).min(n_blocks + 1);
+        let mut g_avg = Complex64::new(0.0, 0.0);
+        for &gv in &g_k[lo..hi] {
+            g_avg += gv;
+        }
+        g_avg /= (hi - lo) as f64;
+        for f in 0..n_block {
+            h_blocks[k * n_block + f] = h_one[f] * g_avg;
+        }
+    }
+
+    let mean_g2 = g_k.iter().map(|v| v.norm_sqr()).sum::<f64>() / (g_k.len() as f64);
+    let est_sig = (hp.iter().map(|v| v.norm_sqr()).sum::<f64>() * mean_g2).max(1e-18);
+    let est_snr_db = 10.0 * (est_sig / nv_uw).log10();
+
+    let n_uw_taps = l_pre_uw + l_post_uw + 1;
+    Some(UwCirEstimate {
+        h_uws: vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_uw_taps],
+        h_blocks,
+        est_noise_var: nv_uw,
+        est_snr_db,
+        coh: 0.99,
+        n_start: l_post_uw,
+        n_obs: n_uw.saturating_sub(l_pre_uw + l_post_uw),
+        n_taps: n_uw_taps,
+    })
 }
 
 #[cfg(test)]
