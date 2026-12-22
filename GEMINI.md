@@ -1226,6 +1226,90 @@ and `bench/tests` still decode with `BenchModem`.
 - PRE25 returns `coh=0.99`, which keeps `use_tv` false. That is gated on quasi-static
   coherence and on `g_coh >= 0.95`.
 
+## PR #116 (OHF500 narrow throughput Phase A): review notes (2026-12-22)
+
+Reviewed `feat/v0.6.1-ohf500-narrow-throughput` at `47b7970` against `main` (`d2e208e`).
+Do the fixes on `feat/v0.6.1-ohf500-narrow-throughput`. Every fix gets a regression test
+that fails without the fix. Live L2 is Python `modem/open_hf_l2` and Rust `ohf-l2`.
+CI runs `modem/tests/test_wave4_l2_v2.py`.
+
+**Verified correct:**
+- Narrow ladder sizes match the PR text, and a max burst with 11-character callsigns
+  stays inside the updated limits: G0 96 B × 1 = 144 blocks / 17.54 s; N1 128 B × 3 =
+  384 B / 156 blocks / 18.74 s; N2 160 B × 5 = 800 B / 152 blocks / 18.34 s; N3
+  224 B × 6 = 1344 B / 162 blocks / 19.34 s. `MAX_BURST_SUBFRAMES` is 16, so six N3
+  subframes fit the existing burst format. Header `n_payload_blocks` is a u8.
+- Follow-up `47b7970` guards match the code. A narrow session SACK upgrades from N1
+  only when the session is bound, the SACK is positive, `force_robust` is clear, the
+  outbound SNR report is fresh, and local ACM is already at the target. Stateless
+  DGRAM ACKs and HARQ NACKs stay at N1. A lost N2/N3 SACK steps down to N1 or G0, and
+  a further duplicate from N1 or G0 holds G0 until a newer outbound report.
+  `handle_connect` calls ACM with no SNR, and narrow initial feedback does not upshift
+  when `rx_snr_db` is missing. CONN_ACK stamps the outbound report when SNR is present.
+  Wide Classic still takes the second CONN_ACK tick; narrow does not.
+- Local checks: `modem/tests/test_skywave_acm_fixes.py` passed, including
+  `test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown`. Rust
+  `narrow_500hz_adaptive_sack_upgrades_and_steps_down_on_force_robust` and
+  `narrow_500hz_fast_initial_jump_and_single_ack_headroom_upshift` passed.
+
+**Should fix:**
+
+1. **Deep-fade rechunk no longer finishes under the CI test timings.**
+   `test_issue11_urgent_preemption_and_deep_fade_burst_rechunk` in
+   `modem/tests/test_wave4_l2_v2.py` uses a wide G4 session, drops SNR to +2 dB, and
+   sets `ack_timeout_sec=0.5` with `max_harq_attempts=2`. On `main` it delivers all
+   1500 bytes. On `47b7970` it stops at `rx=896/1500`. CI Python job
+   `Python L2, TNC, KISS & Compliance Tests` failed on that assertion. The PR text
+   says `test_wave4_l2_v2.py` passed.
+
+   The G2 RV3 retry is decoded and the receiver delivers 896 bytes. The sender has
+   already given up on that sequence and rechunked to G0. Each later G0 frame is
+   offset 0, length 96. The receiver SACKs it, and the SACK arrives after the sender
+   has used both HARQ attempts and allocated a new sequence. SACK handling requires
+   `inf.seq == ack_seq` (`link_engine.py` lines 5046–5051), so the late SACK is
+   ignored and `tx_acked_offset` stays 0. The sender keeps transmitting offset 0.
+   The receiver already has `rx_offset` 896, and the overlap skip at lines 4051–4055
+   only keeps a partial overlap, so a frame that ends at or before `rx_offset` adds
+   no bytes. A 45 s wait and a 120 s wait both stayed at 896.
+
+   The same PR-head sim completed 1500/1500 with `ack_timeout_sec=6.0` and 2 attempts,
+   and with `ack_timeout_sec=4.0` and 5 attempts. `ohf-modemd` defaults
+   `--ack-timeout` to 6.0. The stall is demonstrated for the CI test timings. Make
+   that test pass again: keep a SACK window that covers the longer G0 over, or let a
+   late OK SACK for the just-abandoned sequence advance the sender. Rust uses the
+   same G0 profile through `gear_profile()`, and the same seq match is in
+   `engine.rs`. The failing test is Python-only; Rust CI on this head succeeded.
+
+2. **Wide fallback now uses the larger G0 and N1 bursts.**
+   `gear_profile()` returns the narrow ladder for G0 and N1, and the wide
+   `GEAR_LADDER` entries were updated to the same sizes. A wide session that falls
+   back to G0 now sends 96 B in 17.54 s. On `main` that G0 burst was 48 B. Wide N1
+   is now 128 B × 3 = 384 B in 18.74 s. `ml_acm.rs` `expected_cycle_sec` changed the
+   G0 and N1 payload and cycle times for both narrow and wide sessions. The Classic
+   wide upshift branch is unchanged. The PR sentence "Wide-mode ACM behavior is
+   completely unchanged" does not cover these fallback burst sizes. The deep-fade
+   failure above is that wide fallback path. Say which wide G0/N1 sizes are intended,
+   and keep the scorecard claim in item 3 tied to a rerun.
+
+**Also fix:**
+
+3. **Scorecard, XARA, and the "all Python suites passed" lines were not reproduced
+   here.** The 27-scenario scorecard, the XARA table, workspace clippy, and full
+   `cargo test --workspace` were not re-run on this review VM. Re-run them on the
+   head that includes the deep-fade fix, and update the PR text if the wide
+   scorecard numbers move.
+
+**Not re-run / residual:**
+- CI on `47b7970`: Python L2 failed on the deep-fade test. Linux Rust tests/clippy,
+  ARM64 Rust and smoke, Windows, Arch, and Linux x86_64 smoke succeeded. macOS ARM64
+  was cancelled. Release publish was skipped.
+- `HEADER_COMBINE_TTL_SEC` rose from 25 s to 45 s in Rust `ohf-phy` and Python
+  `HARQPhyModem`, for every gear. The combine slot is still `(narrow, carrier/50 Hz)`
+  and does not include callsign or sequence. Combine still requires a successful
+  header LDPC decode. No false combine was reproduced. The longer TTL is what lets a
+  19.34 s narrow retry still meet a header that failed on the previous over.
+- On-air throughput versus VARA 500 was not remeasured.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
