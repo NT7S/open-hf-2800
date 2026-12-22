@@ -6655,6 +6655,24 @@ impl EngineCore {
                 }
             }
         }
+        // Adaptive narrow SACK upgrade: when a 500 Hz session has strong headroom, send positive
+        // SACKs at N3 (3.74 s) or N2 (3.94 s) instead of always N1 (4.34 s); force_robust steps
+        // strictly back down on any lost SACK (matching wide's fast G2 -> G1 -> N1 -> G0 ladder).
+        if use_narrow && ok && !force_robust && ack_gear == GearId::N1 {
+            let n3_idx = st.acm.index_of(GearId::N3);
+            let n2_idx = st.acm.index_of(GearId::N2);
+            if rx_res.est_snr_db >= 17.5
+                && rec_gear == GearId::N3
+                && n3_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+            {
+                ack_gear = GearId::N3;
+            } else if rx_res.est_snr_db >= 13.5
+                && matches!(rec_gear, GearId::N2 | GearId::N3)
+                && n2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+            {
+                ack_gear = GearId::N2;
+            }
+        }
         // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
         // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
         // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
@@ -6682,7 +6700,9 @@ impl EngineCore {
                 if prev_g != GearId::G0 {
                     st.sack_upgrade_blocked_at = Some(now);
                 }
-                if prev_g.is_wide() && ack_gear.is_wide() {
+                if (prev_g.is_wide() && ack_gear.is_wide())
+                    || matches!(prev_g, GearId::N2 | GearId::N3)
+                {
                     ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
                         GearId::N1
                     } else {
@@ -12631,18 +12651,19 @@ mod tests {
         assert_eq!(subs[0].raw_data.len(), 300);
         st.set_in_flight_locked(f, g, 0, Vec::new(), false, Some(subs));
 
-        // Step down to G0 (max_chunk_bytes = 48) and re-chunk
+        // Step down to G0 and re-chunk
+        let g0_chunk = crate::acm::gear_profile(GearId::G0).max_chunk_bytes;
         st.acm.set_gear(GearId::G0);
         assert!(st.rechunk_in_flight_for_current_gear_locked());
         let inf = st.in_flight.as_ref().unwrap();
         assert_eq!(inf.gear_id, GearId::G0);
         assert_eq!(inf.subframes.len(), 1);
-        assert_eq!(inf.subframes[0].raw_data.len(), 48);
+        assert_eq!(inf.subframes[0].raw_data.len(), g0_chunk);
         assert_eq!(inf.subframes[0].stream_offset, 0);
-        // Remaining 252 bytes stay queued at exact offset 48
+        // Remaining bytes stay queued at exact offset `g0_chunk`
         assert_eq!(st.retry_subframes.len(), 1);
-        assert_eq!(st.retry_subframes[0].stream_offset, 48);
-        assert_eq!(st.retry_subframes[0].raw_data.len(), 252);
+        assert_eq!(st.retry_subframes[0].stream_offset, g0_chunk as u64);
+        assert_eq!(st.retry_subframes[0].raw_data.len(), 300 - g0_chunk);
     }
 
     #[test]
@@ -13178,6 +13199,81 @@ mod tests {
                 "responder retry timeout ({resp_min:.2}s) must separate cleanly from caller ({caller_max:.2}s)"
             );
         }
+    }
+
+    #[test]
+    fn narrow_500hz_adaptive_sack_upgrades_and_steps_down_on_force_robust() {
+        use crate::clock::SimClock;
+
+        let clock = Arc::new(SimClock::new());
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("K5PO");
+        let mut cfg = EngineConfig::new("K5PO");
+        cfg.narrow_only = true;
+        cfg.initial_gear = GearId::N1;
+        cfg.ack_timeout_sec = 6.0;
+        let eng =
+            OpenHFLinkEngine::new_with_clock(cfg, backend, None, None, Arc::clone(&clock) as _)
+                .unwrap();
+        let peer = CallsignAddress::parse("NT7S-2").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 77;
+            st.acm.set_gear(GearId::N3);
+        }
+        let make_rx = |snr: f64, evm: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: GearId::N3,
+                narrow_mode: true,
+                n_payload_blocks: 60,
+                payload_len: 448,
+                callsign: "NT7S-2".into(),
+                seq_num: 10,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pop_sack = |snr: f64, evm: f64, ok: bool, force_robust: bool| -> GearId {
+            let rx = make_rx(snr, evm);
+            eng.core.send_sack(peer.clone(), 10, ok, 0, &rx, Some(true), 1500.0, 77, None, 0, force_robust, false);
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id
+        };
+        assert_eq!(pop_sack(19.0, -21.0, true, false), GearId::N3);
+        assert_eq!(pop_sack(14.5, -16.0, true, false), GearId::N2);
+        assert_eq!(pop_sack(19.0, -21.0, false, false), GearId::N1);
+        assert_eq!(pop_sack(19.0, -21.0, true, false), GearId::N3);
+        assert_eq!(pop_sack(19.0, -21.0, true, true), GearId::N1);
+        assert_eq!(pop_sack(19.0, -21.0, true, true), GearId::G0);
     }
 
     /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second

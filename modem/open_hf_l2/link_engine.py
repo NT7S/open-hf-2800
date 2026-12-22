@@ -3854,6 +3854,25 @@ class OpenHFLinkEngine:
         )
         ack_gear, rec_gear = self._reply_and_rec_gear(rx_res, use_narrow, "G2" if fast_ok else self.control_gear)
         rec_gear = self._rec_gear_for_peer(rec_gear, use_narrow)
+        if use_narrow and ok and not force_robust and ack_gear == "N1":
+            n3_idx = self.acm.index_map.get("N3")
+            n2_idx = self.acm.index_map.get("N2")
+            if (
+                rx_res.est_snr_db >= 17.5
+                and rec_gear == "N3"
+                and n3_idx is not None
+                and self.acm.max_idx >= n3_idx
+                and self.acm.current_idx >= n3_idx
+            ):
+                ack_gear = "N3"
+            elif (
+                rx_res.est_snr_db >= 13.5
+                and rec_gear in ("N2", "N3")
+                and n2_idx is not None
+                and self.acm.max_idx >= n2_idx
+                and self.acm.current_idx >= n2_idx
+            ):
+                ack_gear = "N2"
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
         # Asymmetric HF path optimization: if the incoming burst was weak/narrow (G0/N1) but our
         # OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via peer SACKs,
@@ -3882,6 +3901,8 @@ class OpenHFLinkEngine:
             prev_is_wide = prev_g not in ("G0", "N1", "N2", "N3", "")
             ack_is_wide = ack_gear not in ("G0", "N1", "N2", "N3")
             if prev_is_wide and ack_is_wide:
+                ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
+            elif prev_g in ("N2", "N3"):
                 ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
             elif prev_g == "N1" and ack_gear == "N1":
                 ack_gear = "G0"

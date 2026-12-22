@@ -223,9 +223,46 @@ def test_connect_handshake_advertises_wide_n1_bridge() -> None:
     print("[PASS] CONNECT / CONN_ACK advertise the wide-ladder N1 bridge")
 
 
+def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
+    """OHF500 Phase A: fast CONN_ACK jump, 1-ACK headroom upshift, and adaptive N2/N3 SACK + step-down."""
+    # 1. Narrow ACM jumps directly on initial CONN_ACK when headroom >= +1.5 dB, and steps up on 1 clean ACK
+    acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-20.0, peer_recommended_gear="N3", acked=True, rv_used=0) == "N3"
+
+    acm_mod = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm_mod.update_from_feedback(rx_snr_db=16.0, rx_evm_db=-18.0, peer_recommended_gear="N3", acked=True, rv_used=0) == "N2"
+
+    acm2 = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    acm2.snr_ewma_db = 14.0
+    assert acm2.update_from_feedback(rx_snr_db=14.0, rx_evm_db=-16.0, peer_recommended_gear="N2", acked=True, rv_used=0) == "N2"
+
+    # 2. Adaptive narrow SACK upgrades N1 -> N2 -> N3 on strong sessions and steps strictly down on force_robust
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5001)
+    eng = OpenHFLinkEngine("K5PO", hub.register("K5PO"), narrow_only=True, initial_gear="N1", ack_timeout_sec=6.0)
+    peer = CallsignAddress.parse("NT7S-2")
+    eng.state = "CONNECTED"
+    eng.peer_addr = peer
+    eng.session_id = 77
+    eng.acm.current_idx = eng.acm.index_map["N3"]
+
+    def _pop_sack_gear(snr: float, evm: float, ok: bool = True, force_robust: bool = False) -> str:
+        rx = _make_narrow_rx(snr, evm, 0.0)
+        eng._send_sack(peer, 10, ok, 0, rx, reply_narrow=True, session_id=77, force_robust=force_robust)
+        return str(eng._pending_control_tx.pop().gear_id)
+
+    assert _pop_sack_gear(19.0, -21.0) == "N3", "strong N3 narrow session should send N3 SACK"
+    assert _pop_sack_gear(14.5, -16.0) == "N2", "mid-strong N2 narrow session should send N2 SACK"
+    assert _pop_sack_gear(19.0, -21.0, ok=False) == "N1", "HARQ NACK must stay at robust N1"
+    assert _pop_sack_gear(19.0, -21.0) == "N3"
+    assert _pop_sack_gear(19.0, -21.0, force_robust=True) == "N1"
+    assert _pop_sack_gear(19.0, -21.0, force_robust=True) == "G0"
+    print("[PASS] OHF500 Phase A: fast narrow ACM startup/upshift and adaptive N2/N3 SACK step-down")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
     test_asymmetric_sack_n1_reply_data_yield_and_retry_separation()
     test_connect_handshake_advertises_wide_n1_bridge()
+    test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown()
     print("[PASS] All skywave ACM & collision fixes passed!")

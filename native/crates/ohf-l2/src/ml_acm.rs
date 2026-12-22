@@ -484,10 +484,10 @@ fn expected_cycle_sec(gear: GearId, narrow_session: bool) -> (f64, f64) {
     // Note: in a wide session, N1 carries extra narrow-bridge turnaround/fallback overhead
     // relative to wide G1, intentionally biasing wide sessions to prefer G1 when both decode.
     match gear {
-        GearId::G0 => (48.0, if narrow_session { 14.5 } else { 13.8 }),
-        GearId::N1 => (96.0, if narrow_session { 9.2 } else { 11.8 }),
-        GearId::N2 => (320.0, 9.6),
-        GearId::N3 => (448.0, 9.2),
+        GearId::G0 => (96.0, if narrow_session { 26.0 } else { 19.5 }),
+        GearId::N1 => (384.0, if narrow_session { 23.6 } else { 22.5 }),
+        GearId::N2 => (800.0, 22.8),
+        GearId::N3 => (1344.0, 23.6),
         GearId::G1 => (256.0, 5.5),
         GearId::G2 => (1024.0, 6.4),
         GearId::G3 => (1792.0, 5.7),
