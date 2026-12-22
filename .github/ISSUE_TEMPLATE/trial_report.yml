@@ -8,7 +8,7 @@ body:
       value: |
         Thank you for testing `open-hf-2800` on the air! Reports from **Yaesu, Kenwood, Elecraft, Xiegu, FlexRadio, and Hermes-Lite 2 / ANAN** rigs are especially helpful for calibrating `tx_check` and T/R turnaround across hardware.
 
-        Click **Report** -> **Export Diagnostics .zip** in `ohf-gui` and drag the `.zip` into the notes box below.
+        Click **Report** -> **Export Diagnostics .zip** in `ohf-gui` and drag the `.zip` into the **Diagnostics Bundle (.zip)** box at the bottom.
   - type: input
     id: rig
     attributes:
@@ -44,8 +44,16 @@ body:
   - type: textarea
     id: notes
     attributes:
-      label: Session Notes & Diagnostics Bundle
-      description: How did chat, file transfer, rapid QSO, or Pat P2P feel? Drag `ohf-report-*.zip` or `.jsonl` logs here.
-      placeholder: (Observations + drag `ohf-report-*.zip` here)
+      label: Session Notes
+      description: How did chat, file transfer, rapid QSO, or Pat P2P feel?
+      placeholder: (Observations about the session)
     validations:
       required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics Bundle (.zip)
+      description: Drag and drop `ohf-report-*.zip` or `.jsonl` logs here (kept separate from pre-filled notes so GitHub file drag-and-drop works during initial issue creation).
+      placeholder: (Drag `ohf-report-*.zip` here)
+    validations:
+      required: false
