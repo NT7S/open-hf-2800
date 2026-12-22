@@ -20,11 +20,13 @@ class GearProfile:
     min_snr_db: float  # Target RV0 decode threshold on real HF/SSB channel
     upshift_snr_db: float  # Required EWMA SNR to step UP into this gear (+hysteresis)
     max_chunk_bytes: int  # Target L2 single-subframe payload size (bytes)
-    max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11, ~3.5-5.5s target)
+    max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11; ~3.5-5.5s wide, ~17.5-19.3s narrow)
 
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
 # Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
+# Wide sessions keep short G0 (48 B) and N1 (96 B) survival bridges so brief fades recover fast;
+# dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
 GEAR_LADDER: tuple[GearProfile, ...] = (
     GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
     GearProfile("N1", True,  240,    -2.8,  -1.3,   96, 1),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
@@ -43,10 +45,10 @@ GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 # Thresholds are on the narrow 400-baud `est_snr_db` scale (which reads ~7.8 dB higher than 2500 Hz SNR),
 # calibrated to the AWGN RV0 100% decode knees (G0 ~2.4 dB, N1 ~5.4 dB, N2 ~10.8 dB, N3 ~14.0 dB).
 NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
-    GearProfile("G0", True,  80,  0.0, -99.0,  48, 1),
-    GearProfile("N1", True, 240,  5.0,   6.5,  96, 1),
-    GearProfile("N2", True, 480, 10.0,  11.5, 160, 2),
-    GearProfile("N3", True, 720, 14.0,  15.5, 224, 2),
+    GearProfile("G0", True,  80,  0.0, -99.0,  96, 1),
+    GearProfile("N1", True, 240,  5.0,   6.5, 128, 3),
+    GearProfile("N2", True, 480, 10.0,  11.5, 160, 5),
+    GearProfile("N3", True, 720, 14.0,  15.5, 224, 6),
 )
 NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
 ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}
@@ -236,26 +238,47 @@ class ACMController:
                 self.current_idx = target_idx
             self.consecutive_rv0_acks = 0
         elif target_idx > self.current_idx:
-            survival_floor = (
-                (self.current_idx == 0)
-                if self.narrow_only
-                else (self.ladder[self.current_idx].gear_id in ("G0", "N1", "G1"))
-            )
-            fast_survival_escape = (
-                survival_floor
-                and self.consecutive_rv0_acks == 1
-                and (target_idx - self.current_idx) >= 2
-                and rx_snr_db is not None
-                and self.current_idx + 1 < len(self.ladder)
-                and float(rx_snr_db) >= self.ladder[self.current_idx + 1].upshift_snr_db + 3.0
-            )
-            if fast_survival_escape:
-                self.current_idx = min(target_idx, self.current_idx + 1)
-                self.consecutive_rv0_acks = 0
-            elif self.consecutive_rv0_acks >= 2:
-                # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)
-                step = 2 if (target_idx - self.current_idx >= 2 and self.snr_ewma_db is not None and self.current_idx + 2 < len(self.ladder) and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
-                self.current_idx = min(target_idx, self.current_idx + step)
-                self.consecutive_rv0_acks = 0
+            if self.narrow_only:
+                if is_initial_feedback and rx_snr_db is not None:
+                    jump_all = float(rx_snr_db) >= self.ladder[target_idx].upshift_snr_db + 1.5
+                    self.current_idx = target_idx if jump_all else min(target_idx, self.current_idx + 1)
+                    self.consecutive_rv0_acks = 0
+                elif not is_initial_feedback:
+                    jump2 = (
+                        (target_idx - self.current_idx) >= 2
+                        and self.snr_ewma_db is not None
+                        and self.current_idx + 2 < len(self.ladder)
+                        and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                    )
+                    step1_fast = (
+                        self.consecutive_rv0_acks >= 1
+                        and self.snr_ewma_db is not None
+                        and self.current_idx + 1 < len(self.ladder)
+                        and self.snr_ewma_db >= self.ladder[self.current_idx + 1].upshift_snr_db + 1.5
+                    )
+                    if jump2:
+                        self.current_idx = min(target_idx, self.current_idx + 2)
+                        self.consecutive_rv0_acks = 0
+                    elif step1_fast or self.consecutive_rv0_acks >= 2:
+                        self.current_idx = min(target_idx, self.current_idx + 1)
+                        self.consecutive_rv0_acks = 0
+            else:
+                survival_floor = self.ladder[self.current_idx].gear_id in ("G0", "N1", "G1")
+                fast_survival_escape = (
+                    survival_floor
+                    and self.consecutive_rv0_acks == 1
+                    and (target_idx - self.current_idx) >= 2
+                    and rx_snr_db is not None
+                    and self.current_idx + 1 < len(self.ladder)
+                    and float(rx_snr_db) >= self.ladder[self.current_idx + 1].upshift_snr_db + 3.0
+                )
+                if fast_survival_escape:
+                    self.current_idx = min(target_idx, self.current_idx + 1)
+                    self.consecutive_rv0_acks = 0
+                elif self.consecutive_rv0_acks >= 2:
+                    # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)
+                    step = 2 if (target_idx - self.current_idx >= 2 and self.snr_ewma_db is not None and self.current_idx + 2 < len(self.ladder) and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0) else 1
+                    self.current_idx = min(target_idx, self.current_idx + step)
+                    self.consecutive_rv0_acks = 0
 
         return self.current_gear.gear_id

@@ -868,6 +868,10 @@ struct EngineState {
     beacon_seq: u16,
     in_flight: Option<InFlightFrame>,
     retry_subframes: Vec<SubframeState>,
+    /// Bounded ring of recently re-chunked/replaced in-flight `(seq, gear, subframes)` so a late
+    /// `ok=true` SACK for the just-abandoned sequence still advances the sender instead of
+    /// livelocking on offset 0 under tight `ack_timeout` / slow decode.
+    recent_rechunked_seqs: VecDeque<(u16, GearId, Vec<SubframeState>)>,
     busy_reply_sent: HashMap<String, MonoTime>,
     last_disconnected_session: Option<(String, u16, MonoTime)>,
     stale_disc_reply_mono: Option<MonoTime>,
@@ -1147,6 +1151,7 @@ impl EngineState {
         let old_peer = self.peer_addr.as_ref().map(CallsignAddress::format_call);
         self.in_flight = None;
         self.retry_subframes.clear();
+        self.recent_rechunked_seqs.clear();
         self.rx_delivered_seqs.clear();
         self.consecutive_link_timeouts = 0;
         self.busy_tx_wait_since = None;
@@ -1831,6 +1836,10 @@ impl EngineState {
     fn purge_stream_tx_locked(&mut self, stream_id: u8) -> bool {
         let before_retries = self.retry_subframes.len();
         self.retry_subframes.retain(|sf| sf.stream_id != stream_id);
+        for (_, _, subs) in &mut self.recent_rechunked_seqs {
+            subs.retain(|sf| sf.stream_id != stream_id);
+        }
+        self.recent_rechunked_seqs.retain(|(_, _, subs)| !subs.is_empty());
         let mut removed = self.retry_subframes.len() != before_retries;
         let hit = self.in_flight.as_ref().is_some_and(|inf| match inf.frame.ftype {
             FrameType::Data => inf.frame.stream_id == stream_id,
@@ -1871,6 +1880,11 @@ impl EngineState {
         if subs.is_empty() {
             return false;
         }
+        if self.recent_rechunked_seqs.len() >= 4 {
+            self.recent_rechunked_seqs.pop_front();
+        }
+        self.recent_rechunked_seqs
+            .push_back((inf.seq, inf.gear_id, subs.clone()));
         subs.append(&mut self.retry_subframes);
         self.retry_subframes = subs;
         self.in_flight = None;
@@ -1880,6 +1894,99 @@ impl EngineState {
         } else {
             false
         }
+    }
+
+    fn subtract_acked_ranges(
+        subs: Vec<SubframeState>,
+        ranges: &[(u8, u8, u64, u64)],
+    ) -> (Vec<SubframeState>, bool) {
+        let mut out = Vec::with_capacity(subs.len());
+        let mut changed = false;
+        for mut sf in subs {
+            let mut drop_sf = false;
+            for &(sid, ep, a_s, a_e) in ranges {
+                if sf.stream_id != sid || sf.epoch != ep {
+                    continue;
+                }
+                let s = sf.stream_offset;
+                let e = s + sf.raw_data.len() as u64;
+                if a_s <= s && a_e >= e {
+                    drop_sf = true;
+                    changed = true;
+                    break;
+                } else if a_s <= s && a_e > s && a_e < e {
+                    let cut = (a_e - s) as usize;
+                    sf.raw_data.drain(..cut);
+                    sf.stream_offset = a_e;
+                    changed = true;
+                } else if a_s > s && a_s < e && a_e >= e {
+                    let keep = (a_s - s) as usize;
+                    sf.raw_data.truncate(keep);
+                    sf.was_fin = false;
+                    changed = true;
+                }
+            }
+            if !drop_sf {
+                out.push(sf);
+            }
+        }
+        (out, changed)
+    }
+
+    /// Apply a late `ok=true` SACK matching a recently re-chunked/abandoned `seq`: advances
+    /// `tx_acked_offset`, strips already-ACKed byte ranges from `in_flight` and `retry_subframes`,
+    /// and returns `(old_gear, old_seq)` if matched.
+    fn apply_late_rechunk_sack_locked(&mut self, ack_seq: u16) -> Option<GearId> {
+        let pos = self
+            .recent_rechunked_seqs
+            .iter()
+            .position(|(s, _, _)| *s == ack_seq)?;
+        let (_, old_gear, old_subs) = self.recent_rechunked_seqs.remove(pos)?;
+        let mut ranges: Vec<(u8, u8, u64, u64)> = Vec::new();
+        for sf in &old_subs {
+            if let Some(s) = self.streams.get_mut(&sf.stream_id) {
+                if s.tx_epoch == sf.epoch {
+                    let start = sf.stream_offset;
+                    let end = start + sf.raw_data.len() as u64;
+                    s.tx_acked_offset = s.tx_acked_offset.max(end);
+                    ranges.push((sf.stream_id, sf.epoch, start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return Some(old_gear);
+        }
+        let retries = std::mem::take(&mut self.retry_subframes);
+        let (new_retries, _) = Self::subtract_acked_ranges(retries, &ranges);
+        self.retry_subframes = new_retries;
+        if let Some(inf) = self.in_flight.clone() {
+            let inf_subs = if !inf.subframes.is_empty() {
+                inf.subframes
+            } else if !inf.raw_data.is_empty() && inf.frame.ftype == FrameType::Data {
+                vec![SubframeState {
+                    stream_id: inf.frame.stream_id,
+                    stream_offset: inf.frame.stream_offset as u64,
+                    raw_data: inf.raw_data,
+                    was_fin: inf.was_fin,
+                    urgent: inf.frame.is_urgent(),
+                    epoch: inf.frame.tx_epoch(),
+                }]
+            } else {
+                Vec::new()
+            };
+            if !inf_subs.is_empty() {
+                let (mut rem_subs, changed) = Self::subtract_acked_ranges(inf_subs, &ranges);
+                if changed {
+                    self.in_flight = None;
+                    if !rem_subs.is_empty() {
+                        rem_subs.append(&mut self.retry_subframes);
+                        self.retry_subframes = rem_subs;
+                    }
+                }
+            }
+        }
+        self.consecutive_link_timeouts = 0;
+        Some(old_gear)
     }
 
     fn probe_silent_peer_locked(&mut self, now: MonoTime) -> (bool, Option<String>) {
@@ -2505,6 +2612,7 @@ impl OpenHFLinkEngine {
             beacon_seq: 0,
             in_flight: None,
             retry_subframes: Vec::new(),
+            recent_rechunked_seqs: VecDeque::new(),
             busy_reply_sent: HashMap::new(),
             last_disconnected_session: None,
             stale_disc_reply_mono: None,
@@ -6595,12 +6703,12 @@ impl EngineCore {
         // near-zero `dt_since_prev_sec` samples.
         let ml_observe_ok = session_id != 0 && !force_robust;
         // Full-burst gate: allow ML upshifts above Classic only on full `DATA_BURST`s (or single-
-        // subframe gears like G0/N1 where 1 subframe IS a full burst). Failed/partial bursts and
+        // subframe gears like G0 where 1 subframe IS a full burst). Failed/partial bursts and
         // short tails/control frames can hold back conservatively but never upshift above Classic.
         let heard_max_subs = rx_res
             .header
             .as_ref()
-            .map(|h| crate::acm::gear_profile(h.gear_id).max_subframes)
+            .map(|h| crate::acm::gear_profile_for_mode(h.gear_id, use_narrow).max_subframes)
             .unwrap_or(1);
         let allow_ml_upshift = ok
             && (heard_max_subs <= 1
@@ -6655,15 +6763,38 @@ impl EngineCore {
                 }
             }
         }
-        // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
-        // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
-        // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
+        // Asymmetric HF path optimization:
+        // - In wide sessions, if the incoming peer burst was weak/narrow (G0/N1) but our OWN
+        //   outbound path has proven wide G1+ (or N1) headroom via fresh peer reports, send our
+        //   SACK at G1 or N1 instead of burning 7.94 s on G0.
+        // - In 500 Hz narrow sessions, if BOTH incoming SNR and our fresh outbound SNR have strong
+        //   headroom (not blocked by a prior lost SACK), upgrade positive session SACKs to N3
+        //   (3.74 s) or N2 (3.94 s) instead of always N1 (4.34 s). Stateless DGRAM ACKs
+        //   (`sess_bound == false`) and HARQ NACKs (`ok == false`) always stay at robust N1/G0.
         let now = self.clock.now();
         let fresh_outbound = st.outbound_report_at.is_some_and(|t| {
             now.saturating_duration_since(t).as_secs_f64() <= SACK_UPGRADE_MAX_REPORT_AGE_SEC
                 && st.sack_upgrade_blocked_at.is_none_or(|b| t > b)
         });
-        if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
+        if sess_bound && ok && !force_robust && use_narrow && fresh_outbound && ack_gear == GearId::N1 {
+            if let Some(out_snr) = st.acm.snr_ewma_db {
+                let n3_idx = st.acm.index_of(GearId::N3);
+                let n2_idx = st.acm.index_of(GearId::N2);
+                if rx_res.est_snr_db >= 17.5
+                    && out_snr >= 17.5
+                    && rec_gear == GearId::N3
+                    && n3_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+                {
+                    ack_gear = GearId::N3;
+                } else if rx_res.est_snr_db >= 13.5
+                    && out_snr >= 13.5
+                    && matches!(rec_gear, GearId::N2 | GearId::N3)
+                    && n2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+                {
+                    ack_gear = GearId::N2;
+                }
+            }
+        } else if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
             if let Some(out_snr) = st.acm.snr_ewma_db {
                 let out_gear = st.acm.current_gear().gear_id;
                 if matches!(ack_gear, GearId::G0 | GearId::N1) {
@@ -6682,13 +6813,17 @@ impl EngineCore {
                 if prev_g != GearId::G0 {
                     st.sack_upgrade_blocked_at = Some(now);
                 }
-                if prev_g.is_wide() && ack_gear.is_wide() {
+                if (prev_g.is_wide() && ack_gear.is_wide())
+                    || matches!(prev_g, GearId::N2 | GearId::N3)
+                {
                     ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
                         GearId::N1
                     } else {
                         GearId::G0
                     };
-                } else if prev_g == GearId::N1 && ack_gear == GearId::N1 {
+                } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
+                    || prev_g == GearId::G0
+                {
                     ack_gear = GearId::G0;
                 }
             }
@@ -10719,9 +10854,16 @@ impl EngineCore {
                     .and_then(cbor_as_str)
                     .and_then(GearId::from_str_id);
                 let prev_gear = st.acm.current_gear().gear_id;
+                if snr.is_some() {
+                    st.outbound_report_at = Some(self.clock.now());
+                }
                 let mut next_gear = st.acm.update_from_feedback(snr, evm, rec, true, 0);
-                if let Some(r) = rec {
-                    next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                // Narrow ACM handles initial CONN_ACK jumps inside its single feedback call;
+                // only wide Classic still needs the legacy second tick to clear 2-ACK hysteresis.
+                if !st.narrow_only {
+                    if let Some(r) = rec {
+                        next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                    }
                 }
                 let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
                 log_acm_step_locked(
@@ -11212,7 +11354,47 @@ impl EngineCore {
                 }
             } else if ack_seq >= 0 {
                 let seq_u16 = ack_seq as u16;
-                if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
+                if ok
+                    && st.link_state == LinkState::Connected
+                    && st.peer_addr.as_ref() == Some(&frame.src)
+                    && sess_ok
+                    && st.recent_rechunked_seqs.iter().any(|(s, _, _)| *s == seq_u16)
+                {
+                    if let Some(old_gear) = st.apply_late_rechunk_sack_locked(seq_u16) {
+                        let (acm_snr, acm_evm) = if !st.narrow_only && old_gear.is_narrow() {
+                            (
+                                peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
+                                peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                            )
+                        } else {
+                            (peer_snr, peer_evm)
+                        };
+                        if acm_snr.is_some() {
+                            st.outbound_report_at = Some(self.clock.now());
+                        }
+                        tx_check_gear = Some(old_gear);
+                        let prev_gear = st.acm.current_gear().gear_id;
+                        let next_gear =
+                            st.acm.update_from_feedback(acm_snr, acm_evm, rec_gear, true, 1);
+                        let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
+                        log_acm_step_locked(
+                            self.logger.as_deref(),
+                            &st.acm,
+                            "sack_late_rechunk",
+                            prev_gear,
+                            next_gear,
+                            rec_gear,
+                            Some(old_gear),
+                            peer_cs.as_deref(),
+                            true,
+                            1,
+                            acm_snr,
+                            acm_evm,
+                            Some(seq_u16),
+                            self.backend.cached_dial_freq_hz(),
+                        );
+                    }
+                } else if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
                     if ok {
                         tx_check_gear = Some(dgram_gear);
                     }
@@ -11367,7 +11549,10 @@ impl EngineCore {
                 }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
-                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                    && st
+                        .last_sent_sack
+                        .as_ref()
+                        .is_some_and(|ls| matches!(ls.gear_id, GearId::G2 | GearId::N2 | GearId::N3))
                     && st.acm.snr_ewma_db.is_none()
                 {
                     let cg = st.control_gear;
@@ -11510,7 +11695,9 @@ impl EngineCore {
                     }
                     let is_dup = st.last_data_ack_seq == Some(frame.seq);
                     if is_dup
-                        && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                        && st.last_sent_sack.as_ref().is_some_and(|ls| {
+                            matches!(ls.gear_id, GearId::G2 | GearId::N2 | GearId::N3)
+                        })
                         && st.acm.snr_ewma_db.is_none()
                     {
                         let cg = st.control_gear;
@@ -12631,18 +12818,19 @@ mod tests {
         assert_eq!(subs[0].raw_data.len(), 300);
         st.set_in_flight_locked(f, g, 0, Vec::new(), false, Some(subs));
 
-        // Step down to G0 (max_chunk_bytes = 48) and re-chunk
+        // Step down to G0 and re-chunk
+        let g0_chunk = crate::acm::gear_profile(GearId::G0).max_chunk_bytes;
         st.acm.set_gear(GearId::G0);
         assert!(st.rechunk_in_flight_for_current_gear_locked());
         let inf = st.in_flight.as_ref().unwrap();
         assert_eq!(inf.gear_id, GearId::G0);
         assert_eq!(inf.subframes.len(), 1);
-        assert_eq!(inf.subframes[0].raw_data.len(), 48);
+        assert_eq!(inf.subframes[0].raw_data.len(), g0_chunk);
         assert_eq!(inf.subframes[0].stream_offset, 0);
-        // Remaining 252 bytes stay queued at exact offset 48
+        // Remaining bytes stay queued at exact offset `g0_chunk`
         assert_eq!(st.retry_subframes.len(), 1);
-        assert_eq!(st.retry_subframes[0].stream_offset, 48);
-        assert_eq!(st.retry_subframes[0].raw_data.len(), 252);
+        assert_eq!(st.retry_subframes[0].stream_offset, g0_chunk as u64);
+        assert_eq!(st.retry_subframes[0].raw_data.len(), 300 - g0_chunk);
     }
 
     #[test]
@@ -13178,6 +13366,171 @@ mod tests {
                 "responder retry timeout ({resp_min:.2}s) must separate cleanly from caller ({caller_max:.2}s)"
             );
         }
+    }
+
+    #[test]
+    fn narrow_500hz_adaptive_sack_upgrades_and_steps_down_on_force_robust() {
+        use crate::clock::SimClock;
+
+        let clock = Arc::new(SimClock::new());
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("K5PO");
+        let mut cfg = EngineConfig::new("K5PO");
+        cfg.narrow_only = true;
+        cfg.initial_gear = GearId::N1;
+        cfg.ack_timeout_sec = 6.0;
+        let eng =
+            OpenHFLinkEngine::new_with_clock(cfg, backend, None, None, Arc::clone(&clock) as _)
+                .unwrap();
+        let peer = CallsignAddress::parse("NT7S-2").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 77;
+            st.acm.set_gear(GearId::N3);
+        }
+        let make_rx = |snr: f64, evm: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: GearId::N3,
+                narrow_mode: true,
+                n_payload_blocks: 60,
+                payload_len: 448,
+                callsign: "NT7S-2".into(),
+                seq_num: 10,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pop_sack_for = |dst: &CallsignAddress, sid: u16, snr: f64, evm: f64, ok: bool, force_robust: bool| -> GearId {
+            let rx = make_rx(snr, evm);
+            eng.core.send_sack(dst.clone(), 10, ok, 0, &rx, Some(true), 1500.0, sid, None, 0, force_robust, false);
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id
+        };
+        // 1. Without a fresh outbound SNR report, narrow SACK must stay at robust N1.
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N1);
+
+        // 2. With fresh outbound report + strong outbound SNR, session SACK upgrades to N3/N2.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.snr_ewma_db = Some(19.0);
+            st.outbound_report_at = Some(clock.now());
+        }
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+        // Stateless DGRAM ACK (session_id == 0 to an unrelated peer) must stay at N1!
+        let other = CallsignAddress::parse("W7AW").unwrap();
+        assert_eq!(pop_sack_for(&other, 0, 19.0, -21.0, true, false), GearId::N1);
+        assert_eq!(pop_sack_for(&peer, 77, 14.5, -16.0, true, false), GearId::N2);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, false, false), GearId::N1);
+
+        // 3. Asymmetric-path step-down: lost N3 SACK -> N1, AND next normal frame (force_robust=false)
+        //    must stay at N1 (no ping-pong!) until a newer outbound report arrives.
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::N1);
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            pop_sack_for(&peer, 77, 19.0, -21.0, true, false),
+            GearId::N1,
+            "next normal frame after lost N3 SACK must stay at N1 until fresh outbound report"
+        );
+        // Second duplicate drops N1 -> G0, and a 3rd duplicate must stay at G0 (no bounce to N1).
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::G0);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::G0);
+        // Fresh outbound report after the block re-enables N3 SACK.
+        clock.advance(Duration::from_secs(1));
+        eng.core.state.lock().unwrap().outbound_report_at = Some(clock.now());
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+    }
+
+    #[test]
+    fn late_ok_sack_for_rechunked_seq_advances_sender_and_prevents_livelock() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let old_seq = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x414;
+            // Verify wide fallback ladder keeps nimble G0=48x1, N1=96x1 while narrow uses 96x1, 128x3.
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, false).max_chunk_bytes, 48);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_chunk_bytes, 96);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_subframes, 1);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, true).max_chunk_bytes, 96);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_chunk_bytes, 128);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_subframes, 3);
+
+            st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G4, true, false, 0.35);
+            let data: Vec<u8> = (0..1500).map(|i| (i & 0xFF) as u8).collect();
+            st.open_stream_locked(StreamId::File as u8, "file", false, false, 0)
+                .tx_buf
+                .extend_from_slice(&data);
+            // Pick a 4x256 = 1024 B G2 DATA_BURST (offset 0..1024), leaving 1024..1500 in tx_buf.
+            let (f, g, subs) = st.pick_next_data_frame_locked().unwrap();
+            let seq = f.seq;
+            assert_eq!(g, GearId::G2);
+            st.set_in_flight_locked(f, g, 0, Vec::new(), false, Some(subs));
+            // Simulate timeout & downshift rechunk to G0 (48 B), allocating a new seq while
+            // 48..1024 moves to retry_subframes.
+            st.acm.set_gear(GearId::G0);
+            assert!(st.rechunk_in_flight_for_current_gear_locked());
+            assert_ne!(st.in_flight.as_ref().unwrap().seq, seq);
+            assert_eq!(st.in_flight.as_ref().unwrap().subframes[0].raw_data.len(), 48);
+            seq
+        };
+
+        // Late ok=true SACK arrives for the just-abandoned G2 sequence `old_seq`.
+        let mut sack = L2Frame::new(FrameType::Sack, peer, CallsignAddress::parse("W1AAA").unwrap());
+        sack.seq = 99;
+        sack.session_id = 0x414;
+        sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((old_seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("snr", CborValue::Float(10.0)),
+            cbor_kv("evm", CborValue::Float(-12.0)),
+            cbor_kv("rec_gear", CborValue::Text("G2".to_owned())),
+        ];
+        eng.core.handle_sack(&sack);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "late OK SACK must clear superseded rechunked in_flight");
+            assert!(st.retry_subframes.is_empty(), "all 0..1024 retry bytes were covered by late SACK");
+            assert_eq!(st.streams.get(&(StreamId::File as u8)).unwrap().tx_acked_offset, 1024);
+            assert_eq!(st.streams.get(&(StreamId::File as u8)).unwrap().tx_buf.len(), 476);
+        }
+        // Duplicate of the same late SACK is a safe no-op.
+        eng.core.handle_sack(&sack);
+        assert_eq!(
+            eng.core.state.lock().unwrap().streams.get(&(StreamId::File as u8)).unwrap().tx_acked_offset,
+            1024
+        );
     }
 
     /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second

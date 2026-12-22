@@ -21,6 +21,8 @@ pub struct GearProfile {
 pub const GEAR_LADDER: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
     // N1 bridge: NARROW_GEAR_LADDER's N1 thresholds (+5.0 / +6.5 dB in 400 Hz) less NARROW_SNR_OFFSET_DB.
+    // Wide sessions keep short survival bridge bursts (48 B G0 / 96 B N1) so fades recover fast;
+    // dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
     GearProfile { gear_id: GearId::N1, narrow_mode: true,  net_bps: 240,   min_snr_db: -2.8,  upshift_snr_db: -1.3,  max_chunk_bytes: 96,   max_subframes: 1 },
     GearProfile { gear_id: GearId::G1, narrow_mode: false, net_bps: 600,   min_snr_db: -2.0,  upshift_snr_db: 0.0,   max_chunk_bytes: 128,  max_subframes: 2 },
     GearProfile { gear_id: GearId::G2, narrow_mode: false, net_bps: 1800,  min_snr_db: 4.5,   upshift_snr_db: 6.5,   max_chunk_bytes: 256,  max_subframes: 4 },
@@ -32,15 +34,15 @@ pub const GEAR_LADDER: [GearProfile; 9] = [
 ];
 
 pub const NARROW_GEAR_LADDER: [GearProfile; 4] = [
-    GearProfile { gear_id: GearId::G0, narrow_mode: true, net_bps: 80,  min_snr_db: 0.0,  upshift_snr_db: -99.0, max_chunk_bytes: 48,  max_subframes: 1 },
-    GearProfile { gear_id: GearId::N1, narrow_mode: true, net_bps: 240, min_snr_db: 5.0,  upshift_snr_db: 6.5,   max_chunk_bytes: 96,  max_subframes: 1 },
-    GearProfile { gear_id: GearId::N2, narrow_mode: true, net_bps: 480, min_snr_db: 10.0, upshift_snr_db: 11.5,  max_chunk_bytes: 160, max_subframes: 2 },
-    GearProfile { gear_id: GearId::N3, narrow_mode: true, net_bps: 720, min_snr_db: 14.0, upshift_snr_db: 15.5,  max_chunk_bytes: 224, max_subframes: 2 },
+    GearProfile { gear_id: GearId::G0, narrow_mode: true, net_bps: 80,  min_snr_db: 0.0,  upshift_snr_db: -99.0, max_chunk_bytes: 96,  max_subframes: 1 },
+    GearProfile { gear_id: GearId::N1, narrow_mode: true, net_bps: 240, min_snr_db: 5.0,  upshift_snr_db: 6.5,   max_chunk_bytes: 128, max_subframes: 3 },
+    GearProfile { gear_id: GearId::N2, narrow_mode: true, net_bps: 480, min_snr_db: 10.0, upshift_snr_db: 11.5,  max_chunk_bytes: 160, max_subframes: 5 },
+    GearProfile { gear_id: GearId::N3, narrow_mode: true, net_bps: 720, min_snr_db: 14.0, upshift_snr_db: 15.5,  max_chunk_bytes: 224, max_subframes: 6 },
 ];
 
-pub fn gear_profile(gear: GearId) -> GearProfile {
+pub fn gear_profile_for_mode(gear: GearId, narrow_session: bool) -> GearProfile {
     match gear {
-        GearId::G0 => NARROW_GEAR_LADDER[0],
+        GearId::G0 => if narrow_session { NARROW_GEAR_LADDER[0] } else { GEAR_LADDER[0] },
         GearId::G1 => GEAR_LADDER[2],
         GearId::G2 => GEAR_LADDER[3],
         GearId::G3 => GEAR_LADDER[4],
@@ -48,10 +50,14 @@ pub fn gear_profile(gear: GearId) -> GearProfile {
         GearId::G5 => GEAR_LADDER[6],
         GearId::G6 => GEAR_LADDER[7],
         GearId::G7 => GEAR_LADDER[8],
-        GearId::N1 => NARROW_GEAR_LADDER[1],
+        GearId::N1 => if narrow_session { NARROW_GEAR_LADDER[1] } else { GEAR_LADDER[1] },
         GearId::N2 => NARROW_GEAR_LADDER[2],
         GearId::N3 => NARROW_GEAR_LADDER[3],
     }
+}
+
+pub fn gear_profile(gear: GearId) -> GearProfile {
+    gear_profile_for_mode(gear, false)
 }
 
 /// Effective SNR combining UW `snr_db` with a fading-aware post-EQ EVM guard.
@@ -418,6 +424,41 @@ impl AcmController {
                         self.consecutive_rv0_acks = 0;
                     }
                 }
+            } else if self.narrow_only {
+                // Narrow 500 Hz overs are 15-20 s long (~3x wider than 2.8 kHz overs), so waiting
+                // 2 full bursts (~36 s) to step up wastes half a short QSO. Jump directly on
+                // initial CONN_ACK when an outbound SNR measurement is present and clears target
+                // by >= +1.5 dB (inbound-only `handle_connect` calls pass `rx_snr_db = None` and
+                // must never upshift), and step up after 1 clean RV0 ACK when EWMA SNR clears the
+                // next rung by >= +1.5 dB.
+                if is_initial_feedback && rx_snr_db.is_some() {
+                    let jump_all =
+                        rx_snr_db.is_some_and(|s| s >= ladder[target_idx].upshift_snr_db + 1.5);
+                    self.current_idx = if jump_all {
+                        target_idx
+                    } else {
+                        (self.current_idx + 1).min(target_idx)
+                    };
+                    self.consecutive_rv0_acks = 0;
+                } else if !is_initial_feedback {
+                    let jump2 = target_idx >= self.current_idx + 2
+                        && self.snr_ewma_db.is_some_and(|s| {
+                            self.current_idx + 2 < ladder.len()
+                                && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                        });
+                    let step1_fast = self.consecutive_rv0_acks >= 1
+                        && self.snr_ewma_db.is_some_and(|s| {
+                            self.current_idx + 1 < ladder.len()
+                                && s >= ladder[self.current_idx + 1].upshift_snr_db + 1.5
+                        });
+                    if jump2 {
+                        self.current_idx = (self.current_idx + 2).min(target_idx);
+                        self.consecutive_rv0_acks = 0;
+                    } else if step1_fast || self.consecutive_rv0_acks >= 2 {
+                        self.current_idx = (self.current_idx + 1).min(target_idx);
+                        self.consecutive_rv0_acks = 0;
+                    }
+                }
             } else {
                 let fast_survival_escape = survival_floor
                     && self.consecutive_rv0_acks == 1
@@ -649,5 +690,112 @@ mod tests {
             GearId::G4,
             "2nd consecutive lower ML recommendation must step down"
         );
+    }
+
+    #[test]
+    fn narrow_500hz_fast_initial_jump_and_single_ack_headroom_upshift() {
+        use crate::callsign::CallsignAddress;
+        use crate::frames::{pack_l2_frame, FrameFlags, FrameType, L2Frame, SubFrame};
+
+        // 0. Inbound-only `handle_connect` (`rx_snr_db = None`, including duplicate CONNECT) must
+        //    NEVER prematurely bump responder gear without an outbound SNR measurement.
+        let mut acm_in = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert_eq!(
+            acm_in.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+            GearId::N1
+        );
+        assert_eq!(
+            acm_in.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+            GearId::N1
+        );
+
+        // 1. Initial CONN_ACK feedback with strong outbound headroom jumps directly N1 -> N3.
+        let mut acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert_eq!(
+            acm.update_from_feedback(Some(18.0), Some(-20.0), Some(GearId::N3), true, 0),
+            GearId::N3
+        );
+
+        // 2. Narrow initial feedback with modest headroom (< +1.5 dB above target) steps +1.
+        let mut acm_mod = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert_eq!(
+            acm_mod.update_from_feedback(Some(16.0), Some(-18.0), Some(GearId::N3), true, 0),
+            GearId::N2
+        );
+
+        // 3. Subsequent clean RV0 ACK with >= +1.5 dB EWMA margin steps up in 1 over,
+        //    and >= +2.0 dB above the +2 rung jumps +2 (G0 -> N2). Shadow == Classic.
+        let mut acm_rec = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        acm_rec.snr_ewma_db = Some(14.0);
+        assert_eq!(
+            acm_rec.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
+            GearId::N2
+        );
+        let mut acm_j2 = AcmController::new(GearId::G0, GearId::G0, GearId::N3, true, true, 0.35);
+        let mut acm_sh = AcmController::new(GearId::G0, GearId::G0, GearId::N3, true, true, 0.35)
+            .with_mode(AcmMode::Shadow);
+        acm_j2.snr_ewma_db = Some(14.0);
+        acm_sh.snr_ewma_db = Some(14.0);
+        assert_eq!(
+            acm_j2.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
+            GearId::N2
+        );
+        assert_eq!(
+            acm_sh.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
+            GearId::N2
+        );
+
+        // 4. Every narrow gear's real packed max DATA / DATA_BURST (with 11-char callsigns and
+        //    incompressible payloads) stays safely within 180 PHY blocks and <= 20.5 s airtime,
+        //    and within the L1 header Chase-combining TTL.
+        let phy = ohf_phy::HarqPhyModem::default();
+        let src = CallsignAddress::parse("KH6/W1ABC-1").unwrap();
+        let dst = CallsignAddress::parse("VP2E/W1AB/P").unwrap();
+        for gp in &NARROW_GEAR_LADDER {
+            let wire = if gp.max_subframes <= 1 {
+                let mut f = L2Frame::new(FrameType::Data, src.clone(), dst.clone());
+                f.seq = 1;
+                f.stream_id = 2;
+                f.session_id = 1;
+                f.payload = vec![0x55u8; gp.max_chunk_bytes];
+                pack_l2_frame(&f).unwrap()
+            } else {
+                let mut f = L2Frame::new(FrameType::DataBurst, src.clone(), dst.clone());
+                f.seq = 1;
+                f.stream_id = 2;
+                f.session_id = 1;
+                f.subframes = (0..gp.max_subframes)
+                    .map(|i| SubFrame {
+                        stream_id: 2,
+                        flags: FrameFlags::default().to_u8(),
+                        stream_offset: (i * gp.max_chunk_bytes) as u32,
+                        payload: vec![0x55u8; gp.max_chunk_bytes],
+                    })
+                    .collect();
+                pack_l2_frame(&f).unwrap()
+            };
+            let tx = phy
+                .encode_harq_burst_default(&wire, gp.gear_id, "KH6/W1ABC-1", 1, 0)
+                .expect("narrow max DATA_BURST encodes cleanly");
+            assert!(
+                tx.header.n_payload_blocks <= 180,
+                "{:?} max DATA_BURST exceeds 180 blocks: {}",
+                gp.gear_id,
+                tx.header.n_payload_blocks
+            );
+            assert!(
+                tx.duration_sec <= 20.5,
+                "{:?} max DATA_BURST exceeds 20.5 s safety margin below 25 s PTT TOT: {:.2}s",
+                gp.gear_id,
+                tx.duration_sec
+            );
+            assert!(
+                tx.duration_sec + 15.0 <= ohf_phy::HarqPhyModem::HEADER_COMBINE_TTL_SEC,
+                "{:?} burst ({:.2}s) + 15 s retry timeout exceeds HEADER_COMBINE_TTL_SEC ({:.1}s)",
+                gp.gear_id,
+                tx.duration_sec,
+                ohf_phy::HarqPhyModem::HEADER_COMBINE_TTL_SEC
+            );
+        }
     }
 }

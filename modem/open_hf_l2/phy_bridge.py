@@ -119,7 +119,8 @@ def _interleaver_tag_for_rv(rv: int) -> int:
 class HARQPhyModem:
     """Phase 3 IR-HARQ-capable UW-SC-FDE physical-layer modem built on BenchModem (L1 Wire v2)."""
 
-    HEADER_COMBINE_TTL_SEC = 25.0
+    # 45 s covers 19.34 s narrow DATA_BURSTs + PTT overhead + up to 15 s narrow/responder retry timeouts.
+    HEADER_COMBINE_TTL_SEC = 45.0
 
     def __init__(self, sim_cfg: SimConfig | None = None, max_harq_entries: int = 16) -> None:
         self.bench = BenchModem(sim_cfg)

@@ -174,7 +174,11 @@ def test_l2_v2_wire_formats_and_11char_callsigns() -> None:
             subframes=test_subs,
         )
         tx_b = phy.encode_harq_burst(pack_l2_frame(f), gear_id=gp.gear_id, callsign="W1AAA", seq_num=1, rv=0)
-        assert tx_b.header.n_payload_blocks <= 120, f"{gp.gear_id} max DATA_BURST too large: {tx_b.header.n_payload_blocks} blocks"
+        max_blks = 180 if gp.narrow_mode else 120
+        assert tx_b.header.n_payload_blocks <= max_blks, (
+            f"{gp.gear_id} max DATA_BURST too large: {tx_b.header.n_payload_blocks} blocks (limit {max_blks})"
+        )
+        assert tx_b.duration_sec <= 20.5, f"{gp.gear_id} max DATA_BURST too long for 25s PTT TOT: {tx_b.duration_sec:.2f}s"
 
     print("[PASS] L2 v2 wire formats: 8B 11-char callsigns, 32B 1-CW bitmap SACK, DATA_BURST partial salvage")
 

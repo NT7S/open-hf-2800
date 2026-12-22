@@ -223,9 +223,115 @@ def test_connect_handshake_advertises_wide_n1_bridge() -> None:
     print("[PASS] CONNECT / CONN_ACK advertise the wide-ladder N1 bridge")
 
 
+def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
+    """OHF500 Phase A: fast CONN_ACK jump, 1-ACK headroom upshift, and adaptive N2/N3 SACK + step-down."""
+    # 0. Inbound-only handle_connect (rx_snr_db=None, including duplicate CONNECT) never upshifts responder
+    acm_in = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm_in.update_from_feedback(rx_snr_db=None, rx_evm_db=None, peer_recommended_gear="N3", acked=True, rv_used=0) == "N1"
+    assert acm_in.update_from_feedback(rx_snr_db=None, rx_evm_db=None, peer_recommended_gear="N3", acked=True, rv_used=0) == "N1"
+
+    # 1. Narrow ACM jumps directly on initial CONN_ACK when headroom >= +1.5 dB, +1 otherwise, and 1-ACK/jump2
+    acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-20.0, peer_recommended_gear="N3", acked=True, rv_used=0) == "N3"
+
+    acm_mod = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm_mod.update_from_feedback(rx_snr_db=16.0, rx_evm_db=-18.0, peer_recommended_gear="N3", acked=True, rv_used=0) == "N2"
+
+    acm2 = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    acm2.snr_ewma_db = 14.0
+    assert acm2.update_from_feedback(rx_snr_db=14.0, rx_evm_db=-16.0, peer_recommended_gear="N2", acked=True, rv_used=0) == "N2"
+
+    acm_j2 = ACMController(initial_gear="G0", min_gear="G0", max_gear="N3", narrow_only=True)
+    acm_j2.snr_ewma_db = 14.0
+    assert acm_j2.update_from_feedback(rx_snr_db=14.0, rx_evm_db=-16.0, peer_recommended_gear="N2", acked=True, rv_used=0) == "N2"
+
+    assert HARQPhyModem.HEADER_COMBINE_TTL_SEC >= 40.0, "header Chase-combining TTL must cover 19.34 s narrow retries"
+
+    # 2. Adaptive narrow SACK requires fresh outbound SNR, stays N1 for stateless DGRAMs,
+    #    blocks ping-pong after force_robust until a newer outbound report, and holds G0 on 3rd dup.
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5001)
+    eng = OpenHFLinkEngine("K5PO", hub.register("K5PO"), narrow_only=True, initial_gear="N1", ack_timeout_sec=6.0)
+    peer = CallsignAddress.parse("NT7S-2")
+    other = CallsignAddress.parse("W7AW")
+    eng.state = "CONNECTED"
+    eng.peer_addr = peer
+    eng.session_id = 77
+    eng.acm.current_idx = eng.acm.index_map["N3"]
+
+    def _pop_sack_gear(dst: CallsignAddress, sid: int, snr: float, evm: float, ok: bool = True, force_robust: bool = False) -> str:
+        rx = _make_narrow_rx(snr, evm, 0.0)
+        eng._send_sack(dst, 10, ok, 0, rx, reply_narrow=True, session_id=sid, force_robust=force_robust)
+        return str(eng._pending_control_tx.pop().gear_id)
+
+    # No outbound report yet -> must stay N1
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N1"
+    eng.acm.snr_ewma_db = 19.0
+    eng._outbound_report_mono = time.monotonic()
+
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N3", "strong N3 narrow session should send N3 SACK"
+    assert _pop_sack_gear(other, 0, 19.0, -21.0) == "N1", "stateless DGRAM ACK must stay at N1"
+    assert _pop_sack_gear(peer, 77, 14.5, -16.0) == "N2", "mid-strong N2 narrow session should send N2 SACK"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, ok=False) == "N1", "HARQ NACK must stay at robust N1"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N3"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "N1"
+    # Next normal burst must NOT ping-pong back to N3 until a newer outbound report arrives!
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N1"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "G0"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "G0"
+    # Fresh outbound report re-enables N3 SACK
+    eng._outbound_report_mono = time.monotonic() + 1.0
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N3"
+
+    # 3. Wide fallback keeps nimble G0=48x1 / N1=96x1 while narrow uses 96x1 / 128x3, and a late
+    #    ok=True SACK for a just-rechunked sequence clears superseded bytes instead of livelocking.
+    assert GEAR_LADDER[GEAR_INDEX["G0"]].max_chunk_bytes == 48
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_chunk_bytes == 96
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_subframes == 1
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["G0"]].max_chunk_bytes == 96
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_chunk_bytes == 128
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_subframes == 3
+
+    hub_r = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5002)
+    eng_w = OpenHFLinkEngine("W1AAA", hub_r.register("W1AAA"), initial_gear="G2", max_gear="G4", ack_timeout_sec=1.0)
+    peer_w = CallsignAddress.parse("W2BBB")
+    eng_w.state = "CONNECTED"
+    eng_w.peer_addr = peer_w
+    eng_w.session_id = 0x414
+    eng_w.open_stream(2, name="file", urgent=False, compressible=False)
+    eng_w.send_stream_data(2, bytes(i & 0xFF for i in range(1500)), compressible=False)
+    nxt = eng_w._pick_next_data_frame()
+    assert nxt is not None
+    frm, g_id, subs = nxt
+    old_seq = frm.seq
+    eng_w._set_in_flight(frm, gear_id=g_id, subframes=subs)
+    eng_w.acm.current_idx = eng_w.acm.index_map["G0"]
+    assert eng_w._rechunk_in_flight_for_current_gear(eng_w._in_flight) is not None
+    assert eng_w._in_flight is not None and eng_w._in_flight.seq != old_seq
+    assert len(eng_w._in_flight.subframes[0].raw_data) == 48
+    late_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=peer_w,
+        dst=CallsignAddress.parse("W1AAA"),
+        seq=99,
+        session_id=0x414,
+        meta={"ack_seq": old_seq, "ok": True, "snr": 10.0, "evm": -12.0, "rec_gear": "G2"},
+    )
+    phy_w = HARQPhyModem()
+    bb_sack = phy_w.encode_harq_burst(pack_l2_frame(late_sack), "G1", "W2BBB", 99, 0).baseband_iq
+    eng_w._handle_rx_packet(
+        RxBurstPacket(samples=bb_sack, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide")
+    )
+    assert eng_w._in_flight is None, "late OK SACK must clear superseded rechunked in_flight"
+    assert not eng_w._retry_subframes, "covered 0..1024 retry bytes must be removed"
+    assert eng_w._streams[2].tx_acked_offset == 1024
+    assert len(eng_w._streams[2].tx_buf) == 476
+    print("[PASS] OHF500 Phase A: fast narrow ACM, adaptive N2/N3 SACK, wide G0/N1 isolation & late-SACK recovery")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
     test_asymmetric_sack_n1_reply_data_yield_and_retry_separation()
     test_connect_handshake_advertises_wide_n1_bridge()
+    test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown()
     print("[PASS] All skywave ACM & collision fixes passed!")

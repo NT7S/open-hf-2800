@@ -225,7 +225,9 @@ impl Default for HarqPhyModem {
 }
 
 impl HarqPhyModem {
-    pub const HEADER_COMBINE_TTL_SEC: f64 = 25.0;
+    /// Header Chase-combining soft-LLR TTL (45 s covers 19.34 s narrow DATA_BURSTs + PTT + up to
+    /// 15 s narrow/responder retry timeouts).
+    pub const HEADER_COMBINE_TTL_SEC: f64 = 45.0;
 
     pub fn new(max_harq_entries: usize) -> Self {
         Self {
