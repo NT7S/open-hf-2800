@@ -50,6 +50,28 @@ from .sync import (
     track_fine_cfo_and_sro_from_uws,
 )
 
+H_PROFILE_BINS = 16
+
+
+def summarize_h_profile_db(h_blocks: np.ndarray, bins: int = H_PROFILE_BINS) -> list[float]:
+    """Summarize (n_blocks, n_block) FFT channel H(f) into fftshifted normalized dB bins."""
+    arr = np.asarray(h_blocks)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0 or bins <= 0:
+        return []
+    n_block = arr.shape[1]
+    pwr = np.mean(np.abs(arr) ** 2, axis=0)
+    half = n_block // 2
+    shifted = np.concatenate([pwr[half:], pwr[:half]])
+    out_bins = min(bins, n_block)
+    db_vals = []
+    for b in range(out_bins):
+        lo = (b * n_block) // out_bins
+        hi = min(n_block, max(lo + 1, ((b + 1) * n_block) // out_bins))
+        mean_p = float(np.mean(shifted[lo:hi]))
+        db_vals.append(10.0 * math.log10(max(mean_p, 1e-12)))
+    med = float(np.median(db_vals))
+    return [round(v - med, 1) for v in db_vals]
+
 
 @dataclass
 class TxResult:
@@ -384,10 +406,12 @@ class BenchModem:
         if not np.any(active) and n_taps > 0:
             active[int(np.argmax(pdp))] = True
 
-        # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer)
+        # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer).
+        # Uses Re(sum) (post-CFO-removal) so an uncompensated residual phase rotation or mid-burst
+        # CFO step drops the coherence reported to ACM instead of masquerading as static ~1.0.
         if n_blocks >= 2:
             h_act = h_arr[:, active]
-            num_mean = float(np.abs(np.sum(np.conj(h_act[:-1]) * h_act[1:]))) / float(n_blocks)
+            num_mean = max(0.0, float(np.real(np.sum(np.conj(h_act[:-1]) * h_act[1:])))) / float(n_blocks)
             p_tot = 0.5 * float(
                 np.mean(
                     np.sum(h_act[:-1].real ** 2 + h_act[:-1].imag ** 2, axis=1)
@@ -1270,6 +1294,7 @@ class BenchModem:
         # and channel coherence is high enough that peak shifts reflect true clock SRO (not multipath fading)
         burst_syms = n_total_blocks * n_block
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
+        sro_pre_params: tuple[float, float] | None = None
         if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
             pre_pad = min(int(math.floor(pay_origin)), 256)
@@ -1296,6 +1321,7 @@ class BenchModem:
             sub_corr = sub_corr * np.exp(-2j * np.pi * trk_post.fine_cfo_hz * t_sub)
             mf_final = _fast_matched_filter_bb(sub_corr, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
             start_final = local_start
+            sro_pre_params = (rate_ratio, float(trk_post.fine_cfo_hz))
         else:
             mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
             start_final = pay_origin
@@ -1308,10 +1334,11 @@ class BenchModem:
         total_coded_bits = n_cw_pay * ldpc_pay.n_bits
 
         n_all_syms = n_uw + n_total_blocks * n_block
-        all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
-        all_rx_syms, _ = self._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
+        all_rx_syms_raw = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
+        all_rx_syms_notched, n_notches = self._suppress_narrowband_qrm(all_rx_syms_raw, narrow_mode=narrow)
+        notch_omegas: list[float] = list(getattr(self, "_last_notch_omegas", [])) if n_notches > 0 else []
         all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
-            rx_syms=all_rx_syms,
+            rx_syms=all_rx_syms_notched,
             n_blocks=n_total_blocks,
             n_data=n_data,
             n_uw=n_uw,
@@ -1338,6 +1365,73 @@ class BenchModem:
 
         raw_pay_bytes = bits_to_bytes(pay_info_bits)
         payload, pay_ok = unpack_payload_with_crc32(raw_pay_bytes, hdr.payload_len)
+
+        # 25-tap preamble-aided wide CIR fallback (`PRE25+g_k`), matching HARQPhyModem / Rust ohf-phy.
+        if not narrow and (not pay_ok or (evm_db + est_snr_db) > 2.5):
+            if notch_omegas:
+                _, dop_coh = self.measure_uw_channel_metrics(
+                    all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+                )
+                eff_coh = max(trk_full.uw_coherence, dop_coh)
+            else:
+                eff_coh = trk_full.uw_coherence
+            if eff_coh >= 0.96:
+                pre_len = len(get_preamble_symbols(False))
+                pre_span_i = pre_len * sps
+                pre_span = float(pre_span_i)
+                pre_syms: np.ndarray | None = None
+                if start_final >= pre_span:
+                    pre_syms = _sample_symbols_fractional(mf_final, start_final - pre_span, pre_len, sps)
+                elif pay_origin >= pre_span:
+                    origin_floor = max(0, int(math.floor(pay_origin)))
+                    pad = 256
+                    win_lo = max(0, origin_floor - pre_span_i - pad)
+                    win_hi = min(len(bb_final), origin_floor + pad + 1)
+                    if win_hi > win_lo:
+                        if sro_pre_params is not None:
+                            rate_ratio_p, post_cfo_p = sro_pre_params
+                            pre_corr = resample_fractional_sro(bb_final[win_lo:win_hi], rate_ratio=rate_ratio_p)
+                            local_pay = (pay_origin - win_lo) / rate_ratio_p
+                            t_pre = np.arange(len(pre_corr), dtype=np.float64) / self.sim_cfg.fs_hz
+                            pre_bb = pre_corr * np.exp(-2j * np.pi * post_cfo_p * t_pre)
+                        else:
+                            pre_bb = bb_final[win_lo:win_hi]
+                            local_pay = pay_origin - win_lo
+                        if local_pay >= pre_span:
+                            mf_pre = _fast_matched_filter_bb(
+                                pre_bb, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM
+                            )
+                            pre_syms = _sample_symbols_fractional(mf_pre, local_pay - pre_span, pre_len, sps)
+                if pre_syms is not None and notch_omegas:
+                    pre_syms = self._apply_narrowband_notches(pre_syms, notch_omegas)
+                if pre_syms is not None:
+                    cir_pre = self.estimate_preamble_wide_cir(
+                        pre_syms, pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
+                    )
+                    if cir_pre is not None:
+                        alt_bits, alt_eq, alt_hb, _, alt_snr, alt_evm = self._equalize_and_decode_blocks(
+                            rx_syms=pay_rx_syms,
+                            n_blocks=hdr.n_payload_blocks,
+                            n_data=n_data,
+                            n_uw=n_uw,
+                            l_pre=l_pre,
+                            l_post=l_post,
+                            const_name=gear.modulation,
+                            code_rate=gear.code_rate,
+                            n_cw=n_cw_pay,
+                            interleaver_tag=1,
+                            turbo_passes=turbo_passes,
+                            llr_clip=blk_cfg.llr_clip,
+                            cir=cir_pre,
+                        )
+                        alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
+                        h_prof_uw = summarize_h_profile_db(H_pay)
+                        has_both_edges = len(h_prof_uw) >= 4 and (-h_prof_uw[0] >= 3.0) and (-h_prof_uw[-1] >= 3.0)
+                        if (alt_ok and not pay_ok) or (
+                            alt_ok and pay_ok and has_both_edges and eff_coh >= 0.985 and alt_evm < evm_db - 1.5
+                        ):
+                            eq_syms, H_pay, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
+                            payload, pay_ok = alt_pay, True
 
         ch_freqs = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
         ch_H_mean = np.fft.fftshift(np.mean(H_pay, axis=0))

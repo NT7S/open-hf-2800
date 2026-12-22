@@ -50,7 +50,14 @@ from open_hf_bench.framing import (  # noqa: E402
     unpack_header,
     unpack_payload_with_crc32,
 )
-from open_hf_bench.modem import BenchModem, TxResult, _sample_symbols_fractional, header_is_consistent  # noqa: E402
+from open_hf_bench.modem import (  # noqa: E402
+    BenchModem,
+    H_PROFILE_BINS,
+    TxResult,
+    _sample_symbols_fractional,
+    header_is_consistent,
+    summarize_h_profile_db,
+)
 from open_hf_bench.sync import (  # noqa: E402
     SyncAcquisition,
     TrackingEstimate,
@@ -94,29 +101,6 @@ class HARQRxResult:
     tracking: TrackingEstimate | None = None
     raw_decoded_bytes: bytes = b""  # Exposed on outer CRC-32 failure so DATA_BURST can salvage intact subframes (#11)
     eq_symbols: np.ndarray | None = None  # Equalized payload symbols for OHFT constellation telemetry
-
-
-H_PROFILE_BINS = 16
-
-
-def summarize_h_profile_db(h_blocks: np.ndarray, bins: int = H_PROFILE_BINS) -> list[float]:
-    """Summarize (n_blocks, n_block) FFT channel H(f) into fftshifted normalized dB bins."""
-    arr = np.asarray(h_blocks)
-    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0 or bins <= 0:
-        return []
-    n_block = arr.shape[1]
-    pwr = np.mean(np.abs(arr) ** 2, axis=0)
-    half = n_block // 2
-    shifted = np.concatenate([pwr[half:], pwr[:half]])
-    out_bins = min(bins, n_block)
-    db_vals = []
-    for b in range(out_bins):
-        lo = (b * n_block) // out_bins
-        hi = min(n_block, max(lo + 1, ((b + 1) * n_block) // out_bins))
-        mean_p = float(np.mean(shifted[lo:hi]))
-        db_vals.append(10.0 * math.log10(max(mean_p, 1e-12)))
-    med = float(np.median(db_vals))
-    return [round(v - med, 1) for v in db_vals]
 
 
 def doppler_hz_from_coherence(coh: float, block_dur_sec: float) -> float:

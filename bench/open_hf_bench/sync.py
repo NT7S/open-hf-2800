@@ -548,7 +548,11 @@ def track_fine_cfo_and_sro_from_uws(
         uw_corrs[k] = best_c
         uw_weights[k] = max(best_m2, 1e-12)
 
-    # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block))
+    # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block)).
+    # Pre-CFO-removal tracker coherence MUST use complex magnitude |mean_adj| rather than Re():
+    # `mean_adj` still carries the residual coarse CFO rotation removed via `fine_cfo` below.
+    # Post-CFO-removal stages (`_estimate_uw_cirs`, `measure_uw_channel_metrics`, `_cancel_uw_mains_hum`,
+    # and `estimate_preamble_wide_cir` `g_coh`) use Re(sum) to detect residual phase rotation.
     adj = np.conj(uw_corrs[:-1]) * uw_corrs[1:]
     mean_adj = complex(np.sum(adj))
     adj_den = max(float(np.sum(np.abs(uw_corrs[:-1]) * np.abs(uw_corrs[1:]))), 1e-12)

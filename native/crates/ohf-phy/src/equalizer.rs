@@ -154,6 +154,9 @@ pub fn measure_uw_channel_metrics(
     // Active-tap LS-noise-debiased adjacent-UW temporal coherence:
     //   E[h_k^H h_{k+1}] is unbiased by independent UW thermal noise, whereas
     //   E[||h_k||^2] = P_sig + sigma_w^2 * sum_{t in active} ||pinv_ls[t, :]||^2.
+    // Runs post-CFO-removal, so use Re(sum).max(0) rather than |sum|: a residual constant
+    // per-block phase rotation (mid-burst CFO step or TCXO drift) drops coherence proportionally
+    // to cos(dphi) so ACM and telemetry see the rotation instead of reading ~1.0.
     let coh = if n_blocks >= 2 {
         let mut num_c = Complex64::new(0.0, 0.0);
         let mut p_tot_sum = 0.0f64;
@@ -169,7 +172,7 @@ pub fn measure_uw_channel_metrics(
             }
         }
         let inv_nb = 1.0 / (n_blocks as f64);
-        let num_mean = num_c.norm() * inv_nb;
+        let num_mean = num_c.re.max(0.0) * inv_nb;
         let p_tot = p_tot_sum * inv_nb;
         let mut tr_active = 0.0f64;
         for (t, &is_act) in active.iter().enumerate() {
@@ -1250,6 +1253,39 @@ mod tests {
             cir_agc.est_snr_db > 12.5 && cir_agc.est_snr_db < 20.5,
             "AGC-drop est_snr_db at +16 dB must stay near +16 dB, got {:.2} dB",
             cir_agc.est_snr_db
+        );
+    }
+
+    #[test]
+    fn measure_uw_channel_metrics_drops_coherence_on_residual_phase_rotation() {
+        let n_blocks = 12usize;
+        let (n_data, n_uw, l_pre, l_post, baud) = (96usize, 32usize, 3usize, 11usize, 2400.0f64);
+        let n_block = n_data + n_uw;
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let mut static_rx = vec![Complex64::new(0.0, 0.0); n_uw + n_blocks * n_block];
+        for k in 0..=n_blocks {
+            let off = k * n_block;
+            static_rx[off..off + n_uw].copy_from_slice(&uw);
+        }
+        // Apply a constant +3.0 Hz residual phase rotation (~57.6 deg/block at 2400 Bd, 128 sym/blk).
+        // Complex magnitude |sum| is blind (~1.0); Re(sum).max(0) drops to cos(57.6 deg) ~= 0.536,
+        // well below ACM's 0.85 / 0.935 coherence ceilings.
+        let mut rot_rx = static_rx.clone();
+        for (i, s) in rot_rx.iter_mut().enumerate() {
+            let ph = TAU * 3.0 * (i as f64) / baud;
+            *s *= Complex64::new(ph.cos(), ph.sin());
+        }
+        let (_, coh_static) =
+            measure_uw_channel_metrics(&static_rx, n_blocks, n_data, n_uw, l_pre, l_post, baud);
+        let (_, coh_rot) =
+            measure_uw_channel_metrics(&rot_rx, n_blocks, n_data, n_uw, l_pre, l_post, baud);
+        assert!(
+            coh_static > 0.99,
+            "static channel coherence should stay > 0.99, got {coh_static:.4}"
+        );
+        assert!(
+            coh_rot < 0.65,
+            "residual +3 Hz rotation must drop reported ACM coherence well below 0.85, got {coh_rot:.4}"
         );
     }
 }

@@ -19,6 +19,7 @@ for _p in (_ROOT / "modem", _ROOT / "sim", _ROOT / "bench"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from open_hf_bench.modem import BenchModem
 from open_hf_bench.sync import get_preamble_symbols, resample_fractional_sro
 from open_hf_l2.phy_bridge import HARQPhyModem
 from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence
@@ -198,8 +199,43 @@ def test_preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi() -> Non
     assert cir is not None and cir[3] > 25.0, f"expected lag-+16 est_snr_db > 25 dB, got {None if cir is None else cir[3]}"
 
 
+def test_bench_modem_decodes_hb9ak_g4_via_preamble_cir() -> None:
+    """BenchModem.decode_baseband shares PRE25 rescue parity with HARQPhyModem / Rust ohf-phy."""
+    rng = np.random.default_rng(114001)
+    bench = BenchModem()
+    payload = rng.integers(0, 256, size=1200, dtype=np.uint8).tobytes()
+    tx = bench.encode_burst(payload, gear_id="G4", callsign="HB9AK-13", seq_num=58409)
+    _, _, sps, _, _, _, _, _ = bench._mode_geom(False)
+    filtered = _apply_hb9ak_filter(tx.baseband_iq, sps)
+    zpad = np.zeros(2400, dtype=np.complex128)
+    r = bench.decode_baseband(np.concatenate([zpad, filtered, zpad]), mode="wide")
+    assert r.payload_ok and r.payload == payload, f"BenchModem HB9AK G4 failed (evm={r.evm_db:.2f} dB)"
+    assert r.evm_db < -25.0, f"expected BenchModem PRE25 EVM < -25 dB, got {r.evm_db:.2f} dB"
+
+
+def test_measure_uw_channel_metrics_drops_coherence_on_residual_rotation() -> None:
+    """Post-CFO coherence fed to ACM uses Re(sum) so residual phase rotation drops below ACM's ceiling."""
+    bench = BenchModem()
+    n_blocks = 12
+    n_data, n_uw, l_pre, l_post, baud = 96, 32, 3, 11, 2400.0
+    n_block = n_data + n_uw
+    uw = zadoff_chu_sequence(n_uw, root=bench.ZC_ROOT)
+    static_rx = np.zeros(n_uw + n_blocks * n_block, dtype=np.complex128)
+    for k in range(n_blocks + 1):
+        off = k * n_block
+        static_rx[off : off + n_uw] = uw
+    t_sym = np.arange(len(static_rx), dtype=np.float64) / baud
+    rot_rx = static_rx * np.exp(2j * np.pi * 3.0 * t_sym)
+    _, coh_static = bench.measure_uw_channel_metrics(static_rx, n_blocks, n_data, n_uw, l_pre, l_post, baud)
+    _, coh_rot = bench.measure_uw_channel_metrics(rot_rx, n_blocks, n_data, n_uw, l_pre, l_post, baud)
+    assert coh_static > 0.99, f"static coherence should stay > 0.99, got {coh_static:.4f}"
+    assert coh_rot < 0.65, f"residual +3 Hz rotation must drop ACM coherence below 0.85, got {coh_rot:.4f}"
+
+
 if __name__ == "__main__":
     test_mid_burst_cfo_step_narrow_n3_decodes_cleanly()
     test_sharp_2400hz_ssb_filter_g4_decodes_via_preamble_cir()
     test_preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi()
-    print("PASS: test_issue113_eq_hardening.py (3/3)")
+    test_bench_modem_decodes_hb9ak_g4_via_preamble_cir()
+    test_measure_uw_channel_metrics_drops_coherence_on_residual_rotation()
+    print("PASS: test_issue113_eq_hardening.py (5/5)")

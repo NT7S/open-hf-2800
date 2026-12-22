@@ -715,6 +715,11 @@ pub fn track_fine_cfo_and_sro_from_uws(
         mean_adj += uw_corrs[k].conj() * uw_corrs[k + 1];
         adj_den += uw_corrs[k].norm() * uw_corrs[k + 1].norm();
     }
+    // Pre-CFO-removal tracker coherence MUST use complex magnitude |mean_adj| rather than Re():
+    // `mean_adj = |mean_adj| * exp(j * 2*pi*fine_cfo*dt_block)` still carries the residual coarse
+    // CFO rotation (often 1-4 Hz -> 20-140 deg/block), which `fine_cfo_hz` removes on the next line.
+    // Post-CFO-removal stages (`estimate_uw_cirs`, `measure_uw_channel_metrics`, `cancel_uw_mains_hum`,
+    // and `estimate_preamble_wide_cir::g_coh`) all use `Re(sum).max(0)` to catch residual rotation.
     let uw_coherence = (mean_adj.norm() / adj_den.max(1e-12)).clamp(0.0, 1.0);
     let dt_block = (n_block as f64) / baud;
     let fine_cfo_hz = mean_adj.im.atan2(mean_adj.re) / (2.0 * PI * dt_block);
