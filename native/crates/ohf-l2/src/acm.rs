@@ -33,11 +33,29 @@ pub const GEAR_LADDER: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G7, narrow_mode: false, net_bps: 10500, min_snr_db: 24.0,  upshift_snr_db: 25.5,  max_chunk_bytes: 1080, max_subframes: 6 },
 ];
 
-pub const NARROW_GEAR_LADDER: [GearProfile; 4] = [
+/// Legacy 4-rung 500 Hz Narrowband ladder (`G0`, `N1`–`N3`) used when talking to v0.5/v0.6 peers
+/// that do not advertise `FLAG_NARROW_V2` (`0x20`).
+pub const NARROW_GEAR_LADDER_LEGACY: [GearProfile; 4] = [
     GearProfile { gear_id: GearId::G0, narrow_mode: true, net_bps: 80,  min_snr_db: 0.0,  upshift_snr_db: -99.0, max_chunk_bytes: 96,  max_subframes: 1 },
     GearProfile { gear_id: GearId::N1, narrow_mode: true, net_bps: 240, min_snr_db: 5.0,  upshift_snr_db: 6.5,   max_chunk_bytes: 128, max_subframes: 3 },
     GearProfile { gear_id: GearId::N2, narrow_mode: true, net_bps: 480, min_snr_db: 10.0, upshift_snr_db: 11.5,  max_chunk_bytes: 160, max_subframes: 5 },
     GearProfile { gear_id: GearId::N3, narrow_mode: true, net_bps: 720, min_snr_db: 14.0, upshift_snr_db: 15.5,  max_chunk_bytes: 224, max_subframes: 6 },
+];
+
+/// Full 7-rung OHF500 Phase B Narrowband ladder (`G0`, `N0`, `N1`, `N1H`, `N2H`, `N4`, `N5`),
+/// unlocked automatically when both stations negotiate `FLAG_NARROW_V2` (`0x20`).
+/// Strictly monotonic in both SNR and PHY rate (`80 -> 178 -> 240 -> 450 -> 762 -> 1000 -> 1500 bps`),
+/// using higher data duty cycle (`32/16`, `40/16`, `48/16`) on Phase B gears while keeping the
+/// 16-symbol Zadoff-Chu UW for fading/Doppler robustness. Every gear stays within `<= 19.4 s`
+/// air time (>5.5 s below 25 s PTT watchdog TOT).
+pub const NARROW_GEAR_LADDER: [GearProfile; 7] = [
+    GearProfile { gear_id: GearId::G0,  narrow_mode: true, net_bps: 80,   min_snr_db: -2.0, upshift_snr_db: -99.0, max_chunk_bytes: 112, max_subframes: 1 },
+    GearProfile { gear_id: GearId::N0,  narrow_mode: true, net_bps: 178,  min_snr_db: 1.5,  upshift_snr_db: 2.5,   max_chunk_bytes: 152, max_subframes: 2 },
+    GearProfile { gear_id: GearId::N1,  narrow_mode: true, net_bps: 240,  min_snr_db: 4.0,  upshift_snr_db: 5.0,   max_chunk_bytes: 136, max_subframes: 3 },
+    GearProfile { gear_id: GearId::N1H, narrow_mode: true, net_bps: 450,  min_snr_db: 7.0,  upshift_snr_db: 7.8,   max_chunk_bytes: 164, max_subframes: 5 },
+    GearProfile { gear_id: GearId::N2H, narrow_mode: true, net_bps: 762,  min_snr_db: 11.4, upshift_snr_db: 12.2,  max_chunk_bytes: 240, max_subframes: 6 },
+    GearProfile { gear_id: GearId::N4,  narrow_mode: true, net_bps: 1000, min_snr_db: 15.2, upshift_snr_db: 16.0,  max_chunk_bytes: 320, max_subframes: 6 },
+    GearProfile { gear_id: GearId::N5,  narrow_mode: true, net_bps: 1500, min_snr_db: 20.5, upshift_snr_db: 21.5,  max_chunk_bytes: 480, max_subframes: 6 },
 ];
 
 pub fn gear_profile_for_mode(gear: GearId, narrow_session: bool) -> GearProfile {
@@ -50,9 +68,14 @@ pub fn gear_profile_for_mode(gear: GearId, narrow_session: bool) -> GearProfile 
         GearId::G5 => GEAR_LADDER[6],
         GearId::G6 => GEAR_LADDER[7],
         GearId::G7 => GEAR_LADDER[8],
-        GearId::N1 => if narrow_session { NARROW_GEAR_LADDER[1] } else { GEAR_LADDER[1] },
-        GearId::N2 => NARROW_GEAR_LADDER[2],
-        GearId::N3 => NARROW_GEAR_LADDER[3],
+        GearId::N0 => NARROW_GEAR_LADDER[1],
+        GearId::N1 => if narrow_session { NARROW_GEAR_LADDER[2] } else { GEAR_LADDER[1] },
+        GearId::N1H => NARROW_GEAR_LADDER[3],
+        GearId::N2 => NARROW_GEAR_LADDER_LEGACY[2],
+        GearId::N2H => NARROW_GEAR_LADDER[4],
+        GearId::N3 => NARROW_GEAR_LADDER_LEGACY[3],
+        GearId::N4 => NARROW_GEAR_LADDER[5],
+        GearId::N5 => NARROW_GEAR_LADDER[6],
     }
 }
 
@@ -78,20 +101,36 @@ fn effective_acm_snr(snr_db: f64, evm_db: Option<f64>, delay_spread_ms: f64) -> 
     eff_snr
 }
 
-/// Recommend best 500 Hz Narrow gear (`G0`, `N1`–`N3`) for a measured SNR/EVM.
+/// Recommend best legacy 500 Hz Narrow gear (`G0`, `N1`–`N3`) for a measured SNR/EVM.
 pub fn recommend_narrow_gear_for_snr(snr_db: f64, evm_db: Option<f64>) -> GearId {
-    recommend_narrow_gear_for_channel(snr_db, evm_db, 0.0)
+    recommend_narrow_gear_for_channel_ext(snr_db, evm_db, 0.0, false)
 }
 
-/// Recommend best 500 Hz Narrow gear (`G0`, `N1`–`N3`) with multipath-aware EVM allowance.
+/// Recommend best legacy 500 Hz Narrow gear (`G0`, `N1`–`N3`) with multipath-aware EVM allowance.
 pub fn recommend_narrow_gear_for_channel(
     snr_db: f64,
     evm_db: Option<f64>,
     delay_spread_ms: f64,
 ) -> GearId {
+    recommend_narrow_gear_for_channel_ext(snr_db, evm_db, delay_spread_ms, false)
+}
+
+/// Recommend best 500 Hz Narrow gear (`G0`–`N3` legacy, or full 7-rung `G0`–`N5` when
+/// `extended_narrow` is `true` after `FLAG_NARROW_V2` negotiation).
+pub fn recommend_narrow_gear_for_channel_ext(
+    snr_db: f64,
+    evm_db: Option<f64>,
+    delay_spread_ms: f64,
+    extended_narrow: bool,
+) -> GearId {
     let eff_snr = effective_acm_snr(snr_db, evm_db, delay_spread_ms);
-    let mut best = NARROW_GEAR_LADDER[0].gear_id;
-    for gp in &NARROW_GEAR_LADDER {
+    let ladder: &[GearProfile] = if extended_narrow {
+        &NARROW_GEAR_LADDER
+    } else {
+        &NARROW_GEAR_LADDER_LEGACY
+    };
+    let mut best = ladder[0].gear_id;
+    for gp in ladder {
         if eff_snr >= gp.upshift_snr_db {
             best = gp.gear_id;
         }
@@ -103,6 +142,11 @@ pub fn recommend_narrow_gear_for_channel(
 #[derive(Debug, Clone)]
 pub struct AcmController {
     pub narrow_only: bool,
+    /// When `true` (after `FLAG_NARROW_V2` negotiation), narrow sessions use the full 7-rung
+    /// [`NARROW_GEAR_LADDER`] (`G0`, `N0`, `N1`, `N1H`, `N2H`, `N4`, `N5`).
+    /// When `false`, narrow sessions stay strictly on [`NARROW_GEAR_LADDER_LEGACY`] (`G0`, `N1`–`N3`)
+    /// for 100% compatibility with v0.5/v0.6 stations.
+    pub extended_narrow: bool,
     pub min_idx: usize,
     pub max_idx: usize,
     pub current_idx: usize,
@@ -127,8 +171,16 @@ impl AcmController {
         narrow_only: bool,
         ewma_alpha: f64,
     ) -> Self {
+        let extended_narrow = narrow_only
+            && (initial_gear.is_narrow_v2_ext()
+                || min_gear.is_narrow_v2_ext()
+                || max_gear.is_narrow_v2_ext());
         let ladder: &[GearProfile] = if narrow_only {
-            &NARROW_GEAR_LADDER
+            if extended_narrow {
+                &NARROW_GEAR_LADDER
+            } else {
+                &NARROW_GEAR_LADDER_LEGACY
+            }
         } else {
             &GEAR_LADDER
         };
@@ -136,8 +188,9 @@ impl AcmController {
 
         let (min_idx, max_idx, current_idx) = if narrow_only {
             let min_i = find_idx(min_gear).unwrap_or(0);
-            let max_i = find_idx(max_gear).unwrap_or(NARROW_GEAR_LADDER.len() - 1);
-            let init_i = find_idx(initial_gear).unwrap_or(1); // N1
+            let max_i = find_idx(max_gear).unwrap_or(ladder.len() - 1);
+            let default_init = find_idx(GearId::N1).unwrap_or(1);
+            let init_i = find_idx(initial_gear).unwrap_or(default_init);
             (min_i, max_i.max(min_i), init_i.clamp(min_i, max_i.max(min_i)))
         } else {
             let g1_i = find_idx(GearId::G1).unwrap_or(2);
@@ -155,6 +208,7 @@ impl AcmController {
 
         Self {
             narrow_only,
+            extended_narrow,
             min_idx,
             max_idx,
             current_idx,
@@ -173,9 +227,46 @@ impl AcmController {
         self
     }
 
+    /// Switch a `narrow_only` controller between legacy 4-rung (`G0`, `N1`–`N3`) and Phase B
+    /// 7-rung (`G0`..`N5`) ladders while preserving the active gear and explicit floor/ceiling.
+    pub fn set_extended_narrow(&mut self, enabled: bool) {
+        if !self.narrow_only || self.extended_narrow == enabled {
+            return;
+        }
+        let old_ladder = self.ladder();
+        let cur_g = old_ladder[self.current_idx].gear_id;
+        let min_g = old_ladder[self.min_idx].gear_id;
+        let max_g = old_ladder[self.max_idx].gear_id;
+        let was_at_top = self.max_idx == old_ladder.len() - 1;
+
+        self.extended_narrow = enabled;
+        let new_ladder = self.ladder();
+        let find_or_below = |g: GearId| -> usize {
+            if let Some(i) = new_ladder.iter().position(|p| p.gear_id == g) {
+                return i;
+            }
+            let target_bps = gear_profile_for_mode(g, true).net_bps;
+            new_ladder
+                .iter()
+                .rposition(|p| p.net_bps <= target_bps)
+                .unwrap_or(0)
+        };
+        self.min_idx = find_or_below(min_g);
+        self.max_idx = if was_at_top {
+            new_ladder.len() - 1
+        } else {
+            find_or_below(max_g).max(self.min_idx)
+        };
+        self.current_idx = find_or_below(cur_g).clamp(self.min_idx, self.max_idx);
+    }
+
     pub fn ladder(&self) -> &'static [GearProfile] {
         if self.narrow_only {
-            &NARROW_GEAR_LADDER
+            if self.extended_narrow {
+                &NARROW_GEAR_LADDER
+            } else {
+                &NARROW_GEAR_LADDER_LEGACY
+            }
         } else {
             &GEAR_LADDER
         }
@@ -432,25 +523,40 @@ impl AcmController {
                 // must never upshift), and step up after 1 clean RV0 ACK when EWMA SNR clears the
                 // next rung by >= +1.5 dB.
                 if is_initial_feedback && rx_snr_db.is_some() {
-                    let jump_all =
-                        rx_snr_db.is_some_and(|s| s >= ladder[target_idx].upshift_snr_db + 1.5);
-                    self.current_idx = if jump_all {
-                        target_idx
+                    if self.extended_narrow {
+                        // Phase B 7-rung narrow ladder has fine ~2-4 dB steps and target_idx
+                        // already cleared `eff_snr >= upshift_snr_db` (including the EVM guard
+                        // and hysteresis margin above `min_snr_db`). Jump directly to target_idx
+                        // on CONN_ACK so short messages never burn extra 19 s ramp overs.
+                        self.current_idx = target_idx;
                     } else {
-                        (self.current_idx + 1).min(target_idx)
-                    };
+                        let jump_all =
+                            rx_snr_db.is_some_and(|s| s >= ladder[target_idx].upshift_snr_db + 1.5);
+                        self.current_idx = if jump_all {
+                            target_idx
+                        } else {
+                            (self.current_idx + 1).min(target_idx)
+                        };
+                    }
                     self.consecutive_rv0_acks = 0;
                 } else if !is_initial_feedback {
+                    let margin2 = if self.extended_narrow { 0.8 } else { 2.0 };
+                    let margin1 = if self.extended_narrow { 0.5 } else { 1.5 };
                     let jump2 = target_idx >= self.current_idx + 2
                         && self.snr_ewma_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
-                                && s >= ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                                && s >= ladder[self.current_idx + 2].upshift_snr_db + margin2
                         });
+                    let next_up = ladder.get(self.current_idx + 1).map(|g| g.upshift_snr_db);
+                    let peer_confirmed_step1 = self.extended_narrow
+                        && self.consecutive_rv0_acks >= 1
+                        && peer_recommended_gear.is_some()
+                        && next_up.is_some_and(|u| rx_snr_db.is_some_and(|s| s >= u));
                     let step1_fast = self.consecutive_rv0_acks >= 1
-                        && self.snr_ewma_db.is_some_and(|s| {
-                            self.current_idx + 1 < ladder.len()
-                                && s >= ladder[self.current_idx + 1].upshift_snr_db + 1.5
-                        });
+                        && (peer_confirmed_step1
+                            || next_up.is_some_and(|u| {
+                                self.snr_ewma_db.is_some_and(|s| s >= u + margin1)
+                            }));
                     if jump2 {
                         self.current_idx = (self.current_idx + 2).min(target_idx);
                         self.consecutive_rv0_acks = 0;
@@ -580,19 +686,7 @@ mod tests {
 
     #[test]
     fn wide_ladder_bridges_g0_to_g1_with_n1_and_respects_no_narrow_fallback() {
-        for g in [
-            GearId::G0,
-            GearId::N1,
-            GearId::N2,
-            GearId::N3,
-            GearId::G1,
-            GearId::G2,
-            GearId::G3,
-            GearId::G4,
-            GearId::G5,
-            GearId::G6,
-            GearId::G7,
-        ] {
+        for g in GearId::ALL {
             assert_eq!(gear_profile(g).gear_id, g);
         }
 
@@ -606,9 +700,9 @@ mod tests {
         let stepped = acm.update_from_feedback(Some(-0.8), None, Some(GearId::N1), true, 0);
         assert_eq!(stepped, GearId::N1, "wide ACM should step G0 -> N1 at -0.8 dB wide SNR");
 
-        // Wide-ladder N1 thresholds are the narrow ladder's, moved to the 2500-Hz scale.
+        // Wide-ladder N1 thresholds are the legacy narrow ladder's, moved to the 2500-Hz scale.
         let off = crate::engine::NARROW_SNR_OFFSET_DB;
-        let (w, n) = (GEAR_LADDER[1], NARROW_GEAR_LADDER[1]);
+        let (w, n) = (GEAR_LADDER[1], NARROW_GEAR_LADDER_LEGACY[1]);
         assert_eq!((w.gear_id, n.gear_id), (GearId::N1, GearId::N1));
         assert!((w.min_snr_db + off - n.min_snr_db).abs() < 1e-9);
         assert!((w.upshift_snr_db + off - n.upshift_snr_db).abs() < 1e-9);
@@ -751,7 +845,7 @@ mod tests {
         let phy = ohf_phy::HarqPhyModem::default();
         let src = CallsignAddress::parse("KH6/W1ABC-1").unwrap();
         let dst = CallsignAddress::parse("VP2E/W1AB/P").unwrap();
-        for gp in &NARROW_GEAR_LADDER {
+        for gp in NARROW_GEAR_LADDER_LEGACY.iter().chain(NARROW_GEAR_LADDER.iter()) {
             let wire = if gp.max_subframes <= 1 {
                 let mut f = L2Frame::new(FrameType::Data, src.clone(), dst.clone());
                 f.seq = 1;
@@ -797,5 +891,44 @@ mod tests {
                 ohf_phy::HarqPhyModem::HEADER_COMBINE_TTL_SEC
             );
         }
+    }
+
+    #[test]
+    fn narrow_v2_extended_ladder_is_strictly_monotonic_and_toggles_cleanly() {
+        // Phase B ladder must be strictly monotonic in both PHY rate and SNR thresholds.
+        for pair in NARROW_GEAR_LADDER.windows(2) {
+            assert!(pair[1].net_bps > pair[0].net_bps);
+            assert!(pair[1].min_snr_db > pair[0].min_snr_db);
+            assert!(pair[1].upshift_snr_db > pair[0].upshift_snr_db);
+        }
+
+        // Default narrow controller starts on legacy 4-rung ladder (backward compatible).
+        let mut acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert!(!acm.extended_narrow);
+        assert_eq!(acm.ladder().len(), 4);
+
+        // Enabling extended_narrow unlocks full 7-rung ladder up to N5 and keeps active gear N1.
+        acm.set_extended_narrow(true);
+        assert!(acm.extended_narrow);
+        assert_eq!(acm.ladder().len(), 7);
+        assert_eq!(acm.current_gear().gear_id, GearId::N1);
+        assert_eq!(acm.ladder()[acm.max_idx].gear_id, GearId::N5);
+
+        // Initial CONN_ACK feedback on Phase B ladder jumps directly to target_idx (N1 -> N5).
+        assert_eq!(
+            acm.update_from_feedback(Some(22.5), Some(-24.0), Some(GearId::N5), true, 0),
+            GearId::N5
+        );
+
+        // Disabling extended_narrow (e.g. session reset) maps cleanly back to legacy 4-rung ladder.
+        acm.set_extended_narrow(false);
+        assert!(!acm.extended_narrow);
+        assert_eq!(acm.ladder().len(), 4);
+        assert_eq!(acm.current_gear().gear_id, GearId::N3);
+
+        // Custom ceiling below top (e.g. max_gear = N2) is respected across toggle.
+        let mut capped = AcmController::new(GearId::N1, GearId::G0, GearId::N2, true, true, 0.35);
+        capped.set_extended_narrow(true);
+        assert_eq!(capped.ladder()[capped.max_idx].gear_id, GearId::N1H);
     }
 }

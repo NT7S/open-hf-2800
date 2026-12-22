@@ -49,6 +49,11 @@ GEAR_ID_TO_IDX: dict[str, int] = {
     "N1": 8,
     "N2": 9,
     "N3": 10,
+    "N0": 11,
+    "N1H": 12,
+    "N2H": 13,
+    "N4": 14,
+    "N5": 15,
 }
 GEAR_IDX_TO_ID: dict[int, str] = {v: k for k, v in GEAR_ID_TO_IDX.items()}
 _GRID_NONE = 0x1FFFFFF
@@ -332,3 +337,79 @@ def unpack_payload_with_crc32(raw: bytes, payload_len: int) -> tuple[bytes, bool
     rx_crc = struct.unpack(">I", raw[payload_len : payload_len + 4])[0]
     calc_crc = zlib.crc32(data) & 0xFFFFFFFF
     return data, (rx_crc == calc_crc)
+
+
+SHORT_SACK_BYTES = 12
+SHORT_SACK_MAGIC_NIBBLE = 0xA0
+SHORT_SACK_FAST_BLOCKS = 8
+SHORT_SACK_ROBUST_BLOCKS = 12
+
+
+@dataclass(frozen=True)
+class ShortSack:
+    """Compact 12-byte (96-bit) Narrowband Short-SACK (matches Rust `ohf_phy::ShortSack`)."""
+
+    session_id: int
+    ack_seq: int
+    ok: bool
+    next_rv: int
+    sub_count: int
+    ack_bitmap: int
+    rec_gear: str
+    snr_db: float | None = None
+    evm_db: float | None = None
+    robust_bpsk: bool = False
+
+
+def pack_short_sack(ss: ShortSack) -> bytes:
+    """Serialize ShortSack into exact 12 bytes (9-byte body + 3-byte big-endian CRC-24Q)."""
+    g_idx = GEAR_ID_TO_IDX[ss.rec_gear]
+    b0 = (
+        SHORT_SACK_MAGIC_NIBBLE
+        | (0x08 if ss.ok else 0x00)
+        | (0x04 if ss.robust_bpsk else 0x00)
+        | (int(ss.next_rv) & 0x03)
+    )
+    b5 = ((int(ss.sub_count) & 0x0F) << 4) | (g_idx & 0x0F)
+    b6 = int(ss.ack_bitmap) & 0xFF
+    if ss.snr_db is not None and np.isfinite(ss.snr_db):
+        b7 = int(max(0, min(254, round((float(ss.snr_db) + 30.0) * 2.0))))
+    else:
+        b7 = 0xFF
+    if ss.evm_db is not None and np.isfinite(ss.evm_db) and float(ss.evm_db) <= 0.0:
+        b8 = int(max(0, min(254, round((-float(ss.evm_db)) * 4.0))))
+    else:
+        b8 = 0xFF
+    body = struct.pack(">BHHBBBB", b0, int(ss.session_id) & 0xFFFF, int(ss.ack_seq) & 0xFFFF, b5, b6, b7, b8)
+    crc = crc24q(body)
+    return body + bytes([(crc >> 16) & 0xFF, (crc >> 8) & 0xFF, crc & 0xFF])
+
+
+def unpack_short_sack(raw: bytes) -> ShortSack | None:
+    """Parse 12-byte ShortSack, verifying 0xA_ magic nibble, valid GearId, and CRC-24Q."""
+    if len(raw) != SHORT_SACK_BYTES:
+        return None
+    body = raw[:9]
+    rx_crc = (raw[9] << 16) | (raw[10] << 8) | raw[11]
+    if rx_crc != crc24q(body):
+        return None
+    b0, session_id, ack_seq, b5, b6, b7, b8 = struct.unpack(">BHHBBBB", body)
+    if (b0 & 0xF0) != SHORT_SACK_MAGIC_NIBBLE:
+        return None
+    rec_gear = GEAR_IDX_TO_ID.get(b5 & 0x0F)
+    if rec_gear is None:
+        return None
+    snr_db = None if b7 == 0xFF else (float(b7) * 0.5 - 30.0)
+    evm_db = None if b8 == 0xFF else -(float(b8) * 0.25)
+    return ShortSack(
+        session_id=session_id,
+        ack_seq=ack_seq,
+        ok=bool(b0 & 0x08),
+        next_rv=b0 & 0x03,
+        sub_count=(b5 >> 4) & 0x0F,
+        ack_bitmap=b6,
+        rec_gear=rec_gear,
+        snr_db=snr_db,
+        evm_db=evm_db,
+        robust_bpsk=bool(b0 & 0x04),
+    )

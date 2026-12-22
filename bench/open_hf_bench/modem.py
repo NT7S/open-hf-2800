@@ -116,6 +116,18 @@ def _deterministic_interleaver(n_bits: int, tag: int = 0) -> tuple[np.ndarray, n
     return closed_form_interleaver(n_bits, tag=tag)
 
 
+def payload_n_data_for_gear(gear_id: str, base_n_data: int) -> int:
+    """Payload data symbols/block for a gear (matches Rust `ohf_phy::payload_geom`)."""
+    g = gear_id.strip().upper()
+    if g == "N0":
+        return 32
+    if g == "N2H":
+        return 40
+    if g in ("N1H", "N4", "N5"):
+        return 48
+    return int(base_n_data)
+
+
 def expected_payload_blocks(gear: GearSpec, payload_len: int, rv: int, n_data: int) -> int:
     """Number of payload blocks the encoder emits for (gear, payload_len, rv) at n_data symbols/block."""
     ldpc = get_ldpc_code(gear.code_rate)
@@ -123,7 +135,8 @@ def expected_payload_blocks(gear: GearSpec, payload_len: int, rv: int, n_data: i
     bits_per_cw = ldpc.n_bits if rv in (0, 3) else IR_EXT_BITS
     m = get_constellation(gear.modulation).bits_per_symbol
     syms = int(math.ceil(n_cw * bits_per_cw / float(m)))
-    return max(1, int(math.ceil(syms / float(n_data))))
+    eff_n_data = payload_n_data_for_gear(gear.gear_id, n_data)
+    return max(1, int(math.ceil(syms / float(eff_n_data))))
 
 
 def header_is_consistent(hdr: BurstHeader, gear: GearSpec | None, rx_narrow: bool, n_data: int) -> bool:
@@ -209,6 +222,7 @@ class BenchModem:
         gear = self.gears[gear_id.upper()]
         narrow = gear.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self._mode_geom(narrow)
+        pay_n_data = payload_n_data_for_gear(gear.gear_id, n_data)
         const_hdr = get_constellation("pi2_bpsk")
         ldpc_hdr = get_ldpc_code("1/4")
         const_pay = get_constellation(gear.modulation)
@@ -226,13 +240,13 @@ class BenchModem:
         total_coded_bits = len(pay_coded)
         m_pay = const_pay.bits_per_symbol
         syms_needed = int(math.ceil(total_coded_bits / float(m_pay)))
-        n_pay_blocks = max(1, int(math.ceil(syms_needed / float(n_data))))
+        n_pay_blocks = max(1, int(math.ceil(syms_needed / float(pay_n_data))))
         if n_pay_blocks > 255:
             raise ValueError(
                 f"Payload ({len(payload)} B) requires {n_pay_blocks} blocks in {gear.gear_id} (header max is 255); "
                 "split chunk to fit gear.max_chunk_bytes."
             )
-        slot_bits = n_pay_blocks * n_data * m_pay
+        slot_bits = n_pay_blocks * pay_n_data * m_pay
 
         perm_pay, _ = _deterministic_interleaver(total_coded_bits, tag=1)  # RV0 tag = 1
         pay_interleaved = pay_coded[perm_pay]
@@ -263,11 +277,15 @@ class BenchModem:
         #    [Async ZC Preamble (256)] + [UW] + [Header Blocks w/ UWs] + [Payload Blocks w/ UWs]
         pre = get_preamble_symbols(narrow)
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
-        all_data = np.concatenate([hdr_syms, pay_syms])
-        n_total_blocks = hdr_blk + n_pay_blocks
-        blocks = all_data.reshape(n_total_blocks, n_data)
-        uw_rep = np.broadcast_to(uw[None, :], (n_total_blocks, n_uw))
-        framed = np.concatenate([uw, np.concatenate([blocks, uw_rep], axis=1).reshape(-1)])
+        hdr_blocks_arr = hdr_syms.reshape(hdr_blk, n_data)
+        uw_hdr = np.broadcast_to(uw[None, :], (hdr_blk, n_uw))
+        pay_blocks_arr = pay_syms.reshape(n_pay_blocks, pay_n_data)
+        uw_pay = np.broadcast_to(uw[None, :], (n_pay_blocks, n_uw))
+        framed = np.concatenate([
+            uw,
+            np.concatenate([hdr_blocks_arr, uw_hdr], axis=1).reshape(-1),
+            np.concatenate([pay_blocks_arr, uw_pay], axis=1).reshape(-1),
+        ])
         stream = np.concatenate([pre, framed])
 
         # 4. RRC pulse-shaping at 19.2 kHz baseband -> unit steady-state RMS
@@ -660,7 +678,7 @@ class BenchModem:
 
         est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
         est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
-        if n_data <= 32:
+        if n_data <= 48:
             # Narrow mode (16-symbol UW, n_taps=6, n_obs=11, dof=5): remove LS noise-projection
             # bias from both the reported SNR and an Empirical-Bayes per-tap PDP prior.
             tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
@@ -738,7 +756,7 @@ class BenchModem:
         H_list = np.empty((n_blocks, n_y, n_data), dtype=np.complex128)
         y_clean_list = np.empty((n_blocks, n_y), dtype=np.complex128)
         for k in range(n_blocks):
-            if coh > 0.985 and n_blocks >= 4:
+            if coh > 0.996 and n_blocks >= 4:
                 lo = max(0, k - 2)
                 hi = min(n_blocks + 1, k + 4)
                 h_row = np.broadcast_to(np.mean(h_uws[lo:hi], axis=0)[None, :], (n_y, n_taps))
@@ -789,7 +807,7 @@ class BenchModem:
     ) -> tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None:
         """25-tap (-8..+16) Empirical-Bayes preamble CIR + scalar UW gain/phase tracking (matches Rust)."""
         pre = get_preamble_symbols(False)
-        if len(pre_rx_syms) < len(pre) or n_data <= 32 or n_blocks == 0:
+        if len(pre_rx_syms) < len(pre) or n_data <= 48 or n_blocks == 0:
             return None
         n_block = n_data + n_uw
         if len(pay_rx_syms) < n_uw + n_blocks * n_block:
@@ -905,7 +923,7 @@ class BenchModem:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
                 rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
             )
-        use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
+        use_tv = (n_data <= 48) or (coh <= 0.96 and est_snr_db >= 6.0)
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
                 rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
@@ -977,7 +995,7 @@ class BenchModem:
         perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)
         slot_bits = n_blocks * n_data * const.bits_per_symbol
 
-        use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
+        use_tv = (n_data <= 48) or (coh <= 0.96 and est_snr_db >= 6.0)
         eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
         info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
         converged = np.zeros(n_cw, dtype=bool)
@@ -1261,23 +1279,36 @@ class BenchModem:
 
         # 6. Now that we know the exact active burst length, apply kurtosis-gated QRN blanking
         # strictly across the active burst samples (zero silence dilution!) and run full-burst CFO/SRO tracking.
+        pay_n_data = payload_n_data_for_gear(hdr.gear_id, n_data) if narrow else n_data
+        pay_n_block = pay_n_data + n_uw
+        split_geom = pay_n_data != n_data
         n_total_blocks = hdr_blk + hdr.n_payload_blocks
+        burst_syms = hdr_blk * n_block + hdr.n_payload_blocks * pay_n_block
         burst_lo = max(0, int(math.floor(hdr_start_bb)) - 4 * sps)
-        burst_hi = min(len(sig), int(math.ceil(hdr_start_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
+        burst_hi = min(len(sig), int(math.ceil(hdr_start_bb + (n_uw + burst_syms + 4) * sps)))
         sig_clean = sig.copy()
         if burst_hi > burst_lo + 64:
             sig_clean[burst_lo:burst_hi], blanked_frac = apply_qrn_blanker(sig[burst_lo:burst_hi], blk_cfg)
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_full_pre = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
-        pay_origin = refine_earliest_path_from_uws(
-            mf_full_pre, hdr_start_bb, n_total_blocks, n_data, n_uw, sps, l_pre, l_post, self.ZC_ROOT
-        )
+        if split_geom:
+            pay_origin = hdr_start_bb
+            trk_pay_origin = hdr_start_bb + float(hdr_blk * n_block * sps)
+            trk_n_blocks = hdr.n_payload_blocks
+            trk_n_data = pay_n_data
+        else:
+            pay_origin = refine_earliest_path_from_uws(
+                mf_full_pre, hdr_start_bb, n_total_blocks, n_data, n_uw, sps, l_pre, l_post, self.ZC_ROOT
+            )
+            trk_pay_origin = pay_origin
+            trk_n_blocks = n_total_blocks
+            trk_n_data = n_data
 
         trk_full = track_fine_cfo_and_sro_from_uws(
             rx_bb_derot=bb_c2,
-            payload_start_sample=pay_origin,
-            n_total_blocks=n_total_blocks,
-            n_data=n_data,
+            payload_start_sample=trk_pay_origin,
+            n_total_blocks=trk_n_blocks,
+            n_data=trk_n_data,
             n_uw=n_uw,
             baud=baud,
             alpha=alpha,
@@ -1292,7 +1323,6 @@ class BenchModem:
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
         # Compensate soundcard SRO only when total burst timing drift exceeds ~0.04 symbols
         # and channel coherence is high enough that peak shifts reflect true clock SRO (not multipath fading)
-        burst_syms = n_total_blocks * n_block
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
         sro_pre_params: tuple[float, float] | None = None
         if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
@@ -1304,12 +1334,13 @@ class BenchModem:
             sub_corr = resample_fractional_sro(sub, rate_ratio=rate_ratio)
             # Local offset of payload_start inside sub_corr:
             local_start = (pay_origin - anchor) / rate_ratio
+            local_trk_start = local_start + (float(hdr_blk * n_block * sps) if split_geom else 0.0)
             # Re-measure residual fine CFO after SRO correction (tiny <0.1 Hz)
             trk_post = track_fine_cfo_and_sro_from_uws(
                 rx_bb_derot=sub_corr,
-                payload_start_sample=local_start,
-                n_total_blocks=n_total_blocks,
-                n_data=n_data,
+                payload_start_sample=local_trk_start,
+                n_total_blocks=trk_n_blocks,
+                n_data=trk_n_data,
                 n_uw=n_uw,
                 baud=baud,
                 alpha=alpha,
@@ -1333,25 +1364,36 @@ class BenchModem:
         n_cw_pay = max(1, int(math.ceil(((hdr.payload_len + 4) * 8) / float(ldpc_pay.k_bits))))
         total_coded_bits = n_cw_pay * ldpc_pay.n_bits
 
-        n_all_syms = n_uw + n_total_blocks * n_block
+        n_all_syms = n_uw + burst_syms
         all_rx_syms_raw = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
         all_rx_syms_notched, n_notches = self._suppress_narrowband_qrm(all_rx_syms_raw, narrow_mode=narrow)
         notch_omegas: list[float] = list(getattr(self, "_last_notch_omegas", [])) if n_notches > 0 else []
-        all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
-            rx_syms=all_rx_syms_notched,
-            n_blocks=n_total_blocks,
-            n_data=n_data,
-            n_uw=n_uw,
-            l_pre=l_pre,
-            l_post=l_post,
-            baud=baud,
-        )
-        pay_rx_syms = all_rx_syms[hdr_blk * n_block :]
+        if split_geom:
+            pay_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
+                rx_syms=all_rx_syms_notched[hdr_blk * n_block :],
+                n_blocks=hdr.n_payload_blocks,
+                n_data=pay_n_data,
+                n_uw=n_uw,
+                l_pre=l_pre,
+                l_post=l_post,
+                baud=baud,
+            )
+        else:
+            all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
+                rx_syms=all_rx_syms_notched,
+                n_blocks=n_total_blocks,
+                n_data=n_data,
+                n_uw=n_uw,
+                l_pre=l_pre,
+                l_post=l_post,
+                baud=baud,
+            )
+            pay_rx_syms = all_rx_syms[hdr_blk * n_block :]
 
         pay_info_bits, eq_syms, H_pay, _, est_snr_db, evm_db = self._equalize_and_decode_blocks(
             rx_syms=pay_rx_syms,
             n_blocks=hdr.n_payload_blocks,
-            n_data=n_data,
+            n_data=pay_n_data,
             n_uw=n_uw,
             l_pre=l_pre,
             l_post=l_post,
@@ -1433,7 +1475,7 @@ class BenchModem:
                             eq_syms, H_pay, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
                             payload, pay_ok = alt_pay, True
 
-        ch_freqs = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
+        ch_freqs = np.fft.fftshift(np.fft.fftfreq(pay_n_block, d=1.0 / baud))
         ch_H_mean = np.fft.fftshift(np.mean(H_pay, axis=0))
 
         return RxResult(

@@ -58,9 +58,18 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench"):
 from open_hf_sim.channels import apply_watterson_channel, generate_noise, pep_noise_variance_per_sample  # noqa: E402
 from open_hf_sim.config import CHANNEL_PRESETS, QRNConfig  # noqa: E402
 from open_hf_bench.audio_io import AUDIO_FS_HZ, BASEBAND_FS_HZ, USB_CARRIER_HZ, usb_audio_to_baseband  # noqa: E402
-from open_hf_bench.framing import bits_to_bytes, unpack_header  # noqa: E402
+from open_hf_bench.framing import (  # noqa: E402
+    SHORT_SACK_FAST_BLOCKS,
+    SHORT_SACK_ROBUST_BLOCKS,
+    bits_to_bytes,
+    unpack_header,
+)
 from open_hf_bench.impairments import apply_cfo_and_sro  # noqa: E402
-from open_hf_bench.modem import BenchModem, _sample_symbols_fractional  # noqa: E402
+from open_hf_bench.modem import (  # noqa: E402
+    BenchModem,
+    _sample_symbols_fractional,
+    payload_n_data_for_gear,
+)
 from open_hf_bench.sync import (  # noqa: E402
     _fast_matched_filter_bb,
     acquire_preamble,
@@ -1813,6 +1822,7 @@ class StreamingBurstDetector:
             max_every = max(1, int(math.floor(_NARROW_MAX_CADENCE_SEC / interval_sec + 1e-9)))
             self.check_narrow_every = min(self.check_narrow_every, max_every)
         self._bench = BenchModem()
+        self._short_sack_phy: Any = None
         bs = busy_sensitivity or {}
         self.busy_detector: ChannelBusyDetector | None = (
             ChannelBusyDetector(
@@ -1839,6 +1849,8 @@ class StreamingBurstDetector:
         self._active_cfo: float = 0.0
         self._header_parsed: bool = False
         self._header_ok: bool = False
+        self._short_sack_fast_checked: bool = False
+        self._short_sack_robust_checked: bool = False
         self._target_end_abs: int = 0
         self._ignore_before_abs: int = 0
 
@@ -1868,11 +1880,75 @@ class StreamingBurstDetector:
         self._samples_since_scan = 0
         self._active = False
         self._header_parsed = False
+        self._short_sack_fast_checked = False
+        self._short_sack_robust_checked = False
         if self.busy_detector is not None:
             self.busy_detector.reset_transient()
 
+    def _try_early_short_sack(self, robust_bpsk: bool) -> bool:
+        """Early-exit check for a compact Narrow Short-SACK (8 blocks QPSK / 12 blocks pi/2-BPSK).
+
+        Matches Rust `StreamingBurstDetector::try_early_short_sack` so Short-SACKs complete in
+        1.48 s / 1.88 s instead of waiting for a 24-block BurstHeader.
+        """
+        if self._short_sack_phy is None:
+            from .phy_bridge import HARQPhyModem
+            self._short_sack_phy = HARQPhyModem()
+
+        baud, alpha, sps, n_data, n_uw, _, l_pre, l_post = self._bench._mode_geom(True)
+        n_block = n_data + n_uw
+        n_blk = SHORT_SACK_ROBUST_BLOCKS if robust_bpsk else SHORT_SACK_FAST_BLOCKS
+        ss_dur_sec = (n_uw + n_blk * n_block + 24) / baud
+        ss_end_abs = self._payload_start_abs + int(math.ceil(ss_dur_sec * self.fs_audio))
+        cur_end_abs = self._buf_start_abs + len(self._buf)
+        if cur_end_abs < ss_end_abs:
+            return False
+
+        if robust_bpsk:
+            self._short_sack_robust_checked = True
+        else:
+            self._short_sack_fast_checked = True
+
+        seg_start = max(0, self._burst_start_abs - self._buf_start_abs)
+        seg_end = min(len(self._buf), ss_end_abs - self._buf_start_abs)
+        if seg_end <= seg_start:
+            return False
+        seg = self._buf[seg_start:seg_end]
+        pad_n = int(0.05 * self.fs_audio)
+        seg_pad = np.concatenate([np.zeros(pad_n, dtype=np.float64), seg, np.zeros(pad_n, dtype=np.float64)])
+        bb = usb_audio_to_baseband(seg_pad, fs_audio=self.fs_audio, fs_bb=BASEBAND_FS_HZ, carrier_hz=self.carrier_hz)
+
+        pay_rel_audio = (self._payload_start_abs - (self._buf_start_abs + seg_start)) + pad_n
+        pay_rel_bb = pay_rel_audio * (BASEBAND_FS_HZ / self.fs_audio)
+        t_all = np.arange(len(bb), dtype=np.float64) / BASEBAND_FS_HZ
+
+        bb_c1 = bb * np.exp(-2j * np.pi * self._active_cfo * t_all)
+        mf = _fast_matched_filter_bb(bb_c1, sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+        start_bb = refine_earliest_path_from_uws(
+            mf, pay_rel_bb, n_blk, n_data, n_uw, sps, l_pre, l_post, self._bench.ZC_ROOT
+        )
+        trk = track_fine_cfo_and_sro_from_uws(
+            bb_c1, start_bb, n_blk, n_data, n_uw, baud, alpha, BASEBAND_FS_HZ, self._bench.ZC_ROOT
+        )
+        if trk.uw_coherence >= 0.70 or abs(trk.fine_cfo_hz) < 1.2:
+            bb_c2 = bb_c1 * np.exp(-2j * np.pi * trk.fine_cfo_hz * t_all)
+            mf = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
+        rx_syms = _sample_symbols_fractional(mf, start_bb, n_uw + n_blk * n_block, sps)
+        res = self._short_sack_phy.try_decode_narrow_short_sack_syms(rx_syms, robust_bpsk, 20.0)
+        if res is not None:
+            self._header_parsed = True
+            self._header_ok = True
+            self._target_end_abs = ss_end_abs
+            return True
+        return False
+
     def _try_parse_header_end(self) -> None:
         """Once header samples have arrived, decode BurstHeader to find the exact burst end sample."""
+        if self._active_narrow:
+            if not self._short_sack_fast_checked and self._try_early_short_sack(False):
+                return
+            if not self._short_sack_robust_checked and self._try_early_short_sack(True):
+                return
         baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self._bench._mode_geom(self._active_narrow)
         n_block = n_data + n_uw
         # Samples needed after payload_start to decode header (plus RRC tail margin)
@@ -1927,8 +2003,14 @@ class StreamingBurstDetector:
         self._header_parsed = True
         self._header_ok = bool(ok and hdr is not None)
         if self._header_ok and hdr is not None:
-            n_tot_blk = hdr_blk + hdr.n_payload_blocks
-            total_dur_sec = (n_uw + n_tot_blk * n_block + 36) / baud + 0.08
+            pay_n_data = (
+                n_data
+                if (hdr.is_beacon or hdr.n_payload_blocks == 0 or not self._active_narrow)
+                else payload_n_data_for_gear(hdr.gear_id, n_data)
+            )
+            pay_n_block = pay_n_data + n_uw
+            total_syms = n_uw + hdr_blk * n_block + hdr.n_payload_blocks * pay_n_block + 36
+            total_dur_sec = total_syms / baud + 0.08
             self._target_end_abs = self._payload_start_abs + int(math.ceil(total_dur_sec * self.fs_audio))
         else:
             # Header CRC failed (e.g. false trigger or corrupted header): release slot immediately instead
@@ -1990,6 +2072,8 @@ class StreamingBurstDetector:
                 self._buf_start_abs += keep_from
                 self._active = False
                 self._header_parsed = False
+                self._short_sack_fast_checked = False
+                self._short_sack_robust_checked = False
                 self._samples_since_scan = 0
             return emitted
 
@@ -2078,6 +2162,8 @@ class StreamingBurstDetector:
             if pre_start_abs >= self._ignore_before_abs:
                 self._active = True
                 self._header_parsed = False
+                self._short_sack_fast_checked = False
+                self._short_sack_robust_checked = False
                 self._active_narrow = sync.narrow_mode
                 self._active_cfo = sync.cfo_hz
                 self._burst_start_abs = max(self._buf_start_abs, pre_start_abs - int(0.10 * self.fs_audio))

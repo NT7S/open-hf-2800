@@ -195,7 +195,7 @@ impl StreamId {
     }
 }
 
-/// Wire gear index (`0..=10`) matching L1 Wire v2 (`0x42`).
+/// Wire gear index (`0..=15`) matching L1 Wire v2 (`0x42`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GearId {
@@ -210,10 +210,15 @@ pub enum GearId {
     N1 = 8,
     N2 = 9,
     N3 = 10,
+    N0 = 11,
+    N1H = 12,
+    N2H = 13,
+    N4 = 14,
+    N5 = 15,
 }
 
 impl GearId {
-    pub const ALL: [GearId; 11] = [
+    pub const ALL: [GearId; 16] = [
         Self::G0,
         Self::G1,
         Self::G2,
@@ -222,9 +227,14 @@ impl GearId {
         Self::G5,
         Self::G6,
         Self::G7,
+        Self::N0,
         Self::N1,
+        Self::N1H,
         Self::N2,
+        Self::N2H,
         Self::N3,
+        Self::N4,
+        Self::N5,
     ];
 
     pub fn from_idx(idx: u8) -> Option<Self> {
@@ -240,6 +250,11 @@ impl GearId {
             8 => Some(Self::N1),
             9 => Some(Self::N2),
             10 => Some(Self::N3),
+            11 => Some(Self::N0),
+            12 => Some(Self::N1H),
+            13 => Some(Self::N2H),
+            14 => Some(Self::N4),
+            15 => Some(Self::N5),
             _ => None,
         }
     }
@@ -254,9 +269,14 @@ impl GearId {
             "G5" => Some(Self::G5),
             "G6" => Some(Self::G6),
             "G7" => Some(Self::G7),
+            "N0" => Some(Self::N0),
             "N1" => Some(Self::N1),
+            "N1H" => Some(Self::N1H),
             "N2" => Some(Self::N2),
+            "N2H" => Some(Self::N2H),
             "N3" => Some(Self::N3),
+            "N4" => Some(Self::N4),
+            "N5" => Some(Self::N5),
             _ => None,
         }
     }
@@ -271,14 +291,39 @@ impl GearId {
             Self::G5 => "G5",
             Self::G6 => "G6",
             Self::G7 => "G7",
+            Self::N0 => "N0",
             Self::N1 => "N1",
+            Self::N1H => "N1H",
             Self::N2 => "N2",
+            Self::N2H => "N2H",
             Self::N3 => "N3",
+            Self::N4 => "N4",
+            Self::N5 => "N5",
         }
     }
 
     pub fn is_narrow(self) -> bool {
-        matches!(self, Self::G0 | Self::N1 | Self::N2 | Self::N3)
+        matches!(
+            self,
+            Self::G0
+                | Self::N0
+                | Self::N1
+                | Self::N1H
+                | Self::N2
+                | Self::N2H
+                | Self::N3
+                | Self::N4
+                | Self::N5
+        )
+    }
+
+    /// True for Phase B extended narrowband gears (`N0`, `N1H`, `N2H`, `N4`, `N5`) that require
+    /// peer `FLAG_NARROW_V2` capability negotiation (legacy v0.5/v0.6 stations only know `G0`, `N1`–`N3`).
+    pub fn is_narrow_v2_ext(self) -> bool {
+        matches!(
+            self,
+            Self::N0 | Self::N1H | Self::N2H | Self::N4 | Self::N5
+        )
     }
 
     pub fn is_wide(self) -> bool {

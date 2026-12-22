@@ -56,11 +56,11 @@ fn stage_id_to_name(id: i64) -> String {
 /// Max user payload bytes fitting inside a single LDPC codeword for an L2 v2 DGRAM.
 pub fn gear_1cw_user_bytes(gear: GearId) -> usize {
     match gear {
-        GearId::G0 | GearId::G1 => 0,
+        GearId::G0 | GearId::G1 | GearId::N0 => 0,
         GearId::N1 | GearId::G2 => 10,
-        GearId::N2 | GearId::G3 => 22,
-        GearId::N3 | GearId::G4 | GearId::G5 => 28,
-        GearId::G6 | GearId::G7 => 34,
+        GearId::N2 | GearId::N2H | GearId::N4 | GearId::G3 => 22,
+        GearId::N1H | GearId::N3 | GearId::G4 | GearId::G5 => 28,
+        GearId::N5 | GearId::G6 | GearId::G7 => 34,
     }
 }
 

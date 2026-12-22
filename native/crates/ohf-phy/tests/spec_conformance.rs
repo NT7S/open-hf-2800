@@ -35,7 +35,7 @@ use ohf_phy::ldpc::get_ldpc_code;
 use ohf_phy::modem::HarqPhyModem;
 use ohf_phy::tables::{
     closed_form_interleaver, gear_spec, lfsr_filler_bits,
-    lfsr_preamble_symbols, mode_geom, zadoff_chu_sequence, CodeRate, ConstellationId,
+    lfsr_preamble_symbols, mode_geom, payload_geom, zadoff_chu_sequence, CodeRate, ConstellationId,
     FILLER_LFSR_INIT_BASE, FILLER_LFSR_RV_XOR, INTERLEAVER_MULTIPLIERS, INTERLEAVER_TAG_HEADER,
     IR_EXT_BITS, IR_EXT_MB, L1_HEADER_BYTES, L1_HEADER_MAGIC_VER, L1_WIRE_VERSION,
     NARROW_PREAMBLE_LEN, NARROW_PREAMBLE_LFSR_INIT, NARROW_PREAMBLE_LFSR_POLY, QC_LDPC_N,
@@ -104,7 +104,7 @@ fn build_phy_v2_tables() -> Value {
         .iter()
         .map(|&g| {
             let s = gear_spec(g);
-            let geom = mode_geom(s.narrow_mode);
+            let geom = payload_geom(g);
             let m = s.modulation.bits_per_symbol();
             let k = s.code_rate.k_bits();
             let raw_bps = geom.baud * (m as f64) * s.code_rate.rate_f64()

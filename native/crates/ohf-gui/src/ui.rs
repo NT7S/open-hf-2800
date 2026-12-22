@@ -6543,7 +6543,10 @@ fn txq_force_open(was_active: bool, active: bool) -> Option<bool> {
 }
 
 fn is_narrow_gear_id(gear: &str) -> bool {
-    matches!(gear.trim(), "G0" | "N1" | "N2" | "N3")
+    matches!(
+        gear.trim().to_ascii_uppercase().as_str(),
+        "G0" | "N0" | "N1" | "N1H" | "N2" | "N2H" | "N3" | "N4" | "N5"
+    )
 }
 
 /// Issue #70: keep Chat & Files' gear selector aligned with live `narrow_only` mode so switching
@@ -6576,9 +6579,10 @@ fn rapid_qso_gear(narrow_only: bool, active_slot_hz: f32) -> String {
 }
 
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
-    match gear.trim().to_ascii_uppercase().as_str() {
-        "G0" | "N1" | "N2" | "N3" => active_slot,
-        _ => USB_CARRIER_HZ,
+    if is_narrow_gear_id(gear) {
+        active_slot
+    } else {
+        USB_CARRIER_HZ
     }
 }
 

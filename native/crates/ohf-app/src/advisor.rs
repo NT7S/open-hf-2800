@@ -694,7 +694,7 @@ pub const NARROW_SNR_OFFSET_DB: f32 = 7.8;
 fn is_narrow_gear_name(gear: &str) -> bool {
     matches!(
         gear.trim().to_ascii_uppercase().as_str(),
-        "G0" | "N1" | "N2" | "N3"
+        "G0" | "N0" | "N1" | "N1H" | "N2" | "N2H" | "N3" | "N4" | "N5"
     )
 }
 

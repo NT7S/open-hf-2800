@@ -46,8 +46,10 @@ pub use deep_snr::{
 };
 pub use framing::{
     bits_to_bytes, bytes_to_bits, crc16_ccitt, crc24q, crc32_ieee, pack_beacon_48b, pack_header,
-    pack_maidenhead_grid, pack_payload_with_crc32, unpack_beacon_48b, unpack_header,
-    unpack_maidenhead_grid, unpack_payload_with_crc32, BeaconInfo, BurstHeader, FramingError,
+    pack_maidenhead_grid, pack_payload_with_crc32, pack_short_sack, unpack_beacon_48b,
+    unpack_header, unpack_maidenhead_grid, unpack_payload_with_crc32, unpack_short_sack,
+    BeaconInfo, BurstHeader, FramingError, ShortSack, SHORT_SACK_BYTES, SHORT_SACK_FAST_BLOCKS,
+    SHORT_SACK_MAGIC_NIBBLE, SHORT_SACK_ROBUST_BLOCKS,
 };
 pub use harq::{get_ir_harq_codec, HarqSoftEntry, IrHarqCodec};
 pub use hum::{cancel_uw_mains_hum, suppress_narrowband_qrm};
@@ -61,6 +63,6 @@ pub use sync::{
 };
 pub use tables::{
     closed_form_interleaver, gear_spec, interleaver_tag_for_rv, lfsr_filler_bits,
-    lfsr_preamble_symbols, mode_geom, zadoff_chu_sequence, CodeRate, ConstellationId, GearSpec,
-    ModeGeom, L1_HEADER_BYTES, L1_HEADER_MAGIC_VER, L1_WIRE_VERSION,
+    lfsr_preamble_symbols, mode_geom, payload_geom, zadoff_chu_sequence, CodeRate, ConstellationId,
+    GearSpec, ModeGeom, L1_HEADER_BYTES, L1_HEADER_MAGIC_VER, L1_WIRE_VERSION,
 };

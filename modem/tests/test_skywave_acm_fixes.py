@@ -12,7 +12,15 @@ sys.path.insert(0, str(ROOT / "modem"))
 sys.path.insert(0, str(ROOT / "bench"))
 
 from open_hf_bench.framing import BurstHeader  # noqa: E402
-from open_hf_l2.acm import GEAR_INDEX, GEAR_LADDER, NARROW_GEAR_INDEX, NARROW_GEAR_LADDER, ACMController  # noqa: E402
+from open_hf_l2.acm import (  # noqa: E402
+    GEAR_INDEX,
+    GEAR_LADDER,
+    NARROW_GEAR_INDEX,
+    NARROW_GEAR_INDEX_LEGACY,
+    NARROW_GEAR_LADDER,
+    NARROW_GEAR_LADDER_LEGACY,
+    ACMController,
+)
 from open_hf_l2.callsign import CallsignAddress  # noqa: E402
 from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame  # noqa: E402
 from open_hf_l2.link_engine import NARROW_SNR_OFFSET_DB, SACK_UPGRADE_MAX_REPORT_AGE_SEC, OpenHFLinkEngine  # noqa: E402
@@ -57,9 +65,9 @@ def test_wide_acm_n1_bridge_and_no_narrow_fallback() -> None:
     acm.update_from_feedback(rx_snr_db=-0.8, peer_recommended_gear="N1", acked=True, rv_used=0)
     assert acm.update_from_feedback(rx_snr_db=-0.8, peer_recommended_gear="N1", acked=True, rv_used=0) == "N1"
 
-    # Wide-ladder N1 thresholds are the narrow ladder's moved to the 2500-Hz scale (matches Rust).
+    # Wide-ladder N1 thresholds are the legacy narrow ladder's moved to the 2500-Hz scale (matches Rust).
     w = GEAR_LADDER[GEAR_INDEX["N1"]]
-    n = NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]]
+    n = NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["N1"]]
     assert abs(w.min_snr_db + NARROW_SNR_OFFSET_DB - n.min_snr_db) < 1e-9
     assert abs(w.upshift_snr_db + NARROW_SNR_OFFSET_DB - n.upshift_snr_db) < 1e-9
 
@@ -287,8 +295,11 @@ def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     assert GEAR_LADDER[GEAR_INDEX["G0"]].max_chunk_bytes == 48
     assert GEAR_LADDER[GEAR_INDEX["N1"]].max_chunk_bytes == 96
     assert GEAR_LADDER[GEAR_INDEX["N1"]].max_subframes == 1
-    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["G0"]].max_chunk_bytes == 96
-    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_chunk_bytes == 128
+    assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["G0"]].max_chunk_bytes == 96
+    assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["N1"]].max_chunk_bytes == 128
+    assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["N1"]].max_subframes == 3
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["G0"]].max_chunk_bytes == 112
+    assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_chunk_bytes == 136
     assert NARROW_GEAR_LADDER[NARROW_GEAR_INDEX["N1"]].max_subframes == 3
 
     hub_r = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5002)
@@ -328,10 +339,139 @@ def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     print("[PASS] OHF500 Phase A: fast narrow ACM, adaptive N2/N3 SACK, wide G0/N1 isolation & late-SACK recovery")
 
 
+def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
+    from open_hf_bench.framing import ShortSack, pack_short_sack, unpack_short_sack
+    from open_hf_l2.link_engine import CAP_NARROW_V2, FLAG_NARROW_V2
+    from open_hf_l2.rig_io import AUDIO_FS_HZ, StreamingBurstDetector
+
+    phy = HARQPhyModem()
+
+    # 1. ShortSack pack/unpack round-trip & CRC-24Q rejection + Fast/Robust waveform + detector early-exit.
+    for robust, max_dur_sec in ((False, 1.55), (True, 1.95)):
+        ss = ShortSack(
+            session_id=0x5150,
+            ack_seq=73,
+            ok=not robust,
+            next_rv=1 if robust else 0,
+            sub_count=5,
+            ack_bitmap=0b0001_0101 if robust else 0,
+            rec_gear="N0" if robust else "N2H",
+            snr_db=3.5 if robust else 13.5,
+            evm_db=-5.0 if robust else -16.5,
+            robust_bpsk=robust,
+        )
+        raw = pack_short_sack(ss)
+        assert len(raw) == 12
+        dec_ss = unpack_short_sack(raw)
+        assert dec_ss is not None and dec_ss.session_id == ss.session_id and dec_ss.rec_gear == ss.rec_gear
+        bad = bytearray(raw)
+        bad[3] ^= 0x08
+        assert unpack_short_sack(bytes(bad)) is None
+
+        tx = phy.encode_narrow_short_sack(ss)
+        assert tx.duration_sec <= max_dur_sec, (robust, tx.duration_sec)
+        assert tx.spectrum.obw_99_hz < 500.0
+
+        det = StreamingBurstDetector(
+            fs_audio=AUDIO_FS_HZ,
+            carrier_hz=1500.0,
+            enable_wide=False,
+            enable_narrow=True,
+            enable_busy_detector=False,
+            check_narrow_every=1,
+        )
+        pad0 = [0.0] * int(0.5 * AUDIO_FS_HZ)
+        pad1 = [0.0] * int(1.5 * AUDIO_FS_HZ)
+        import numpy as np
+        stream = np.concatenate([np.zeros(len(pad0)), tx.usb_audio, np.zeros(len(pad1))])
+        pkts = []
+        for i in range(0, len(stream), 2400):
+            pkts.extend(det.push(stream[i : i + 2400]))
+        assert len(pkts) == 1, f"expected 1 early-exit ShortSack packet for robust={robust}, got {len(pkts)}"
+        assert len(pkts[0].samples) / AUDIO_FS_HZ <= (2.5 if robust else 2.1)
+        rx = phy.decode_harq_usb_audio(pkts[0].samples, fs_audio=AUDIO_FS_HZ, carrier_hz=1500.0, mode="narrow")
+        assert rx.short_sack is not None
+        assert rx.short_sack.session_id == ss.session_id
+        assert rx.short_sack.ack_seq == ss.ack_seq
+        assert rx.short_sack.rec_gear == ss.rec_gear
+        assert rx.short_sack.robust_bpsk == robust
+
+    # 2. All 5 Phase B gears encode/decode cleanly within 500 Hz OBW (split payload geometry).
+    for g, plen in (("N0", 120), ("N1H", 180), ("N2H", 240), ("N4", 300), ("N5", 400)):
+        payload = bytes((i * 41 + 7) & 0xFF for i in range(plen))
+        tx = phy.encode_harq_burst(payload, g, "NT7S", 12, 0)
+        assert tx.spectrum.obw_99_hz < 500.0, (g, tx.spectrum.obw_99_hz)
+        rx = phy.decode_harq_usb_audio(tx.usb_audio, fs_audio=AUDIO_FS_HZ, carrier_hz=1500.0, mode="narrow")
+        assert rx.header_ok and rx.payload_ok and rx.payload == payload, (g, rx.header_ok, rx.payload_ok)
+
+    # 3. FLAG_NARROW_V2 capability negotiation & legacy backward compatibility + ShortSack step-down.
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=7172)
+    eng = OpenHFLinkEngine("NT7S", hub.register("NT7S"), narrow_only=True, ack_timeout_sec=2.0)
+    peer = CallsignAddress.parse("K5PO")
+    me = CallsignAddress.parse("NT7S")
+
+    eng.connect("K5PO")
+    assert eng._in_flight is not None
+    assert eng._in_flight.frame.flags & FLAG_NARROW_V2, "CONNECT must advertise FLAG_NARROW_V2"
+
+    # Legacy peer (no FLAG_NARROW_V2) stays on 4-rung ladder & full L2 SACK.
+    legacy_ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=peer,
+        dst=me,
+        seq=1,
+        session_id=eng.session_id,
+        flags=make_flags(narrow=True),
+        meta={"ack_seq": eng._in_flight.seq, "snr": 22.0, "rec_gear": "N3"},
+    )
+    bb_leg = phy.encode_harq_burst(pack_l2_frame(legacy_ack), "N1", "K5PO", 1, 0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_leg, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    assert not eng.peer_narrow_v2
+    assert not eng.acm.extended_narrow
+    eng._pending_control_tx.clear()
+    eng._send_sack(peer, 10, True, 0, _make_narrow_rx(20.0, -22.0), reply_narrow=True, session_id=eng.session_id, sub_count=5)
+    leg_ctrl = eng._pending_control_tx.pop()
+    assert leg_ctrl.short_sack is None
+    assert leg_ctrl.frame.meta["rec_gear"] == "N3"
+
+    # Phase B peer (with FLAG_NARROW_V2) unlocks 7-rung ladder & ShortSack Fast -> Robust -> Legacy G0 step-down.
+    eng.abort()
+    v2_conn = L2Frame(
+        ftype=FrameType.CONNECT,
+        src=peer,
+        dst=me,
+        seq=5,
+        session_id=0x5544,
+        flags=make_flags(narrow=True) | FLAG_NARROW_V2,
+        meta={"gear": "N1", "caps": ["chat", "file"]},
+    )
+    bb_v2 = phy.encode_harq_burst(pack_l2_frame(v2_conn), "N1", "K5PO", 5, 0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_v2, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    assert eng.peer_narrow_v2 and eng.acm.extended_narrow
+    assert CAP_NARROW_V2 in eng.peer_capabilities
+    conn_ack_item = eng._pending_control_tx.pop()
+    assert conn_ack_item.frame.flags & FLAG_NARROW_V2
+
+    rx_hi = _make_narrow_rx(14.0, -16.0)
+    eng._send_sack(peer, 20, True, 0, rx_hi, reply_narrow=True, session_id=0x5544, sub_count=5, force_robust=False)
+    ss1 = eng._pending_control_tx.pop().short_sack
+    assert ss1 is not None and not ss1.robust_bpsk and ss1.rec_gear == "N2H"
+
+    eng._send_sack(peer, 20, True, 0, rx_hi, reply_narrow=True, session_id=0x5544, sub_count=5, force_robust=True)
+    ss2 = eng._pending_control_tx.pop().short_sack
+    assert ss2 is not None and ss2.robust_bpsk
+
+    eng._send_sack(peer, 20, True, 0, rx_hi, reply_narrow=True, session_id=0x5544, sub_count=5, force_robust=True)
+    c3 = eng._pending_control_tx.pop()
+    assert c3.short_sack is None and c3.gear_id == "G0"
+    print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit & FLAG_NARROW_V2 compat")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
     test_asymmetric_sack_n1_reply_data_yield_and_retry_separation()
     test_connect_handshake_advertises_wide_n1_bridge()
     test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown()
+    test_narrow_500hz_phase_b_short_sack_gears_and_compat()
     print("[PASS] All skywave ACM & collision fixes passed!")

@@ -40,18 +40,33 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
 )
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
-# 500 Hz Narrowband ACM ladder (440 Hz 26 dB BW -> §97.221(c)(2) ACDS, POTA/SOTA, crowded-band ops).
-# L1 v2 (#10): 24 data + 16 UW (100 ms blocks, 60% efficiency) -> 80 / 240 / 480 / 720 bps PHY burst rate.
-# Thresholds are on the narrow 400-baud `est_snr_db` scale (which reads ~7.8 dB higher than 2500 Hz SNR),
-# calibrated to the AWGN RV0 100% decode knees (G0 ~2.4 dB, N1 ~5.4 dB, N2 ~10.8 dB, N3 ~14.0 dB).
-NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
+# Legacy 4-rung 500 Hz Narrowband ACM ladder (G0, N1..N3) used when talking to v0.5/v0.6 peers
+# that do not advertise FLAG_NARROW_V2 (0x20).
+NARROW_GEAR_LADDER_LEGACY: tuple[GearProfile, ...] = (
     GearProfile("G0", True,  80,  0.0, -99.0,  96, 1),
     GearProfile("N1", True, 240,  5.0,   6.5, 128, 3),
     GearProfile("N2", True, 480, 10.0,  11.5, 160, 5),
     GearProfile("N3", True, 720, 14.0,  15.5, 224, 6),
 )
+NARROW_GEAR_INDEX_LEGACY = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER_LEGACY)}
+
+# Full 7-rung OHF500 Phase B Narrowband ladder (G0, N0, N1, N1H, N2H, N4, N5), unlocked when
+# both stations negotiate FLAG_NARROW_V2 (0x20). Strictly monotonic in SNR and PHY rate
+# (80 -> 178 -> 240 -> 450 -> 762 -> 1000 -> 1500 bps) with every burst <= 19.4 s air time.
+NARROW_GEAR_LADDER: tuple[GearProfile, ...] = (
+    GearProfile("G0",  True,   80, -2.0, -99.0, 112, 1),
+    GearProfile("N0",  True,  178,  1.5,   2.5, 152, 2),
+    GearProfile("N1",  True,  240,  4.0,   5.0, 136, 3),
+    GearProfile("N1H", True,  450,  7.0,   7.8, 164, 5),
+    GearProfile("N2H", True,  762, 11.4,  12.2, 240, 6),
+    GearProfile("N4",  True, 1000, 15.2,  16.0, 320, 6),
+    GearProfile("N5",  True, 1500, 20.5,  21.5, 480, 6),
+)
 NARROW_GEAR_INDEX = {g.gear_id: i for i, g in enumerate(NARROW_GEAR_LADDER)}
-ALL_GEARS_BY_ID: dict[str, GearProfile] = {g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER)}
+NARROW_V2_EXT_GEARS: frozenset[str] = frozenset({"N0", "N1H", "N2H", "N4", "N5"})
+ALL_GEARS_BY_ID: dict[str, GearProfile] = {
+    g.gear_id: g for g in (*GEAR_LADDER, *NARROW_GEAR_LADDER_LEGACY, *NARROW_GEAR_LADDER)
+}
 
 
 def _effective_acm_snr(snr_db: float, evm_db: float | None, delay_spread_ms: float = 0.0) -> float:
@@ -67,11 +82,13 @@ def recommend_narrow_gear_for_snr(
     snr_db: float,
     evm_db: float | None = None,
     delay_spread_ms: float = 0.0,
+    extended_narrow: bool = False,
 ) -> str:
-    """Recommend best 500 Hz Narrow gear (G0, N1..N3) for a measured SNR/EVM/delay spread."""
+    """Recommend best 500 Hz Narrow gear (legacy G0..N3, or Phase B G0..N5 when extended_narrow=True)."""
     eff_snr = _effective_acm_snr(snr_db, evm_db, delay_spread_ms)
-    best = NARROW_GEAR_LADDER[0].gear_id
-    for gp in NARROW_GEAR_LADDER:
+    ladder = NARROW_GEAR_LADDER if extended_narrow else NARROW_GEAR_LADDER_LEGACY
+    best = ladder[0].gear_id
+    for gp in ladder:
         if eff_snr >= gp.upshift_snr_db:
             best = gp.gear_id
     return best
@@ -90,17 +107,30 @@ class ACMController:
         ewma_alpha: float = 0.35,
     ) -> None:
         self.narrow_only = bool(narrow_only)
-        self.ladder: tuple[GearProfile, ...] = NARROW_GEAR_LADDER if self.narrow_only else GEAR_LADDER
-        self.index_map: dict[str, int] = NARROW_GEAR_INDEX if self.narrow_only else GEAR_INDEX
-
+        self.extended_narrow = bool(
+            self.narrow_only
+            and (
+                initial_gear in NARROW_V2_EXT_GEARS
+                or min_gear in NARROW_V2_EXT_GEARS
+                or max_gear in NARROW_V2_EXT_GEARS
+            )
+        )
         if self.narrow_only:
+            self.ladder: tuple[GearProfile, ...] = (
+                NARROW_GEAR_LADDER if self.extended_narrow else NARROW_GEAR_LADDER_LEGACY
+            )
+            self.index_map: dict[str, int] = (
+                NARROW_GEAR_INDEX if self.extended_narrow else NARROW_GEAR_INDEX_LEGACY
+            )
             min_g = min_gear if min_gear in self.index_map else "G0"
-            max_g = max_gear if max_gear in self.index_map else "N3"
+            max_g = max_gear if max_gear in self.index_map else self.ladder[-1].gear_id
             init_g = initial_gear if initial_gear in self.index_map else "N1"
             self.min_idx = self.index_map[min_g]
-            self.max_idx = self.index_map[max_g]
+            self.max_idx = max(self.min_idx, self.index_map[max_g])
             self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[init_g]))
         else:
+            self.ladder = GEAR_LADDER
+            self.index_map = GEAR_INDEX
             g1_i = self.index_map["G1"]
             self.min_idx = self.index_map[min_gear] if allow_narrow_fallback else max(g1_i, self.index_map[min_gear])
             self.max_idx = self.index_map[max_gear]
@@ -110,6 +140,34 @@ class ACMController:
         self.evm_ewma_db: float | None = None
         self.consecutive_rv0_acks: int = 0
         self.consecutive_failures: int = 0
+
+    def set_extended_narrow(self, enabled: bool) -> None:
+        """Switch a narrow_only controller between legacy 4-rung and Phase B 7-rung ladders (matches Rust)."""
+        en = bool(enabled)
+        if not self.narrow_only or self.extended_narrow == en:
+            return
+        old_ladder = self.ladder
+        cur_g = old_ladder[self.current_idx].gear_id
+        min_g = old_ladder[self.min_idx].gear_id
+        max_g = old_ladder[self.max_idx].gear_id
+        was_at_top = self.max_idx == len(old_ladder) - 1
+
+        self.extended_narrow = en
+        self.ladder = NARROW_GEAR_LADDER if en else NARROW_GEAR_LADDER_LEGACY
+        self.index_map = NARROW_GEAR_INDEX if en else NARROW_GEAR_INDEX_LEGACY
+
+        def _find_or_below(g: str) -> int:
+            if g in self.index_map:
+                return self.index_map[g]
+            target_bps = ALL_GEARS_BY_ID[g].net_bps if g in ALL_GEARS_BY_ID else 0
+            for i in range(len(self.ladder) - 1, -1, -1):
+                if self.ladder[i].net_bps <= target_bps:
+                    return i
+            return 0
+
+        self.min_idx = _find_or_below(min_g)
+        self.max_idx = (len(self.ladder) - 1) if was_at_top else max(self.min_idx, _find_or_below(max_g))
+        self.current_idx = max(self.min_idx, min(self.max_idx, _find_or_below(cur_g)))
 
     @property
     def current_gear(self) -> GearProfile:
@@ -240,21 +298,41 @@ class ACMController:
         elif target_idx > self.current_idx:
             if self.narrow_only:
                 if is_initial_feedback and rx_snr_db is not None:
-                    jump_all = float(rx_snr_db) >= self.ladder[target_idx].upshift_snr_db + 1.5
-                    self.current_idx = target_idx if jump_all else min(target_idx, self.current_idx + 1)
+                    if self.extended_narrow:
+                        self.current_idx = target_idx
+                    else:
+                        jump_all = float(rx_snr_db) >= self.ladder[target_idx].upshift_snr_db + 1.5
+                        self.current_idx = target_idx if jump_all else min(target_idx, self.current_idx + 1)
                     self.consecutive_rv0_acks = 0
                 elif not is_initial_feedback:
+                    margin2 = 0.8 if self.extended_narrow else 2.0
+                    margin1 = 0.5 if self.extended_narrow else 1.5
                     jump2 = (
                         (target_idx - self.current_idx) >= 2
                         and self.snr_ewma_db is not None
                         and self.current_idx + 2 < len(self.ladder)
-                        and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + 2.0
+                        and self.snr_ewma_db >= self.ladder[self.current_idx + 2].upshift_snr_db + margin2
                     )
-                    step1_fast = (
-                        self.consecutive_rv0_acks >= 1
-                        and self.snr_ewma_db is not None
-                        and self.current_idx + 1 < len(self.ladder)
-                        and self.snr_ewma_db >= self.ladder[self.current_idx + 1].upshift_snr_db + 1.5
+                    next_up = (
+                        self.ladder[self.current_idx + 1].upshift_snr_db
+                        if self.current_idx + 1 < len(self.ladder)
+                        else None
+                    )
+                    peer_confirmed_step1 = (
+                        self.extended_narrow
+                        and self.consecutive_rv0_acks >= 1
+                        and peer_recommended_gear is not None
+                        and next_up is not None
+                        and rx_snr_db is not None
+                        and float(rx_snr_db) >= next_up
+                    )
+                    step1_fast = self.consecutive_rv0_acks >= 1 and (
+                        peer_confirmed_step1
+                        or (
+                            next_up is not None
+                            and self.snr_ewma_db is not None
+                            and self.snr_ewma_db >= next_up + margin1
+                        )
                     )
                     if jump2:
                         self.current_idx = min(target_idx, self.current_idx + 2)

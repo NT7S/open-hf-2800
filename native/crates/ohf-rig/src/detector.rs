@@ -10,9 +10,9 @@ use ohf_phy::equalizer::equalize_and_decode_blocks;
 use ohf_phy::filters::{fast_matched_filter_bb, usb_audio_to_baseband};
 use ohf_phy::simd::c64_freq_shift;
 use ohf_phy::{
-    acquire_preamble, bits_to_bytes, mode_geom, refine_earliest_path_from_uws,
+    acquire_preamble, bits_to_bytes, mode_geom, payload_geom, refine_earliest_path_from_uws,
     sample_symbols_fractional, track_fine_cfo_and_sro_from_uws, unpack_header, CodeRate,
-    ConstellationId, DecodeMode,
+    ConstellationId, DecodeMode, HarqPhyModem, SHORT_SACK_FAST_BLOCKS, SHORT_SACK_ROBUST_BLOCKS,
 };
 use ohf_proto::{AUDIO_FS_HZ, BASEBAND_FS_HZ, USB_CARRIER_HZ};
 
@@ -85,6 +85,8 @@ pub struct StreamingBurstDetector {
     active_cfo: f64,
     header_parsed: bool,
     header_ok: bool,
+    short_sack_fast_checked: bool,
+    short_sack_robust_checked: bool,
     target_end_abs: usize,
     ignore_before_abs: usize,
 }
@@ -135,6 +137,8 @@ impl StreamingBurstDetector {
             active_cfo: 0.0,
             header_parsed: false,
             header_ok: false,
+            short_sack_fast_checked: false,
+            short_sack_robust_checked: false,
             target_end_abs: 0,
             ignore_before_abs: 0,
         }
@@ -165,12 +169,98 @@ impl StreamingBurstDetector {
         self.samples_since_scan = 0;
         self.active = false;
         self.header_parsed = false;
+        self.short_sack_fast_checked = false;
+        self.short_sack_robust_checked = false;
         if let Some(ref mut bd) = self.busy_detector {
             bd.reset_transient();
         }
     }
 
+    fn try_early_short_sack(&mut self, robust_bpsk: bool) -> bool {
+        let geom = mode_geom(true);
+        let n_block = geom.n_block();
+        let n_blk = if robust_bpsk {
+            SHORT_SACK_ROBUST_BLOCKS
+        } else {
+            SHORT_SACK_FAST_BLOCKS
+        };
+        let ss_dur_sec = ((geom.n_uw + n_blk * n_block + 32) as f64) / geom.baud;
+        let ss_end_abs = self.payload_start_abs + (ss_dur_sec * self.fs_audio).ceil() as usize;
+        let cur_end_abs = self.buf_start_abs + self.buf.len();
+        if cur_end_abs < ss_end_abs {
+            return false;
+        }
+        if robust_bpsk {
+            self.short_sack_robust_checked = true;
+        } else {
+            self.short_sack_fast_checked = true;
+        }
+        let seg_start = self.burst_start_abs.saturating_sub(self.buf_start_abs);
+        let seg_end = ss_end_abs.saturating_sub(self.buf_start_abs).min(self.buf.len());
+        if seg_end <= seg_start {
+            return false;
+        }
+        let seg = &self.buf[seg_start..seg_end];
+        let pad_n = (0.05 * self.fs_audio) as usize;
+        let mut seg_pad = vec![0.0_f64; pad_n + seg.len() + pad_n];
+        seg_pad[pad_n..pad_n + seg.len()].copy_from_slice(seg);
+        let bb = usb_audio_to_baseband(&seg_pad, self.fs_audio, self.carrier_hz);
+        let fs_bb = BASEBAND_FS_HZ as f64;
+        let pay_rel_audio =
+            (self.payload_start_abs as isize - (self.buf_start_abs + seg_start) as isize)
+                + pad_n as isize;
+        let pay_rel_bb = (pay_rel_audio as f64) * (fs_bb / self.fs_audio);
+
+        let bb_c1 = c64_freq_shift(&bb, self.active_cfo, fs_bb);
+        let mut mf = fast_matched_filter_bb(&bb_c1, geom.sps, geom.alpha, RRC_SPAN_SYM);
+        let start_bb = refine_earliest_path_from_uws(
+            &mf,
+            pay_rel_bb,
+            n_blk,
+            geom.n_data,
+            geom.n_uw,
+            geom.sps,
+            geom.l_pre,
+            geom.l_post,
+            ZC_ROOT,
+        );
+        let trk = track_fine_cfo_and_sro_from_uws(
+            &bb_c1,
+            start_bb,
+            n_blk,
+            geom.n_data,
+            geom.n_uw,
+            geom.baud,
+            geom.alpha,
+            fs_bb,
+            ZC_ROOT,
+        );
+        if trk.uw_coherence >= 0.70 || trk.fine_cfo_hz.abs() < 1.2 {
+            let bb_c2 = c64_freq_shift(&bb_c1, trk.fine_cfo_hz, fs_bb);
+            mf = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
+        }
+        let need_syms = geom.n_uw + n_blk * n_block;
+        let syms = sample_symbols_fractional(&mf, start_bb, need_syms, geom.sps);
+        if HarqPhyModem::try_decode_narrow_short_sack_syms(&syms, robust_bpsk, 20.0).is_some() {
+            self.header_parsed = true;
+            self.header_ok = true;
+            let total_dur_sec = ((need_syms + 36) as f64) / geom.baud + 0.06;
+            self.target_end_abs =
+                self.payload_start_abs + (total_dur_sec * self.fs_audio).ceil() as usize;
+            return true;
+        }
+        false
+    }
+
     fn try_parse_header_end(&mut self) {
+        if self.active_narrow {
+            if !self.short_sack_fast_checked && self.try_early_short_sack(false) {
+                return;
+            }
+            if !self.short_sack_robust_checked && self.try_early_short_sack(true) {
+                return;
+            }
+        }
         let geom = mode_geom(self.active_narrow);
         let n_block = geom.n_block();
         let hdr_dur_sec = ((geom.n_uw + geom.hdr_blocks * n_block + 32) as f64) / geom.baud;
@@ -266,9 +356,16 @@ impl StreamingBurstDetector {
         self.header_parsed = true;
         if let Some(h) = hdr {
             self.header_ok = true;
-            let n_tot_blk = geom.hdr_blocks + (h.n_payload_blocks as usize);
-            let total_dur_sec =
-                ((geom.n_uw + n_tot_blk * n_block + 36) as f64) / geom.baud + 0.08;
+            let pgeom = if h.is_beacon || h.n_payload_blocks == 0 {
+                geom
+            } else {
+                payload_geom(h.gear_id)
+            };
+            let total_syms = geom.n_uw
+                + geom.hdr_blocks * n_block
+                + (h.n_payload_blocks as usize) * pgeom.n_block()
+                + 36;
+            let total_dur_sec = (total_syms as f64) / geom.baud + 0.08;
             self.target_end_abs =
                 self.payload_start_abs + (total_dur_sec * self.fs_audio).ceil() as usize;
         } else {
@@ -335,6 +432,8 @@ impl StreamingBurstDetector {
                 self.buf_start_abs += keep_from;
                 self.active = false;
                 self.header_parsed = false;
+                self.short_sack_fast_checked = false;
+                self.short_sack_robust_checked = false;
                 self.samples_since_scan = 0;
             }
             return emitted;
@@ -446,6 +545,8 @@ impl StreamingBurstDetector {
             if pre_start_abs >= self.ignore_before_abs {
                 self.active = true;
                 self.header_parsed = false;
+                self.short_sack_fast_checked = false;
+                self.short_sack_robust_checked = false;
                 self.active_narrow = s.narrow_mode;
                 self.active_cfo = s.cfo_hz;
                 self.burst_start_abs = self
@@ -806,5 +907,101 @@ mod tests {
         assert!(cleared.is_empty());
         assert!(det.narrow_slots_hz.is_empty());
         assert_eq!(det.detectors.len(), 1);
+    }
+
+    #[test]
+    fn streaming_detector_early_exits_short_sack_and_frames_narrow_v2_gears() {
+        use ohf_phy::{DecodeMode, HarqPhyModem, ShortSack};
+        use ohf_proto::GearId;
+
+        let phy_tx = HarqPhyModem::default();
+        let mut phy_rx = HarqPhyModem::default();
+        let fs = AUDIO_FS_HZ as f64;
+        let carrier = USB_CARRIER_HZ as f64;
+
+        let run_capture = |audio: &[f64]| -> Vec<RxBurstPacket> {
+            let mut det = StreamingBurstDetector::new(StreamingDetectorConfig {
+                fs_audio: fs,
+                carrier_hz: carrier,
+                check_narrow_every: 1,
+                enable_wide: false,
+                enable_narrow: true,
+                enable_busy_detector: false,
+                ..Default::default()
+            });
+            let mut stream = vec![0.0_f64; (0.5 * fs) as usize];
+            stream.extend_from_slice(audio);
+            stream.extend(std::iter::repeat_n(0.0_f64, (1.5 * fs) as usize));
+            let mut pkts = Vec::new();
+            for chunk in stream.chunks(2400) {
+                for d in det.push(chunk, None, carrier, false) {
+                    pkts.push(d.packet);
+                }
+            }
+            pkts
+        };
+
+        // 1. Both Fast (1.48 s) and Robust (1.88 s) Short-SACKs early-exit without waiting for
+        //    a 24-block BurstHeader (~3.1 s) and decode cleanly through HarqPhyModem.
+        for (robust, max_pkt_sec) in [(false, 2.1), (true, 2.5)] {
+            let ss = ShortSack {
+                session_id: 0x4242,
+                ack_seq: 19,
+                ok: true,
+                next_rv: 0,
+                sub_count: 5,
+                ack_bitmap: 0,
+                rec_gear: GearId::N1H,
+                snr_db: Some(11.5),
+                evm_db: Some(-14.0),
+                robust_bpsk: robust,
+            };
+            let tx = phy_tx.encode_narrow_short_sack(&ss, carrier, -1.5);
+            let pkts = run_capture(&tx.usb_audio);
+            assert_eq!(pkts.len(), 1, "ShortSack robust={robust} should emit 1 packet");
+            let pkt_dur = (pkts[0].audio.len() as f64) / fs;
+            assert!(
+                pkt_dur <= max_pkt_sec,
+                "ShortSack robust={robust} emitted {pkt_dur:.2}s > {max_pkt_sec:.2}s (early-exit missed!)"
+            );
+            let rx = phy_rx.decode_harq_usb_audio(
+                &pkts[0].audio,
+                fs,
+                carrier,
+                DecodeMode::Narrow,
+                250.0,
+                None,
+                3,
+            );
+            let got = rx.short_sack.expect("detector packet must decode ShortSack");
+            assert_eq!(got.session_id, ss.session_id);
+            assert_eq!(got.ack_seq, ss.ack_seq);
+            assert_eq!(got.rec_gear, ss.rec_gear);
+            assert_eq!(got.robust_bpsk, robust);
+        }
+
+        // 2. Split-geometry Phase B bursts (N1H 48/16 and N2H 40/16) must frame using payload_geom
+        //    rather than truncating at legacy 24/16 block length.
+        for gear in [GearId::N1H, GearId::N2H] {
+            let payload: Vec<u8> = (0..260u32).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let tx = phy_tx
+                .encode_harq_burst(&payload, gear, "NT7S", 55, 0, carrier, -1.5)
+                .unwrap();
+            let pkts = run_capture(&tx.usb_audio);
+            assert_eq!(pkts.len(), 1, "{gear:?} should emit 1 packet");
+            let rx = phy_rx.decode_harq_usb_audio(
+                &pkts[0].audio,
+                fs,
+                carrier,
+                DecodeMode::Narrow,
+                250.0,
+                None,
+                3,
+            );
+            assert!(
+                rx.header_ok && rx.payload_ok && rx.payload == payload,
+                "detector must frame full {gear:?} split-geometry burst"
+            );
+        }
     }
 }

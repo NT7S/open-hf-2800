@@ -252,11 +252,25 @@ pub fn gear_spec(gear: GearId) -> GearSpec {
             code_rate: CodeRate::R5_6,
             narrow_mode: false,
         },
+        GearId::N0 => GearSpec {
+            gear_id: GearId::N0,
+            label: "Narrow 400Bd QPSK R1/3 (32/16)",
+            modulation: ConstellationId::Qpsk,
+            code_rate: CodeRate::R1_3,
+            narrow_mode: true,
+        },
         GearId::N1 => GearSpec {
             gear_id: GearId::N1,
             label: "Narrow 400Bd QPSK R1/2",
             modulation: ConstellationId::Qpsk,
             code_rate: CodeRate::R1_2,
+            narrow_mode: true,
+        },
+        GearId::N1H => GearSpec {
+            gear_id: GearId::N1H,
+            label: "Narrow 400Bd QPSK R3/4 (48/16)",
+            modulation: ConstellationId::Qpsk,
+            code_rate: CodeRate::R3_4,
             narrow_mode: true,
         },
         GearId::N2 => GearSpec {
@@ -266,11 +280,32 @@ pub fn gear_spec(gear: GearId) -> GearSpec {
             code_rate: CodeRate::R2_3,
             narrow_mode: true,
         },
+        GearId::N2H => GearSpec {
+            gear_id: GearId::N2H,
+            label: "Narrow 400Bd 16-APSK R2/3 (40/16)",
+            modulation: ConstellationId::Apsk16,
+            code_rate: CodeRate::R2_3,
+            narrow_mode: true,
+        },
         GearId::N3 => GearSpec {
             gear_id: GearId::N3,
             label: "Narrow 400Bd 16-APSK R3/4",
             modulation: ConstellationId::Apsk16,
             code_rate: CodeRate::R3_4,
+            narrow_mode: true,
+        },
+        GearId::N4 => GearSpec {
+            gear_id: GearId::N4,
+            label: "Narrow 400Bd 32-APSK R2/3 (48/16)",
+            modulation: ConstellationId::Apsk32,
+            code_rate: CodeRate::R2_3,
+            narrow_mode: true,
+        },
+        GearId::N5 => GearSpec {
+            gear_id: GearId::N5,
+            label: "Narrow 400Bd 64-APSK R5/6 (48/16)",
+            modulation: ConstellationId::Apsk64,
+            code_rate: CodeRate::R5_6,
             narrow_mode: true,
         },
     }
@@ -322,6 +357,25 @@ pub fn mode_geom(narrow_mode: bool) -> ModeGeom {
             l_post: 11,
         }
     }
+}
+
+/// Payload block geometry for a given operational gear.
+///
+/// The burst header always uses [`mode_geom(narrow)`] (`24/16` narrow, `96/32` wide) so blind
+/// header acquisition is uniform across all gears. Phase B narrow gears expand `n_data` (keeping
+/// the rock-solid 16-symbol Zadoff-Chu UW) for higher data duty cycle: `N0` uses `32/16` (66.7%,
+/// 267 sym/s), `N2H` uses `40/16` (71.4%, 286 sym/s), and `N1H`/`N4`/`N5` use `48/16` (75.0%,
+/// 300 sym/s — matching wide mode's 75% efficiency).
+pub fn payload_geom(gear: GearId) -> ModeGeom {
+    let spec = gear_spec(gear);
+    let mut g = mode_geom(spec.narrow_mode);
+    match gear {
+        GearId::N0 => g.n_data = 32,
+        GearId::N2H => g.n_data = 40,
+        GearId::N1H | GearId::N4 | GearId::N5 => g.n_data = 48,
+        _ => {}
+    }
+    g
 }
 
 /// Interleaver tag for RV (`0..=3`): `0` = header, `1..=4` = RV0..RV3.

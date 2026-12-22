@@ -15,7 +15,7 @@ use ohf_phy::HarqRxResult;
 use ohf_proto::GearId;
 use serde::{Deserialize, Serialize};
 
-use crate::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER};
+use crate::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use crate::engine::NARROW_SNR_OFFSET_DB;
 
 /// Number of causal input features fed into the compiled GBDT models.
@@ -484,10 +484,15 @@ fn expected_cycle_sec(gear: GearId, narrow_session: bool) -> (f64, f64) {
     // Note: in a wide session, N1 carries extra narrow-bridge turnaround/fallback overhead
     // relative to wide G1, intentionally biasing wide sessions to prefer G1 when both decode.
     match gear {
-        GearId::G0 => if narrow_session { (96.0, 26.0) } else { (48.0, 13.8) },
-        GearId::N1 => if narrow_session { (384.0, 23.6) } else { (96.0, 11.8) },
-        GearId::N2 => (800.0, 22.8),
-        GearId::N3 => (1344.0, 23.6),
+        GearId::G0 => if narrow_session { (112.0, 20.5) } else { (48.0, 13.8) },
+        GearId::N0 => (304.0, 21.4),
+        GearId::N1 => if narrow_session { (408.0, 20.8) } else { (96.0, 11.8) },
+        GearId::N1H => (820.0, 21.2),
+        GearId::N2 => (800.0, 20.4),
+        GearId::N2H => (1440.0, 21.4),
+        GearId::N3 => (1344.0, 21.4),
+        GearId::N4 => (1920.0, 21.3),
+        GearId::N5 => (2880.0, 21.2),
         GearId::G1 => (256.0, 5.5),
         GearId::G2 => (1024.0, 6.4),
         GearId::G3 => (1792.0, 5.7),
@@ -537,7 +542,7 @@ pub(crate) fn ml_recommend_gear_with_models(
     max_idx: usize,
 ) -> MlAcmDecision {
     let ladder: &[GearProfile] = if use_narrow {
-        &NARROW_GEAR_LADDER
+        &NARROW_GEAR_LADDER_LEGACY
     } else {
         &GEAR_LADDER
     };
@@ -638,6 +643,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         }
     }
 
@@ -695,7 +701,7 @@ mod tests {
         // 5. Narrow-only session always stays on narrow ladder.
         let mut tr_n = RxChannelTracker::new();
         let h_n = tr_n.observe(1.0, &rx_hi, true);
-        let d_n = ml_recommend_gear(&rx_hi, &h_n, true, 0, NARROW_GEAR_LADDER.len() - 1);
+        let d_n = ml_recommend_gear(&rx_hi, &h_n, true, 0, NARROW_GEAR_LADDER_LEGACY.len() - 1);
         assert!(d_n.rec_gear.is_narrow(), "narrow_only must return narrow gear: {d_n:?}");
         assert_eq!(d_n.rec_gear, GearId::N3);
     }
