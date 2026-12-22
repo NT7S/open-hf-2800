@@ -225,7 +225,12 @@ def test_connect_handshake_advertises_wide_n1_bridge() -> None:
 
 def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     """OHF500 Phase A: fast CONN_ACK jump, 1-ACK headroom upshift, and adaptive N2/N3 SACK + step-down."""
-    # 1. Narrow ACM jumps directly on initial CONN_ACK when headroom >= +1.5 dB, and steps up on 1 clean ACK
+    # 0. Inbound-only handle_connect (rx_snr_db=None, including duplicate CONNECT) never upshifts responder
+    acm_in = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+    assert acm_in.update_from_feedback(rx_snr_db=None, rx_evm_db=None, peer_recommended_gear="N3", acked=True, rv_used=0) == "N1"
+    assert acm_in.update_from_feedback(rx_snr_db=None, rx_evm_db=None, peer_recommended_gear="N3", acked=True, rv_used=0) == "N1"
+
+    # 1. Narrow ACM jumps directly on initial CONN_ACK when headroom >= +1.5 dB, +1 otherwise, and 1-ACK/jump2
     acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
     assert acm.update_from_feedback(rx_snr_db=18.0, rx_evm_db=-20.0, peer_recommended_gear="N3", acked=True, rv_used=0) == "N3"
 
@@ -236,26 +241,46 @@ def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     acm2.snr_ewma_db = 14.0
     assert acm2.update_from_feedback(rx_snr_db=14.0, rx_evm_db=-16.0, peer_recommended_gear="N2", acked=True, rv_used=0) == "N2"
 
-    # 2. Adaptive narrow SACK upgrades N1 -> N2 -> N3 on strong sessions and steps strictly down on force_robust
+    acm_j2 = ACMController(initial_gear="G0", min_gear="G0", max_gear="N3", narrow_only=True)
+    acm_j2.snr_ewma_db = 14.0
+    assert acm_j2.update_from_feedback(rx_snr_db=14.0, rx_evm_db=-16.0, peer_recommended_gear="N2", acked=True, rv_used=0) == "N2"
+
+    assert HARQPhyModem.HEADER_COMBINE_TTL_SEC >= 40.0, "header Chase-combining TTL must cover 19.34 s narrow retries"
+
+    # 2. Adaptive narrow SACK requires fresh outbound SNR, stays N1 for stateless DGRAMs,
+    #    blocks ping-pong after force_robust until a newer outbound report, and holds G0 on 3rd dup.
     hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=5001)
     eng = OpenHFLinkEngine("K5PO", hub.register("K5PO"), narrow_only=True, initial_gear="N1", ack_timeout_sec=6.0)
     peer = CallsignAddress.parse("NT7S-2")
+    other = CallsignAddress.parse("W7AW")
     eng.state = "CONNECTED"
     eng.peer_addr = peer
     eng.session_id = 77
     eng.acm.current_idx = eng.acm.index_map["N3"]
 
-    def _pop_sack_gear(snr: float, evm: float, ok: bool = True, force_robust: bool = False) -> str:
+    def _pop_sack_gear(dst: CallsignAddress, sid: int, snr: float, evm: float, ok: bool = True, force_robust: bool = False) -> str:
         rx = _make_narrow_rx(snr, evm, 0.0)
-        eng._send_sack(peer, 10, ok, 0, rx, reply_narrow=True, session_id=77, force_robust=force_robust)
+        eng._send_sack(dst, 10, ok, 0, rx, reply_narrow=True, session_id=sid, force_robust=force_robust)
         return str(eng._pending_control_tx.pop().gear_id)
 
-    assert _pop_sack_gear(19.0, -21.0) == "N3", "strong N3 narrow session should send N3 SACK"
-    assert _pop_sack_gear(14.5, -16.0) == "N2", "mid-strong N2 narrow session should send N2 SACK"
-    assert _pop_sack_gear(19.0, -21.0, ok=False) == "N1", "HARQ NACK must stay at robust N1"
-    assert _pop_sack_gear(19.0, -21.0) == "N3"
-    assert _pop_sack_gear(19.0, -21.0, force_robust=True) == "N1"
-    assert _pop_sack_gear(19.0, -21.0, force_robust=True) == "G0"
+    # No outbound report yet -> must stay N1
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N1"
+    eng.acm.snr_ewma_db = 19.0
+    eng._outbound_report_mono = time.monotonic()
+
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N3", "strong N3 narrow session should send N3 SACK"
+    assert _pop_sack_gear(other, 0, 19.0, -21.0) == "N1", "stateless DGRAM ACK must stay at N1"
+    assert _pop_sack_gear(peer, 77, 14.5, -16.0) == "N2", "mid-strong N2 narrow session should send N2 SACK"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, ok=False) == "N1", "HARQ NACK must stay at robust N1"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0) == "N3"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "N1"
+    # Next normal burst must NOT ping-pong back to N3 until a newer outbound report arrives!
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N1"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "G0"
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=True) == "G0"
+    # Fresh outbound report re-enables N3 SACK
+    eng._outbound_report_mono = time.monotonic() + 1.0
+    assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N3"
     print("[PASS] OHF500 Phase A: fast narrow ACM startup/upshift and adaptive N2/N3 SACK step-down")
 
 

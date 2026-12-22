@@ -20,7 +20,7 @@ class GearProfile:
     min_snr_db: float  # Target RV0 decode threshold on real HF/SSB channel
     upshift_snr_db: float  # Required EWMA SNR to step UP into this gear (+hysteresis)
     max_chunk_bytes: int  # Target L2 single-subframe payload size (bytes)
-    max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11, ~3.5-5.5s target)
+    max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11; ~3.5-5.5s wide, ~17.5-19.3s narrow)
 
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
@@ -237,11 +237,11 @@ class ACMController:
             self.consecutive_rv0_acks = 0
         elif target_idx > self.current_idx:
             if self.narrow_only:
-                if is_initial_feedback:
-                    jump_all = rx_snr_db is not None and float(rx_snr_db) >= self.ladder[target_idx].upshift_snr_db + 1.5
+                if is_initial_feedback and rx_snr_db is not None:
+                    jump_all = float(rx_snr_db) >= self.ladder[target_idx].upshift_snr_db + 1.5
                     self.current_idx = target_idx if jump_all else min(target_idx, self.current_idx + 1)
                     self.consecutive_rv0_acks = 0
-                else:
+                elif not is_initial_feedback:
                     jump2 = (
                         (target_idx - self.current_idx) >= 2
                         and self.snr_ewma_db is not None

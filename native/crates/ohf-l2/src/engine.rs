@@ -6595,7 +6595,7 @@ impl EngineCore {
         // near-zero `dt_since_prev_sec` samples.
         let ml_observe_ok = session_id != 0 && !force_robust;
         // Full-burst gate: allow ML upshifts above Classic only on full `DATA_BURST`s (or single-
-        // subframe gears like G0/N1 where 1 subframe IS a full burst). Failed/partial bursts and
+        // subframe gears like G0 where 1 subframe IS a full burst). Failed/partial bursts and
         // short tails/control frames can hold back conservatively but never upshift above Classic.
         let heard_max_subs = rx_res
             .header
@@ -6655,33 +6655,38 @@ impl EngineCore {
                 }
             }
         }
-        // Adaptive narrow SACK upgrade: when a 500 Hz session has strong headroom, send positive
-        // SACKs at N3 (3.74 s) or N2 (3.94 s) instead of always N1 (4.34 s); force_robust steps
-        // strictly back down on any lost SACK (matching wide's fast G2 -> G1 -> N1 -> G0 ladder).
-        if use_narrow && ok && !force_robust && ack_gear == GearId::N1 {
-            let n3_idx = st.acm.index_of(GearId::N3);
-            let n2_idx = st.acm.index_of(GearId::N2);
-            if rx_res.est_snr_db >= 17.5
-                && rec_gear == GearId::N3
-                && n3_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
-            {
-                ack_gear = GearId::N3;
-            } else if rx_res.est_snr_db >= 13.5
-                && matches!(rec_gear, GearId::N2 | GearId::N3)
-                && n2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
-            {
-                ack_gear = GearId::N2;
-            }
-        }
-        // Asymmetric HF path optimization: if the incoming peer burst was weak/narrow (G0/N1)
-        // but our OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via
-        // peer SACKs, send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
+        // Asymmetric HF path optimization:
+        // - In wide sessions, if the incoming peer burst was weak/narrow (G0/N1) but our OWN
+        //   outbound path has proven wide G1+ (or N1) headroom via fresh peer reports, send our
+        //   SACK at G1 or N1 instead of burning 7.94 s on G0.
+        // - In 500 Hz narrow sessions, if BOTH incoming SNR and our fresh outbound SNR have strong
+        //   headroom (not blocked by a prior lost SACK), upgrade positive session SACKs to N3
+        //   (3.74 s) or N2 (3.94 s) instead of always N1 (4.34 s). Stateless DGRAM ACKs
+        //   (`sess_bound == false`) and HARQ NACKs (`ok == false`) always stay at robust N1/G0.
         let now = self.clock.now();
         let fresh_outbound = st.outbound_report_at.is_some_and(|t| {
             now.saturating_duration_since(t).as_secs_f64() <= SACK_UPGRADE_MAX_REPORT_AGE_SEC
                 && st.sack_upgrade_blocked_at.is_none_or(|b| t > b)
         });
-        if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
+        if sess_bound && ok && !force_robust && use_narrow && fresh_outbound && ack_gear == GearId::N1 {
+            if let Some(out_snr) = st.acm.snr_ewma_db {
+                let n3_idx = st.acm.index_of(GearId::N3);
+                let n2_idx = st.acm.index_of(GearId::N2);
+                if rx_res.est_snr_db >= 17.5
+                    && out_snr >= 17.5
+                    && rec_gear == GearId::N3
+                    && n3_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+                {
+                    ack_gear = GearId::N3;
+                } else if rx_res.est_snr_db >= 13.5
+                    && out_snr >= 13.5
+                    && matches!(rec_gear, GearId::N2 | GearId::N3)
+                    && n2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
+                {
+                    ack_gear = GearId::N2;
+                }
+            }
+        } else if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
             if let Some(out_snr) = st.acm.snr_ewma_db {
                 let out_gear = st.acm.current_gear().gear_id;
                 if matches!(ack_gear, GearId::G0 | GearId::N1) {
@@ -6708,7 +6713,9 @@ impl EngineCore {
                     } else {
                         GearId::G0
                     };
-                } else if prev_g == GearId::N1 && ack_gear == GearId::N1 {
+                } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
+                    || prev_g == GearId::G0
+                {
                     ack_gear = GearId::G0;
                 }
             }
@@ -10739,9 +10746,16 @@ impl EngineCore {
                     .and_then(cbor_as_str)
                     .and_then(GearId::from_str_id);
                 let prev_gear = st.acm.current_gear().gear_id;
+                if snr.is_some() {
+                    st.outbound_report_at = Some(self.clock.now());
+                }
                 let mut next_gear = st.acm.update_from_feedback(snr, evm, rec, true, 0);
-                if let Some(r) = rec {
-                    next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                // Narrow ACM handles initial CONN_ACK jumps inside its single feedback call;
+                // only wide Classic still needs the legacy second tick to clear 2-ACK hysteresis.
+                if !st.narrow_only {
+                    if let Some(r) = rec {
+                        next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
+                    }
                 }
                 let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
                 log_acm_step_locked(
@@ -11387,7 +11401,10 @@ impl EngineCore {
                 }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
-                    && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                    && st
+                        .last_sent_sack
+                        .as_ref()
+                        .is_some_and(|ls| matches!(ls.gear_id, GearId::G2 | GearId::N2 | GearId::N3))
                     && st.acm.snr_ewma_db.is_none()
                 {
                     let cg = st.control_gear;
@@ -11530,7 +11547,9 @@ impl EngineCore {
                     }
                     let is_dup = st.last_data_ack_seq == Some(frame.seq);
                     if is_dup
-                        && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
+                        && st.last_sent_sack.as_ref().is_some_and(|ls| {
+                            matches!(ls.gear_id, GearId::G2 | GearId::N2 | GearId::N3)
+                        })
                         && st.acm.snr_ewma_db.is_none()
                     {
                         let cg = st.control_gear;
@@ -13263,17 +13282,44 @@ mod tests {
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
         };
-        let pop_sack = |snr: f64, evm: f64, ok: bool, force_robust: bool| -> GearId {
+        let pop_sack_for = |dst: &CallsignAddress, sid: u16, snr: f64, evm: f64, ok: bool, force_robust: bool| -> GearId {
             let rx = make_rx(snr, evm);
-            eng.core.send_sack(peer.clone(), 10, ok, 0, &rx, Some(true), 1500.0, 77, None, 0, force_robust, false);
+            eng.core.send_sack(dst.clone(), 10, ok, 0, &rx, Some(true), 1500.0, sid, None, 0, force_robust, false);
             eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id
         };
-        assert_eq!(pop_sack(19.0, -21.0, true, false), GearId::N3);
-        assert_eq!(pop_sack(14.5, -16.0, true, false), GearId::N2);
-        assert_eq!(pop_sack(19.0, -21.0, false, false), GearId::N1);
-        assert_eq!(pop_sack(19.0, -21.0, true, false), GearId::N3);
-        assert_eq!(pop_sack(19.0, -21.0, true, true), GearId::N1);
-        assert_eq!(pop_sack(19.0, -21.0, true, true), GearId::G0);
+        // 1. Without a fresh outbound SNR report, narrow SACK must stay at robust N1.
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N1);
+
+        // 2. With fresh outbound report + strong outbound SNR, session SACK upgrades to N3/N2.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.snr_ewma_db = Some(19.0);
+            st.outbound_report_at = Some(clock.now());
+        }
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+        // Stateless DGRAM ACK (session_id == 0 to an unrelated peer) must stay at N1!
+        let other = CallsignAddress::parse("W7AW").unwrap();
+        assert_eq!(pop_sack_for(&other, 0, 19.0, -21.0, true, false), GearId::N1);
+        assert_eq!(pop_sack_for(&peer, 77, 14.5, -16.0, true, false), GearId::N2);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, false, false), GearId::N1);
+
+        // 3. Asymmetric-path step-down: lost N3 SACK -> N1, AND next normal frame (force_robust=false)
+        //    must stay at N1 (no ping-pong!) until a newer outbound report arrives.
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::N1);
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            pop_sack_for(&peer, 77, 19.0, -21.0, true, false),
+            GearId::N1,
+            "next normal frame after lost N3 SACK must stay at N1 until fresh outbound report"
+        );
+        // Second duplicate drops N1 -> G0, and a 3rd duplicate must stay at G0 (no bounce to N1).
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::G0);
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, true), GearId::G0);
+        // Fresh outbound report after the block re-enables N3 SACK.
+        clock.advance(Duration::from_secs(1));
+        eng.core.state.lock().unwrap().outbound_report_at = Some(clock.now());
+        assert_eq!(pop_sack_for(&peer, 77, 19.0, -21.0, true, false), GearId::N3);
     }
 
     /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second

@@ -3854,36 +3854,39 @@ class OpenHFLinkEngine:
         )
         ack_gear, rec_gear = self._reply_and_rec_gear(rx_res, use_narrow, "G2" if fast_ok else self.control_gear)
         rec_gear = self._rec_gear_for_peer(rec_gear, use_narrow)
-        if use_narrow and ok and not force_robust and ack_gear == "N1":
-            n3_idx = self.acm.index_map.get("N3")
-            n2_idx = self.acm.index_map.get("N2")
-            if (
-                rx_res.est_snr_db >= 17.5
-                and rec_gear == "N3"
-                and n3_idx is not None
-                and self.acm.max_idx >= n3_idx
-                and self.acm.current_idx >= n3_idx
-            ):
-                ack_gear = "N3"
-            elif (
-                rx_res.est_snr_db >= 13.5
-                and rec_gear in ("N2", "N3")
-                and n2_idx is not None
-                and self.acm.max_idx >= n2_idx
-                and self.acm.current_idx >= n2_idx
-            ):
-                ack_gear = "N2"
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
-        # Asymmetric HF path optimization: if the incoming burst was weak/narrow (G0/N1) but our
-        # OWN outbound path toward this peer has proven wide G1+ (or N1) headroom via peer SACKs,
-        # send our SACK at G1 (1.09 s) or N1 (2.7 s) instead of burning 7.94 s on G0.
+        # Asymmetric HF path optimization (wide G1/N1 upgrade and narrow N2/N3 upgrade):
+        # requires a fresh outbound SNR report not invalidated by a prior lost SACK.
         now_m = time.monotonic()
         fresh_outbound = (
             self._outbound_report_mono is not None
             and (now_m - self._outbound_report_mono) <= SACK_UPGRADE_MAX_REPORT_AGE_SEC
             and (self._sack_upgrade_blocked_mono is None or self._outbound_report_mono > self._sack_upgrade_blocked_mono)
         )
-        if sess_bound and ok and not force_robust and not use_narrow and fresh_outbound:
+        if sess_bound and ok and not force_robust and use_narrow and fresh_outbound and ack_gear == "N1":
+            out_snr = self.acm.snr_ewma_db
+            if out_snr is not None:
+                n3_idx = self.acm.index_map.get("N3")
+                n2_idx = self.acm.index_map.get("N2")
+                if (
+                    rx_res.est_snr_db >= 17.5
+                    and out_snr >= 17.5
+                    and rec_gear == "N3"
+                    and n3_idx is not None
+                    and self.acm.max_idx >= n3_idx
+                    and self.acm.current_idx >= n3_idx
+                ):
+                    ack_gear = "N3"
+                elif (
+                    rx_res.est_snr_db >= 13.5
+                    and out_snr >= 13.5
+                    and rec_gear in ("N2", "N3")
+                    and n2_idx is not None
+                    and self.acm.max_idx >= n2_idx
+                    and self.acm.current_idx >= n2_idx
+                ):
+                    ack_gear = "N2"
+        elif sess_bound and ok and not force_robust and not use_narrow and fresh_outbound:
             out_snr = self.acm.snr_ewma_db
             if out_snr is not None and ack_gear in ("G0", "N1"):
                 out_gear = self.acm.current_gear.gear_id
@@ -3900,11 +3903,9 @@ class OpenHFLinkEngine:
                 self._sack_upgrade_blocked_mono = now_m
             prev_is_wide = prev_g not in ("G0", "N1", "N2", "N3", "")
             ack_is_wide = ack_gear not in ("G0", "N1", "N2", "N3")
-            if prev_is_wide and ack_is_wide:
+            if (prev_is_wide and ack_is_wide) or prev_g in ("N2", "N3"):
                 ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
-            elif prev_g in ("N2", "N3"):
-                ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
-            elif prev_g == "N1" and ack_gear == "N1":
+            elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
                 ack_gear = "G0"
         meta: dict[str, Any] = {
             "ack_seq": int(ack_seq),
@@ -4885,16 +4886,20 @@ class OpenHFLinkEngine:
                     p_caps = frame.meta.get("caps", [])
                     self.peer_capabilities = _peer_caps_with_flags(frame)
                     self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
+                    ca_snr = frame.meta.get("snr")
+                    if ca_snr is not None:
+                        self._outbound_report_mono = time.monotonic()
                     self.acm.update_from_feedback(
-                        rx_snr_db=frame.meta.get("snr"),
+                        rx_snr_db=ca_snr,
                         rx_evm_db=frame.meta.get("evm"),
                         peer_recommended_gear=frame.meta.get("rec_gear"),
                         acked=True,
                         rv_used=0,
                     )
-                    # Immediately jump to peer's recommended gear on connect if SNR is clean!
+                    # Wide Classic still needs the legacy second tick to clear 2-ACK hysteresis;
+                    # narrow ACM handles initial CONN_ACK jumps inside its single feedback call.
                     rec = frame.meta.get("rec_gear")
-                    if rec:
+                    if rec and not self.narrow_only:
                         self.acm.update_from_feedback(peer_recommended_gear=rec, acked=True, rv_used=0)
                     if initial_connect:
                         self._emit_state()
@@ -5236,7 +5241,7 @@ class OpenHFLinkEngine:
                 if (
                     is_dup
                     and self._last_sent_sack is not None
-                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self._last_sent_sack["gear_id"] in ("G2", "N2", "N3")
                     and self.acm.snr_ewma_db is None
                 ):
                     if self.control_gear in self.acm.index_map:
@@ -5335,7 +5340,7 @@ class OpenHFLinkEngine:
                 if (
                     is_dup
                     and self._last_sent_sack is not None
-                    and self._last_sent_sack["gear_id"] == "G2"
+                    and self._last_sent_sack["gear_id"] in ("G2", "N2", "N3")
                     and self.acm.snr_ewma_db is None
                 ):
                     if self.control_gear in self.acm.index_map:

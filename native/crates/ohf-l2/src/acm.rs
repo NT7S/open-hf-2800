@@ -421,9 +421,11 @@ impl AcmController {
             } else if self.narrow_only {
                 // Narrow 500 Hz overs are 15-20 s long (~3x wider than 2.8 kHz overs), so waiting
                 // 2 full bursts (~36 s) to step up wastes half a short QSO. Jump directly on
-                // initial CONN_ACK when SNR has >= +1.5 dB headroom above target, and step up
-                // after 1 clean RV0 ACK when EWMA SNR clears the next rung by >= +1.5 dB.
-                if is_initial_feedback {
+                // initial CONN_ACK when an outbound SNR measurement is present and clears target
+                // by >= +1.5 dB (inbound-only `handle_connect` calls pass `rx_snr_db = None` and
+                // must never upshift), and step up after 1 clean RV0 ACK when EWMA SNR clears the
+                // next rung by >= +1.5 dB.
+                if is_initial_feedback && rx_snr_db.is_some() {
                     let jump_all =
                         rx_snr_db.is_some_and(|s| s >= ladder[target_idx].upshift_snr_db + 1.5);
                     self.current_idx = if jump_all {
@@ -432,7 +434,7 @@ impl AcmController {
                         (self.current_idx + 1).min(target_idx)
                     };
                     self.consecutive_rv0_acks = 0;
-                } else {
+                } else if !is_initial_feedback {
                     let jump2 = target_idx >= self.current_idx + 2
                         && self.snr_ewma_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
@@ -686,7 +688,22 @@ mod tests {
 
     #[test]
     fn narrow_500hz_fast_initial_jump_and_single_ack_headroom_upshift() {
-        // 1. Initial CONN_ACK feedback with strong headroom jumps directly N1 -> N3.
+        use crate::callsign::CallsignAddress;
+        use crate::frames::{pack_l2_frame, FrameFlags, FrameType, L2Frame, SubFrame};
+
+        // 0. Inbound-only `handle_connect` (`rx_snr_db = None`, including duplicate CONNECT) must
+        //    NEVER prematurely bump responder gear without an outbound SNR measurement.
+        let mut acm_in = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+        assert_eq!(
+            acm_in.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+            GearId::N1
+        );
+        assert_eq!(
+            acm_in.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+            GearId::N1
+        );
+
+        // 1. Initial CONN_ACK feedback with strong outbound headroom jumps directly N1 -> N3.
         let mut acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
         assert_eq!(
             acm.update_from_feedback(Some(18.0), Some(-20.0), Some(GearId::N3), true, 0),
@@ -700,24 +717,59 @@ mod tests {
             GearId::N2
         );
 
-        // 3. Subsequent clean RV0 ACK with >= +1.5 dB EWMA margin steps up in 1 over.
+        // 3. Subsequent clean RV0 ACK with >= +1.5 dB EWMA margin steps up in 1 over,
+        //    and >= +2.0 dB above the +2 rung jumps +2 (G0 -> N2). Shadow == Classic.
         let mut acm_rec = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
         acm_rec.snr_ewma_db = Some(14.0);
         assert_eq!(
             acm_rec.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
             GearId::N2
         );
+        let mut acm_j2 = AcmController::new(GearId::G0, GearId::G0, GearId::N3, true, true, 0.35);
+        let mut acm_sh = AcmController::new(GearId::G0, GearId::G0, GearId::N3, true, true, 0.35)
+            .with_mode(AcmMode::Shadow);
+        acm_j2.snr_ewma_db = Some(14.0);
+        acm_sh.snr_ewma_db = Some(14.0);
+        assert_eq!(
+            acm_j2.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
+            GearId::N2
+        );
+        assert_eq!(
+            acm_sh.update_from_feedback(Some(14.0), Some(-16.0), Some(GearId::N2), true, 0),
+            GearId::N2
+        );
 
-        // 4. Every narrow gear's burst cap stays safely within 180 PHY blocks and < 20.5 s airtime.
+        // 4. Every narrow gear's real packed max DATA / DATA_BURST (with 11-char callsigns and
+        //    incompressible payloads) stays safely within 180 PHY blocks and <= 20.5 s airtime,
+        //    and within the L1 header Chase-combining TTL.
         let phy = ohf_phy::HarqPhyModem::default();
+        let src = CallsignAddress::parse("KH6/W1ABC-1").unwrap();
+        let dst = CallsignAddress::parse("VP2E/W1AB/P").unwrap();
         for gp in &NARROW_GEAR_LADDER {
-            let wire_len = if gp.max_subframes <= 1 {
-                24 + gp.max_chunk_bytes
+            let wire = if gp.max_subframes <= 1 {
+                let mut f = L2Frame::new(FrameType::Data, src.clone(), dst.clone());
+                f.seq = 1;
+                f.stream_id = 2;
+                f.session_id = 1;
+                f.payload = vec![0x55u8; gp.max_chunk_bytes];
+                pack_l2_frame(&f).unwrap()
             } else {
-                24 + 4 + gp.max_subframes * 12 + gp.max_subframes * gp.max_chunk_bytes
+                let mut f = L2Frame::new(FrameType::DataBurst, src.clone(), dst.clone());
+                f.seq = 1;
+                f.stream_id = 2;
+                f.session_id = 1;
+                f.subframes = (0..gp.max_subframes)
+                    .map(|i| SubFrame {
+                        stream_id: 2,
+                        flags: FrameFlags::default().to_u8(),
+                        stream_offset: (i * gp.max_chunk_bytes) as u32,
+                        payload: vec![0x55u8; gp.max_chunk_bytes],
+                    })
+                    .collect();
+                pack_l2_frame(&f).unwrap()
             };
             let tx = phy
-                .encode_harq_burst_default(&vec![0x55u8; wire_len], gp.gear_id, "NT7S", 1, 0)
+                .encode_harq_burst_default(&wire, gp.gear_id, "KH6/W1ABC-1", 1, 0)
                 .expect("narrow max DATA_BURST encodes cleanly");
             assert!(
                 tx.header.n_payload_blocks <= 180,
@@ -730,6 +782,13 @@ mod tests {
                 "{:?} max DATA_BURST exceeds 20.5 s safety margin below 25 s PTT TOT: {:.2}s",
                 gp.gear_id,
                 tx.duration_sec
+            );
+            assert!(
+                tx.duration_sec + 15.0 <= ohf_phy::HarqPhyModem::HEADER_COMBINE_TTL_SEC,
+                "{:?} burst ({:.2}s) + 15 s retry timeout exceeds HEADER_COMBINE_TTL_SEC ({:.1}s)",
+                gp.gear_id,
+                tx.duration_sec,
+                ohf_phy::HarqPhyModem::HEADER_COMBINE_TTL_SEC
             );
         }
     }
