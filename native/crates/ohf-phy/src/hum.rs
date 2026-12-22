@@ -64,7 +64,7 @@ pub fn cancel_uw_mains_hum(
             den_c += a.norm() * b.norm();
         }
     }
-    let coh = num_c.norm() / den_c.max(1e-12);
+    let coh = (num_c.re / den_c.max(1e-12)).max(0.0);
     if coh < 0.94 {
         return (rx_syms.to_vec(), 0.0, 0.0);
     }
@@ -215,19 +215,47 @@ pub fn cancel_uw_mains_hum(
 /// low-entropy payloads (long runs of identical bytes; there is no TX scrambler), so
 /// `HarqPhyModem::decode_harq_baseband` retries un-notched whenever a notched decode fails.
 ///
-/// Returns `(filtered_syms, notch_count)`.
-pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec<Complex64>, usize) {
+/// Pole radius for the causal 1st-order IIR CW/carrier QRM notch filter (`suppress_narrowband_qrm`).
+pub const QRM_NOTCH_POLE_R: f64 = 0.86;
+
+/// Apply one or more causal 1st-order IIR notches at normalized angular frequencies `omegas`
+/// (radians/symbol) matching `suppress_narrowband_qrm`.
+pub fn apply_narrowband_notches(rx_syms: &[Complex64], omegas: &[f64]) -> Vec<Complex64> {
+    let mut cur = rx_syms.to_vec();
+    let gain = 0.5 * (1.0 + QRM_NOTCH_POLE_R);
+    for &omega0 in omegas {
+        let z0 = Complex64::new(omega0.cos(), omega0.sin());
+        let p0 = z0 * QRM_NOTCH_POLE_R;
+        let mut x_prev = Complex64::new(0.0, 0.0);
+        let mut y_prev = Complex64::new(0.0, 0.0);
+        for s in &mut cur {
+            let x_cur = *s;
+            let y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev;
+            x_prev = x_cur;
+            y_prev = y_cur;
+            *s = y_cur;
+        }
+    }
+    cur
+}
+
+/// Detect and notch up to 2 narrowband CW/carrier QRM tones in a wide 2400-baud symbol stream,
+/// returning `(filtered_syms, notch_omegas)` so callers can apply the identical transfer function
+/// to an auxiliary preamble buffer.
+pub fn suppress_narrowband_qrm_with_omegas(
+    rx_syms: &[Complex64],
+    narrow_mode: bool,
+) -> (Vec<Complex64>, Vec<f64>) {
     // N_FFT = 128 matches the wide block period (n_data=96 + n_uw=32), avoiding periodic UW
     // even/odd comb lines while keeping 18.75 Hz bin resolution at 2400 baud.
     const N_FFT: usize = 128;
     const HOP: usize = 64;
     const GLOBAL_RATIO_THRESH: f64 = 5.0;
     const LOCAL_RATIO_THRESH: f64 = 4.0;
-    const POLE_R: f64 = 0.86;
     const MAX_NOTCHES: usize = 2;
 
     if narrow_mode || rx_syms.len() < N_FFT * 4 {
-        return (rx_syms.to_vec(), 0);
+        return (rx_syms.to_vec(), Vec::new());
     }
 
     let hann: Vec<f64> = (0..N_FFT)
@@ -235,7 +263,7 @@ pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec
         .collect();
 
     let mut cur = rx_syms.to_vec();
-    let mut notches = 0usize;
+    let mut omegas = Vec::with_capacity(MAX_NOTCHES);
 
     for _ in 0..MAX_NOTCHES {
         let mut psd = vec![0.0f64; N_FFT];
@@ -293,23 +321,17 @@ pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec
             0.0
         };
         let omega0 = TAU * ((best_bin as f64 + delta) / (N_FFT as f64));
-        let z0 = Complex64::new(omega0.cos(), omega0.sin());
-        let p0 = z0 * POLE_R;
-        let gain = 0.5 * (1.0 + POLE_R);
-
-        let mut x_prev = Complex64::new(0.0, 0.0);
-        let mut y_prev = Complex64::new(0.0, 0.0);
-        for s in &mut cur {
-            let x_cur = *s;
-            let y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev;
-            x_prev = x_cur;
-            y_prev = y_cur;
-            *s = y_cur;
-        }
-        notches += 1;
+        cur = apply_narrowband_notches(&cur, &[omega0]);
+        omegas.push(omega0);
     }
 
-    (cur, notches)
+    (cur, omegas)
+}
+
+/// Returns `(filtered_syms, notch_count)`.
+pub fn suppress_narrowband_qrm(rx_syms: &[Complex64], narrow_mode: bool) -> (Vec<Complex64>, usize) {
+    let (cur, omegas) = suppress_narrowband_qrm_with_omegas(rx_syms, narrow_mode);
+    (cur, omegas.len())
 }
 
 #[cfg(test)]

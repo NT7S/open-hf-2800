@@ -95,6 +95,7 @@ jobs:
           python modem/tests/test_m2_review_hardening.py
           python modem/tests/test_m3_review_hardening.py
           python modem/tests/test_issue62_shared_radio.py
+          python modem/tests/test_issue113_eq_hardening.py
 
       - name: Run bench PHY, Wave 2 L2 reliability & Wave 3 L1 v2 tests (parallel)
         run: |

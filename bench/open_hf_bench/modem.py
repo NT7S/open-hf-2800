@@ -50,6 +50,28 @@ from .sync import (
     track_fine_cfo_and_sro_from_uws,
 )
 
+H_PROFILE_BINS = 16
+
+
+def summarize_h_profile_db(h_blocks: np.ndarray, bins: int = H_PROFILE_BINS) -> list[float]:
+    """Summarize (n_blocks, n_block) FFT channel H(f) into fftshifted normalized dB bins."""
+    arr = np.asarray(h_blocks)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0 or bins <= 0:
+        return []
+    n_block = arr.shape[1]
+    pwr = np.mean(np.abs(arr) ** 2, axis=0)
+    half = n_block // 2
+    shifted = np.concatenate([pwr[half:], pwr[:half]])
+    out_bins = min(bins, n_block)
+    db_vals = []
+    for b in range(out_bins):
+        lo = (b * n_block) // out_bins
+        hi = min(n_block, max(lo + 1, ((b + 1) * n_block) // out_bins))
+        mean_p = float(np.mean(shifted[lo:hi]))
+        db_vals.append(10.0 * math.log10(max(mean_p, 1e-12)))
+    med = float(np.median(db_vals))
+    return [round(v - med, 1) for v in db_vals]
+
 
 @dataclass
 class TxResult:
@@ -384,10 +406,12 @@ class BenchModem:
         if not np.any(active) and n_taps > 0:
             active[int(np.argmax(pdp))] = True
 
-        # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer)
+        # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer).
+        # Uses Re(sum) (post-CFO-removal) so an uncompensated residual phase rotation or mid-burst
+        # CFO step drops the coherence reported to ACM instead of masquerading as static ~1.0.
         if n_blocks >= 2:
             h_act = h_arr[:, active]
-            num_mean = float(np.abs(np.sum(np.conj(h_act[:-1]) * h_act[1:]))) / float(n_blocks)
+            num_mean = max(0.0, float(np.real(np.sum(np.conj(h_act[:-1]) * h_act[1:])))) / float(n_blocks)
             p_tot = 0.5 * float(
                 np.mean(
                     np.sum(h_act[:-1].real ** 2 + h_act[:-1].imag ** 2, axis=1)
@@ -447,9 +471,9 @@ class BenchModem:
             obs_list.append(y_k)
             t_list.append((off + n_start + np.arange(n_obs, dtype=np.float64)) / baud)
 
-        num_c = float(np.abs(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
+        num_c = float(np.real(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
         den_c = max(float(np.sum(np.abs(h_arr[:-1]) * np.abs(h_arr[1:]))), 1e-12)
-        coh = num_c / den_c
+        coh = max(0.0, num_c / den_c)
         if coh < 0.94:
             return rx_syms, 0.0, 0.0
 
@@ -511,29 +535,46 @@ class BenchModem:
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
 
-    def _suppress_narrowband_qrm(
+    def _apply_narrowband_notches(
+        self,
+        rx_syms: np.ndarray,
+        omegas: list[float],
+    ) -> np.ndarray:
+        """Apply causal 1st-order IIR CW notches at `omegas` (rad/sym), matching Rust `apply_narrowband_notches`."""
+        pole_r = 0.86
+        gain = 0.5 * (1.0 + pole_r)
+        cur = np.array(rx_syms, dtype=np.complex128, copy=True)
+        for omega0 in omegas:
+            z0 = complex(math.cos(omega0), math.sin(omega0))
+            p0 = z0 * pole_r
+            x_prev = 0j
+            y_prev = 0j
+            for i in range(len(cur)):
+                x_cur = complex(cur[i])
+                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
+                x_prev = x_cur
+                y_prev = y_cur
+                cur[i] = y_cur
+        return cur
+
+    def _suppress_narrowband_qrm_with_omegas(
         self,
         rx_syms: np.ndarray,
         narrow_mode: bool = False,
-    ) -> tuple[np.ndarray, int]:
-        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
-
-        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
-        retries un-notched whenever a notched decode fails.
-        """
+    ) -> tuple[np.ndarray, list[float]]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher returning `(filtered_syms, notch_omegas)`."""
         n_fft = 128
         hop = 64
         global_ratio_thresh = 5.0
         local_ratio_thresh = 4.0
-        pole_r = 0.86
         max_notches = 2
 
         if narrow_mode or len(rx_syms) < n_fft * 4:
-            return rx_syms, 0
+            return rx_syms, []
 
         hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / float(n_fft)))
         cur = np.array(rx_syms, dtype=np.complex128, copy=True)
-        notches = 0
+        omegas: list[float] = []
 
         for _ in range(max_notches):
             psd = np.zeros(n_fft, dtype=np.float64)
@@ -567,21 +608,24 @@ class BenchModem:
             denom = ym - 2.0 * y0 + yp
             delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / denom)) if abs(denom) > 1e-12 else 0.0
             omega0 = 2.0 * math.pi * ((best_bin + delta) / float(n_fft))
-            z0 = complex(math.cos(omega0), math.sin(omega0))
-            p0 = z0 * pole_r
-            gain = 0.5 * (1.0 + pole_r)
+            cur = self._apply_narrowband_notches(cur, [omega0])
+            omegas.append(omega0)
 
-            x_prev = 0j
-            y_prev = 0j
-            for i in range(len(cur)):
-                x_cur = complex(cur[i])
-                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
-                x_prev = x_cur
-                y_prev = y_cur
-                cur[i] = y_cur
-            notches += 1
+        return cur, omegas
 
-        return cur, notches
+    def _suppress_narrowband_qrm(
+        self,
+        rx_syms: np.ndarray,
+        narrow_mode: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
+
+        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
+        retries un-notched whenever a notched decode fails.
+        """
+        cur, omegas = self._suppress_narrowband_qrm_with_omegas(rx_syms, narrow_mode=narrow_mode)
+        self._last_notch_omegas: list[float] = list(omegas)
+        return cur, len(omegas)
 
     def _estimate_uw_cirs(
         self,
@@ -644,9 +688,9 @@ class BenchModem:
             h_uws[k] = pinv_lmmse @ y_obs
 
         if n_blocks >= 2:
-            num_c = float(np.abs(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
+            num_c = float(np.real(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
             den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
-            coh = num_c / den_c
+            coh = max(0.0, num_c / den_c)
         else:
             coh = 0.0
 
@@ -733,6 +777,113 @@ class BenchModem:
             H_list[k] = H_mat
         return H_list, y_clean_list
 
+    def estimate_preamble_wide_cir(
+        self,
+        pre_rx_syms: np.ndarray,
+        pay_rx_syms: np.ndarray,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre_uw: int,
+        l_post_uw: int,
+    ) -> tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None:
+        """25-tap (-8..+16) Empirical-Bayes preamble CIR + scalar UW gain/phase tracking (matches Rust)."""
+        pre = get_preamble_symbols(False)
+        if len(pre_rx_syms) < len(pre) or n_data <= 32 or n_blocks == 0:
+            return None
+        n_block = n_data + n_uw
+        if len(pay_rx_syms) < n_uw + n_blocks * n_block:
+            return None
+        l_pre, l_post = 8, 16
+        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        n_taps = len(lags)
+        row_lo = l_post
+        row_hi = len(pre) - l_pre
+        if row_hi <= row_lo + n_taps:
+            return None
+        rows = np.arange(row_lo, row_hi)
+        A = np.column_stack([pre[rows - lag] for lag in lags])
+        y_pre = pre_rx_syms[rows]
+        Ah = A.conj().T
+        gram0 = Ah @ A
+        gram_ls = gram0 + 1e-4 * np.eye(n_taps, dtype=np.complex128)
+        hp_ls = np.linalg.solve(gram_ls, Ah @ y_pre)
+        pred_pre = A @ hp_ls
+        dof = max(len(rows) - n_taps, 1)
+        res2 = float(np.sum(np.abs(y_pre - pred_pre) ** 2))
+        sig_p = float(np.sum(np.abs(hp_ls) ** 2))
+        if not math.isfinite(sig_p) or sig_p <= 1e-18:
+            return None
+        nv_pre = max(res2 / float(dof), sig_p * 1e-6, 1e-18)
+
+        gram_inv_diag = np.maximum(np.real(np.diag(np.linalg.inv(gram_ls))), 0.0)
+        tap_floor = max(sig_p * 1e-4, 1e-18)
+        priors = np.maximum(np.abs(hp_ls) ** 2 - nv_pre * gram_inv_diag, tap_floor)
+        regs = np.clip(nv_pre / priors, 1e-4, 50.0)
+        hp = np.linalg.solve(gram0 + np.diag(regs.astype(np.complex128)), Ah @ y_pre)
+
+        uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
+        uw_hat = np.zeros(n_uw, dtype=np.complex128)
+        for idx_u in range(n_uw):
+            s = 0j
+            for lag, hv in zip(lags, hp):
+                j = idx_u - int(lag)
+                if 0 <= j < n_uw:
+                    s += hv * uw[j]
+            uw_hat[idx_u] = s
+        i0 = min(14, n_uw)
+        i1 = min(29, n_uw)
+        r0 = min(l_post, n_uw)
+        r1 = max(0, n_uw - l_pre)
+        if i1 <= i0 + 4 or r1 <= r0 + 4:
+            return None
+        u_ref = uw_hat[i0:i1]
+        u_res = uw_hat[r0:r1]
+        denom = float(np.vdot(u_ref, u_ref).real)
+        if not math.isfinite(denom) or denom <= 1e-18:
+            return None
+
+        g_k = np.empty(n_blocks + 1, dtype=np.complex128)
+        uw_res2 = np.empty(n_blocks + 1, dtype=np.float64)
+        for k in range(n_blocks + 1):
+            off = k * n_block
+            y_u = pay_rx_syms[off + i0 : off + i1]
+            gk = complex(np.vdot(u_ref, y_u)) / denom
+            g_k[k] = gk
+            y_r = pay_rx_syms[off + r0 : off + r1]
+            uw_res2[k] = float(np.mean(np.abs(y_r - gk * u_res) ** 2))
+        g_coh = 1.0
+        if n_blocks >= 1:
+            num_c = float(np.real(np.sum(np.conj(g_k[:-1]) * g_k[1:])))
+            den_c = max(float(np.sum(np.abs(g_k[:-1]) * np.abs(g_k[1:]))), 1e-12)
+            g_coh = max(0.0, num_c / den_c)
+            if g_coh < 0.95:
+                return None
+
+        mean_g2 = float(np.mean(np.abs(g_k) ** 2))
+        if not math.isfinite(mean_g2) or mean_g2 <= 1e-18:
+            return None
+        nv_uw = max(float(np.median(uw_res2)), nv_pre * mean_g2 * 0.25, 1e-18)
+        h_circ = np.zeros(n_block, dtype=np.complex128)
+        for lag, hv in zip(lags, hp):
+            h_circ[int(lag) % n_block] = hv
+        h_one = np.fft.fft(h_circ)
+        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
+        for k in range(n_blocks):
+            if g_coh >= 0.995:
+                lo = max(0, k - 4)
+                hi = min(n_blocks + 1, k + 6)
+                g_avg = complex(np.mean(g_k[lo:hi]))
+            else:
+                g_avg = 0.5 * (complex(g_k[k]) + complex(g_k[k + 1]))
+            H_blocks[k] = h_one * g_avg
+
+        est_sig = max(float(np.sum(np.abs(hp) ** 2)) * mean_g2, 1e-18)
+        est_snr_db = 10.0 * math.log10(est_sig / nv_uw)
+        n_uw_taps = l_pre_uw + l_post_uw + 1
+        h_uws_dummy = np.zeros((n_blocks + 1, n_uw_taps), dtype=np.complex128)
+        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.99, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
+
     def equalize_blocks_to_llrs(
         self,
         rx_syms: np.ndarray,
@@ -743,13 +894,17 @@ class BenchModem:
         l_post: int,
         const_name: str,
         llr_clip: float = 20.0,
+        cir: tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
         """1-pass adaptive equalizer (TV-MMSE on narrow/fading channels, FFT-FDE on static wide) -> bit LLRs."""
         n_block = n_data + n_uw
         const = get_constellation(const_name)
-        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
-            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
-        )
+        if cir is not None:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+        else:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+                rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+            )
         use_tv = (n_data <= 32) or (coh <= 0.96 and est_snr_db >= 6.0)
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
@@ -800,6 +955,7 @@ class BenchModem:
         interleaver_tag: int,
         turbo_passes: int = 3,
         llr_clip: float = 20.0,
+        cir: tuple[np.ndarray, np.ndarray, float, float, float, int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
         """Blind UW-based LMMSE CIR estimation + Iterative Turbo TV-MMSE/FDE + QC-LDPC decode (#10).
 
@@ -810,9 +966,12 @@ class BenchModem:
         const = get_constellation(const_name)
         ldpc = get_ldpc_code(code_rate)
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
-        h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
-            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
-        )
+        if cir is not None:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+        else:
+            h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
+                rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
+            )
 
         total_coded_bits = n_cw * ldpc.n_bits
         perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)
@@ -1135,6 +1294,7 @@ class BenchModem:
         # and channel coherence is high enough that peak shifts reflect true clock SRO (not multipath fading)
         burst_syms = n_total_blocks * n_block
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
+        sro_pre_params: tuple[float, float] | None = None
         if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
             pre_pad = min(int(math.floor(pay_origin)), 256)
@@ -1161,6 +1321,7 @@ class BenchModem:
             sub_corr = sub_corr * np.exp(-2j * np.pi * trk_post.fine_cfo_hz * t_sub)
             mf_final = _fast_matched_filter_bb(sub_corr, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
             start_final = local_start
+            sro_pre_params = (rate_ratio, float(trk_post.fine_cfo_hz))
         else:
             mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
             start_final = pay_origin
@@ -1173,10 +1334,11 @@ class BenchModem:
         total_coded_bits = n_cw_pay * ldpc_pay.n_bits
 
         n_all_syms = n_uw + n_total_blocks * n_block
-        all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
-        all_rx_syms, _ = self._suppress_narrowband_qrm(all_rx_syms, narrow_mode=narrow)
+        all_rx_syms_raw = _sample_symbols_fractional(mf_final, start_final, n_all_syms, sps)
+        all_rx_syms_notched, n_notches = self._suppress_narrowband_qrm(all_rx_syms_raw, narrow_mode=narrow)
+        notch_omegas: list[float] = list(getattr(self, "_last_notch_omegas", [])) if n_notches > 0 else []
         all_rx_syms, hum_freq_hz, hum_gain_db = self._cancel_uw_mains_hum(
-            rx_syms=all_rx_syms,
+            rx_syms=all_rx_syms_notched,
             n_blocks=n_total_blocks,
             n_data=n_data,
             n_uw=n_uw,
@@ -1203,6 +1365,73 @@ class BenchModem:
 
         raw_pay_bytes = bits_to_bytes(pay_info_bits)
         payload, pay_ok = unpack_payload_with_crc32(raw_pay_bytes, hdr.payload_len)
+
+        # 25-tap preamble-aided wide CIR fallback (`PRE25+g_k`), matching HARQPhyModem / Rust ohf-phy.
+        if not narrow and (not pay_ok or (evm_db + est_snr_db) > 2.5):
+            if notch_omegas:
+                _, dop_coh = self.measure_uw_channel_metrics(
+                    all_rx_syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+                )
+                eff_coh = max(trk_full.uw_coherence, dop_coh)
+            else:
+                eff_coh = trk_full.uw_coherence
+            if eff_coh >= 0.96:
+                pre_len = len(get_preamble_symbols(False))
+                pre_span_i = pre_len * sps
+                pre_span = float(pre_span_i)
+                pre_syms: np.ndarray | None = None
+                if start_final >= pre_span:
+                    pre_syms = _sample_symbols_fractional(mf_final, start_final - pre_span, pre_len, sps)
+                elif pay_origin >= pre_span:
+                    origin_floor = max(0, int(math.floor(pay_origin)))
+                    pad = 256
+                    win_lo = max(0, origin_floor - pre_span_i - pad)
+                    win_hi = min(len(bb_final), origin_floor + pad + 1)
+                    if win_hi > win_lo:
+                        if sro_pre_params is not None:
+                            rate_ratio_p, post_cfo_p = sro_pre_params
+                            pre_corr = resample_fractional_sro(bb_final[win_lo:win_hi], rate_ratio=rate_ratio_p)
+                            local_pay = (pay_origin - win_lo) / rate_ratio_p
+                            t_pre = np.arange(len(pre_corr), dtype=np.float64) / self.sim_cfg.fs_hz
+                            pre_bb = pre_corr * np.exp(-2j * np.pi * post_cfo_p * t_pre)
+                        else:
+                            pre_bb = bb_final[win_lo:win_hi]
+                            local_pay = pay_origin - win_lo
+                        if local_pay >= pre_span:
+                            mf_pre = _fast_matched_filter_bb(
+                                pre_bb, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM
+                            )
+                            pre_syms = _sample_symbols_fractional(mf_pre, local_pay - pre_span, pre_len, sps)
+                if pre_syms is not None and notch_omegas:
+                    pre_syms = self._apply_narrowband_notches(pre_syms, notch_omegas)
+                if pre_syms is not None:
+                    cir_pre = self.estimate_preamble_wide_cir(
+                        pre_syms, pay_rx_syms, hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
+                    )
+                    if cir_pre is not None:
+                        alt_bits, alt_eq, alt_hb, _, alt_snr, alt_evm = self._equalize_and_decode_blocks(
+                            rx_syms=pay_rx_syms,
+                            n_blocks=hdr.n_payload_blocks,
+                            n_data=n_data,
+                            n_uw=n_uw,
+                            l_pre=l_pre,
+                            l_post=l_post,
+                            const_name=gear.modulation,
+                            code_rate=gear.code_rate,
+                            n_cw=n_cw_pay,
+                            interleaver_tag=1,
+                            turbo_passes=turbo_passes,
+                            llr_clip=blk_cfg.llr_clip,
+                            cir=cir_pre,
+                        )
+                        alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
+                        h_prof_uw = summarize_h_profile_db(H_pay)
+                        has_both_edges = len(h_prof_uw) >= 4 and (-h_prof_uw[0] >= 3.0) and (-h_prof_uw[-1] >= 3.0)
+                        if (alt_ok and not pay_ok) or (
+                            alt_ok and pay_ok and has_both_edges and eff_coh >= 0.985 and alt_evm < evm_db - 1.5
+                        ):
+                            eq_syms, H_pay, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
+                            payload, pay_ok = alt_pay, True
 
         ch_freqs = np.fft.fftshift(np.fft.fftfreq(n_block, d=1.0 / baud))
         ch_H_mean = np.fft.fftshift(np.mean(H_pay, axis=0))
