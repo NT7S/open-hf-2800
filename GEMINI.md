@@ -1144,6 +1144,88 @@ Reviewed `feat/v0.6.1-ml-telemetry` at `153998e` against `main` (`4550a89`). Do 
 - Worker `/health` reports schema from `SUPPORTED_SCHEMA`; ingest compares the header to
   that same value.
 
+## PR #114 (UW coherence on mid-burst CFO steps and 25-tap preamble CIR fallback, #113): review notes (2026-12-22)
+
+Reviewed `fix/v0.6.1-eq-coherence-and-ssb-filter-cir` at `d411e91` against `main` (`5d827f7`).
+Do the fixes on `fix/v0.6.1-eq-coherence-and-ssb-filter-cir`. Every fix gets a regression test
+that fails without the fix. Live receive is `HARQPhyModem` / Rust `ohf-phy`. `ohf_bench.py`
+and `bench/tests` still decode with `BenchModem`.
+
+**Verified correct:**
+- `estimate_uw_cirs` coherence is now `Re(sum(h_k* · h_{k+1})).max(0) / sum(|h_k||h_{k+1}|)`
+  in `native/crates/ohf-phy/src/equalizer.rs` and `BenchModem._estimate_uw_cirs`. The hum
+  canceller uses the same `Re()` form in `hum.rs` and `_cancel_uw_mains_hum`.
+- PRE25 (`estimate_preamble_wide_cir`, 25 taps, lags −8..+16) is wired on the Rust and
+  `phy_bridge` fast path and HARQ path. Fast path tries the 15-tap UW equalizer first, then
+  PRE25 if CRC fails or `evm_db + est_snr_db > 2.5`. PRE25 replaces a passing UW decode only
+  when both passband edges are rolled off ≥ 3 dB, coherence ≥ 0.985, and EVM improves by
+  > 1.5 dB. HARQ evaluates PRE25 only after the UW candidate fails CRC.
+- Follow-up `d411e91` covers the AGC `g_k` floor, CW-notch transfer onto preamble symbols,
+  SRO-aligned preamble extraction, and the ISI-free residual window `[16..24]`.
+- Local checks on this review VM: `modem/tests/test_issue113_eq_hardening.py` 3/3, including
+  the N3 −1.83 Hz step, noiseless and +16 dB G4 through the HB9AK taps, AGC 0.15 drop,
+  CW +500 Hz, 150 ppm SRO, and RV0-fail then RV1. Rust
+  `mid_burst_cfo_step_narrow_n3_decodes_cleanly`,
+  `sharp_2400hz_ssb_filter_g4_decodes_via_preamble_cir`, and
+  `preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi` passed
+  (`cargo test -p ohf-phy --release --locked`).
+- Same synthetic N3 −1.83 Hz step decoded on both `HARQPhyModem` and `BenchModem`
+  (EVM −20.11 dB). The coherence fix is on the shared UW estimator, so the bench decoder
+  gets that part.
+- Same noiseless G4 burst through the HB9AK 2.4 kHz taps: `HARQPhyModem` decoded, EVM
+  −32.57 dB, SNR 40.45 dB.
+
+**Should fix:**
+
+1. **`BenchModem.decode_baseband` never uses the 25-tap preamble CIR.**
+   `estimate_preamble_wide_cir` exists at `bench/open_hf_bench/modem.py` line 756, and
+   `phy_bridge.py` calls it. Payload decode in `decode_baseband` still calls only
+   `_equalize_and_decode_blocks` (lines 1324–1337). `decode_usb_audio` goes through that
+   same function, so `ohf_bench.py rx` and `bench/tests` stay on the 15-tap path.
+   Confirmed on the noiseless G4 + HB9AK burst that `HARQPhyModem` decoded: `BenchModem`
+   returned `payload_ok=False`, EVM −11.39 dB, SNR 15.68 dB. The PR text claims
+   bench/modem reference parity. Wire the same PRE25 rescue, SRO preamble window, and
+   notch-omega transfer into `decode_baseband`, and add a bench test that the noiseless
+   HB9AK G4 burst decodes there too.
+
+2. **Reported coherence, ACM, and the PRE25 gate still use `|sum|`.**
+   Equalizer and hum coherence now use `Re()`. These still use magnitude:
+   - `measure_uw_channel_metrics`: `equalizer.rs` line 172 (`num_c.norm()`),
+     `bench/open_hf_bench/modem.py` line 390
+   - tracker `uw_coherence`: `sync.rs` line 718, `bench/open_hf_bench/sync.py` line 555
+   ACM caps wide gears when `doppler_coherence` is below 0.85 or 0.935
+   (`ohf-l2/src/acm.rs` lines 242–250, `engine.rs` lines 2117–2122; Python `acm.py`
+   lines 137–145). PRE25 is skipped when tracker coherence is below 0.96
+   (`modem.rs` line 869, `phy_bridge.py` line 551). The PR diagnosis is that `|sum|` is
+   blind to a constant per-block phase rotation. On a synthetic wide G4 burst with a
+   −1.83 Hz step at +20 dB, `HARQPhyModem` decoded and reported `doppler_coherence`
+   0.975, above the 0.935 ACM ceiling. On the synthetic N3 step the same reported
+   metrics fell to about 0.84, so that synthetic case does not reproduce the WAV figure
+   of 0.9993. Switch the reported metric and the tracker to `Re()` as well, or document
+   why ACM and the PRE25 gate should keep `|sum|`. Add a test that a residual mid-burst
+   rotation drops the coherence ACM reads.
+
+**Also fix:**
+
+3. **`modem/tests/test_issue113_eq_hardening.py` is not in CI.**
+   The Python job in `.github/workflows/ci.yml` runs an explicit script list and does not
+   include this file. The matching Rust tests run under `cargo test --workspace`. Add the
+   Python file to that job, next to the other PHY regression scripts.
+
+**Not re-run / residual:**
+- On-air `#113` WAV EVM numbers, the 27-scenario scorecard, and the XARA head-to-head
+  were not remeasured. Those WAVs are not in the tree.
+- Workspace clippy and full `cargo test --workspace` were not re-run locally. At notes
+  time, CI on `d411e91` had succeeded for Python L2, Linux Rust tests/clippy, ARM64
+  Rust and smoke, Windows, Arch, and Linux x86_64 smoke. macOS ARM64 was cancelled.
+  Release publish was skipped.
+- Hum cancellation divides the header/payload symbol stream by a fitted `g(t)`. PRE25
+  preamble symbols are sampled without that cancellation. An 8% and a 20% 60 Hz AM
+  probe did not trip the canceller (`hum_freq_hz=0`), so that mismatch was not
+  reproduced.
+- PRE25 returns `coh=0.99`, which keeps `use_tv` false. That is gated on quasi-static
+  coherence and on `g_coh >= 0.95`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
