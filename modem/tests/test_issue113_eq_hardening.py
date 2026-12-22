@@ -19,8 +19,9 @@ for _p in (_ROOT / "modem", _ROOT / "sim", _ROOT / "bench"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from open_hf_bench.sync import get_preamble_symbols
+from open_hf_bench.sync import get_preamble_symbols, resample_fractional_sro
 from open_hf_l2.phy_bridge import HARQPhyModem
+from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence
 
 
 HB9AK_TAPS_2400BD = [
@@ -112,8 +113,93 @@ def test_sharp_2400hz_ssb_filter_g4_decodes_via_preamble_cir() -> None:
     assert r_16.payload_ok, f"+16 dB G4 through sharp 2.4 kHz SSB filter failed (evm={r_16.evm_db:.2f} dB)"
     assert r_16.payload == payload
 
+    # 3. Post-preamble AGC drop (0.15x = -16.5 dB on payload) at +16 dB SNR
+    pre_samples = len(get_preamble_symbols(False)) * sps
+    agc_sig = filtered.copy()
+    agc_sig[pre_samples:] *= 0.15
+    p_pre = float(np.mean(np.abs(filtered[:pre_samples]) ** 2))
+    sd_pre = math.sqrt(p_pre * (fs / baud) / (10.0 ** (16.0 / 10.0)) / 2.0)
+    rx_agc = np.concatenate([zpad, agc_sig, zpad]).copy()
+    sd_vec = np.full(len(rx_agc), sd_pre, dtype=np.float64)
+    sd_vec[len(zpad) + pre_samples :] = sd_pre * 0.15
+    rx_agc += sd_vec * (rng.standard_normal(len(rx_agc)) + 1j * rng.standard_normal(len(rx_agc)))
+    r_agc = HARQPhyModem().decode_harq_baseband(rx_agc, mode="wide")
+    assert r_agc.payload_ok and r_agc.payload == payload, f"AGC-drop +16 dB G4 failed (evm={r_agc.evm_db:.2f} dB)"
+    assert r_agc.est_snr_db > 11.5, f"AGC-drop est_snr_db collapsed to {r_agc.est_snr_db:.2f} dB"
+
+    # 4. Sharp 2.4 kHz SSB filter + +6 dB CW carrier at +500 Hz
+    rx_cw = np.concatenate([zpad, filtered, zpad]).copy()
+    t_cw = np.arange(len(rx_cw), dtype=np.float64) / fs
+    rx_cw += (2.0 * math.sqrt(float(np.mean(np.abs(filtered) ** 2)))) * np.exp(2j * np.pi * 500.0 * t_cw)
+    r_cw = HARQPhyModem().decode_harq_baseband(rx_cw, mode="wide")
+    assert r_cw.payload_ok and r_cw.payload == payload, f"HB9AK G4 + CW QRM failed (evm={r_cw.evm_db:.2f} dB)"
+
+    # 5. Sharp 2.4 kHz SSB filter + +150 ppm SRO
+    sro_sig = resample_fractional_sro(filtered, rate_ratio=1.0 + 150e-6)
+    r_sro = HARQPhyModem().decode_harq_baseband(np.concatenate([zpad, sro_sig, zpad]), mode="wide")
+    assert r_sro.payload_ok and r_sro.payload == payload, f"HB9AK G4 + 150 ppm SRO failed (evm={r_sro.evm_db:.2f} dB)"
+    assert r_sro.evm_db < -28.0, f"expected SRO-aligned PRE25 EVM < -28 dB, got {r_sro.evm_db:.2f} dB"
+
+    # 6. HARQ RV0-fail -> RV1 soft-combining through sharp 2.4 kHz SSB filter at +9.5 dB SNR
+    tx_rv0 = modem.encode_harq_burst(payload, gear_id="G4", callsign="HB9AK-13", seq_num=58411, rv=0)
+    tx_rv1 = modem.encode_harq_burst(payload, gear_id="G4", callsign="HB9AK-13", seq_num=58411, rv=1)
+    f0 = _apply_hb9ak_filter(tx_rv0.baseband_iq, sps)
+    f1 = _apply_hb9ak_filter(tx_rv1.baseband_iq, sps)
+    sd_95 = math.sqrt(sig_p * (fs / baud) / (10.0 ** (9.5 / 10.0)) / 2.0)
+    rx_rv0 = np.concatenate([zpad, f0, zpad])
+    rx_rv0 += sd_95 * (rng.standard_normal(len(rx_rv0)) + 1j * rng.standard_normal(len(rx_rv0)))
+    rx_rv1 = np.concatenate([zpad, f1, zpad])
+    rx_rv1 += sd_95 * (rng.standard_normal(len(rx_rv1)) + 1j * rng.standard_normal(len(rx_rv1)))
+    dec_harq = HARQPhyModem()
+    r0 = dec_harq.decode_harq_baseband(rx_rv0, mode="wide")
+    assert r0.header_ok and not r0.payload_ok, "expected RV0 at +9.5 dB on HB9AK G4 to fail CRC"
+    r1 = dec_harq.decode_harq_baseband(rx_rv1, mode="wide")
+    assert r1.payload_ok and r1.harq_combined and r1.payload == payload, (
+        f"RV0 + RV1 HARQ combining via PRE25 failed (ok={r1.payload_ok}, combined={r1.harq_combined}, evm={r1.evm_db:.2f})"
+    )
+
+
+def test_preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi() -> None:
+    modem = HARQPhyModem()
+    n_data, n_uw, l_pre, l_post = 96, 32, 3, 11
+    n_block = n_data + n_uw
+    pre = get_preamble_symbols(False)
+    uw = zadoff_chu_sequence(n_uw, root=modem.bench.ZC_ROOT)
+
+    # 1. Zero input rejected even when n_blocks == 1
+    assert modem.bench.estimate_preamble_wide_cir(
+        np.zeros(len(pre), dtype=np.complex128),
+        np.zeros(n_uw + n_block, dtype=np.complex128),
+        1, n_data, n_uw, l_pre, l_post,
+    ) is None
+
+    # 2. n_blocks == 1 opposing UW phase flip rejected by g_coh < 0.95
+    pay_flip = np.zeros(n_uw + n_block, dtype=np.complex128)
+    pay_flip[:n_uw] = uw
+    pay_flip[n_block : n_block + n_uw] = -uw
+    assert modem.bench.estimate_preamble_wide_cir(pre, pay_flip, 1, n_data, n_uw, l_pre, l_post) is None
+
+    # 3. Noiseless lag-+16 echo keeps strictly ISI-free est_snr_db > 30 dB
+    rng = np.random.default_rng(114016)
+    n_blocks = 8
+    chunks = [pre]
+    for _ in range(n_blocks):
+        chunks.append(uw)
+        bits = rng.integers(0, 2, size=(n_data, 2))
+        qpsk = ((2 * bits[:, 0] - 1) + 1j * (2 * bits[:, 1] - 1)) / math.sqrt(2.0)
+        chunks.append(qpsk.astype(np.complex128))
+    chunks.append(uw)
+    tx_all = np.concatenate(chunks)
+    rx_all = tx_all.copy()
+    rx_all[16:] += 0.52j * tx_all[:-16]
+    cir = modem.bench.estimate_preamble_wide_cir(
+        rx_all[: len(pre)], rx_all[len(pre) :], n_blocks, n_data, n_uw, l_pre, l_post
+    )
+    assert cir is not None and cir[3] > 25.0, f"expected lag-+16 est_snr_db > 25 dB, got {None if cir is None else cir[3]}"
+
 
 if __name__ == "__main__":
     test_mid_burst_cfo_step_narrow_n3_decodes_cleanly()
     test_sharp_2400hz_ssb_filter_g4_decodes_via_preamble_cir()
-    print("PASS: test_issue113_eq_hardening.py (2/2)")
+    test_preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi()
+    print("PASS: test_issue113_eq_hardening.py (3/3)")

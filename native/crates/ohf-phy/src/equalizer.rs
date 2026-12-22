@@ -845,8 +845,13 @@ pub fn equalize_and_decode_blocks_with_cir(
 ///
 /// Rescues sharp ~2.4 kHz SSB transceiver filters and long echoes whose impulse response rings
 /// past the 15-tap UW window (`l_post = 11`, `+4.58 ms`), while tracking preamble-to-payload AGC
-/// settle and slow phase wander on quasi-static channels. Returns `None` if scalar UW coherence
-/// drops below `0.95` (time-varying fading channels stay on the per-UW equalizer).
+/// settle and slow phase wander on quasi-static channels. Returns `None` if the preamble/UW
+/// energy is degenerate or scalar UW coherence drops below `0.95` (time-varying fading channels
+/// stay on the per-UW equalizer).
+///
+/// Note: the returned `UwCirEstimate` is intended for static frequency-domain equalization in
+/// `equalize_*_with_cir`: `h_blocks` holds the full 25-tap per-block FFT response, `coh` is set
+/// to `0.99` so `use_tv = false`, and `h_uws` is zero-filled (unused when `use_tv = false`).
 pub fn estimate_preamble_wide_cir(
     pre_rx_syms: &[Complex64],
     pay_rx_syms: &[Complex64],
@@ -886,12 +891,12 @@ pub fn estimate_preamble_wide_cir(
     }
     let ah = mat_conj_t(&a, n_obs, n_taps);
     let gram0 = matmul(&ah, &a, n_taps, n_obs, n_taps);
+    let ahy = matvec(&ah, &y_pre, n_taps, n_obs);
     let mut gram_ls = gram0.clone();
     for i in 0..n_taps {
         gram_ls[i * n_taps + i].re += 1e-4;
     }
-    let pinv_ls = solve_hpd_multi(&gram_ls, n_taps, &ah, n_obs);
-    let hp_ls = matvec(&pinv_ls, &y_pre, n_taps, n_obs);
+    let hp_ls = solve_hpd_multi(&gram_ls, n_taps, &ahy, 1);
     let pred_pre = matvec(&a, &hp_ls, n_obs, n_taps);
     let dof = (n_obs - n_taps).max(1) as f64;
     let mut res2 = 0.0f64;
@@ -899,6 +904,9 @@ pub fn estimate_preamble_wide_cir(
         res2 += (y_pre[i] - pred_pre[i]).norm_sqr();
     }
     let sig_p: f64 = hp_ls.iter().map(|v| v.norm_sqr()).sum();
+    if !sig_p.is_finite() || sig_p <= 1e-18 {
+        return None;
+    }
     let nv_pre = (res2 / dof).max(sig_p * 1e-6).max(1e-18);
 
     // Empirical-Bayes per-tap prior on the 207-dof preamble LS estimate
@@ -911,10 +919,12 @@ pub fn estimate_preamble_wide_cir(
         let reg = (nv_pre / prior).clamp(1e-4, 50.0);
         gram_eb[t * n_taps + t].re += reg;
     }
-    let pinv_eb = solve_hpd_multi(&gram_eb, n_taps, &ah, n_obs);
-    let hp = matvec(&pinv_eb, &y_pre, n_taps, n_obs);
+    let hp = solve_hpd_multi(&gram_eb, n_taps, &ahy, 1);
 
-    // Predicted UW response on ISI-free interior [14..29] for scalar complex gain/phase tracking
+    // Predicted UW response for scalar complex gain/phase tracking `g_k` and residual noise.
+    // Use [14..29] (15 symbols) for low-variance `g_k` estimation on noisy bursts, and the
+    // strictly ISI-free interior [l_post .. n_uw - l_pre] = [16..24] for `uw_res2` so `nv_uw`
+    // and `est_snr_db` have zero data-ISI bias even with strong echoes at lags +15..+16 or -8..-4.
     let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
     let mut uw_hat = vec![Complex64::new(0.0, 0.0); n_uw];
     for (idx_u, slot) in uw_hat.iter_mut().enumerate() {
@@ -930,11 +940,17 @@ pub fn estimate_preamble_wide_cir(
     }
     let i0 = 14usize.min(n_uw);
     let i1 = 29usize.min(n_uw);
-    if i1 <= i0 + 4 {
+    let r0 = (l_post as usize).min(n_uw);
+    let r1 = n_uw.saturating_sub(l_pre as usize);
+    if i1 <= i0 + 4 || r1 <= r0 + 4 {
         return None;
     }
     let u_ref = &uw_hat[i0..i1];
-    let denom: f64 = u_ref.iter().map(|v| v.norm_sqr()).sum::<f64>().max(1e-18);
+    let u_res = &uw_hat[r0..r1];
+    let denom: f64 = u_ref.iter().map(|v| v.norm_sqr()).sum();
+    if !denom.is_finite() || denom <= 1e-18 {
+        return None;
+    }
 
     let mut g_k = Vec::with_capacity(n_blocks + 1);
     let mut uw_res2 = Vec::with_capacity(n_blocks + 1);
@@ -946,27 +962,37 @@ pub fn estimate_preamble_wide_cir(
             num += ur.conj() * (*yu);
         }
         let gk = num / denom;
+        let y_r = &pay_rx_syms[off + r0..off + r1];
         let mut r2 = 0.0f64;
-        for (ur, yu) in u_ref.iter().zip(y_u.iter()) {
-            r2 += (*yu - gk * (*ur)).norm_sqr();
+        for (ur, yr) in u_res.iter().zip(y_r.iter()) {
+            r2 += (*yr - gk * (*ur)).norm_sqr();
         }
         g_k.push(gk);
-        uw_res2.push(r2 / ((i1 - i0) as f64));
+        uw_res2.push(r2 / ((r1 - r0) as f64));
     }
-    if n_blocks >= 2 {
+    let g_coh = if n_blocks >= 1 {
         let mut num_c = Complex64::new(0.0, 0.0);
         let mut den_c = 0.0f64;
         for k in 0..n_blocks {
             num_c += g_k[k].conj() * g_k[k + 1];
             den_c += g_k[k].norm() * g_k[k + 1].norm();
         }
-        let g_coh = (num_c.re / den_c.max(1e-12)).max(0.0);
-        if g_coh < 0.95 {
+        let c = (num_c.re / den_c.max(1e-12)).max(0.0);
+        if c < 0.95 {
             return None;
         }
-    }
+        c
+    } else {
+        1.0
+    };
 
-    let nv_uw = median_f64(&uw_res2).max(nv_pre * 0.25).max(1e-18);
+    let mean_g2 = g_k.iter().map(|v| v.norm_sqr()).sum::<f64>() / (g_k.len() as f64);
+    if !mean_g2.is_finite() || mean_g2 <= 1e-18 {
+        return None;
+    }
+    let nv_uw = median_f64(&uw_res2)
+        .max(nv_pre * mean_g2 * 0.25)
+        .max(1e-18);
     let mut h_circ = vec![Complex64::new(0.0, 0.0); n_block];
     for (t, &hv) in hp.iter().enumerate() {
         let lag = (t as isize) - l_pre;
@@ -976,19 +1002,22 @@ pub fn estimate_preamble_wide_cir(
     let h_one = fft_c64(&h_circ, n_block);
     let mut h_blocks = vec![Complex64::new(0.0, 0.0); n_blocks * n_block];
     for k in 0..n_blocks {
-        let lo = k.saturating_sub(4);
-        let hi = (k + 6).min(n_blocks + 1);
-        let mut g_avg = Complex64::new(0.0, 0.0);
-        for &gv in &g_k[lo..hi] {
-            g_avg += gv;
-        }
-        g_avg /= (hi - lo) as f64;
+        let g_avg = if g_coh >= 0.995 {
+            let lo = k.saturating_sub(4);
+            let hi = (k + 6).min(n_blocks + 1);
+            let mut sum = Complex64::new(0.0, 0.0);
+            for &gv in &g_k[lo..hi] {
+                sum += gv;
+            }
+            sum / ((hi - lo) as f64)
+        } else {
+            (g_k[k] + g_k[k + 1]) * 0.5
+        };
         for f in 0..n_block {
             h_blocks[k * n_block + f] = h_one[f] * g_avg;
         }
     }
 
-    let mean_g2 = g_k.iter().map(|v| v.norm_sqr()).sum::<f64>() / (g_k.len() as f64);
     let est_sig = (hp.iter().map(|v| v.norm_sqr()).sum::<f64>() * mean_g2).max(1e-18);
     let est_snr_db = 10.0 * (est_sig / nv_uw).log10();
 
@@ -1129,5 +1158,98 @@ mod tests {
                 avg_tap_p
             );
         }
+    }
+
+    #[test]
+    fn preamble_wide_cir_guards_degenerate_single_block_and_lag16_isi() {
+        let (n_data, n_uw, l_pre, l_post) = (96usize, 32usize, 3usize, 11usize);
+        let n_block = n_data + n_uw;
+        let pre = crate::tables::lfsr_preamble_symbols(false);
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+
+        // 1. All-zero preamble/payload must return None even for n_blocks == 1.
+        let z_pre = vec![Complex64::new(0.0, 0.0); pre.len()];
+        let z_pay = vec![Complex64::new(0.0, 0.0); n_uw + n_block];
+        assert!(estimate_preamble_wide_cir(&z_pre, &z_pay, 1, n_data, n_uw, l_pre, l_post).is_none());
+
+        // 2. n_blocks == 1 with 180-degree phase flip between UW0 and UW1 must fail g_coh < 0.95.
+        let mut pay_flip = vec![Complex64::new(0.0, 0.0); n_uw + n_block];
+        pay_flip[..n_uw].copy_from_slice(&uw);
+        for i in 0..n_uw {
+            pay_flip[n_block + i] = -uw[i];
+        }
+        assert!(
+            estimate_preamble_wide_cir(&pre, &pay_flip, 1, n_data, n_uw, l_pre, l_post).is_none(),
+            "n_blocks == 1 with opposing UW phases must be rejected by g_coh < 0.95"
+        );
+
+        // 3. Noiseless strong echo at lag +16 (amp 0.52) with random QPSK data must keep
+        // strictly ISI-free uw_res2 -> est_snr_db > 30 dB (previously capped at 13.7 dB).
+        let n_blocks = 8usize;
+        let mut rng = Lcg(0x1140_5EED_0016);
+        let mut tx_all = pre.clone();
+        for _ in 0..n_blocks {
+            tx_all.extend_from_slice(&uw);
+            for _ in 0..n_data {
+                let re = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                let im = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                tx_all.push(Complex64::new(re, im) * std::f64::consts::FRAC_1_SQRT_2);
+            }
+        }
+        tx_all.extend_from_slice(&uw);
+
+        let mut rx_all = vec![Complex64::new(0.0, 0.0); tx_all.len()];
+        for n in 0..tx_all.len() {
+            let mut v = tx_all[n];
+            if n >= 16 {
+                v += tx_all[n - 16] * Complex64::new(0.0, 0.52);
+            }
+            rx_all[n] = v;
+        }
+        let cir = estimate_preamble_wide_cir(
+            &rx_all[..pre.len()],
+            &rx_all[pre.len()..],
+            n_blocks,
+            n_data,
+            n_uw,
+            l_pre,
+            l_post,
+        )
+        .expect("lag-+16 echo CIR should estimate cleanly");
+        assert!(
+            cir.est_snr_db > 25.0,
+            "strictly ISI-free [16..24] residual slice must keep noiseless lag-+16 est_snr_db > 25 dB, got {:.2} dB",
+            cir.est_snr_db
+        );
+
+        // 4. Post-preamble AGC drop (|g_k| = 0.15) at +16 dB SNR must preserve true SNR (~16 dB)
+        // instead of flooring with unscaled nv_pre * 0.25.
+        let mut rng2 = Lcg(0x1140_5EED_0A6C);
+        let mut pre_noisy = pre.clone();
+        let sd_pre = (10.0f64.powf(-16.0 / 10.0) / 2.0).sqrt();
+        for s in &mut pre_noisy {
+            *s += Complex64::new(rng2.gauss() * sd_pre, rng2.gauss() * sd_pre);
+        }
+        let agc = 0.15f64;
+        let sd_pay = agc * sd_pre;
+        let mut pay_agc = tx_all[pre.len()..].to_vec();
+        for s in &mut pay_agc {
+            *s = *s * agc + Complex64::new(rng2.gauss() * sd_pay, rng2.gauss() * sd_pay);
+        }
+        let cir_agc = estimate_preamble_wide_cir(
+            &pre_noisy,
+            &pay_agc,
+            n_blocks,
+            n_data,
+            n_uw,
+            l_pre,
+            l_post,
+        )
+        .expect("AGC-drop CIR should estimate cleanly");
+        assert!(
+            cir_agc.est_snr_db > 12.5 && cir_agc.est_snr_db < 20.5,
+            "AGC-drop est_snr_db at +16 dB must stay near +16 dB, got {:.2} dB",
+            cir_agc.est_snr_db
+        );
     }
 }

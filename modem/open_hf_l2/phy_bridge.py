@@ -493,6 +493,7 @@ class HARQPhyModem:
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
 
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(n_total_blocks * n_block)
+        sro_pre_params: tuple[float, float] | None = None
         if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
@@ -507,13 +508,19 @@ class HARQPhyModem:
             sub_corr = sub_corr * np.exp(-2j * np.pi * trk_post.fine_cfo_hz * t_sub)
             mf_final = _fast_matched_filter_bb(sub_corr, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
             start_final = local_start
+            sro_pre_params = (rate_ratio, float(trk_post.fine_cfo_hz))
         else:
             mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
             start_final = pay_origin
 
         all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_uw + n_total_blocks * n_block, sps)
         all_rx_syms_raw = all_rx_syms
-        all_rx_syms_notched, n_notches = self.bench._suppress_narrowband_qrm(all_rx_syms_raw, narrow_mode=narrow)
+        all_rx_syms_notched, n_notches = self.bench._suppress_narrowband_qrm(
+            all_rx_syms_raw, narrow_mode=narrow
+        )
+        notch_omegas: list[float] = (
+            list(getattr(self.bench, "_last_notch_omegas", [])) if n_notches > 0 else []
+        )
 
         # The notcher can mistake a data-induced spectral line (long runs of identical payload bytes;
         # there is no TX scrambler) for CW QRM and notch the wanted signal. When it fired, also keep
@@ -538,15 +545,49 @@ class HARQPhyModem:
         if n_notches > 0:
             preps.append(_prep_stream(all_rx_syms_raw))
 
-        pre_rx_syms_opt: np.ndarray | None = None
-        if not narrow and trk_full.uw_coherence >= 0.96:
-            pre_len = len(get_preamble_symbols(False))
-            pre_span = float(pre_len * sps)
-            if start_final >= pre_span:
-                pre_rx_syms_opt = _sample_symbols_fractional(mf_final, start_final - pre_span, pre_len, sps)
-            elif pay_origin >= pre_span:
-                mf_pre = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
-                pre_rx_syms_opt = _sample_symbols_fractional(mf_pre, pay_origin - pre_span, pre_len, sps)
+        pre_rx_cache: dict[str, np.ndarray | None] = {}
+
+        def _get_pre_rx_syms(prep_idx: int, eff_coh: float) -> np.ndarray | None:
+            if narrow or eff_coh < 0.96:
+                return None
+            if "raw" not in pre_rx_cache:
+                pre_len = len(get_preamble_symbols(False))
+                pre_span_i = pre_len * sps
+                pre_span = float(pre_span_i)
+                raw_pre: np.ndarray | None = None
+                if start_final >= pre_span:
+                    raw_pre = _sample_symbols_fractional(mf_final, start_final - pre_span, pre_len, sps)
+                elif pay_origin >= pre_span:
+                    origin_floor = max(0, int(math.floor(pay_origin)))
+                    pad = 256
+                    win_lo = max(0, origin_floor - pre_span_i - pad)
+                    win_hi = min(len(bb_final), origin_floor + pad + 1)
+                    if win_hi > win_lo:
+                        if sro_pre_params is not None:
+                            rate_ratio_p, post_cfo_p = sro_pre_params
+                            pre_corr = resample_fractional_sro(bb_final[win_lo:win_hi], rate_ratio=rate_ratio_p)
+                            local_pay = (pay_origin - win_lo) / rate_ratio_p
+                            t_pre = np.arange(len(pre_corr), dtype=np.float64) / self.sim_cfg.fs_hz
+                            pre_bb = pre_corr * np.exp(-2j * np.pi * post_cfo_p * t_pre)
+                        else:
+                            pre_bb = bb_final[win_lo:win_hi]
+                            local_pay = pay_origin - win_lo
+                        if local_pay >= pre_span:
+                            mf_pre = _fast_matched_filter_bb(
+                                pre_bb, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM
+                            )
+                            raw_pre = _sample_symbols_fractional(mf_pre, local_pay - pre_span, pre_len, sps)
+                pre_rx_cache["raw"] = raw_pre
+            if prep_idx == 0 and notch_omegas:
+                if "notched" not in pre_rx_cache:
+                    raw_pre = pre_rx_cache["raw"]
+                    pre_rx_cache["notched"] = (
+                        self.bench._apply_narrowband_notches(raw_pre, notch_omegas)
+                        if raw_pre is not None
+                        else None
+                    )
+                return pre_rx_cache["notched"]
+            return pre_rx_cache["raw"]
 
         # 4. Payload equalization + Type-II IR-HARQ soft-LLR combining!
         gear = self.gears[hdr.gear_id]
@@ -563,31 +604,34 @@ class HARQPhyModem:
 
         # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo TV-MMSE/FDE first!
         if rv in (0, 3) and existing is None:
-            for prep in preps:
+            for prep_idx, prep in enumerate(preps):
                 info_bits, eq_syms_fast, h_blocks_fast, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
                     prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
                     gear.modulation, gear.code_rate, n_cw, rv_tag,
                     turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
                 )
                 payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
-                if pre_rx_syms_opt is not None and (not pay_ok or (evm_db + est_snr_db) > 2.5):
-                    cir_pre = self.bench.estimate_preamble_wide_cir(
-                        pre_rx_syms_opt, prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
-                    )
-                    if cir_pre is not None:
-                        alt_bits, alt_eq, alt_hb, _, alt_snr, alt_evm = self.bench._equalize_and_decode_blocks(
-                            prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
-                            gear.modulation, gear.code_rate, n_cw, rv_tag,
-                            turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip, cir=cir_pre,
+                eff_coh = max(trk_full.uw_coherence, prep["dop_coh"]) if (prep_idx == 0 and notch_omegas) else trk_full.uw_coherence
+                if not pay_ok or (evm_db + est_snr_db) > 2.5:
+                    pre_syms = _get_pre_rx_syms(prep_idx, eff_coh)
+                    if pre_syms is not None:
+                        cir_pre = self.bench.estimate_preamble_wide_cir(
+                            pre_syms, prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
                         )
-                        alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
-                        h_prof_uw = summarize_h_profile_db(h_blocks_fast)
-                        has_both_edges = len(h_prof_uw) >= 4 and (-h_prof_uw[0] >= 3.0) and (-h_prof_uw[-1] >= 3.0)
-                        if (alt_ok and not pay_ok) or (
-                            alt_ok and pay_ok and has_both_edges and trk_full.uw_coherence >= 0.985 and alt_evm < evm_db - 1.5
-                        ):
-                            eq_syms_fast, h_blocks_fast, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
-                            payload, pay_ok = alt_pay, True
+                        if cir_pre is not None:
+                            alt_bits, alt_eq, alt_hb, _, alt_snr, alt_evm = self.bench._equalize_and_decode_blocks(
+                                prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
+                                gear.modulation, gear.code_rate, n_cw, rv_tag,
+                                turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip, cir=cir_pre,
+                            )
+                            alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
+                            h_prof_uw = summarize_h_profile_db(h_blocks_fast)
+                            has_both_edges = len(h_prof_uw) >= 4 and (-h_prof_uw[0] >= 3.0) and (-h_prof_uw[-1] >= 3.0)
+                            if (alt_ok and not pay_ok) or (
+                                alt_ok and pay_ok and has_both_edges and eff_coh >= 0.985 and alt_evm < evm_db - 1.5
+                            ):
+                                eq_syms_fast, h_blocks_fast, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
+                                payload, pay_ok = alt_pay, True
                 if pay_ok:
                     mean_h_pwr = float(np.mean(np.abs(h_blocks_fast) ** 2)) if h_blocks_fast.size else 1.0
                     est_nv_fast = mean_h_pwr / max(10.0 ** (est_snr_db / 10.0), 1e-6)
@@ -607,32 +651,25 @@ class HARQPhyModem:
 
         # Soft-buffer HARQ combining (RV0 fail, or RV1/RV2/RV3 repair!). Each candidate stream is
         # combined into a copy of the soft entry; the first that passes CRC wins, otherwise the
-        # candidate with the best post-EQ EVM is the one kept in the HARQ buffer.
+        # candidate with the best post-EQ EVM is the one kept in the HARQ buffer. PRE25 is only
+        # evaluated lazily when the 15-tap UW candidate fails CRC.
         base_entry = existing if existing is not None else HARQSoftEntry(
             seq=hdr.seq_num, gear_id=hdr.gear_id, payload_len=hdr.payload_len,
             code_rate=gear.code_rate, n_cw=n_cw,
         )
         chosen: dict[str, Any] | None = None
-        for prep in preps:
+        for prep_idx, prep in enumerate(preps):
             uw_res = self._equalize_to_llrs(
                 prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
                 llr_clip=blk_cfg.llr_clip,
             )
-            eq_candidates: list[tuple[tuple[Any, ...], bool]] = [(uw_res, False)]
-            if pre_rx_syms_opt is not None:
-                cir_pre = self.bench.estimate_preamble_wide_cir(
-                    pre_rx_syms_opt, prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
-                )
-                if cir_pre is not None:
-                    pre_res = self.bench.equalize_blocks_to_llrs(
-                        prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
-                        llr_clip=blk_cfg.llr_clip, cir=cir_pre,
-                    )
-                    eq_candidates.append((pre_res, True))
             uw_prof = summarize_h_profile_db(uw_res[2])
             uw_both_edges = len(uw_prof) >= 4 and (-uw_prof[0] >= 3.0) and (-uw_prof[-1] >= 3.0)
-            decoded_here = False
-            for (llrs_all, eq_syms_soft, h_blocks_soft, est_nv_soft, est_snr_db, evm_db), is_pre in eq_candidates:
+
+            eff_coh = max(trk_full.uw_coherence, prep["dop_coh"]) if (prep_idx == 0 and notch_omegas) else trk_full.uw_coherence
+            def _eval_cand(res_tuple: tuple[Any, ...], is_pre: bool) -> bool:
+                nonlocal chosen
+                llrs_all, eq_syms_soft, h_blocks_soft, est_nv_soft, est_snr_db, evm_db = res_tuple
                 llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, bits_per_cw)
                 entry = copy.deepcopy(base_entry)
                 entry.add_llrs(rv, llrs_cw)
@@ -645,21 +682,32 @@ class HARQPhyModem:
                     better = not chosen["pay_ok"]
                 elif chosen["pay_ok"]:
                     better = False
-                elif is_pre:
-                    better = uw_both_edges and trk_full.uw_coherence >= 0.985 and evm_db < chosen["evm_db"] - 1.5
+                elif is_pre and not chosen["is_pre"]:
+                    better = uw_both_edges and eff_coh >= 0.985 and evm_db < chosen["evm_db"] - 1.5
                 else:
                     better = evm_db < chosen["evm_db"]
                 if better:
                     chosen = {
-                        "prep": prep, "entry": entry, "payload": payload, "pay_ok": pay_ok,
+                        "prep": prep, "is_pre": is_pre, "entry": entry, "payload": payload, "pay_ok": pay_ok,
                         "raw_dec_bytes": dec_bytes[: hdr.payload_len], "eq_syms": eq_syms_soft,
                         "h_blocks": h_blocks_soft, "est_nv": est_nv_soft, "est_snr_db": est_snr_db, "evm_db": evm_db,
                     }
-                if pay_ok:
-                    decoded_here = True
-                    break
-            if decoded_here:
+                return pay_ok
+
+            if _eval_cand(uw_res, False):
                 break
+            pre_syms = _get_pre_rx_syms(prep_idx, eff_coh)
+            if pre_syms is not None:
+                cir_pre = self.bench.estimate_preamble_wide_cir(
+                    pre_syms, prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post
+                )
+                if cir_pre is not None:
+                    pre_res = self.bench.equalize_blocks_to_llrs(
+                        prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
+                        llr_clip=blk_cfg.llr_clip, cir=cir_pre,
+                    )
+                    if _eval_cand(pre_res, True):
+                        break
         assert chosen is not None
         prep = chosen["prep"]
         entry = chosen["entry"]

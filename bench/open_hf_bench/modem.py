@@ -447,9 +447,9 @@ class BenchModem:
             obs_list.append(y_k)
             t_list.append((off + n_start + np.arange(n_obs, dtype=np.float64)) / baud)
 
-        num_c = float(np.abs(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
+        num_c = float(np.real(np.sum(np.conj(h_arr[:-1]) * h_arr[1:])))
         den_c = max(float(np.sum(np.abs(h_arr[:-1]) * np.abs(h_arr[1:]))), 1e-12)
-        coh = num_c / den_c
+        coh = max(0.0, num_c / den_c)
         if coh < 0.94:
             return rx_syms, 0.0, 0.0
 
@@ -511,29 +511,46 @@ class BenchModem:
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
 
-    def _suppress_narrowband_qrm(
+    def _apply_narrowband_notches(
+        self,
+        rx_syms: np.ndarray,
+        omegas: list[float],
+    ) -> np.ndarray:
+        """Apply causal 1st-order IIR CW notches at `omegas` (rad/sym), matching Rust `apply_narrowband_notches`."""
+        pole_r = 0.86
+        gain = 0.5 * (1.0 + pole_r)
+        cur = np.array(rx_syms, dtype=np.complex128, copy=True)
+        for omega0 in omegas:
+            z0 = complex(math.cos(omega0), math.sin(omega0))
+            p0 = z0 * pole_r
+            x_prev = 0j
+            y_prev = 0j
+            for i in range(len(cur)):
+                x_cur = complex(cur[i])
+                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
+                x_prev = x_cur
+                y_prev = y_cur
+                cur[i] = y_cur
+        return cur
+
+    def _suppress_narrowband_qrm_with_omegas(
         self,
         rx_syms: np.ndarray,
         narrow_mode: bool = False,
-    ) -> tuple[np.ndarray, int]:
-        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
-
-        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
-        retries un-notched whenever a notched decode fails.
-        """
+    ) -> tuple[np.ndarray, list[float]]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher returning `(filtered_syms, notch_omegas)`."""
         n_fft = 128
         hop = 64
         global_ratio_thresh = 5.0
         local_ratio_thresh = 4.0
-        pole_r = 0.86
         max_notches = 2
 
         if narrow_mode or len(rx_syms) < n_fft * 4:
-            return rx_syms, 0
+            return rx_syms, []
 
         hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / float(n_fft)))
         cur = np.array(rx_syms, dtype=np.complex128, copy=True)
-        notches = 0
+        omegas: list[float] = []
 
         for _ in range(max_notches):
             psd = np.zeros(n_fft, dtype=np.float64)
@@ -567,21 +584,24 @@ class BenchModem:
             denom = ym - 2.0 * y0 + yp
             delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / denom)) if abs(denom) > 1e-12 else 0.0
             omega0 = 2.0 * math.pi * ((best_bin + delta) / float(n_fft))
-            z0 = complex(math.cos(omega0), math.sin(omega0))
-            p0 = z0 * pole_r
-            gain = 0.5 * (1.0 + pole_r)
+            cur = self._apply_narrowband_notches(cur, [omega0])
+            omegas.append(omega0)
 
-            x_prev = 0j
-            y_prev = 0j
-            for i in range(len(cur)):
-                x_cur = complex(cur[i])
-                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
-                x_prev = x_cur
-                y_prev = y_cur
-                cur[i] = y_cur
-            notches += 1
+        return cur, omegas
 
-        return cur, notches
+    def _suppress_narrowband_qrm(
+        self,
+        rx_syms: np.ndarray,
+        narrow_mode: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        """Spectral-outlier-gated narrowband CW/carrier QRM notcher for wide 2400-baud streams (matches Rust).
+
+        Can falsely fire on low-entropy payloads (no TX scrambler); `HARQPhyModem.decode_harq_baseband`
+        retries un-notched whenever a notched decode fails.
+        """
+        cur, omegas = self._suppress_narrowband_qrm_with_omegas(rx_syms, narrow_mode=narrow_mode)
+        self._last_notch_omegas: list[float] = list(omegas)
+        return cur, len(omegas)
 
     def _estimate_uw_cirs(
         self,
@@ -768,6 +788,8 @@ class BenchModem:
         dof = max(len(rows) - n_taps, 1)
         res2 = float(np.sum(np.abs(y_pre - pred_pre) ** 2))
         sig_p = float(np.sum(np.abs(hp_ls) ** 2))
+        if not math.isfinite(sig_p) or sig_p <= 1e-18:
+            return None
         nv_pre = max(res2 / float(dof), sig_p * 1e-6, 1e-18)
 
         gram_inv_diag = np.maximum(np.real(np.diag(np.linalg.inv(gram_ls))), 0.0)
@@ -787,10 +809,15 @@ class BenchModem:
             uw_hat[idx_u] = s
         i0 = min(14, n_uw)
         i1 = min(29, n_uw)
-        if i1 <= i0 + 4:
+        r0 = min(l_post, n_uw)
+        r1 = max(0, n_uw - l_pre)
+        if i1 <= i0 + 4 or r1 <= r0 + 4:
             return None
         u_ref = uw_hat[i0:i1]
-        denom = max(float(np.vdot(u_ref, u_ref).real), 1e-18)
+        u_res = uw_hat[r0:r1]
+        denom = float(np.vdot(u_ref, u_ref).real)
+        if not math.isfinite(denom) or denom <= 1e-18:
+            return None
 
         g_k = np.empty(n_blocks + 1, dtype=np.complex128)
         uw_res2 = np.empty(n_blocks + 1, dtype=np.float64)
@@ -799,25 +826,34 @@ class BenchModem:
             y_u = pay_rx_syms[off + i0 : off + i1]
             gk = complex(np.vdot(u_ref, y_u)) / denom
             g_k[k] = gk
-            uw_res2[k] = float(np.mean(np.abs(y_u - gk * u_ref) ** 2))
-        if n_blocks >= 2:
+            y_r = pay_rx_syms[off + r0 : off + r1]
+            uw_res2[k] = float(np.mean(np.abs(y_r - gk * u_res) ** 2))
+        g_coh = 1.0
+        if n_blocks >= 1:
             num_c = float(np.real(np.sum(np.conj(g_k[:-1]) * g_k[1:])))
             den_c = max(float(np.sum(np.abs(g_k[:-1]) * np.abs(g_k[1:]))), 1e-12)
-            if max(0.0, num_c / den_c) < 0.95:
+            g_coh = max(0.0, num_c / den_c)
+            if g_coh < 0.95:
                 return None
 
-        nv_uw = max(float(np.median(uw_res2)), nv_pre * 0.25, 1e-18)
+        mean_g2 = float(np.mean(np.abs(g_k) ** 2))
+        if not math.isfinite(mean_g2) or mean_g2 <= 1e-18:
+            return None
+        nv_uw = max(float(np.median(uw_res2)), nv_pre * mean_g2 * 0.25, 1e-18)
         h_circ = np.zeros(n_block, dtype=np.complex128)
         for lag, hv in zip(lags, hp):
             h_circ[int(lag) % n_block] = hv
         h_one = np.fft.fft(h_circ)
         H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
         for k in range(n_blocks):
-            lo = max(0, k - 4)
-            hi = min(n_blocks + 1, k + 6)
-            H_blocks[k] = h_one * complex(np.mean(g_k[lo:hi]))
+            if g_coh >= 0.995:
+                lo = max(0, k - 4)
+                hi = min(n_blocks + 1, k + 6)
+                g_avg = complex(np.mean(g_k[lo:hi]))
+            else:
+                g_avg = 0.5 * (complex(g_k[k]) + complex(g_k[k + 1]))
+            H_blocks[k] = h_one * g_avg
 
-        mean_g2 = float(np.mean(np.abs(g_k) ** 2))
         est_sig = max(float(np.sum(np.abs(hp) ** 2)) * mean_g2, 1e-18)
         est_snr_db = 10.0 * math.log10(est_sig / nv_uw)
         n_uw_taps = l_pre_uw + l_post_uw + 1
