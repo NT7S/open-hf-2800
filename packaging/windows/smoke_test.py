@@ -78,6 +78,7 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "ohf-gui.exe",
         "ohf-tui.exe",
         "ohf-modemd.exe",
+        "ohfd-decode.exe",
         "hamlib/rigctld.exe",
         "hamlib/rigctl.exe",
         "hamlib/libhamlib-4.dll",
@@ -122,6 +123,12 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
     tui_help = run_checked([str(tui), "--help"], cwd=app_dir)
     if "--local" not in tui_help.stdout or "--host" not in tui_help.stdout:
         raise RuntimeError("ohf-tui --help output missing expected options")
+
+    decoder = app_dir / "ohfd-decode.exe"
+    print("=== ohfd-decode.exe --help ===", flush=True)
+    dec_help = run_checked([str(decoder), "--help"], cwd=app_dir)
+    if "--directory-url" not in dec_help.stdout or "--udp" not in dec_help.stdout:
+        raise RuntimeError("ohfd-decode --help output missing expected options")
 
     print("=== ohf-modemd.exe --list-audio ===", flush=True)
     run_checked([str(daemon), "--list-audio"], cwd=app_dir)

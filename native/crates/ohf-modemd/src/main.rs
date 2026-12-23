@@ -291,6 +291,17 @@ struct Cli {
     #[arg(long = "no-pskreporter-ohfd", action = ArgAction::SetTrue, overrides_with = "pskreporter_ohfd")]
     no_pskreporter_ohfd: bool,
 
+    /// Opt-in: report live skimmer heartbeats & OHFD spots to an OHFD directory (e.g. https://ohfd.org).
+    /// Requires a valid `--callsign` and `--grid`. Optional `OHF_DIRECTORY_TOKEN` env var claims ownership.
+    #[arg(long = "directory-url", default_value = "")]
+    directory_url: String,
+    /// Optional public HTTPS station page URL reported in directory heartbeats.
+    #[arg(long = "directory-web-url", default_value = "")]
+    directory_web_url: String,
+    /// When `--directory-url` is set, send skimmer presence heartbeats only (do not POST decoded spots).
+    #[arg(long = "directory-no-spots")]
+    directory_no_spots: bool,
+
     /// Opt-in upload of anonymized PHY/L2/ACM/BUSY/propagation telemetry for ML model training (off by default).
     #[arg(long = "ml-telemetry", action = ArgAction::SetTrue, overrides_with = "no_ml_telemetry")]
     ml_telemetry: bool,
@@ -1463,11 +1474,14 @@ fn main() -> ExitCode {
     let ohfd_enabled = cli.ohfd && !cli.no_ohfd;
     let igate_slot: Arc<std::sync::Mutex<Option<Arc<ohf_igate::OhfIgate>>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let directory_slot: Arc<std::sync::Mutex<Option<Arc<ohf_igate::OhfdDirectoryClient>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let ohfd_service: Option<Arc<ohfd::OhfdService>> = {
         let eng_dial = Arc::clone(&engine);
         let api_ev = Arc::clone(&api);
         let telem_ev = telemetry.clone();
         let igate_ev = Arc::clone(&igate_slot);
+        let directory_ev = Arc::clone(&directory_slot);
         let rep_call = engine.local_callsign();
         let rep_grid = cli.grid.clone();
         // The station callsign can change live (TNC `MYCALL`), so read it per decode.
@@ -1523,8 +1537,10 @@ fn main() -> ExitCode {
                             &lbl,
                         );
                     }
-                    if let Some(ref ig) = *igate_ev.lock().unwrap() {
-                        ig.submit_ohfd(ohf_igate::OhfdDecodeEvent {
+                    let igate_present = igate_ev.lock().unwrap().is_some();
+                    let dir_present = directory_ev.lock().unwrap().is_some();
+                    if igate_present || dir_present {
+                        let ev_obj = ohf_igate::OhfdDecodeEvent {
                             ts_utc: ts_utc.clone(),
                             frame_start_utc: frame_start_utc.clone(),
                             reporter_callsign: eng_call.local_callsign(),
@@ -1542,7 +1558,13 @@ fn main() -> ExitCode {
                             schema: *schema,
                             payload: payload.clone(),
                             raw_hex: raw_hex.clone(),
-                        });
+                        };
+                        if let Some(ref dir_c) = *directory_ev.lock().unwrap() {
+                            dir_c.submit_spot(ev_obj.clone());
+                        }
+                        if let Some(ref ig) = *igate_ev.lock().unwrap() {
+                            ig.submit_ohfd(ev_obj);
+                        }
                     }
                 }
                 api_ev.broadcast_server_event(&evt);
@@ -1849,6 +1871,51 @@ fn main() -> ExitCode {
         });
     }
 
+    let directory_client: Option<Arc<ohf_igate::OhfdDirectoryClient>> =
+        if !cli.directory_url.trim().is_empty() {
+            let token = std::env::var("OHF_DIRECTORY_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let eng_dial = Arc::clone(&engine);
+            let eng_cs = Arc::clone(&engine);
+            let dir_cfg = ohf_igate::DirectoryConfig {
+                base_url: cli.directory_url.clone(),
+                rx_callsign: engine.local_callsign(),
+                rx_grid: cli.grid.trim().to_owned(),
+                software: format!("ohf-modemd {}", build_version()),
+                rig: cli.pskreporter_rig.clone(),
+                antenna: cli.pskreporter_antenna.clone(),
+                web_url: cli.directory_web_url.clone(),
+                token,
+                report_spots: !cli.directory_no_spots,
+                simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+                dial_source: Some(Arc::new(move || {
+                    eng_dial
+                        .get_status()
+                        .dial_freq_hz
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| f.round() as u64)
+                }) as ohf_igate::DialFreqSourceFn),
+                callsign_source: Some(Arc::new(move || eng_cs.local_callsign())
+                    as ohf_igate::DirectoryCallsignSourceFn),
+                ..ohf_igate::DirectoryConfig::default()
+            };
+            match ohf_igate::OhfdDirectoryClient::start(dir_cfg) {
+                Ok(c) => {
+                    let c = Arc::new(c);
+                    *directory_slot.lock().unwrap() = Some(Arc::clone(&c));
+                    Some(c)
+                }
+                Err(e) => {
+                    eprintln!("[ohf-modemd] OHFD directory disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
     engine.start();
 
     let mut banner = format!(
@@ -1880,6 +1947,9 @@ fn main() -> ExitCode {
     }
     if igate.is_some() {
         banner.push_str(" | iGate=active");
+    }
+    if let Some(ref dc) = directory_client {
+        banner.push_str(&format!(" | Directory={}", dc.base_url()));
     }
     if ml_telem_enabled && ml_telemetry_svc.is_some() {
         banner.push_str(if ml_telem_audio {
@@ -1968,6 +2038,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref ig) = igate {
         ig.stop();
+    }
+    if let Some(ref dc) = directory_client {
+        dc.drain_and_stop(Duration::from_secs(10));
     }
     if let Some(ref psk) = pskreporter {
         psk.stop();
@@ -2449,5 +2522,28 @@ mod tests {
             "--ml-telemetry-audio",
         ]);
         assert!(!super::effective_save_failed_wavs(&cli_off));
+    }
+
+    #[test]
+    fn directory_flags_default_off_and_parse_when_enabled() {
+        use clap::Parser;
+        let off = super::Cli::parse_from(["ohf-modemd", "--callsign", "NT7S"]);
+        assert!(off.directory_url.is_empty());
+        assert!(off.directory_web_url.is_empty());
+        assert!(!off.directory_no_spots);
+
+        let on = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--directory-url",
+            "https://ohfd.org",
+            "--directory-web-url",
+            "https://nt7s.com",
+            "--directory-no-spots",
+        ]);
+        assert_eq!(on.directory_url, "https://ohfd.org");
+        assert_eq!(on.directory_web_url, "https://nt7s.com");
+        assert!(on.directory_no_spots);
     }
 }

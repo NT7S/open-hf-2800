@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use num_complex::Complex64;
-use ohf_igate::{IgateConfig, OhfIgate, OhfdDecodeEvent, PskForwardFn};
+use ohf_igate::{DirectoryConfig, IgateConfig, OhfIgate, OhfdDecodeEvent, OhfdDirectoryClient, PskForwardFn};
 use ohf_phy::{
     decode_ohfd_baseband, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload,
     OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
@@ -170,6 +170,19 @@ struct Cli {
     /// Opt-in: upload OHFD Schema 1 balloon telemetry to SondeHub Amateur (requires --rx-call).
     #[arg(long = "sondehub")]
     sondehub: bool,
+
+    /// Opt-in: report live skimmer heartbeats & OHFD spots to an OHFD directory (e.g. https://ohfd.org).
+    /// Requires --dial, valid --rx-call, and --rx-grid. Optional OHF_DIRECTORY_TOKEN env var claims ownership.
+    #[arg(long = "directory-url", value_name = "URL")]
+    directory_url: Option<String>,
+
+    /// Optional public HTTPS station page URL reported in directory heartbeats (e.g. IonoSpotter / KiwiSDR link).
+    #[arg(long = "directory-web-url", default_value = "")]
+    directory_web_url: String,
+
+    /// When --directory-url is set, send skimmer presence heartbeats only (do not POST decoded spots).
+    #[arg(long = "directory-no-spots")]
+    directory_no_spots: bool,
 }
 
 fn parse_freq_hz(raw: &str) -> Result<f64, String> {
@@ -439,6 +452,7 @@ struct OutputPipeline {
     log_dir: Option<PathBuf>,
     psk: Option<Arc<PskReporterClient>>,
     igate: Option<OhfIgate>,
+    directory: Option<OhfdDirectoryClient>,
     dedup: DedupCache,
     total_decodes: u64,
 }
@@ -528,6 +542,9 @@ impl OutputPipeline {
         if let Some(ref dir) = self.log_dir {
             append_daily_jsonl(dir, now_sys, &line);
         }
+        if let Some(ref dir_client) = self.directory {
+            dir_client.submit_spot(event.clone());
+        }
         if let Some(ref ig) = self.igate {
             ig.submit_ohfd(event);
         } else if let Some(ref psk) = self.psk {
@@ -540,6 +557,9 @@ impl OutputPipeline {
         // before we explicitly flush and stop PskReporterClient.
         if let Some(ig) = self.igate.take() {
             ig.drain_and_stop(IGATE_DRAIN_TIMEOUT);
+        }
+        if let Some(dir_client) = self.directory.take() {
+            dir_client.drain_and_stop(Duration::from_secs(20));
         }
         if let Some(psk) = self.psk.take() {
             psk.stop();
@@ -1090,6 +1110,32 @@ fn run() -> Result<(), String> {
         None
     };
 
+    let directory = if let Some(ref dir_url) = cli.directory_url {
+        let d_hz = dial_hz.ok_or_else(|| {
+            "--directory-url requires --dial <freq> so monitored band and RF spot frequencies are valid".to_owned()
+        })?;
+        let token = std::env::var("OHF_DIRECTORY_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let cfg = DirectoryConfig {
+            base_url: dir_url.clone(),
+            rx_callsign: cli.rx_call.clone(),
+            rx_grid: cli.rx_grid.clone(),
+            dials_hz: vec![d_hz.round() as u64],
+            software: format!("ohfd-decode {}", env!("CARGO_PKG_VERSION")),
+            rig: cli.rig.clone(),
+            antenna: cli.antenna.clone(),
+            web_url: cli.directory_web_url.clone(),
+            token,
+            report_spots: !cli.directory_no_spots,
+            ..DirectoryConfig::default()
+        };
+        Some(OhfdDirectoryClient::start(cfg)?)
+    } else {
+        None
+    };
+
     let rx_cfg = OhfdRxConfig {
         tiers,
         search_bw_hz: cli.search_bw_hz.clamp(40.0, 400.0),
@@ -1114,6 +1160,7 @@ fn run() -> Result<(), String> {
         log_dir: cli.log_dir,
         psk,
         igate,
+        directory,
         dedup: DedupCache::new(),
         total_decodes: 0,
     };
@@ -1221,5 +1268,31 @@ mod tests {
             lock.accept(11, 0x2222, t0 + RTP_SSRC_IDLE_UNLOCK + Duration::from_millis(10)),
             (true, true)
         );
+    }
+
+    #[test]
+    fn cli_directory_flags_default_off_and_parse_when_enabled() {
+        let off = Cli::parse_from(["ohfd-decode", "--wav", "sample.wav"]);
+        assert!(off.directory_url.is_none());
+        assert!(off.directory_web_url.is_empty());
+        assert!(!off.directory_no_spots);
+
+        let on = Cli::parse_from([
+            "ohfd-decode",
+            "--dial",
+            "14.085M",
+            "--rx-call",
+            "NT7S",
+            "--rx-grid",
+            "CN85kc",
+            "--directory-url",
+            "https://ohfd.org",
+            "--directory-web-url",
+            "https://nt7s.com",
+            "--directory-no-spots",
+        ]);
+        assert_eq!(on.directory_url.as_deref(), Some("https://ohfd.org"));
+        assert_eq!(on.directory_web_url, "https://nt7s.com");
+        assert!(on.directory_no_spots);
     }
 }

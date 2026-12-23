@@ -111,7 +111,7 @@ jobs:
           cmd /c "call `"$vcvars`" && python packaging/sdk/build_sdk.py --version $ver --target windows-x64 --out-dir dist/windows/release --append-checksums dist/windows/release/SHA256SUMS-windows-x64.txt --smoke-test"
           if ($LASTEXITCODE -ne 0) { throw "Windows C ABI SDK build/smoke-test failed" }
 
-      - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe, ohf.dll)
+      - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe, ohfd-decode.exe, ohf.dll)
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -121,7 +121,7 @@ jobs:
             Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
             Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath; cannot verify the static MSVC runtime" }
-          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-tui.exe", "dist\windows\stage\ohf-modemd.exe", "native\target\release\ohf.dll")) {
+          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-tui.exe", "dist\windows\stage\ohf-modemd.exe", "dist\windows\stage\ohfd-decode.exe", "native\target\release\ohf.dll")) {
             $deps = & $dumpbin.FullName /dependents $bin
             if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $bin" }
             $deps | Out-Host
@@ -251,6 +251,7 @@ jobs:
               pathlib.Path('dist/linux/stage-x86_64/ohf-gui'),
               pathlib.Path('dist/linux/stage-x86_64/ohf-tui'),
               pathlib.Path('dist/linux/stage-x86_64/ohf-modemd'),
+              pathlib.Path('dist/linux/stage-x86_64/ohfd-decode'),
               pathlib.Path('native/target/release/libohf.so'),
           ]
           for p in bins:
@@ -265,6 +266,7 @@ jobs:
           TMP_EX="$(mktemp -d)"
           (cd "$TMP_EX" && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
           test -x "$TMP_EX/squashfs-root/usr/bin/ohf-tui"
+          test -x "$TMP_EX/squashfs-root/usr/bin/ohfd-decode"
           test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so.0"
           test -L "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so"
           test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon.so.0"
@@ -305,11 +307,13 @@ jobs:
           test -x /usr/bin/ohf-gui
           test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
+          test -x /usr/bin/ohfd-decode
           test -f /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           test -f /usr/share/metainfo/open-hf-2800.appdata.xml
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-tui --help >/dev/null
+          /usr/bin/ohfd-decode --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
@@ -405,12 +409,14 @@ jobs:
           test -x /usr/bin/ohf-gui
           test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
+          test -x /usr/bin/ohfd-decode
           test -f /usr/share/applications/open-hf-2800.desktop
           test -f /usr/lib/systemd/system/ohf-modemd.service
           grep -q "SupplementaryGroups=audio uucp" /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-tui --help >/dev/null
+          /usr/bin/ohfd-decode --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
@@ -536,6 +542,7 @@ jobs:
               pathlib.Path('dist/linux/stage-arm64/ohf-gui'),
               pathlib.Path('dist/linux/stage-arm64/ohf-tui'),
               pathlib.Path('dist/linux/stage-arm64/ohf-modemd'),
+              pathlib.Path('dist/linux/stage-arm64/ohfd-decode'),
               pathlib.Path('native/target/release/libohf.so'),
           ]
           for p in bins:
@@ -553,10 +560,12 @@ jobs:
           test -x /usr/bin/ohf-gui
           test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
+          test -x /usr/bin/ohfd-decode
           test -f /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
           /usr/bin/ohf-tui --help >/dev/null
+          /usr/bin/ohfd-decode --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.

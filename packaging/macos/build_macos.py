@@ -45,13 +45,13 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def build_native_binaries() -> tuple[Path, Path, Path]:
+def build_native_binaries() -> tuple[Path, Path, Path, Path]:
     run(
-        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd"],
+        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd", "-p", "ohf-decode"],
         cwd=REPO_ROOT / "native",
     )
     rel = REPO_ROOT / "native" / "target" / "release"
-    return rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd"
+    return rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd", rel / "ohfd-decode"
 
 
 def generate_icns(png_path: Path, work_dir: Path, out_icns: Path) -> None:
@@ -71,6 +71,7 @@ def build_app_bundle(
     gui_bin: Path,
     tui_bin: Path,
     daemon_bin: Path,
+    decode_bin: Path,
     version: str,
     work_dir: Path,
     app_path: Path,
@@ -85,9 +86,11 @@ def build_app_bundle(
     shutil.copy2(gui_bin, macos_dir / "ohf-gui")
     shutil.copy2(tui_bin, macos_dir / "ohf-tui")
     shutil.copy2(daemon_bin, macos_dir / "ohf-modemd")
+    shutil.copy2(decode_bin, macos_dir / "ohfd-decode")
     os.chmod(macos_dir / "ohf-gui", 0o755)
     os.chmod(macos_dir / "ohf-tui", 0o755)
     os.chmod(macos_dir / "ohf-modemd", 0o755)
+    os.chmod(macos_dir / "ohfd-decode", 0o755)
 
     (macos_dir / "BUILD-VERSION.txt").write_text(version + "\n", encoding="utf-8")
     shutil.copy2(REPO_ROOT / "LICENSE", res_dir / "LICENSE")
@@ -159,6 +162,12 @@ def create_tar_gz(app_path: Path, out_tar: Path) -> Path:
 def smoke_test_app(app_path: Path) -> None:
     daemon = app_path / "Contents" / "MacOS" / "ohf-modemd"
     tui = app_path / "Contents" / "MacOS" / "ohf-tui"
+    decoder = app_path / "Contents" / "MacOS" / "ohfd-decode"
+    print("=== macOS bundle ohfd-decode --help ===", flush=True)
+    dec_res = subprocess.run([str(decoder), "--help"], capture_output=True, text=True, check=True)
+    if "--directory-url" not in dec_res.stdout or "--udp" not in dec_res.stdout:
+        raise RuntimeError("ohfd-decode --help missing --directory-url / --udp")
+
     print("=== macOS bundle ohf-tui --help ===", flush=True)
     tui_res = subprocess.run([str(tui), "--help"], capture_output=True, text=True, check=True)
     if "--local" not in tui_res.stdout or "--host" not in tui_res.stdout:
@@ -235,11 +244,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.skip_build:
         rel = REPO_ROOT / "native" / "target" / "release"
-        gui_bin, tui_bin, daemon_bin = rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd"
+        gui_bin, tui_bin, daemon_bin, decode_bin = (
+            rel / "ohf-gui",
+            rel / "ohf-tui",
+            rel / "ohf-modemd",
+            rel / "ohfd-decode",
+        )
     else:
-        gui_bin, tui_bin, daemon_bin = build_native_binaries()
+        gui_bin, tui_bin, daemon_bin, decode_bin = build_native_binaries()
 
-    app_path = build_app_bundle(gui_bin, tui_bin, daemon_bin, version, work_dir, work_dir / "open-hf-2800.app")
+    app_path = build_app_bundle(gui_bin, tui_bin, daemon_bin, decode_bin, version, work_dir, work_dir / "open-hf-2800.app")
     stem = f"open-hf-2800-{version}-macos-arm64"
     dmg_path = create_dmg(app_path, work_dir, release_dir / f"{stem}.dmg")
     tar_path = create_tar_gz(app_path, release_dir / f"{stem}.tar.gz")

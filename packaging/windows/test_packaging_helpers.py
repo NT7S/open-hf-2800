@@ -98,9 +98,11 @@ class PortableArchiveTests(unittest.TestCase):
             fake_gui = t / "ohf-gui"
             fake_tui = t / "ohf-tui"
             fake_daemon = t / "ohf-modemd"
+            fake_decode = t / "ohfd-decode"
             fake_gui.write_bytes(b"ELF-gui")
             fake_tui.write_bytes(b"ELF-tui")
             fake_daemon.write_bytes(b"ELF-modemd")
+            fake_decode.write_bytes(b"ELF-decode")
             stage = t / "stage"
             stage_tarball_tree(
                 stage,
@@ -109,6 +111,7 @@ class PortableArchiveTests(unittest.TestCase):
                 "0.5.0-beta.1",
                 include_rust_licenses=False,
                 tui_bin=fake_tui,
+                decode_bin=fake_decode,
             )
             out_tar = t / "bundle.tar.gz"
             create_tar_gz(stage, "open-hf-2800-0.5.0-beta.1-linux-x86_64", out_tar)
@@ -119,6 +122,7 @@ class PortableArchiveTests(unittest.TestCase):
                 f"{stem}/ohf-gui",
                 f"{stem}/ohf-tui",
                 f"{stem}/ohf-modemd",
+                f"{stem}/ohfd-decode",
                 f"{stem}/BUILD-VERSION.txt",
                 f"{stem}/LICENSE",
                 f"{stem}/share/applications/open-hf-2800.desktop",
@@ -135,6 +139,7 @@ class PortableArchiveTests(unittest.TestCase):
             (t / "ohf-gui").write_bytes(b"ELF-gui")
             (t / "ohf-tui").write_bytes(b"ELF-tui")
             (t / "ohf-modemd").write_bytes(b"ELF-modemd")
+            (t / "ohfd-decode").write_bytes(b"ELF-decode")
             stage = t / "stage"
             stage_tarball_tree(
                 stage,
@@ -143,6 +148,7 @@ class PortableArchiveTests(unittest.TestCase):
                 "0.5.0-beta.1",
                 include_rust_licenses=False,
                 tui_bin=t / "ohf-tui",
+                decode_bin=t / "ohfd-decode",
             )
             calls: list[list[str]] = []
             orig_run = build_linux.run
@@ -156,6 +162,7 @@ class PortableArchiveTests(unittest.TestCase):
             self.assertTrue((root / "usr/bin/ohf-gui").is_file())
             self.assertTrue((root / "usr/bin/ohf-tui").is_file())
             self.assertTrue((root / "usr/bin/ohf-modemd").is_file())
+            self.assertTrue((root / "usr/bin/ohfd-decode").is_file())
             # Unit under /usr/lib (merged-/usr Debian); version label where ohf-modemd looks for it.
             self.assertTrue((root / "usr/lib/systemd/system/ohf-modemd.service").is_file())
             self.assertFalse((root / "lib").exists())
@@ -222,6 +229,7 @@ class PortableArchiveTests(unittest.TestCase):
             (t / "ohf-gui").write_bytes(b"ELF-gui")
             (t / "ohf-tui").write_bytes(b"ELF-tui")
             (t / "ohf-modemd").write_bytes(b"ELF-modemd")
+            (t / "ohfd-decode").write_bytes(b"ELF-decode")
             stage = t / "stage"
             stage_tarball_tree(
                 stage,
@@ -230,6 +238,7 @@ class PortableArchiveTests(unittest.TestCase):
                 "0.5.0-beta.2",
                 include_rust_licenses=False,
                 tui_bin=t / "ohf-tui",
+                decode_bin=t / "ohfd-decode",
             )
 
             # Missing required runtime libraries must fail loudly instead of shipping a broken AppImage.
@@ -272,9 +281,11 @@ class PortableArchiveTests(unittest.TestCase):
             self.assertEqual(os.readlink(appdir / "usr/lib/libxkbcommon-x11.so"), "libxkbcommon-x11.so.0")
             self.assertTrue((appdir / "usr/lib/libxkbcommon.so.0").is_file())
             self.assertTrue((appdir / "usr/lib/libxcb-xkb.so.1").is_file())
+            self.assertTrue((appdir / "usr/bin/ohfd-decode").is_file())
             self.assertTrue((appdir / "usr/share/metainfo/open-hf-2800.appdata.xml").is_file())
             apprun = (appdir / "AppRun").read_text(encoding="utf-8")
             self.assertIn('LD_LIBRARY_PATH="$HERE/usr/lib', apprun)
+            self.assertIn('--ohfd-decode', apprun)
             self.assertEqual(calls[0][0], "/usr/local/bin/appimagetool")
 
 
@@ -354,6 +365,7 @@ class SmokeTestHelperTests(unittest.TestCase):
                 "ohf-gui.exe",
                 "ohf-tui.exe",
                 "ohf-modemd.exe",
+                "ohfd-decode.exe",
                 "hamlib/rigctld.exe",
                 "hamlib/rigctl.exe",
                 "hamlib/libhamlib-4.dll",
