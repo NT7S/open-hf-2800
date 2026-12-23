@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::capacity::QsoScorecard;
 use crate::channel::{ChannelConfig, PaPreset, PathProfile, QrnPreset, QsbProfile};
 use crate::harness::{run_qso_scenario, QsoScenario};
-use crate::scorecard::bundle::{grade_on_air_qso, ParsedSessionLog, QsoMetadata};
+use crate::scorecard::bundle::{
+    grade_on_air_qso_with_options, GradeOptions, ParsedSessionLog, QsoMetadata,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigitalTwinComparison {
@@ -26,7 +28,20 @@ pub fn run_digital_twin(
     meta: Option<&QsoMetadata>,
     seed: u64,
 ) -> Result<DigitalTwinComparison, String> {
-    let on_air_rep = grade_on_air_qso(name, log_a, log_b, meta, None, false)?;
+    // Keep `max_idle_gap_sec = 0.0` so `on_air.transfer_time_sec` stays aligned with the
+    // un-excised empirical `snr_pts` QSB timeline below.
+    let on_air_rep = grade_on_air_qso_with_options(
+        name,
+        log_a,
+        log_b,
+        meta,
+        None,
+        false,
+        GradeOptions {
+            max_idle_gap_sec: 0.0,
+            split_sessions: false,
+        },
+    )?;
     let on_air = on_air_rep.scorecard;
     let rx_log = log_b.unwrap_or(log_a);
 

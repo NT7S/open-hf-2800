@@ -144,13 +144,18 @@ ohf-scorecard score \
 ```
 
 What `ohf-scorecard` does automatically when handed `.zip` bundles:
-1. Picks the newest `logs/*.jsonl` inside each archive (preferring `logs/` entries sorted by UTC timestamp).
+1. Picks the newest traffic-bearing `logs/ohf_session_*.jsonl` inside each archive (skipping `logs/ohfd_decodes_*.jsonl` and empty startup-only logs).
 2. Reads both `report.json` files to auto-synthesize `QsoMetadata` (Maidenhead grids, dial frequency from the session log, and power hints) if you didn't pass `--meta`.
 3. Aligns both stations' bursts in UTC, computes the 4-rung Gap-to-Capacity scorecard from the receiver's observed `h_profile_db`, `snr_db`, `evm_db`, `delay_spread_ms`, and `doppler_hz`, and prints the built-in offline ITU-R P.372 / geomagnetic propagation envelope (great-circle distance, midpoint geomagnetic latitude, expected ITU-R F.1487 regime, and 10th/50th/90th percentile SNR bounds).
 
 ### Step 3 — Grade a Single-Station Bundle (One-Ended Mode)
 
-If you only have **one** `ohf-report-*.zip` (for example, your QSO partner wasn't logging), omit `--log-b` and pass the bundle of the station that **received** the data. One-ended grading scores the data bursts that station decoded. The sending station's own log holds only its partner's SACKs, and `ohf-scorecard` refuses it with an error instead of scoring those SACKs as the transfer:
+If you only have **one** `ohf-report-*.zip` (for example, your QSO partner wasn't logging), omit `--log-b` and pass that station's bundle as `--log-a`:
+
+- **Receiving station's bundle:** scores the forward data bursts that station decoded and infers direction (`<PEER> -> <ME>`).
+- **Sending station's bundle (native `ohf-modemd` logs):** automatically reconstructs the peer's RX view from the peer's SACK SNR/EVM reports logged in `acm_step` (labeled `<ME> -> <PEER> (SACK)`). Because SACKs do not carry the peer's CIR/delay-spread/Doppler profile, Shannon/PPV ceilings for SACK-synthesized TX grades reflect a flat-channel upper bound at the peer's reported SNR/EVM. Python daemon logs do not emit `acm_step` records, so Python sender-only logs are still refused with an error asking for the receiver's log.
+- **Multi-QSO & bidirectional logs:** `ohf-scorecard score` automatically splits multi-QSO daemon logs on session boundaries (`--no-split` disables splitting), emits both `_tx` and `_rx` rows for bidirectional sessions where each side transfers ≥ 500 B, emits an isolated `_file` row when a QSO mixes interactive chat (`stream_id = 1`) with a bulk file transfer (`stream_id = 2`), and excludes silent operator pauses longer than 30 s (`--max-idle-gap <sec>`, or `0` to include all idle time) while keeping real HARQ/timeout stalls fully counted.
+- **JSON output:** `score --json-out` always writes a JSON array (`Vec<OnAirGradeReport>`), matching `sim --json-out`.
 
 ```bash
 ohf-scorecard score \
@@ -288,6 +293,6 @@ Open the generated `.html` file in any browser to see an interactive SVG waterfa
 | Command | Purpose | Key Options |
 | :--- | :--- | :--- |
 | `ohf-scorecard sim` | Virtual-time two-station HF QSO simulation | `--suite fast\|core\|stress\|extended`, `--scenario <name>`, `--empirical <trace.json>`, `--verbose`, `--md-out`, `--html-out`, `--json-out` |
-| `ohf-scorecard score` | Grade an on-air QSO from `.zip` bundles or `.jsonl` logs | `--log-a <zip\|jsonl>`, `--log-b <zip\|jsonl>`, `--meta <toml>`, `--swpc <json>`, `--voacap`, `--name <label>`, `--html-out`, `--json-out` |
+| `ohf-scorecard score` | Grade on-air QSO(s) from `.zip` bundles or `.jsonl` logs | `--log-a <zip\|jsonl>`, `--log-b <zip\|jsonl>`, `--meta <toml>`, `--swpc <json>`, `--voacap`, `--name <label>`, `--no-split`, `--max-idle-gap <sec>`, `--html-out`, `--json-out` (JSON array) |
 | `ohf-scorecard twin` | Fit a Digital Twin channel from on-air logs and replay it | `--log-a <zip\|jsonl>`, `--log-b <zip\|jsonl>`, `--meta <toml>`, `--name <label>`, `--seed <u64>`, `--json-out` |
 | `ohf-scorecard sound` | Passive ZC-UW channel sounding from a 16-bit PCM WAV | `--wav <file.wav>`, `--mode wide\|narrow`, `--carrier-hz <hz>`, `--max-cfo-hz <hz>`, `--out <trace.json>` |
