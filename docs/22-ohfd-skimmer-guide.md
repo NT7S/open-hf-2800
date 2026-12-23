@@ -21,6 +21,9 @@ The OHFD sub-band occupies **2500–2700 Hz** (center **2600 Hz**) in the USB pa
 | 12 m | `24.9260 MHz` | `24.9286 MHz` |
 | 10 m | `28.1050 MHz` | `28.1076 MHz` |
 | 6 m | `50.3350 MHz` | `50.3376 MHz` |
+| 4 m (UK) | `70.2750 MHz` | `70.2776 MHz` |
+
+> **Note:** Replace placeholder `N0CALL` / `CN85kc` in the examples below with your own station callsign and Maidenhead grid (`--pskreporter`, `--aprs`, and `--sondehub` reject placeholder `N0CALL` at startup).
 
 ---
 
@@ -38,13 +41,14 @@ Best run against your **own KiwiSDR (`localhost:8073`)** for 24/7 monitoring, or
 
 ```bash
 kiwirecorder.py -s localhost -p 8073 \
-  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc \
+  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw \
   --stdout | \
 ohfd-decode --rate 12000 --format s16le \
   --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
-  --antenna "End-fed half-wave" \
+  --antenna "End-fed half-wave" --rig "KiwiSDR" \
   --pskreporter --pretty --log-dir /var/lib/ohfd/logs
 ```
+*(Note: `--raw` omits the 44-byte WAV header on stdout; without `--raw` those 22 samples are harmlessly discarded during startup warm-up.)*
 
 To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** and **SondeHub Amateur**, pass your APRS passcode strictly via the environment (never on the command line):
 
@@ -59,12 +63,12 @@ ohfd-decode --rate 12000 --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
 
 ## 3. KA9Q-radio (`radiod`) Multi-Band Broadband Skimmer (RX888 MkII / Airspy HF+)
 
-`ohfd-decode` strips RFC 3550 RTP headers (`--rtp`) and handles big-endian L16 (`s16be`) natively, so it can join a `radiod` IPv4 multicast stream directly—one instance per HF band:
+`ohfd-decode` binds multicast sockets with `SO_REUSEADDR`/`SO_REUSEPORT` on the group address, strips RFC 3550 RTP headers (`--rtp`), ignores muxed RTCP packets, locks onto the audio SSRC (or filter explicitly with `--rtp-ssrc 0x...`), and handles big-endian L16 (`s16be`) natively—so you can run one instance per HF band simultaneously:
 
 ```bash
 ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
   --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
-  --antenna "RX888 + Active Loop" \
+  --antenna "RX888 + Active Loop" --rig "RX888 MkII" \
   --pskreporter --sondehub --log-dir /var/lib/ohfd/logs
 ```
 

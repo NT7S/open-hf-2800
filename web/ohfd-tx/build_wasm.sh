@@ -8,13 +8,13 @@ CREF_DIR="$(cd "$SCRIPT_DIR/../../native/crates/ohf-phy/c_ref" && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-WASM_LD=""
+WASM_LD=()
 if command -v wasm-ld >/dev/null 2>&1; then
-    WASM_LD="wasm-ld"
+    WASM_LD=("wasm-ld")
 else
     RUST_LLD="$(find "${HOME}/.rustup" -name rust-lld 2>/dev/null | head -n 1 || true)"
     if [[ -n "$RUST_LLD" ]]; then
-        WASM_LD="$RUST_LLD -flavor wasm"
+        WASM_LD=("$RUST_LLD" "-flavor" "wasm")
     else
         echo "ERROR: neither wasm-ld nor rust-lld found in PATH / ~/.rustup" >&2
         exit 1
@@ -36,8 +36,7 @@ CFLAGS=(
 clang "${CFLAGS[@]}" -c "$CREF_DIR/ohf_deep_encode.c" -o "$TMP_DIR/ohf_deep_encode.o"
 clang "${CFLAGS[@]}" -c "$SCRIPT_DIR/wasm_shim.c" -o "$TMP_DIR/wasm_shim.o"
 
-# shellcheck disable=SC2086
-$WASM_LD \
+"${WASM_LD[@]}" \
     --no-entry \
     --export-dynamic \
     --gc-sections \

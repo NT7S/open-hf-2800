@@ -68,6 +68,29 @@ for (const tc of GOLDEN) {
   console.log(`PASS ${tc.name} (raw_hex=${res.rawHex} crc24=${res.crc24Hex})`);
 }
 
+// Regression checks: out-of-range integer wrap / >38-bit raw hex / NaN must throw (never silently wrap)
+const BAD_CASES = [
+  { name: "tier-wrap-256", params: { callsign: "NT7S", tier: 256, schema: 0, payload: {} } },
+  { name: "ssid-wrap-256", params: { callsign: "NT7S", ssid: 256, tier: 0, schema: 0, payload: {} } },
+  { name: "power-wrap-128", params: { callsign: "NT7S", powerDbm: 128, tier: 0, schema: 0, payload: {} } },
+  { name: "balloon-grid8-wrap-256", params: { callsign: "NT7S", tier: 0, schema: 1, payload: { grid8Suffix: 256 } } },
+  { name: "raw-over-38-bits", params: { callsign: "NT7S", tier: 0, schema: 7, payload: { rawHex: "FFFFFFFFFF" } } },
+  { name: "nan-ssid", params: { callsign: "NT7S", ssid: "abc", tier: 0, schema: 0, payload: {} } },
+];
+for (const bc of BAD_CASES) {
+  let threw = false;
+  try {
+    ohfd.encodeFrame(bc.params);
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    console.error(`FAIL ${bc.name}: expected error, but encodeFrame succeeded`);
+    process.exit(1);
+  }
+  console.log(`PASS reject-${bc.name}`);
+}
+
 const wavFlagIdx = process.argv.indexOf("--write-wav");
 if (wavFlagIdx >= 0 && process.argv[wavFlagIdx + 1]) {
   const outPath = process.argv[wavFlagIdx + 1];

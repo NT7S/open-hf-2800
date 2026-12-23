@@ -10,10 +10,12 @@ mod pskreporter;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
@@ -23,16 +25,18 @@ use ohf_phy::{
     decode_ohfd_baseband, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload,
     OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
 };
+use ohf_proto::pskreporter::normalized_station_callsign;
 use serde_json::{json, Value};
 
 use crate::audio::{
-    decode_cf32_bytes, decode_real_bytes, read_wav_file, strip_rtp_header, validate_cf32_rate,
-    BasebandFrontend, SampleFormat,
+    decode_cf32_bytes, decode_real_bytes, parse_rtp_packet, read_wav_file, validate_cf32_rate,
+    validate_real_rate, BasebandFrontend, SampleFormat,
 };
 use crate::pskreporter::{PskConfig, PskReporterClient};
 
 const DEDUP_TTL_SEC: f64 = 180.0;
 const DEDUP_FREQ_TOL_HZ: f64 = 3.0;
+const IGATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
@@ -80,7 +84,11 @@ struct Cli {
     #[arg(long = "rtp")]
     rtp: bool,
 
-    /// Input sample rate in Hz for stdin/UDP streams (e.g. 12000 for KiwiSDR/KA9Q/OpenWebRX+, 48000, or 800 for cf32).
+    /// Optional RTP SSRC filter (decimal or 0x hex) when --rtp is set; if omitted, locks to first audio SSRC seen.
+    #[arg(long = "rtp-ssrc", value_name = "SSRC")]
+    rtp_ssrc: Option<String>,
+
+    /// Input sample rate in Hz for stdin/UDP streams (8000..=384000, default 12000; or 800 for --format cf32).
     #[arg(long = "rate", default_value_t = 12_000)]
     rate: u32,
 
@@ -92,7 +100,7 @@ struct Cli {
     #[arg(long = "dial", value_name = "FREQ")]
     dial: Option<String>,
 
-    /// OHFD sub-band center frequency in USB audio passband (Hz).
+    /// OHFD sub-band center frequency in USB audio passband (Hz, 400..=3200).
     #[arg(long = "center-hz", default_value_t = OHFD_DEFAULT_CENTER_HZ)]
     center_hz: f64,
 
@@ -112,7 +120,7 @@ struct Cli {
     #[arg(long = "osd-order", default_value_t = 3)]
     osd_order: u8,
 
-    /// Rolling baseband ring length in seconds for streaming stdin/UDP mode (min 35, default 130).
+    /// Rolling baseband ring length in seconds for streaming stdin/UDP mode (35..=600, default 130).
     #[arg(long = "ring-sec", default_value_t = 130)]
     ring_sec: usize,
 
@@ -120,17 +128,21 @@ struct Cli {
     #[arg(long = "scan-interval", default_value_t = 15.0)]
     scan_interval: f64,
 
-    /// Receiver callsign (required for --pskreporter, --aprs, or --sondehub).
+    /// Receiver callsign (required for --pskreporter, --aprs, or --sondehub; placeholder N0CALL rejected).
     #[arg(long = "rx-call", default_value = "")]
     rx_call: String,
 
-    /// Receiver 4- or 6-char Maidenhead grid (required for --pskreporter / --sondehub).
+    /// Receiver 4- or 6-char Maidenhead grid (required for --pskreporter; optional for --sondehub uploader location).
     #[arg(long = "rx-grid", default_value = "")]
     rx_grid: String,
 
     /// Receiver antenna description reported to PSKReporter.
     #[arg(long = "antenna", default_value = "")]
     antenna: String,
+
+    /// Receiver/rig description reported to PSKReporter (e.g. "KiwiSDR", "RX888").
+    #[arg(long = "rig", default_value = "")]
+    rig: String,
 
     /// Append canonical UTC daily JSONL logs (`ohfd_decodes_YYYY-MM-DD.jsonl`) into this directory.
     #[arg(long = "log-dir", value_name = "DIR")]
@@ -173,10 +185,20 @@ fn parse_freq_hz(raw: &str) -> Result<f64, String> {
         .parse()
         .map_err(|_| format!("invalid --dial frequency '{raw}'"))?;
     let hz = val * mult;
-    if !hz.is_finite() || hz <= 0.0 {
+    if !hz.is_finite() || hz <= 0.0 || hz >= 1.0e12 {
         return Err(format!("invalid --dial frequency '{raw}'"));
     }
     Ok(hz)
+}
+
+fn parse_ssrc(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid --rtp-ssrc '{raw}'"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|_| format!("invalid --rtp-ssrc '{raw}'"))
+    }
 }
 
 fn parse_tiers(raw: &str) -> Result<Vec<OhfdTier>, String> {
@@ -198,6 +220,23 @@ fn parse_tiers(raw: &str) -> Result<Vec<OhfdTier>, String> {
         return Err("at least one OHFD tier must be enabled".to_owned());
     }
     Ok(out)
+}
+
+fn validate_center_hz(center_hz: f64, fs_in: Option<u32>) -> Result<(), String> {
+    if !center_hz.is_finite() || !(400.0..=3_200.0).contains(&center_hz) {
+        return Err(format!(
+            "invalid --center-hz {center_hz} (must be finite and in 400..=3200 Hz)"
+        ));
+    }
+    if let Some(fs) = fs_in {
+        let max_center = (fs as f64) * 0.5 - 150.0;
+        if center_hz > max_center {
+            return Err(format!(
+                "--center-hz {center_hz} Hz exceeds Nyquist margin for --rate {fs} Hz (max {max_center:.0} Hz)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
@@ -244,10 +283,11 @@ fn frame_start_utc(window_end: SystemTime, window_sec: f64, start_sec: f64) -> O
     Some(format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
 
+/// Matches `ohf-modemd/src/ohfd.rs::stage_label` (`"BP"`, `"OSD1"`, `"OSD2"`, `"OSD3"`).
 fn stage_label(stage: OhfdDecoderStage) -> String {
     match stage {
-        OhfdDecoderStage::Bp => "bp".to_owned(),
-        OhfdDecoderStage::Osd(ord) => format!("osd{ord}"),
+        OhfdDecoderStage::Bp => "BP".to_owned(),
+        OhfdDecoderStage::Osd(ord) => format!("OSD{ord}"),
     }
 }
 
@@ -260,6 +300,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// Canonical payload JSON matching `ohf-modemd/src/ohfd.rs::ohfd_payload_to_json`.
 fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
     match payload {
         OhfdPayload::Beacon { caps, tag } => {
@@ -347,7 +388,7 @@ fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
         ),
         OhfdPayload::Raw { bits38 } => (
             7,
-            json!({ "kind": "raw", "hex": format!("{bits38:010x}") }),
+            json!({ "kind": "raw", "bits38_hex": format!("0x{bits38:010X}") }),
         ),
     }
 }
@@ -492,11 +533,17 @@ impl OutputPipeline {
     }
 
     fn shutdown(&mut self) {
+        // Drain OhfIgate first so any forwarded PSKReporter spots reach PskReporterClient
+        // before we explicitly flush and stop PskReporterClient.
         if let Some(ig) = self.igate.take() {
-            ig.stop();
+            ig.drain_and_stop(IGATE_DRAIN_TIMEOUT);
         }
-        // PskReporterClient may be shared inside `igate` or standalone; drop flushes when last Arc drops.
-        self.psk.take();
+        if let Some(psk) = self.psk.take() {
+            psk.stop();
+        }
+        if self.pretty {
+            eprintln!("[ohfd-decode] total decodes: {}", self.total_decodes);
+        }
     }
 }
 
@@ -526,9 +573,10 @@ struct StreamScanner {
 
 impl StreamScanner {
     fn new(ring_sec: usize, scan_interval_sec: f64, rx_cfg: OhfdRxConfig) -> Self {
-        let clamped_ring = ring_sec.max(35);
+        let clamped_ring = ring_sec.clamp(35, 600);
         let ring_cap = clamped_ring * (OHFD_BASEBAND_FS_HZ as usize);
-        let scan_every_samples = ((scan_interval_sec.max(2.0)) * OHFD_BASEBAND_FS_HZ).round() as usize;
+        let scan_every_samples =
+            ((scan_interval_sec.clamp(2.0, 120.0)) * OHFD_BASEBAND_FS_HZ).round() as usize;
         Self {
             ring: VecDeque::with_capacity(ring_cap + 2048),
             ring_cap,
@@ -553,14 +601,24 @@ impl StreamScanner {
     }
 
     fn run_scan(&self, out: &mut OutputPipeline) {
-        // Minimum buffer: 20 s of baseband before attempting an OHFD30 scan.
-        if self.ring.len() < (20 * OHFD_BASEBAND_FS_HZ as usize) {
+        // Gate each configured tier on having enough buffered samples to hold a full frame.
+        let eligible_tiers: Vec<OhfdTier> = self
+            .rx_cfg
+            .tiers
+            .iter()
+            .copied()
+            .filter(|t| self.ring.len() >= t.frame_samples_800hz())
+            .collect();
+        if eligible_tiers.is_empty() {
             return;
         }
+        let mut scan_cfg = self.rx_cfg.clone();
+        scan_cfg.tiers = eligible_tiers;
+
         let buf: Vec<Complex64> = self.ring.iter().copied().collect();
         let window_sec = (buf.len() as f64) / OHFD_BASEBAND_FS_HZ;
         let window_end = SystemTime::now();
-        let results = decode_ohfd_baseband(&buf, &self.rx_cfg);
+        let results = decode_ohfd_baseband(&buf, &scan_cfg);
         for res in &results {
             out.emit(res, Some(window_end), window_sec, true);
         }
@@ -569,6 +627,7 @@ impl StreamScanner {
 
 fn run_wav_mode(path: &Path, rx_cfg: &OhfdRxConfig, out: &mut OutputPipeline) -> Result<(), String> {
     let wav = read_wav_file(path)?;
+    validate_center_hz(out.center_hz, Some(wav.sample_rate))?;
     let mut fe = BasebandFrontend::new(wav.sample_rate, out.center_hz);
     let mut bb = fe.push_real(&wav.samples);
     bb.extend(fe.flush());
@@ -580,6 +639,8 @@ fn run_wav_mode(path: &Path, rx_cfg: &OhfdRxConfig, out: &mut OutputPipeline) ->
     Ok(())
 }
 
+/// Streaming `stdin` mode using a dedicated reader thread so `SIGTERM`/`SIGINT` wakes up
+/// cleanly within 200 ms even if `stdin` is completely idle (`SA_RESTART` safe).
 fn run_stdin_mode(
     rate: u32,
     fmt: SampleFormat,
@@ -589,18 +650,44 @@ fn run_stdin_mode(
 ) -> Result<(), String> {
     if fmt == SampleFormat::Cf32 {
         validate_cf32_rate(rate)?;
+    } else {
+        validate_real_rate(rate)?;
+        validate_center_hz(out.center_hz, Some(rate))?;
     }
     let mut fe = (fmt != SampleFormat::Cf32).then(|| BasebandFrontend::new(rate, out.center_hz));
-    let mut stdin = io::stdin().lock();
     let frame_bytes = fmt.bytes_per_frame();
-    let mut read_buf = vec![0u8; 16_384];
     let mut carry = Vec::with_capacity(frame_bytes);
 
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(32);
+    let stop_reader = Arc::clone(stop);
+    let _reader_thread = thread::Builder::new()
+        .name("ohfd-stdin-reader".to_owned())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = vec![0u8; 16_384];
+            while !stop_reader.load(Ordering::Relaxed) {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("stdin read error: {e}")));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn stdin reader: {e}"))?;
+
+    let mut read_err: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
-        match stdin.read(&mut read_buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                carry.extend_from_slice(&read_buf[..n]);
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok(chunk)) => {
+                carry.extend_from_slice(&chunk);
                 let usable = (carry.len() / frame_bytes) * frame_bytes;
                 if usable == 0 {
                     continue;
@@ -614,8 +701,12 @@ fn run_stdin_mode(
                 carry.drain(0..usable);
                 scanner.push_and_maybe_scan(&bb, out);
             }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("stdin read error: {e}")),
+            Ok(Err(e)) => {
+                read_err = Some(e);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -626,13 +717,91 @@ fn run_stdin_mode(
         }
     }
     scanner.run_scan(out);
+    if let Some(e) = read_err {
+        return Err(e);
+    }
     Ok(())
+}
+
+/// Bind a multicast IPv4 UDP socket with `SO_REUSEADDR` (+ `SO_REUSEPORT` on Unix) bound to
+/// the multicast group address itself so multiple `ohfd-decode` instances on port `5004`
+/// (`ka9q-radio` `radiod`) never collide (`EADDRINUSE`) or mix bands across groups.
+#[cfg(unix)]
+fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, String> {
+    use std::os::unix::io::FromRawFd;
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Err(format!("socket() failed: {}", io::Error::last_os_error()));
+    }
+    let one: libc::c_int = 1;
+    unsafe {
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(format!("setsockopt(SO_REUSEADDR) failed: {err}"));
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let mut sin: libc::sockaddr_in = std::mem::zeroed();
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = mcast.port().to_be();
+        sin.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(mcast.ip().octets()),
+        };
+        if libc::bind(
+            fd,
+            (&sin as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(format!("bind({mcast}) failed: {err}"));
+        }
+    }
+    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    socket
+        .join_multicast_v4(mcast.ip(), &iface)
+        .map_err(|e| format!("join multicast {} on {}: {e}", mcast.ip(), iface))?;
+    Ok(socket)
+}
+
+#[cfg(not(unix))]
+fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, String> {
+    let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, mcast.port())))
+        .map_err(|e| format!("UDP multicast bind :{}: {e}", mcast.port()))?;
+    s.join_multicast_v4(mcast.ip(), &iface)
+        .map_err(|e| format!("join multicast {} on {}: {e}", mcast.ip(), iface))?;
+    Ok(s)
 }
 
 struct UdpRxOpts<'a> {
     addr_str: &'a str,
     mcast_iface: Ipv4Addr,
     rtp: bool,
+    rtp_ssrc: Option<u32>,
     rate: u32,
     fmt: SampleFormat,
 }
@@ -645,39 +814,48 @@ fn run_udp_mode(
 ) -> Result<(), String> {
     if opts.fmt == SampleFormat::Cf32 {
         validate_cf32_rate(opts.rate)?;
+    } else {
+        validate_real_rate(opts.rate)?;
+        validate_center_hz(out.center_hz, Some(opts.rate))?;
     }
     let sock_addr: SocketAddr = opts
         .addr_str
         .parse()
         .map_err(|_| format!("invalid --udp address '{}' (expected host:port)", opts.addr_str))?;
     let socket = match sock_addr {
-        SocketAddr::V4(v4) if v4.ip().is_multicast() => {
-            let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, v4.port())))
-                .map_err(|e| format!("UDP multicast bind :{}: {e}", v4.port()))?;
-            s.join_multicast_v4(v4.ip(), &opts.mcast_iface)
-                .map_err(|e| {
-                    format!("join multicast {} on {}: {e}", v4.ip(), opts.mcast_iface)
-                })?;
-            s
-        }
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => bind_multicast_v4(v4, opts.mcast_iface)?,
         other => UdpSocket::bind(other).map_err(|e| format!("UDP bind {other}: {e}"))?,
     };
     socket
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| format!("set UDP read timeout: {e}"))?;
 
     let mut fe =
         (opts.fmt != SampleFormat::Cf32).then(|| BasebandFrontend::new(opts.rate, out.center_hz));
     let mut pkt_buf = vec![0u8; 65_536];
+    let mut locked_ssrc = opts.rtp_ssrc;
 
     while !stop.load(Ordering::Relaxed) {
         match socket.recv(&mut pkt_buf) {
             Ok(n) => {
                 let payload = if opts.rtp {
-                    match strip_rtp_header(&pkt_buf[..n]) {
-                        Some(p) => p,
-                        None => continue,
+                    let Some(rtp) = parse_rtp_packet(&pkt_buf[..n]) else {
+                        continue;
+                    };
+                    match locked_ssrc {
+                        Some(want) if rtp.ssrc != want => continue,
+                        None => {
+                            locked_ssrc = Some(rtp.ssrc);
+                            if out.pretty {
+                                eprintln!(
+                                    "[ohfd-decode] locked onto RTP SSRC 0x{:08x} (PT={})",
+                                    rtp.ssrc, rtp.payload_type
+                                );
+                            }
+                        }
+                        _ => {}
                     }
+                    rtp.payload
                 } else {
                     &pkt_buf[..n]
                 };
@@ -724,7 +902,25 @@ fn run() -> Result<(), String> {
         Some(s) => Some(parse_freq_hz(s)?),
         None => None,
     };
+    let rtp_ssrc = match cli.rtp_ssrc.as_deref() {
+        Some(s) => Some(parse_ssrc(s)?),
+        None => None,
+    };
     let tiers = parse_tiers(&cli.tiers)?;
+    validate_center_hz(cli.center_hz, None)?;
+    if !(35..=600).contains(&cli.ring_sec) {
+        return Err(format!(
+            "invalid --ring-sec {} (must be 35..=600)",
+            cli.ring_sec
+        ));
+    }
+    if !cli.scan_interval.is_finite() || !(2.0..=120.0).contains(&cli.scan_interval) {
+        return Err(format!(
+            "invalid --scan-interval {} (must be 2..=120 s)",
+            cli.scan_interval
+        ));
+    }
+
     let fmt: SampleFormat = match cli.format {
         Some(f) => f.into(),
         None if cli.rtp => SampleFormat::S16Be,
@@ -740,6 +936,7 @@ fn run() -> Result<(), String> {
             rx_callsign: cli.rx_call.clone(),
             rx_locator: cli.rx_grid.clone(),
             antenna: cli.antenna.clone(),
+            rig: cli.rig.clone(),
             ..PskConfig::default()
         };
         Some(Arc::new(PskReporterClient::start(cfg)?))
@@ -748,9 +945,12 @@ fn run() -> Result<(), String> {
     };
 
     let igate = if cli.aprs || cli.sondehub {
-        if cli.rx_call.trim().is_empty() {
-            return Err("--aprs and --sondehub require --rx-call <CALLSIGN>".to_owned());
-        }
+        let valid_rx_call = normalized_station_callsign(&cli.rx_call).ok_or_else(|| {
+            format!(
+                "--aprs/--sondehub require a valid --rx-call (got '{}'; placeholder N0CALL is rejected)",
+                cli.rx_call
+            )
+        })?;
         let aprs_passcode = std::env::var("OHF_APRS_PASSCODE")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -761,7 +961,7 @@ fn run() -> Result<(), String> {
             );
         }
         let cfg = IgateConfig {
-            local_callsign: cli.rx_call.clone(),
+            local_callsign: valid_rx_call,
             local_grid: cli.rx_grid.clone(),
             software_version: format!("ohfd-decode-{}", env!("CARGO_PKG_VERSION")),
             aprs_enabled: cli.aprs,
@@ -774,8 +974,9 @@ fn run() -> Result<(), String> {
             let p_clone = Arc::clone(p);
             Arc::new(move |ev: &OhfdDecodeEvent| p_clone.submit_ohfd(ev)) as PskForwardFn
         });
-        let ig = OhfIgate::start(cfg, psk_fn, None)
-            .ok_or_else(|| "failed to start ohf-igate (check --rx-call and OHF_APRS_PASSCODE)".to_owned())?;
+        let ig = OhfIgate::start(cfg, psk_fn, None).ok_or_else(|| {
+            "failed to start ohf-igate (check --rx-call and OHF_APRS_PASSCODE)".to_owned()
+        })?;
         Some(ig)
     } else {
         None
@@ -818,6 +1019,7 @@ fn run() -> Result<(), String> {
                 addr_str: &udp_addr,
                 mcast_iface: cli.multicast_iface,
                 rtp: cli.rtp,
+                rtp_ssrc,
                 rate: cli.rate,
                 fmt,
             };
@@ -843,12 +1045,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_freq_hz_supports_hz_khz_and_mhz() {
+    fn parse_freq_hz_supports_hz_khz_and_mhz_and_rejects_overflow() {
         assert_eq!(parse_freq_hz("14085000").unwrap(), 14_085_000.0);
         assert_eq!(parse_freq_hz("14085k").unwrap(), 14_085_000.0);
         assert_eq!(parse_freq_hz("14.085M").unwrap(), 14_085_000.0);
+        assert!(parse_freq_hz("14085000M").is_err());
         assert!(parse_freq_hz("bad").is_err());
         assert!(parse_freq_hz("-100").is_err());
+    }
+
+    #[test]
+    fn parse_ssrc_accepts_decimal_and_hex() {
+        assert_eq!(parse_ssrc("14085000").unwrap(), 14_085_000);
+        assert_eq!(parse_ssrc("0xDEADBEEF").unwrap(), 0xDEAD_BEEF);
+        assert!(parse_ssrc("xyz").is_err());
     }
 
     #[test]
@@ -862,6 +1072,18 @@ mod tests {
             vec![OhfdTier::Ohfd30, OhfdTier::Ohfd120]
         );
         assert!(parse_tiers("99").is_err());
+    }
+
+    #[test]
+    fn schema7_and_stage_label_match_ohf_modemd() {
+        let (schema, val) = ohfd_payload_to_json(&OhfdPayload::Raw {
+            bits38: 0x2A_55AA_1234,
+        });
+        assert_eq!(schema, 7);
+        assert_eq!(val["kind"], "raw");
+        assert_eq!(val["bits38_hex"], "0x2A55AA1234");
+        assert_eq!(stage_label(OhfdDecoderStage::Bp), "BP");
+        assert_eq!(stage_label(OhfdDecoderStage::Osd(2)), "OSD2");
     }
 
     #[test]

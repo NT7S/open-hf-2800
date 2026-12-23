@@ -1,5 +1,5 @@
-//! Audio input decoding, WAV parsing, RTP L16 header stripping, and exact-phase
-//! windowed-sinc resampling into `ohf-phy`'s `800 Hz` OHFD complex baseband.
+//! Audio input decoding, WAV parsing, RTP L16 packet parsing, and exact-phase
+//! polyphase Kaiser-windowed sinc resampling into `ohf-phy`'s `800 Hz` OHFD complex baseband.
 
 use std::fs::File;
 use std::io::Read;
@@ -9,6 +9,19 @@ use num_complex::Complex64;
 use ohf_phy::{OhfdStreamingDecimator, OHFD_BASEBAND_FS_HZ};
 
 pub const TARGET_AUDIO_FS: u32 = 48_000;
+pub const MIN_REAL_FS: u32 = 8_000;
+pub const MAX_REAL_FS: u32 = 384_000;
+
+/// RFC 2361 / Microsoft KSDATAFORMAT_SUBTYPE_PCM GUID.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+/// Microsoft KSDATAFORMAT_SUBTYPE_IEEE_FLOAT GUID.
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
 
 /// Supported raw input sample encodings for `stdin` and UDP streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,13 +42,32 @@ impl SampleFormat {
     }
 }
 
-/// Exact integer-rational windowed-sinc resampler (`fs_in` -> `fs_out`).
-/// Zero cumulative phase drift over 24/7 continuous streaming operation.
+/// Zeroth-order modified Bessel function of the first kind `I_0(x)` (for Kaiser window).
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half_x = 0.5 * x;
+    for k in 1..=24 {
+        let f = half_x / (k as f64);
+        term *= f * f;
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Exact integer-rational polyphase Kaiser-windowed sinc resampler (`fs_in` -> `fs_out`).
+/// Uses 256 precomputed polyphase banks (zero per-sample trig, ~-68 dB stopband attenuation,
+/// zero cumulative phase drift over 24/7 continuous operation).
 pub struct SincResampler {
     fs_in: u64,
     fs_out: u64,
     half_taps: usize,
-    cutoff: f64,
+    taps_per_phase: usize,
+    /// Flat polyphase table: `N_PHASES * taps_per_phase`.
+    table: Vec<f64>,
     hist: Vec<f64>,
     /// Current fractional sample position inside `hist` = `hist_idx + phase_num / fs_out`.
     hist_idx: usize,
@@ -43,18 +75,62 @@ pub struct SincResampler {
 }
 
 impl SincResampler {
+    const N_PHASES: usize = 256;
+    const KAISER_BETA: f64 = 6.5;
+
     pub fn new(fs_in: u32, fs_out: u32) -> Self {
-        let half_taps = 16usize;
         let ratio = (fs_out as f64) / (fs_in as f64);
-        // Anti-aliasing cutoff when downsampling; full passband when upsampling.
+        // Scale half-taps when downsampling high-rate inputs (e.g. 192/384 kHz -> 48 kHz)
+        // so the anti-aliasing transition band stays sharp.
+        let half_taps = if ratio < 1.0 {
+            ((16.0 / ratio).ceil() as usize).clamp(16, 128)
+        } else {
+            16usize
+        };
         let cutoff = if ratio < 1.0 { 0.90 * ratio } else { 0.92 };
+        let taps_per_phase = 2 * half_taps + 2; // covers k in -ht..=(ht + 1)
+        let ht_i = half_taps as isize;
+        let ht_f = half_taps as f64;
+        let inv_i0_beta = 1.0 / bessel_i0(Self::KAISER_BETA);
+        let pi = std::f64::consts::PI;
+
+        let mut table = vec![0.0f64; Self::N_PHASES * taps_per_phase];
+        for p in 0..Self::N_PHASES {
+            let frac = (p as f64) / (Self::N_PHASES as f64);
+            let row = &mut table[p * taps_per_phase..(p + 1) * taps_per_phase];
+            let mut wsum = 0.0;
+            for (idx, k) in (-ht_i..=(ht_i + 1)).enumerate() {
+                let x = (k as f64) - frac;
+                if x.abs() >= ht_f {
+                    row[idx] = 0.0;
+                    continue;
+                }
+                let sinc = if x.abs() < 1e-12 {
+                    cutoff
+                } else {
+                    (pi * cutoff * x).sin() / (pi * x)
+                };
+                let r = x / ht_f;
+                let win = bessel_i0(Self::KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) * inv_i0_beta;
+                let c = sinc * win;
+                row[idx] = c;
+                wsum += c;
+            }
+            if wsum.abs() > 1e-12 {
+                for v in row.iter_mut() {
+                    *v /= wsum;
+                }
+            }
+        }
+
         let mut hist = Vec::with_capacity(half_taps * 4 + 4096);
         hist.resize(half_taps, 0.0);
         Self {
             fs_in: fs_in as u64,
             fs_out: fs_out as u64,
             half_taps,
-            cutoff,
+            taps_per_phase,
+            table,
             hist,
             hist_idx: half_taps,
             phase_num: 0,
@@ -69,43 +145,27 @@ impl SincResampler {
             return input.to_vec();
         }
         self.hist.extend_from_slice(input);
-        let ht = self.half_taps as isize;
         let out_est = ((input.len() as u64) * self.fs_out / self.fs_in) as usize + 8;
         let mut out = Vec::with_capacity(out_est);
-        let pi = std::f64::consts::PI;
-        let ht_f = self.half_taps as f64;
 
-        // Require `hist_idx + half_taps + 1 < hist.len()` so taps `-ht..=(ht+1)` are in bounds.
         while self.hist_idx + self.half_taps + 1 < self.hist.len() {
-            let frac = (self.phase_num as f64) / (self.fs_out as f64);
+            let phase_idx = (((self.phase_num as u128) * (Self::N_PHASES as u128))
+                / (self.fs_out as u128)) as usize;
+            let row = &self.table
+                [phase_idx * self.taps_per_phase..(phase_idx + 1) * self.taps_per_phase];
+            let base = self.hist_idx - self.half_taps;
+            let slice = &self.hist[base..base + self.taps_per_phase];
             let mut acc = 0.0;
-            let mut wsum = 0.0;
-            let center = self.hist_idx as isize;
-            for k in -ht..=(ht + 1) {
-                let x = (k as f64) - frac;
-                if x.abs() >= ht_f {
-                    continue;
-                }
-                let sinc = if x.abs() < 1e-12 {
-                    self.cutoff
-                } else {
-                    let arg = pi * self.cutoff * x;
-                    (arg.sin() / (pi * x)).clamp(-1.0, 1.0)
-                };
-                // Hann window over [-ht_f, +ht_f]
-                let win = 0.5 * (1.0 + (pi * x / ht_f).cos());
-                let coeff = sinc * win;
-                acc += self.hist[(center + k) as usize] * coeff;
-                wsum += coeff;
+            for (&h, &c) in slice.iter().zip(row.iter()) {
+                acc += h * c;
             }
-            out.push(if wsum.abs() > 1e-12 { acc / wsum } else { 0.0 });
+            out.push(acc);
 
             let next_num = self.phase_num + self.fs_in;
             self.hist_idx += (next_num / self.fs_out) as usize;
             self.phase_num = next_num % self.fs_out;
         }
 
-        // Discard consumed samples while preserving `half_taps` left-side context.
         if self.hist_idx > self.half_taps + 256 {
             let drop_n = self.hist_idx - self.half_taps;
             self.hist.drain(0..drop_n);
@@ -124,8 +184,8 @@ impl SincResampler {
     }
 }
 
-/// Converts arbitrary-rate real USB audio (or direct 800 Hz `cf32` complex IQ) into
-/// `800 Hz` complex baseband samples ready for `ohf_phy::decode_ohfd_baseband`.
+/// Converts arbitrary-rate real USB audio into `800 Hz` complex baseband samples ready for
+/// `ohf_phy::decode_ohfd_baseband`.
 pub struct BasebandFrontend {
     resampler: Option<SincResampler>,
     decimator: OhfdStreamingDecimator,
@@ -162,7 +222,7 @@ impl BasebandFrontend {
                 out.extend(self.decimator.push_chunk(&tail));
             }
         }
-        // ~1.0 s zero tail covers the 513-tap 3.2 kHz brickwall group delay (~80 ms) plus margin.
+        // 0.25 s zero tail covers the 513-tap 3.2 kHz brickwall group delay (~161 ms) plus margin.
         let zeros = vec![0.0; (TARGET_AUDIO_FS as usize) / 4];
         out.extend(self.decimator.push_chunk(&zeros));
         out
@@ -214,9 +274,17 @@ pub fn decode_cf32_bytes(bytes: &[u8]) -> Vec<Complex64> {
         .collect()
 }
 
-/// Strip an RFC 3550 RTP header (used by `ka9q-radio` `radiod` multicast PCM streams).
-/// Returns the payload slice, or `None` if the packet is malformed/truncated.
-pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
+/// Parsed RFC 3550 RTP packet slice.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RtpPacket<'a> {
+    pub payload_type: u8,
+    pub ssrc: u32,
+    pub payload: &'a [u8],
+}
+
+/// Parse and strip an RFC 3550 RTP header (used by `ka9q-radio` `radiod` multicast PCM streams).
+/// Returns `None` if the packet is malformed, truncated, or muxed RTCP (PT 72..=76 per RFC 5761).
+pub fn parse_rtp_packet(pkt: &[u8]) -> Option<RtpPacket<'_>> {
     if pkt.len() < 12 {
         return None;
     }
@@ -224,9 +292,15 @@ pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
     if v != 2 {
         return None;
     }
+    let payload_type = pkt[1] & 0x7F;
+    // RFC 5761: payload types 72..=76 are muxed RTCP packets, never audio.
+    if (72..=76).contains(&payload_type) {
+        return None;
+    }
     let has_padding = (pkt[0] & 0x20) != 0;
     let has_ext = (pkt[0] & 0x10) != 0;
     let cc = (pkt[0] & 0x0F) as usize;
+    let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
     let mut off = 12 + cc * 4;
     if off > pkt.len() {
         return None;
@@ -236,7 +310,7 @@ pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
             return None;
         }
         let ext_words = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
-        off += 4 + ext_words * 4;
+        off = off.checked_add(4)?.checked_add(ext_words.checked_mul(4)?)?;
         if off > pkt.len() {
             return None;
         }
@@ -249,7 +323,11 @@ pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
         }
         end -= pad;
     }
-    Some(&pkt[off..end])
+    Some(RtpPacket {
+        payload_type,
+        ssrc,
+        payload: &pkt[off..end],
+    })
 }
 
 /// Decoded mono WAV file.
@@ -278,7 +356,7 @@ pub fn parse_wav_bytes(raw: &[u8]) -> Result<WavAudio, String> {
     let mut bits_per_sample: u16 = 0;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= raw.len() {
+    while raw.len().saturating_sub(pos) >= 8 {
         let id = &raw[pos..pos + 4];
         let size = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]])
             as usize;
@@ -294,9 +372,19 @@ pub fn parse_wav_bytes(raw: &[u8]) -> Result<WavAudio, String> {
             channels = u16::from_le_bytes([body[2], body[3]]);
             sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
             bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
-            // Support WAVE_FORMAT_EXTENSIBLE (0xFFFE) by inspecting the first 2 bytes of SubFormat GUID.
-            let resolved_fmt = if fmt_tag == 0xFFFE && body.len() >= 26 {
-                u16::from_le_bytes([body[24], body[25]])
+            // Support WAVE_FORMAT_EXTENSIBLE (0xFFFE) only when the full 16-byte SubFormat GUID matches.
+            let resolved_fmt = if fmt_tag == 0xFFFE {
+                if body.len() < 40 {
+                    return Err("truncated WAVE_FORMAT_EXTENSIBLE fmt chunk".to_owned());
+                }
+                let guid = &body[24..40];
+                if guid == KSDATAFORMAT_SUBTYPE_PCM {
+                    1u16
+                } else if guid == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    3u16
+                } else {
+                    return Err("unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID".to_owned());
+                }
             } else {
                 fmt_tag
             };
@@ -305,19 +393,25 @@ pub fn parse_wav_bytes(raw: &[u8]) -> Result<WavAudio, String> {
             data_slice = Some(body);
         }
 
-        // RIFF chunks are word-aligned (padded to even size).
-        let advance = 8usize.saturating_add(size).saturating_add(size & 1);
-        if advance == 0 {
+        // RIFF chunks are word-aligned (padded to even size). Guard against 32-bit overflow.
+        let Some(next_pos) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(size))
+            .and_then(|p| p.checked_add(size & 1))
+        else {
+            break;
+        };
+        if next_pos <= pos {
             break;
         }
-        pos = pos.saturating_add(advance);
+        pos = next_pos;
     }
 
     let fmt = audio_format.ok_or_else(|| "WAV missing fmt chunk".to_owned())?;
     let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_owned())?;
-    if channels == 0 || !(800..=384_000).contains(&sample_rate) {
+    if channels == 0 || !(MIN_REAL_FS..=MAX_REAL_FS).contains(&sample_rate) {
         return Err(format!(
-            "unsupported WAV channels={channels} rate={sample_rate}"
+            "unsupported WAV channels={channels} rate={sample_rate} (supported rate {MIN_REAL_FS}..={MAX_REAL_FS} Hz)"
         ));
     }
 
@@ -369,7 +463,7 @@ pub fn parse_wav_bytes(raw: &[u8]) -> Result<WavAudio, String> {
     })
 }
 
-/// Write a standard mono 16-bit PCM WAV buffer (used by tests and diagnostics).
+/// Write a standard mono 16-bit PCM WAV buffer (used by tests).
 #[cfg(test)]
 pub fn encode_wav_s16le(sample_rate: u32, samples: &[f64]) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -379,8 +473,8 @@ pub fn encode_wav_s16le(sample_rate: u32, samples: &[f64]) -> Vec<u8> {
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
@@ -404,6 +498,16 @@ pub fn validate_cf32_rate(rate: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate real-audio input sample rate (`8000..=384000 Hz`).
+pub fn validate_real_rate(rate: u32) -> Result<(), String> {
+    if !(MIN_REAL_FS..=MAX_REAL_FS).contains(&rate) {
+        return Err(format!(
+            "invalid --rate {rate} Hz (supported real audio range: {MIN_REAL_FS}..={MAX_REAL_FS} Hz)"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,30 +517,51 @@ mod tests {
     };
 
     #[test]
-    fn strip_rtp_header_handles_standard_csrc_extension_and_padding() {
+    fn parse_rtp_packet_handles_standard_csrc_extension_padding_and_rejects_rtcp() {
         let mut pkt = vec![
-            0x80, 0x60, 0x00, 0x01, // V=2, no pad, no ext, CC=0
+            0x80, 0x60, 0x00, 0x01, // V=2, PT=96, CC=0
             0, 0, 0, 10, // ts
-            0, 0, 0, 42, // ssrc
-            0x12, 0x34, 0x56, 0x78,
+            0x12, 0x34, 0x56, 0x78, // ssrc
+            0xAA, 0xBB, 0xCC, 0xDD,
         ];
-        assert_eq!(strip_rtp_header(&pkt), Some(&[0x12, 0x34, 0x56, 0x78][..]));
+        let parsed = parse_rtp_packet(&pkt).expect("valid RTP");
+        assert_eq!(parsed.payload_type, 96);
+        assert_eq!(parsed.ssrc, 0x1234_5678);
+        assert_eq!(parsed.payload, &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // RTCP PT 72..=76 rejected
+        pkt[1] = 0x80 | 72;
+        assert_eq!(parse_rtp_packet(&pkt), None);
 
         // Version != 2 rejected
         pkt[0] = 0x40;
-        assert_eq!(strip_rtp_header(&pkt), None);
+        pkt[1] = 96;
+        assert_eq!(parse_rtp_packet(&pkt), None);
 
         // Extension + 1 CSRC + 2-byte padding
         let pkt2 = vec![
-            0xB1, 0x60, 0x00, 0x02, // V=2, P=1, X=1, CC=1
-            0, 0, 0, 10, // ts
-            0, 0, 0, 42, // ssrc
+            0xB1, 0x0B, 0x00, 0x02, // V=2, P=1, X=1, CC=1, PT=11 (L16)
+            0, 0, 0, 10,
+            0, 0, 0, 42,
             0, 0, 0, 99, // CSRC[0]
-            0xBE, 0xDE, 0x00, 0x01, // ext header (1 word = 4 bytes)
-            1, 2, 3, 4, // ext body
-            0xAA, 0xBB, 0x00, 0x02, // payload + 2 bytes padding
+            0xBE, 0xDE, 0x00, 0x01,
+            1, 2, 3, 4,
+            0xAA, 0xBB, 0x00, 0x02,
         ];
-        assert_eq!(strip_rtp_header(&pkt2), Some(&[0xAA, 0xBB][..]));
+        let p2 = parse_rtp_packet(&pkt2).expect("valid ext+pad RTP");
+        assert_eq!(p2.ssrc, 42);
+        assert_eq!(p2.payload, &[0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn parse_wav_handles_huge_chunk_size_without_overflow() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"RIFF");
+        bad.extend_from_slice(&20u32.to_le_bytes());
+        bad.extend_from_slice(b"WAVE");
+        bad.extend_from_slice(b"JUNK");
+        bad.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        assert!(parse_wav_bytes(&bad).is_err());
     }
 
     #[test]
@@ -455,7 +580,7 @@ mod tests {
         let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
 
         for &fs in &[48_000u32, 12_000u32] {
-            let mut audio = vec![0.0; (fs as usize) / 2]; // 0.5 s lead-in
+            let mut audio = vec![0.0; (fs as usize) / 2];
             let mod_cfg = OhfdModConfig {
                 fs_hz: fs as f64,
                 carrier_hz: 2_600.0,
@@ -466,7 +591,7 @@ mod tests {
                     .into_iter()
                     .map(|c| c.re),
             );
-            audio.extend(vec![0.0; (fs as usize) / 2]); // 0.5 s trail
+            audio.extend(vec![0.0; (fs as usize) / 2]);
 
             let wav_bytes = encode_wav_s16le(fs, &audio);
             let parsed = parse_wav_bytes(&wav_bytes).expect("parse wav");

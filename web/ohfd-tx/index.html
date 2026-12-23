@@ -560,7 +560,6 @@
     function refreshEncode() {
       if (!ohfd) return;
       const params = getParams();
-      $("outCode").textContent = generateArduinoSnippet(params);
       try {
         lastEncoded = ohfd.encodeFrame(params);
         const t = lastEncoded.tierInfo;
@@ -569,11 +568,17 @@
         $("outCrc").textContent = "0x" + lastEncoded.crc24Hex;
         $("outMeta").textContent = `${t.name} | ${t.durationSec.toFixed(2)} s | df=${t.dfHz} Hz | ${f0.toFixed(1)}..${(f0 + 7 * t.dfHz).toFixed(1)} Hz (${t.bwHz} Hz BW)`;
         $("outTones").textContent = Array.from(lastEncoded.symbols).join("");
-        drawSymbols(lastEncoded.symbols);
+        $("outCode").textContent = generateArduinoSnippet(params);
+        if (!activeSrc) drawSymbols(lastEncoded.symbols);
         setStatus("Ready — 172 valid 8-FSK symbols encoded by ohfd_encode.wasm.", "ok");
       } catch (err) {
         lastEncoded = null;
-        drawSymbols(null);
+        $("outHex").textContent = "—";
+        $("outCrc").textContent = "—";
+        $("outMeta").textContent = "—";
+        $("outTones").textContent = "—";
+        $("outCode").textContent = "// Fix invalid frame field(s) above to generate code.";
+        if (!activeSrc) drawSymbols(null);
         setStatus(err.message, "err");
       }
     }
@@ -615,37 +620,47 @@
 
     $("btnPlay").addEventListener("click", async () => {
       stopAudio();
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!audioCtx) audioCtx = new AudioCtx();
-      if (audioCtx.state === "suspended") await audioCtx.resume();
-      const built = buildAudio(audioCtx.sampleRate);
-      if (!built) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) throw new Error("WebAudio API not available in this browser");
+        if (!audioCtx) audioCtx = new AudioCtx();
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+        const built = buildAudio(audioCtx.sampleRate);
+        if (!built || !lastEncoded) return;
 
-      const buf = audioCtx.createBuffer(1, built.samples.length, built.fs);
-      buf.getChannelData(0).set(built.samples);
-      const src = audioCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(audioCtx.destination);
-      src.onended = () => stopAudio();
+        // Snapshot encoded frame so live form edits never affect active playback or tick().
+        const playing = lastEncoded;
+        const buf = audioCtx.createBuffer(1, built.samples.length, built.fs);
+        buf.getChannelData(0).set(built.samples);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        src.onended = () => {
+          if (activeSrc === src) stopAudio();
+        };
 
-      activeSrc = src;
-      playStartCtxTime = audioCtx.currentTime;
-      playDurationSec = built.samples.length / built.fs;
-      src.start();
+        activeSrc = src;
+        playStartCtxTime = audioCtx.currentTime;
+        playDurationSec = built.samples.length / built.fs;
+        src.start();
 
-      $("btnPlay").classList.add("hidden");
-      $("btnStop").classList.remove("hidden");
-      setStatus(`Transmitting ${lastEncoded.tierInfo.name} (${playDurationSec.toFixed(1)} s @ ${built.fs} Hz)...`, "ok");
+        $("btnPlay").classList.add("hidden");
+        $("btnStop").classList.remove("hidden");
+        setStatus(`Transmitting ${playing.tierInfo.name} (${playDurationSec.toFixed(1)} s @ ${built.fs} Hz)...`, "ok");
 
-      const tick = () => {
-        if (!activeSrc) return;
-        const elapsed = audioCtx.currentTime - playStartCtxTime;
-        const frac = Math.min(1, Math.max(0, (elapsed - 0.5) / lastEncoded.tierInfo.durationSec));
-        $("playProgress").textContent = `${elapsed.toFixed(1)}s / ${playDurationSec.toFixed(1)}s`;
-        drawSymbols(lastEncoded.symbols, frac);
+        const tick = () => {
+          if (activeSrc !== src) return;
+          const elapsed = audioCtx.currentTime - playStartCtxTime;
+          const frac = Math.min(1, Math.max(0, (elapsed - 0.5) / playing.tierInfo.durationSec));
+          $("playProgress").textContent = `${elapsed.toFixed(1)}s / ${playDurationSec.toFixed(1)}s`;
+          drawSymbols(playing.symbols, frac);
+          rafId = requestAnimationFrame(tick);
+        };
         rafId = requestAnimationFrame(tick);
-      };
-      rafId = requestAnimationFrame(tick);
+      } catch (err) {
+        stopAudio();
+        setStatus(`Audio playback failed: ${err.message}`, "err");
+      }
     });
 
     $("btnStop").addEventListener("click", () => {
@@ -677,8 +692,15 @@
     });
 
     $("btnCopyCode").addEventListener("click", async () => {
-      await navigator.clipboard.writeText($("outCode").textContent);
-      setStatus("Copied Arduino JTEncode snippet to clipboard.", "ok");
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) {
+          throw new Error("Clipboard API requires HTTPS or localhost");
+        }
+        await navigator.clipboard.writeText($("outCode").textContent);
+        setStatus("Copied Arduino JTEncode snippet to clipboard.", "ok");
+      } catch (err) {
+        setStatus(`Copy failed: ${err.message}`, "err");
+      }
     });
 
     const PRESETS = {

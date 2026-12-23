@@ -35,6 +35,22 @@ function bytesToHex(arr) {
   return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function reqInt(val, name, min, max) {
+  if (val === null || val === undefined || val === "") {
+    throw new Error(`${name} is required (${min}..${max})`);
+  }
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${name} must be an integer in ${min}..${max}`);
+  }
+  return n;
+}
+
+function optInt(val, name, min, max, naVal) {
+  if (val === null || val === undefined || val === "") return naVal;
+  return reqInt(val, name, min, max);
+}
+
 /**
  * Load ohfd_encode.wasm from either a URL/Response (browser) or ArrayBuffer/Uint8Array (Node/browser).
  */
@@ -61,13 +77,13 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
   const mem = ex.memory;
 
   function encodeFrame(params) {
-    const tier = Number(params.tier ?? 0);
-    const schema = Number(params.schema ?? 0);
-    const ssid = Number(params.ssid ?? 0);
-    const seq = Number(params.seq ?? 0) & 7;
-    const powerDbm = params.powerDbm === null || params.powerDbm === undefined || params.powerDbm === ""
+    const tier = reqInt(params.tier ?? 0, "tier", 0, 2);
+    const schema = reqInt(params.schema ?? 0, "schema", 0, 7);
+    const ssid = reqInt(params.ssid ?? 0, "ssid", 0, 15);
+    const seq = reqInt(params.seq ?? 0, "seq", 0, 7);
+    const powerDbm = params.powerDbm === null || params.powerDbm === undefined || params.powerDbm === "" || params.powerDbm === OHFD_POWER_NA
       ? OHFD_POWER_NA
-      : Number(params.powerDbm);
+      : reqInt(params.powerDbm, "powerDbm", -30, 60);
 
     writeCString(mem, ex.ohfd_wasm_callsign_ptr(), 24, (params.callsign || "").trim());
     writeCString(mem, ex.ohfd_wasm_grid_ptr(), 16, (params.grid || "").trim());
@@ -77,58 +93,70 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
     switch (schema) {
       case 0: // Beacon
         writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.tag || "");
-        rc = ex.ohfd_wasm_payload_beacon(Number(p.caps ?? 0));
+        rc = ex.ohfd_wasm_payload_beacon(reqInt(p.caps ?? 0, "caps", 0, 255));
         break;
       case 1: // Balloon
         rc = ex.ohfd_wasm_payload_balloon(
-          p.grid8Suffix == null || p.grid8Suffix === "" ? -1 : Number(p.grid8Suffix),
-          p.altitudeM == null || p.altitudeM === "" ? -1 : Number(p.altitudeM),
-          p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC),
-          p.voltageMv == null || p.voltageMv === "" ? -1 : Number(p.voltageMv),
-          p.speedKt == null || p.speedKt === "" ? -1 : Number(p.speedKt),
+          optInt(p.grid8Suffix, "grid8Suffix", 0, 99, -1),
+          optInt(p.altitudeM, "altitudeM", 0, 30660, -1),
+          optInt(p.tempC, "tempC", -64, 62, -128),
+          optInt(p.voltageMv, "voltageMv", 1800, 5520, -1),
+          optInt(p.speedKt, "speedKt", 0, 150, -1),
           p.gpsLive ? 1 : 0,
-          Number(p.statusBits ?? 0)
+          reqInt(p.statusBits ?? 0, "statusBits", 0, 3)
         );
         break;
       case 2: // Weather
         rc = ex.ohfd_wasm_payload_weather(
-          p.voltageDv == null || p.voltageDv === "" ? -1 : Number(p.voltageDv),
-          p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC),
-          p.pressureHpa == null || p.pressureHpa === "" ? -1 : Number(p.pressureHpa),
-          p.humidityPct == null || p.humidityPct === "" ? -1 : Number(p.humidityPct),
-          p.windKt == null || p.windKt === "" ? -1 : Number(p.windKt),
-          Number(p.alarmFlags ?? 0)
+          optInt(p.voltageDv, "voltageDv", 0, 252, -1),
+          optInt(p.tempC, "tempC", -45, 81, -128),
+          optInt(p.pressureHpa, "pressureHpa", 920, 1046, -1),
+          optInt(p.humidityPct, "humidityPct", 0, 100, -1),
+          optInt(p.windKt, "windKt", 0, 60, -1),
+          reqInt(p.alarmFlags ?? 0, "alarmFlags", 0, 63)
         );
         break;
       case 3: { // APRS Telemetry
         const ch = p.ch || [0, 0, 0, 0];
         rc = ex.ohfd_wasm_payload_aprs_telem(
-          Number(ch[0] ?? 0), Number(ch[1] ?? 0), Number(ch[2] ?? 0), Number(ch[3] ?? 0),
-          Number(p.digitalBits ?? 0)
+          reqInt(ch[0] ?? 0, "ch[0]", 0, 255),
+          reqInt(ch[1] ?? 0, "ch[1]", 0, 255),
+          reqInt(ch[2] ?? 0, "ch[2]", 0, 255),
+          reqInt(ch[3] ?? 0, "ch[3]", 0, 255),
+          reqInt(p.digitalBits ?? 0, "digitalBits", 0, 63)
         );
         break;
       }
       case 4: // Short Text
         writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.text || "");
-        rc = ex.ohfd_wasm_payload_short_text(Number(p.category ?? 0));
+        rc = ex.ohfd_wasm_payload_short_text(reqInt(p.category ?? 0, "category", 0, 3));
         break;
       case 5: // Extended Call
         writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.suffix3 || "");
-        rc = ex.ohfd_wasm_payload_extended_call(Number(p.caps ?? 0), Number(p.aux14 ?? 0));
+        rc = ex.ohfd_wasm_payload_extended_call(
+          reqInt(p.caps ?? 0, "caps", 0, 255),
+          reqInt(p.aux14 ?? 0, "aux14", 0, 16383)
+        );
         break;
       case 6: // Precision Pos
         rc = ex.ohfd_wasm_payload_precision_pos(
-          Number(p.latSub7 ?? 0), Number(p.lonSub7 ?? 0),
-          Number(p.courseDeg6 ?? 0), Number(p.speedKt ?? 0),
-          Number(p.voltageMv ?? 3600), Number(p.tempC ?? 20)
+          reqInt(p.latSub7 ?? 0, "latSub7", 0, 127),
+          reqInt(p.lonSub7 ?? 0, "lonSub7", 0, 127),
+          reqInt(p.courseDeg6 ?? 0, "courseDeg6", 0, 63),
+          reqInt(p.speedKt ?? 0, "speedKt", 0, 63),
+          reqInt(p.voltageMv ?? 3600, "voltageMv", 1800, 5580),
+          reqInt(p.tempC ?? 20, "tempC", -64, 62)
         );
         break;
       case 7: { // Raw 38-bit hex
-        const hexClean = String(p.rawHex || "0").trim().replace(/^0x/i, "");
+        const hexClean = String(p.rawHex ?? "").trim().replace(/^0x/i, "");
         if (!/^[0-9a-fA-F]{1,10}$/.test(hexClean)) {
-          throw new Error("Raw payload must be 1..10 hex digits (38 bits max)");
+          throw new Error("Raw payload must be 1..10 hex digits (<= 0x3FFFFFFFFF)");
         }
         const big = BigInt("0x" + hexClean);
+        if (big > 0x3FFFFFFFFFn) {
+          throw new Error("Raw payload exceeds 38 bits (max 0x3FFFFFFFFF)");
+        }
         const lo32 = Number(big & 0xFFFFFFFFn);
         const hi6 = Number((big >> 32n) & 0x3Fn);
         rc = ex.ohfd_wasm_payload_raw(lo32, hi6);
@@ -167,7 +195,7 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
  * Deterministic Box-Muller Gaussian PRNG (xorshift32) for optional test AWGN injection.
  */
 function makeGaussianRng(seed = 0x51A7F321) {
-  let s = seed >>> 0;
+  let s = (seed >>> 0) || 0x51A7F321;
   function nextU32() {
     s ^= s << 13;
     s ^= s >>> 17;
@@ -304,7 +332,8 @@ export function generateArduinoSnippet(params) {
   const p = params.payload || {};
 
   if (schema === 0) {
-    const tag = (p.tag || "").trim() ? JSON.stringify(p.tag.trim()) : "NULL";
+    const rawTag = String(p.tag || "").trimEnd();
+    const tag = rawTag.length > 0 ? JSON.stringify(rawTag) : "NULL";
     return `#include <JTEncode.h>
 
 JTEncode jtencode;
@@ -343,7 +372,8 @@ int rc = jtencode.${fn}(${call}, ${grid}, ${pwr}, syms, ${ssid}, ${seq}, 0x${Num
   } else if (schema === 6) {
     buildLine = `ohfd_payload_precision_pos(${Number(p.latSub7 ?? 0)}u, ${Number(p.lonSub7 ?? 0)}u, ${Number(p.courseDeg6 ?? 0)}u, ${Number(p.speedKt ?? 0)}u, ${Number(p.voltageMv ?? 3600)}u, ${Number(p.tempC ?? 20)}, &p38);`;
   } else {
-    buildLine = `p38 = 0x${String(p.rawHex || "0").replace(/^0x/i, "")}ULL;`;
+    const cleanHex = String(p.rawHex || "0").trim().replace(/^0x/i, "") || "0";
+    buildLine = `p38 = 0x${cleanHex.toUpperCase()}ULL;`;
   }
 
   return `#include <JTEncode.h>

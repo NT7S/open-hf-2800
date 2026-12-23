@@ -451,6 +451,24 @@ impl OhfIgate {
         self.stats.snap()
     }
 
+    /// Drain queued messages up to `timeout` before stopping the worker thread.
+    /// Ideal for batch/EOF CLI shutdown where queued spots must not be dropped.
+    pub fn drain_and_stop(&self, timeout: Duration) {
+        let _ = self.tx.send(IgateMsg::Shutdown);
+        if let Some(h) = self.worker.lock().unwrap().take() {
+            let deadline = Instant::now() + timeout;
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.stop_flag.store(true, Ordering::SeqCst);
+                drop(h);
+            }
+        }
+    }
+
     /// Stop the worker thread, waiting up to 2 seconds before detaching.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
