@@ -12,7 +12,11 @@ import { fileURLToPath } from "node:url";
 import { loadOhfdWasm, modulateOhfdAudio, encodeWav16, OHFD_POWER_NA } from "./ohfd-audio.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmBytes = fs.readFileSync(path.join(__dirname, "ohfd_encode.wasm"));
+const wasmFlagIdx = process.argv.indexOf("--wasm");
+const wasmPath = wasmFlagIdx >= 0 && process.argv[wasmFlagIdx + 1]
+  ? process.argv[wasmFlagIdx + 1]
+  : path.join(__dirname, "ohfd_encode.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
 const ohfd = await loadOhfdWasm(wasmBytes);
 
 const GOLDEN = [

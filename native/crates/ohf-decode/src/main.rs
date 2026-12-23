@@ -29,14 +29,17 @@ use ohf_proto::pskreporter::{extract_base_call, is_valid_callsign};
 use serde_json::{json, Value};
 
 use crate::audio::{
-    decode_cf32_bytes, decode_real_bytes, parse_rtp_packet, read_wav_file, validate_cf32_rate,
-    validate_real_rate, BasebandFrontend, SampleFormat,
+    is_l16_rtp_payload_type, parse_rtp_packet, read_wav_file, validate_cf32_rate,
+    validate_real_rate, BasebandFrontend, SampleByteAccumulator, SampleFormat,
 };
 use crate::pskreporter::{PskConfig, PskReporterClient};
 
 const DEDUP_TTL_SEC: f64 = 180.0;
 const DEDUP_FREQ_TOL_HZ: f64 = 3.0;
-const IGATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers one SondeHub `curl` timeout (15 s) + one APRS-IS connect timeout (10 s) + margin.
+const IGATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle duration after which auto-locked RTP SSRC unlocks to follow a `radiod` restart.
+const RTP_SSRC_IDLE_UNLOCK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
@@ -654,9 +657,7 @@ fn run_stdin_mode(
         validate_real_rate(rate)?;
         validate_center_hz(out.center_hz, Some(rate))?;
     }
-    let mut fe = (fmt != SampleFormat::Cf32).then(|| BasebandFrontend::new(rate, out.center_hz));
-    let frame_bytes = fmt.bytes_per_frame();
-    let mut carry = Vec::with_capacity(frame_bytes);
+    let mut acc = SampleByteAccumulator::new(rate, out.center_hz, fmt);
 
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(32);
     let stop_reader = Arc::clone(stop);
@@ -687,19 +688,10 @@ fn run_stdin_mode(
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(chunk)) => {
-                carry.extend_from_slice(&chunk);
-                let usable = (carry.len() / frame_bytes) * frame_bytes;
-                if usable == 0 {
-                    continue;
+                let bb = acc.push_bytes(&chunk);
+                if !bb.is_empty() {
+                    scanner.push_and_maybe_scan(&bb, out);
                 }
-                let bb = if let Some(ref mut f) = fe {
-                    let real = decode_real_bytes(&carry[..usable], fmt);
-                    f.push_real(&real)
-                } else {
-                    decode_cf32_bytes(&carry[..usable])
-                };
-                carry.drain(0..usable);
-                scanner.push_and_maybe_scan(&bb, out);
             }
             Ok(Err(e)) => {
                 read_err = Some(e);
@@ -710,11 +702,9 @@ fn run_stdin_mode(
         }
     }
 
-    if let Some(ref mut f) = fe {
-        let tail = f.flush();
-        if !tail.is_empty() {
-            scanner.push_and_maybe_scan(&tail, out);
-        }
+    let tail = acc.flush();
+    if !tail.is_empty() {
+        scanner.push_and_maybe_scan(&tail, out);
     }
     scanner.run_scan(out);
     if let Some(e) = read_err {
@@ -788,7 +778,83 @@ fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, 
     Ok(socket)
 }
 
-#[cfg(not(unix))]
+/// On Windows Winsock2, binding directly to a multicast group IP fails with `WSAEADDRNOTAVAIL`;
+/// setting `SO_REUSEADDR` before binding `iface:port` (or `0.0.0.0:port`) allows simultaneous
+/// band instances on port 5004, and Winsock filters incoming multicast per socket to the
+/// joined group(s).
+#[cfg(windows)]
+fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, String> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_REUSEADDR: i32 = 0x0004;
+    const INVALID_SOCKET: usize = !0;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    // Ensure Winsock (`WSAStartup`) is initialized via std::net.
+    let _init = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("Winsock init failed: {e}"))?;
+
+    let raw = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if raw == INVALID_SOCKET {
+        return Err(format!("Winsock socket() failed: {}", unsafe { WSAGetLastError() }));
+    }
+    let one: i32 = 1;
+    unsafe {
+        if setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (&one as *const i32).cast(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            let err = WSAGetLastError();
+            closesocket(raw);
+            return Err(format!("setsockopt(SO_REUSEADDR) failed: WSA {err}"));
+        }
+        let sin = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: mcast.port().to_be(),
+            sin_addr: u32::from_ne_bytes(iface.octets()),
+            sin_zero: [0; 8],
+        };
+        if bind(
+            raw,
+            &sin as *const SockAddrIn,
+            std::mem::size_of::<SockAddrIn>() as i32,
+        ) != 0
+        {
+            let err = WSAGetLastError();
+            closesocket(raw);
+            return Err(format!("bind({iface}:{}) failed: WSA {err}", mcast.port()));
+        }
+    }
+    let sock = unsafe { UdpSocket::from_raw_socket(raw as RawSocket) };
+    sock.join_multicast_v4(mcast.ip(), &iface)
+        .map_err(|e| format!("join multicast {} on {}: {e}", mcast.ip(), iface))?;
+    Ok(sock)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, String> {
     let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, mcast.port())))
         .map_err(|e| format!("UDP multicast bind :{}: {e}", mcast.port()))?;
@@ -797,11 +863,58 @@ fn bind_multicast_v4(mcast: SocketAddrV4, iface: Ipv4Addr) -> Result<UdpSocket, 
     Ok(s)
 }
 
+/// Tracks RTP SSRC locking with automatic unlock after `RTP_SSRC_IDLE_UNLOCK` silence
+/// (so a `radiod` restart picks up the new SSRC without restarting `ohfd-decode`),
+/// and filters non-L16 static payload types when default L16 format is active.
+struct RtpStreamLock {
+    pinned_ssrc: Option<u32>,
+    locked_ssrc: Option<u32>,
+    last_pkt: Option<Instant>,
+    enforce_l16_pt: bool,
+}
+
+impl RtpStreamLock {
+    fn new(pinned_ssrc: Option<u32>, enforce_l16_pt: bool) -> Self {
+        Self {
+            pinned_ssrc,
+            locked_ssrc: pinned_ssrc,
+            last_pkt: None,
+            enforce_l16_pt,
+        }
+    }
+
+    /// Returns `(accepted, switched_to_new_ssrc)`.
+    fn accept(&mut self, payload_type: u8, ssrc: u32, now: Instant) -> (bool, bool) {
+        if self.enforce_l16_pt && !is_l16_rtp_payload_type(payload_type) {
+            return (false, false);
+        }
+        if let Some(want) = self.pinned_ssrc {
+            return (ssrc == want, false);
+        }
+        if let Some(cur) = self.locked_ssrc {
+            if ssrc == cur {
+                self.last_pkt = Some(now);
+                return (true, false);
+            }
+            if self
+                .last_pkt
+                .is_some_and(|t| now.duration_since(t) < RTP_SSRC_IDLE_UNLOCK)
+            {
+                return (false, false);
+            }
+        }
+        self.locked_ssrc = Some(ssrc);
+        self.last_pkt = Some(now);
+        (true, true)
+    }
+}
+
 struct UdpRxOpts<'a> {
     addr_str: &'a str,
     mcast_iface: Ipv4Addr,
     rtp: bool,
     rtp_ssrc: Option<u32>,
+    enforce_l16_pt: bool,
     rate: u32,
     fmt: SampleFormat,
 }
@@ -830,10 +943,9 @@ fn run_udp_mode(
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| format!("set UDP read timeout: {e}"))?;
 
-    let mut fe =
-        (opts.fmt != SampleFormat::Cf32).then(|| BasebandFrontend::new(opts.rate, out.center_hz));
+    let mut acc = SampleByteAccumulator::new(opts.rate, out.center_hz, opts.fmt);
     let mut pkt_buf = vec![0u8; 65_536];
-    let mut locked_ssrc = opts.rtp_ssrc;
+    let mut rtp_lock = RtpStreamLock::new(opts.rtp_ssrc, opts.enforce_l16_pt);
 
     while !stop.load(Ordering::Relaxed) {
         match socket.recv(&mut pkt_buf) {
@@ -842,18 +954,15 @@ fn run_udp_mode(
                     let Some(rtp) = parse_rtp_packet(&pkt_buf[..n]) else {
                         continue;
                     };
-                    match locked_ssrc {
-                        Some(want) if rtp.ssrc != want => continue,
-                        None => {
-                            locked_ssrc = Some(rtp.ssrc);
-                            if out.pretty {
-                                eprintln!(
-                                    "[ohfd-decode] locked onto RTP SSRC 0x{:08x} (PT={})",
-                                    rtp.ssrc, rtp.payload_type
-                                );
-                            }
-                        }
-                        _ => {}
+                    let (ok, locked_new) = rtp_lock.accept(rtp.payload_type, rtp.ssrc, Instant::now());
+                    if !ok {
+                        continue;
+                    }
+                    if locked_new && out.pretty {
+                        eprintln!(
+                            "[ohfd-decode] locked onto RTP SSRC 0x{:08x} (PT={})",
+                            rtp.ssrc, rtp.payload_type
+                        );
                     }
                     rtp.payload
                 } else {
@@ -862,13 +971,10 @@ fn run_udp_mode(
                 if payload.is_empty() {
                     continue;
                 }
-                let bb = if let Some(ref mut f) = fe {
-                    let real = decode_real_bytes(payload, opts.fmt);
-                    f.push_real(&real)
-                } else {
-                    decode_cf32_bytes(payload)
-                };
-                scanner.push_and_maybe_scan(&bb, out);
+                let bb = acc.push_bytes(payload);
+                if !bb.is_empty() {
+                    scanner.push_and_maybe_scan(&bb, out);
+                }
             }
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock
@@ -881,11 +987,9 @@ fn run_udp_mode(
         }
     }
 
-    if let Some(ref mut f) = fe {
-        let tail = f.flush();
-        if !tail.is_empty() {
-            scanner.push_and_maybe_scan(&tail, out);
-        }
+    let tail = acc.flush();
+    if !tail.is_empty() {
+        scanner.push_and_maybe_scan(&tail, out);
     }
     scanner.run_scan(out);
     Ok(())
@@ -921,6 +1025,7 @@ fn run() -> Result<(), String> {
         ));
     }
 
+    let enforce_l16_pt = cli.rtp && cli.format.is_none();
     let fmt: SampleFormat = match cli.format {
         Some(f) => f.into(),
         None if cli.rtp => SampleFormat::S16Be,
@@ -1023,6 +1128,7 @@ fn run() -> Result<(), String> {
                 mcast_iface: cli.multicast_iface,
                 rtp: cli.rtp,
                 rtp_ssrc,
+                enforce_l16_pt,
                 rate: cli.rate,
                 fmt,
             };
@@ -1098,5 +1204,22 @@ mod tests {
         assert!(cache.is_new("NT7S", 2, OhfdTier::Ohfd30, 2600.0, t0));
         assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd60, 2600.0, t0));
         assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2610.0, t0));
+    }
+
+    #[test]
+    fn rtp_stream_lock_rejects_non_l16_pt_and_unlocks_after_idle_timeout() {
+        let t0 = Instant::now();
+        let mut lock = RtpStreamLock::new(None, true);
+        // Non-L16 static PT (0 = PCMU) rejected
+        assert_eq!(lock.accept(0, 0x1111, t0), (false, false));
+        // Dynamic L16 PT (96) accepted and locks SSRC 0x1111
+        assert_eq!(lock.accept(96, 0x1111, t0), (true, true));
+        // Competing SSRC rejected while 0x1111 is active
+        assert_eq!(lock.accept(96, 0x2222, t0 + Duration::from_secs(2)), (false, false));
+        // After >= RTP_SSRC_IDLE_UNLOCK silence (e.g. radiod restart), new SSRC is accepted
+        assert_eq!(
+            lock.accept(11, 0x2222, t0 + RTP_SSRC_IDLE_UNLOCK + Duration::from_millis(10)),
+            (true, true)
+        );
     }
 }

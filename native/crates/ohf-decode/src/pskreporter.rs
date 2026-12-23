@@ -56,7 +56,8 @@ const FLUSH_JITTER_MAX_SECS: u64 = 60;
 const TEMPLATE_REFRESH: Duration = Duration::from_secs(3600);
 const PENDING_MAX_ENTRIES: usize = 512;
 const PENDING_MAX_AGE: Duration = Duration::from_secs(20 * 60);
-const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_RF_FREQ_HZ: f64 = 100_000.0;
 const MAX_RF_FREQ_HZ: f64 = 1.0e12;
 const MAX_FREQ_5B: u64 = 0x0000_00FF_FFFF_FFFF;
@@ -303,6 +304,57 @@ fn should_report(
     freq_changed || mode_changed || elapsed >= DEDUPE_UNCHANGED_INTERVAL
 }
 
+fn resolve_ipv4_bounded(host: &str, port: u16, timeout: Duration) -> io::Result<SocketAddr> {
+    let host_owned = host.to_owned();
+    let (tx, rx) = mpsc::sync_channel::<io::Result<SocketAddr>>(1);
+    let _ = thread::Builder::new()
+        .name("ohfd-psk-dns".to_owned())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .and_then(|mut it| {
+                    it.find(|a| a.is_ipv4()).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "no IPv4 address")
+                    })
+                });
+            let _ = tx.send(res);
+        });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("DNS resolve timed out after {}s", timeout.as_secs()),
+        )),
+    }
+}
+
+/// Insert or coalesce a pending spot keyed by `(sender_call, band)`.
+/// Replaces an existing pending entry when mode changes, frequency shifts by `>= 500 Hz`,
+/// or the new spot has a higher SNR.
+fn upsert_pending(
+    pending: &mut Vec<(OhfdPskSpot, Instant)>,
+    spot: OhfdPskSpot,
+    band: &str,
+    now: Instant,
+) {
+    if let Some((existing, ts)) = pending
+        .iter_mut()
+        .find(|(p, _)| p.sender_call == spot.sender_call && band_dedupe_key(p.freq_hz) == band)
+    {
+        let mode_changed = existing.mode != spot.mode;
+        let freq_changed = existing.freq_hz.abs_diff(spot.freq_hz) >= DEDUPE_FREQ_CHANGE_HZ;
+        if mode_changed || freq_changed || spot.snr_db > existing.snr_db {
+            *existing = spot;
+            *ts = now;
+        }
+        return;
+    }
+    if pending.len() >= PENDING_MAX_ENTRIES {
+        pending.remove(0);
+    }
+    pending.push((spot, now));
+}
+
 enum Msg {
     Spot(OhfdPskSpot),
     FlushAndStop,
@@ -343,7 +395,8 @@ impl PskReporterClient {
             .spawn(move || {
                 let mut pending: Vec<(OhfdPskSpot, Instant)> = Vec::new();
                 let mut dedupe: HashMap<(String, String), DedupeEntry> = HashMap::new();
-                let mut seq: u32 = 1;
+                // RFC 7011 §3.1: Sequence Number counts Data Records already sent (starts at 0).
+                let mut seq: u32 = 0;
                 let mut sent_pkts: u64 = 0;
                 let entropy = os_entropy_u64();
                 let obs_id = (entropy as u32) ^ ((entropy >> 32) as u32) ^ 0x4F48_4644;
@@ -353,10 +406,7 @@ impl PskReporterClient {
                 let mut last_tpl = Instant::now();
 
                 let resolve_addr = || -> io::Result<SocketAddr> {
-                    (cfg.host.as_str(), cfg.port)
-                        .to_socket_addrs()?
-                        .find(|a| a.is_ipv4())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPv4 address"))
+                    resolve_ipv4_bounded(&cfg.host, cfg.port, DNS_RESOLVE_TIMEOUT)
                 };
                 let mut cached_addr: Option<(SocketAddr, Instant)> = None;
 
@@ -372,19 +422,7 @@ impl PskReporterClient {
                         if !should_report(dedupe, &spot, &band, now) {
                             return;
                         }
-                        if let Some((existing, ts)) = pending.iter_mut().find(|(p, _)| {
-                            p.sender_call == spot.sender_call && band_dedupe_key(p.freq_hz) == band
-                        }) {
-                            if spot.snr_db > existing.snr_db {
-                                *existing = spot;
-                                *ts = now;
-                            }
-                            return;
-                        }
-                        if pending.len() >= PENDING_MAX_ENTRIES {
-                            pending.remove(0);
-                        }
-                        pending.push((spot, now));
+                        upsert_pending(pending, spot, &band, now);
                     };
 
                 let mut flush = |pending: &mut Vec<(OhfdPskSpot, Instant)>,
@@ -572,9 +610,11 @@ mod tests {
             })
             .collect();
 
-        let (pkt1, inc1) = encode_ipfix_datagram(&cfg, &spots, true, 1, 0x12345678, 1_766_400_010);
+        // RFC 7011 §3.1: first packet starts at sequence 0
+        let (pkt1, inc1) = encode_ipfix_datagram(&cfg, &spots, true, 0, 0x12345678, 1_766_400_010);
         assert_eq!(u16::from_be_bytes([pkt1[0], pkt1[1]]), IPFIX_VERSION);
         assert_eq!(u16::from_be_bytes([pkt1[2], pkt1[3]]) as usize, pkt1.len());
+        assert_eq!(u32::from_be_bytes([pkt1[8], pkt1[9], pkt1[10], pkt1[11]]), 0);
         assert!(pkt1.len() <= MAX_DATAGRAM_BYTES);
         assert!(inc1 > 0 && inc1 < spots.len(), "should paginate overflow spots");
 
@@ -587,7 +627,7 @@ mod tests {
         // Paginate all remaining spots across as many datagrams as needed (no spots dropped)
         let mut sent = inc1;
         let mut pkts = 1usize;
-        let mut seq = 1 + 1 + inc1 as u32;
+        let mut seq = 1 + inc1 as u32;
         while sent < spots.len() {
             let (pkt_n, inc_n) =
                 encode_ipfix_datagram(&cfg, &spots[sent..], false, seq, 0x12345678, 1_766_400_010);
@@ -648,5 +688,48 @@ mod tests {
         push_varlen(&mut buf, &s);
         assert_eq!(buf[0], 253);
         assert!(std::str::from_utf8(&buf[1..]).is_ok());
+    }
+
+    #[test]
+    fn upsert_pending_replaces_on_mode_or_freq_change_even_at_lower_snr() {
+        let now = Instant::now();
+        let mut pending = Vec::new();
+        let s1 = OhfdPskSpot {
+            sender_call: "K1ABC".to_owned(),
+            sender_grid: "FN42gv".to_owned(),
+            freq_hz: 14_087_600,
+            snr_db: -15,
+            mode: "OHFD30".to_owned(),
+            flow_start_unix: 100,
+        };
+        upsert_pending(&mut pending, s1, "20m", now);
+        assert_eq!(pending.len(), 1);
+
+        // Same mode + same freq + lower SNR: keep stronger -15 dB spot
+        let s2 = OhfdPskSpot {
+            snr_db: -20,
+            ..pending[0].0.clone()
+        };
+        upsert_pending(&mut pending, s2, "20m", now);
+        assert_eq!(pending[0].0.snr_db, -15);
+
+        // Mode change OHFD30 -> OHFD60 even at lower SNR: must replace!
+        let s3 = OhfdPskSpot {
+            mode: "OHFD60".to_owned(),
+            snr_db: -24,
+            ..pending[0].0.clone()
+        };
+        upsert_pending(&mut pending, s3, "20m", now);
+        assert_eq!(pending[0].0.mode, "OHFD60");
+        assert_eq!(pending[0].0.snr_db, -24);
+
+        // Frequency shift >= 500 Hz even at lower SNR: must replace!
+        let s4 = OhfdPskSpot {
+            freq_hz: 14_088_200,
+            snr_db: -26,
+            ..pending[0].0.clone()
+        };
+        upsert_pending(&mut pending, s4, "20m", now);
+        assert_eq!(pending[0].0.freq_hz, 14_088_200);
     }
 }

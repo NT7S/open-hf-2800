@@ -229,6 +229,61 @@ impl BasebandFrontend {
     }
 }
 
+/// Stateful byte-to-baseband accumulator that preserves partial-sample carry bytes across
+/// arbitrary `stdin` read boundaries and odd-sized UDP / RTP packet boundaries.
+pub struct SampleByteAccumulator {
+    fmt: SampleFormat,
+    frame_bytes: usize,
+    carry: Vec<u8>,
+    fe: Option<BasebandFrontend>,
+}
+
+impl SampleByteAccumulator {
+    pub fn new(rate: u32, center_hz: f64, fmt: SampleFormat) -> Self {
+        let frame_bytes = fmt.bytes_per_frame();
+        let fe = (fmt != SampleFormat::Cf32).then(|| BasebandFrontend::new(rate, center_hz));
+        Self {
+            fmt,
+            frame_bytes,
+            carry: Vec::with_capacity(frame_bytes * 2),
+            fe,
+        }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Complex64> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        self.carry.extend_from_slice(bytes);
+        let usable = (self.carry.len() / self.frame_bytes) * self.frame_bytes;
+        if usable == 0 {
+            return Vec::new();
+        }
+        let bb = if let Some(ref mut f) = self.fe {
+            let real = decode_real_bytes(&self.carry[..usable], self.fmt);
+            f.push_real(&real)
+        } else {
+            decode_cf32_bytes(&self.carry[..usable])
+        };
+        self.carry.drain(0..usable);
+        bb
+    }
+
+    pub fn flush(&mut self) -> Vec<Complex64> {
+        if let Some(ref mut f) = self.fe {
+            f.flush()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Returns `true` if `payload_type` can carry L16 mono PCM (`PT 11` per RFC 3551, or dynamic
+/// `96..=127` as used by `ka9q-radio` `radiod`). Rejects known non-L16 static PTs (e.g. PCMU/PCMA).
+pub fn is_l16_rtp_payload_type(pt: u8) -> bool {
+    pt == 11 || (96..=127).contains(&pt)
+}
+
 /// Parse raw bytes in `s16le`, `s16be`, or `f32le` format into normalized `[-1.0, 1.0]` f64 samples.
 pub fn decode_real_bytes(bytes: &[u8], fmt: SampleFormat) -> Vec<f64> {
     match fmt {
@@ -562,6 +617,80 @@ mod tests {
         bad.extend_from_slice(b"JUNK");
         bad.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
         assert!(parse_wav_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn sample_byte_accumulator_preserves_alignment_across_odd_961_byte_udp_packets() {
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 2,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(-10),
+            seq: 4,
+            payload: OhfdPayload::Beacon {
+                caps: 0x01,
+                tag: "UDP!".to_owned(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
+        let fs = 12_000u32;
+        let mod_cfg = OhfdModConfig {
+            fs_hz: fs as f64,
+            carrier_hz: 2_585.0,
+            ..OhfdModConfig::default()
+        };
+        let mut audio = vec![0.0; (fs as usize) / 2];
+        audio.extend(
+            modulate_ohfd_complex(&syms, OhfdTier::Ohfd30, &mod_cfg)
+                .into_iter()
+                .map(|c| c.re),
+        );
+        audio.extend(vec![0.0; (fs as usize) / 2]);
+
+        // Convert to raw s16be (as carried in RTP L16) and slice into odd 961-byte datagrams.
+        let mut raw_be = Vec::with_capacity(audio.len() * 2);
+        for &s in &audio {
+            let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+            raw_be.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let mut acc_ref = SampleByteAccumulator::new(fs, 2_600.0, SampleFormat::S16Be);
+        let mut bb_ref = acc_ref.push_bytes(&raw_be);
+        bb_ref.extend(acc_ref.flush());
+
+        let mut acc = SampleByteAccumulator::new(fs, 2_600.0, SampleFormat::S16Be);
+        let mut bb = Vec::new();
+        for pkt in raw_be.chunks(961) {
+            bb.extend(acc.push_bytes(pkt));
+        }
+        bb.extend(acc.flush());
+
+        assert_eq!(bb, bb_ref, "961-byte odd UDP chunks must match contiguous stream bit-for-bit");
+
+        let cfg = OhfdRxConfig {
+            tiers: vec![OhfdTier::Ohfd30],
+            ..OhfdRxConfig::default()
+        };
+        let decoded = decode_ohfd_baseband(&bb, &cfg);
+        assert_eq!(decoded.len(), 1, "odd-sized 961B UDP chunks must decode cleanly");
+        assert_eq!(decoded[0].frame.full_callsign(), "NT7S-2");
+        // Without byte-carry across odd packets, SNR collapses from ~-1.6 dB to ~-17.5 dB.
+        assert!(
+            decoded[0].snr_2500_db > -5.0,
+            "expected clean SNR > -5 dB, got {} dB",
+            decoded[0].snr_2500_db
+        );
+    }
+
+    #[test]
+    fn is_l16_rtp_payload_type_accepts_static_l16_and_dynamic_only() {
+        assert!(is_l16_rtp_payload_type(11));
+        assert!(is_l16_rtp_payload_type(96));
+        assert!(is_l16_rtp_payload_type(122));
+        assert!(!is_l16_rtp_payload_type(0)); // PCMU
+        assert!(!is_l16_rtp_payload_type(8)); // PCMA
+        assert!(!is_l16_rtp_payload_type(10)); // L16 stereo
+        assert!(!is_l16_rtp_payload_type(72)); // RTCP
     }
 
     #[test]
