@@ -981,10 +981,12 @@ mod tests {
             tx_check: TxCheckStatus {
                 state: "confirmed".into(),
                 reports: 3,
+                strong_reports: 3,
                 best_evm_db: Some(-29.1),
                 best_peer: Some("W7AW".into()),
                 best_gear: Some("G4".into()),
                 best_utc: None,
+                poor_suspected: false,
                 hint: None,
             },
             rx_cfo_hz: 1.2,

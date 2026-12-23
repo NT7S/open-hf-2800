@@ -148,6 +148,7 @@ Choose your PTT driver:
 2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1450 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
 3. Put your rig into a **dummy load** (or confirm the frequency is clear) and click **Test PTT (0.5 s)**. The rig should key for half a second and unkey cleanly, and a green notice will confirm `PTT test OK`.
 4. Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your rig's power and ALC meters settle. Adjust your rig's **USB MOD** / **RF POWER** — or drag the **Live Digital TX Gain** slider in Step 4 in real time and click **Save Gain** — so ALC stays at **0 to barely tickling 1 bar**.
+5. **Peer TX check (`tx_check`) readout:** Shown next to the calibration buttons and in the Top HUD badge. This check is **passive** — Calibration TX does not update it. During connected **Wide (`G1`–`G7`)** QSOs, every peer measures your signal's EVM and sends it back in SACK frames; any report of **−26.0 dB EVM or better** confirms clean `< 2.8 kHz` transmission (**`TX CLEAN`**). Weak or noisy paths naturally show **`Not yet confirmed`** (`TX UNCONF`) because channel noise limits EVM; **`Check ALC`** only appears if a peer hears you strongly (**≥ +20 dB SNR**) with consistently poor EVM.
 
 ### Where Files Are Stored
 | Platform | Config (`client.toml`) | Inbox, JSONL Logs & ADIF (`ohf_qso_log.adi`) |

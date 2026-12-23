@@ -916,6 +916,13 @@ impl OhfGuiApp {
                         self.ctrl.id_now();
                     }
 
+                    let tx_check_poor = st.tx_check.state == "not_confirmed"
+                        && (st.tx_check.poor_suspected
+                            || st
+                                .tx_check
+                                .hint
+                                .as_deref()
+                                .is_some_and(|h| h.contains("distorting")));
                     let (bg, fg, lbl) = match st.tx_check.state.as_str() {
                         "confirmed" => (
                             Color32::from_rgb(22, 85, 48),
@@ -926,9 +933,7 @@ impl OhfGuiApp {
                             ),
                         ),
                         "not_confirmed" => {
-                            let poor = st.tx_check.best_evm_db.unwrap_or(-30.0) > -20.0
-                                && st.tx_check.reports >= 10;
-                            if poor {
+                            if tx_check_poor {
                                 (
                                     Color32::from_rgb(135, 32, 32),
                                     Color32::from_rgb(255, 210, 210),
@@ -961,9 +966,7 @@ impl OhfGuiApp {
                         .unwrap_or_else(|| "Peer-reported EVM <= -26 dB confirms clean <2.8 kHz TX".into());
                     pill(ui, &lbl, bg, fg).on_hover_text(tip);
 
-                    let showing_check_alc = st.tx_check.state == "not_confirmed"
-                        && st.tx_check.best_evm_db.unwrap_or(-30.0) > -20.0
-                        && st.tx_check.reports >= 10;
+                    let showing_check_alc = tx_check_poor;
                     if !showing_check_alc {
                         if let Some(alert) = &coaching.tx_drive_alert {
                             pill(
@@ -4886,14 +4889,51 @@ impl OhfGuiApp {
                     }
 
                     if let Some(tc) = &tx_check {
-                        ui.label(
-                            RichText::new(format!(
-                                "Peer tx_check: {} (best EVM: {:?})",
-                                tc.state, tc.best_evm_db
-                            ))
-                            .monospace()
-                            .size(11.0),
+                        let tc_poor = tc.state == "not_confirmed"
+                            && (tc.poor_suspected
+                                || tc
+                                    .hint
+                                    .as_deref()
+                                    .is_some_and(|h| h.contains("distorting")));
+                        let (summary, col) = match tc.state.as_str() {
+                            "confirmed" => (
+                                format!(
+                                    "Peer TX check: Clean ({:.1} dB EVM)",
+                                    tc.best_evm_db.unwrap_or(-26.0)
+                                ),
+                                Color32::from_rgb(130, 235, 165),
+                            ),
+                            "not_confirmed" => {
+                                let evm_txt = tc
+                                    .best_evm_db
+                                    .map(|e| format!("{e:.1} dB EVM"))
+                                    .unwrap_or_else(|| "--".into());
+                                if tc_poor {
+                                    (
+                                        format!("Peer TX check: Check ALC (best {evm_txt})"),
+                                        Color32::from_rgb(255, 130, 120),
+                                    )
+                                } else {
+                                    (
+                                        format!("Peer TX check: Not yet confirmed (best {evm_txt})"),
+                                        Color32::from_rgb(245, 220, 125),
+                                    )
+                                }
+                            }
+                            _ => (
+                                "Peer TX check: Waiting for on-air Wide QSO reports".into(),
+                                Color32::from_rgb(175, 185, 200),
+                            ),
+                        };
+                        let mut tip = String::from(
+                            "Passive cleanliness check measured by remote stations during connected Wide (G1–G7) QSOs and returned in SACKs — Calibration TX does not update this. A peer report of -26.0 dB EVM or better confirms clean <2.8 kHz TX.",
                         );
+                        if let Some(h) = &tc.hint {
+                            tip.push_str("\n\n");
+                            tip.push_str(h);
+                        }
+                        ui.label(RichText::new(summary).monospace().size(11.0).color(col))
+                            .on_hover_text(tip);
                     }
                 });
             });

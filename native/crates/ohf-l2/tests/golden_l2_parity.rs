@@ -197,11 +197,11 @@ fn compression_file_transfer_qso_and_tx_quality() {
     // 4. TxQualityMonitor
     let tq = TxQualityMonitor::new();
     assert_eq!(tq.status().state, "no_reports");
-    assert!(!tq.record(Some(-28.0), GearId::G0, Some("K7POTA"))); // narrow ignored
+    assert!(!tq.record(Some(-28.0), GearId::G0, Some("K7POTA"), Some(30.0))); // narrow ignored
     assert_eq!(tq.status().reports, 0);
-    assert!(!tq.record(Some(-22.0), GearId::G4, Some("K7POTA")));
+    assert!(!tq.record(Some(-22.0), GearId::G4, Some("K7POTA"), Some(24.0)));
     assert_eq!(tq.status().state, "not_confirmed");
-    assert!(tq.record(Some(-27.5), GearId::G4, Some("K7POTA")));
+    assert!(tq.record(Some(-27.5), GearId::G4, Some("K7POTA"), Some(30.0)));
     assert_eq!(tq.status().state, "confirmed");
-    assert!(!tq.record(Some(-29.0), GearId::G4, Some("K7POTA"))); // already confirmed
+    assert!(!tq.record(Some(-29.0), GearId::G4, Some("K7POTA"), Some(32.0))); // already confirmed
 }

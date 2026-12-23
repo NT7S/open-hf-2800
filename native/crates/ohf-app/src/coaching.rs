@@ -924,10 +924,12 @@ mod tests {
             tx_check: TxCheckStatus {
                 state: "not_confirmed".into(),
                 reports: 1,
+                strong_reports: 0,
                 best_evm_db: Some(-19.0),
                 best_peer: Some("W7AW".into()),
                 best_gear: Some("G4".into()),
                 best_utc: None,
+                poor_suspected: false,
                 hint: None,
             },
             rx_cfo_hz: 0.0,

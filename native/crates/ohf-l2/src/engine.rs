@@ -875,6 +875,10 @@ struct EngineState {
 
     link_state: LinkState,
     peer_addr: Option<CallsignAddress>,
+    /// Learned L1 `BurstHeader` callsign for the active peer when it differs from `peer_addr`
+    /// (e.g. an unpatched gateway using a `MYCALL` alias such as `HB9AK-1` on L2 with primary
+    /// callsign `HB9AK-13` in L1 headers).
+    peer_l1_callsign: Option<String>,
     session_id: u16,
     last_disconnect_reason: String,
     connect_originator: String,
@@ -1016,6 +1020,18 @@ impl EngineState {
         self.active_called_addr
             .clone()
             .unwrap_or_else(|| self.local_addr.clone())
+    }
+
+    /// True if `hdr_call` (from an L1 `BurstHeader`) belongs to our active peer — matching either
+    /// the peer's L2 session address or a learned L1 callsign (e.g. a peer using a `MYCALL` alias).
+    fn is_peer_l1_call(&self, hdr_call: &str) -> bool {
+        self.peer_addr
+            .as_ref()
+            .is_some_and(|p| p.format_call().eq_ignore_ascii_case(hdr_call))
+            || self
+                .peer_l1_callsign
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(hdr_call))
     }
 
     fn expire_setting(&self) -> Option<f64> {
@@ -1176,8 +1192,16 @@ impl EngineState {
         self.peer_abort_seqs.push((stream_id, seq));
     }
 
-    fn reset_session_state_locked(&mut self, keep_queued: bool) -> Option<String> {
-        let old_peer = self.peer_addr.as_ref().map(CallsignAddress::format_call);
+    fn reset_session_state_locked(&mut self, keep_queued: bool) -> Vec<String> {
+        let mut old_peers = Vec::new();
+        if let Some(p) = self.peer_addr.as_ref().map(CallsignAddress::format_call) {
+            old_peers.push(p);
+        }
+        if let Some(l1) = self.peer_l1_callsign.take() {
+            if !old_peers.iter().any(|p| p.eq_ignore_ascii_case(&l1)) {
+                old_peers.push(l1);
+            }
+        }
         self.in_flight = None;
         self.retry_subframes.clear();
         self.recent_rechunked_seqs.clear();
@@ -1191,6 +1215,12 @@ impl EngineState {
         self.peer_narrow_v2 = false;
         self.last_conn_ack_gear = None;
         self.acm.set_extended_narrow(false);
+        let init_g = if self.narrow_only && !self.init_initial_gear.is_narrow() {
+            GearId::N1
+        } else {
+            self.init_initial_gear
+        };
+        self.acm.reset_to(init_g);
         self.peer_supports_zstd = false;
         self.conn_ack_received = false;
         self.last_connect_seq = None;
@@ -1225,7 +1255,7 @@ impl EngineState {
                 st.tx_closed = false;
             }
         }
-        old_peer
+        old_peers
     }
 
     fn restore_base_narrow_mode_locked(&mut self) {
@@ -1278,7 +1308,7 @@ impl EngineState {
         }
     }
 
-    fn finish_disconnect_to_idle_locked(&mut self) -> Option<String> {
+    fn finish_disconnect_to_idle_locked(&mut self) -> Vec<String> {
         let old_p = self.reset_session_state_locked(false);
         self.purge_session_control_tx_locked();
         self.link_state = LinkState::Idle;
@@ -1347,7 +1377,7 @@ impl EngineState {
         now: MonoTime,
         cw_delay_sec: f64,
         dial_hz: Option<f64>,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         self.purge_session_control_tx_locked();
         if self.queue_eot_id_locked(now, cw_delay_sec, dial_hz) {
             let old_p = self.reset_session_state_locked(false);
@@ -2722,6 +2752,7 @@ impl OpenHFLinkEngine {
 
             link_state: LinkState::Idle,
             peer_addr: None,
+            peer_l1_callsign: None,
             session_id: 0,
             last_disconnect_reason: String::new(),
             connect_originator: String::new(),
@@ -3226,9 +3257,7 @@ impl OpenHFLinkEngine {
             st.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
             old_p
         };
-        if let Some(old_cs) = old_peer {
-            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.core.clear_phy_peers(&old_peer);
         self.core.emit_state();
         Ok(())
     }
@@ -3278,17 +3307,15 @@ impl OpenHFLinkEngine {
                     item.ends_disconnect = true;
                 }
                 st.in_flight = None;
-                (false, None)
+                (false, Vec::new())
             } else if st.link_state != LinkState::Idle {
                 let op = st.finish_disconnect_to_idle_locked();
                 (true, op)
             } else {
-                (false, None)
+                (false, Vec::new())
             }
         };
-        if let Some(old_cs) = old_peer {
-            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.core.clear_phy_peers(&old_peer);
         if emit_s {
             self.core.emit_state();
         }
@@ -3314,9 +3341,7 @@ impl OpenHFLinkEngine {
             st.tx_event_seq += 1;
             old_p
         };
-        if let Some(old_cs) = old_peer {
-            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.core.clear_phy_peers(&old_peer);
         self.core
             .trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE");
         self.core.emit_state();
@@ -3327,7 +3352,7 @@ impl OpenHFLinkEngine {
             let mut st = self.core.state.lock().unwrap();
             st.cw_id_enabled = enabled;
             let mut emit = false;
-            let mut old_p = None;
+            let mut old_p = Vec::new();
             if !st.cw_id_enabled {
                 if let Some(cw) = &st.pending_cw_id {
                     if cw.reason != "manual" {
@@ -3342,9 +3367,7 @@ impl OpenHFLinkEngine {
             }
             (st.cw_id_enabled, emit, old_p)
         };
-        if let Some(old_cs) = old_peer {
-            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.core.clear_phy_peers(&old_peer);
         if emit_s {
             self.core.emit_state();
         }
@@ -6036,6 +6059,16 @@ impl EngineCore {
         }
     }
 
+    fn clear_phy_peers(&self, peers: &[String]) {
+        if peers.is_empty() {
+            return;
+        }
+        let mut phy = self.phy.lock().unwrap();
+        for cs in peers {
+            phy.clear_peer_entries(cs);
+        }
+    }
+
     fn drop_pending_item(&self, item: DroppedItem, state: &str, reason: &str, now: MonoTime) {
         let (kind, seq, gear, size, held, emit_state, old_peer) = match item {
             DroppedItem::Datagram(d) => {
@@ -6050,7 +6083,7 @@ impl EngineCore {
                     d.frame.payload.len(),
                     held,
                     false,
-                    None,
+                    Vec::new(),
                 )
             }
             DroppedItem::Beacon(b) => {
@@ -6065,7 +6098,7 @@ impl EngineCore {
                     0,
                     held,
                     false,
-                    None,
+                    Vec::new(),
                 )
             }
             DroppedItem::Control(c) => {
@@ -6074,7 +6107,7 @@ impl EngineCore {
                     .map(|t| now.saturating_duration_since(t).as_secs_f64())
                     .unwrap_or(0.0);
                 let mut emit_s = false;
-                let mut old_p = None;
+                let mut old_p = Vec::new();
                 {
                     let mut st = self.state.lock().unwrap();
                     if (c.frame.ftype == FrameType::Disconnect || c.ends_disconnect)
@@ -6098,9 +6131,7 @@ impl EngineCore {
                 )
             }
         };
-        if let Some(old_cs) = old_peer {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&old_peer);
         if emit_state {
             self.emit_state();
         }
@@ -6139,7 +6170,7 @@ impl EngineCore {
         let mut drops: Vec<(DroppedItem, &'static str, String)> = Vec::new();
         let mut wait_logs: Vec<(TxHistoryItem, Option<f64>)> = Vec::new();
         let mut cw_disc_emit_state = false;
-        let mut cw_disc_old_peer: Option<String> = None;
+        let mut cw_disc_old_peer: Vec<String> = Vec::new();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -6318,9 +6349,7 @@ impl EngineCore {
             }
         }
 
-        if let Some(old_cs) = cw_disc_old_peer {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&cw_disc_old_peer);
         if cw_disc_emit_state {
             self.emit_state();
         }
@@ -6457,7 +6486,7 @@ impl EngineCore {
                     }
                     _ => false,
                 };
-            let dst = if matches!(
+            let session_frame = matches!(
                 lbl.as_str(),
                 "DATA"
                     | "DATA_BURST"
@@ -6468,12 +6497,18 @@ impl EngineCore {
                     | "STREAM_RESUME"
                     | "QSY_REQ"
                     | "QSY_ACK"
-            ) {
+            );
+            let dst = if session_frame {
                 st.peer_addr.as_ref().map(|p| p.format_call())
             } else {
                 None
             };
-            (rep, st.local_addr.format_call(), st.narrow_only, dst)
+            let tx_call = if session_frame {
+                st.session_local_addr().format_call()
+            } else {
+                st.local_addr.format_call()
+            };
+            (rep, tx_call, st.narrow_only, dst)
         };
         let eff_stream_id = stream_id.or_else(|| {
             if wire_bytes.len() >= 4 && matches!(lbl.as_str(), "DATA" | "DATA_BURST" | "DGRAM") {
@@ -6772,10 +6807,16 @@ impl EngineCore {
         !was_aborted
     }
 
-    fn record_tx_quality(&self, peer_evm: Option<f64>, gear: GearId, peer: &str) {
+    fn record_tx_quality(
+        &self,
+        peer_evm: Option<f64>,
+        peer_snr: Option<f64>,
+        gear: GearId,
+        peer: &str,
+    ) {
         let valid_wide_evm = gear.is_wide()
             && peer_evm.is_some_and(|e| e.is_finite() && -64.0 < e && e < 0.0);
-        let newly_confirmed = self.tx_quality.record(peer_evm, gear, Some(peer));
+        let newly_confirmed = self.tx_quality.record(peer_evm, gear, Some(peer), peer_snr);
         if !valid_wide_evm && !newly_confirmed {
             return;
         }
@@ -6789,8 +6830,12 @@ impl EngineCore {
                 m.insert("peer".to_owned(), json!(peer));
                 m.insert("gear".to_owned(), json!(gear.as_str()));
                 m.insert("evm_db".to_owned(), json!((evm * 10.0).round() / 10.0));
+                if let Some(snr) = peer_snr.filter(|s| s.is_finite()) {
+                    m.insert("snr_db".to_owned(), json!((snr * 10.0).round() / 10.0));
+                }
                 m.insert("best_evm_db".to_owned(), json!(best_evm_f64));
                 m.insert("reports".to_owned(), json!(st.reports));
+                m.insert("strong_reports".to_owned(), json!(st.strong_reports));
                 m.insert("state".to_owned(), json!(st.state));
                 m.insert("cat_rig_model".to_owned(), json!(cat.cat_rig_model));
                 m.insert("cat_rig_name".to_owned(), json!(cat.cat_rig_name));
@@ -7533,12 +7578,10 @@ impl EngineCore {
                             (true, op)
                         }
                     } else {
-                        (false, None)
+                        (false, Vec::new())
                     }
                 };
-                if let Some(old_cs) = old_p {
-                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-                }
+                self.clear_phy_peers(&old_p);
                 if emit_s {
                     self.emit_state();
                 }
@@ -7547,7 +7590,7 @@ impl EngineCore {
         }
 
         // 3a. Drain queued audio CW ID
-        let (cw_job, cw_expired_emit, cw_expired_old_p): (Option<PendingCwId>, bool, Option<String>) = {
+        let (cw_job, cw_expired_emit, cw_expired_old_p): (Option<PendingCwId>, bool, Vec<String>) = {
             let now_cw = self.clock.now();
             let burst_cw = self.session_burst_active();
             let mut st = self.state.lock().unwrap();
@@ -7558,21 +7601,19 @@ impl EngineCore {
                     if is_disc_cw && st.link_state == LinkState::Disconnecting {
                         (None, true, st.finish_disconnect_to_idle_locked())
                     } else {
-                        (None, false, None)
+                        (None, false, Vec::new())
                     }
                 } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !burst_cw) {
                     st.pending_cw_id = None;
-                    (Some(cw), false, None)
+                    (Some(cw), false, Vec::new())
                 } else {
-                    (None, false, None)
+                    (None, false, Vec::new())
                 }
             } else {
-                (None, false, None)
+                (None, false, Vec::new())
             }
         };
-        if let Some(old_cs) = cw_expired_old_p {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&cw_expired_old_p);
         if cw_expired_emit {
             self.emit_state();
         }
@@ -7588,12 +7629,10 @@ impl EngineCore {
                     if st.link_state == LinkState::Disconnecting {
                         (true, st.finish_disconnect_to_idle_locked())
                     } else {
-                        (false, None)
+                        (false, Vec::new())
                     }
                 };
-                if let Some(old_cs) = old_p {
-                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-                }
+                self.clear_phy_peers(&old_p);
                 if emit_s {
                     self.emit_state();
                 }
@@ -7606,7 +7645,7 @@ impl EngineCore {
             let now = self.clock.now();
             let held_now = self.is_tx_held();
             let conn_held_now = self.connected_data_held();
-            let mut watchdog_fired: Option<(String, f64, Option<String>, bool)> = None;
+            let mut watchdog_fired: Option<(String, f64, Vec<String>, bool)> = None;
             {
                 let mut st = self.state.lock().unwrap();
                 let wants_tx = matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
@@ -7643,9 +7682,7 @@ impl EngineCore {
                 }
             }
             if let Some((peer_s, elapsed, old_p, eot_skipped)) = watchdog_fired {
-                if let Some(old_cs) = old_p {
-                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-                }
+                self.clear_phy_peers(&old_p);
                 self.trace(&format!(
                     "[WATCHDOG] Peer {peer_s} unreachable while channel busy for {elapsed:.1}s — auto-disconnecting to IDLE"
                 ));
@@ -8187,7 +8224,7 @@ impl EngineCore {
             label: &'static str,
             carrier_hz: f64,
         }
-        let mut watchdog_drop: Option<(String, u32, GearId, Option<String>)> = None;
+        let mut watchdog_drop: Option<(String, u32, GearId, Vec<String>)> = None;
         let dial_eot = self.backend.cached_dial_freq_hz();
         let to_tx: Option<ScheduledTx> = {
             let now = self.clock.now();
@@ -8359,9 +8396,7 @@ impl EngineCore {
         };
 
         if let Some((peer_s, cycles, last_g, old_p)) = watchdog_drop {
-            if let Some(old_cs) = old_p {
-                self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-            }
+            self.clear_phy_peers(&old_p);
             self.trace(&format!(
                 "[WATCHDOG] Peer {peer_s} unresponsive after {cycles} cycles (tried {}) — auto-disconnecting to IDLE",
                 last_g.as_str()
@@ -8392,7 +8427,7 @@ impl EngineCore {
             );
             let mut reg_abort_trace: Option<String> = None;
             let mut emit_s = false;
-            let mut old_p = None;
+            let mut old_p: Vec<String> = Vec::new();
             {
                 let mut st = self.state.lock().unwrap();
                 let stopping = self.stopping.load(Ordering::SeqCst);
@@ -8441,9 +8476,7 @@ impl EngineCore {
                     }
                 }
             }
-            if let Some(old_cs) = old_p {
-                self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-            }
+            self.clear_phy_peers(&old_p);
             if let Some(m) = reg_abort_trace {
                 self.trace(&m);
             }
@@ -8875,10 +8908,7 @@ impl EngineCore {
             {
                 let now_nav = self.clock.now();
                 let mut st = self.state.lock().unwrap();
-                let from_our_peer = st
-                    .peer_addr
-                    .as_ref()
-                    .is_some_and(|p| p.format_call().eq_ignore_ascii_case(&hdr.callsign));
+                let from_our_peer = st.is_peer_l1_call(&hdr.callsign);
                 if let Some((dur, src_lbl)) =
                     nav_reservation_for_overheard(None, &hdr, false, false, from_our_peer)
                 {
@@ -8940,7 +8970,7 @@ impl EngineCore {
             }
             let (peer_opt, reply_slot, sess_id) = {
                 let st = self.state.lock().unwrap();
-                let p = if st.link_state == LinkState::Connected {
+                let p = if st.link_state == LinkState::Connected && st.is_peer_l1_call(&hdr.callsign) {
                     st.peer_addr.clone()
                 } else {
                     None
@@ -8948,22 +8978,20 @@ impl EngineCore {
                 (p, st.session_carrier_hz, st.session_id)
             };
             if let Some(peer) = peer_opt {
-                if hdr.callsign.eq_ignore_ascii_case(&peer.format_call()) {
-                    self.send_sack(
-                        peer,
-                        hdr.seq_num,
-                        false,
-                        rx.next_rv_needed,
-                        &rx,
-                        None,
-                        reply_slot,
-                        sess_id,
-                        Some(0),
-                        0,
-                        false,
-                        true,
-                    );
-                }
+                self.send_sack(
+                    peer,
+                    hdr.seq_num,
+                    false,
+                    rx.next_rv_needed,
+                    &rx,
+                    None,
+                    reply_slot,
+                    sess_id,
+                    Some(0),
+                    0,
+                    false,
+                    true,
+                );
             }
             return;
         }
@@ -9074,6 +9102,14 @@ impl EngineCore {
                 .peer_addr
                 .as_ref()
                 .is_some_and(|p| p.format_call().eq_ignore_ascii_case(&frame.src.format_call()));
+            if from_our_peer
+                && to_us
+                && matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
+                && !hdr.callsign.is_empty()
+                && !hdr.callsign.eq_ignore_ascii_case(&frame.src.format_call())
+            {
+                st.peer_l1_callsign = Some(hdr.callsign.clone());
+            }
             if let Some((dur, src_lbl)) = nav_reservation_for_overheard(
                 Some(frame.ftype),
                 &hdr,
@@ -10811,7 +10847,7 @@ impl EngineCore {
         let mut traces: Vec<String> = Vec::new();
         let mut notify_peer = false;
         let mut emit_s = false;
-        let mut old_peer: Option<String> = None;
+        let mut old_peer: Vec<String> = Vec::new();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -10987,6 +11023,13 @@ impl EngineCore {
                     st.last_interrogation_mono = Some(now_i);
                     st.last_peer_rx_mono = Some(now_i);
                     st.peer_addr = Some(frame.src.clone());
+                    st.peer_l1_callsign = if !hdr.callsign.is_empty()
+                        && !hdr.callsign.eq_ignore_ascii_case(&frame.src.format_call())
+                    {
+                        Some(hdr.callsign.clone())
+                    } else {
+                        None
+                    };
                     st.active_called_addr = Some(frame.dst.clone());
                     st.connect_originator = "remote".to_owned();
                     st.session_carrier_hz = rx_slot_hz;
@@ -11084,9 +11127,7 @@ impl EngineCore {
             }
         }
 
-        if let Some(old_cs) = old_peer {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&old_peer);
         if notify_peer {
             self.backend.notify_peer_frame_decoded();
         }
@@ -11101,7 +11142,7 @@ impl EngineCore {
     fn handle_conn_busy(&self, frame: &L2Frame) {
         let mut trace_msg = None;
         let mut log_info = None;
-        let mut old_peer = None;
+        let mut old_peer: Vec<String> = Vec::new();
         let mut emit_s = false;
         {
             let mut st = self.state.lock().unwrap();
@@ -11146,9 +11187,7 @@ impl EngineCore {
                 emit_s = true;
             }
         }
-        if let Some(old_cs) = old_peer {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&old_peer);
         if let Some(m) = trace_msg {
             self.trace(&m);
         }
@@ -11265,7 +11304,7 @@ impl EngineCore {
     fn handle_disconnect(&self, frame: &L2Frame) {
         let dial_hz = self.backend.cached_dial_freq_hz();
         let mut ignored_trace = None;
-        let mut old_peer = None;
+        let mut old_peer: Vec<String> = Vec::new();
         let mut emit_s = false;
         {
             let mut st = self.state.lock().unwrap();
@@ -11287,9 +11326,7 @@ impl EngineCore {
                 emit_s = true;
             }
         }
-        if let Some(old_cs) = old_peer {
-            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
-        }
+        self.clear_phy_peers(&old_peer);
         if let Some(m) = ignored_trace {
             self.trace(&m);
         }
@@ -11870,7 +11907,7 @@ impl EngineCore {
                 st.last_peer_rx_evm_db = peer_evm;
                 st.last_peer_tx_gear = Some(g);
             }
-            self.record_tx_quality(peer_evm, g, &frame.src.format_call());
+            self.record_tx_quality(peer_evm, peer_snr, g, &frame.src.format_call());
         }
         if let Some(evt) = dgram_ack_evt {
             let cb = self.callbacks.lock().unwrap().on_dgram_ack.clone();
@@ -13390,7 +13427,7 @@ mod tests {
 
         // Resetting session state must return the full SSID callsign ("NT7S-1") so PHY HARQ entries clear.
         let old_peer = eng.core.state.lock().unwrap().reset_session_state_locked(false);
-        assert_eq!(old_peer.as_deref(), Some("NT7S-1"));
+        assert_eq!(old_peer, vec!["NT7S-1"]);
     }
 
     #[test]
@@ -16369,6 +16406,235 @@ mod tests {
                 st.acm.update_from_feedback(Some(22.5), Some(-24.0), Some(GearId::N5), true, 0),
                 GearId::N4
             );
+        }
+    }
+
+    #[test]
+    fn mycall_l1_header_uses_session_alias_and_learns_peer_l1_callsign_for_harq_nack() {
+        // 1. Sender fix: a gateway (HB9AK-13) answering on MYCALL alias HB9AK-1 stamps HB9AK-1
+        //    into the L1 BurstHeader of session frames (DATA/CONN_ACK/SACK) while keeping primary
+        //    HB9AK-13 for station ID frames.
+        let sent_iq: Arc<Mutex<Vec<Vec<num_complex::Complex64>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        struct CaptureRig {
+            sent: Arc<Mutex<Vec<Vec<num_complex::Complex64>>>>,
+        }
+        impl L2RigBackend for CaptureRig {
+            fn transmit(&self, baseband_iq: &[num_complex::Complex64], _usb_audio: &[f64]) {
+                self.sent.lock().unwrap().push(baseband_iq.to_vec());
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+        }
+
+        let gw_rig = Arc::new(CaptureRig {
+            sent: sent_iq.clone(),
+        });
+        let mut gw_cfg = EngineConfig::new("HB9AK-13");
+        gw_cfg.initial_gear = GearId::G2;
+        let gw = OpenHFLinkEngine::new(gw_cfg, gw_rig, None, None).unwrap();
+        {
+            let mut st = gw.core.state.lock().unwrap();
+            st.local_aliases = vec![CallsignAddress::parse("HB9AK-1").unwrap()];
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("HB9BRJ").unwrap());
+            st.active_called_addr = Some(CallsignAddress::parse("HB9AK-1").unwrap());
+            st.session_id = 0x7788;
+        }
+        let mut data_f = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("HB9AK-1").unwrap(),
+            CallsignAddress::parse("HB9BRJ").unwrap(),
+        );
+        data_f.seq = 1234;
+        data_f.session_id = 0x7788;
+        data_f.payload = b"hello winlink".to_vec();
+        let data_wire = pack_l2_frame(&data_f).unwrap();
+        assert!(gw.core.transmit_wire::<fn() -> bool>(
+            &data_wire,
+            GearId::G2,
+            1234,
+            0,
+            false,
+            "DATA",
+            USB_CARRIER_HZ as f64,
+            None,
+            false,
+            None,
+        ));
+        let mut id_f = L2Frame::new(
+            FrameType::IdFrame,
+            CallsignAddress::parse("HB9AK-13").unwrap(),
+            CallsignAddress::parse("CQ").unwrap(),
+        );
+        id_f.seq = 1235;
+        let id_wire = pack_l2_frame(&id_f).unwrap();
+        assert!(gw.core.transmit_wire::<fn() -> bool>(
+            &id_wire,
+            GearId::G1,
+            1235,
+            0,
+            true,
+            "ID_FRAME",
+            USB_CARRIER_HZ as f64,
+            None,
+            false,
+            None,
+        ));
+        let captures = sent_iq.lock().unwrap().clone();
+        assert_eq!(captures.len(), 2);
+        let mut dec = HarqPhyModem::new(16);
+        let rx_data = dec.decode_harq_baseband(
+            &captures[0],
+            ohf_phy::DecodeMode::Wide,
+            USB_CARRIER_HZ as f64,
+            None,
+            3,
+            250.0,
+        );
+        assert!(rx_data.header_ok && rx_data.payload_ok);
+        assert_eq!(
+            rx_data.header.as_ref().unwrap().callsign,
+            "HB9AK-1",
+            "session DATA burst must stamp MYCALL alias into L1 BurstHeader"
+        );
+        let rx_id = dec.decode_harq_baseband(
+            &captures[1],
+            ohf_phy::DecodeMode::Wide,
+            USB_CARRIER_HZ as f64,
+            None,
+            3,
+            250.0,
+        );
+        assert!(rx_id.header_ok && rx_id.payload_ok);
+        assert_eq!(
+            rx_id.header.as_ref().unwrap().callsign,
+            "HB9AK-13",
+            "ID_FRAME must retain primary station callsign in L1 BurstHeader"
+        );
+
+        // 2. Receiver compatibility fix: HB9BRJ connects to an UNPATCHED peer whose L1 header
+        //    carries HB9AK-13 while L2 src is HB9AK-1 (issue #124). HB9BRJ learns peer_l1_callsign,
+        //    sends HARQ NACK on HDR_ONLY CRC failure, avoids third-party NAV, and clears both keys
+        //    on session reset.
+        let (cli, _cli_rig) = make_engine("HB9BRJ", false);
+        cli.connect("HB9AK-1", None, None).unwrap();
+        let conn_seq = cli.core.state.lock().unwrap().in_flight.as_ref().unwrap().seq;
+        let sess_id = cli.core.state.lock().unwrap().session_id;
+
+        // Unpatched gateway sends CONN_ACK with L2 src=HB9AK-1, L1 hdr=HB9AK-13.
+        let mut ack = L2Frame::new(
+            FrameType::ConnAck,
+            CallsignAddress::parse("HB9AK-1").unwrap(),
+            CallsignAddress::parse("HB9BRJ").unwrap(),
+        );
+        ack.seq = 200;
+        ack.session_id = sess_id;
+        ack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((conn_seq as i64).into())),
+            cbor_kv("snr", CborValue::Integer(10.into())),
+            cbor_kv("evm", CborValue::Integer((-10).into())),
+            cbor_kv("rec_gear", CborValue::Text("G2".to_owned())),
+        ];
+        let ack_wire = pack_l2_frame(&ack).unwrap();
+        let phy_tx = HarqPhyModem::new(16);
+        let tx_ack = phy_tx
+            .encode_harq_burst(&ack_wire, GearId::G1, "HB9AK-13", 200, 0, USB_CARRIER_HZ as f64, -3.0)
+            .unwrap();
+        cli.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_ack.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let st = cli.core.state.lock().unwrap();
+            assert_eq!(st.link_state, LinkState::Connected);
+            assert_eq!(
+                st.peer_l1_callsign.as_deref(),
+                Some("HB9AK-13"),
+                "client must learn unpatched peer's L1 callsign from valid CONN_ACK"
+            );
+        }
+
+        // Now inject a DATA burst with L1 hdr=HB9AK-13 whose payload is corrupted (HDR_ONLY).
+        let tx_data = phy_tx
+            .encode_harq_burst(&data_wire, GearId::G2, "HB9AK-13", 53746, 0, USB_CARRIER_HZ as f64, -3.0)
+            .unwrap();
+        let mut corrupt_iq = tx_data.baseband_iq;
+        let cut = (corrupt_iq.len() * 6) / 10;
+        for s in &mut corrupt_iq[cut..] {
+            *s = num_complex::Complex64::new(0.0, 0.0);
+        }
+        cli.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            corrupt_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let st = cli.core.state.lock().unwrap();
+            let sack = st
+                .pending_control_tx
+                .iter()
+                .find(|c| c.frame.ftype == FrameType::Sack)
+                .expect("HDR_ONLY burst from learned peer_l1_callsign must queue HARQ NACK");
+            assert_eq!(sack.frame.dst.format_call(), "HB9AK-1");
+            assert_eq!(sack.frame.meta_get("ack_seq").and_then(cbor_as_i64), Some(53746));
+            assert_eq!(sack.frame.meta_get("ok").and_then(cbor_as_bool), Some(false));
+            assert_eq!(sack.frame.meta_get("next_rv").and_then(cbor_as_i64), Some(1));
+            assert_eq!(
+                st.mac.nav_remaining_sec(cli.core.clock.now()),
+                0.0,
+                "HDR_ONLY from our own peer_l1_callsign must NOT set third-party NAV"
+            );
+        }
+
+        // Resetting session returns BOTH L2 peer_addr and learned L1 callsign and clears peer_l1_callsign.
+        let cleared = cli.core.state.lock().unwrap().reset_session_state_locked(false);
+        assert_eq!(cleared, vec!["HB9AK-1".to_owned(), "HB9AK-13".to_owned()]);
+        assert_eq!(cli.core.state.lock().unwrap().peer_l1_callsign, None);
+    }
+
+    #[test]
+    fn session_reset_clears_stale_acm_gear_and_ewma() {
+        // Reproduces issue #124: Session 1 ended at G0 with stale EWMA = 2.67 dB; Session 2
+        // started stuck at G0 and crawled in N1 instead of stepping cleanly to wide G1.
+        let (eng, _rig) = make_engine("HB9BRJ", false);
+
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let init_g = st.init_initial_gear;
+            st.acm.reset_to(GearId::G0);
+            st.acm.snr_ewma_db = Some(2.67);
+            st.acm.evm_ewma_db = Some(-0.5);
+            st.acm.consecutive_failures = 2;
+            st.acm.consecutive_rv0_acks = 1;
+            let _ = st.finish_disconnect_to_idle_locked();
+            assert_eq!(st.acm.current_gear().gear_id, init_g);
+            assert_eq!(st.acm.snr_ewma_db, None);
+            assert_eq!(st.acm.evm_ewma_db, None);
+            assert_eq!(st.acm.consecutive_failures, 0);
+            assert_eq!(st.acm.consecutive_rv0_acks, 0);
+
+            // Session 2 CONN_ACK at +5 dB SNR recommending G1 now steps initial -> G1 (wide), not G0 -> N1.
+            let next = st.acm.update_from_feedback(Some(5.0), Some(-1.0), Some(GearId::G1), true, 0);
+            assert_eq!(next, GearId::G1);
+        }
+
+        // In narrow-only mode with a wide configured initial_gear, reset restores N1.
+        let hub = SimChannelHub::new();
+        let nrig = hub.attach("HB9BRJ-2");
+        let mut ncfg = EngineConfig::new("HB9BRJ-2");
+        ncfg.narrow_only = true;
+        ncfg.initial_gear = GearId::G2;
+        let neng = OpenHFLinkEngine::new(ncfg, nrig, None, None).unwrap();
+        {
+            let mut st = neng.core.state.lock().unwrap();
+            st.acm.reset_to(GearId::G0);
+            st.acm.snr_ewma_db = Some(-3.0);
+            let _ = st.reset_session_state_locked(false);
+            assert_eq!(st.acm.current_gear().gear_id, GearId::N1);
+            assert_eq!(st.acm.snr_ewma_db, None);
         }
     }
 }

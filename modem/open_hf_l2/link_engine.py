@@ -476,6 +476,9 @@ class OpenHFLinkEngine:
         self._deferred_traces: list[str] = []
         self.state: str = "IDLE"  # IDLE, CONNECTING, CONNECTED, DISCONNECTING
         self.peer_addr: CallsignAddress | None = None
+        # Learned L1 BurstHeader callsign for the active peer when it differs from `peer_addr`
+        # (e.g. an unpatched MYCALL alias peer such as HB9AK-1 on L2 with HB9AK-13 in L1 headers).
+        self._peer_l1_callsign: str | None = None
         self.session_id: int = 0  # 16-bit per-session nonce (1..65535 when active; #3)
         self.last_disconnect_reason: str = ""  # e.g. 'busy', 'timeout', 'peer_disconnect'
         self.connect_originator: str = ""  # 'local' or 'remote'
@@ -629,6 +632,14 @@ class OpenHFLinkEngine:
         """Local address active for the current session (preserves dialed MYCALL alias SSID)."""
         return self.active_called_addr or self.local_addr
 
+    def _is_peer_l1_call(self, hdr_call: str) -> bool:
+        """True if an L1 header callsign belongs to our active peer (L2 peer_addr or learned L1 callsign)."""
+        if self.peer_addr is not None and hdr_call.upper() == self.peer_addr.format().upper():
+            return True
+        if self._peer_l1_callsign is not None and hdr_call.upper() == self._peer_l1_callsign.upper():
+            return True
+        return False
+
     def start(self) -> None:
         if self._running:
             return
@@ -681,6 +692,8 @@ class OpenHFLinkEngine:
         `keep_queued` also keeps bytes the application queued before calling `connect()`.
         """
         old_peer = self.peer_addr
+        old_peer_l1 = self._peer_l1_callsign
+        self._peer_l1_callsign = None
         self._in_flight = None
         self._retry_subframes.clear()
         self._recent_rechunked_seqs.clear()
@@ -695,6 +708,8 @@ class OpenHFLinkEngine:
         self.peer_narrow_v2 = False
         self._last_conn_ack_gear = None
         self.acm.set_extended_narrow(False)
+        init_g = "N1" if (self.narrow_only and not is_narrow_gear(self._init_initial_gear)) else self._init_initial_gear
+        self.acm.reset_to(init_g)
         self._conn_ack_received = False
         self._last_connect_seq = None
         self._last_sent_sack = None
@@ -706,6 +721,8 @@ class OpenHFLinkEngine:
         self._peer_abort_seqs.clear()
         if old_peer is not None:
             self.phy.clear_peer_entries(old_peer.format())
+        if old_peer_l1 is not None and (old_peer is None or old_peer_l1.upper() != old_peer.format().upper()):
+            self.phy.clear_peer_entries(old_peer_l1)
         for st in self._streams.values():
             st.tx_offset = 0
             st.tx_acked_offset = 0
@@ -2417,15 +2434,21 @@ class OpenHFLinkEngine:
                 is_periodic_id=is_periodic_id,
             )
 
-    def _record_tx_quality(self, peer_evm: float | None, gear_id: str, peer: str) -> None:
-        """Feed a peer's EVM report on our burst to the transmitter check; log reports and first confirmation."""
+    def _record_tx_quality(
+        self,
+        peer_evm: float | None,
+        gear_id: str,
+        peer: str,
+        peer_snr: float | None = None,
+    ) -> None:
+        """Feed a peer's EVM/SNR report on our burst to the transmitter check; log reports and first confirmation."""
         valid_wide = (
             gear_id in WIDE_GEARS
             and peer_evm is not None
             and math.isfinite(float(peer_evm))
             and (-64.0 < float(peer_evm) < 0.0)
         )
-        newly_confirmed = self.tx_quality.record(peer_evm, gear_id, peer)
+        newly_confirmed = self.tx_quality.record(peer_evm, gear_id, peer, snr_db=peer_snr)
         if not valid_wide and not newly_confirmed:
             return
         st = self.tx_quality.status()
@@ -2434,13 +2457,20 @@ class OpenHFLinkEngine:
         dial_hz = self.backend.get_dial_freq_hz()
         dial_rounded = round(float(dial_hz)) if dial_hz is not None else None
         if self.logger is not None and valid_wide and peer_evm is not None:
+            extra_snr = (
+                {"snr_db": round(float(peer_snr), 1)}
+                if peer_snr is not None and math.isfinite(float(peer_snr))
+                else {}
+            )
             self.logger.log_event(
                 "tx_check_report",
                 peer=peer,
                 gear=gear_id,
                 evm_db=round(float(peer_evm), 1),
+                **extra_snr,
                 best_evm_db=st["best_evm_db"],
                 reports=st["reports"],
+                strong_reports=st["strong_reports"],
                 state=st["state"],
                 cat_rig_model=cat.get("cat_rig_model"),
                 cat_rig_name=cat.get("cat_rig_name"),
@@ -2751,6 +2781,19 @@ class OpenHFLinkEngine:
         if not dec.allowed:
             return False
 
+        session_frame = lbl in (
+            "DATA",
+            "DATA_BURST",
+            "SACK",
+            "CONNECT",
+            "CONN_ACK",
+            "DISCONNECT",
+            "STREAM_RESUME",
+            "QSY_REQ",
+            "QSY_ACK",
+        )
+        with self._lock:
+            tx_callsign = self._session_local_addr().format() if session_frame else self.local_addr.format()
         if short_sack is not None:
             tx_res = self.phy.encode_narrow_short_sack(
                 short_sack,
@@ -2760,7 +2803,7 @@ class OpenHFLinkEngine:
             tx_res = self.phy.encode_harq_burst(
                 payload=wire_bytes,
                 gear_id=gear_id,
-                callsign=self.local_addr.format(),
+                callsign=tx_callsign,
                 seq_num=seq_num,
                 rv=rv,
                 carrier_hz=carrier_hz,
@@ -4594,7 +4637,7 @@ class OpenHFLinkEngine:
                     self.last_peer_rx_snr_db = peer_snr
                     self.last_peer_rx_evm_db = peer_evm
                     self.last_peer_tx_gear = str(tx_check_gear)
-            self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format())
+            self._record_tx_quality(peer_evm, tx_check_gear, frame.src.format(), peer_snr=peer_snr)
         if dgram_ack_evt is not None and self.on_dgram_ack is not None:
             self.on_dgram_ack(dgram_ack_evt)
         if self.on_status_update is not None:
@@ -4962,10 +5005,10 @@ class OpenHFLinkEngine:
                 )
             # Only NACK frames from our actively connected peer (never random CQ/beacons or idle leftovers)
             with self._lock:
-                peer = self.peer_addr if self.state == "CONNECTED" else None
+                peer = self.peer_addr if (self.state == "CONNECTED" and self._is_peer_l1_call(rx.header.callsign)) else None
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
-            if peer is not None and rx.header.callsign.upper() == peer.format().upper():
+            if peer is not None:
                 self._send_sack(
                     peer,
                     ack_seq=rx.header.seq_num,
@@ -5050,6 +5093,16 @@ class OpenHFLinkEngine:
 
         # Filter addressing: accept frames addressed to us (primary or MYCALL alias), broadcast/anycast, or promiscuous DGRAM monitor!
         addressed_to_us = self._is_addressed_to_us(frame.dst)
+        if addressed_to_us:
+            with self._lock:
+                if (
+                    self.state in ("CONNECTING", "CONNECTED")
+                    and self.peer_addr is not None
+                    and frame.src == self.peer_addr
+                    and rx.header.callsign
+                    and rx.header.callsign.upper() != frame.src.format().upper()
+                ):
+                    self._peer_l1_callsign = rx.header.callsign
         if frame.ftype == FrameType.DGRAM:
             if not addressed_to_us and not frame.dst.broadcast and not self.monitor_dgrams:
                 return
@@ -5274,6 +5327,11 @@ class OpenHFLinkEngine:
                 self._last_interrogation_mono = time.monotonic()
                 self._last_peer_rx_mono = self._last_interrogation_mono
                 self.peer_addr = frame.src
+                self._peer_l1_callsign = (
+                    rx.header.callsign
+                    if (rx.header.callsign and rx.header.callsign.upper() != frame.src.format().upper())
+                    else None
+                )
                 self.active_called_addr = frame.dst
                 self.connect_originator = "remote"
                 self.session_carrier_hz = rx_slot_hz

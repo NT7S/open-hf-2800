@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
 import threading
 from typing import Any
 
@@ -23,7 +24,13 @@ POOR_EVM_DB = -20.0
 """If no report has ever been better than this, the transmitter may be too distorted (or every link was weak)."""
 
 MIN_REPORTS_FOR_HINT = 10
-"""Reports needed before suggesting the operator check drive level, so a few weak links don't raise a false alarm."""
+"""Strong-path reports needed before suggesting the operator check drive level, so weak links don't raise a false alarm."""
+
+STRONG_SNR_FOR_HINT_DB = 20.0
+"""Minimum peer-reported SNR (dB) before a poor-EVM report counts toward the distortion warning."""
+
+MIN_SNR_EVM_DIVERGENCE_DB = 3.5
+"""Minimum (snr_db + evm_db) divergence (dB) on a strong report before attributing poor EVM to TX distortion."""
 
 # EVM is only comparable across the wide 2400 Bd gears; the narrow gears' figures differ and their 500 Hz limit
 # needs its own calibration.
@@ -45,8 +52,15 @@ class TxQualityMonitor:
         self._lock = threading.Lock()
         self._best: _Best | None = None
         self._reports = 0
+        self._strong_reports = 0
 
-    def record(self, evm_db: float | None, gear_id: str, peer: str | None = None) -> bool:
+    def record(
+        self,
+        evm_db: float | None,
+        gear_id: str,
+        peer: str | None = None,
+        snr_db: float | None = None,
+    ) -> bool:
         """Add one peer report for a burst we sent in `gear_id`. Returns True if this report first confirms the TX."""
         if evm_db is None or gear_id not in WIDE_GEARS:
             return False
@@ -54,9 +68,20 @@ class TxQualityMonitor:
         # SACKs carry EVM in 0.5 dB steps clamped to -64..+63.5 dB; 0 or above means "not measured"
         if not -64.0 < evm < 0.0:
             return False
+        if snr_db is None:
+            counts_as_strong = True
+        else:
+            snr = float(snr_db)
+            counts_as_strong = (
+                math.isfinite(snr)
+                and snr >= STRONG_SNR_FOR_HINT_DB
+                and (snr + evm) >= MIN_SNR_EVM_DIVERGENCE_DB
+            )
         with self._lock:
             was_confirmed = self._best is not None and self._best.evm_db <= CLEAN_EVM_DB
             self._reports += 1
+            if counts_as_strong:
+                self._strong_reports += 1
             if self._best is None or evm < self._best.evm_db:
                 utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 self._best = _Best(evm, peer, gear_id, utc)
@@ -65,24 +90,35 @@ class TxQualityMonitor:
     def status(self) -> dict[str, Any]:
         """State for get_status(): 'confirmed', 'not_confirmed' or 'no_reports', with the best report and a hint."""
         with self._lock:
-            best, n = self._best, self._reports
+            best, n, n_strong = self._best, self._reports, self._strong_reports
         if best is None:
-            return {"state": "no_reports", "reports": 0, "best_evm_db": None, "hint": None}
+            return {
+                "state": "no_reports",
+                "reports": 0,
+                "strong_reports": 0,
+                "best_evm_db": None,
+                "poor_suspected": False,
+                "hint": None,
+            }
+        confirmed = best.evm_db <= CLEAN_EVM_DB
+        poor_suspected = (not confirmed) and (n_strong >= MIN_REPORTS_FOR_HINT) and (best.evm_db > POOR_EVM_DB)
         out: dict[str, Any] = {
-            "state": "confirmed" if best.evm_db <= CLEAN_EVM_DB else "not_confirmed",
+            "state": "confirmed" if confirmed else "not_confirmed",
             "reports": n,
+            "strong_reports": n_strong,
             "best_evm_db": round(best.evm_db, 1),
             "best_peer": best.peer,
             "best_gear": best.gear_id,
             "best_utc": best.utc,
+            "poor_suspected": poor_suspected,
             "hint": None,
         }
-        if out["state"] == "not_confirmed":
-            if n >= MIN_REPORTS_FOR_HINT and best.evm_db > POOR_EVM_DB:
+        if not confirmed:
+            if poor_suspected:
                 out["hint"] = (
-                    f"No peer has measured your signal better than {POOR_EVM_DB:.0f} dB EVM. If the other stations "
-                    "hear you strongly, your transmitter may be distorting: lower the radio's drive (USB MOD level) "
-                    "or check for RF feedback."
+                    f"No peer has measured your signal better than {POOR_EVM_DB:.0f} dB EVM despite strong SNR "
+                    f"(>= {STRONG_SNR_FOR_HINT_DB:.0f} dB). Your transmitter may be distorting: lower the radio's "
+                    "drive (USB MOD level) or check for RF feedback."
                 )
             else:
                 out["hint"] = (

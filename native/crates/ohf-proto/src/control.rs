@@ -430,6 +430,8 @@ pub struct DaemonConfigPatch {
 pub struct TxCheckStatus {
     pub state: String,
     pub reports: u64,
+    #[serde(default)]
+    pub strong_reports: u64,
     pub best_evm_db: Option<f32>,
     #[serde(default)]
     pub best_peer: Option<String>,
@@ -437,6 +439,8 @@ pub struct TxCheckStatus {
     pub best_gear: Option<String>,
     #[serde(default)]
     pub best_utc: Option<String>,
+    #[serde(default)]
+    pub poor_suspected: bool,
     #[serde(default)]
     pub hint: Option<String>,
 }
