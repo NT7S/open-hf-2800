@@ -225,21 +225,8 @@ fn main() {
     };
 
     let init_phy = HarqPhyModem::default();
-    let all_gears = [
-        GearId::G0,
-        GearId::N1,
-        GearId::N2,
-        GearId::N3,
-        GearId::G1,
-        GearId::G2,
-        GearId::G3,
-        GearId::G4,
-        GearId::G5,
-        GearId::G6,
-        GearId::G7,
-    ];
     let bank: Arc<Vec<PreEncodedGear>> = Arc::new(
-        all_gears
+        GearId::ALL
             .iter()
             .enumerate()
             .map(|(i, &g)| preencode_gear(&init_phy, g, (i as u16) + 1))
@@ -287,7 +274,11 @@ fn main() {
 
                     let mut tracker = RxChannelTracker::new();
                     let mut t_cur = rand_uniform(&mut rng, 0.2, 4.0);
-                    let mut cur_probe_idx = if narrow_only { 1usize } else { 3usize }; // N1 or G2
+                    let mut cur_probe_idx = if narrow_only {
+                        ladder.iter().position(|p| p.gear_id == GearId::N1).unwrap_or(1)
+                    } else {
+                        3usize
+                    }; // N1 or G2
                     // Fresh decoder per RV0 burst (retained ONLY across RV0 -> RV1 -> RV2 of the
                     // same burst so stale soft LLRs can never leak across steps or trajectories).
                     let mut probe_phy = HarqPhyModem::default();

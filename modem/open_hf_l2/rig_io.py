@@ -1898,7 +1898,7 @@ class StreamingBurstDetector:
         baud, alpha, sps, n_data, n_uw, _, l_pre, l_post = self._bench._mode_geom(True)
         n_block = n_data + n_uw
         n_blk = SHORT_SACK_ROBUST_BLOCKS if robust_bpsk else SHORT_SACK_FAST_BLOCKS
-        ss_dur_sec = (n_uw + n_blk * n_block + 24) / baud
+        ss_dur_sec = (n_uw + n_blk * n_block + 32) / baud
         ss_end_abs = self._payload_start_abs + int(math.ceil(ss_dur_sec * self.fs_audio))
         cur_end_abs = self._buf_start_abs + len(self._buf)
         if cur_end_abs < ss_end_abs:
@@ -1933,12 +1933,14 @@ class StreamingBurstDetector:
         if trk.uw_coherence >= 0.70 or abs(trk.fine_cfo_hz) < 1.2:
             bb_c2 = bb_c1 * np.exp(-2j * np.pi * trk.fine_cfo_hz * t_all)
             mf = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self._bench.RRC_SPAN_SYM)
-        rx_syms = _sample_symbols_fractional(mf, start_bb, n_uw + n_blk * n_block, sps)
+        need_syms = n_uw + n_blk * n_block
+        rx_syms = _sample_symbols_fractional(mf, start_bb, need_syms, sps)
         res = self._short_sack_phy.try_decode_narrow_short_sack_syms(rx_syms, robust_bpsk, 20.0)
         if res is not None:
             self._header_parsed = True
             self._header_ok = True
-            self._target_end_abs = ss_end_abs
+            total_dur_sec = (need_syms + 36) / baud + 0.06
+            self._target_end_abs = self._payload_start_abs + int(math.ceil(total_dur_sec * self.fs_audio))
             return True
         return False
 

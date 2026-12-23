@@ -16296,5 +16296,22 @@ mod tests {
             GearId::N5,
             "heard-list narrow recommendation at 22 dB must use Phase B ladder (N5)"
         );
+
+        // 6e. Compact SACK clears pre-set FLAG_NARROW when rec_gear is G1..G7.
+        let mut f_g2 = L2Frame::new(FrameType::Sack, me, peer);
+        f_g2.seq = 41;
+        f_g2.session_id = 0x5588;
+        f_g2.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        f_g2.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(41.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("rec_gear", CborValue::Text("G2".to_owned())),
+        ];
+        let dec_g2 = unpack_l2_frame(&pack_l2_frame(&f_g2).unwrap()).unwrap();
+        assert_eq!(dec_g2.meta_get("rec_gear").and_then(cbor_as_str), Some("G2"));
     }
 }

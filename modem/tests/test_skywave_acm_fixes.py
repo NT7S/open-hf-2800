@@ -619,6 +619,23 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     pkt_dummy = RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow")
     eng._record_heard_and_spot("W1AW", _make_narrow_rx(22.0, -24.0), pkt_dummy, "DGRAM", "CQ", emit_spot=False)
     assert eng._heard["W1AW"].rec_narrow_gear == "N5", eng._heard["W1AW"].rec_narrow_gear
+
+    # 6e. Compact SACK clears pre-set FLAG_NARROW for G1..G7, wide ACM accepts narrow initial_gear,
+    #     and explicit --max-gear N4 is preserved across set_extended_narrow(False -> True).
+    sf_g2 = L2Frame(
+        ftype=FrameType.SACK, src=me, dst=peer, seq=41, session_id=0x5588,
+        flags=make_flags(narrow=True),
+        meta={"ack_seq": 41, "ok": True, "rec_gear": "G2"},
+    )
+    assert unpack_l2_frame(pack_l2_frame(sf_g2)).meta["rec_gear"] == "G2"
+    wide_acm = ACMController(initial_gear="N2H", min_gear="G0", max_gear="G7", narrow_only=False)
+    assert wide_acm.current_gear.gear_id == "G2"
+    cap_n4 = ACMController(initial_gear="N1", min_gear="G0", max_gear="N4", narrow_only=True)
+    assert cap_n4.ladder[cap_n4.max_idx].gear_id == "N4"
+    cap_n4.set_extended_narrow(False)
+    assert cap_n4.ladder[cap_n4.max_idx].gear_id == "N3"
+    cap_n4.set_extended_narrow(True)
+    assert cap_n4.ladder[cap_n4.max_idx].gear_id == "N4"
     print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 

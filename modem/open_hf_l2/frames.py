@@ -249,10 +249,13 @@ def pack_l2_frame(frame: L2Frame) -> bytes:
             flags_out &= ~FLAG_NARROW_V2
             rec_g_i = int(rec_g_s[1:]) & 0x07
         elif len(rec_g_s) == 2 and rec_g_s[0] == "G" and rec_g_s[1].isdigit():
-            flags_out &= ~FLAG_NARROW_V2
             rec_g_i = int(rec_g_s[1:]) & 0x07
+            if rec_g_i == 0:
+                flags_out &= ~FLAG_NARROW_V2
+            else:
+                flags_out &= ~(FLAG_NARROW | FLAG_NARROW_V2)
         else:
-            flags_out &= ~FLAG_NARROW_V2
+            flags_out &= ~(FLAG_NARROW | FLAG_NARROW_V2)
             rec_g_i = 2
         snr_v = frame.meta.get("snr")
         evm_v = frame.meta.get("evm")

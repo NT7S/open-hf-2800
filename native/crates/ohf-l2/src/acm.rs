@@ -147,6 +147,7 @@ pub struct AcmController {
     /// When `false`, narrow sessions stay strictly on [`NARROW_GEAR_LADDER_LEGACY`] (`G0`, `N1`–`N3`)
     /// for 100% compatibility with v0.5/v0.6 stations.
     pub extended_narrow: bool,
+    configured_max_gear: GearId,
     pub min_idx: usize,
     pub max_idx: usize,
     pub current_idx: usize,
@@ -209,6 +210,7 @@ impl AcmController {
         Self {
             narrow_only,
             extended_narrow,
+            configured_max_gear: max_gear,
             min_idx,
             max_idx,
             current_idx,
@@ -236,8 +238,7 @@ impl AcmController {
         let old_ladder = self.ladder();
         let cur_g = old_ladder[self.current_idx].gear_id;
         let min_g = old_ladder[self.min_idx].gear_id;
-        let max_g = old_ladder[self.max_idx].gear_id;
-        let was_at_top = self.max_idx == old_ladder.len() - 1;
+        let uncapped_narrow_top = matches!(self.configured_max_gear, GearId::N3 | GearId::N5 | GearId::G7);
 
         self.extended_narrow = enabled;
         let new_ladder = self.ladder();
@@ -252,10 +253,10 @@ impl AcmController {
                 .unwrap_or(0)
         };
         self.min_idx = find_or_below(min_g);
-        self.max_idx = if was_at_top {
+        self.max_idx = if uncapped_narrow_top {
             new_ladder.len() - 1
         } else {
-            find_or_below(max_g).max(self.min_idx)
+            find_or_below(self.configured_max_gear).max(self.min_idx)
         };
         self.current_idx = find_or_below(cur_g).clamp(self.min_idx, self.max_idx);
     }
@@ -451,12 +452,13 @@ impl AcmController {
             // falls below `cur_min_snr`, post-EQ EVM is degraded (e.g. PA clipping / multipath),
             // or the GBDT persistently recommends a lower gear for 2 consecutive clean ACKs
             // (catching non-SNR impairments like CW QRM, narrow IF rolloff, or Doppler flutter).
+            let ml_active = self.mode == AcmMode::Ml && !(self.narrow_only && self.extended_narrow);
             let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
             let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
             let evm_degraded = rx_evm_db
                 .filter(|e| e.is_finite() && *e < 0.0)
                 .is_some_and(|e| -e < cur_min_snr + 4.5);
-            let ml_proactive_drop = self.mode == AcmMode::Ml
+            let ml_proactive_drop = ml_active
                 && (rx_snr_db.is_some_and(|s| s < cur_min_snr)
                     || evm_degraded
                     || self.consecutive_lower_recs >= 2);
@@ -467,6 +469,7 @@ impl AcmController {
             self.consecutive_rv0_acks = 0;
         } else if target_idx > self.current_idx {
             self.consecutive_lower_recs = 0;
+            let ml_active = self.mode == AcmMode::Ml && !(self.narrow_only && self.extended_narrow);
             let ladder = self.ladder();
             let survival_floor = if self.narrow_only {
                 self.current_idx == 0
@@ -476,7 +479,7 @@ impl AcmController {
                     GearId::G0 | GearId::N1 | GearId::G1
                 )
             };
-            if self.mode == AcmMode::Ml {
+            if ml_active {
                 // In ML mode, receiver-side GBDT recommendations already embed EWMA, trend,
                 // volatility, Doppler, multipath, PA distortion, QRN, and CW-QRM margins.
                 if is_initial_feedback && rx_snr_db.is_some() {
@@ -486,7 +489,7 @@ impl AcmController {
                     // upshift an asymmetric responder before hearing how its own TX arrives).
                     self.current_idx = target_idx;
                     self.consecutive_rv0_acks = 0;
-                } else if survival_floor && self.consecutive_rv0_acks == 1 {
+                } else if !is_initial_feedback && survival_floor && self.consecutive_rv0_acks == 1 {
                     let step = if target_idx >= self.current_idx + 2
                         && rx_snr_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
@@ -498,7 +501,7 @@ impl AcmController {
                     };
                     self.current_idx = (self.current_idx + step).min(target_idx);
                     self.consecutive_rv0_acks = 0;
-                } else if self.consecutive_rv0_acks >= 1 {
+                } else if !is_initial_feedback && self.consecutive_rv0_acks >= 1 {
                     let jump2 = target_idx >= self.current_idx + 2
                         && rx_snr_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
@@ -928,19 +931,57 @@ mod tests {
         assert_eq!(acm.ladder().len(), 4);
         assert_eq!(acm.current_gear().gear_id, GearId::N3);
 
-        // Custom ceiling below top (e.g. max_gear = N2) is respected across toggle.
+        // Custom ceiling below top (e.g. max_gear = N2 or N4) is preserved across false -> true toggles.
         let mut capped = AcmController::new(GearId::N1, GearId::G0, GearId::N2, true, true, 0.35);
         capped.set_extended_narrow(true);
         assert_eq!(capped.ladder()[capped.max_idx].gear_id, GearId::N1H);
+        capped.set_extended_narrow(false);
+        assert_eq!(capped.ladder()[capped.max_idx].gear_id, GearId::N2);
 
-        // AcmMode::Ml inbound-only feedback (rx_snr_db = None, e.g. responder handle_connect)
-        // must NOT upshift an asymmetric QRP responder before hearing an outbound SNR report.
+        let mut capped_n4 = AcmController::new(GearId::N1, GearId::G0, GearId::N4, true, true, 0.35);
+        assert!(capped_n4.extended_narrow);
+        assert_eq!(capped_n4.ladder()[capped_n4.max_idx].gear_id, GearId::N4);
+        capped_n4.set_extended_narrow(false);
+        assert_eq!(capped_n4.ladder()[capped_n4.max_idx].gear_id, GearId::N3);
+        capped_n4.set_extended_narrow(true);
+        assert_eq!(
+            capped_n4.ladder()[capped_n4.max_idx].gear_id,
+            GearId::N4,
+            "explicit --max-gear N4 must not be lifted to N5 after session reset toggle"
+        );
+
+        // AcmMode::Ml inbound-only feedback (rx_snr_db = None, e.g. responder handle_connect
+        // including duplicate CONNECTs and survival-floor G0/G1) must NEVER upshift before an
+        // outbound SNR report arrives.
         let mut ml_in = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
             .with_mode(AcmMode::Ml);
-        ml_in.set_extended_narrow(true);
+        for _ in 0..3 {
+            assert_eq!(
+                ml_in.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+                GearId::N1,
+                "ML duplicate inbound CONNECT must not upshift without outbound SNR"
+            );
+        }
+        let mut ml_g0 = AcmController::new(GearId::G0, GearId::G0, GearId::N3, true, true, 0.35)
+            .with_mode(AcmMode::Ml);
         assert_eq!(
-            ml_in.update_from_feedback(None, None, Some(GearId::N5), true, 0),
-            GearId::N1
+            ml_g0.update_from_feedback(None, None, Some(GearId::N3), true, 0),
+            GearId::G0,
+            "ML survival-floor G0 must not upshift on inbound CONNECT without outbound SNR"
+        );
+        // AcmMode::Ml on Phase B (narrow_only && extended_narrow) defers to Classic Phase B
+        // sender policy so `ml_proactive_drop` does not break multipath EVM hysteresis hold.
+        let mut ml_pb = AcmController::new(GearId::N1, GearId::G0, GearId::N5, true, true, 0.35)
+            .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_pb.update_from_feedback(Some(17.5), Some(-20.0), Some(GearId::N4), true, 0),
+            GearId::N4
+        );
+        // SNR=15.5 (>= N4 min_snr 15.2) with moderate multipath EVM=-18.5 (< 15.2+4.5=19.7):
+        // Classic hysteresis holds N4 on a 1-gear peer dip instead of triggering ml_proactive_drop.
+        assert_eq!(
+            ml_pb.update_from_feedback(Some(15.5), Some(-18.5), Some(GearId::N2H), true, 0),
+            GearId::N4
         );
     }
 }

@@ -132,9 +132,12 @@ class ACMController:
             self.ladder = GEAR_LADDER
             self.index_map = GEAR_INDEX
             g1_i = self.index_map["G1"]
-            self.min_idx = self.index_map[min_gear] if allow_narrow_fallback else max(g1_i, self.index_map[min_gear])
-            self.max_idx = self.index_map[max_gear]
-            self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[initial_gear]))
+            g2_i = self.index_map["G2"]
+            raw_min = self.index_map.get(min_gear, 0)
+            self.min_idx = raw_min if allow_narrow_fallback else max(g1_i, raw_min)
+            self.max_idx = max(self.min_idx, self.index_map.get(max_gear, len(self.ladder) - 1))
+            self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map.get(initial_gear, g2_i)))
+        self._configured_max_gear: str = max_gear
         self.ewma_alpha = float(ewma_alpha)
         self.snr_ewma_db: float | None = None
         self.evm_ewma_db: float | None = None
@@ -149,8 +152,7 @@ class ACMController:
         old_ladder = self.ladder
         cur_g = old_ladder[self.current_idx].gear_id
         min_g = old_ladder[self.min_idx].gear_id
-        max_g = old_ladder[self.max_idx].gear_id
-        was_at_top = self.max_idx == len(old_ladder) - 1
+        uncapped_narrow_top = self._configured_max_gear in ("N3", "N5", "G7")
 
         self.extended_narrow = en
         self.ladder = NARROW_GEAR_LADDER if en else NARROW_GEAR_LADDER_LEGACY
@@ -166,7 +168,7 @@ class ACMController:
             return 0
 
         self.min_idx = _find_or_below(min_g)
-        self.max_idx = (len(self.ladder) - 1) if was_at_top else max(self.min_idx, _find_or_below(max_g))
+        self.max_idx = (len(self.ladder) - 1) if uncapped_narrow_top else max(self.min_idx, _find_or_below(self._configured_max_gear))
         self.current_idx = max(self.min_idx, min(self.max_idx, _find_or_below(cur_g)))
 
     @property

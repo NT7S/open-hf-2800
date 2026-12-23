@@ -75,20 +75,25 @@ enum {
     OHF_ERR_PANIC       = -8
 };
 
-/** Operational modulation & coding gears (Wide 2400 Bd: G0..G7; Narrow 400 Bd: G0, N1..N3). */
+/** Operational modulation & coding gears (Wide 2400 Bd: G0..G7; Narrow 400 Bd: G0, N1..N3, Phase B N0..N5). */
 typedef int32_t ohf_gear_t;
 enum {
-    OHF_GEAR_G0 = 0,
-    OHF_GEAR_G1 = 1,
-    OHF_GEAR_G2 = 2,
-    OHF_GEAR_G3 = 3,
-    OHF_GEAR_G4 = 4,
-    OHF_GEAR_G5 = 5,
-    OHF_GEAR_G6 = 6,
-    OHF_GEAR_G7 = 7,
-    OHF_GEAR_N1 = 8,
-    OHF_GEAR_N2 = 9,
-    OHF_GEAR_N3 = 10
+    OHF_GEAR_G0  = 0,
+    OHF_GEAR_G1  = 1,
+    OHF_GEAR_G2  = 2,
+    OHF_GEAR_G3  = 3,
+    OHF_GEAR_G4  = 4,
+    OHF_GEAR_G5  = 5,
+    OHF_GEAR_G6  = 6,
+    OHF_GEAR_G7  = 7,
+    OHF_GEAR_N1  = 8,
+    OHF_GEAR_N2  = 9,
+    OHF_GEAR_N3  = 10,
+    OHF_GEAR_N0  = 11,
+    OHF_GEAR_N1H = 12,
+    OHF_GEAR_N2H = 13,
+    OHF_GEAR_N4  = 14,
+    OHF_GEAR_N5  = 15
 };
 
 /** Receiver decode mode hint. */

@@ -304,11 +304,16 @@ pub fn pack_l2_frame(frame: &L2Frame) -> Result<Vec<u8>, FrameError> {
                 (rec_g_b[1] - b'0') & 0x07
             }
             _ if rec_g_b.len() == 2 && rec_g_b[0] == b'G' && rec_g_b[1].is_ascii_digit() => {
-                flags_out &= !FLAG_NARROW_V2;
-                (rec_g_b[1] - b'0') & 0x07
+                let g_idx = (rec_g_b[1] - b'0') & 0x07;
+                if g_idx == 0 {
+                    flags_out &= !FLAG_NARROW_V2;
+                } else {
+                    flags_out &= !(FLAG_NARROW | FLAG_NARROW_V2);
+                }
+                g_idx
             }
             _ => {
-                flags_out &= !FLAG_NARROW_V2;
+                flags_out &= !(FLAG_NARROW | FLAG_NARROW_V2);
                 2
             }
         };
