@@ -32,6 +32,7 @@ from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, g
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import (
     FLAG_FIN,
+    FLAG_NARROW_V2,
     FLAG_URGENT,
     MAX_BURST_SUBFRAMES,
     FrameType,
@@ -257,7 +258,6 @@ FLAG_STREAM_ABORT_CAP = FLAG_URGENT
 # 7-rung narrow gear ladder (G0, N0, N1, N1H, N2H, N4, N5). Uses unused RV bit 0 on CONNECT / CONN_ACK
 # so the handshake costs zero extra bytes. Matches Rust CAP_NARROW_V2 / FLAG_NARROW_V2.
 CAP_NARROW_V2 = "narrow_v2"
-FLAG_NARROW_V2 = 0x20
 # Re-sends of an unacknowledged STREAM_RESUME abort (after the first). Matches Rust MAX_ABORT_RETRIES.
 MAX_ABORT_RETRIES = 3
 # STREAM_RESUME handler marker for a re-sent abort (same seq) already applied, or a peer RX abort that
@@ -4324,7 +4324,7 @@ class OpenHFLinkEngine:
             else "G2"
         )
         rec_narrow = recommend_narrow_gear_for_snr(
-            narrow_est, narrow_evm, delay_spread_ms=rx.delay_spread_ms
+            narrow_est, narrow_evm, delay_spread_ms=rx.delay_spread_ms, extended_narrow=True
         )
         gear_id = rx.header.gear_id if rx.header is not None else "G0"
         cs_key = src_call.strip().upper()
@@ -4624,11 +4624,15 @@ class OpenHFLinkEngine:
                 self.last_doppler_coherence = rx.doppler_coherence
                 self.rx_channel_seq += 1
                 synth_sack: L2Frame | None = None
+                slot_match = abs(float(pkt.carrier_hz) - float(self.session_carrier_hz)) <= 150.0
                 if (
                     self.state == "CONNECTED"
+                    and self.narrow_only
+                    and self.peer_narrow_v2
                     and self.session_id != 0
                     and self.session_id == ss.session_id
                     and self.peer_addr is not None
+                    and slot_match
                 ):
                     self.frames_rx += 1
                     self._last_peer_rx_mono = time.monotonic()

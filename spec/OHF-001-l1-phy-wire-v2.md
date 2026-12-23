@@ -9,7 +9,7 @@
 
 `open-hf-2800` Layer 1 Wire v2 (`0x42`) is a single-carrier **Unique-Word Single-Carrier Frequency-Domain Equalization (UW-SC-FDE)** waveform designed for HF SSB audio passbands (300–3000 Hz) and SDR I/Q transceivers under 47 CFR § 97.307(f)(3) (≤ 2.8 kHz wide) and § 97.221(c)(2) (≤ 500 Hz narrow).
 
-| Parameter | Wide Mode (`G1`–`G7`) | Narrow Mode (`G0`, `N1`–`N3`) |
+| Parameter | Wide Mode (`G1`–`G7`) | Narrow Mode (`G0`, `N0`, `N1`–`N5`, `N1H`, `N2H`) |
 | :--- | :---: | :---: |
 | Audio Sample Rate (`AUDIO_FS_HZ`) | `48,000 Hz` (real) | `48,000 Hz` (real) |
 | Complex Baseband Rate (`BASEBAND_FS_HZ`) | `19,200 Hz` | `19,200 Hz` |
@@ -19,31 +19,37 @@
 | RRC Filter Span (`RRC_SPAN_SYM`) | `24` symbols (`193` taps) | `24` symbols (`1,153` taps) |
 | Nominal Occupied Bandwidth (`baud * (1 + alpha)`) | `2,760 Hz` | `472 Hz` |
 | Default USB-DATA Carrier Center(s) | `1,500 Hz` | `600`, `1,150`, `1,700`, `2,250 Hz` |
-| Data Symbols per UW Block (`n_data`) | `96` | `24` |
+| Header Data Symbols per UW Block (`n_data`) | `96` | `24` |
+| Payload Data Symbols per UW Block (`payload_n_data`) | `96` | `24` (`G0`, `N1`–`N3`), `32` (`N0`), `40` (`N2H`), `48` (`N1H`, `N4`, `N5`) |
 | Unique-Word Length (`n_uw`) | `32` | `16` |
-| Total Symbols per Block (`n_block = n_data + n_uw`) | `128` | `40` |
+| Header Symbols per Block (`n_data + n_uw`) | `128` | `40` |
 | Header Blocks (`hdr_blocks`, exact `576` symbols) | `6` | `24` |
 | Preamble Length (`preamble_symbols`) | `256` | `256` |
 
-## 2. Operational Gear Table (`0..=10`)
+## 2. Operational Gear Table (`0..=15`)
 
-Each burst carries a 4-bit gear index in its `BurstHeader`:
+Each burst carries a 4-bit gear index in its `BurstHeader`. Narrow gears `11..=15` (OHF500 Phase B) keep the fixed `24/16` narrow header geometry so all receivers acquire the preamble and header identically, and switch to per-gear `payload_n_data` blocks immediately after the 24th header block:
 
-| Index | Gear | Mode | Baud | Modulation | Bits/Sym (`m`) | LDPC Rate | `K` (bits) | `N` (RV0/3) | Ext Bits (RV1/2) |
-| :---: | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| `0` | `G0` | Narrow | 400 | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
-| `1` | `G1` | Wide | 2400 | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
-| `2` | `G2` | Wide | 2400 | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
-| `3` | `G3` | Wide | 2400 | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
-| `4` | `G4` | Wide | 2400 | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
-| `5` | `G5` | Wide | 2400 | `32-APSK` | 5 | `3/4` | 432 | 576 | 288 |
-| `6` | `G6` | Wide | 2400 | `64-APSK` | 6 | `5/6` | 480 | 576 | 288 |
-| `7` | `G7` | Wide | 2400 | `128-APSK` | 7 | `5/6` | 480 | 576 | 288 |
-| `8` | `N1` | Narrow | 400 | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
-| `9` | `N2` | Narrow | 400 | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
-| `10` | `N3` | Narrow | 400 | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
+| Index | Gear | Mode | Baud | `payload_n_data` | Modulation | Bits/Sym (`m`) | LDPC Rate | `K` (bits) | `N` (RV0/3) | Ext Bits (RV1/2) |
+| :---: | :---: | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `0` | `G0` | Narrow | 400 | `24` | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
+| `1` | `G1` | Wide | 2400 | `96` | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
+| `2` | `G2` | Wide | 2400 | `96` | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
+| `3` | `G3` | Wide | 2400 | `96` | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
+| `4` | `G4` | Wide | 2400 | `96` | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
+| `5` | `G5` | Wide | 2400 | `96` | `32-APSK` | 5 | `3/4` | 432 | 576 | 288 |
+| `6` | `G6` | Wide | 2400 | `96` | `64-APSK` | 6 | `5/6` | 480 | 576 | 288 |
+| `7` | `G7` | Wide | 2400 | `96` | `128-APSK` | 7 | `5/6` | 480 | 576 | 288 |
+| `8` | `N1` | Narrow | 400 | `24` | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
+| `9` | `N2` | Narrow | 400 | `24` | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
+| `10` | `N3` | Narrow | 400 | `24` | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
+| `11` | `N0` | Narrow | 400 | `32` | `QPSK` | 2 | `1/3` | 192 | 576 | 288 |
+| `12` | `N1H` | Narrow | 400 | `48` | `QPSK` | 2 | `3/4` | 432 | 576 | 288 |
+| `13` | `N2H` | Narrow | 400 | `40` | `16-APSK` | 4 | `2/3` | 384 | 576 | 288 |
+| `14` | `N4` | Narrow | 400 | `48` | `32-APSK` | 5 | `2/3` | 384 | 576 | 288 |
+| `15` | `N5` | Narrow | 400 | `48` | `64-APSK` | 6 | `5/6` | 480 | 576 | 288 |
 
-Indices `11..=15` are reserved and MUST be rejected by Wire v2 receivers.
+Gears `11..=15` are only transmitted in connected narrow sessions after both peers negotiate `FLAG_NARROW_V2` (`OHF-003` Section 3.3). Legacy v0.5/v0.6 receivers reject indices `11..=15` and remain on `G0`, `N1`–`N3`.
 
 ## 3. Checksums & Primitive Encodings
 
@@ -87,7 +93,7 @@ Byte  1     : gear_flags
                 bit 7   : 0 (data burst)
                 bit 6   : narrow_mode (1 = Narrow 400 Bd, 0 = Wide 2400 Bd)
                 bits 5..4: rv (redundancy version 0..=3)
-                bits 3..0: gear_id (0..=10)
+                bits 3..0: gear_id (0..=15)
 Bytes 2..9  : src callsign (8 bytes, Section 3.2, spare = 0)
 Byte  10    : n_payload_blocks (1..=255)
 Bytes 11..12: payload_len (u16 big-endian, uncompressed/L2 byte length BEFORE 4-byte CRC-32)
@@ -171,8 +177,8 @@ Bits are grouped MSB-first into `m`-bit indices `idx ∈ 0..2^m - 1` and mapped 
 1. Append 4-byte big-endian IEEE `CRC-32` to the `payload_len`-byte L2 payload (`pay_crc`).
 2. Unpack `pay_crc` MSB-first into bits; zero-pad to `n_cw = max(1, ceil(len_bits / K))` LDPC codewords.
 3. Encode all `n_cw` codewords for `rv ∈ 0..=3` → `total_coded_bits = n_cw * rv_bit_len`.
-4. `n_payload_blocks = max(1, ceil(ceil(total_coded_bits / m) / n_data))` (MUST be `<= 255`).
-5. Interleave `total_coded_bits` with `tag = (rv & 3) + 1`, append LFSR filler to `n_payload_blocks * n_data * m`, and map to `pay_syms` starting at `start_index = 0`.
+4. Let `pay_n_data = gear.payload_n_data` (`96` for wide, `24`/`32`/`40`/`48` per Section 2 for narrow). Compute `n_payload_blocks = max(1, ceil(ceil(total_coded_bits / m) / pay_n_data))` (MUST be `<= 255`).
+5. Interleave `total_coded_bits` with `tag = (rv & 3) + 1`, append LFSR filler to `n_payload_blocks * pay_n_data * m`, and map to `pay_syms` starting at `start_index = 0`.
 
 ### 7.2 Preamble & Unique Word Sequences
 - **256-Symbol `π/2-BPSK` LFSR Preamble:** 8-bit register `reg` initialized to `0xA5` (Wide, mask `0x1D`) or `0x5A` (Narrow, mask `0x71`). For `i = 0..255`: `bit = reg & 1`, `fb = popcount(reg & mask) & 1`, `reg = (reg >> 1) | (fb << 7)`, `pre[i] = j^(i mod 4) * (1 - 2 * bit)`.
@@ -180,11 +186,12 @@ Bits are grouped MSB-first into `m`-bit indices `idx ∈ 0..2^m - 1` and mapped 
   `uw[n] = exp(-j * π * 5 * n^2 / N)`.
 
 ### 7.3 Symbol Stream & Audio Synthesis
-1. Encode the 18-byte `BurstHeader` with `R=1/4` QC-LDPC (`576` bits), interleave with `tag = 0`, and map with `π/2-BPSK` (`start_index = 0`) → `576` header symbols (`hdr_blocks * n_data`).
-2. Concatenate `all_data = [hdr_syms | pay_syms]` (`n_total_blocks = hdr_blocks + n_payload_blocks`).
+1. Encode the 18-byte `BurstHeader` with `R=1/4` QC-LDPC (`576` bits), interleave with `tag = 0`, and map with `π/2-BPSK` (`start_index = 0`) → `576` header symbols (`hdr_blocks * hdr_n_data`, where `hdr_n_data` is `96` wide or `24` narrow).
+2. Partition `hdr_syms` into `hdr_blocks` blocks of `hdr_n_data` symbols, and partition `pay_syms` into `n_payload_blocks` blocks of `pay_n_data` symbols (Section 2).
 3. Assemble symbol stream:
    ```text
-   stream = [pre (256)] [uw] [blk_0] [uw] [blk_1] [uw] ... [blk_(n_total_blocks-1)] [uw]
+   stream = [pre (256)] [uw] [hdr_blk_0] [uw] ... [hdr_blk_(hdr_blocks-1)] [uw]
+            [pay_blk_0] [uw] ... [pay_blk_(n_payload_blocks-1)] [uw]
    ```
 4. Upsample `stream` into an array of length `stream.len() * sps` (placing `stream[i] * √sps` at index `i * sps`, leaving `sps - 1` trailing zeros after the last symbol) and perform full linear convolution with unit-energy RRC taps `h` (Section 7.4, `len = 24 * sps + 1`, `sum(h^2) = 1.0`).
 5. Normalize `tx_bb` by the RMS of the steady-state interior `tx_bb[24*sps .. len - 24*sps]`.
@@ -213,6 +220,13 @@ Both filters are linear-phase with an odd tap count `L` and center `mid = (L - 1
   then scale so that `sum(h) = 1`.
 
 Floating-point audio is not bit-reproducible across implementations (summation order, fused multiply-add and libm differences change the last bits), so waveform conformance is judged by tolerance (`OHF-004` Section 1).
+
+### 7.5 Compact Narrow Short-SACK Waveform (OHF500 Phase B)
+In connected 500 Hz narrow sessions where both peers have negotiated `FLAG_NARROW_V2` (`OHF-003` Section 4.3), a receiver may transmit a headerless **Compact Narrow Short-SACK** directly after the `256`-symbol narrow preamble + `16`-symbol ZC UW using standard `24/16` narrow UW blocks:
+- **Payload:** 12-byte (`96`-bit) binary Short-SACK frame (`9` body bytes + `3`-byte big-endian `CRC-24Q`, high nibble `0xA` in byte `0`; byte layout in `OHF-003` Section 4.3).
+- **Fast QPSK (`robust_bpsk = false`, `8` UW blocks, `1.48 s` symbol air time / `1.54 s` with RRC tails):** Zero-pad the `96` info bits to `K = 288` (`192` known trailing zeros), encode with `R = 1/2` QC-LDPC(576, 288), discard the `192` known zero bits to yield `96 + 288 = 384` coded bits (zero puncturing), interleave with `tag = 2`, and map to `192` QPSK symbols (`8 × 24`).
+- **Robust `π/2-BPSK` (`robust_bpsk = true`, `12` UW blocks, `1.88 s` symbol air time / `1.94 s` with RRC tails):** Zero-pad the `96` info bits to `K = 384` (`288` known trailing zeros), encode with `R = 2/3` QC-LDPC(576, 384), discard the `288` known zero bits to yield `96 + 192 = 288` coded bits, interleave with `tag = 3`, and map to `288` `π/2-BPSK` symbols (`12 × 24`).
+- **Receiver Decoding:** Because the preamble and `24/16` block spacing are identical to normal narrow bursts, a receiver tries Fast QPSK after `8` blocks and Robust `π/2-BPSK` after `12` blocks (also checking as a fallback if normal 24-block header decode fails, rolling back header combining state on Short-SACK match). Pulse shaping, 5/2 resampling, and USB upconversion follow Section 7.3 verbatim.
 
 ## 8. § 97.119(b)(1) Raised-Cosine CW Station ID
 

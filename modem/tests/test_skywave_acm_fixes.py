@@ -541,6 +541,84 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     eng.abort()
     eng.connect("K5PO", initial_gear="N2H")
     assert not eng.acm.extended_narrow
+
+    # 6. Grok review regressions:
+    # 6a. Compact 8-byte SACK round-trips ALL 16 gears (including N0, N1H, N2H, N4, N5) in 32 bytes.
+    from open_hf_l2.frames import L2_HDR_BYTES, unpack_l2_frame
+    for gid in ("G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3", "N0", "N1H", "N2H", "N4", "N5"):
+        sf = L2Frame(
+            ftype=FrameType.SACK,
+            src=me,
+            dst=peer,
+            seq=40,
+            session_id=0x5588,
+            flags=make_flags(narrow=(gid == "G0" or gid.startswith("N"))),
+            meta={
+                "ack_seq": 40,
+                "ok": True,
+                "next_rv": 0,
+                "sub_count": 3,
+                "ack_bitmap": 0b111,
+                "rec_gear": gid,
+                "snr": 10.5,
+                "evm": -14.0,
+            },
+        )
+        wire = pack_l2_frame(sf)
+        assert len(wire) == L2_HDR_BYTES + 8, f"compact SACK must stay 32 B for {gid}"
+        dec = unpack_l2_frame(wire)
+        assert dec.meta["rec_gear"] == gid, f"compact SACK rec_gear round-trip failed for {gid}: got {dec.meta['rec_gear']}"
+
+    # 6b. Short-SACK G0 fallback preserves N0 across wire pack/unpack (must NOT rewrite to G0).
+    eng.abort()
+    v2_conn3 = L2Frame(
+        ftype=FrameType.CONNECT, src=peer, dst=me, seq=1, session_id=0x55AA,
+        flags=make_flags(narrow=True) | FLAG_NARROW_V2, meta={"gear": "N1", "caps": ["chat", "file"]},
+    )
+    bb_v2_3 = phy.encode_harq_burst(pack_l2_frame(v2_conn3), "N1", "K5PO", 1, 0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_v2_3, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    eng._pending_control_tx.clear()
+    rx_3db = _make_narrow_rx(3.0, -5.0)
+    eng._send_sack(peer, 50, True, 0, rx_3db, reply_narrow=True, session_id=0x55AA, sub_count=2, force_robust=True)
+    _ = eng._pending_control_tx.pop()
+    eng._send_sack(peer, 50, True, 0, rx_3db, reply_narrow=True, session_id=0x55AA, sub_count=2, force_robust=True)
+    fb_ctrl = eng._pending_control_tx.pop()
+    assert fb_ctrl.short_sack is None and fb_ctrl.gear_id == "G0"
+    fb_dec = unpack_l2_frame(pack_l2_frame(fb_ctrl.frame))
+    assert fb_dec.meta["rec_gear"] == "N0", f"G0 fallback SACK must preserve N0, got {fb_dec.meta['rec_gear']}"
+
+    # 6c. Short-SACK RX must be bound to peer_narrow_v2 AND session_carrier_hz (±150 Hz).
+    eng.abort()
+    eng.state = "CONNECTED"
+    eng.narrow_only = True
+    eng.peer_narrow_v2 = False
+    eng.peer_addr = peer
+    eng.session_id = 0x6677
+    eng.session_carrier_hz = 600.0
+    st2 = eng.open_stream(2, name="file")
+    st2.tx_acked_offset = 0
+    df = L2Frame(ftype=FrameType.DATA, src=me, dst=peer, seq=77, stream_id=2, session_id=0x6677, stream_offset=0, payload=b"A" * 200)
+    eng._set_in_flight(df, gear_id="N1", raw_payload_len=200, raw_data=b"A" * 200)
+    ss_spoof = ShortSack(
+        session_id=0x6677, ack_seq=77, ok=True, next_rv=0, sub_count=1,
+        ack_bitmap=0x01, rec_gear="N5", snr_db=20.0, evm_db=-22.0, robust_bpsk=False,
+    )
+    ss_bb = phy.encode_narrow_short_sack(ss_spoof, carrier_hz=600.0).baseband_iq
+    # Pre-FLAG_NARROW_V2 -> must NOT ACK
+    eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=600.0, mode_hint="narrow"))
+    assert eng._in_flight is not None and st2.tx_acked_offset == 0
+    # Wrong carrier slot (2250 Hz vs 600 Hz) with peer_narrow_v2=True -> must NOT ACK
+    eng.peer_narrow_v2 = True
+    eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=2250.0, mode_hint="narrow"))
+    assert eng._in_flight is not None and st2.tx_acked_offset == 0
+    # Matching slot (600 Hz) with peer_narrow_v2=True -> MUST ACK and advance tx_acked_offset to 200
+    eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=600.0, mode_hint="narrow"))
+    assert eng._in_flight is None and st2.tx_acked_offset == 200
+
+    # 6d. Heard-list narrow recommendation uses Phase B ladder (recommends N5 at 22 dB).
+    pkt_dummy = RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow")
+    eng._record_heard_and_spot("W1AW", _make_narrow_rx(22.0, -24.0), pkt_dummy, "DGRAM", "CQ", emit_spot=False)
+    assert eng._heard["W1AW"].rec_narrow_gear == "N5", eng._heard["W1AW"].rec_narrow_gear
     print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 

@@ -184,7 +184,8 @@ def expected_payload_blocks(gear: dict, geom: dict, payload_len: int, rv: int, t
     n_cw = max(1, math.ceil((payload_len + 4) * 8 / gear["ldpc_k_bits"]))
     rv_bits = tbl["qc_ldpc_n"] if (rv & 3) in (0, 3) else tbl["ir_ext_bits"]
     total_coded_bits = n_cw * rv_bits
-    return max(1, math.ceil(math.ceil(total_coded_bits / gear["bits_per_symbol"]) / geom["n_data_symbols"]))
+    pay_n_data = gear.get("payload_n_data_symbols", geom["n_data_symbols"])
+    return max(1, math.ceil(math.ceil(total_coded_bits / gear["bits_per_symbol"]) / pay_n_data))
 
 
 MORSE_TABLE = {
@@ -436,23 +437,25 @@ def synthesize_burst_audio(tbl: dict, gear: dict, hdr_raw: bytes, payload: bytes
     for c in range(n_cw):
         coded += ldpc_z24_encode_rv0(bits[c * k_bits : (c + 1) * k_bits], code)
     m = const_pay["bits_per_symbol"]
-    n_data = geom["n_data_symbols"]
-    n_blocks = max(1, math.ceil(math.ceil(len(coded) / m) / n_data))
+    hdr_n_data = geom["n_data_symbols"]
+    pay_n_data = gear.get("payload_n_data_symbols", hdr_n_data)
+    n_blocks = max(1, math.ceil(math.ceil(len(coded) / m) / pay_n_data))
     perm = closed_form_interleaver(len(coded), 1, mults)
     tx_bits = [coded[i] for i in perm]
-    tx_bits += lfsr_filler_bits(n_blocks * n_data * m - len(coded), 0, tbl)
+    tx_bits += lfsr_filler_bits(n_blocks * pay_n_data * m - len(coded), 0, tbl)
     pay_syms = map_symbols(tx_bits, const_pay)
-    # 7.3 header + stream
+    # 7.3 header + stream (headers always use mode geom n_data; payload uses per-gear payload_n_data)
     hdr_coded = ldpc_z24_encode_rv0(bytes_to_bits(hdr_raw), tbl["ldpc_codes"]["1/4"])
     perm_h = closed_form_interleaver(len(hdr_coded), tbl["interleaver_tag_header"], mults)
     hdr_syms = map_symbols([hdr_coded[i] for i in perm_h], const_hdr)
     seq = tbl["sequences"]
     pre = [(p[0], p[1]) for p in seq["narrow_preamble_256" if gear["narrow_mode"] else "wide_preamble_256"]]
     uw = [(p[0], p[1]) for p in seq["zc_uw_narrow_16" if gear["narrow_mode"] else "zc_uw_wide_32"]]
-    data = hdr_syms + pay_syms
     stream = pre + uw
-    for b in range(len(data) // n_data):
-        stream += data[b * n_data : (b + 1) * n_data] + uw
+    for b in range(len(hdr_syms) // hdr_n_data):
+        stream += hdr_syms[b * hdr_n_data : (b + 1) * hdr_n_data] + uw
+    for b in range(len(pay_syms) // pay_n_data):
+        stream += pay_syms[b * pay_n_data : (b + 1) * pay_n_data] + uw
     # Pulse shaping (polyphase: only every sps-th upsampled sample is non-zero)
     sps = geom["sps_at_19200hz"]
     h = rrc_taps(sps, geom["rrc_alpha"], geom["rrc_span_symbols"])
@@ -660,7 +663,7 @@ def verify_ohf_001() -> None:
         bits = lfsr_filler_bits(fv["n_bits"], fv["rv"], tbl)
         assert bits_to_bytes(bits).hex() == fv["bits_hex"], fv
 
-    # 8. Payload CRC-32 + Burst header CRC/consistency across all 11 gears
+    # 8. Payload CRC-32 + Burst header CRC/consistency across all gears (0..=15)
     pay = vec["sample_payload_utf8"].encode("utf-8")
     pay_crc = pay + struct.pack(">I", crc32_ieee(pay))
     assert pay_crc.hex() == vec["sample_payload_with_crc32_hex"]
@@ -671,6 +674,10 @@ def verify_ohf_001() -> None:
         geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
         exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"], tbl)
         assert exp_blocks == b["n_payload_blocks"] == raw_hdr[10], b["gear"]
+        # Verify split-geometry narrow audio length on Phase B gear N5 as well as G1
+        if b["gear"] == "N5":
+            n5_audio = synthesize_burst_audio(tbl, g, raw_hdr, pay, b["carrier_hz"], b["peak_dbfs"])
+            assert len(n5_audio) == b["usb_audio_samples_48000hz"], f"N5 audio length {len(n5_audio)} != {b['usb_audio_samples_48000hz']}"
 
     # 8b. OHF-001 Section 7.4 filters and a complete G1 burst synthesized from the spec
     taps = vec["filter_taps"]
@@ -705,7 +712,7 @@ def verify_ohf_001() -> None:
     )
     assert exp_cw_n == cw_v["samples"], f"CW ID samples mismatch: {exp_cw_n} vs {cw_v['samples']}"
 
-    print("  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, 11 gears, RRC + Kaiser taps, full G1 burst audio (excerpt within 1e-6), CW ID")
+    print(f"  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, {len(vec['bursts_all_11_gears'])} gears, RRC + Kaiser taps, full G1 & N5 burst audio, CW ID")
 
 
 def verify_ohf_002() -> None:

@@ -26,6 +26,9 @@ pub const FLAG_EOT_ID: u8 = 0x08;
 pub const FLAG_URGENT: u8 = 0x10;
 pub const FLAG_RV_SHIFT: u8 = 5;
 pub const FLAG_RV_MASK: u8 = 0x03;
+/// Bit 5 (`0x20`): on `CONNECT`/`CONN_ACK`, advertises OHF500 Phase B (`narrow_v2`);
+/// on compact 8-byte `SACK` with `FLAG_NARROW`, selects Phase B `rec_gear` codes (`0=N0..4=N5`).
+pub const FLAG_NARROW_V2: u8 = 0x20;
 pub const FLAG_NARROW: u8 = 0x80;
 pub const FLAG_TX_EPOCH: u8 = 0x80;
 
@@ -274,13 +277,40 @@ pub fn pack_l2_frame(frame: &L2Frame) -> Result<Vec<u8>, FrameError> {
             .unwrap_or("G2")
             .to_ascii_uppercase();
         let rec_g_b = rec_g_s.as_bytes();
-        let rec_g_i: u8 = if rec_g_b.len() == 2 && rec_g_b[0] == b'N' && rec_g_b[1].is_ascii_digit() {
-            flags_out |= FLAG_NARROW;
-            (rec_g_b[1] - b'0') & 0x07
-        } else if rec_g_b.len() == 2 && rec_g_b[0] == b'G' && rec_g_b[1].is_ascii_digit() {
-            (rec_g_b[1] - b'0') & 0x07
-        } else {
-            2
+        let rec_g_i: u8 = match rec_g_s.as_str() {
+            "N0" => {
+                flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
+                0
+            }
+            "N1H" => {
+                flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
+                1
+            }
+            "N2H" => {
+                flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
+                2
+            }
+            "N4" => {
+                flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
+                3
+            }
+            "N5" => {
+                flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
+                4
+            }
+            _ if rec_g_b.len() == 2 && rec_g_b[0] == b'N' && rec_g_b[1].is_ascii_digit() => {
+                flags_out |= FLAG_NARROW;
+                flags_out &= !FLAG_NARROW_V2;
+                (rec_g_b[1] - b'0') & 0x07
+            }
+            _ if rec_g_b.len() == 2 && rec_g_b[0] == b'G' && rec_g_b[1].is_ascii_digit() => {
+                flags_out &= !FLAG_NARROW_V2;
+                (rec_g_b[1] - b'0') & 0x07
+            }
+            _ => {
+                flags_out &= !FLAG_NARROW_V2;
+                2
+            }
         };
 
         let snr_opt = cbor_map_get(&frame.meta, "snr").and_then(cbor_as_f64);
@@ -562,7 +592,16 @@ pub fn unpack_l2_frame(raw: &[u8]) -> Result<L2Frame, FrameError> {
             let snr_i = rest[6] as i8;
             let evm_i = rest[7] as i8;
             let rec_g_i = (bits >> 3) & 0x07;
-            let rec_g_str = if (flags & FLAG_NARROW) != 0 && rec_g_i > 0 {
+            let rec_g_str = if (flags & FLAG_NARROW) != 0 && (flags & FLAG_NARROW_V2) != 0 {
+                match rec_g_i {
+                    0 => "N0".to_owned(),
+                    1 => "N1H".to_owned(),
+                    2 => "N2H".to_owned(),
+                    3 => "N4".to_owned(),
+                    4 => "N5".to_owned(),
+                    _ => format!("G{rec_g_i}"),
+                }
+            } else if (flags & FLAG_NARROW) != 0 && rec_g_i > 0 {
                 format!("N{rec_g_i}")
             } else {
                 format!("G{rec_g_i}")

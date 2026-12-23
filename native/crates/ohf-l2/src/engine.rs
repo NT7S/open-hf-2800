@@ -607,7 +607,7 @@ pub const CAP_NARROW_V2: &str = "narrow_v2";
 
 /// CONNECT / CONN_ACK header bit advertising [`CAP_NARROW_V2`] (`0x20`, unused RV bit 0 on
 /// handshake frames — zero extra bytes on the wire).
-pub const FLAG_NARROW_V2: u8 = 0x20;
+pub use crate::frames::FLAG_NARROW_V2;
 
 /// Retransmissions of an unacknowledged STREAM_RESUME abort (after the first send).
 const MAX_ABORT_RETRIES: u32 = 3;
@@ -7187,8 +7187,12 @@ impl EngineCore {
             } else {
                 GearId::G2
             };
-            let rec_narrow =
-                recommend_narrow_gear_for_channel(narrow_est, Some(narrow_evm), rx.delay_spread_ms);
+            let rec_narrow = recommend_narrow_gear_for_channel_ext(
+                narrow_est,
+                Some(narrow_evm),
+                rx.delay_spread_ms,
+                true,
+            );
             let prev = st.heard.get(&cs_key).cloned();
             st.heard.insert(
                 cs_key.clone(),
@@ -8532,9 +8536,13 @@ impl EngineCore {
         if let Some(ss) = rx.short_sack {
             let synth_opt: Option<L2Frame> = {
                 let mut st = self.state.lock().unwrap();
+                let slot_match = (pkt.carrier_hz - st.session_carrier_hz).abs() <= 150.0;
                 if st.link_state == LinkState::Connected
+                    && st.narrow_only
+                    && st.peer_narrow_v2
                     && st.session_id != 0
                     && st.session_id == ss.session_id
+                    && slot_match
                 {
                     if let Some(peer) = st.peer_addr.clone() {
                         st.frames_rx += 1;
@@ -16059,7 +16067,7 @@ mod tests {
             h.narrow_mode = false;
         }
         let pkt_w = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
-        let mut w_conn = L2Frame::new(FrameType::Connect, peer.clone(), me);
+        let mut w_conn = L2Frame::new(FrameType::Connect, peer.clone(), me.clone());
         w_conn.session_id = 0x7733;
         let mut gears_w = Vec::new();
         for seq in 1u16..=3 {
@@ -16151,5 +16159,142 @@ mod tests {
         for g in [GearId::N0, GearId::N1H, GearId::N2H, GearId::N4, GearId::N5] {
             assert_eq!(crate::qsy::qsy_proposal_timing(g), (9.0, 30.0));
         }
+
+        // 6. Grok review regressions:
+        // 6a. Compact 8-byte binary SACK round-trips ALL 16 gears (including N0, N1H, N2H, N4, N5)
+        //     in exact 32 bytes without rewriting N0->G0 or N1H/N2H->N2.
+        for &g in &GearId::ALL {
+            let mut f = L2Frame::new(FrameType::Sack, me.clone(), peer.clone());
+            f.seq = 40;
+            f.session_id = 0x5588;
+            f.flags = FrameFlags {
+                narrow: g.is_narrow(),
+                ..Default::default()
+            }
+            .to_u8();
+            f.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer(40.into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+                cbor_kv("sub_count", CborValue::Integer(3.into())),
+                cbor_kv("ack_bitmap", CborValue::Integer(0b111.into())),
+                cbor_kv("rec_gear", CborValue::Text(g.as_str().to_owned())),
+                cbor_kv("snr", CborValue::Float(10.5)),
+                cbor_kv("evm", CborValue::Float(-14.0)),
+            ];
+            let wire = pack_l2_frame(&f).expect("pack compact SACK");
+            assert_eq!(wire.len(), crate::frames::L2_HDR_BYTES + 8, "compact SACK must stay 32 B for {g:?}");
+            let dec = unpack_l2_frame(&wire).expect("unpack compact SACK");
+            assert_eq!(
+                dec.meta_get("rec_gear").and_then(cbor_as_str),
+                Some(g.as_str()),
+                "compact SACK rec_gear round-trip failed for {g:?}"
+            );
+        }
+
+        // 6b. Short-SACK fallback to legacy G0 SACK preserves N0 / N1H / N2H across wire pack/unpack.
+        eng.abort();
+        v2_conn.session_id = 0x55AA;
+        v2_conn.seq = 1;
+        eng.core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        eng.core.state.lock().unwrap().pending_control_tx.clear();
+        let rx_3db = make_rx(3.0, -5.0); // recommends N0 on Phase B ladder
+        // 1st force_robust -> Robust BPSK Short-SACK; 2nd force_robust -> G0 full L2 SACK fallback.
+        eng.core.send_sack(peer.clone(), 50, true, 0, &rx_3db, Some(true), USB_CARRIER_HZ as f64, 0x55AA, None, 2, true, false);
+        let _ = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        eng.core.send_sack(peer.clone(), 50, true, 0, &rx_3db, Some(true), USB_CARRIER_HZ as f64, 0x55AA, None, 2, true, false);
+        let fb_ctrl = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert!(fb_ctrl.short_sack.is_none() && fb_ctrl.gear_id == GearId::G0);
+        let fb_wire = pack_l2_frame(&fb_ctrl.frame).expect("pack fallback G0 SACK");
+        let fb_dec = unpack_l2_frame(&fb_wire).expect("unpack fallback G0 SACK");
+        assert_eq!(
+            fb_dec.meta_get("rec_gear").and_then(cbor_as_str),
+            Some("N0"),
+            "G0 fallback SACK must preserve N0 (not rewrite to G0)"
+        );
+
+        // 6c. Short-SACK RX MUST be bound to `peer_narrow_v2` AND `session_carrier_hz` (±150 Hz).
+        eng.abort();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.narrow_only = true;
+            st.peer_narrow_v2 = false; // legacy peer — must reject Short-SACK!
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x6677;
+            st.session_carrier_hz = 600.0;
+            let s = st.open_stream_locked(2, "file", false, false, 0);
+            s.tx_acked_offset = 0;
+            let mut df = L2Frame::new(FrameType::Data, me.clone(), peer.clone());
+            df.seq = 77;
+            df.stream_id = 2;
+            df.session_id = 0x6677;
+            df.stream_offset = 0;
+            df.payload = vec![0x42; 200];
+            st.set_in_flight_locked(df, GearId::N1, 200, vec![0x42; 200], false, None);
+        }
+        let ss_spoof = ohf_phy::framing::ShortSack {
+            session_id: 0x6677,
+            ack_seq: 77,
+            ok: true,
+            next_rv: 0,
+            sub_count: 1,
+            ack_bitmap: 0x01,
+            rec_gear: GearId::N5,
+            snr_db: Some(20.0),
+            evm_db: Some(-22.0),
+            robust_bpsk: false,
+        };
+        let phy = ohf_phy::modem::HarqPhyModem::new(16);
+        let ss_bb = phy
+            .encode_narrow_short_sack(&ss_spoof, 600.0, -3.0)
+            .baseband_iq;
+        let ss_pkt_600 =
+            RxBurstPacket::from_baseband(ss_bb.clone(), 600.0, ohf_phy::DecodeMode::Narrow);
+        // Pre-FLAG_NARROW_V2 (peer_narrow_v2 = false) on matching slot -> MUST NOT ACK!
+        eng.core.handle_rx_packet(ss_pkt_600.clone());
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_some(), "Short-SACK before FLAG_NARROW_V2 must not clear in_flight");
+            assert_eq!(st.streams.get(&2).unwrap().tx_acked_offset, 0);
+        }
+        // Enable peer_narrow_v2, but deliver Short-SACK on WRONG slot (2250 Hz vs 600 Hz) -> MUST NOT ACK!
+        eng.core.state.lock().unwrap().peer_narrow_v2 = true;
+        let ss_pkt_wrong_slot =
+            RxBurstPacket::from_baseband(ss_bb, 2250.0, ohf_phy::DecodeMode::Narrow);
+        eng.core.handle_rx_packet(ss_pkt_wrong_slot);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_some(), "Short-SACK on wrong carrier slot must not clear in_flight");
+            assert_eq!(st.streams.get(&2).unwrap().tx_acked_offset, 0);
+        }
+        // Deliver same Short-SACK on matching slot (600 Hz) -> MUST ACK and advance tx_acked_offset to 200!
+        eng.core.handle_rx_packet(ss_pkt_600);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "bound Short-SACK on session slot must clear in_flight");
+            assert_eq!(st.streams.get(&2).unwrap().tx_acked_offset, 200);
+        }
+
+        // 6d. Heard-list narrow recommendation uses Phase B extended ladder (recommends N5 at 22 dB).
+        let rx_heard_hi = make_rx(22.0, -24.0);
+        eng.core.record_heard_and_spot(
+            "W1AW",
+            &rx_heard_hi,
+            &pkt,
+            "DGRAM",
+            "CQ",
+            "",
+            None,
+            0,
+            Some(0),
+            false,
+        );
+        assert_eq!(
+            eng.core.state.lock().unwrap().heard.get("W1AW").unwrap().rec_narrow_gear,
+            GearId::N5,
+            "heard-list narrow recommendation at 22 dB must use Phase B ladder (N5)"
+        );
     }
 }
