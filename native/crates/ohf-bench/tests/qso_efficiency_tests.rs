@@ -6,8 +6,9 @@ use ohf_bench::harness::{fast_smoke_scenarios, run_qso_scenario, scenario_by_nam
 use ohf_bench::prop::SpaceWeatherSnapshot;
 use ohf_bench::scorecard::{
     default_usb_carrier_hz, extract_empirical_trace_from_wav, format_terminal_table,
-    grade_on_air_qso, load_session_input, parse_session_jsonl_str, render_html_report,
-    run_digital_twin, synthesize_metadata_from_hints, QsoMetadata,
+    grade_on_air_qso, grade_on_air_sessions, load_session_input, parse_session_jsonl_str,
+    render_html_report, run_digital_twin, split_session_log, synthesize_metadata_from_hints,
+    GradeOptions, QsoMetadata,
 };
 use ohf_l2::write_wav_mono_16bit;
 use ohf_phy::filters::baseband_to_usb_audio;
@@ -457,4 +458,116 @@ fn debiased_doppler_coherence_avoids_low_snr_thermal_inflation() {
         rx.est_doppler_hz,
         rx.doppler_coherence
     );
+}
+
+#[test]
+fn multi_session_auto_split_single_sided_tx_and_idle_gap_exclusion() {
+    // One daemon JSONL containing 3 separate QSOs with 5-minute idle gaps between them:
+    //  - Session 1 (09:40Z): tiny connect/disconnect handshake (100 B) -> skipped when larger QSOs exist
+    //  - Session 2 (09:45Z): OHF500 Narrow TX transfer (907 B + 363 B with RV0->RV1 HARQ) + 184 B Winlink RX banners
+    //  - Session 3 (09:52Z): Wide G2 RX download (2x 900 B) with 2 reverse-direction TX prompts
+    let multi = r#"
+{"ts_utc":"2026-12-23T09:39:02.000Z","kind":"startup","callsign":"HB9BRJ","narrow_only":false,"dial_freq_hz":28311000}
+{"ts_utc":"2026-12-23T09:40:00.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T09:40:06.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T09:40:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"G1","seq":20,"rv":0,"payload_bytes":100,"snr_db":6.0,"evm_db":-5.0}
+{"ts_utc":"2026-12-23T09:40:14.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"HB9AK-1","dst":"HB9BRJ","gear":"G1","seq":21,"rv":0,"payload_bytes":100,"snr_db":6.0,"evm_db":-5.0}
+{"ts_utc":"2026-12-23T09:40:18.000Z","kind":"tx","ftype":"DISCONNECT","dst":"HB9AK-1","gear":"G1","seq":11,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T09:45:00.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"N1","seq":100,"rv":0,"wire_bytes":99,"dur_sec":6.74}
+{"ts_utc":"2026-12-23T09:45:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"N1","seq":200,"rv":0,"payload_bytes":103,"snr_db":6.1,"evm_db":-6.1}
+{"ts_utc":"2026-12-23T09:45:16.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"HB9AK-1","dst":"HB9BRJ","gear":"N1","seq":201,"rv":0,"payload_bytes":184,"snr_db":5.8,"evm_db":-5.5}
+{"ts_utc":"2026-12-23T09:45:20.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":101,"rv":0,"wire_bytes":907,"dur_sec":19.46}
+{"ts_utc":"2026-12-23T09:45:42.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"SHORT_SACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"N0","seq":101,"rv":0,"snr_db":7.6,"evm_db":-6.4}
+{"ts_utc":"2026-12-23T09:45:42.000Z","kind":"acm_step","trigger":"sack_ack","peer":"HB9AK-1","seq":101,"tx_gear":"N1H","acked":true,"rv_used":0,"rx_snr_db":10.5,"rx_evm_db":-9.0,"narrow_only":true}
+{"ts_utc":"2026-12-23T09:45:43.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":102,"rv":0,"wire_bytes":363,"dur_sec":9.86}
+{"ts_utc":"2026-12-23T09:45:56.000Z","kind":"acm_step","trigger":"sack_nack","peer":"HB9AK-1","seq":102,"tx_gear":"N1H","acked":false,"rv_used":0,"rx_snr_db":9.5,"rx_evm_db":null,"narrow_only":true}
+{"ts_utc":"2026-12-23T09:45:57.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":102,"rv":1,"wire_bytes":363,"dur_sec":6.50}
+{"ts_utc":"2026-12-23T09:46:06.000Z","kind":"acm_step","trigger":"sack_ack","peer":"HB9AK-1","seq":102,"tx_gear":"N1H","acked":true,"rv_used":1,"rx_snr_db":11.0,"rx_evm_db":-9.5,"narrow_only":true}
+{"ts_utc":"2026-12-23T09:46:10.000Z","kind":"tx","ftype":"DISCONNECT","dst":"HB9AK-1","gear":"N1","seq":103,"rv":0,"wire_bytes":41,"dur_sec":5.54}
+{"ts_utc":"2026-12-23T09:52:00.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"G1","seq":300,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T09:52:05.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"G1","seq":400,"rv":0,"payload_bytes":102,"snr_db":7.0,"evm_db":-6.0}
+{"ts_utc":"2026-12-23T09:52:08.000Z","kind":"tx","ftype":"DATA","dst":"HB9AK-1","gear":"G1","seq":301,"rv":0,"wire_bytes":60,"dur_sec":1.5}
+{"ts_utc":"2026-12-23T09:52:15.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"HB9AK-1","dst":"HB9BRJ","gear":"G2","seq":401,"rv":0,"payload_bytes":900,"snr_db":7.5,"evm_db":-6.5}
+{"ts_utc":"2026-12-23T09:52:24.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"HB9AK-1","dst":"HB9BRJ","gear":"G2","seq":402,"rv":0,"payload_bytes":900,"snr_db":7.8,"evm_db":-7.0}
+{"ts_utc":"2026-12-23T09:52:28.000Z","kind":"tx","ftype":"DATA","dst":"HB9AK-1","gear":"G1","seq":302,"rv":0,"wire_bytes":32,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T09:52:31.000Z","kind":"tx","ftype":"DISCONNECT","dst":"HB9AK-1","gear":"G1","seq":303,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+"#;
+    let parsed = parse_session_jsonl_str(multi).unwrap();
+    let slices = split_session_log(&parsed);
+    assert_eq!(slices.len(), 3, "expected 3 split QSO slices (dup CONNECT kept with S1)");
+
+    let reports = grade_on_air_sessions(
+        "hb9brj",
+        &parsed,
+        None,
+        None,
+        None,
+        false,
+        GradeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(reports.len(), 2, "handshake-only S1 should be filtered when data QSOs exist");
+
+    // Session 2: Single-sided OHF500 TX transfer graded via peer SACK reports (not the 184 B RX banner!)
+    let s2 = &reports[0].scorecard;
+    assert_eq!(s2.mode, "OHF500");
+    assert_eq!(s2.data_direction, "HB9BRJ -> HB9AK-1 (SACK)");
+    assert!(s2.bytes_delivered > 1100, "must grade TX payload (~1222 B), got {}", s2.bytes_delivered);
+    assert!(s2.transfer_time_sec < 60.0, "must not include 5-min inter-QSO gaps, got {:.1}s", s2.transfer_time_sec);
+    assert!((s2.mean_rx_snr_db - 10.33).abs() < 0.5, "peer SACK SNR should average ~10.3 dB, got {}", s2.mean_rx_snr_db);
+
+    // Session 3: Wide RX transfer inferred as HB9AK-1 -> HB9BRJ, ignoring reverse TX prompt span
+    let s3 = &reports[1].scorecard;
+    assert_eq!(s3.mode, "OHF2800");
+    assert_eq!(s3.data_direction, "HB9AK-1 -> HB9BRJ");
+    assert!(s3.bytes_delivered > 1700, "got {}", s3.bytes_delivered);
+    assert!(s3.transfer_time_sec < 20.0, "RX transfer span should be ~14s, got {:.1}s", s3.transfer_time_sec);
+}
+
+#[test]
+fn idle_gap_excludes_silent_chat_pauses_but_preserves_harq_timeout_stalls() {
+    // 1. A 120 s silent operator typing pause between two RX bursts is excluded by default,
+    //    and included when max_idle_gap_sec = 0.0.
+    let chat_with_pause = r#"
+{"ts_utc":"2026-12-23T10:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T10:00:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"K5PO","dst":"NT7S","gear":"G4","seq":1,"rv":0,"payload_bytes":1200,"snr_db":18.0,"evm_db":-22.0}
+{"ts_utc":"2026-12-23T10:02:15.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"K5PO","dst":"NT7S","gear":"G4","seq":2,"rv":0,"payload_bytes":1200,"snr_db":18.0,"evm_db":-22.0}
+"#;
+    let p = parse_session_jsonl_str(chat_with_pause).unwrap();
+    let active = grade_on_air_sessions("chat", &p, None, None, None, false, GradeOptions::default()).unwrap();
+    let raw = grade_on_air_sessions(
+        "chat",
+        &p,
+        None,
+        None,
+        None,
+        false,
+        GradeOptions {
+            max_idle_gap_sec: 0.0,
+            split_sessions: true,
+        },
+    )
+    .unwrap();
+    assert!(active[0].idle_pause_sec > 110.0, "expected ~120s silent pause excluded, got {}", active[0].idle_pause_sec);
+    assert_eq!(raw[0].idle_pause_sec, 0.0);
+    assert!(
+        active[0].scorecard.actual_goodput_bps > raw[0].scorecard.actual_goodput_bps * 5.0,
+        "excluding 120s typing pause should restore active goodput ({:.1} vs {:.1})",
+        active[0].scorecard.actual_goodput_bps,
+        raw[0].scorecard.actual_goodput_bps
+    );
+
+    // 2. A 34 s protocol stall with active HDR_ONLY failures every 15 s (like issue #124's
+    //    MYCALL timeout) has NO silent stretch > 30 s, so zero time is excused.
+    let harq_stall = r#"
+{"ts_utc":"2026-12-23T10:00:00.000Z","kind":"startup","callsign":"HB9BRJ","narrow_only":false}
+{"ts_utc":"2026-12-23T10:00:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"HB9AK-1","dst":"HB9BRJ","gear":"G2","seq":1,"rv":0,"payload_bytes":900,"snr_db":6.5,"evm_db":-5.0}
+{"ts_utc":"2026-12-23T10:00:25.000Z","kind":"rx","hdr_ok":true,"pay_ok":false,"src":"HB9AK-13","gear":"G2","seq":2,"rv":0,"payload_bytes":900,"snr_db":3.1,"evm_db":0.0}
+{"ts_utc":"2026-12-23T10:00:40.000Z","kind":"rx","hdr_ok":true,"pay_ok":false,"src":"HB9AK-13","gear":"G2","seq":2,"rv":3,"payload_bytes":900,"snr_db":3.8,"evm_db":0.0}
+{"ts_utc":"2026-12-23T10:00:49.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"HB9AK-1","dst":"HB9BRJ","gear":"G2","seq":2,"rv":0,"payload_bytes":900,"snr_db":7.2,"evm_db":-5.5}
+"#;
+    let ph = parse_session_jsonl_str(harq_stall).unwrap();
+    let rep_h = grade_on_air_sessions("stall", &ph, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(rep_h[0].idle_pause_sec, 0.0, "real HARQ timeout stalls must NOT be excused as idle");
+    assert!(rep_h[0].scorecard.transfer_time_sec >= 39.0, "got {:.1}s", rep_h[0].scorecard.transfer_time_sec);
 }

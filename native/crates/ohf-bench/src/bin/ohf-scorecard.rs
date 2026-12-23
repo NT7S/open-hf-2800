@@ -14,8 +14,9 @@ use ohf_bench::harness::{
 use ohf_bench::prop::load_space_weather_json;
 use ohf_bench::scorecard::{
     default_usb_carrier_hz, extract_empirical_trace_from_wav, format_markdown_report,
-    format_terminal_table, grade_on_air_qso, load_session_input, render_html_report,
-    run_digital_twin, synthesize_metadata_from_hints, QsoMetadata,
+    format_terminal_table, grade_on_air_sessions, load_session_input, render_html_report,
+    run_digital_twin, synthesize_metadata_from_hints, GradeOptions, QsoMetadata,
+    DEFAULT_MAX_IDLE_GAP_SEC,
 };
 
 #[derive(Parser)]
@@ -78,6 +79,12 @@ enum Cmd {
         /// Optional display name for the QSO.
         #[arg(long, default_value = "on_air_qso")]
         name: String,
+        /// Disable auto-splitting multi-QSO daemon logs into individual sessions.
+        #[arg(long, default_value_t = false)]
+        no_split: bool,
+        /// Exclude silent dead-air pauses longer than this many seconds as operator idle time (0 = include all idle time).
+        #[arg(long, default_value_t = DEFAULT_MAX_IDLE_GAP_SEC)]
+        max_idle_gap: f64,
         /// Optional JSON output path.
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -224,6 +231,8 @@ fn main() {
             swpc,
             voacap,
             name,
+            no_split,
+            max_idle_gap,
             json_out,
             html_out,
         } => {
@@ -261,39 +270,72 @@ fn main() {
                 })
             });
 
-            let report = grade_on_air_qso(&name, &la, lb.as_ref(), m.as_ref(), sw.as_ref(), voacap)
-                .unwrap_or_else(|e| {
-                    eprintln!("Cannot grade QSO: {e}");
-                    std::process::exit(2);
-                });
-            println!("{}", format_terminal_table(std::slice::from_ref(&report.scorecard)));
-            if let Some(prop) = &report.propagation {
+            let opts = GradeOptions {
+                max_idle_gap_sec: max_idle_gap,
+                split_sessions: !no_split,
+            };
+            let reports = grade_on_air_sessions(
+                &name,
+                &la,
+                lb.as_ref(),
+                m.as_ref(),
+                sw.as_ref(),
+                voacap,
+                opts,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Cannot grade QSO: {e}");
+                std::process::exit(2);
+            });
+            let cards: Vec<_> = reports.iter().map(|r| r.scorecard.clone()).collect();
+            println!("{}", format_terminal_table(&cards));
+            for rep in &reports {
+                let sc = &rep.scorecard;
+                let idle_note = if rep.idle_pause_sec > 0.0 {
+                    format!(", excluded {:.1}s silent idle", rep.idle_pause_sec)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Propagation envelope ({}): dist={:.0} km, geomag_lat={:+.1} deg, regime={:?}, predicted SNR 10/50/90 = {:+.1} / {:+.1} / {:+.1} dB (obs delta vs median: {:+.1} dB)",
-                    prop.model_name,
-                    prop.distance_km,
-                    prop.midpoint_geomag_lat_deg,
-                    prop.expected_regime,
-                    prop.snr_10_db,
-                    prop.snr_50_db,
-                    prop.snr_90_db,
-                    report.snr_vs_prop_median_db.unwrap_or(0.0),
+                    "  [{}] {} | {} | {} B in {:.1}s active{idle_note}",
+                    sc.scenario_name,
+                    sc.mode,
+                    sc.data_direction,
+                    sc.bytes_delivered,
+                    sc.transfer_time_sec,
                 );
-            }
-            if let Some(v) = &report.voacap {
-                println!(
-                    "VOACAP cross-check: median SNR {:+.1} dB, REL {:.0}% ({})",
-                    v.median_snr_db, v.reliability_pct, v.note
-                );
+                if let Some(prop) = &rep.propagation {
+                    println!(
+                        "  Propagation envelope ({}): dist={:.0} km, geomag_lat={:+.1} deg, regime={:?}, predicted SNR 10/50/90 = {:+.1} / {:+.1} / {:+.1} dB (obs delta vs median: {:+.1} dB)",
+                        prop.model_name,
+                        prop.distance_km,
+                        prop.midpoint_geomag_lat_deg,
+                        prop.expected_regime,
+                        prop.snr_10_db,
+                        prop.snr_50_db,
+                        prop.snr_90_db,
+                        rep.snr_vs_prop_median_db.unwrap_or(0.0),
+                    );
+                }
+                if let Some(v) = &rep.voacap {
+                    println!(
+                        "  VOACAP cross-check: median SNR {:+.1} dB, REL {:.0}% ({})",
+                        v.median_snr_db, v.reliability_pct, v.note
+                    );
+                }
             }
             if let Some(p) = json_out {
-                fs::write(&p, serde_json::to_string_pretty(&report).unwrap())
-                    .expect("write json_out");
+                let txt = if reports.len() == 1 {
+                    serde_json::to_string_pretty(&reports[0]).unwrap()
+                } else {
+                    serde_json::to_string_pretty(&reports).unwrap()
+                };
+                fs::write(&p, txt).expect("write json_out");
             }
             if let Some(p) = html_out {
                 let html = render_html_report(
                     &format!("On-Air QSO Scorecard: {name}"),
-                    std::slice::from_ref(&report.scorecard),
+                    &cards,
                 );
                 fs::write(&p, html).expect("write html_out");
             }

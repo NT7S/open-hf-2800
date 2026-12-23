@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::capacity::{
-    build_scorecard, evaluate_genie_ceilings, gear_phy_bps, ohf_ppv_ceiling_bps,
-    shannon_from_h_profile_db, QsoScorecard, ScorecardInputs, REF_NOISE_BW_HZ,
+    build_scorecard, evaluate_genie_ceilings, exact_burst_duration_sec, gear_phy_bps,
+    ohf_ppv_ceiling_bps, shannon_from_h_profile_db, QsoScorecard, ScorecardInputs, REF_NOISE_BW_HZ,
 };
 use crate::prop::{
     predict_propagation_envelope, run_optional_voacapl, NoiseEnvironment, PropagationEnvelope,
@@ -49,15 +49,56 @@ fn default_env() -> String {
     "residential".to_owned()
 }
 
+/// Default threshold (seconds) of completely silent dead air between consecutive forward bursts
+/// (no TX, RX, SACK, HDR_ONLY, or CW ID activity at all) above which a pause is treated as
+/// operator/chat idle time rather than active transfer time.
+pub const DEFAULT_MAX_IDLE_GAP_SEC: f64 = 30.0;
+
+/// Options controlling on-air session grading (`grade_on_air_sessions`).
+#[derive(Debug, Clone, Copy)]
+pub struct GradeOptions {
+    /// Silent dead-air gap threshold (seconds) excluded as operator idle time. Set `<= 0.0` to
+    /// disable idle-gap exclusion and measure raw wall-clock span.
+    pub max_idle_gap_sec: f64,
+    /// When `true` (default) and grading a single log (`log_b = None`), automatically split
+    /// multi-QSO daemon logs into individual sessions before grading.
+    pub split_sessions: bool,
+}
+
+impl Default for GradeOptions {
+    fn default() -> Self {
+        Self {
+            max_idle_gap_sec: DEFAULT_MAX_IDLE_GAP_SEC,
+            split_sessions: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedTxEvent {
     pub ts_sec: f64,
     pub ftype: String,
+    #[serde(default)]
+    pub dst: String,
     pub seq: u16,
     pub gear: String,
     pub rv: u8,
     pub wire_bytes: usize,
     pub dur_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedAcmStep {
+    pub ts_sec: f64,
+    pub trigger: String,
+    pub peer: String,
+    pub seq: u16,
+    pub tx_gear: String,
+    pub acked: bool,
+    pub rv_used: u8,
+    pub peer_snr_db: Option<f64>,
+    pub peer_evm_db: Option<f64>,
+    pub narrow_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +130,8 @@ pub struct ParsedSessionLog {
     pub narrow_only: bool,
     pub tx_events: Vec<ParsedTxEvent>,
     pub rx_events: Vec<ParsedRxEvent>,
+    pub acm_steps: Vec<ParsedAcmStep>,
+    pub cw_id_events: Vec<(f64, f64)>,
     pub cw_id_sec: f64,
     pub start_utc_hour: Option<f64>,
     /// UTC `(year, month)` of the first timestamped event (selects the VOACAP month).
@@ -113,6 +156,9 @@ pub struct OnAirGradeReport {
     pub propagation: Option<PropagationEnvelope>,
     pub voacap: Option<VoacapClimatology>,
     pub snr_vs_prop_median_db: Option<f64>,
+    /// Silent dead-air operator idle time (seconds) excluded from `transfer_time_sec`.
+    #[serde(default)]
+    pub idle_pause_sec: f64,
 }
 
 /// Parse an RFC 3339 timestamp into `(unix_sec, utc_hour, (utc_year, utc_month))`.
@@ -315,6 +361,8 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
     let mut narrow_only = false;
     let mut tx_events = Vec::new();
     let mut rx_events = Vec::new();
+    let mut acm_steps = Vec::new();
+    let mut cw_id_events = Vec::new();
     let mut cw_id_sec = 0.0f64;
     let mut start_utc_hour = None;
     let mut start_utc_year_month = None;
@@ -366,13 +414,75 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                 }
             }
             "cw_id_tx" => {
-                cw_id_sec += obj.get("duration_sec").and_then(Value::as_f64).unwrap_or(0.0);
+                let dur = obj.get("duration_sec").and_then(Value::as_f64).unwrap_or(0.0);
+                cw_id_sec += dur;
+                cw_id_events.push((ts_sec, dur));
+            }
+            "acm_step" => {
+                let trigger = obj
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let peer = obj
+                    .get("peer")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let seq = obj.get("seq").and_then(Value::as_u64).unwrap_or(0) as u16;
+                let tx_gear = obj
+                    .get("tx_gear")
+                    .or_else(|| obj.get("prev_gear"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let acked = obj.get("acked").and_then(Value::as_bool).unwrap_or(false);
+                let rv_used = obj.get("rv_used").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let peer_snr_db = obj
+                    .get("rx_snr_db")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite());
+                let peer_evm_db = obj
+                    .get("rx_evm_db")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v < -0.1);
+                let narrow = obj
+                    .get("narrow_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(narrow_only);
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64) {
+                    if dial_freq_hz.is_none() && f > 0.0 {
+                        dial_freq_hz = Some(f);
+                    }
+                }
+                acm_steps.push(ParsedAcmStep {
+                    ts_sec,
+                    trigger,
+                    peer,
+                    seq,
+                    tx_gear,
+                    acked,
+                    rv_used,
+                    peer_snr_db,
+                    peer_evm_db,
+                    narrow_only: narrow,
+                });
             }
             "tx" => {
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64) {
+                    if dial_freq_hz.is_none() && f > 0.0 {
+                        dial_freq_hz = Some(f);
+                    }
+                }
                 tx_events.push(ParsedTxEvent {
                     ts_sec,
                     ftype: obj
                         .get("ftype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    dst: obj
+                        .get("dst")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
@@ -468,6 +578,8 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
         narrow_only,
         tx_events,
         rx_events,
+        acm_steps,
+        cw_id_events,
         cw_id_sec,
         start_utc_hour,
         start_utc_year_month,
@@ -478,6 +590,381 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
 /// datagrams. Control frames (`SACK`, `CONNECT`, `CONN_ACK`, ...) are never graded as data.
 fn is_data_bearing_ftype(ftype: &str) -> bool {
     matches!(ftype, "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL" | "DGRAM")
+}
+
+/// Split a multi-QSO daemon session log into individual QSO slices at `CONNECT` / `DISCONNECT`
+/// boundaries (keeping duplicate `CONNECT` retries within the same session together).
+pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
+    // Collect session start timestamps by walking TX and RX control events chronologically.
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Connect(f64),
+        SessionTraffic(f64),
+        Disconnect(f64),
+    }
+    let mut timeline: Vec<Ev> = Vec::new();
+    for t in &log.tx_events {
+        match t.ftype.as_str() {
+            "CONNECT" => timeline.push(Ev::Connect(t.ts_sec)),
+            "DISCONNECT" => timeline.push(Ev::Disconnect(t.ts_sec)),
+            "CONN_ACK" | "DATA" | "DATA_BURST" | "SACK" => timeline.push(Ev::SessionTraffic(t.ts_sec)),
+            _ => {}
+        }
+    }
+    for r in &log.rx_events {
+        if !r.hdr_ok {
+            continue;
+        }
+        match r.ftype.as_str() {
+            "CONNECT" => timeline.push(Ev::Connect(r.ts_sec)),
+            "DISCONNECT" => timeline.push(Ev::Disconnect(r.ts_sec)),
+            "CONN_ACK" | "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL" | "SACK" | "SHORT_SACK" => {
+                timeline.push(Ev::SessionTraffic(r.ts_sec));
+            }
+            _ => {}
+        }
+    }
+    timeline.sort_by(|a, b| {
+        let ta = match *a {
+            Ev::Connect(t) | Ev::SessionTraffic(t) | Ev::Disconnect(t) => t,
+        };
+        let tb = match *b {
+            Ev::Connect(t) | Ev::SessionTraffic(t) | Ev::Disconnect(t) => t,
+        };
+        ta.total_cmp(&tb)
+    });
+
+    let mut cut_starts: Vec<f64> = Vec::new();
+    let mut in_session = false;
+    let mut had_traffic_or_disconnect = false;
+    let mut last_connect_ts = f64::NEG_INFINITY;
+
+    for ev in timeline {
+        match ev {
+            Ev::Connect(t) => {
+                let is_dup_retry =
+                    in_session && !had_traffic_or_disconnect && (t - last_connect_ts) <= 45.0;
+                if !is_dup_retry {
+                    cut_starts.push(t);
+                    in_session = true;
+                    had_traffic_or_disconnect = false;
+                }
+                last_connect_ts = t;
+            }
+            Ev::SessionTraffic(t) => {
+                if !in_session {
+                    cut_starts.push(t);
+                    in_session = true;
+                }
+                had_traffic_or_disconnect = true;
+            }
+            Ev::Disconnect(_) => {
+                if in_session {
+                    had_traffic_or_disconnect = true;
+                }
+            }
+        }
+    }
+
+    if cut_starts.len() <= 1 {
+        return vec![log.clone()];
+    }
+
+    let mut slices = Vec::with_capacity(cut_starts.len());
+    for i in 0..cut_starts.len() {
+        let start = cut_starts[i] - 0.001;
+        let end = if i + 1 < cut_starts.len() {
+            cut_starts[i + 1] - 0.001
+        } else {
+            f64::INFINITY
+        };
+        let base = cut_starts[i];
+
+        let tx_events: Vec<ParsedTxEvent> = log
+            .tx_events
+            .iter()
+            .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+            .map(|e| {
+                let mut c = e.clone();
+                c.ts_sec = (c.ts_sec - base).max(0.0);
+                c
+            })
+            .collect();
+        let rx_events: Vec<ParsedRxEvent> = log
+            .rx_events
+            .iter()
+            .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+            .map(|e| {
+                let mut c = e.clone();
+                c.ts_sec = (c.ts_sec - base).max(0.0);
+                c
+            })
+            .collect();
+        let acm_steps: Vec<ParsedAcmStep> = log
+            .acm_steps
+            .iter()
+            .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+            .map(|e| {
+                let mut c = e.clone();
+                c.ts_sec = (c.ts_sec - base).max(0.0);
+                c
+            })
+            .collect();
+        let cw_id_events: Vec<(f64, f64)> = log
+            .cw_id_events
+            .iter()
+            .filter(|&&(t, _)| t >= start && t < end)
+            .map(|&(t, d)| ((t - base).max(0.0), d))
+            .collect();
+        let cw_id_sec: f64 = cw_id_events.iter().map(|&(_, d)| d).sum();
+
+        let has_data = tx_events
+            .iter()
+            .any(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
+            || rx_events
+                .iter()
+                .any(|r| r.hdr_ok && is_data_bearing_ftype(&r.ftype));
+        if !has_data {
+            continue;
+        }
+
+        let slice_narrow = if !acm_steps.is_empty() {
+            acm_steps.iter().all(|a| a.narrow_only)
+        } else {
+            let mut gears = tx_events
+                .iter()
+                .filter_map(|t| parse_gear_str(&t.gear))
+                .chain(
+                    rx_events
+                        .iter()
+                        .filter(|r| r.hdr_ok)
+                        .filter_map(|r| parse_gear_str(&r.gear)),
+                )
+                .peekable();
+            if gears.peek().is_some() {
+                gears.all(|g| g.is_narrow())
+            } else {
+                log.narrow_only
+            }
+        };
+
+        slices.push(ParsedSessionLog {
+            callsign: log.callsign.clone(),
+            dial_freq_hz: log.dial_freq_hz,
+            narrow_only: slice_narrow,
+            tx_events,
+            rx_events,
+            acm_steps,
+            cw_id_events,
+            cw_id_sec,
+            start_utc_hour: log
+                .start_utc_hour
+                .map(|h| (h + base / 3600.0).rem_euclid(24.0)),
+            start_utc_year_month: log.start_utc_year_month,
+        });
+    }
+
+    if slices.is_empty() {
+        vec![log.clone()]
+    } else {
+        slices
+    }
+}
+
+/// Reconstruct a synthetic receiver (`log_b`) view from a sender's own log using its TX
+/// `DATA`/`DATA_BURST` events paired with the peer's SACK SNR/EVM reports logged in `acm_step`.
+///
+/// Returns `None` if there are no acked TX data bursts backed by peer SNR reports (e.g. a
+/// sender-only log without `acm_step` telemetry).
+pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<ParsedSessionLog> {
+    let mut tx_by_seq: BTreeMap<u16, Vec<&ParsedTxEvent>> = BTreeMap::new();
+    for t in &tx_log.tx_events {
+        if matches!(t.ftype.as_str(), "DATA" | "DATA_BURST") {
+            tx_by_seq.entry(t.seq).or_default().push(t);
+        }
+    }
+    if tx_by_seq.is_empty() {
+        return None;
+    }
+
+    let mut acks_by_seq: BTreeMap<u16, Vec<&ParsedAcmStep>> = BTreeMap::new();
+    for a in &tx_log.acm_steps {
+        if matches!(a.trigger.as_str(), "sack_ack" | "sack_nack") && a.peer_snr_db.is_some() {
+            acks_by_seq.entry(a.seq).or_default().push(a);
+        }
+    }
+    if acks_by_seq.is_empty() {
+        return None;
+    }
+
+    let mut peer_call = String::new();
+    let mut rx_events: Vec<ParsedRxEvent> = Vec::new();
+    let mut narrow_votes = 0usize;
+    let mut wide_votes = 0usize;
+    let mut acked_count = 0usize;
+
+    for (seq, attempts) in &tx_by_seq {
+        let Some(steps) = acks_by_seq.get(seq) else {
+            continue;
+        };
+        for step in steps {
+            if peer_call.is_empty() && !step.peer.is_empty() {
+                peer_call = step.peer.clone();
+            }
+            if step.narrow_only {
+                narrow_votes += 1;
+            } else {
+                wide_votes += 1;
+            }
+            let Some(snr_db) = step.peer_snr_db else {
+                continue;
+            };
+            let matched_tx = attempts
+                .iter()
+                .rev()
+                .find(|t| t.rv == step.rv_used)
+                .copied()
+                .unwrap_or_else(|| *attempts.last().unwrap());
+            let gear = if !matched_tx.gear.is_empty() {
+                matched_tx.gear.clone()
+            } else {
+                step.tx_gear.clone()
+            };
+            if step.acked {
+                acked_count += 1;
+                rx_events.push(ParsedRxEvent {
+                    ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
+                    hdr_ok: true,
+                    pay_ok: true,
+                    ftype: matched_tx.ftype.clone(),
+                    src: tx_log.callsign.clone(),
+                    dst: if !matched_tx.dst.is_empty() {
+                        matched_tx.dst.clone()
+                    } else {
+                        peer_call.clone()
+                    },
+                    gear,
+                    seq: *seq,
+                    rv: step.rv_used,
+                    harq_rvs: attempts.len().max(1),
+                    payload_bytes: matched_tx.wire_bytes,
+                    snr_db,
+                    evm_db: step.peer_evm_db,
+                    delay_spread_ms: 0.0,
+                    coherence: 0.99,
+                    doppler_hz: 0.5,
+                    blanked_frac: 0.0,
+                    h_profile_db: Vec::new(),
+                });
+            } else {
+                rx_events.push(ParsedRxEvent {
+                    ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
+                    hdr_ok: true,
+                    pay_ok: false,
+                    ftype: String::new(),
+                    src: tx_log.callsign.clone(),
+                    dst: peer_call.clone(),
+                    gear,
+                    seq: *seq,
+                    rv: step.rv_used,
+                    harq_rvs: (step.rv_used as usize) + 1,
+                    payload_bytes: matched_tx.wire_bytes,
+                    snr_db,
+                    evm_db: step.peer_evm_db,
+                    delay_spread_ms: 0.0,
+                    coherence: 0.99,
+                    doppler_hz: 0.5,
+                    blanked_frac: 0.0,
+                    h_profile_db: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if acked_count == 0 {
+        return None;
+    }
+    rx_events.sort_by(|a, b| a.ts_sec.total_cmp(&b.ts_sec));
+    if peer_call.is_empty() {
+        peer_call = tx_log
+            .tx_events
+            .iter()
+            .find(|t| !t.dst.is_empty())
+            .map(|t| t.dst.clone())
+            .unwrap_or_else(|| "PEER".to_owned());
+    }
+
+    Some(ParsedSessionLog {
+        callsign: format!("{peer_call} (SACK)"),
+        dial_freq_hz: tx_log.dial_freq_hz,
+        narrow_only: narrow_votes > wide_votes,
+        tx_events: Vec::new(),
+        rx_events,
+        acm_steps: Vec::new(),
+        cw_id_events: Vec::new(),
+        cw_id_sec: 0.0,
+        start_utc_hour: tx_log.start_utc_hour,
+        start_utc_year_month: tx_log.start_utc_year_month,
+    })
+}
+
+/// Compute active transfer time and excluded silent operator idle pauses (`idle_pause_sec`).
+///
+/// Only completely silent stretches between consecutive forward bursts exceeding
+/// `max_idle_gap_sec` (with zero TX, RX, SACK, HDR_ONLY, or CW ID activity in `all_activity_ts`)
+/// are excluded as operator idle time. Protocol stalls with active retries, SACKs, or HDR_ONLY
+/// failures remain fully counted in `active_sec`.
+fn compute_active_transfer_time(
+    intervals: &[(f64, f64)],
+    all_activity_ts: &[f64],
+    max_idle_gap_sec: f64,
+) -> (f64, f64) {
+    if intervals.is_empty() {
+        return (1.0, 0.0);
+    }
+    let mut sorted: Vec<(f64, f64)> = intervals.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let raw_span = (sorted.last().unwrap().1 - sorted.first().unwrap().0).max(1.0);
+    if max_idle_gap_sec <= 0.0 || sorted.len() < 2 {
+        return (raw_span, 0.0);
+    }
+
+    let mut act: Vec<f64> = all_activity_ts.to_vec();
+    act.sort_by(|a, b| a.total_cmp(b));
+
+    let mut excluded = 0.0f64;
+    for w in sorted.windows(2) {
+        let end_prev = w[0].1;
+        let start_next = w[1].0;
+        let gap = start_next - end_prev;
+        if gap <= max_idle_gap_sec {
+            continue;
+        }
+        // Find the longest completely silent sub-interval inside [end_prev, start_next].
+        let mut cursor = end_prev;
+        for &t in &act {
+            if t <= end_prev {
+                continue;
+            }
+            if t >= start_next {
+                break;
+            }
+            let silent = t - cursor;
+            if silent > max_idle_gap_sec {
+                // Keep 2.0 s of normal turnaround margin and exclude the remaining dead air.
+                excluded += (silent - 2.0).max(0.0);
+            }
+            cursor = t;
+        }
+        let tail_silent = start_next - cursor;
+        if tail_silent > max_idle_gap_sec {
+            excluded += (tail_silent - 2.0).max(0.0);
+        }
+    }
+
+    let active = (raw_span - excluded).max(1.0);
+    (active, excluded)
 }
 
 /// Grade a real on-air QSO from sender log A (`log_a`) and optional receiver log B (`log_b`).
@@ -495,8 +982,169 @@ pub fn grade_on_air_qso(
     space_weather: Option<&SpaceWeatherSnapshot>,
     enable_voacap: bool,
 ) -> Result<OnAirGradeReport, String> {
+    grade_on_air_qso_with_options(
+        name,
+        log_a,
+        log_b,
+        meta,
+        space_weather,
+        enable_voacap,
+        GradeOptions {
+            max_idle_gap_sec: DEFAULT_MAX_IDLE_GAP_SEC,
+            split_sessions: false,
+        },
+    )
+}
+
+/// Grade one or more on-air QSOs from `log_a` (and optional `log_b`), auto-splitting multi-QSO
+/// daemon logs and grading single-sided TX sessions from peer SACK feedback when `log_b` is `None`.
+pub fn grade_on_air_sessions(
+    name: &str,
+    log_a: &ParsedSessionLog,
+    log_b: Option<&ParsedSessionLog>,
+    meta: Option<&QsoMetadata>,
+    space_weather: Option<&SpaceWeatherSnapshot>,
+    enable_voacap: bool,
+    opts: GradeOptions,
+) -> Result<Vec<OnAirGradeReport>, String> {
+    if log_b.is_some() || !opts.split_sessions {
+        let rep =
+            grade_single_leg_or_auto_tx(name, log_a, log_b, meta, space_weather, enable_voacap, opts)?;
+        return Ok(vec![rep]);
+    }
+
+    let sessions = split_session_log(log_a);
+    if sessions.len() <= 1 {
+        let s = sessions.first().unwrap_or(log_a);
+        let rep =
+            grade_single_leg_or_auto_tx(name, s, None, meta, space_weather, enable_voacap, opts)?;
+        return Ok(vec![rep]);
+    }
+
+    // Score every session slice that carried data, naming them `<name>_s1`, `<name>_s2`, ...
+    let mut reports: Vec<(usize, OnAirGradeReport)> = Vec::new();
+    for (idx, sess) in sessions.iter().enumerate() {
+        let tx_bytes: usize = sess
+            .tx_events
+            .iter()
+            .filter(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST") && t.rv == 0)
+            .map(|t| t.wire_bytes)
+            .sum();
+        let rx_bytes: usize = sess
+            .rx_events
+            .iter()
+            .filter(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype))
+            .map(|r| r.payload_bytes)
+            .sum();
+        let has_peer_tx = synthesize_peer_rx_from_tx_log(sess);
+        let tag = format!("{name}_s{}", idx + 1);
+
+        if tx_bytes >= 500 && rx_bytes >= 500 && has_peer_tx.is_some() {
+            if let Ok(r_tx) = grade_on_air_qso_with_options(
+                &format!("{tag}_tx"),
+                sess,
+                has_peer_tx.as_ref(),
+                meta,
+                space_weather,
+                enable_voacap,
+                opts,
+            ) {
+                reports.push((tx_bytes, r_tx));
+            }
+            if let Ok(r_rx) = grade_on_air_qso_with_options(
+                &format!("{tag}_rx"),
+                sess,
+                None,
+                meta,
+                space_weather,
+                enable_voacap,
+                opts,
+            ) {
+                reports.push((rx_bytes, r_rx));
+            }
+        } else if let Ok(rep) =
+            grade_single_leg_or_auto_tx(&tag, sess, None, meta, space_weather, enable_voacap, opts)
+        {
+            reports.push((tx_bytes.max(rx_bytes), rep));
+        }
+    }
+
+    if reports.is_empty() {
+        return Err(
+            "no gradable QSO data transfers found in the session log".to_owned(),
+        );
+    }
+
+    // Drop tiny handshake-only sessions (< 250 B) when substantial transfer QSOs are present.
+    let has_substantial = reports.iter().any(|(b, _)| *b >= 250);
+    let out: Vec<OnAirGradeReport> = reports
+        .into_iter()
+        .filter(|(b, _)| !has_substantial || *b >= 250)
+        .map(|(_, r)| r)
+        .collect();
+    Ok(out)
+}
+
+fn grade_single_leg_or_auto_tx(
+    name: &str,
+    log_a: &ParsedSessionLog,
+    log_b: Option<&ParsedSessionLog>,
+    meta: Option<&QsoMetadata>,
+    space_weather: Option<&SpaceWeatherSnapshot>,
+    enable_voacap: bool,
+    opts: GradeOptions,
+) -> Result<OnAirGradeReport, String> {
+    if log_b.is_some() {
+        return grade_on_air_qso_with_options(
+            name,
+            log_a,
+            log_b,
+            meta,
+            space_weather,
+            enable_voacap,
+            opts,
+        );
+    }
+    let tx_bytes: usize = log_a
+        .tx_events
+        .iter()
+        .filter(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST") && t.rv == 0)
+        .map(|t| t.wire_bytes)
+        .sum();
+    let rx_bytes: usize = log_a
+        .rx_events
+        .iter()
+        .filter(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype))
+        .map(|r| r.payload_bytes)
+        .sum();
+    if tx_bytes > 0 && (rx_bytes == 0 || tx_bytes > rx_bytes.saturating_mul(2)) {
+        if let Some(synth_b) = synthesize_peer_rx_from_tx_log(log_a) {
+            return grade_on_air_qso_with_options(
+                name,
+                log_a,
+                Some(&synth_b),
+                meta,
+                space_weather,
+                enable_voacap,
+                opts,
+            );
+        }
+    }
+    grade_on_air_qso_with_options(name, log_a, None, meta, space_weather, enable_voacap, opts)
+}
+
+fn grade_on_air_qso_with_options(
+    name: &str,
+    log_a: &ParsedSessionLog,
+    log_b: Option<&ParsedSessionLog>,
+    meta: Option<&QsoMetadata>,
+    space_weather: Option<&SpaceWeatherSnapshot>,
+    enable_voacap: bool,
+    opts: GradeOptions,
+) -> Result<OnAirGradeReport, String> {
     let rx_log = log_b.unwrap_or(log_a);
     let tx_log = log_a;
+    let paired_tx = log_b.is_some();
 
     // Identify data-bearing RX events on the receiver. Header-only bursts (payload CRC failed)
     // have no frame type and count as failed data bursts.
@@ -603,21 +1251,62 @@ pub fn grade_on_air_qso(
         Some(evms.iter().sum::<f64>() / (evms.len() as f64))
     };
 
-    // Compute transfer duration & payload bytes from paired logs (or metadata override)
-    let data_tx: Vec<&ParsedTxEvent> = tx_log
-        .tx_events
-        .iter()
-        .filter(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
-        .collect();
-    let transfer_time_sec = if data_tx.len() >= 2 {
-        let first = data_tx.first().unwrap();
-        let last = data_tx.last().unwrap();
-        ((last.ts_sec + last.dur_sec) - first.ts_sec).max(1.0)
-    } else if eval_rx.len() >= 2 {
-        (eval_rx.last().unwrap().ts_sec - eval_rx.first().unwrap().ts_sec).max(1.0)
+    // Compute active transfer duration & payload bytes from paired logs (or RX bursts when grading
+    // a single receiver log — never mixing the receiver's own reverse-direction Winlink TX prompts
+    // into forward transfer timing!).
+    let data_tx: Vec<&ParsedTxEvent> = if paired_tx {
+        tx_log
+            .tx_events
+            .iter()
+            .filter(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
+            .collect()
     } else {
-        data_tx.iter().map(|t| t.dur_sec).sum::<f64>().max(1.0)
+        Vec::new()
     };
+
+    let mut all_activity_ts: Vec<f64> = Vec::new();
+    for t in &tx_log.tx_events {
+        all_activity_ts.push(t.ts_sec);
+        if t.dur_sec > 0.0 {
+            all_activity_ts.push(t.ts_sec + t.dur_sec);
+        }
+    }
+    for r in &tx_log.rx_events {
+        all_activity_ts.push(r.ts_sec);
+    }
+    for &(t, d) in &tx_log.cw_id_events {
+        all_activity_ts.push(t);
+        if d > 0.0 {
+            all_activity_ts.push(t + d);
+        }
+    }
+    if let Some(b) = log_b {
+        for t in &b.tx_events {
+            all_activity_ts.push(t.ts_sec);
+        }
+        for r in &b.rx_events {
+            all_activity_ts.push(r.ts_sec);
+        }
+    }
+
+    let fwd_intervals: Vec<(f64, f64)> = if !data_tx.is_empty() {
+        data_tx
+            .iter()
+            .map(|t| (t.ts_sec, t.ts_sec + t.dur_sec.max(0.5)))
+            .collect()
+    } else {
+        eval_rx
+            .iter()
+            .map(|r| {
+                let dur = parse_gear_str(&r.gear)
+                    .map(|g| exact_burst_duration_sec(g, r.payload_bytes.max(32), r.rv))
+                    .unwrap_or(2.0);
+                ((r.ts_sec - dur).max(0.0), r.ts_sec)
+            })
+            .collect()
+    };
+    let (transfer_time_sec, idle_pause_sec) =
+        compute_active_transfer_time(&fwd_intervals, &all_activity_ts, opts.max_idle_gap_sec);
 
     let est_app_bytes = meta
         .and_then(|m| m.payload_bytes)
@@ -627,17 +1316,42 @@ pub fn grade_on_air_qso(
     } else {
         eval_rx.len()
     };
-    let harq_retry_air_sec: f64 = data_tx
-        .iter()
-        .filter(|t| t.rv > 0)
-        .map(|t| t.dur_sec)
-        .sum::<f64>()
-        + (tx_fwd_count.saturating_sub(rx_ok_n) as f64)
-            * (data_tx.first().map(|t| t.dur_sec).unwrap_or(2.0));
+    let harq_retry_air_sec: f64 = if !data_tx.is_empty() {
+        data_tx
+            .iter()
+            .filter(|t| t.rv > 0)
+            .map(|t| t.dur_sec)
+            .sum::<f64>()
+            + (tx_fwd_count.saturating_sub(rx_ok_n) as f64)
+                * (data_tx.first().map(|t| t.dur_sec).unwrap_or(2.0))
+    } else {
+        eval_rx
+            .iter()
+            .filter(|r| !r.pay_ok || r.rv > 0)
+            .map(|r| {
+                parse_gear_str(&r.gear)
+                    .map(|g| exact_burst_duration_sec(g, r.payload_bytes.max(32), r.rv))
+                    .unwrap_or(2.0)
+            })
+            .sum::<f64>()
+    };
 
+    let inferred_src = if !paired_tx {
+        eval_rx
+            .iter()
+            .find(|r| r.pay_ok && !r.src.is_empty())
+            .or_else(|| eval_rx.iter().find(|r| !r.src.is_empty()))
+            .map(|r| r.src.as_str())
+    } else {
+        None
+    };
     let dir_label = format!(
         "{} -> {}",
-        if tx_log.callsign.is_empty() { "A" } else { &tx_log.callsign },
+        inferred_src.unwrap_or(if tx_log.callsign.is_empty() {
+            "A"
+        } else {
+            &tx_log.callsign
+        }),
         if rx_log.callsign.is_empty() { "B" } else { &rx_log.callsign }
     );
 
@@ -710,6 +1424,7 @@ pub fn grade_on_air_qso(
         propagation,
         voacap,
         snr_vs_prop_median_db,
+        idle_pause_sec,
     })
 }
 
