@@ -3120,6 +3120,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohf-decode"
+version = "0.6.1-beta.3"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "num-complex",
+ "ohf-igate",
+ "ohf-phy",
+ "ohf-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ohf-ffi"
 version = "0.6.1-beta.3"
 dependencies = [

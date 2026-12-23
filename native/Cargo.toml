@@ -12,6 +12,7 @@ members = [
     "crates/ohf-tui",
     "crates/ohf-ffi",
     "crates/ohf-igate",
+    "crates/ohf-decode",
 ]
 
 [workspace.package]
