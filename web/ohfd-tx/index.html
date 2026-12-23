@@ -1,0 +1,766 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OHFD30 / OHFD60 / OHFD120 — Browser Audio Generator (WASM)</title>
+  <style>
+    :root {
+      --bg: #0b1017;
+      --panel: #131b26;
+      --panel-alt: #0f1620;
+      --border: #253245;
+      --text: #e6edf6;
+      --muted: #8ea1b8;
+      --accent: #38bdf8;
+      --accent-2: #f59e0b;
+      --ok: #34d399;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 1.25rem 1.5rem;
+      background: linear-gradient(180deg, #101824 0%, #0b1017 100%);
+    }
+    header h1 {
+      margin: 0 0 0.25rem 0;
+      font-size: 1.35rem;
+      letter-spacing: 0.01em;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      border: 1px solid #2b4560;
+      background: #122335;
+      color: var(--accent);
+      vertical-align: middle;
+      margin-left: 0.4rem;
+    }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 1.25rem 1.5rem 2.5rem;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 1.15rem;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.05rem 1.15rem;
+    }
+    .card h2 {
+      margin: 0 0 0.75rem 0;
+      font-size: 0.96rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.9rem;
+    }
+    .btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      padding: 0.45rem 0.8rem;
+      border-radius: 6px;
+      font-size: 0.84rem;
+      font-weight: 500;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary {
+      background: #0ea5e9;
+      border-color: #38bdf8;
+      color: #06121d;
+      font-weight: 700;
+    }
+    .btn.primary:hover { background: #38bdf8; }
+    .btn.danger {
+      background: #7f1d1d;
+      border-color: #ef4444;
+      color: #fecaca;
+    }
+    .btn.small {
+      padding: 0.3rem 0.6rem;
+      font-size: 0.78rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.65rem 0.8rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.65rem 0.8rem;
+    }
+    @media (max-width: 560px) {
+      .grid, .grid-3 { grid-template-columns: 1fr; }
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    input, select {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.42rem 0.55rem;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .section-sep {
+      border-top: 1px solid var(--border);
+      margin: 0.9rem 0 0.8rem;
+      padding-top: 0.8rem;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: center;
+      margin-top: 0.9rem;
+    }
+    .status {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      margin-top: 0.6rem;
+      min-height: 1.2rem;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    canvas {
+      width: 100%;
+      height: 148px;
+      background: #080d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      display: block;
+    }
+    .legend {
+      display: flex;
+      gap: 1rem;
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-top: 0.35rem;
+      font-family: var(--mono);
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 0.3rem;
+      vertical-align: middle;
+    }
+    pre {
+      background: #080d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.7rem 0.8rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      overflow-x: auto;
+      margin: 0.45rem 0 0;
+      color: #dbeafe;
+    }
+    .kv {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 0.25rem 0.75rem;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      margin-top: 0.55rem;
+    }
+    .kv dt { color: var(--muted); }
+    .kv dd { margin: 0; word-break: break-all; }
+    .hidden { display: none; }
+    .cap-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem 0.75rem;
+      margin-top: 0.35rem;
+    }
+    .cap-grid label {
+      flex-direction: row;
+      align-items: center;
+      gap: 0.3rem;
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>OHFD30 / OHFD60 / OHFD120 Audio Generator <span class="badge">WASM &bull; 100% Client-Side</span></h1>
+    <p>Encode open-hf-2800 asynchronous deep-SNR 8-FSK beacons &amp; telemetry in your browser &mdash; play live USB audio, export a <code>.wav</code> for <code>ohfd-decode</code>, or copy ready-to-upload <code>Etherkit JTEncode v1.6.0</code> Arduino code.</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1. Frame &amp; Payload</h2>
+      <div class="presets">
+        <button class="btn small" data-preset="pota">POTA QRP Beacon</button>
+        <button class="btn small" data-preset="weather">Solar Weather (Schema 2)</button>
+        <button class="btn small" data-preset="balloon">Pico-Balloon (Schema 1)</button>
+        <button class="btn small" data-preset="submw">Sub-Milliwatt (-10 dBm)</button>
+        <button class="btn small" data-preset="text">Short Text (Schema 4)</button>
+      </div>
+
+      <div class="grid-3">
+        <label>Mode Tier
+          <select id="tier">
+            <option value="0">OHFD30 (27.52 s, 6.25 Hz)</option>
+            <option value="1">OHFD60 (55.04 s, 3.125 Hz)</option>
+            <option value="2">OHFD120 (110.08 s, 1.5625 Hz)</option>
+          </select>
+        </label>
+        <label>Callsign (2..8 chars)
+          <input id="callsign" type="text" maxlength="8" value="N0CALL" />
+        </label>
+        <label>SSID (0..15)
+          <input id="ssid" type="number" min="0" max="15" value="0" />
+        </label>
+        <label>Grid (4/6 char or empty)
+          <input id="grid" type="text" maxlength="6" value="CN85kc" placeholder="NO_FIX" />
+        </label>
+        <label>TX Power (dBm or blank=N/A)
+          <input id="powerDbm" type="number" min="-30" max="60" value="10" placeholder="N/A" />
+        </label>
+        <label>Sequence (0..7)
+          <input id="seq" type="number" min="0" max="7" value="0" />
+        </label>
+      </div>
+
+      <div class="section-sep">
+        <label>Payload Schema (0..7)
+          <select id="schema">
+            <option value="0">Schema 0 — Propagation Beacon (caps + 5-char tag)</option>
+            <option value="1">Schema 1 — High-Altitude Balloon / Mobile Tracker</option>
+            <option value="2">Schema 2 — Weather / Solar Site Monitor</option>
+            <option value="3">Schema 3 — APRS T# Telemetry (4 ch + 6 dig)</option>
+            <option value="4">Schema 4 — Short Text / POTA / SOTA (6 chars)</option>
+            <option value="5">Schema 5 — Extended Callsign (chars 9..11)</option>
+            <option value="6">Schema 6 — High-Precision Position</option>
+            <option value="7">Schema 7 — Raw 38-bit Hex</option>
+          </select>
+        </label>
+
+        <!-- Schema 0 -->
+        <div id="pane-0" class="schema-pane" style="margin-top:0.65rem;">
+          <label>Tag (up to 5 chars)
+            <input id="s0-tag" type="text" maxlength="5" value="POTA!" />
+          </label>
+          <div class="cap-grid">
+            <label><input type="checkbox" class="s0-cap" value="1" checked />QRP</label>
+            <label><input type="checkbox" class="s0-cap" value="2" checked />POTA</label>
+            <label><input type="checkbox" class="s0-cap" value="4" />SOTA</label>
+            <label><input type="checkbox" class="s0-cap" value="8" />IGATE</label>
+            <label><input type="checkbox" class="s0-cap" value="16" />BBS</label>
+            <label><input type="checkbox" class="s0-cap" value="32" />WINLINK</label>
+            <label><input type="checkbox" class="s0-cap" value="64" />WIDE</label>
+            <label><input type="checkbox" class="s0-cap" value="128" />SPOTTER</label>
+          </div>
+        </div>
+
+        <!-- Schema 1 -->
+        <div id="pane-1" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid-3">
+            <label>Grid8 Suffix (0..99)<input id="s1-g8" type="number" min="0" max="99" value="47" /></label>
+            <label>Altitude (m)<input id="s1-alt" type="number" min="0" max="30660" value="12360" /></label>
+            <label>Temp (&deg;C)<input id="s1-temp" type="number" min="-64" max="62" value="-48" /></label>
+            <label>Voltage (mV)<input id="s1-mv" type="number" min="1800" max="5520" value="3600" /></label>
+            <label>Speed (kt)<input id="s1-spd" type="number" min="0" max="150" value="65" /></label>
+            <label>Status (0..3)<input id="s1-st" type="number" min="0" max="3" value="1" /></label>
+          </div>
+          <label style="flex-direction:row;align-items:center;gap:0.4rem;margin-top:0.45rem;color:var(--text);">
+            <input id="s1-gps" type="checkbox" checked /> Live GPS Fix
+          </label>
+        </div>
+
+        <!-- Schema 2 -->
+        <div id="pane-2" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid-3">
+            <label>Voltage (dV, 48=4.8V)<input id="s2-dv" type="number" min="0" max="252" value="48" /></label>
+            <label>Temp (&deg;C)<input id="s2-temp" type="number" min="-45" max="81" value="14" /></label>
+            <label>Pressure (hPa)<input id="s2-hpa" type="number" min="920" max="1046" value="1016" /></label>
+            <label>Humidity (%)<input id="s2-hum" type="number" min="0" max="100" value="62" /></label>
+            <label>Wind (kt)<input id="s2-wind" type="number" min="0" max="60" value="6" /></label>
+            <label>Alarm Flags (0..63)<input id="s2-alm" type="number" min="0" max="63" value="2" /></label>
+          </div>
+        </div>
+
+        <!-- Schema 3 -->
+        <div id="pane-3" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid-3">
+            <label>Ch 0 (0..255)<input id="s3-c0" type="number" min="0" max="255" value="12" /></label>
+            <label>Ch 1 (0..255)<input id="s3-c1" type="number" min="0" max="255" value="128" /></label>
+            <label>Ch 2 (0..255)<input id="s3-c2" type="number" min="0" max="255" value="200" /></label>
+            <label>Ch 3 (0..255)<input id="s3-c3" type="number" min="0" max="255" value="45" /></label>
+            <label>Digital Bits (0..63)<input id="s3-dig" type="number" min="0" max="63" value="5" /></label>
+          </div>
+        </div>
+
+        <!-- Schema 4 -->
+        <div id="pane-4" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid">
+            <label>Category (0..3)
+              <select id="s4-cat">
+                <option value="0">0 — General</option>
+                <option value="1" selected>1 — POTA / SOTA</option>
+                <option value="2">2 — EmComm</option>
+                <option value="3">3 — Experiment</option>
+              </select>
+            </label>
+            <label>Text (up to 6 chars)<input id="s4-text" type="text" maxlength="6" value="US3186" /></label>
+          </div>
+        </div>
+
+        <!-- Schema 5 -->
+        <div id="pane-5" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid-3">
+            <label>Suffix (1..3 chars)<input id="s5-suf" type="text" maxlength="3" value="B/P" /></label>
+            <label>Caps (0..255)<input id="s5-caps" type="number" min="0" max="255" value="1" /></label>
+            <label>Aux14 (0..16383)<input id="s5-aux" type="number" min="0" max="16383" value="0" /></label>
+          </div>
+        </div>
+
+        <!-- Schema 6 -->
+        <div id="pane-6" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <div class="grid-3">
+            <label>Lat Sub7 (0..127)<input id="s6-lat" type="number" min="0" max="127" value="64" /></label>
+            <label>Lon Sub7 (0..127)<input id="s6-lon" type="number" min="0" max="127" value="64" /></label>
+            <label>Course6 (0..63)<input id="s6-crs" type="number" min="0" max="63" value="18" /></label>
+            <label>Speed (0..63 kt)<input id="s6-spd" type="number" min="0" max="63" value="12" /></label>
+            <label>Voltage (mV)<input id="s6-mv" type="number" min="1800" max="5580" value="4100" /></label>
+            <label>Temp (&deg;C)<input id="s6-temp" type="number" min="-64" max="62" value="18" /></label>
+          </div>
+        </div>
+
+        <!-- Schema 7 -->
+        <div id="pane-7" class="schema-pane hidden" style="margin-top:0.65rem;">
+          <label>Raw 38-bit Hex (max 10 hex digits)
+            <input id="s7-hex" type="text" maxlength="10" value="2a55aa1234" />
+          </label>
+        </div>
+      </div>
+
+      <div class="section-sep">
+        <h2>2. Audio &amp; Channel Simulation</h2>
+        <div class="grid-3">
+          <label>Tone-0 Audio Freq (Hz)
+            <input id="tone0Hz" type="number" min="400" max="3000" step="1" value="2575" />
+          </label>
+          <label>Sample Rate
+            <select id="sampleRate">
+              <option value="48000" selected>48000 Hz (rig / soundcard)</option>
+              <option value="12000">12000 Hz (Kiwi / skimmer)</option>
+            </select>
+          </label>
+          <label>Simulated Drift (Hz/min)
+            <input id="drift" type="number" min="-4" max="4" step="0.1" value="0" />
+          </label>
+          <label>Optional AWGN SNR (dB / 2.5 kHz)
+            <input id="snrDb" type="number" min="-30" max="20" step="1" value="" placeholder="Clean (no noise)" />
+          </label>
+          <label style="justify-content:flex-end;">
+            <button id="btnRandFreq" class="btn small" type="button">Randomize in 2500&ndash;2700 Hz</button>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button id="btnPlay" class="btn primary" type="button">&#9654; Play Live Audio</button>
+          <button id="btnStop" class="btn danger hidden" type="button">&#9632; Stop</button>
+          <button id="btnWav" class="btn" type="button">&#8681; Download .WAV</button>
+        </div>
+        <div id="status" class="status">Loading ohfd_encode.wasm&hellip;</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Encoded 8-FSK Symbol Stream</h2>
+      <canvas id="toneCanvas" width="520" height="148"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:#f59e0b"></i>4&times;7 Costas Sync</span>
+        <span><i class="dot" style="background:#38bdf8"></i>144 Gray 8-FSK Data</span>
+        <span id="playProgress"></span>
+      </div>
+
+      <dl class="kv">
+        <dt>raw_hex (15 B)</dt><dd id="outHex">&mdash;</dd>
+        <dt>CRC-24Q</dt><dd id="outCrc">&mdash;</dd>
+        <dt>Duration / BW</dt><dd id="outMeta">&mdash;</dd>
+        <dt>172 Tones</dt><dd id="outTones" style="font-size:0.72rem;color:var(--muted);">&mdash;</dd>
+      </dl>
+
+      <div class="section-sep">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <h2 style="margin:0;">4. Arduino JTEncode v1.6.0 Code</h2>
+          <button id="btnCopyCode" class="btn small" type="button">Copy Snippet</button>
+        </div>
+        <pre id="outCode"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import {
+      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet
+    } from "./ohfd-audio.js";
+
+    const $ = (id) => document.getElementById(id);
+    let ohfd = null;
+    let lastEncoded = null;
+    let audioCtx = null;
+    let activeSrc = null;
+    let playStartCtxTime = 0;
+    let playDurationSec = 0;
+    let rafId = 0;
+
+    function getParams() {
+      const schema = Number($("schema").value);
+      let payload = {};
+      if (schema === 0) {
+        let caps = 0;
+        document.querySelectorAll(".s0-cap:checked").forEach((el) => { caps |= Number(el.value); });
+        payload = { caps, tag: $("s0-tag").value };
+      } else if (schema === 1) {
+        payload = {
+          grid8Suffix: $("s1-g8").value,
+          altitudeM: $("s1-alt").value,
+          tempC: $("s1-temp").value,
+          voltageMv: $("s1-mv").value,
+          speedKt: $("s1-spd").value,
+          gpsLive: $("s1-gps").checked,
+          statusBits: $("s1-st").value,
+        };
+      } else if (schema === 2) {
+        payload = {
+          voltageDv: $("s2-dv").value,
+          tempC: $("s2-temp").value,
+          pressureHpa: $("s2-hpa").value,
+          humidityPct: $("s2-hum").value,
+          windKt: $("s2-wind").value,
+          alarmFlags: $("s2-alm").value,
+        };
+      } else if (schema === 3) {
+        payload = {
+          ch: [$("s3-c0").value, $("s3-c1").value, $("s3-c2").value, $("s3-c3").value],
+          digitalBits: $("s3-dig").value,
+        };
+      } else if (schema === 4) {
+        payload = { category: $("s4-cat").value, text: $("s4-text").value };
+      } else if (schema === 5) {
+        payload = { suffix3: $("s5-suf").value, caps: $("s5-caps").value, aux14: $("s5-aux").value };
+      } else if (schema === 6) {
+        payload = {
+          latSub7: $("s6-lat").value, lonSub7: $("s6-lon").value,
+          courseDeg6: $("s6-crs").value, speedKt: $("s6-spd").value,
+          voltageMv: $("s6-mv").value, tempC: $("s6-temp").value,
+        };
+      } else {
+        payload = { rawHex: $("s7-hex").value };
+      }
+      return {
+        tier: Number($("tier").value),
+        callsign: $("callsign").value,
+        ssid: Number($("ssid").value),
+        grid: $("grid").value,
+        powerDbm: $("powerDbm").value === "" ? null : Number($("powerDbm").value),
+        seq: Number($("seq").value),
+        schema,
+        payload,
+      };
+    }
+
+    function isSyncPos(i) {
+      return (i < 7) || (i >= 55 && i < 62) || (i >= 110 && i < 117) || (i >= 165);
+    }
+
+    function drawSymbols(syms, progressFrac = -1) {
+      const canvas = $("toneCanvas");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      // Horizontal tone grid (0..7)
+      ctx.strokeStyle = "#1a2433";
+      ctx.lineWidth = 1;
+      for (let t = 0; t < 8; t++) {
+        const y = h - 14 - (t * (h - 26)) / 7;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+      if (!syms) return;
+
+      const stepX = w / syms.length;
+      for (let i = 0; i < syms.length; i++) {
+        const tone = syms[i];
+        const x = i * stepX;
+        const y = h - 14 - (tone * (h - 26)) / 7;
+        ctx.fillStyle = isSyncPos(i) ? "#f59e0b" : "#38bdf8";
+        ctx.fillRect(x, y - 3.5, Math.max(1.8, stepX - 0.5), 7);
+      }
+      if (progressFrac >= 0 && progressFrac <= 1) {
+        const px = progressFrac * w;
+        ctx.strokeStyle = "#34d399";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, h);
+        ctx.stroke();
+      }
+    }
+
+    function setStatus(msg, cls = "") {
+      const el = $("status");
+      el.textContent = msg;
+      el.className = "status " + cls;
+    }
+
+    function refreshEncode() {
+      if (!ohfd) return;
+      const params = getParams();
+      try {
+        lastEncoded = ohfd.encodeFrame(params);
+        const t = lastEncoded.tierInfo;
+        const f0 = Number($("tone0Hz").value);
+        $("outHex").textContent = lastEncoded.rawHex;
+        $("outCrc").textContent = "0x" + lastEncoded.crc24Hex;
+        $("outMeta").textContent = `${t.name} | ${t.durationSec.toFixed(2)} s | df=${t.dfHz} Hz | ${f0.toFixed(1)}..${(f0 + 7 * t.dfHz).toFixed(1)} Hz (${t.bwHz} Hz BW)`;
+        $("outTones").textContent = Array.from(lastEncoded.symbols).join("");
+        $("outCode").textContent = generateArduinoSnippet(params);
+        if (!activeSrc) drawSymbols(lastEncoded.symbols);
+        setStatus("Ready — 172 valid 8-FSK symbols encoded by ohfd_encode.wasm.", "ok");
+      } catch (err) {
+        lastEncoded = null;
+        $("outHex").textContent = "—";
+        $("outCrc").textContent = "—";
+        $("outMeta").textContent = "—";
+        $("outTones").textContent = "—";
+        $("outCode").textContent = "// Fix invalid frame field(s) above to generate code.";
+        if (!activeSrc) drawSymbols(null);
+        setStatus(err.message, "err");
+      }
+    }
+
+    function showSchemaPane(s) {
+      document.querySelectorAll(".schema-pane").forEach((el) => el.classList.add("hidden"));
+      $("pane-" + s).classList.remove("hidden");
+    }
+
+    function stopAudio() {
+      if (activeSrc) {
+        try { activeSrc.stop(); } catch {}
+        activeSrc = null;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      $("btnStop").classList.add("hidden");
+      $("btnPlay").classList.remove("hidden");
+      $("playProgress").textContent = "";
+      if (lastEncoded) drawSymbols(lastEncoded.symbols);
+    }
+
+    function buildAudio(fsOverride = null) {
+      refreshEncode();
+      if (!lastEncoded) return null;
+      const fs = fsOverride ?? Number($("sampleRate").value);
+      return {
+        fs,
+        samples: modulateOhfdAudio(lastEncoded.symbols, lastEncoded.tierInfo.id, {
+          sampleRate: fs,
+          tone0Hz: Number($("tone0Hz").value),
+          driftHzPerMin: Number($("drift").value),
+          snr2500Db: $("snrDb").value === "" ? null : Number($("snrDb").value),
+        }),
+      };
+    }
+
+    $("btnPlay").addEventListener("click", async () => {
+      stopAudio();
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) throw new Error("WebAudio API not available in this browser");
+        if (!audioCtx) audioCtx = new AudioCtx();
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+        const built = buildAudio(audioCtx.sampleRate);
+        if (!built || !lastEncoded) return;
+
+        // Snapshot encoded frame so live form edits never affect active playback or tick().
+        const playing = lastEncoded;
+        const buf = audioCtx.createBuffer(1, built.samples.length, built.fs);
+        buf.getChannelData(0).set(built.samples);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        src.onended = () => {
+          if (activeSrc === src) stopAudio();
+        };
+
+        activeSrc = src;
+        playStartCtxTime = audioCtx.currentTime;
+        playDurationSec = built.samples.length / built.fs;
+        src.start();
+
+        $("btnPlay").classList.add("hidden");
+        $("btnStop").classList.remove("hidden");
+        setStatus(`Transmitting ${playing.tierInfo.name} (${playDurationSec.toFixed(1)} s @ ${built.fs} Hz)...`, "ok");
+
+        const tick = () => {
+          if (activeSrc !== src) return;
+          const elapsed = audioCtx.currentTime - playStartCtxTime;
+          const frac = Math.min(1, Math.max(0, (elapsed - 0.5) / playing.tierInfo.durationSec));
+          $("playProgress").textContent = `${elapsed.toFixed(1)}s / ${playDurationSec.toFixed(1)}s`;
+          drawSymbols(playing.symbols, frac);
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+      } catch (err) {
+        stopAudio();
+        setStatus(`Audio playback failed: ${err.message}`, "err");
+      }
+    });
+
+    $("btnStop").addEventListener("click", () => {
+      stopAudio();
+      setStatus("Playback stopped.", "");
+    });
+
+    $("btnWav").addEventListener("click", () => {
+      const built = buildAudio();
+      if (!built) return;
+      const wavBuf = encodeWav16(built.samples, built.fs);
+      const blob = new Blob([wavBuf], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const call = ($("callsign").value.trim() || "ohfd").replace(/[^A-Za-z0-9]/g, "_");
+      a.href = url;
+      a.download = `${call}_${lastEncoded.tierInfo.name.toLowerCase()}_${built.fs}hz.wav`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setStatus(`Downloaded ${a.download} (${(wavBuf.byteLength / 1024).toFixed(1)} KiB).`, "ok");
+    });
+
+    $("btnRandFreq").addEventListener("click", () => {
+      const tier = OHFD_TIERS[Number($("tier").value)];
+      const span = Math.max(10, 150 - Math.ceil(tier.bwHz));
+      const f0 = 2600 - 75 + Math.floor(Math.random() * span);
+      $("tone0Hz").value = String(f0);
+      refreshEncode();
+    });
+
+    $("btnCopyCode").addEventListener("click", async () => {
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) {
+          throw new Error("Clipboard API requires HTTPS or localhost");
+        }
+        await navigator.clipboard.writeText($("outCode").textContent);
+        setStatus("Copied Arduino JTEncode snippet to clipboard.", "ok");
+      } catch (err) {
+        setStatus(`Copy failed: ${err.message}`, "err");
+      }
+    });
+
+    const PRESETS = {
+      pota: () => {
+        $("tier").value = "0"; $("callsign").value = "N0CALL"; $("ssid").value = "0";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "0";
+        $("schema").value = "0"; showSchemaPane(0); $("s0-tag").value = "POTA!";
+        document.querySelectorAll(".s0-cap").forEach((c) => { c.checked = (c.value === "1" || c.value === "2"); });
+      },
+      weather: () => {
+        $("tier").value = "1"; $("callsign").value = "N0CALL"; $("ssid").value = "2";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "1";
+        $("schema").value = "2"; showSchemaPane(2);
+        $("s2-dv").value = "48"; $("s2-temp").value = "14"; $("s2-hpa").value = "1016";
+        $("s2-hum").value = "62"; $("s2-wind").value = "6"; $("s2-alm").value = "2";
+      },
+      balloon: () => {
+        $("tier").value = "1"; $("callsign").value = "N0CALL"; $("ssid").value = "11";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "2";
+        $("schema").value = "1"; showSchemaPane(1);
+        $("s1-g8").value = "47"; $("s1-alt").value = "12360"; $("s1-temp").value = "-48";
+        $("s1-mv").value = "3600"; $("s1-spd").value = "65"; $("s1-gps").checked = true; $("s1-st").value = "1";
+      },
+      submw: () => {
+        $("tier").value = "2"; $("callsign").value = "N0CALL"; $("ssid").value = "0";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "-10"; $("seq").value = "3";
+        $("schema").value = "0"; showSchemaPane(0); $("s0-tag").value = "100UW";
+        document.querySelectorAll(".s0-cap").forEach((c) => { c.checked = (c.value === "1"); });
+      },
+      text: () => {
+        $("tier").value = "0"; $("callsign").value = "N0CALL"; $("ssid").value = "0";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "4";
+        $("schema").value = "4"; showSchemaPane(4); $("s4-cat").value = "1"; $("s4-text").value = "US3186";
+      },
+    };
+
+    document.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        PRESETS[btn.dataset.preset]();
+        refreshEncode();
+      });
+    });
+
+    $("schema").addEventListener("change", () => {
+      showSchemaPane(Number($("schema").value));
+      refreshEncode();
+    });
+    document.querySelectorAll("input, select").forEach((el) => {
+      el.addEventListener("input", refreshEncode);
+      el.addEventListener("change", refreshEncode);
+    });
+
+    loadOhfdWasm("./ohfd_encode.wasm")
+      .then((mod) => {
+        ohfd = mod;
+        refreshEncode();
+      })
+      .catch((err) => {
+        setStatus(`Failed to load ohfd_encode.wasm: ${err.message} (serve over HTTP, not file://)`, "err");
+      });
+  </script>
+</body>
+</html>

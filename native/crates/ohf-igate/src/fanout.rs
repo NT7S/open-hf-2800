@@ -161,6 +161,7 @@ impl Stats {
 pub struct OhfIgate {
     tx: SyncSender<IgateMsg>,
     stop_flag: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     stats: Arc<Stats>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -264,9 +265,11 @@ impl OhfIgate {
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<IgateMsg>(CHANNEL_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::new());
 
         let stop_bg = Arc::clone(&stop_flag);
+        let drain_bg = Arc::clone(&draining);
         let stats_bg = Arc::clone(&stats);
         let dedupe_dur = Duration::from_secs(cfg.min_dedupe_sec.max(1));
 
@@ -279,10 +282,17 @@ impl OhfIgate {
                 let mut tnc2_dedup: HashMap<(String, Vec<u8>), Instant> = HashMap::new();
                 let mut login_call = cfg.local_callsign.clone();
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let msg = match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(m) => m,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                    let msg = if drain_bg.load(Ordering::Relaxed) {
+                        match rx.try_recv() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(m) => m,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     };
                     if let Some(ref src_fn) = cfg.callsign_source {
                         let cur = src_fn().trim().to_ascii_uppercase();
@@ -415,6 +425,7 @@ impl OhfIgate {
         Self {
             tx,
             stop_flag,
+            draining,
             stats,
             worker: Mutex::new(Some(worker)),
         }
@@ -449,6 +460,26 @@ impl OhfIgate {
 
     pub fn stats(&self) -> IgateStatsSnapshot {
         self.stats.snap()
+    }
+
+    /// Drain queued messages up to `timeout` before stopping the worker thread.
+    /// Never blocks on a full channel; keeps draining until empty or `timeout` expires,
+    /// then sets `stop_flag` and detaches if a transport is still blocked.
+    pub fn drain_and_stop(&self, timeout: Duration) {
+        self.draining.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(IgateMsg::Shutdown);
+        if let Some(h) = self.worker.lock().unwrap().take() {
+            let deadline = Instant::now() + timeout;
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.stop_flag.store(true, Ordering::SeqCst);
+                drop(h);
+            }
+        }
     }
 
     /// Stop the worker thread, waiting up to 2 seconds before detaching.
@@ -790,5 +821,61 @@ mod tests {
         igate.stop();
         assert_eq!(*logins.lock().unwrap(), vec!["NT7S-10".to_owned()]);
         assert_eq!(sent.lock().unwrap()[0], "W7AW>APOHF1,qAO,NT7S-10:>hello");
+    }
+
+    #[test]
+    fn drain_and_stop_delivers_queued_items_and_bounds_blocking_sink() {
+        struct CountingAprs(Arc<Mutex<Vec<String>>>);
+        impl AprsIsTransport for CountingAprs {
+            fn send_packet(&mut self, line: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push(line.to_owned());
+                Ok(())
+            }
+        }
+
+        // Part 1: immediate drain_and_stop delivers all queued items with no sleep.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let cfg = IgateConfig {
+            local_callsign: "K7RX".into(),
+            aprs_enabled: true,
+            ..Default::default()
+        };
+        let igate = OhfIgate::start_with_transports(
+            cfg.clone(),
+            Some(Box::new(CountingAprs(Arc::clone(&sent)))),
+            None,
+            None,
+            None,
+        );
+        for seq in 0..3u8 {
+            igate.submit_ohfd(balloon_event(seq));
+        }
+        igate.drain_and_stop(Duration::from_secs(2));
+        assert_eq!(sent.lock().unwrap().len(), 3, "all 3 queued frames must drain");
+
+        // Part 2: sink blocking longer than drain timeout returns promptly at deadline.
+        struct BlockingAprs;
+        impl AprsIsTransport for BlockingAprs {
+            fn send_packet(&mut self, _line: &str) -> Result<(), String> {
+                thread::sleep(Duration::from_secs(2));
+                Ok(())
+            }
+        }
+        let igate2 = OhfIgate::start_with_transports(
+            cfg,
+            Some(Box::new(BlockingAprs)),
+            None,
+            None,
+            None,
+        );
+        igate2.submit_ohfd(balloon_event(1));
+        thread::sleep(Duration::from_millis(30)); // let worker enter send_packet
+        let t0 = Instant::now();
+        igate2.drain_and_stop(Duration::from_millis(120));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "drain_and_stop should bound blocking sink around 120 ms, took {elapsed:?}"
+        );
     }
 }
