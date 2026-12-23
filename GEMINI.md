@@ -1546,6 +1546,160 @@ Checks below ran on `cursor`, which is not `ghostwheel`.
 - The three `#124` diagnostics ZIPs were not re-decoded. The HARQ, ACM, and weak-SNR
   cases were checked with the committed regressions and the ID-burst probe above.
 
+## PR #128 (ohf-scorecard auto-split, single-sided TX grading, idle-gap exclusion): review notes (2026-12-23)
+
+Reviewed `feat/ohf-scorecard-auto-sessions-tx-idle` at `661f25b` against `main` (`81e3dcf`).
+Do the fixes on `feat/ohf-scorecard-auto-sessions-tx-idle`. Every fix gets a regression test
+that fails without the fix. Review only: the feature branch was not edited. Live L2 is
+Python `modem/open_hf_l2` and Rust `ohf-l2`. `random` did not resolve from the review host.
+Checks below ran on `cursor`, which is not `ghostwheel`.
+
+**Verified correct:**
+- `split_session_log` cuts on our `CONNECT`/`DISCONNECT`, keeps duplicate `CONNECT`
+  retries within 45 s, ignores an overheard third-party `CONNECT`, keeps a pre-`CONNECT`
+  `DGRAM` in its own slice, and records per-slice dial frequency. The committed split
+  test covers those cases.
+- A silent pause longer than `--max-idle-gap` (default 30 s) is excluded from
+  `transfer_time_sec`. QRN, beacons, and third-party frames do not fill that pause.
+  A HARQ stall with `HDR_ONLY` failures every 15 s stays fully counted. `--max-idle-gap 0`
+  restores the raw span. A single rebased RX burst keeps its PHY duration.
+- Single-sided RX grading times the forward bursts from `eval_rx` and labels
+  `<PEER> -> <ME>`. A split bidirectional session with both legs `>= 500 B` emits
+  `_tx` and `_rx`.
+- Zip loading prefers a traffic-bearing `ohf_session_*.jsonl`, skips
+  `ohfd_decodes_*.jsonl` and a newer startup-only log, and does not let
+  `report.json` `narrow_only` override wide bursts.
+- A wide session that fell back to `G0` stays `OHF2800` when graded from synthesized
+  SACK SNR. Digital twin keeps `max_idle_gap_sec = 0` so the replay timeline stays
+  aligned with the raw SNR trace.
+- Local checks: `cargo test -p ohf-bench --release --locked` passed (4 lib tests,
+  4 capacity, 6 channel, 2 coaching, 17 QSO-efficiency). The PR text says 27/27;
+  that count matches the integration tests other than the two coaching tests.
+  `cargo clippy -p ohf-bench --release --locked --all-targets -- -D warnings` was clean.
+- CI on `661f25b` at notes time: Linux Native Rust Tests, Clippy, Interop & Resource
+  Budgets; Linux ARM64 Rust Tests & Clippy; Linux ARM64 smoke; Linux x86_64 smoke;
+  and Arch smoke succeeded. Python L2, Windows x64, and macOS ARM64 were still running.
+
+**High:**
+
+1. **A partial SACK is graded as delivery of the whole burst, and the selective retry is
+   counted again.** `synthesize_peer_rx_from_tx_log` treats `sack_partial` and
+   `sack_late_rechunk` as full success and copies the matched TX `wire_bytes` into
+   `payload_bytes` (`native/crates/ohf-bench/src/scorecard/bundle.rs` lines 1042–1066).
+   On a partial SACK the engine ACKs only the bitmap bits, queues the missing subframes,
+   and clears `in_flight` (`native/crates/ohf-l2/src/engine.rs` lines 11686–11733). The
+   retry is a new frame with a new seq (`engine.rs` lines 1744 and 1872). The sender log
+   has no ACK bitmap, so the grader cannot see which bytes actually landed.
+   Confirmed on this head: a 1600 B `DATA_BURST` with `sack_partial`, then a 400 B retry
+   on the next seq with `sack_ack`, synthesized 2000 payload bytes and graded
+   `bytes_delivered = 1952`. A full ACK of the same 1600 B burst grades 1576 B. The
+   committed test `sack_synthesis_handles_partial_late_rechunk_repeated_seq_rv3_and_wide_g0_scale`
+   locks the over-count in: it asserts the partial burst is 907 B and the following
+   400 B retry is also delivered (`tests/qso_efficiency_tests.rs` lines 633–637).
+   Do not count a `sack_partial` burst as fully delivered. Count only bytes the later
+   retry ACK confirms, or log the acked subframe bytes on `acm_step` and grade those.
+   Treat `sack_late_rechunk` the same way unless that late SACK is known to cover the
+   whole rechunked payload. Add a regression where a partial SACK plus a new-seq retry
+   delivers the original burst size, not the sum of both TX records.
+
+**Medium:**
+
+2. **The 250 B filter drops a real short QSO whenever the same daemon log also holds a
+   larger transfer.** After grading, `grade_on_air_sessions` keeps a report only when
+   `bytes_delivered >= 250` if any report is that large
+   (`bundle.rs` lines 1399–1404). The PR describes this as dropping tiny
+   connect/disconnect handshakes. The committed multi-session fixture's first QSO
+   includes a 100 B `DATA` frame and is dropped for that reason
+   (`qso_efficiency_tests.rs` lines 474 and 509). Confirmed: a 180 B payload QSO
+   followed by a 1600 B QSO produced two slices and one graded row, the 1576 B
+   transfer. Filter handshake-only slices that have no data-bearing frame, and keep
+   any QSO that actually delivered application data.
+
+3. **`DISCONNECT` never clears `in_session`, so a later connectionless `DGRAM` is
+   dropped.** The disconnect arm sets the slice end to disconnect+15 s and leaves
+   `in_session` true (`bundle.rs` lines 806–814). A `DGRAM` after that window does
+   not open a new slice, because a new slice starts only when `in_session` is false
+   (`bundle.rs` lines 798–803). Confirmed: a 900 B session `DATA_BURST`, disconnect,
+   then a 320 B `DGRAM` 30 s later produced one slice whose RX list was only
+   `DATA_BURST`. Clear `in_session` when the disconnect window closes, and start a
+   new slice on later connectionless traffic. Add that `DGRAM` case to the split test.
+
+4. **Paired `--log-b` grading does not split a multi-QSO daemon log.**
+   `grade_on_air_sessions` returns one report whenever `log_b` is present
+   (`bundle.rs` lines 1296–1299). Confirmed: two RX QSOs of 180 B and 1600 B, graded
+   with the matching sender log, produced one row, `bytes_delivered = 1732`,
+   `transfer_time_sec = 14.2`. Split both logs on the same session boundaries, or
+   refuse a paired multi-QSO log and tell the operator to split it.
+
+5. **`--no-split` on a bidirectional QSO grades only one direction.** The split path
+   emits both legs when each side is at least 500 B (`bundle.rs` lines 1335–1359).
+   The unsplit path uses `grade_single_leg_or_auto_tx`, which synthesizes TX only
+   when `tx_bytes > rx_bytes` (`bundle.rs` lines 1440–1453). Confirmed: a session
+   with a 1600 B TX burst and a 1600 B RX burst emitted `_tx` and `_rx` with split
+   on, and with `split_sessions = false` emitted one RX row
+   (`W7AW -> NT7S`, 1576 B). Use the same bidirectional rule when split is off.
+
+6. **Single-sided TX grading needs native `acm_step` records, which Python session
+   logs do not write.** Synthesis returns `None` unless `acm_step` carries peer SNR
+   (`bundle.rs` lines 973–985). Native `ohf-modemd` documents that `acm_step` is
+   implemented only in the Rust daemon (`native/crates/ohf-modemd/src/main.rs`
+   lines 939–941). A Python sender log with a decoded SACK and no `acm_step` was
+   refused with the old "sending station's log" error. Either emit the same
+   `acm_step` SACK fields from Python, or document that sender-only grading works
+   only for native `ohf-modemd` logs.
+
+7. **Operator docs still say one-ended grading refuses the sender log.**
+   `docs/18-channel-benchmark-and-scorecard-guide.md` lines 153–154 still require
+   the receiving station's bundle and say the sender log is refused. The CLI table
+   on line 291 does not list `--no-split` or `--max-idle-gap`, and it does not say
+   `--json-out` is now an array. `grade_on_air_qso` still carries the old
+   receiving-log comment (`bundle.rs` lines 1212–1218). Update the guide and that
+   comment to match the new CLI.
+
+**Low:**
+
+8. **`score --json-out` now always writes a JSON array.** `main` wrote one report
+   object. This head writes `Vec<OnAirGradeReport>`
+   (`native/crates/ohf-bench/src/bin/ohf-scorecard.rs` lines 331–334). Scripts that
+   read a single object will break. Keep a single object when there is one report,
+   or document the array as a breaking change.
+
+9. **Mixed chat-plus-file isolation runs only on the receiver stream.**
+   `extract_mixed_qso_bulk_file_rx` looks at RX `stream_id` 1 and 2
+   (`bundle.rs` lines 1222–1259). TX log records do not carry `stream_id`
+   (`engine.rs` lines 6591–6607; `ParsedTxEvent` in `bundle.rs` lines 77–87).
+   Confirmed: a sender-only log with two chat SACKs and two 1600 B file SACKs
+   produced one TX row and no `_file` row. Log `stream_id` on TX, or isolate the
+   file from the synthesized RX view.
+
+10. **Synthesized TX grades invent the channel metrics the capacity rungs use.**
+    Each synthesized RX event sets `delay_spread_ms = 0`, `coherence = 0.99`,
+    `doppler_hz = 0.5`, and an empty `h_profile_db`
+    (`bundle.rs` lines 1068–1072). Confirmed on a full-ACK 1600 B TX grade:
+    mean delay 0.00 ms and mean Doppler 0.50 Hz. Shannon and PPV then run as if
+    the path were flat. Mark those rungs as unavailable for SACK-synthesized
+    grades, or copy the peer's reported channel fields if the SACK path can
+    supply them.
+
+11. **`ohf-scorecard twin` still grades the unsplit log and cannot fit a
+    sender-only log.** Twin calls `grade_on_air_qso_with_options` with
+    `split_sessions: false` and the original `log_b` (`twin.rs` lines 33–44;
+    `ohf-scorecard.rs` line 373). Confirmed: a two-QSO receiver log fit as one
+    transfer, 2452 B in 604.6 s, including the idle gap between QSOs. A sender
+    log without a peer RX view still fails, which the existing sender-only test
+    asserts. Split before the twin fit, and use the same SACK synthesis `score`
+    uses when only the sender log is present.
+
+**Residual:**
+- The `#124` field-trial ZIPs named in the PR (`095456Z.zip`, `151254Z.zip`) were
+  not re-graded on this host.
+- Workspace clippy and `cargo test --workspace` were not re-run locally. CI Linux
+  Native Rust Tests, Clippy, Interop & Resource Budgets succeeded on `661f25b`.
+- Idle-gap exclusion still depends on activity timestamps. A protocol stall longer
+  than 30 s with no logged TX, RX, SACK, `HDR_ONLY`, or CW ID would be excused.
+  The committed stall test uses 15 s `HDR_ONLY` spacing, which stays inside the
+  default gap.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
