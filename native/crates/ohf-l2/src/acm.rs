@@ -308,6 +308,7 @@ impl AcmController {
         self.evm_ewma_db = None;
         self.consecutive_rv0_acks = 0;
         self.consecutive_failures = 0;
+        self.consecutive_lower_recs = 0;
     }
 
     /// Compute receiver-side recommended TX gear given measured link SNR & EVM.

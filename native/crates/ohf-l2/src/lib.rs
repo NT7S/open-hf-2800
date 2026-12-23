@@ -91,4 +91,7 @@ pub use regulatory::{
     US_60M_CHANNELS_HZ, VHF_6M_CW_ONLY_SEGMENTS_HZ,
 };
 pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger, DEFAULT_MAX_FAILED_WAVS};
-pub use tx_quality::{TxQualityMonitor, CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, POOR_EVM_DB};
+pub use tx_quality::{
+    TxQualityMonitor, CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, MIN_SNR_EVM_DIVERGENCE_DB, POOR_EVM_DB,
+    STRONG_SNR_FOR_HINT_DB,
+};

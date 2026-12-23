@@ -14,7 +14,12 @@ for p in (ROOT / "sim", ROOT / "bench", ROOT / "modem"):
 
 from open_hf_l2.link_engine import OpenHFLinkEngine  # noqa: E402
 from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, _open_serial_lines_low  # noqa: E402
-from open_hf_l2.tx_quality import CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, TxQualityMonitor  # noqa: E402
+from open_hf_l2.tx_quality import (  # noqa: E402
+    CLEAN_EVM_DB,
+    MIN_REPORTS_FOR_HINT,
+    STRONG_SNR_FOR_HINT_DB,
+    TxQualityMonitor,
+)
 
 
 def _wait_until(pred, timeout_sec: float = 15.0, step_sec: float = 0.05) -> bool:
@@ -47,13 +52,160 @@ def test_monitor_states() -> None:
 def test_monitor_hints_at_distortion_only_after_many_poor_reports() -> None:
     m = TxQualityMonitor()
     for _ in range(MIN_REPORTS_FOR_HINT - 1):
-        m.record(-18.0, "G3")
+        m.record(-18.0, "G3", snr_db=24.0)
     assert "Not yet confirmed" in m.status()["hint"]
-    m.record(-18.0, "G3")
+    assert m.status()["poor_suspected"] is False
+    m.record(-18.0, "G3", snr_db=24.0)
     assert "may be distorting" in m.status()["hint"]
-    m.record(-21.0, "G3")  # one report better than -20 dB: back to the neutral hint
+    assert m.status()["poor_suspected"] is True
+    m.record(-21.0, "G3", snr_db=25.0)  # one report better than -20 dB: back to the neutral hint
     assert "Not yet confirmed" in m.status()["hint"]
-    print("[PASS] TX check warns about distortion only after many poor reports")
+    assert m.status()["poor_suspected"] is False
+
+    # Missing SNR (e.g. legacy peer omitting `snr`) must never count as strong or trigger CHECK ALC.
+    m_nosnr = TxQualityMonitor()
+    for _ in range(MIN_REPORTS_FOR_HINT):
+        m_nosnr.record(-16.5, "G4")
+    st_ns = m_nosnr.status()
+    assert st_ns["reports"] == MIN_REPORTS_FOR_HINT and st_ns["strong_reports"] == 0
+    assert st_ns["poor_suspected"] is False and "Not yet confirmed" in st_ns["hint"]
+    print("[PASS] TX check warns about distortion only after many strong poor reports")
+
+
+def test_monitor_ignores_weak_snr_for_distortion_warning() -> None:
+    # Weak-path reports (issue #124: +5.5 dB SNR, -0.5 dB EVM) must never trigger distortion warnings.
+    m = TxQualityMonitor()
+    for _ in range(25):
+        assert not m.record(-0.5, "G1", "HB9AK-1", snr_db=5.5)
+    st = m.status()
+    assert st["state"] == "not_confirmed" and st["reports"] == 25 and st["strong_reports"] == 0
+    assert st["poor_suspected"] is False and "Not yet confirmed" in st["hint"]
+
+    # Clean TX near +20.5 dB SNR with ~-18.5 dB EVM (small divergence < 3.5 dB) also stays neutral.
+    m2 = TxQualityMonitor()
+    for _ in range(15):
+        assert not m2.record(-18.5, "G3", "W7AW", snr_db=20.5)
+    assert m2.status()["strong_reports"] == 0 and m2.status()["poor_suspected"] is False
+
+    # Strong-path poor EVM (>= 20 dB SNR and snr+evm >= 3.5 dB) triggers distortion warning at 10 reports.
+    m3 = TxQualityMonitor()
+    for _ in range(MIN_REPORTS_FOR_HINT - 1):
+        assert not m3.record(-16.5, "G4", "W7AW", snr_db=STRONG_SNR_FOR_HINT_DB + 3.5)
+    assert m3.status()["poor_suspected"] is False
+    assert not m3.record(-16.5, "G4", "W7AW", snr_db=STRONG_SNR_FOR_HINT_DB + 3.5)
+    st3 = m3.status()
+    assert st3["strong_reports"] == MIN_REPORTS_FOR_HINT and st3["poor_suspected"] is True
+    assert "may be distorting" in st3["hint"]
+    print("[PASS] TX check ignores weak-SNR links and flags strong-SNR poor-EVM distortion")
+
+
+def test_mycall_l1_header_peer_l1_harq_and_acm_session_reset() -> None:
+    import numpy as np
+    from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    # 1. Sender stamps MYCALL alias into L1 header for session frames, primary call for ID_FRAME.
+    captured: list[np.ndarray] = []
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=25.0), seed=77)
+    gw_rig = hub.register("HB9AK-13")
+    orig_tx = gw_rig.transmit
+
+    def _cap_tx(iq, usb):
+        captured.append(np.array(iq, copy=True))
+        orig_tx(iq, usb)
+
+    gw_rig.transmit = _cap_tx  # type: ignore[method-assign]
+    gw = OpenHFLinkEngine("HB9AK-13", gw_rig, initial_gear="G2")
+    gw.local_aliases = [CallsignAddress.parse("HB9AK-1")]
+    gw.state = "CONNECTED"
+    gw.peer_addr = CallsignAddress.parse("HB9BRJ")
+    gw.active_called_addr = CallsignAddress.parse("HB9AK-1")
+    gw.session_id = 0x7788
+    data_f = L2Frame(
+        ftype=FrameType.DATA,
+        src=CallsignAddress.parse("HB9AK-1"),
+        dst=CallsignAddress.parse("HB9BRJ"),
+        seq=1234,
+        session_id=0x7788,
+        payload=b"hello winlink",
+    )
+    assert gw._transmit_wire(pack_l2_frame(data_f), "G2", 1234, label="DATA")
+    id_f = L2Frame(
+        ftype=FrameType.ID_FRAME,
+        src=CallsignAddress.parse("HB9AK-13"),
+        dst=CallsignAddress.parse("CQ"),
+        seq=1235,
+    )
+    assert gw._transmit_wire(pack_l2_frame(id_f), "G1", 1235, explicit_id=True, label="ID_FRAME")
+    dec = HARQPhyModem()
+    rx_d = dec.decode_harq_baseband(captured[0])
+    assert rx_d.header_ok and rx_d.payload_ok and rx_d.header.callsign == "HB9AK-1"
+    rx_i = dec.decode_harq_baseband(captured[1])
+    assert rx_i.header_ok and rx_i.payload_ok and rx_i.header.callsign == "HB9AK-13"
+
+    # 2. Receiver learns _peer_l1_callsign from unpatched MYCALL peer and sends HARQ NACK on HDR_ONLY.
+    cli = OpenHFLinkEngine("HB9BRJ", hub.register("HB9BRJ"), initial_gear="G2")
+    cli.connect("HB9AK-1")
+    assert cli._in_flight is not None
+    ack = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=CallsignAddress.parse("HB9AK-1"),
+        dst=CallsignAddress.parse("HB9BRJ"),
+        seq=200,
+        session_id=cli.session_id,
+        meta={"ack_seq": cli._in_flight.seq, "snr": 10, "evm": -10, "rec_gear": "G2"},
+    )
+    phy_tx = HARQPhyModem()
+    tx_ack = phy_tx.encode_harq_burst(pack_l2_frame(ack), "G1", "HB9AK-13", 200, rv=0)
+    cli._handle_rx_packet(RxBurstPacket(samples=tx_ack.baseband_iq, fs_hz=12000, timestamp=0.0, is_baseband=True))
+    assert cli.state == "CONNECTED" and cli._peer_l1_callsign == "HB9AK-13"
+
+    # A stale session_id frame from the same peer must not overwrite _peer_l1_callsign.
+    stale_f = L2Frame(
+        ftype=FrameType.DATA,
+        src=CallsignAddress.parse("HB9AK-1"),
+        dst=CallsignAddress.parse("HB9BRJ"),
+        seq=201,
+        session_id=((cli.session_id + 1) & 0xFFFF) or 1,
+        payload=b"stale",
+    )
+    tx_stale = phy_tx.encode_harq_burst(pack_l2_frame(stale_f), "G1", "HB9AK-9", 201, rv=0)
+    cli._handle_rx_packet(RxBurstPacket(samples=tx_stale.baseband_iq, fs_hz=12000, timestamp=0.0, is_baseband=True))
+    assert cli._peer_l1_callsign == "HB9AK-13"
+
+    tx_data = phy_tx.encode_harq_burst(pack_l2_frame(data_f), "G2", "HB9AK-13", 53746, rv=0)
+    bad_iq = np.array(tx_data.baseband_iq, copy=True)
+    bad_iq[(len(bad_iq) * 6) // 10 :] = 0.0
+    cli._handle_rx_packet(RxBurstPacket(samples=bad_iq, fs_hz=12000, timestamp=0.0, is_baseband=True))
+    sacks = [c.frame for c in cli._pending_control_tx if c.frame.ftype == FrameType.SACK]
+    assert sacks and sacks[-1].dst.format() == "HB9AK-1"
+    assert sacks[-1].meta["ack_seq"] == 53746 and sacks[-1].meta["ok"] is False and sacks[-1].meta["next_rv"] == 1
+
+    # 3. Session reset clears stale ACM gear/EWMA and _peer_l1_callsign.
+    cli.acm.reset_to("G0")
+    cli.acm.snr_ewma_db = 2.67
+    cli.acm.evm_ewma_db = -0.5
+    cli.acm.consecutive_failures = 2
+    cli._finish_disconnect_to_idle_locked()
+    assert cli._peer_l1_callsign is None
+    assert cli.acm.current_gear.gear_id == "G2"
+    assert cli.acm.snr_ewma_db is None and cli.acm.evm_ewma_db is None
+    assert cli.acm.consecutive_failures == 0
+    assert cli.acm.update_from_feedback(rx_snr_db=5.0, rx_evm_db=-1.0, peer_recommended_gear="G1", acked=True, rv_used=0) == "G1"
+
+    # Narrow-only with a Phase B initial_gear (not on the legacy ladder) falls back to N1 on reset;
+    # wide mode with a narrow-only initial_gear falls back to G2 on reset.
+    for init_g in ("G2", "N4", "N2H"):
+        n_eng = OpenHFLinkEngine("HB9BRJ-2", hub.register(f"HB9BRJ-{init_g}"), initial_gear=init_g, narrow_only=True)
+        n_eng.acm.reset_to("G0")
+        n_eng._reset_session_state()
+        assert n_eng.acm.current_gear.gear_id == "N1", (init_g, n_eng.acm.current_gear.gear_id)
+    w_eng = OpenHFLinkEngine("HB9BRJ-3", hub.register("HB9BRJ-3"), initial_gear="N2", narrow_only=False)
+    w_eng.acm.reset_to("G0")
+    w_eng._reset_session_state()
+    assert w_eng.acm.current_gear.gear_id == "G2"
+    print("[PASS] MYCALL L1 header, peer_l1_callsign HARQ NACK, and ACM session reset verified")
 
 
 def _transfer(snr_db: float) -> dict:
@@ -317,6 +469,8 @@ def test_link_status_reports_profile_keys() -> None:
 if __name__ == "__main__":
     test_monitor_states()
     test_monitor_hints_at_distortion_only_after_many_poor_reports()
+    test_monitor_ignores_weak_snr_for_distortion_warning()
+    test_mycall_l1_header_peer_l1_harq_and_acm_session_reset()
     test_serial_ports_open_with_lines_low()
     test_session_reports_feed_the_check()
     test_tx_check_logs_include_cat_rig_metadata()

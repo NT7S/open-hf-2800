@@ -100,8 +100,7 @@ Getting clean **64-APSK / 128-APSK** (`9,000 – 10,500 bps`) over HF depends he
    - **`not_confirmed`:** no report that good yet. That's normal on weak links, because noise also worsens EVM. To
      confirm, work a strong local station, or transmit into a dummy load and receive yourself on a second receiver
      running `ohf-modemd` (a few metres of coax or a pad, filter at least 3.0 kHz).
-   - If many reports have all been worse than −20 dB, `tx_check` adds a hint: if stations hear you strongly, lower
-     the drive and look for RF feedback.
+   - If at least 10 strong-path reports (**≥ +20 dB** peer-reported SNR with SNR/EVM divergence ≥ 3.5 dB) have all been worse than −20 dB EVM, `tx_check` flags **`Check ALC`** and advises lowering the radio's drive (USB MOD level) or checking for RF feedback. Weak-path reports (`< +20 dB` SNR) stay neutral (`not_confirmed`) so noisy DX/NVIS links do not raise false alarms.
    - The IC-7300 reaches about −23 dB at best, so it shows `not_confirmed` even though its bandwidth measured inside
      the limit. The −26 dB level assumes the least favourable kind of distortion.
 

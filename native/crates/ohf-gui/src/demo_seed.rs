@@ -89,10 +89,12 @@ pub fn seed_demo_state(st: &mut AppState) {
         tx_check: TxCheckStatus {
             state: "confirmed".into(),
             reports: 14,
+            strong_reports: 14,
             best_evm_db: Some(-27.2),
             best_peer: Some("W7AW".into()),
             best_gear: Some("G4".into()),
             best_utc: Some("2026-12-07T06:40:00Z".into()),
+            poor_suspected: false,
             hint: None,
         },
         rx_cfo_hz: 4.2,

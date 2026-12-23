@@ -430,6 +430,8 @@ pub struct DaemonConfigPatch {
 pub struct TxCheckStatus {
     pub state: String,
     pub reports: u64,
+    #[serde(default)]
+    pub strong_reports: u64,
     pub best_evm_db: Option<f32>,
     #[serde(default)]
     pub best_peer: Option<String>,
@@ -438,7 +440,22 @@ pub struct TxCheckStatus {
     #[serde(default)]
     pub best_utc: Option<String>,
     #[serde(default)]
+    pub poor_suspected: bool,
+    #[serde(default)]
     pub hint: Option<String>,
+}
+
+impl TxCheckStatus {
+    /// True when the daemon suspects TX distortion (`CHECK ALC`), falling back to the legacy
+    /// hint text when attached to an older daemon that does not emit `poor_suspected`.
+    pub fn is_poor_suspected(&self) -> bool {
+        self.state == "not_confirmed"
+            && (self.poor_suspected
+                || self
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("distorting")))
+    }
 }
 
 /// One queued or waiting transmission (datagram or beacon).

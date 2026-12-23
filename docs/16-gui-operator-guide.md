@@ -148,6 +148,7 @@ Choose your PTT driver:
 2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1450 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
 3. Put your rig into a **dummy load** (or confirm the frequency is clear) and click **Test PTT (0.5 s)**. The rig should key for half a second and unkey cleanly, and a green notice will confirm `PTT test OK`.
 4. Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your rig's power and ALC meters settle. Adjust your rig's **USB MOD** / **RF POWER** — or drag the **Live Digital TX Gain** slider in Step 4 in real time and click **Save Gain** — so ALC stays at **0 to barely tickling 1 bar**.
+5. **Peer TX check (`tx_check`) readout:** Shown next to the calibration buttons and in the Top HUD badge. This check is **passive** — Calibration TX does not update it. During connected **Wide (`G1`–`G7`)** QSOs, every peer measures your signal's EVM and sends it back in SACK frames; any report of **−26.0 dB EVM or better** confirms clean `< 2.8 kHz` transmission (**`TX CLEAN`**). Weak or noisy paths naturally show **`Not yet confirmed`** (`TX UNCONF`) because channel noise limits EVM; **`Check ALC`** only appears after 10+ strong-path reports (**≥ +20 dB SNR** with ≥ 3.5 dB SNR/EVM divergence) all worse than −20 dB EVM.
 
 ### Where Files Are Stored
 | Platform | Config (`client.toml`) | Inbox, JSONL Logs & ADIF (`ohf_qso_log.adi`) |
@@ -183,7 +184,7 @@ Choose your PTT driver:
     - Grey **`TX CHECK: --`**: No wide-gear peer reports yet.
     - Amber **`TX UNCONF (-21.0 dB)`**: Reports received, none yet ≤ −26 dB EVM (normal on noisy/fading paths).
     - Green **`TX CLEAN (-27.5 dB)`**: Peer measured ≤ −26 dB EVM — proves your transmitter splatter is well inside the 2.8 kHz Part 97 limit with margin.
-    - Red **`CHECK ALC (-16.0 dB)`**: 10+ reports all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
+    - Red **`CHECK ALC (-16.0 dB)`**: 10+ strong-path reports (**≥ +20 dB SNR** with ≥ 3.5 dB SNR/EVM divergence) all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
   - **Live Operator Coaching & Channel Health (`ohf-app::coaching`):**
     - **Channel-Health Strip:** Shows live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` so you can see immediately why ACM is holding a lower gear vs. climbing.
     - **`TX DRIVE HOT` & `NARROW IF FILTER` coaching pills:** Automatically flags flat-channel TX EVM/SNR divergence (ALC/drive too hot) or consistent outer-edge IF filter roll-off, paired with a compact **16-bin `H(f)` passband sparkline** next to the constellation.

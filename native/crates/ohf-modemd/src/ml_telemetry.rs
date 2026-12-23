@@ -1200,7 +1200,15 @@ pub fn scrub_session_event(
             if let Some(rn) = src.get("cat_rig_name").and_then(JsonValue::as_str).and_then(sanitize_rig_name) {
                 out.insert("cat_rig_name".into(), JsonValue::String(rn));
             }
-            for k in ["cat_rig_model", "evm_db", "best_evm_db", "reports", "dial_freq_hz"] {
+            for k in [
+                "cat_rig_model",
+                "evm_db",
+                "snr_db",
+                "best_evm_db",
+                "reports",
+                "strong_reports",
+                "dial_freq_hz",
+            ] {
                 copy_num(src, &mut out, k);
             }
             copy_hashed_call(src, &mut out, "peer", "peer_hash", callsign_salt);
