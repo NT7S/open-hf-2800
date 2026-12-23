@@ -11,6 +11,7 @@
 //! All sinks are strictly opt-in (off by default). Secrets (`aprs_passcode`) are never logged.
 
 pub mod aprs;
+pub mod directory;
 pub mod fanout;
 pub mod model;
 pub mod sondehub;
@@ -18,6 +19,13 @@ pub mod sondehub;
 pub use aprs::{
     format_aprs_login, format_ohfd_aprs_packet, format_tnc2_relay_packet, is_public_aprs_host,
     AprsIsTransport, TcpAprsIsTransport, DEFAULT_APRS_HOST, DEFAULT_APRS_PORT,
+};
+pub use directory::{
+    canonical_ohfd_band_for_rx_freq, format_directory_heartbeat, format_directory_spot,
+    format_directory_telemetry, is_canonical_ohfd_rx_freq, is_canonical_ohfd_spot_rf_freq,
+    is_public_directory_url, CurlHttpPostTransport, DialFreqSourceFn, DirectoryCallsignSourceFn,
+    DirectoryConfig, HttpPostTransport, OhfdDirectoryClient, CANONICAL_OHFD_DIALS_HZ,
+    DEFAULT_DIRECTORY_HEARTBEAT_SEC, OHFD_CANONICAL_AUDIO_CENTER_HZ, OHFD_DIAL_MATCH_TOLERANCE_HZ,
 };
 pub use fanout::{
     CallsignSourceFn, IgateConfig, IgateEventSink, IgateStatsSnapshot, OhfIgate, PskForwardFn,

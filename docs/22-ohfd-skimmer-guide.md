@@ -1,6 +1,8 @@
 # Headless OHFD Skimmer & Virtual Monitor Guide (`ohfd-decode`)
 
-`ohfd-decode` is a standalone, zero-soundcard, zero-GUI Rust binary for monitoring **OHFD30**, **OHFD60**, and **OHFD120** weak-signal beacons and telemetry. It reads audio from **stdin**, **UDP / RTP** (including IPv4 multicast), or offline **WAV** files, emits canonical JSONL decode records to `stdout`, and optionally reports spots to **PSKReporter**, **APRS-IS**, and **SondeHub Amateur**.
+`ohfd-decode` is a standalone, zero-soundcard, zero-GUI Rust binary for monitoring **OHFD30**, **OHFD60**, and **OHFD120** weak-signal beacons and telemetry. It reads audio from **stdin**, **UDP / RTP** (including IPv4 multicast), or offline **WAV** files, emits canonical JSONL decode records to `stdout`, and optionally reports spots and monitor heartbeats to **PSKReporter**, **APRS-IS**, **SondeHub Amateur**, and the public **OHFD Skimmer Directory** (`https://ohfd.org`).
+
+Prebuilt `ohfd-decode` binaries are included in the official Linux (`.tar.gz`, `.deb`, `.AppImage`), Arch (`.pkg.tar.zst`), macOS (`.app`/`.dmg`/`.tar.gz`), and Windows (`.zip`/installer) release bundles.
 
 ---
 
@@ -23,7 +25,7 @@ The OHFD sub-band occupies **2500–2700 Hz** (center **2600 Hz**) in the USB pa
 | 6 m | `50.3350 MHz` | `50.3376 MHz` |
 | 4 m (UK) | `70.2750 MHz` | `70.2776 MHz` |
 
-> **Note:** Replace placeholder `N0CALL` / `CN85kc` in the examples below with your own station callsign and Maidenhead grid (`--pskreporter`, `--aprs`, and `--sondehub` reject placeholder `N0CALL` at startup).
+> **Note:** Replace placeholder `N0CALL` / `CN85kc` in the examples below with your own station callsign and Maidenhead grid (`--pskreporter`, `--aprs`, `--sondehub`, and `--directory-url` reject placeholder `N0CALL` at startup).
 
 ---
 
@@ -101,7 +103,37 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-gri
 
 ---
 
-## 5. Building `ohfd-decode` & the Browser WASM Tool
+## 5. Opt-In Reporting to the Public OHFD Skimmer Directory (`ohfd.org`)
+
+Both `ohfd-decode` and `ohf-modemd` can optionally list your monitoring station as **online** on [ohfd.org](https://ohfd.org) (sending a lightweight heartbeat every 10 minutes) and forward decoded OHFD spots and telemetry (including Sub-Milliwatt Club entries). Directory reporting is **disabled by default** and only runs when you explicitly pass `--directory-url`:
+
+```bash
+kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+ohfd-decode --rate 12000 --format s16le \
+  --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
+  --antenna "End-fed half-wave" --rig "KiwiSDR" \
+  --pskreporter --directory-url https://ohfd.org \
+  --directory-web-url https://your-websdr.example/ --pretty
+```
+
+The same flags work on `ohf-modemd` (or check **OHFD Directory (ohfd.org)** under Setup → *iGate / Fan-Out* in `ohf-gui`, or toggle it in `ohf-tui` Setup / `/igate directory on`):
+
+```bash
+ohf-modemd --callsign N0CALL --grid CN85kc --pskreporter-rig "IC-7300" --pskreporter-antenna "EFHW" \
+  --pskreporter --directory-url https://ohfd.org
+```
+
+> **Narrow-frequency-only guarantee:** `ohf-modemd` (and `ohf-gui` / `ohf-tui`) only sends `ohfd.org` heartbeats while **Deep-SNR OHFD RX is enabled** *and* your dial is tuned to a canonical OHFD Narrow calling frequency (within ±200 Hz of the band's OHFD RF center, e.g. `14.0850 MHz` on 20 m). When you QSY to a Wide calling frequency (`14.1450 MHz`), FT8, SSB, or another non-OHFD frequency, directory heartbeats automatically pause so `ohfd.org` never shows you as monitoring OHFD when you aren't.
+
+Useful options:
+- `--directory-url <URL>` — Base URL of an OHFD skimmer directory (for example `https://ohfd.org`). Requires a real `--rx-call` / `--callsign` and `--dial` (or live CAT dial frequency on `ohf-modemd`).
+- `--directory-web-url <URL>` — Optional public WebSDR / KiwiSDR / station page URL displayed in the directory table.
+- `--directory-no-spots` — Send monitor heartbeats only (show your station's bands/status on the directory without uploading spots).
+- `OHF_DIRECTORY_TOKEN` (environment variable) — Optional soft station-ownership token (sent in the JSON heartbeat body over HTTPS) to claim your callsign against unauthorized overwrites. Never pass tokens on the command line.
+
+---
+
+## 6. Building `ohfd-decode` & the Browser WASM Tool
 
 ```bash
 # Build standalone ohfd-decode binary (no ALSA/libudev/GUI deps)

@@ -181,22 +181,38 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def build_native_binaries() -> tuple[Path, Path, Path]:
+def build_native_binaries() -> tuple[Path, Path, Path, Path]:
     run(
-        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd"],
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "ohf-gui",
+            "-p",
+            "ohf-tui",
+            "-p",
+            "ohf-modemd",
+            "-p",
+            "ohf-decode",
+        ],
         cwd=REPO_ROOT / "native",
     )
     rel = REPO_ROOT / "native" / "target" / "release"
     gui = rel / "ohf-gui"
     tui = rel / "ohf-tui"
     daemon = rel / "ohf-modemd"
+    decode = rel / "ohfd-decode"
     if not gui.is_file():
         raise FileNotFoundError(gui)
     if not tui.is_file():
         raise FileNotFoundError(tui)
     if not daemon.is_file():
         raise FileNotFoundError(daemon)
-    return gui, tui, daemon
+    if not decode.is_file():
+        raise FileNotFoundError(decode)
+    return gui, tui, daemon, decode
 
 
 def stage_tarball_tree(
@@ -206,6 +222,7 @@ def stage_tarball_tree(
     version: str,
     include_rust_licenses: bool = True,
     tui_bin: Path | None = None,
+    decode_bin: Path | None = None,
 ) -> None:
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
@@ -217,6 +234,9 @@ def stage_tarball_tree(
     if tui_bin is not None:
         shutil.copy2(tui_bin, stage_dir / "ohf-tui")
         os.chmod(stage_dir / "ohf-tui", 0o755)
+    if decode_bin is not None:
+        shutil.copy2(decode_bin, stage_dir / "ohfd-decode")
+        os.chmod(stage_dir / "ohfd-decode", 0o755)
 
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
     shutil.copy2(REPO_ROOT / "README.md", stage_dir / "README.md")
@@ -314,9 +334,11 @@ def build_deb_package(
     shutil.copy2(stage_dir / "ohf-gui", usr_bin / "ohf-gui")
     shutil.copy2(stage_dir / "ohf-tui", usr_bin / "ohf-tui")
     shutil.copy2(stage_dir / "ohf-modemd", usr_bin / "ohf-modemd")
+    shutil.copy2(stage_dir / "ohfd-decode", usr_bin / "ohfd-decode")
     os.chmod(usr_bin / "ohf-gui", 0o755)
     os.chmod(usr_bin / "ohf-tui", 0o755)
     os.chmod(usr_bin / "ohf-modemd", 0o755)
+    os.chmod(usr_bin / "ohfd-decode", 0o755)
 
     shutil.copy2(LINUX_DIR / "open-hf-2800.desktop", usr_apps / "open-hf-2800.desktop")
     shutil.copy2(LINUX_DIR / "open-hf-2800.appdata.xml", usr_meta / "open-hf-2800.appdata.xml")
@@ -344,12 +366,13 @@ def build_deb_package(
             "Maintainer: Jason Milldrum <milldrum@gmail.com>",
             "Homepage: https://github.com/NT7S/open-hf-2800",
             "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libgl1, libegl1",
-            "Recommends: libhamlib-utils",
+            "Recommends: libhamlib-utils, curl",
             "Description: Open-source 2.8 kHz high-throughput HF digital modem",
             " Native Rust Layer 1/Layer 2 UW-SC-FDE + APSK + QC-LDPC + IR-HARQ HF data",
-            " modem daemon (ohf-modemd), desktop GUI (ohf-gui), and terminal UI (ohf-tui)",
-            " with live waterfall, Winlink/Pat VARA-compatible TNC bridge, KISS-over-TCP,",
-            " and FCC Part 97 compliance controls.",
+            " modem daemon (ohf-modemd), desktop GUI (ohf-gui), terminal UI (ohf-tui),",
+            " and headless OHFD skimmer/decoder (ohfd-decode) with live waterfall,",
+            " Winlink/Pat VARA-compatible TNC bridge, KISS-over-TCP, and FCC Part 97",
+            " compliance controls.",
             "",
         ]
     )
@@ -387,6 +410,7 @@ def build_appimage(
     shutil.copy2(stage_dir / "ohf-gui", usr_bin / "ohf-gui")
     shutil.copy2(stage_dir / "ohf-tui", usr_bin / "ohf-tui")
     shutil.copy2(stage_dir / "ohf-modemd", usr_bin / "ohf-modemd")
+    shutil.copy2(stage_dir / "ohfd-decode", usr_bin / "ohfd-decode")
     shutil.copy2(stage_dir / "BUILD-VERSION.txt", usr_bin / "BUILD-VERSION.txt")
     shutil.copy2(stage_dir / "LICENSE", appdir / "LICENSE")
     if (stage_dir / "licenses").is_dir():
@@ -412,6 +436,10 @@ def build_appimage(
         '  shift\n'
         '  exec "$HERE/usr/bin/ohf-tui" "$@"\n'
         'fi\n'
+        'if [ "${1:-}" = "--ohfd-decode" ]; then\n'
+        '  shift\n'
+        '  exec "$HERE/usr/bin/ohfd-decode" "$@"\n'
+        'fi\n'
         'exec "$HERE/usr/bin/ohf-gui" "$@"\n',
         encoding="utf-8",
     )
@@ -419,6 +447,7 @@ def build_appimage(
     os.chmod(usr_bin / "ohf-gui", 0o755)
     os.chmod(usr_bin / "ohf-tui", 0o755)
     os.chmod(usr_bin / "ohf-modemd", 0o755)
+    os.chmod(usr_bin / "ohfd-decode", 0o755)
 
     env = os.environ.copy()
     env["ARCH"] = "x86_64" if artifact_arch == "x86_64" else "aarch64"
@@ -432,12 +461,20 @@ def build_appimage(
 def smoke_test_bundle(bundle_dir: Path) -> None:
     daemon = bundle_dir / "ohf-modemd"
     tui = bundle_dir / "ohf-tui"
+    decode = bundle_dir / "ohfd-decode"
     if not daemon.is_file():
         raise FileNotFoundError(daemon)
     if not (bundle_dir / "ohf-gui").is_file():
         raise FileNotFoundError(bundle_dir / "ohf-gui")
     if not tui.is_file():
         raise FileNotFoundError(tui)
+    if not decode.is_file():
+        raise FileNotFoundError(decode)
+
+    print("=== ohfd-decode --help ===", flush=True)
+    decode_help = subprocess.run([str(decode), "--help"], capture_output=True, text=True, check=True)
+    if "--directory-url" not in decode_help.stdout or "--wav" not in decode_help.stdout:
+        raise RuntimeError("ohfd-decode --help missing --directory-url / --wav")
 
     print("=== ohf-tui --help ===", flush=True)
     tui_help = subprocess.run([str(tui), "--help"], capture_output=True, text=True, check=True)
@@ -522,11 +559,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.skip_build:
         rel = REPO_ROOT / "native" / "target" / "release"
-        gui_bin, tui_bin, daemon_bin = rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd"
+        gui_bin, tui_bin, daemon_bin, decode_bin = (
+            rel / "ohf-gui",
+            rel / "ohf-tui",
+            rel / "ohf-modemd",
+            rel / "ohfd-decode",
+        )
     else:
-        gui_bin, tui_bin, daemon_bin = build_native_binaries()
+        gui_bin, tui_bin, daemon_bin, decode_bin = build_native_binaries()
 
-    stage_tarball_tree(stage_dir, gui_bin, daemon_bin, version, tui_bin=tui_bin)
+    stage_tarball_tree(stage_dir, gui_bin, daemon_bin, version, tui_bin=tui_bin, decode_bin=decode_bin)
 
     stem = f"open-hf-2800-{version}-linux-{artifact_arch}"
     tar_path = release_dir / f"{stem}.tar.gz"

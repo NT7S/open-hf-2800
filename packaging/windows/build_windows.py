@@ -85,7 +85,7 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path, Path]:
+def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path, Path, Path]:
     env = os.environ.copy()
     if crt_static:
         existing = env.get("RUSTFLAGS", "").strip()
@@ -93,7 +93,7 @@ def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path, Path]:
         if flag not in existing:
             env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
     run(
-        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd"],
+        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd", "-p", "ohf-decode"],
         cwd=REPO_ROOT / "native",
         env=env,
     )
@@ -101,13 +101,11 @@ def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path, Path]:
     gui_exe = release_dir / "ohf-gui.exe"
     tui_exe = release_dir / "ohf-tui.exe"
     daemon_exe = release_dir / "ohf-modemd.exe"
-    if not gui_exe.is_file():
-        raise FileNotFoundError(f"Expected built GUI executable at {gui_exe}")
-    if not tui_exe.is_file():
-        raise FileNotFoundError(f"Expected built TUI executable at {tui_exe}")
-    if not daemon_exe.is_file():
-        raise FileNotFoundError(f"Expected built modem daemon executable at {daemon_exe}")
-    return gui_exe, tui_exe, daemon_exe
+    decode_exe = release_dir / "ohfd-decode.exe"
+    for path in (gui_exe, tui_exe, daemon_exe, decode_exe):
+        if not path.is_file():
+            raise FileNotFoundError(f"Expected built executable at {path}")
+    return gui_exe, tui_exe, daemon_exe, decode_exe
 
 
 def download_hamlib(cache_dir: Path) -> Path:
@@ -230,13 +228,14 @@ def main(argv: list[str] | None = None) -> int:
     stage_dir.mkdir(parents=True, exist_ok=True)
     release_dir.mkdir(parents=True, exist_ok=True)
 
-    gui_exe, tui_exe, daemon_exe = build_native_binaries(crt_static=not args.no_crt_static)
+    gui_exe, tui_exe, daemon_exe, decode_exe = build_native_binaries(crt_static=not args.no_crt_static)
     hamlib_zip = download_hamlib(cache_dir)
 
     # Stage standalone native app directory
     shutil.copy2(gui_exe, stage_dir / "ohf-gui.exe")
     shutil.copy2(tui_exe, stage_dir / "ohf-tui.exe")
     shutil.copy2(daemon_exe, stage_dir / "ohf-modemd.exe")
+    shutil.copy2(decode_exe, stage_dir / "ohfd-decode.exe")
     stage_hamlib(hamlib_zip, stage_dir)
 
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")

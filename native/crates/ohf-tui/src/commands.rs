@@ -697,11 +697,12 @@ pub fn execute_input_line(
                         st.config.aprs_igate_enabled,
                     );
                     let mut msg = format!(
-                        "iGate {} | APRS {} ({aprs_n}) SH {} ({sh_n}) PSK-OHFD {} ({psk_n}) | APRS passcode: {pass_txt}",
+                        "iGate {} | APRS {} ({aprs_n}) SH {} ({sh_n}) PSK-OHFD {} ({psk_n}) ohfd.org {} | APRS passcode: {pass_txt}",
                         if active { "ON" } else { "OFF" },
                         if st.config.aprs_igate_enabled { "on" } else { "off" },
                         if st.config.sondehub_enabled { "on" } else { "off" },
                         if st.config.pskreporter_ohfd_enabled { "on" } else { "off" },
+                        if st.config.ohfd_directory_enabled { "on" } else { "off" },
                     );
                     if st.config.pskreporter_ohfd_enabled && !st.config.pskreporter_enabled {
                         msg.push_str(" | WARN: enable PSKReporter spotting too");
@@ -711,12 +712,13 @@ pub fn execute_input_line(
                     }
                     CommandOutcome::Notice(msg)
                 }
-                "aprs" | "sondehub" | "psk" => {
+                "aprs" | "sondehub" | "psk" | "directory" | "ohfd.org" => {
                     let mut st = ctrl.state.lock().unwrap();
                     let cur = match sub.as_str() {
                         "aprs" => st.config.aprs_igate_enabled,
                         "sondehub" => st.config.sondehub_enabled,
-                        _ => st.config.pskreporter_ohfd_enabled,
+                        "psk" => st.config.pskreporter_ohfd_enabled,
+                        _ => st.config.ohfd_directory_enabled,
                     };
                     let next = match parse_on_off(rest.get(1).copied(), cur) {
                         Ok(v) => v,
@@ -725,7 +727,8 @@ pub fn execute_input_line(
                     match sub.as_str() {
                         "aprs" => st.config.aprs_igate_enabled = next,
                         "sondehub" => st.config.sondehub_enabled = next,
-                        _ => st.config.pskreporter_ohfd_enabled = next,
+                        "psk" => st.config.pskreporter_ohfd_enabled = next,
+                        _ => st.config.ohfd_directory_enabled = next,
                     }
                     drop(st);
                     CommandOutcome::Notice(format!(
@@ -734,7 +737,8 @@ pub fn execute_input_line(
                     ))
                 }
                 _ => CommandOutcome::Error(
-                    "Usage: /igate [status|aprs on|off|sondehub on|off|psk on|off]".into(),
+                    "Usage: /igate [status|aprs on|off|sondehub on|off|psk on|off|directory on|off]"
+                        .into(),
                 ),
             }
         }
