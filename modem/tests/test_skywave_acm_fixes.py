@@ -587,7 +587,7 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     fb_dec = unpack_l2_frame(pack_l2_frame(fb_ctrl.frame))
     assert fb_dec.meta["rec_gear"] == "N0", f"G0 fallback SACK must preserve N0, got {fb_dec.meta['rec_gear']}"
 
-    # 6c. Short-SACK RX must be bound to peer_narrow_v2 AND session_carrier_hz (±150 Hz).
+    # 6c. Short-SACK RX must be bound to session_carrier_hz (±150 Hz); a bound one proves the peer is v2.
     eng.abort()
     eng.state = "CONNECTED"
     eng.narrow_only = True
@@ -604,16 +604,14 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
         ack_bitmap=0x01, rec_gear="N5", snr_db=20.0, evm_db=-22.0, robust_bpsk=False,
     )
     ss_bb = phy.encode_narrow_short_sack(ss_spoof, carrier_hz=600.0).baseband_iq
-    # Pre-FLAG_NARROW_V2 -> must NOT ACK
-    eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=600.0, mode_hint="narrow"))
-    assert eng._in_flight is not None and st2.tx_acked_offset == 0
-    # Wrong carrier slot (2250 Hz vs 600 Hz) with peer_narrow_v2=True -> must NOT ACK
-    eng.peer_narrow_v2 = True
+    # Wrong carrier slot (2250 Hz vs 600 Hz) -> must NOT ACK
     eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=2250.0, mode_hint="narrow"))
     assert eng._in_flight is not None and st2.tx_acked_offset == 0
-    # Matching slot (600 Hz) with peer_narrow_v2=True -> MUST ACK and advance tx_acked_offset to 200
+    # Matching slot (600 Hz) with peer_narrow_v2 still False (missed CONN_ACK) -> MUST ACK,
+    # advance tx_acked_offset to 200 and learn peer_narrow_v2
     eng._handle_rx_packet(RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=600.0, mode_hint="narrow"))
     assert eng._in_flight is None and st2.tx_acked_offset == 200
+    assert eng.peer_narrow_v2
 
     # 6d. Heard-list narrow recommendation uses Phase B ladder (recommends N5 at 22 dB).
     pkt_dummy = RxBurstPacket(samples=ss_bb, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow")
@@ -636,6 +634,19 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     assert cap_n4.ladder[cap_n4.max_idx].gear_id == "N3"
     cap_n4.set_extended_narrow(True)
     assert cap_n4.ladder[cap_n4.max_idx].gear_id == "N4"
+
+    # 6f. Wide-started engine with max_gear="N4" preserves ceiling N4 when entering narrow
+    #     via inbound narrow Phase B CONNECT or set_narrow_only(True).
+    eng_w_n4 = OpenHFLinkEngine("NT7S", hub.register("NT7S-4"), narrow_only=False, max_gear="N4")
+    eng_w_n4._handle_rx_packet(RxBurstPacket(samples=bb_v2_3, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    assert eng_w_n4.narrow_only and eng_w_n4.acm.extended_narrow
+    assert eng_w_n4.acm.ladder[eng_w_n4.acm.max_idx].gear_id == "N4"
+    assert eng_w_n4.acm.update_from_feedback(22.5, -24.0, "N5", acked=True, rv_used=0) == "N4"
+    eng_w_n4.abort()
+    eng_w_n4.set_narrow_only(True)
+    eng_w_n4._handle_rx_packet(RxBurstPacket(samples=bb_v2_3, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    assert eng_w_n4.acm.ladder[eng_w_n4.acm.max_idx].gear_id == "N4"
+    assert eng_w_n4.acm.update_from_feedback(22.5, -24.0, "N5", acked=True, rv_used=0) == "N4"
     print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 

@@ -801,7 +801,7 @@ class OpenHFLinkEngine:
             if abs(self.session_carrier_hz - USB_CARRIER_HZ) > 50.0 and not self.narrow_only:
                 self._session_forced_narrow = True
                 self.narrow_only = True
-                self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                self.acm = self._new_narrow_acm(False)
                 self.control_gear = "N1"
             self.state = "CONNECTING"
             self._last_peer_rx_mono = time.monotonic()
@@ -809,7 +809,7 @@ class OpenHFLinkEngine:
                 self.acm = ACMController(
                     initial_gear=initial_gear,
                     min_gear=self.acm.ladder[self.acm.min_idx].gear_id,
-                    max_gear=self.acm.ladder[self.acm.max_idx].gear_id,
+                    max_gear=self._configured_narrow_max_gear() if self.narrow_only else self.acm.ladder[self.acm.max_idx].gear_id,
                     narrow_only=self.narrow_only,
                 )
                 # Keep legacy 4-rung ladder until CONN_ACK confirms FLAG_NARROW_V2 (matches Rust).
@@ -932,8 +932,7 @@ class OpenHFLinkEngine:
             self._session_forced_narrow = False
             if want_narrow != was_narrow:
                 if self.narrow_only:
-                    self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
-                    self.acm.set_extended_narrow(self.peer_narrow_v2)
+                    self.acm = self._new_narrow_acm(self.peer_narrow_v2)
                     self.control_gear = "N1"
                 else:
                     self.acm = ACMController(
@@ -948,6 +947,19 @@ class OpenHFLinkEngine:
                         else self._init_control_gear
                     )
             return True
+
+    def _configured_narrow_max_gear(self) -> str:
+        return self._init_max_gear if is_narrow_gear(self._init_max_gear) else "N3"
+
+    def _new_narrow_acm(self, extended_narrow: bool = False) -> ACMController:
+        acm = ACMController(
+            initial_gear="N1",
+            min_gear="G0",
+            max_gear=self._configured_narrow_max_gear(),
+            narrow_only=True,
+        )
+        acm.set_extended_narrow(extended_narrow)
+        return acm
 
     def _restore_base_narrow_mode(self) -> None:
         """Restore operator's base narrow/wide setting when leaving a temporarily narrow-forced unattended session."""
@@ -4625,15 +4637,20 @@ class OpenHFLinkEngine:
                 self.rx_channel_seq += 1
                 synth_sack: L2Frame | None = None
                 slot_match = abs(float(pkt.carrier_hz) - float(self.session_carrier_hz)) <= 150.0
+                # We always advertise FLAG_NARROW_V2 and only a v2 peer can emit a Short-SACK, so a
+                # session-bound one is accepted even if CONN_ACK was missed (#110 implicit promotion);
+                # its arrival proves the peer is v2. Matches Rust.
                 if (
                     self.state == "CONNECTED"
                     and self.narrow_only
-                    and self.peer_narrow_v2
                     and self.session_id != 0
                     and self.session_id == ss.session_id
                     and self.peer_addr is not None
                     and slot_match
                 ):
+                    if not self.peer_narrow_v2:
+                        self.peer_narrow_v2 = True
+                        self.acm.set_extended_narrow(True)
                     self.frames_rx += 1
                     self._last_peer_rx_mono = time.monotonic()
                     smeta: dict[str, Any] = {
@@ -5241,7 +5258,7 @@ class OpenHFLinkEngine:
                 if force_session_narrow and not self.narrow_only:
                     self._session_forced_narrow = True
                     self.narrow_only = True
-                    self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                    self.acm = self._new_narrow_acm(False)
                     self.control_gear = "N1"
 
                 if not is_dup_connect:
@@ -5384,7 +5401,7 @@ class OpenHFLinkEngine:
                         # Responder requires 500 Hz narrow (e.g. --narrow-only or §97.221(c)(2) gateway): lock this session narrow
                         self._session_forced_narrow = True
                         self.narrow_only = True
-                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                        self.acm = self._new_narrow_acm(False)
                         self.control_gear = "N1"
                     peer_comp = frame.meta.get("comp", ["zlib"])
                     self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
@@ -5567,7 +5584,7 @@ class OpenHFLinkEngine:
                     if frame.is_narrow and not self.narrow_only:
                         self._session_forced_narrow = True
                         self.narrow_only = True
-                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                        self.acm = self._new_narrow_acm(False)
                         self.control_gear = "N1"
                     elif self.narrow_only and not self.peer_narrow_v2:
                         self.acm.set_extended_narrow(False)
@@ -5668,7 +5685,7 @@ class OpenHFLinkEngine:
                     if frame.is_narrow and not self.narrow_only:
                         self._session_forced_narrow = True
                         self.narrow_only = True
-                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                        self.acm = self._new_narrow_acm(False)
                         self.control_gear = "N1"
                     elif self.narrow_only and not self.peer_narrow_v2:
                         self.acm.set_extended_narrow(False)

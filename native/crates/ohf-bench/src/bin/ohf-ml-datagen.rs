@@ -19,7 +19,7 @@ use ohf_bench::channel::{
     apply_path_profile_at, ChannelConfig, ChannelPreset, CwQrmConfig, IfFilterConfig, PaPreset,
     PathProfile, QrnPreset, QsbProfile, Rng64, WattersonPath,
 };
-use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER};
+use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use ohf_l2::ml_acm::{
     extract_ml_features, RxChannelTracker, ML_ACM_FEATURE_NAMES, ML_ACM_NUM_FEATURES,
 };
@@ -267,7 +267,9 @@ fn main() {
                     let (prof, narrow_only) = sample_random_profile(&mut rng);
                     let watterson = WattersonPath::new(prof.channel.clone(), &mut rng);
                     let ladder = if narrow_only {
-                        &NARROW_GEAR_LADDER[..]
+                        // Runtime narrow ML only serves legacy 4-rung sessions (disabled on Phase B
+                        // extended narrow), so label on the same ladder inference uses.
+                        &NARROW_GEAR_LADDER_LEGACY[..]
                     } else {
                         &GEAR_LADDER[..]
                     };

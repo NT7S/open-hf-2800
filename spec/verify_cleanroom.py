@@ -983,6 +983,25 @@ def verify_ohf_003() -> None:
     assert meta["sha256"] == fv["sha256"] == exp_sha
     assert framed[4 + meta_len :] == raw_file
 
+    # Verify Section 4.3 Compact Narrow Short-SACK byte layout (golden_l1_l2_v2.json short_sacks).
+    gear_idx = {g["id"]: g["index"] for g in phy_tbl["gears"]}
+    for ss, exp_hex in [
+        (dict(sid=0x5150, ack=73, ok=True, rv=0, sub=5, bm=0x00, gear="N2H", snr=13.5, evm=-16.5, robust=False),
+         "a8515000495d005742607154"),
+        (dict(sid=0xBEEF, ack=421, ok=False, rv=1, sub=6, bm=0x2D, gear="N0", snr=2.5, evm=-4.0, robust=True),
+         "a5beef01a56b2d4110951444"),
+    ]:
+        body = bytes([
+            0xA0 | (0x08 if ss["ok"] else 0) | (0x04 if ss["robust"] else 0) | (ss["rv"] & 0x03),
+            *struct.pack(">HH", ss["sid"], ss["ack"]),
+            ((ss["sub"] & 0x0F) << 4) | (gear_idx[ss["gear"]] & 0x0F),
+            ss["bm"],
+            min(254, max(0, math.floor((ss["snr"] + 30.0) * 2.0 + 0.5))),
+            min(254, max(0, math.floor(-ss["evm"] * 4.0 + 0.5))),
+        ])
+        got = body + crc24q(body).to_bytes(3, "big")
+        assert got.hex() == exp_hex, f"Short-SACK layout mismatch: {got.hex()} != {exp_hex}"
+
     # Verify RFC 1950 zlib (and RFC 8878 zstd if stdlib compression.zstd or zstandard is present)
     cv = vec["compression_vectors"]
     expected_plain = bytes.fromhex(cv["input_hex"])
@@ -1002,7 +1021,7 @@ def verify_ohf_003() -> None:
             assert bytes.fromhex(cv["zstd_hex"])[:4] == b"\x28\xb5\x2f\xfd"
 
     z_note = "zlib + zstd decompressed" if zstd_checked else "zlib decompressed + zstd magic verified"
-    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, CBOR encoding + key order + bulletin bid, 32B SACK, DATA_BURST CRCs, FILE framing, {z_note}")
+    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, CBOR encoding + key order + bulletin bid, 32B SACK, 12B Short-SACK, DATA_BURST CRCs, FILE framing, {z_note}")
 
 
 def main() -> int:

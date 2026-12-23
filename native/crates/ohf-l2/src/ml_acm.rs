@@ -488,9 +488,9 @@ fn expected_cycle_sec(gear: GearId, narrow_session: bool) -> (f64, f64) {
         GearId::N0 => (304.0, 21.4),
         GearId::N1 => if narrow_session { (384.0, 23.6) } else { (96.0, 11.8) },
         GearId::N1H => (820.0, 21.2),
-        GearId::N2 => (800.0, 20.4),
+        GearId::N2 => (800.0, 22.8), // legacy-only: ML runs on legacy sessions (full N1 SACK)
         GearId::N2H => (1440.0, 21.4),
-        GearId::N3 => (1344.0, 21.4),
+        GearId::N3 => (1344.0, 23.6), // legacy-only: ML runs on legacy sessions (full N1 SACK)
         GearId::N4 => (1920.0, 21.3),
         GearId::N5 => (2880.0, 21.2),
         GearId::G1 => (256.0, 5.5),

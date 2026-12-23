@@ -161,9 +161,10 @@ class ACMController:
         def _find_or_below(g: str) -> int:
             if g in self.index_map:
                 return self.index_map[g]
-            target_bps = ALL_GEARS_BY_ID[g].net_bps if g in ALL_GEARS_BY_ID else 0
+            # Map by robustness, not net_bps (N2H 762 bps @ 11.4 dB must not land on N3 720 bps @ 14.0 dB).
+            target_snr = ALL_GEARS_BY_ID[g].min_snr_db if g in ALL_GEARS_BY_ID else float("-inf")
             for i in range(len(self.ladder) - 1, -1, -1):
-                if self.ladder[i].net_bps <= target_bps:
+                if self.ladder[i].min_snr_db <= target_snr:
                     return i
             return 0
 

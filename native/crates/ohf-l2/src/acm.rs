@@ -246,10 +246,12 @@ impl AcmController {
             if let Some(i) = new_ladder.iter().position(|p| p.gear_id == g) {
                 return i;
             }
-            let target_bps = gear_profile_for_mode(g, true).net_bps;
+            // Map by robustness, not net_bps: net_bps is not ordered by SNR across the two
+            // ladders (N2H 762 bps @ 11.4 dB would otherwise land on N3 720 bps @ 14.0 dB).
+            let target_snr = gear_profile_for_mode(g, true).min_snr_db;
             new_ladder
                 .iter()
-                .rposition(|p| p.net_bps <= target_bps)
+                .rposition(|p| p.min_snr_db <= target_snr)
                 .unwrap_or(0)
         };
         self.min_idx = find_or_below(min_g);

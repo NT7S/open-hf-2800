@@ -140,21 +140,25 @@ For each subframe i = 0 .. sub_count - 1:
 ### 4.3 Compact Narrow Short-SACK (OHF500 Phase B, `OHF-001` Section 7.5)
 When a connected 500 Hz narrow session has negotiated `FLAG_NARROW_V2` on both `CONNECT` and `CONN_ACK` (and `session_id != 0`, `sub_count <= 8`, `ack_bitmap <= 0xFF`), the receiver MAY replace a 32-byte L2 `SACK` with a 12-byte headerless Short-SACK transmitted directly at L1:
 ```text
-Byte  0    : (0xA << 4) | (rec_gear_idx & 0x0F)   (magic nibble 0xA + 4-bit L1 GearId 0..=15)
+Byte  0    : 0xA0 | ok << 3 | robust_bpsk << 2 | (next_rv & 0x03)
+               bits 7..4: magic nibble 0xA
+               bit  3   : ok (1 = all subframes acknowledged)
+               bit  2   : robust_bpsk (1 = sent as Robust π/2-BPSK, OHF-001 Section 7.5)
+               bits 1..0: next_rv (0..=3)
 Bytes 1..2 : session_id (u16 big-endian, non-zero)
 Bytes 3..4 : ack_seq    (u16 big-endian)
-Byte  5    : flags_sub
-               bit  0   : ok (1 = all subframes acknowledged)
-               bits 2..1: next_rv (0..=3)
-               bits 6..3: sub_count (0..=8)
-               bit  7   : has_metrics (1 = snr_q2 and evm_q2 valid)
+Byte  5    : (sub_count & 0x0F) << 4 | (rec_gear_idx & 0x0F)
+               bits 7..4: sub_count (0..=8)
+               bits 3..0: rec_gear_idx (4-bit L1 GearId 0..=15)
 Byte  6    : ack_bitmap (u8; bit i = subframe i received OK, 0..=7)
-Byte  7    : snr_q2     (i8, SNR in 0.5 dB steps = floor(snr_db * 2 + 0.5), clamped -128..=127)
-Byte  8    : evm_q2     (i8, EVM in 0.5 dB steps = floor(evm_db * 2 + 0.5), clamped -128..=127)
+Byte  7    : snr_u8 (u8 = round_half_away((snr_db + 30) * 2), clamped 0..=254; SNR = snr_u8 / 2 - 30,
+             0.5 dB steps; 0xFF = no SNR report)
+Byte  8    : evm_u8 (u8 = round_half_away(-evm_db * 4), clamped 0..=254, only for evm_db <= 0;
+             EVM = -evm_u8 / 4, 0.25 dB steps; 0xFF = no EVM report)
 Bytes 9..11: CRC-24Q over bytes 0..=8 (3 bytes big-endian)
 ```
 **Normative Binding & Step-Down Rules:**
-- Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `narrow_only` is active, `peer_narrow_v2` was negotiated, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Any other decoded Short-SACK MUST be ignored for session ACK state (and sets a `2.5 s` third-party NAV).
+- Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `narrow_only` is active, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Because every `FLAG_NARROW_V2` station advertises the flag and only such a peer can emit a Short-SACK, a bound Short-SACK is accepted even if `CONN_ACK` was missed (implicit promotion); its arrival marks the peer as `peer_narrow_v2`. Any other decoded Short-SACK MUST be ignored for session ACK state (and, on shared-channel MAC implementations, sets a `2.5 s` third-party NAV).
 - Senders MUST step down lost Short-SACKs on repeated duplicate frames: `Fast QPSK (8 blocks) → Robust π/2-BPSK (12 blocks) → Legacy G0 full L2 SACK`, while keeping `DGRAM` (`session_id = 0`) and `sub_count > 8` ACKs on standard L2 `SACK`.
 
 ## 5. Open Lossless Compression (47 CFR § 97.309(a)(4))
