@@ -499,6 +499,48 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
         eng._handle_rx_packet(RxBurstPacket(samples=bb_dc, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
         gears_leg.append(eng._pending_control_tx.pop().gear_id)
     assert gears_leg == ["N1", "G0", "G0"], gears_leg
+
+    # 5. Review-hardening regressions (Short-SACK recovery, session_id=0 DGRAM, sub_count>8, dup prune, outbound connect).
+    eng.abort()
+    v2_conn2 = L2Frame(
+        ftype=FrameType.CONNECT, src=peer, dst=me, seq=1, session_id=0x5588,
+        flags=make_flags(narrow=True) | FLAG_NARROW_V2, meta={"gear": "N1", "caps": ["chat", "file"]},
+    )
+    bb_v2_2 = phy.encode_harq_burst(pack_l2_frame(v2_conn2), "N1", "K5PO", 1, 0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_v2_2, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    # Dup CONNECT prunes queued N1 CONN_ACK and leaves only stepped-down N0 CONN_ACK
+    v2_conn2_dup = L2Frame(
+        ftype=FrameType.CONNECT, src=peer, dst=me, seq=2, session_id=0x5588,
+        flags=make_flags(narrow=True) | FLAG_NARROW_V2, meta={"gear": "N1", "caps": ["chat", "file"]},
+    )
+    bb_v2_dup = phy.encode_harq_burst(pack_l2_frame(v2_conn2_dup), "N1", "K5PO", 2, 0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_v2_dup, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+    cacks = [c.gear_id for c in eng._pending_control_tx if c.frame.ftype == FrameType.CONN_ACK]
+    assert cacks == ["N0"], f"expected single pruned N0 CONN_ACK, got {cacks}"
+    eng._pending_control_tx.clear()
+
+    # Routine HARQ NACK -> Robust BPSK, then clean ACK recovers to Fast QPSK
+    eng._send_sack(peer, 30, False, 1, rx_hi, reply_narrow=True, session_id=0x5588, sub_count=5)
+    assert eng._pending_control_tx.pop().short_sack.robust_bpsk
+    eng._send_sack(peer, 31, True, 0, rx_hi, reply_narrow=True, session_id=0x5588, sub_count=5)
+    assert not eng._pending_control_tx.pop().short_sack.robust_bpsk
+
+    # Connected peer DGRAM (session_id=0) and third-party DGRAM must get full L2 SACK + legacy rec_gear
+    eng._send_sack(peer, 32, True, 0, _make_narrow_rx(22.0, -24.0), reply_narrow=True, session_id=0, sub_count=0)
+    dc_peer = eng._pending_control_tx.pop()
+    assert dc_peer.short_sack is None and dc_peer.frame.meta["rec_gear"] == "N3"
+    eng._send_sack(CallsignAddress.parse("W1AW"), 33, True, 0, _make_narrow_rx(22.0, -24.0), reply_narrow=True, session_id=0, sub_count=0)
+    dc_third = eng._pending_control_tx.pop()
+    assert dc_third.short_sack is None and dc_third.frame.meta["rec_gear"] == "N3"
+
+    # sub_count > 8 / ack_bitmap > 0xFF falls back to full L2 SACK
+    eng._send_sack(peer, 34, False, 0, rx_hi, reply_narrow=True, session_id=0x5588, ack_bitmap=0x101, sub_count=9)
+    assert eng._pending_control_tx.pop().short_sack is None
+
+    # Outbound connect with explicit Phase B initial_gear stays legacy until CONN_ACK confirms FLAG_NARROW_V2
+    eng.abort()
+    eng.connect("K5PO", initial_gear="N2H")
+    assert not eng.acm.extended_narrow
     print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 

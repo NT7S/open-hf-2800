@@ -356,7 +356,7 @@ impl StreamingBurstDetector {
         self.header_parsed = true;
         if let Some(h) = hdr {
             self.header_ok = true;
-            let pgeom = if h.is_beacon || h.n_payload_blocks == 0 {
+            let pgeom = if h.is_beacon || h.n_payload_blocks == 0 || !self.active_narrow {
                 geom
             } else {
                 payload_geom(h.gear_id)

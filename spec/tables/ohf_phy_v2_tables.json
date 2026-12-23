@@ -1601,7 +1601,8 @@
       "ldpc_n_bits": 576,
       "modulation": "pi2_bpsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 80.0
+      "net_payload_bps_approx": 80.0,
+      "payload_n_data_symbols": 24
     },
     {
       "baud": 2400.0,
@@ -1614,7 +1615,8 @@
       "ldpc_n_bits": 576,
       "modulation": "pi2_bpsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 600.0
+      "net_payload_bps_approx": 600.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1627,7 +1629,8 @@
       "ldpc_n_bits": 576,
       "modulation": "qpsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 1800.0
+      "net_payload_bps_approx": 1800.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1640,7 +1643,8 @@
       "ldpc_n_bits": 576,
       "modulation": "8psk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 3600.0
+      "net_payload_bps_approx": 3600.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1653,7 +1657,8 @@
       "ldpc_n_bits": 576,
       "modulation": "16apsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 5400.0
+      "net_payload_bps_approx": 5400.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1666,7 +1671,8 @@
       "ldpc_n_bits": 576,
       "modulation": "32apsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 6750.0
+      "net_payload_bps_approx": 6750.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1679,7 +1685,8 @@
       "ldpc_n_bits": 576,
       "modulation": "64apsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 9000.0
+      "net_payload_bps_approx": 9000.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 2400.0,
@@ -1692,7 +1699,8 @@
       "ldpc_n_bits": 576,
       "modulation": "128apsk",
       "narrow_mode": false,
-      "net_payload_bps_approx": 10500.0
+      "net_payload_bps_approx": 10500.0,
+      "payload_n_data_symbols": 96
     },
     {
       "baud": 400.0,
@@ -1705,7 +1713,8 @@
       "ldpc_n_bits": 576,
       "modulation": "qpsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 177.8
+      "net_payload_bps_approx": 177.8,
+      "payload_n_data_symbols": 32
     },
     {
       "baud": 400.0,
@@ -1718,7 +1727,8 @@
       "ldpc_n_bits": 576,
       "modulation": "qpsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 240.0
+      "net_payload_bps_approx": 240.0,
+      "payload_n_data_symbols": 24
     },
     {
       "baud": 400.0,
@@ -1731,7 +1741,8 @@
       "ldpc_n_bits": 576,
       "modulation": "qpsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 450.0
+      "net_payload_bps_approx": 450.0,
+      "payload_n_data_symbols": 48
     },
     {
       "baud": 400.0,
@@ -1744,7 +1755,8 @@
       "ldpc_n_bits": 576,
       "modulation": "8psk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 480.0
+      "net_payload_bps_approx": 480.0,
+      "payload_n_data_symbols": 24
     },
     {
       "baud": 400.0,
@@ -1757,7 +1769,8 @@
       "ldpc_n_bits": 576,
       "modulation": "16apsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 761.9
+      "net_payload_bps_approx": 761.9,
+      "payload_n_data_symbols": 40
     },
     {
       "baud": 400.0,
@@ -1770,7 +1783,8 @@
       "ldpc_n_bits": 576,
       "modulation": "16apsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 720.0
+      "net_payload_bps_approx": 720.0,
+      "payload_n_data_symbols": 24
     },
     {
       "baud": 400.0,
@@ -1783,7 +1797,8 @@
       "ldpc_n_bits": 576,
       "modulation": "32apsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 1000.0
+      "net_payload_bps_approx": 1000.0,
+      "payload_n_data_symbols": 48
     },
     {
       "baud": 400.0,
@@ -1796,7 +1811,8 @@
       "ldpc_n_bits": 576,
       "modulation": "64apsk",
       "narrow_mode": true,
-      "net_payload_bps_approx": 1500.0
+      "net_payload_bps_approx": 1500.0,
+      "payload_n_data_symbols": 48
     }
   ],
   "geometries": {

@@ -917,6 +917,12 @@ impl HarqPhyModem {
             geom.sps,
         );
         let (hdr_rx_syms, hdr_notches) = suppress_narrowband_qrm(&hdr_rx_syms_raw, narrow);
+        let hdr_slot_key = (narrow, (carrier_hz / 50.0).round() as i32);
+        let prev_hdr_soft = if narrow {
+            self.hdr_soft_buf.get(&hdr_slot_key).cloned()
+        } else {
+            None
+        };
         let (hdr_opt, est_snr_hdr, evm_hdr) = self.decode_header_with_combining(
             &hdr_rx_syms,
             geom.hdr_blocks,
@@ -933,6 +939,13 @@ impl HarqPhyModem {
             Some(h) => h,
             None => {
                 if let Some(res) = try_short_sack_decode(&sync) {
+                    // Roll back the failed-header Chase entry so Short-SACK LLRs never pollute
+                    // subsequent BurstHeader soft combining on this carrier.
+                    if let Some(prev) = prev_hdr_soft {
+                        self.hdr_soft_buf.insert(hdr_slot_key, prev);
+                    } else {
+                        self.hdr_soft_buf.remove(&hdr_slot_key);
+                    }
                     return res;
                 }
                 return HarqRxResult::header_failed(
@@ -2137,6 +2150,44 @@ mod tests {
             assert_eq!(got.rec_gear, ss.rec_gear);
             assert_eq!(got.robust_bpsk, robust);
         }
+
+        // 3. Long (>= 3.1 s) capture containing a Short-SACK falls through Step 2 and MUST NOT
+        //    pollute the Chase header-combining buffer (`hdr_soft_buf`).
+        let ss_long = ShortSack {
+            session_id: 0x3344,
+            ack_seq: 99,
+            ok: true,
+            next_rv: 0,
+            sub_count: 2,
+            ack_bitmap: 0,
+            rec_gear: GearId::N1H,
+            snr_db: Some(12.0),
+            evm_db: Some(-14.0),
+            robust_bpsk: false,
+        };
+        let tx_ss = modem.encode_narrow_short_sack(&ss_long, USB_CARRIER_HZ as f64, -1.5);
+        let mut padded = vec![Complex64::new(0.0, 0.0); 2400];
+        padded.extend_from_slice(&tx_ss.baseband_iq);
+        // Extend beyond 24 header blocks (~3.1 s = ~60,000 baseband samples) to force Step-2 fallback.
+        padded.extend(std::iter::repeat_n(Complex64::new(0.0, 0.0), 48_000));
+        let mut dec_clean = HarqPhyModem::default();
+        assert!(dec_clean.hdr_soft_buf.is_empty());
+        let rx_fb = dec_clean.decode_harq_baseband(
+            &padded,
+            DecodeMode::Narrow,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert_eq!(
+            rx_fb.short_sack.expect("Step-2 fallback must decode ShortSack").session_id,
+            0x3344
+        );
+        assert!(
+            dec_clean.hdr_soft_buf.is_empty(),
+            "Step-2 Short-SACK fallback must roll back hdr_soft_buf to avoid Chase contamination"
+        );
     }
 
     #[test]

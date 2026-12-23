@@ -479,9 +479,11 @@ impl AcmController {
             if self.mode == AcmMode::Ml {
                 // In ML mode, receiver-side GBDT recommendations already embed EWMA, trend,
                 // volatility, Doppler, multipath, PA distortion, QRN, and CW-QRM margins.
-                if is_initial_feedback {
+                if is_initial_feedback && rx_snr_db.is_some() {
                     // Initial handshake (CONNECT/CONN_ACK): jump directly to the peer's
-                    // calibrated ML recommendation instead of wasting 4-6 bursts ramping from G2.
+                    // calibrated ML recommendation when an outbound SNR report is present
+                    // (inbound-only `handle_connect` passes `rx_snr_db = None` and must never
+                    // upshift an asymmetric responder before hearing how its own TX arrives).
                     self.current_idx = target_idx;
                     self.consecutive_rv0_acks = 0;
                 } else if survival_floor && self.consecutive_rv0_acks == 1 {
@@ -930,5 +932,15 @@ mod tests {
         let mut capped = AcmController::new(GearId::N1, GearId::G0, GearId::N2, true, true, 0.35);
         capped.set_extended_narrow(true);
         assert_eq!(capped.ladder()[capped.max_idx].gear_id, GearId::N1H);
+
+        // AcmMode::Ml inbound-only feedback (rx_snr_db = None, e.g. responder handle_connect)
+        // must NOT upshift an asymmetric QRP responder before hearing an outbound SNR report.
+        let mut ml_in = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
+            .with_mode(AcmMode::Ml);
+        ml_in.set_extended_narrow(true);
+        assert_eq!(
+            ml_in.update_from_feedback(None, None, Some(GearId::N5), true, 0),
+            GearId::N1
+        );
     }
 }

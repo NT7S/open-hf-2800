@@ -78,9 +78,32 @@ fn genie_model_caps_high_order_gears_under_severe_nvis_and_auroral_doppler() {
     );
     assert!(g_aur.genie_l2_bps < g_awgn.genie_l2_bps * 0.5);
 
-    // Exact burst duration check: G4 3200 B burst is roughly 4.5-5.5 s
-    let dur_g4 = exact_burst_duration_sec(GearId::G4, 3250, 0);
-    assert!((4.2..=6.0).contains(&dur_g4), "dur_g4={dur_g4:.2}s");
+    // Exact burst duration check: matches real HarqPhyModem::encode_harq_burst across all
+    // Phase B split-geometry narrow gears (N0=32/16, N2H=40/16, N1H/N4/N5=48/16) and wide G4.
+    let phy = ohf_phy::HarqPhyModem::default();
+    for (gear, pay_len) in [
+        (GearId::G4, 3250usize),
+        (GearId::G0, 112),
+        (GearId::N0, 304),
+        (GearId::N1, 408),
+        (GearId::N1H, 820),
+        (GearId::N2H, 1440),
+        (GearId::N4, 1920),
+        (GearId::N5, 2880),
+    ] {
+        let payload = vec![0x5Au8; pay_len];
+        for rv in [0u8, 1] {
+            let tx = phy
+                .encode_harq_burst_default(&payload, gear, "NT7S", 1, rv)
+                .expect("encode burst");
+            let pred = exact_burst_duration_sec(gear, pay_len, rv);
+            assert!(
+                (pred - tx.duration_sec).abs() < 1e-6,
+                "{gear:?} rv{rv} len={pay_len}: exact_burst_duration_sec={pred:.6}s != encode={:.6}s",
+                tx.duration_sec
+            );
+        }
+    }
 }
 
 #[test]

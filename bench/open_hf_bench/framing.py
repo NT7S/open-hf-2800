@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntFlag
+import math
 import struct
 import zlib
 import numpy as np
@@ -373,11 +374,11 @@ def pack_short_sack(ss: ShortSack) -> bytes:
     b5 = ((int(ss.sub_count) & 0x0F) << 4) | (g_idx & 0x0F)
     b6 = int(ss.ack_bitmap) & 0xFF
     if ss.snr_db is not None and np.isfinite(ss.snr_db):
-        b7 = int(max(0, min(254, round((float(ss.snr_db) + 30.0) * 2.0))))
+        b7 = int(max(0, min(254, math.floor((float(ss.snr_db) + 30.0) * 2.0 + 0.5))))
     else:
         b7 = 0xFF
     if ss.evm_db is not None and np.isfinite(ss.evm_db) and float(ss.evm_db) <= 0.0:
-        b8 = int(max(0, min(254, round((-float(ss.evm_db)) * 4.0))))
+        b8 = int(max(0, min(254, math.floor((-float(ss.evm_db)) * 4.0 + 0.5))))
     else:
         b8 = 0xFF
     body = struct.pack(">BHHBBBB", b0, int(ss.session_id) & 0xFFFF, int(ss.ack_seq) & 0xFFFF, b5, b6, b7, b8)

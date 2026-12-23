@@ -508,7 +508,7 @@ pub fn grade_on_air_qso(
     let sacks_decoded = rx_log
         .rx_events
         .iter()
-        .any(|r| r.pay_ok && r.ftype == "SACK");
+        .any(|r| r.pay_ok && matches!(r.ftype.as_str(), "SACK" | "SHORT_SACK"));
     if !data_decoded && sacks_decoded {
         return Err(format!(
             "the receiving-side log ({rx_cs}) holds only SACK/control frames and no received data \

@@ -115,6 +115,7 @@ fn build_phy_v2_tables() -> Value {
                 "label": s.label,
                 "narrow_mode": s.narrow_mode,
                 "baud": geom.baud,
+                "payload_n_data_symbols": geom.n_data,
                 "modulation": s.modulation.name(),
                 "bits_per_symbol": m,
                 "code_rate": s.code_rate.label(),

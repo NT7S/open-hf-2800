@@ -589,12 +589,18 @@ class HARQPhyModem:
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         hdr_rx_syms = _sample_symbols_fractional(mf_hdr, hdr_start_bb, n_uw + hdr_blk * n_block, sps)
         hdr_rx_syms, _ = self.bench._suppress_narrowband_qrm(hdr_rx_syms, narrow_mode=narrow)
+        hdr_slot_key = (bool(narrow), int(round(float(carrier_hz) / 50.0)))
+        prev_hdr_soft = list(self._hdr_soft_buf[hdr_slot_key]) if (narrow and hdr_slot_key in self._hdr_soft_buf) else None
         hdr, hdr_ok, est_snr_hdr, evm_hdr = self._decode_header_with_combining(
             hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, narrow, carrier_hz, blk_cfg.llr_clip
         )
         if not hdr_ok or hdr is None:
             ss_res = _try_short_sack_decode()
             if ss_res is not None:
+                if prev_hdr_soft is not None:
+                    self._hdr_soft_buf[hdr_slot_key] = prev_hdr_soft
+                else:
+                    self._hdr_soft_buf.pop(hdr_slot_key, None)
                 return ss_res
             return HARQRxResult(
                 detected=True, header_ok=False, payload_ok=False, header=None, payload=b"",
