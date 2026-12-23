@@ -1629,6 +1629,92 @@ The modem changes in this commit hold on the paths that were re-run.
   and `ohf-ml-datagen` were not re-run on `0eebfc0`. CI Linux Rust on this
   head did succeed, including clippy.
 
+## PR #119 follow-up review (`5140188`, after `0eebfc0`)
+
+`5140188` ("Apply Claude final review fixes and preserve --max-gear across
+wide-to-narrow rebuilds") is the new head. The Short-SACK layout in OHF-003
+Section 4.3 now matches the live packer, and `--max-gear N4` survives a
+wide-to-narrow rebuild. One new should-fix remains: a Short-SACK is accepted
+even after the peer's CONNECT already cleared `FLAG_NARROW_V2`, and that
+acceptance promotes the session onto Phase B gears.
+
+**Closed or verified on this head:**
+- OHF-003 Section 4.3 now documents the live layout: byte 0 is `0xA0` plus
+  `ok`, `robust_bpsk`, and `next_rv`; byte 5 is `sub_count` in the high
+  nibble and the gear index in the low nibble; SNR is
+  `round((snr_db+30)*2)` and EVM is `round((-evm_db)*4)`, with `0xFF`
+  meaning absent. Live `pack_short_sack` produced the new golden vectors
+  `a8515000495d005742607154` (N2H, SNR 13.5, EVM -16.5) and
+  `a5beef01a56b2d4110951444`. `verify_cleanroom.py` checks those two
+  vectors and passed. OHF-001 Section 7.5 now says Short-SACK interleaving
+  uses header tag 0, which matches Python and Rust
+  `INTERLEAVER_TAG_HEADER`.
+- A wide-started engine with `max_gear=N4` still reports wide ceiling `G7`
+  at construction, because `N4` is not on the wide ladder. After
+  `set_narrow_only(True)` the narrow ceiling was `N3` until the Phase B
+  CONNECT, then `N4`. Feedback at 22.5 dB with peer recommendation `N5`
+  stopped local TX at `N4`. The default wide max `G7` still becomes narrow
+  max `N3`, then `N5` after `FLAG_NARROW_V2`. The new skywave and `ohf-l2`
+  tests cover the inbound narrow CONNECT and `set_narrow_only(True)` paths.
+- Ladder remapping now uses `min_snr_db`. Configured max `N2H` maps to
+  legacy `N2` and restores to `N2H`. The previous bps map would have put
+  `N2H` (762 bps) on legacy `N3` (720 bps).
+- The 2.5 s NAV sentence now applies on shared-channel MAC implementations.
+  Python still has no NAV. That matches the revised spec text.
+- Missed-CONN_ACK recovery works as the new rule describes. An initiator
+  that reached CONNECTED from peer DATA, with `peer_narrow_v2` still false,
+  accepted a matching-slot Short-SACK, advanced 200 bytes, and set
+  `peer_narrow_v2` and `extended_narrow`.
+- Local passes on this head: `spec/verify_cleanroom.py`,
+  `test_skywave_acm_fixes.py`, `test_header_consistency.py`, and Rust
+  `narrow_v2_capability_negotiation_and_short_sack_stepdown` plus
+  `narrow_v2_extended_ladder_is_strictly_monotonic_and_toggles_cleanly`.
+- CI on `5140188`: Python L2, Linux Rust, ARM64 Rust, Windows, Arch, Linux
+  ARM64 smoke, and Linux x86_64 smoke succeeded. The macOS ARM64 smoke job
+  was cancelled before a runner started (`runner_id` 0, no steps). The
+  release publish job was skipped. GitHub reports the PR mergeable, with
+  mergeable state `unstable` because of that cancelled macOS job.
+
+**Should fix:**
+
+1. **A Short-SACK now overrides a CONNECT that already cleared
+   `FLAG_NARROW_V2`.** Both engines dropped the `peer_narrow_v2` accept
+   gate. A Short-SACK is accepted when the session is CONNECTED, narrow,
+   `session_id` matches, a peer is known, and the carrier is within 150 Hz.
+   If `peer_narrow_v2` is still false, the engine sets it true and turns
+   `extended_narrow` on. The Short-SACK still carries no callsign.
+
+   Reproduced on the Python engine: a legacy CONNECT without
+   `FLAG_NARROW_V2` left the session CONNECTED on slot 600 Hz with
+   `peer_narrow_v2` false and the legacy ladder. A Short-SACK for that
+   `session_id` on 2250 Hz was ignored. The same Short-SACK on 600 Hz
+   cleared 200 in-flight bytes, set `peer_narrow_v2`, raised the ceiling
+   to `N5`, and 22.5 dB feedback moved local TX to `N5`. A legacy station
+   cannot decode `N5`. A later duplicate CONNECT without the flag set
+   `peer_narrow_v2` back to false and the ceiling back to `N3`, so the
+   promotion lasts until the next capability frame. Keep the missed
+   CONN_ACK recovery, and keep rejecting a Short-SACK after CONNECT or
+   CONN_ACK has already been received without `FLAG_NARROW_V2`.
+
+**Also fix:**
+
+2. **Heard-list narrow recommendation still always uses the Phase B
+   ladder.** At 22 dB the heard entry is `N5` even for a station that never
+   advertised `FLAG_NARROW_V2`.
+
+3. **OHF-003 Section 4.3 still opens by requiring `FLAG_NARROW_V2` on both
+   CONNECT and CONN_ACK, then the binding rule accepts a Short-SACK when
+   CONN_ACK was missed.** Align the opening sentence with the binding rule
+   after the accept gate above is tightened.
+
+**Residual:**
+- `session_id` is still 16 bits and still sent in the clear. Slot binding
+  stops a Short-SACK on another 500 Hz slot from retiring this session's
+  bytes. A colliding id on the same slot can still do that.
+- Scorecard, XARA table, workspace clippy, full `cargo test --workspace`,
+  `test_wave2_l2_reliability.py`, and `test_wave4_l2_v2.py` were not
+  re-run on `5140188`. CI Python L2 and Linux Rust on this head succeeded.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
