@@ -1310,6 +1310,118 @@ CI runs `modem/tests/test_wave4_l2_v2.py`.
   19.34 s narrow retry still meet a header that failed on the previous over.
 - On-air throughput versus VARA 500 was not remeasured.
 
+## `feat/ohfd-decode-and-web-tx` review (`319f8d7`, after `50a75f4`)
+
+Independent review of `feat/ohfd-decode-and-web-tx` at
+`319f8d7f0111d970b7973e3000fe47e0a9e78a98` (16 files, `50a75f4..319f8d7`).
+Review only: the feature branch was not edited. No pull request exists for
+this branch, and CI runs only on pull requests to `main` and pushes to
+`main`. `random` did not resolve from the review host. Checks below ran on
+`cursor`, which is not `ghostwheel`.
+
+**Verified on this head:**
+- `cargo test -p ohf-igate -p ohf-decode --release --locked`: 11
+  `ohf-decode` tests and 14 `ohf-igate` tests passed.
+- `cargo clippy -p ohf-igate -p ohf-decode --release --locked --all-targets -- -D warnings`
+  passed. Cargo still warns that `ohf-igate` lists unused `chrono`; that
+  warning is outside these two packages' clippy deny set.
+- Committed `web/ohfd-tx/ohfd_encode.wasm` passed the golden-vector and
+  range-reject checks in `test_wasm.mjs`.
+- `ohfd-decode --wav /tmp/test.wav --dial 14.085M --pretty` decoded the
+  WASM test WAV as `NT7S-2`, OHFD30, weather payload, SNR −17.9 dB.
+- The same frame also decoded from 44.1 kHz, 48 kHz, and 192 kHz WAVs,
+  from sample-aligned UDP, and from Linux IPv4 multicast.
+- The 5-field PSKReporter receiver template `0x9A92` with scope count 1
+  matches `ohf-modemd`. `--rx-call` keeps the SSID for APRS-IS and
+  SondeHub. PSKReporter strips the SSID to the base call. The APRS
+  passcode is read only from `OHF_APRS_PASSCODE`.
+- On this Linux host, binding the multicast group address works. Leaving
+  `sin_len` at 0 is safe on current macOS: XNU overwrites `sa_len` from
+  the `bind` length.
+
+**Should fix:**
+
+1. **UDP and RTP drop sample alignment on every packet.** `stdin` keeps a
+   carry buffer for a partial sample (`main.rs` lines 658–701).
+   `run_udp_mode` decodes each datagram on its own
+   (`native/crates/ohf-decode/src/main.rs` lines 865–869) and
+   `decode_real_bytes` discards a trailing partial sample
+   (`native/crates/ohf-decode/src/audio.rs` lines 233–241). The same
+   −18 dB OHFD30 WAV decoded over UDP when packets were 960 bytes, and
+   produced 0 decodes when packets were 961 bytes. A clean copy of that
+   frame still decoded with 961-byte packets, but reported SNR fell from
+   −1.2 dB to −17.5 dB. Keep one carry buffer in `run_udp_mode`, append
+   each payload, and decode only whole frames. Do the same for `cf32`.
+   Add a regression that fails when an odd-length UDP packet is decoded
+   without carrying the leftover byte.
+
+2. **Windows multicast binds `0.0.0.0`, so simultaneous band instances
+   share traffic.** The skimmer guide says one instance per HF band can
+   run at once. The Unix path binds the group address. The non-Unix path
+   binds the port on every interface and then joins the group
+   (`main.rs` lines 792–797), so every instance on port 5004 receives
+   every joined group. On Windows, set `SO_REUSEADDR`, bind the multicast
+   group address, then join the group.
+
+3. **Shutdown drain gives up before one SondeHub or APRS send can
+   finish.** `ohfd-decode` waits 5 seconds (`main.rs` line 39, used at
+   line 539). The igate worker can spend 15 seconds in one SondeHub
+   `curl` (`fanout.rs` line 244), and APRS-IS connect timeout is 10
+   seconds. `drain_and_stop` sends `Shutdown` with a blocking `send`,
+   then waits, and on timeout sets the stop flag and detaches
+   (`fanout.rs` lines 456–468). The worker loop exits when the stop flag
+   is set and drops whatever is still queued. A full 256-slot channel can
+   also stall shutdown before the 5 second timer starts. Make the drain
+   budget cover one SondeHub timeout plus one APRS connect, bound the
+   `Shutdown` send, and on timeout keep draining until the deadline
+   instead of setting the stop flag immediately. Add a test where the
+   sink blocks longer than the drain timeout.
+
+**Also fix:**
+
+4. **PSKReporter sequence numbers start at 1.** `ohf-modemd` starts at 0,
+   and its test expects the first packet to carry sequence 0. This client
+   starts at 1 (`native/crates/ohf-decode/src/pskreporter.rs` line 346).
+   RFC 7011 sequence numbers count data records already sent, so the
+   first packet is 0. The template, scope count, 5-byte frequency, and
+   `1 + included` increment otherwise match modemd. Initialize `seq` to 0.
+
+5. **RTP locks onto the first audio SSRC and never lets go.** If
+   `--rtp-ssrc` is omitted, the first non-RTCP packet wins
+   (`main.rs` lines 845–856). A `radiod` restart changes SSRC, and the
+   decoder then ignores the new stream until the process is restarted.
+   Payload type is logged and otherwise ignored. If no packets for the
+   locked SSRC arrive for a few seconds, unlock and accept the next audio
+   SSRC. Reject payload types other than L16 unless the user sets
+   `--format`.
+
+6. **PSKReporter shutdown can drop the last batch.** `stop()` waits 2
+   seconds (`pskreporter.rs` lines 525–538). DNS uses `to_socket_addrs`
+   with no timeout. If resolve or send is slow, the worker is detached
+   and pending spots are lost. A WAV batch depends on this final flush,
+   because the normal flush interval is about 5 minutes. Give the final
+   flush a bounded DNS timeout and wait long enough for that flush, or
+   send the last datagram on the calling thread during `stop()`.
+
+**Residual:**
+
+7. **The committed WASM is not the binary this tree rebuilds.**
+   `web/ohfd-tx/build_wasm.sh` looks for `rust-lld` only under
+   `~/.rustup`. With `wasm-ld` on `PATH`, a rebuild succeeded, passed the
+   same golden vectors, and produced a 6408-byte module. The committed
+   file is 6312 bytes. The code section is 4986 bytes rebuilt versus 4890
+   bytes committed. Search `RUSTUP_HOME` and `PATH`, and check the
+   rebuilt hash in CI.
+
+8. **WASM is outside CI.** Once a pull request exists, workspace tests
+   will cover `ohf-decode`. Nothing in CI builds or runs `web/ohfd-tx`.
+
+9. **Pending PSKReporter spots coalesce by call and band, and a later
+   mode is kept only if its SNR is higher.** `should_report` treats a
+   mode change as reportable after 5 minutes, but a spot still waiting to
+   flush can hide an OHFD30-to-OHFD60 change. Replace the pending spot
+   when mode or frequency changes, not only when SNR rises.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
