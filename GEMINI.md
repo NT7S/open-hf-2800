@@ -1310,6 +1310,133 @@ CI runs `modem/tests/test_wave4_l2_v2.py`.
   19.34 s narrow retry still meet a header that failed on the previous over.
 - On-air throughput versus VARA 500 was not remeasured.
 
+## PR #119 (OHF500 Phase B: Short-SACK, N0..N5 gears, fading EQ): review notes (2026-12-22)
+
+Reviewed `feat/v0.6.1-ohf500-phase-b-short-sack-and-gears` at `6958052` against `main`
+(`8bbc9c0`, the Phase A merge). Do the fixes on
+`feat/v0.6.1-ohf500-phase-b-short-sack-and-gears`. Every fix gets a regression test
+that fails without the fix. Live L2 is Python `modem/open_hf_l2` and Rust `ohf-l2`.
+This change is on the connected-session ACK and gear path, so a bad ACK can drop
+user data or pin a narrow QSO on the wrong gear.
+
+**Verified correct:**
+- Phase B payload geometry is per gear, and the live PHY uses it. Header acquisition
+  stays at narrow `24/16`. Payload `n_data` is N0 32, N2H 40, and N1H/N4/N5 48.
+  Python `payload_n_data_for_gear` and Rust `payload_geom` agree. Encode/decode of
+  N0, N1H, N2H, N4, and N5 succeeded, OBW99 stayed under 500 Hz, and the streaming
+  detector framed an N5 burst as N5 rather than early-exiting it as a Short-SACK.
+  Max ladder bursts measured 15.14 s (G0 112 B) through 18.98 s (N4 320 B x 6), all
+  inside the 19.4 s claim. Header `n_payload_blocks` is a u8; N4's 99 blocks fit.
+- Short-SACK pack/unpack, CRC-24Q rejection, and Fast/Robust waveforms match the
+  Phase B test. Measured encode durations were 1.54 s and 1.94 s including RRC tails;
+  the 1.48 s / 1.88 s figures are the symbol air times. A two-station narrow
+  handshake negotiated `FLAG_NARROW_V2`, moved the initiator to N5 at high SNR,
+  delivered a 13-byte N5 DATA frame, and cleared it with a Fast Short-SACK.
+- Legacy fallback held on the `main` (`8bbc9c0`) receiver. A Phase B CONNECT with
+  flags `0xBC` was accepted, the base station replied at N1 with `rec_gear` N3 and
+  stayed on the legacy max gear N3, and its header unpacker rejected gear index 11
+  (N0). Phase B keeps the legacy ladder until CONN_ACK confirms the flag.
+  `connect()` calls `_reset_session_state`, which turns `extended_narrow` back off
+  even when `max_gear="N5"` had enabled it at construction. Duplicate CONNECT
+  step-down N1 -> N0 -> G0 for a v2 peer, and N1 -> G0 for a legacy peer, matched
+  the skywave test. DGRAM `session_id=0` still gets a full L2 SACK.
+- Wide fallback G0/N1 sizes are back to 48 B and 96 B. `test_wave4_l2_v2.py`,
+  including the deep-fade rechunk test that failed on Phase A, passed on this head.
+- Local passes: `test_skywave_acm_fixes.py` (including the Phase B test),
+  `test_header_consistency.py`, `test_issue113_eq_hardening.py`,
+  `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, and `test_phase3.py`.
+  Rust `narrow_v2_capability_negotiation_and_short_sack_stepdown`,
+  `spec_conformance`, and `streaming_detector_early_exits_short_sack_and_frames_narrow_v2_gears`
+  passed. CI Linux Rust, ARM64 Rust, and the Windows/Linux/Arch smoke jobs succeeded.
+
+**Should fix:**
+
+1. **A Short-SACK is accepted on `session_id` alone, and the engine then treats it
+   as a SACK from the peer.** Python `link_engine.py` around the Short-SACK receive
+   path, and Rust `engine.rs` Case -1, require CONNECTED, a non-zero matching
+   `session_id`, and a known `peer_addr`. They do not require `peer_narrow_v2`, and
+   they do not check that the burst arrived on `session_carrier_hz`. The synthesised
+   SACK sets `src=self.peer_addr`, so `_handle_sack_frame` sees the peer. A legacy
+   SACK still has to carry the peer callsign in `src`.
+
+   Reproduced on the Python engine: a Short-SACK with the session id and the
+   in-flight `ack_seq`, `ok=True`, built with no callsign, cleared the in-flight
+   frame, advanced `tx_acked_offset` from 0 to 200, and applied `rec_gear` N5.
+   The same burst was accepted when `peer_narrow_v2` was false, and when the session
+   slot was 600 Hz and the packet carrier was 2250 Hz. A wrong `session_id` was
+   ignored. `session_id` is 16 bits and is sent in the clear on CONNECT. On a
+   station monitoring several 500 Hz slots, another QSO's Short-SACK with the same
+   id can retire bytes the real peer never received. Bind acceptance to the
+   negotiated peer and the session slot, and add a regression test that a
+   Short-SACK on the wrong slot, or before `FLAG_NARROW_V2` negotiation, does not
+   ACK.
+
+2. **The Short-SACK fallback to a legacy G0 SACK rewrites Phase B `rec_gear`.**
+   After two `force_robust` Short-SACKs the engine sends a normal L2 SACK. The
+   compact 8-byte SACK encoder in `frames.py` and Rust `frames.rs` only understands
+   two-character names `G0`..`G7` and `N0`..`N7`. `N0` is stored as narrow gear
+   index 0, and the decoder maps index 0 to `G0`. `N1H` and `N2H` are not two
+   characters, so the encoder writes the default index 2, which unpacks as `N2`.
+   `N4` and `N5` happen to survive.
+
+   Reproduced: at 3 dB the first forced Short-SACK recommended N0; the next
+   fallback SACK had `meta rec_gear` N0 and unpacked as G0. ACM on the extended
+   ladder then moved from N1H to G0 on that recommendation. `N2` is not on the
+   Phase B ladder, so an N1H recommendation that unpacks as N2 is ignored and the
+   peer stays put. This fallback is the recovery path after lost Short-SACKs, which
+   is when the link is already weak. Carry the Phase B gear on that fallback SACK
+   (CBOR, or a gear code the compact SACK can round-trip), and test N0, N1H, and
+   N2H through `pack_l2_frame` / unpack.
+
+3. **The clean-room verifier and the published spec were not updated, and CI fails.**
+   `spec/verify_cleanroom.py` is not in the PR. `expected_payload_blocks` still
+   divides by the shared narrow `n_data_symbols` of 24. The new vectors use the
+   per-gear payload size, so the sample payload block counts disagree: N0 18 vs 24,
+   N1H 6 vs 12, N2H 4 vs 6, N4 3 vs 5, N5 2 vs 4. The verifier stops at
+   `AssertionError: N0`. `synthesize_burst_audio` also still uses the shared 24.
+   CI job `Python L2, TNC, KISS & Compliance Tests` failed on that assertion in
+   22 s, before the later L2 suites in that job. The same command failed locally.
+
+   `spec/OHF-001-l1-phy-wire-v2.md` still says narrow mode is `G0`, `N1`–`N3` and
+   that indices `11..=15` are reserved and MUST be rejected. `spec/OHF-003-l2-link-protocol.md`
+   still documents bits 6..5 as `FLAG_RV` and does not describe Short-SACK or
+   `FLAG_NARROW_V2` (`0x20`). The live CONNECT sets that bit, so `frame.rv` reads 1
+   while the L1 header RV stays 0. The `main` receiver still completed the handshake,
+   because HARQ RV comes from the L1 header. Update the verifier to use
+   `payload_n_data_symbols`, and update OHF-001 and OHF-003 so an independent
+   implementation accepts the new gears and the new flag.
+
+**Also fix:**
+
+4. **`test_header_consistency.py` still loops only G0–G7 and N1–N3.** The PHY
+   consistency helper already uses the per-gear `n_data`, and a local check of N0,
+   N1H, N2H, N4, and N5 matched the encoder. Add those gears to the CI test so a
+   later change cannot put the header block count back on the shared 24.
+
+5. **Heard-list narrow recommendations still call the legacy ladder.** Python
+   `_record_heard_and_spot` calls `recommend_narrow_gear_for_snr` without
+   `extended_narrow=True`. At 22 dB that returns N3; the Phase B ladder returns N5.
+   Rust heard-list recommendation has the same legacy call. This does not change
+   the connected ACM path.
+
+6. **Operator docs still describe the Phase A narrow ladder.**
+   `docs/16-gui-operator-guide.md` still says 500 Hz narrow is locked to G0 and
+   N1–N3.
+
+**Not re-run / residual:**
+- The equalizer boxcar gate moved from `coh > 0.985` to `coh > 0.996` in both
+  `equalizer.rs` and `bench/open_hf_bench/modem.py`. That equalizer is shared with
+  wide mode. `test_issue113_eq_hardening.py` passed. The scorecard claim that all
+  25 wide scenarios are unchanged, the XARA table, workspace clippy, and full
+  `cargo test --workspace` were not re-run here. Treat those PR-body numbers as
+  unverified until they are rerun on this head.
+- CI on `6958052`: Python L2 failed at `verify_cleanroom.py`. Linux Rust, ARM64
+  Rust, Windows, Arch, Linux ARM64 smoke, and Linux x86_64 smoke succeeded. macOS
+  ARM64 was still queued when this note was written.
+- One local `test_phase3.py` run failed because a Winlink data-port read returned
+  an HTTP probe (`cursor-port-probe`) instead of the B2F payload. The immediate
+  rerun passed. That failure was not treated as a Phase B defect.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
