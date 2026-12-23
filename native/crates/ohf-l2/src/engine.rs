@@ -9115,6 +9115,8 @@ impl EngineCore {
             if from_our_peer
                 && to_us
                 && matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
+                && frame.ftype != FrameType::Dgram
+                && (st.session_id == 0 || frame.session_id == st.session_id)
                 && !hdr.callsign.is_empty()
                 && !hdr.callsign.eq_ignore_ascii_case(&frame.src.format_call())
             {
@@ -16566,6 +16568,31 @@ mod tests {
                 "client must learn unpatched peer's L1 callsign from valid CONN_ACK"
             );
         }
+
+        // A delayed frame from the same peer carrying a stale session_id must NOT overwrite
+        // the learned peer_l1_callsign.
+        let mut stale_f = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("HB9AK-1").unwrap(),
+            CallsignAddress::parse("HB9BRJ").unwrap(),
+        );
+        stale_f.seq = 201;
+        stale_f.session_id = sess_id.wrapping_add(1).max(1);
+        stale_f.payload = b"stale".to_vec();
+        let stale_wire = pack_l2_frame(&stale_f).unwrap();
+        let tx_stale = phy_tx
+            .encode_harq_burst(&stale_wire, GearId::G1, "HB9AK-9", 201, 0, USB_CARRIER_HZ as f64, -3.0)
+            .unwrap();
+        cli.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_stale.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert_eq!(
+            cli.core.state.lock().unwrap().peer_l1_callsign.as_deref(),
+            Some("HB9AK-13"),
+            "stale session_id frame must not overwrite peer_l1_callsign"
+        );
 
         // Now inject a DATA burst with L1 hdr=HB9AK-13 whose payload is corrupted (HDR_ONLY).
         let tx_data = phy_tx

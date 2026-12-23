@@ -244,9 +244,9 @@ audio path makes confirmation harder, never easier.
 `/status` (in `ohf-chat`, or the `tx_check` field of the API) shows:
 
 - **`confirmed`**, with the peer, gear, EVM and UTC time of the best report.
-- **`not_confirmed`**, with the best report so far and a hint. If at least 10 reports have all been worse than −20 dB,
-  the hint suggests lowering drive and checking for RF feedback. At −20 dB, even the IC-7300's favourable 9 dB gap
-  means splatter of −29 dBc, at the bandwidth limit.
+- **`not_confirmed`**, with the best report so far and a hint. If at least 10 strong-path reports (≥ +20 dB peer-reported
+  SNR with ≥ 3.5 dB SNR/EVM divergence) have all been worse than −20 dB EVM, the hint suggests lowering drive and checking
+  for RF feedback. At −20 dB, even the IC-7300's favourable 9 dB gap means splatter of −29 dBc, at the bandwidth limit.
 - **`no_reports`** before any peer has reported.
 
 Only wide gears count. The narrow gears' EVM figures and their 500 Hz limit need their own calibration (section 7).

@@ -445,6 +445,19 @@ pub struct TxCheckStatus {
     pub hint: Option<String>,
 }
 
+impl TxCheckStatus {
+    /// True when the daemon suspects TX distortion (`CHECK ALC`), falling back to the legacy
+    /// hint text when attached to an older daemon that does not emit `poor_suspected`.
+    pub fn is_poor_suspected(&self) -> bool {
+        self.state == "not_confirmed"
+            && (self.poor_suspected
+                || self
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("distorting")))
+    }
+}
+
 /// One queued or waiting transmission (datagram or beacon).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TxQueueItem {

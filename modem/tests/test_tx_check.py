@@ -52,16 +52,24 @@ def test_monitor_states() -> None:
 def test_monitor_hints_at_distortion_only_after_many_poor_reports() -> None:
     m = TxQualityMonitor()
     for _ in range(MIN_REPORTS_FOR_HINT - 1):
-        m.record(-18.0, "G3")
+        m.record(-18.0, "G3", snr_db=24.0)
     assert "Not yet confirmed" in m.status()["hint"]
     assert m.status()["poor_suspected"] is False
-    m.record(-18.0, "G3")
+    m.record(-18.0, "G3", snr_db=24.0)
     assert "may be distorting" in m.status()["hint"]
     assert m.status()["poor_suspected"] is True
-    m.record(-21.0, "G3")  # one report better than -20 dB: back to the neutral hint
+    m.record(-21.0, "G3", snr_db=25.0)  # one report better than -20 dB: back to the neutral hint
     assert "Not yet confirmed" in m.status()["hint"]
     assert m.status()["poor_suspected"] is False
-    print("[PASS] TX check warns about distortion only after many poor reports")
+
+    # Missing SNR (e.g. legacy peer omitting `snr`) must never count as strong or trigger CHECK ALC.
+    m_nosnr = TxQualityMonitor()
+    for _ in range(MIN_REPORTS_FOR_HINT):
+        m_nosnr.record(-16.5, "G4")
+    st_ns = m_nosnr.status()
+    assert st_ns["reports"] == MIN_REPORTS_FOR_HINT and st_ns["strong_reports"] == 0
+    assert st_ns["poor_suspected"] is False and "Not yet confirmed" in st_ns["hint"]
+    print("[PASS] TX check warns about distortion only after many strong poor reports")
 
 
 def test_monitor_ignores_weak_snr_for_distortion_warning() -> None:
@@ -152,6 +160,19 @@ def test_mycall_l1_header_peer_l1_harq_and_acm_session_reset() -> None:
     tx_ack = phy_tx.encode_harq_burst(pack_l2_frame(ack), "G1", "HB9AK-13", 200, rv=0)
     cli._handle_rx_packet(RxBurstPacket(samples=tx_ack.baseband_iq, fs_hz=12000, timestamp=0.0, is_baseband=True))
     assert cli.state == "CONNECTED" and cli._peer_l1_callsign == "HB9AK-13"
+
+    # A stale session_id frame from the same peer must not overwrite _peer_l1_callsign.
+    stale_f = L2Frame(
+        ftype=FrameType.DATA,
+        src=CallsignAddress.parse("HB9AK-1"),
+        dst=CallsignAddress.parse("HB9BRJ"),
+        seq=201,
+        session_id=((cli.session_id + 1) & 0xFFFF) or 1,
+        payload=b"stale",
+    )
+    tx_stale = phy_tx.encode_harq_burst(pack_l2_frame(stale_f), "G1", "HB9AK-9", 201, rv=0)
+    cli._handle_rx_packet(RxBurstPacket(samples=tx_stale.baseband_iq, fs_hz=12000, timestamp=0.0, is_baseband=True))
+    assert cli._peer_l1_callsign == "HB9AK-13"
 
     tx_data = phy_tx.encode_harq_burst(pack_l2_frame(data_f), "G2", "HB9AK-13", 53746, rv=0)
     bad_iq = np.array(tx_data.baseband_iq, copy=True)

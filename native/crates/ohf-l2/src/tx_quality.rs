@@ -62,7 +62,7 @@ impl TxQualityMonitor {
             return false;
         }
         let counts_as_strong = match snr_db {
-            None => true,
+            None => false,
             Some(snr) => {
                 snr.is_finite()
                     && snr >= STRONG_SNR_FOR_HINT_DB
@@ -190,5 +190,19 @@ mod tests {
         let st2 = tq.status();
         assert!(!st2.poor_suspected);
         assert!(st2.hint.as_deref().unwrap_or("").contains("Not yet confirmed"));
+    }
+
+    #[test]
+    fn missing_snr_never_triggers_distortion_warning() {
+        let tq = TxQualityMonitor::new();
+        for _ in 0..MIN_REPORTS_FOR_HINT {
+            assert!(!tq.record(Some(-16.5), GearId::G4, Some("W7AW"), None));
+        }
+        let st = tq.status();
+        assert_eq!(st.reports, MIN_REPORTS_FOR_HINT);
+        assert_eq!(st.strong_reports, 0);
+        assert!(!st.poor_suspected);
+        assert!(!st.is_poor_suspected());
+        assert!(st.hint.as_deref().unwrap_or("").contains("Not yet confirmed"));
     }
 }

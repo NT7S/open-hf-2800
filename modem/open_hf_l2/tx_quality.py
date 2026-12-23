@@ -69,7 +69,7 @@ class TxQualityMonitor:
         if not -64.0 < evm < 0.0:
             return False
         if snr_db is None:
-            counts_as_strong = True
+            counts_as_strong = False
         else:
             snr = float(snr_db)
             counts_as_strong = (

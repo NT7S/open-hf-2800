@@ -916,13 +916,7 @@ impl OhfGuiApp {
                         self.ctrl.id_now();
                     }
 
-                    let tx_check_poor = st.tx_check.state == "not_confirmed"
-                        && (st.tx_check.poor_suspected
-                            || st
-                                .tx_check
-                                .hint
-                                .as_deref()
-                                .is_some_and(|h| h.contains("distorting")));
+                    let tx_check_poor = st.tx_check.is_poor_suspected();
                     let (bg, fg, lbl) = match st.tx_check.state.as_str() {
                         "confirmed" => (
                             Color32::from_rgb(22, 85, 48),
@@ -4889,12 +4883,7 @@ impl OhfGuiApp {
                     }
 
                     if let Some(tc) = &tx_check {
-                        let tc_poor = tc.state == "not_confirmed"
-                            && (tc.poor_suspected
-                                || tc
-                                    .hint
-                                    .as_deref()
-                                    .is_some_and(|h| h.contains("distorting")));
+                        let tc_poor = tc.is_poor_suspected();
                         let (summary, col) = match tc.state.as_str() {
                             "confirmed" => (
                                 format!(

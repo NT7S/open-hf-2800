@@ -361,13 +361,30 @@ fn render_rf_deck(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState
         .label(format!("TX {:+.0}dBFS", wf.tx_rms_dbfs));
     frame.render_widget(tx_gauge, meters[1]);
 
-    let tx_chk = st
+    let (tx_chk, tx_chk_color) = st
         .link_status
         .as_ref()
-        .map(|l| format!(" TXCHK: {}", l.tx_check.state))
-        .unwrap_or_else(|| " TXCHK: --".into());
+        .map(|l| {
+            let tc = &l.tx_check;
+            match tc.state.as_str() {
+                "confirmed" => (
+                    format!(" TXCHK: CLEAN ({:.1}dB)", tc.best_evm_db.unwrap_or(-26.0)),
+                    Color::Green,
+                ),
+                "not_confirmed" if tc.is_poor_suspected() => (
+                    format!(" TXCHK: CHECK ALC ({:.1}dB)", tc.best_evm_db.unwrap_or(0.0)),
+                    Color::Red,
+                ),
+                "not_confirmed" => (
+                    format!(" TXCHK: UNCONF ({:.1}dB)", tc.best_evm_db.unwrap_or(0.0)),
+                    Color::Yellow,
+                ),
+                _ => (" TXCHK: --".into(), Color::Gray),
+            }
+        })
+        .unwrap_or_else(|| (" TXCHK: --".into(), Color::Gray));
     frame.render_widget(
-        Paragraph::new(tx_chk).style(Style::default().fg(Color::Gray)),
+        Paragraph::new(tx_chk).style(Style::default().fg(tx_chk_color)),
         meters[2],
     );
 

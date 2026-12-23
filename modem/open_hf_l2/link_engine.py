@@ -5101,12 +5101,13 @@ class OpenHFLinkEngine:
 
         # Filter addressing: accept frames addressed to us (primary or MYCALL alias), broadcast/anycast, or promiscuous DGRAM monitor!
         addressed_to_us = self._is_addressed_to_us(frame.dst)
-        if addressed_to_us:
+        if addressed_to_us and frame.ftype != FrameType.DGRAM:
             with self._lock:
                 if (
                     self.state in ("CONNECTING", "CONNECTED")
                     and self.peer_addr is not None
                     and frame.src == self.peer_addr
+                    and (self.session_id == 0 or frame.session_id == self.session_id)
                     and rx.header.callsign
                     and rx.header.callsign.upper() != frame.src.format().upper()
                 ):
