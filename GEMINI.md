@@ -1422,6 +1422,130 @@ this branch, and CI runs only on pull requests to `main` and pushes to
    flush can hide an OHFD30-to-OHFD60 change. Replace the pending spot
    when mode or frequency changes, not only when SNR rises.
 
+## PR #125 (MYCALL HARQ NACKs, ACM session reset, SNR-aware tx_check, #123/#124): review notes (2026-12-23)
+
+Reviewed `fix/v0.6.1-mycall-harq-acm-reset-txcheck` at `b151a26` against `main` (`69ca604`).
+Do the fixes on `fix/v0.6.1-mycall-harq-acm-reset-txcheck`. Every fix gets a regression test
+that fails without the fix. Review only: the feature branch was not edited. Live L2 is
+Python `modem/open_hf_l2` and Rust `ohf-l2`. `random` did not resolve from the review host.
+Checks below ran on `cursor`, which is not `ghostwheel`.
+
+**Verified correct:**
+- Session frames (`DATA`, `DATA_BURST`, `SACK`, `CONNECT`, `CONN_ACK`, `DISCONNECT`,
+  `STREAM_RESUME`, `QSY_REQ`, `QSY_ACK`) stamp `session_local_addr()` into the L1
+  `BurstHeader`. `ID_FRAME`, `BEACON`, `DGRAM`, and `CONN_BUSY` keep primary `local_addr`.
+  The committed tests decode a patched gateway DATA burst as `HB9AK-1` and an ID burst as
+  `HB9AK-13`.
+- An unpatched `CONN_ACK` with L2 src `HB9AK-1` and L1 `HB9AK-13` is learned as
+  `peer_l1_callsign`. A later corrupted DATA burst with that L1 callsign queues a HARQ
+  NACK to `HB9AK-1` (`ack_seq=53746`, `next_rv=1`) and, in Rust, skips third-party NAV.
+  Session reset clears both HARQ keys and `peer_l1_callsign`. Salvage of a partial
+  `DATA_BURST` learns the same L1 callsign.
+- `acm.reset_to` runs on session reset after `set_extended_narrow(false)`. Wide sessions
+  restore the configured initial gear, or `G2` when that gear is not on the wide ladder.
+  Narrow-only sessions restore `N1` when the configured gear is wide or Phase B (`N4`,
+  `N2H`). Rust `reset_to` also clears `consecutive_lower_recs`.
+- `TxQualityMonitor` counts a report as strong only when SNR is present, finite, `>= 20 dB`,
+  and `snr + evm >= 3.5`. Ten such reports with best EVM worse than `-20 dB` set
+  `poor_suspected`. The `#124` weak-path case (`+5.5 dB` SNR, `-0.5 dB` EVM, 25 reports)
+  stays `not_confirmed` with `strong_reports = 0`. A clean `+20.5 dB` / `-18.5 dB` path
+  also stays neutral. A later report better than `-20 dB` clears the warning.
+- Setup Step 4 no longer prints Rust `Debug` (`no_reports`, `Some(...)`). The HUD pill
+  uses `poor_suspected`, with a hint fallback containing `distorting` for older daemons.
+  `TxCheckStatus` adds `#[serde(default)]` `strong_reports` and `poor_suspected`.
+- Local checks: `modem/tests/test_tx_check.py` all passed, including the new MYCALL /
+  HARQ / ACM and weak-SNR cases. Rust `tx_quality::tests` 3/3,
+  `engine::tests::mycall_l1_header_uses_session_alias_and_learns_peer_l1_callsign_for_harq_nack`,
+  `engine::tests::session_reset_clears_stale_acm_gear_and_ewma`, and
+  `golden_l2_parity` 4/4 passed (`cargo test -p ohf-l2 --release --locked`).
+- CI on `b151a26` at notes time: Python L2, Linux Native Rust, ARM64 Rust, Linux ARM64
+  smoke, Linux x86_64 smoke, and Arch smoke succeeded. Windows x64 was still running.
+  macOS ARM64 was still queued.
+
+**High:**
+
+1. **After `peer_l1_callsign` is learned, a failed primary-callsign ID burst is treated as
+   the session peer and NACKed.** The sender still stamps primary `local_addr` on
+   `ID_FRAME` (`native/crates/ohf-l2/src/engine.rs` lines 6508–6511;
+   `modem/open_hf_l2/link_engine.py` lines 2799–2800). The `#124` gateway is unpatched, so
+   every burst, including session DATA, carries L1 `HB9AK-13`. The client learns that
+   callsign from `CONN_ACK`. `HDR_ONLY` then matches `is_peer_l1_call` and queues a SACK
+   NACK (`engine.rs` lines 8981–8990; `link_engine.py` lines 5014–5030). Header-only
+   beacons return earlier (`engine.rs` lines 8717–8718) and are not affected. A payload
+   CRC failure on the gateway's periodic ID is affected.
+   Confirmed on this head: `HB9BRJ` connected to `HB9AK-1`, learned `HB9AK-13` from an
+   unpatched `CONN_ACK`, then a corrupted `ID_FRAME` with L1 `HB9AK-13` and seq `4242`
+   queued a NACK to `HB9AK-1` (`ok=false`, `next_rv=1`). A failed burst from `W1AW` did
+   not NACK. The committed regression injects only a corrupted DATA burst, so this path
+   stays green.
+   `handle_sack` applies a NACK only when `ack_seq` matches the in-flight seq
+   (`engine.rs` lines 11621–11625), so a mismatched ID seq is usually ignored after the
+   extra transmission. The harm is unsolicited half-duplex TX on the same weak MYCALL
+   links this PR is fixing, and a collision if that ID seq equals the in-flight seq.
+   On `HDR_ONLY`, NACK a learned L1 callsign only when that burst can still be a session
+   frame. One workable rule: remember the L1 callsign and seq of session frames already
+   decoded from this peer, and do not NACK a learned-L1 `HDR_ONLY` whose seq was last
+   seen on a non-session frame from that callsign. Also stamp the session alias on
+   in-session `ID_FRAME` L1 headers if Part 97 ID can stay on the L2 `ID_FRAME` src, so a
+   patched peer's failed ID no longer shares the session L1 callsign. Add a regression
+   that fails on current `b151a26`: after learning `HB9AK-13`, a corrupted ID burst with
+   that L1 callsign must not queue a SACK.
+
+**Medium:**
+
+2. **A SACK with EVM and no SNR still counts as a strong report.**
+   `TxQualityMonitor::record` treats `snr_db = None` as strong
+   (`native/crates/ohf-l2/src/tx_quality.rs` lines 64–70;
+   `modem/open_hf_l2/tx_quality.py` lines 71–72). Current `send_sack` always writes `snr`
+   (`engine.rs` line 7063; `link_engine.py` line 4141), so a current peer is fine. An
+   older peer that reports EVM without SNR brings back the `#124` false `CHECK ALC` on a
+   weak path. Count a missing SNR as not strong, or require SNR before a report can set
+   `poor_suspected`. Add a test that 10 poor-EVM reports with `snr_db=None` leave
+   `poor_suspected` false.
+
+3. **Successful-frame NAV still keys off L2 src, not the learned L1 callsign.**
+   `HDR_ONLY` uses `is_peer_l1_call` (`engine.rs` lines 8921 and 8983). After a full
+   decode, `from_our_peer` is still `peer_addr.format_call() == frame.src`
+   (`engine.rs` lines 9111–9114). Session frames from an unpatched MYCALL gateway have
+   L2 src equal to the alias, so DATA/SACK are fine. A decoded `DGRAM` or other
+   primary-src frame from that same gateway is treated as third-party. Use
+   `is_peer_l1_call` on the successful path as well, or document that only session-src
+   frames skip NAV.
+
+**Low:**
+
+4. **Learning `peer_l1_callsign` does not check `session_id`.** The addressed-to-us path
+   learns whenever state is `CONNECTING`/`CONNECTED`, L2 src is the peer, and L1 differs
+   (`engine.rs` lines 9115–9121; `link_engine.py` lines 5103–5113). A delayed frame from
+   the same peer with a stale session id can still rewrite the learned L1 callsign.
+   Require the same session-id check the salvage path already uses
+   (`engine.rs` lines 8798–8802).
+
+5. **Operator docs still disagree on when `CHECK ALC` appears.**
+   `docs/08-operator-setup-guide.md` line 103 and the GUI HUD list in
+   `docs/16-gui-operator-guide.md` line 187 require `>= +20 dB` SNR and `>= 3.5 dB`
+   SNR/EVM divergence. Setup Step 5 in `docs/16-gui-operator-guide.md` line 151 says only
+   `>= +20 dB SNR` with consistently poor EVM. `docs/14-part97-spectrum-compliance.md`
+   lines 247–248 still say the hint appears after 10 reports worse than `-20 dB`, with no
+   SNR gate. Align those three passages with the code.
+
+6. **TUI still shows only `tx_check.state`.** `ohf-tui/src/ui.rs` lines 364–368 print
+   `TXCHK: not_confirmed` and never the new Setup wording, `poor_suspected`, or
+   `CHECK ALC`. GUI Setup and the HUD were updated. Put the same operator text on the TUI
+   status line, or record an explicit TUI opt-out.
+
+**Residual:**
+- The `#124` comment on the issue said the distortion hint would be gated at `>= 15 dB`
+  SNR. The code and the updated docs use `20 dB`. That is consistent with the AWGN
+  argument in `tx_quality.rs`, and it still covers the `+5.5 dB` field reports.
+- Narrow Short-SACK carries `session_id` and no L1 callsign (`ohf-phy/src/framing.rs`
+  lines 412–422). MYCALL L1 matching does not apply to that compact ACK. The `#124`
+  wide-session HARQ miss is the path this PR changes.
+- Workspace clippy and full `cargo test --workspace` were not re-run locally. CI Linux
+  Native Rust Tests, Clippy, Interop & Resource Budgets succeeded on `b151a26`.
+- The three `#124` diagnostics ZIPs were not re-decoded. The HARQ, ACM, and weak-SNR
+  cases were checked with the committed regressions and the ID-burst probe above.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
