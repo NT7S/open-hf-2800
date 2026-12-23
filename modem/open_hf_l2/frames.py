@@ -123,8 +123,12 @@ FLAG_EOT_ID = 0x08
 FLAG_URGENT = 0x10
 FLAG_RV_SHIFT = 5
 FLAG_RV_MASK = 0x03
+FLAG_NARROW_V2 = 0x20  # On CONNECT/CONN_ACK: Phase B narrow_v2 cap; on compact SACK + FLAG_NARROW: N0/N1H/N2H/N4/N5 rec_gear
 FLAG_NARROW = 0x80
 FLAG_TX_EPOCH = 0x80
+
+_SACK_PHASE_B_REC_TO_CODE = {"N0": 0, "N1H": 1, "N2H": 2, "N4": 3, "N5": 4}
+_SACK_PHASE_B_CODE_TO_REC = {v: k for k, v in _SACK_PHASE_B_REC_TO_CODE.items()}
 
 
 @dataclass
@@ -237,12 +241,21 @@ def pack_l2_frame(frame: L2Frame) -> bytes:
         ack_bitmap = int(frame.meta.get("ack_bitmap", default_bm)) & 0xFFFF
         next_rv = int(frame.meta.get("next_rv", 0)) & 0x03
         rec_g_s = str(frame.meta.get("rec_gear", "G2")).upper()
-        if len(rec_g_s) == 2 and rec_g_s[0] == "N" and rec_g_s[1].isdigit():
+        if rec_g_s in _SACK_PHASE_B_REC_TO_CODE:
+            flags_out |= FLAG_NARROW | FLAG_NARROW_V2
+            rec_g_i = _SACK_PHASE_B_REC_TO_CODE[rec_g_s]
+        elif len(rec_g_s) == 2 and rec_g_s[0] == "N" and rec_g_s[1].isdigit():
             flags_out |= FLAG_NARROW
+            flags_out &= ~FLAG_NARROW_V2
             rec_g_i = int(rec_g_s[1:]) & 0x07
         elif len(rec_g_s) == 2 and rec_g_s[0] == "G" and rec_g_s[1].isdigit():
             rec_g_i = int(rec_g_s[1:]) & 0x07
+            if rec_g_i == 0:
+                flags_out &= ~FLAG_NARROW_V2
+            else:
+                flags_out &= ~(FLAG_NARROW | FLAG_NARROW_V2)
         else:
+            flags_out &= ~(FLAG_NARROW | FLAG_NARROW_V2)
             rec_g_i = 2
         snr_v = frame.meta.get("snr")
         evm_v = frame.meta.get("evm")
@@ -398,7 +411,9 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
     if ftype == FrameType.SACK and len(rest) == _SACK_BIN_BYTES:
         ack_seq, ack_bitmap, bits, sub_count, snr_i, evm_i = struct.unpack_from(_SACK_BIN_FMT, rest, 0)
         rec_g_i = (bits >> 3) & 0x07
-        if (flags & FLAG_NARROW) and rec_g_i > 0:
+        if (flags & FLAG_NARROW) and (flags & FLAG_NARROW_V2):
+            rec_g_str = _SACK_PHASE_B_CODE_TO_REC.get(rec_g_i, f"G{rec_g_i}")
+        elif (flags & FLAG_NARROW) and rec_g_i > 0:
             rec_g_str = f"N{rec_g_i}"
         else:
             rec_g_str = f"G{rec_g_i}"

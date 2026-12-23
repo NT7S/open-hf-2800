@@ -184,7 +184,8 @@ def expected_payload_blocks(gear: dict, geom: dict, payload_len: int, rv: int, t
     n_cw = max(1, math.ceil((payload_len + 4) * 8 / gear["ldpc_k_bits"]))
     rv_bits = tbl["qc_ldpc_n"] if (rv & 3) in (0, 3) else tbl["ir_ext_bits"]
     total_coded_bits = n_cw * rv_bits
-    return max(1, math.ceil(math.ceil(total_coded_bits / gear["bits_per_symbol"]) / geom["n_data_symbols"]))
+    pay_n_data = gear.get("payload_n_data_symbols", geom["n_data_symbols"])
+    return max(1, math.ceil(math.ceil(total_coded_bits / gear["bits_per_symbol"]) / pay_n_data))
 
 
 MORSE_TABLE = {
@@ -436,23 +437,25 @@ def synthesize_burst_audio(tbl: dict, gear: dict, hdr_raw: bytes, payload: bytes
     for c in range(n_cw):
         coded += ldpc_z24_encode_rv0(bits[c * k_bits : (c + 1) * k_bits], code)
     m = const_pay["bits_per_symbol"]
-    n_data = geom["n_data_symbols"]
-    n_blocks = max(1, math.ceil(math.ceil(len(coded) / m) / n_data))
+    hdr_n_data = geom["n_data_symbols"]
+    pay_n_data = gear.get("payload_n_data_symbols", hdr_n_data)
+    n_blocks = max(1, math.ceil(math.ceil(len(coded) / m) / pay_n_data))
     perm = closed_form_interleaver(len(coded), 1, mults)
     tx_bits = [coded[i] for i in perm]
-    tx_bits += lfsr_filler_bits(n_blocks * n_data * m - len(coded), 0, tbl)
+    tx_bits += lfsr_filler_bits(n_blocks * pay_n_data * m - len(coded), 0, tbl)
     pay_syms = map_symbols(tx_bits, const_pay)
-    # 7.3 header + stream
+    # 7.3 header + stream (headers always use mode geom n_data; payload uses per-gear payload_n_data)
     hdr_coded = ldpc_z24_encode_rv0(bytes_to_bits(hdr_raw), tbl["ldpc_codes"]["1/4"])
     perm_h = closed_form_interleaver(len(hdr_coded), tbl["interleaver_tag_header"], mults)
     hdr_syms = map_symbols([hdr_coded[i] for i in perm_h], const_hdr)
     seq = tbl["sequences"]
     pre = [(p[0], p[1]) for p in seq["narrow_preamble_256" if gear["narrow_mode"] else "wide_preamble_256"]]
     uw = [(p[0], p[1]) for p in seq["zc_uw_narrow_16" if gear["narrow_mode"] else "zc_uw_wide_32"]]
-    data = hdr_syms + pay_syms
     stream = pre + uw
-    for b in range(len(data) // n_data):
-        stream += data[b * n_data : (b + 1) * n_data] + uw
+    for b in range(len(hdr_syms) // hdr_n_data):
+        stream += hdr_syms[b * hdr_n_data : (b + 1) * hdr_n_data] + uw
+    for b in range(len(pay_syms) // pay_n_data):
+        stream += pay_syms[b * pay_n_data : (b + 1) * pay_n_data] + uw
     # Pulse shaping (polyphase: only every sps-th upsampled sample is non-zero)
     sps = geom["sps_at_19200hz"]
     h = rrc_taps(sps, geom["rrc_alpha"], geom["rrc_span_symbols"])
@@ -660,7 +663,7 @@ def verify_ohf_001() -> None:
         bits = lfsr_filler_bits(fv["n_bits"], fv["rv"], tbl)
         assert bits_to_bytes(bits).hex() == fv["bits_hex"], fv
 
-    # 8. Payload CRC-32 + Burst header CRC/consistency across all 11 gears
+    # 8. Payload CRC-32 + Burst header CRC/consistency across all gears (0..=15)
     pay = vec["sample_payload_utf8"].encode("utf-8")
     pay_crc = pay + struct.pack(">I", crc32_ieee(pay))
     assert pay_crc.hex() == vec["sample_payload_with_crc32_hex"]
@@ -671,6 +674,10 @@ def verify_ohf_001() -> None:
         geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
         exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"], tbl)
         assert exp_blocks == b["n_payload_blocks"] == raw_hdr[10], b["gear"]
+        # Verify split-geometry narrow audio length on Phase B gear N5 as well as G1
+        if b["gear"] == "N5":
+            n5_audio = synthesize_burst_audio(tbl, g, raw_hdr, pay, b["carrier_hz"], b["peak_dbfs"])
+            assert len(n5_audio) == b["usb_audio_samples_48000hz"], f"N5 audio length {len(n5_audio)} != {b['usb_audio_samples_48000hz']}"
 
     # 8b. OHF-001 Section 7.4 filters and a complete G1 burst synthesized from the spec
     taps = vec["filter_taps"]
@@ -705,7 +712,7 @@ def verify_ohf_001() -> None:
     )
     assert exp_cw_n == cw_v["samples"], f"CW ID samples mismatch: {exp_cw_n} vs {cw_v['samples']}"
 
-    print("  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, 11 gears, RRC + Kaiser taps, full G1 burst audio (excerpt within 1e-6), CW ID")
+    print(f"  [PASS] OHF-001 (L1 Wire v2): CRCs, callsigns, grids, preambles, UWs, 7 constellations, 6 QC-LDPC (encode + H*c^T=0) + IR-HARQ, interleavers, fillers, {len(vec['bursts_all_11_gears'])} gears, RRC + Kaiser taps, full G1 & N5 burst audio, CW ID")
 
 
 def verify_ohf_002() -> None:
@@ -976,6 +983,25 @@ def verify_ohf_003() -> None:
     assert meta["sha256"] == fv["sha256"] == exp_sha
     assert framed[4 + meta_len :] == raw_file
 
+    # Verify Section 4.3 Compact Narrow Short-SACK byte layout (golden_l1_l2_v2.json short_sacks).
+    gear_idx = {g["id"]: g["index"] for g in phy_tbl["gears"]}
+    for ss, exp_hex in [
+        (dict(sid=0x5150, ack=73, ok=True, rv=0, sub=5, bm=0x00, gear="N2H", snr=13.5, evm=-16.5, robust=False),
+         "a8515000495d005742607154"),
+        (dict(sid=0xBEEF, ack=421, ok=False, rv=1, sub=6, bm=0x2D, gear="N0", snr=2.5, evm=-4.0, robust=True),
+         "a5beef01a56b2d4110951444"),
+    ]:
+        body = bytes([
+            0xA0 | (0x08 if ss["ok"] else 0) | (0x04 if ss["robust"] else 0) | (ss["rv"] & 0x03),
+            *struct.pack(">HH", ss["sid"], ss["ack"]),
+            ((ss["sub"] & 0x0F) << 4) | (gear_idx[ss["gear"]] & 0x0F),
+            ss["bm"],
+            min(254, max(0, math.floor((ss["snr"] + 30.0) * 2.0 + 0.5))),
+            min(254, max(0, math.floor(-ss["evm"] * 4.0 + 0.5))),
+        ])
+        got = body + crc24q(body).to_bytes(3, "big")
+        assert got.hex() == exp_hex, f"Short-SACK layout mismatch: {got.hex()} != {exp_hex}"
+
     # Verify RFC 1950 zlib (and RFC 8878 zstd if stdlib compression.zstd or zstandard is present)
     cv = vec["compression_vectors"]
     expected_plain = bytes.fromhex(cv["input_hex"])
@@ -995,7 +1021,7 @@ def verify_ohf_003() -> None:
             assert bytes.fromhex(cv["zstd_hex"])[:4] == b"\x28\xb5\x2f\xfd"
 
     z_note = "zlib + zstd decompressed" if zstd_checked else "zlib decompressed + zstd magic verified"
-    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, CBOR encoding + key order + bulletin bid, 32B SACK, DATA_BURST CRCs, FILE framing, {z_note}")
+    print(f"  [PASS] OHF-003 (L2 Wire v2): 8B addresses, 18 frames, CBOR encoding + key order + bulletin bid, 32B SACK, 12B Short-SACK, DATA_BURST CRCs, FILE framing, {z_note}")
 
 
 def main() -> int:

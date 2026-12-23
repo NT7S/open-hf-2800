@@ -67,9 +67,14 @@ GEAR_INFO: dict[str, tuple[int, str, bool]] = {
     "G5": (7500, "32-APSK R3/4", False),
     "G6": (9000, "64-APSK R5/6", False),
     "G7": (10500, "128-APSK R5/6", False),
+    "N0": (178, "QPSK R1/3", True),
     "N1": (240, "QPSK R1/2", True),
+    "N1H": (450, "QPSK R3/4", True),
     "N2": (480, "8-PSK R2/3", True),
+    "N2H": (762, "16-APSK R2/3", True),
     "N3": (720, "16-APSK R3/4", True),
+    "N4": (1000, "32-APSK R2/3", True),
+    "N5": (1500, "64-APSK R5/6", True),
 }
 
 _HF_BANDS_HZ: tuple[tuple[str, float, float], ...] = (

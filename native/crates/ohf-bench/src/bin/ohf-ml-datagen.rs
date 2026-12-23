@@ -19,7 +19,7 @@ use ohf_bench::channel::{
     apply_path_profile_at, ChannelConfig, ChannelPreset, CwQrmConfig, IfFilterConfig, PaPreset,
     PathProfile, QrnPreset, QsbProfile, Rng64, WattersonPath,
 };
-use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER};
+use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use ohf_l2::ml_acm::{
     extract_ml_features, RxChannelTracker, ML_ACM_FEATURE_NAMES, ML_ACM_NUM_FEATURES,
 };
@@ -225,21 +225,8 @@ fn main() {
     };
 
     let init_phy = HarqPhyModem::default();
-    let all_gears = [
-        GearId::G0,
-        GearId::N1,
-        GearId::N2,
-        GearId::N3,
-        GearId::G1,
-        GearId::G2,
-        GearId::G3,
-        GearId::G4,
-        GearId::G5,
-        GearId::G6,
-        GearId::G7,
-    ];
     let bank: Arc<Vec<PreEncodedGear>> = Arc::new(
-        all_gears
+        GearId::ALL
             .iter()
             .enumerate()
             .map(|(i, &g)| preencode_gear(&init_phy, g, (i as u16) + 1))
@@ -280,14 +267,20 @@ fn main() {
                     let (prof, narrow_only) = sample_random_profile(&mut rng);
                     let watterson = WattersonPath::new(prof.channel.clone(), &mut rng);
                     let ladder = if narrow_only {
-                        &NARROW_GEAR_LADDER[..]
+                        // Runtime narrow ML only serves legacy 4-rung sessions (disabled on Phase B
+                        // extended narrow), so label on the same ladder inference uses.
+                        &NARROW_GEAR_LADDER_LEGACY[..]
                     } else {
                         &GEAR_LADDER[..]
                     };
 
                     let mut tracker = RxChannelTracker::new();
                     let mut t_cur = rand_uniform(&mut rng, 0.2, 4.0);
-                    let mut cur_probe_idx = if narrow_only { 1usize } else { 3usize }; // N1 or G2
+                    let mut cur_probe_idx = if narrow_only {
+                        ladder.iter().position(|p| p.gear_id == GearId::N1).unwrap_or(1)
+                    } else {
+                        3usize
+                    }; // N1 or G2
                     // Fresh decoder per RV0 burst (retained ONLY across RV0 -> RV1 -> RV2 of the
                     // same burst so stale soft LLRs can never leak across steps or trajectories).
                     let mut probe_phy = HarqPhyModem::default();

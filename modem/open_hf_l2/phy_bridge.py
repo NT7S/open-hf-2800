@@ -47,8 +47,13 @@ from open_hf_bench.framing import (  # noqa: E402
     bytes_to_bits,
     pack_header,
     pack_payload_with_crc32,
+    SHORT_SACK_FAST_BLOCKS,
+    SHORT_SACK_ROBUST_BLOCKS,
+    ShortSack,
+    pack_short_sack,
     unpack_header,
     unpack_payload_with_crc32,
+    unpack_short_sack,
 )
 from open_hf_bench.modem import (  # noqa: E402
     BenchModem,
@@ -56,6 +61,7 @@ from open_hf_bench.modem import (  # noqa: E402
     TxResult,
     _sample_symbols_fractional,
     header_is_consistent,
+    payload_n_data_for_gear,
     summarize_h_profile_db,
 )
 from open_hf_bench.sync import (  # noqa: E402
@@ -101,6 +107,7 @@ class HARQRxResult:
     tracking: TrackingEstimate | None = None
     raw_decoded_bytes: bytes = b""  # Exposed on outer CRC-32 failure so DATA_BURST can salvage intact subframes (#11)
     eq_symbols: np.ndarray | None = None  # Equalized payload symbols for OHFT constellation telemetry
+    short_sack: ShortSack | None = None  # Decoded Compact Narrow Short-SACK (1.48 s QPSK / 1.88 s BPSK)
 
 
 def doppler_hz_from_coherence(coh: float, block_dur_sec: float) -> float:
@@ -194,6 +201,7 @@ class HARQPhyModem:
         gear = self.gears[gear_id.upper()]
         narrow = gear.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, _, _ = self.bench._mode_geom(narrow)
+        pay_n_data = payload_n_data_for_gear(gear.gear_id, n_data)
         const_hdr = get_constellation("pi2_bpsk")
         ldpc_hdr = get_ldpc_code("1/4")
         const_pay = get_constellation(gear.modulation)
@@ -211,13 +219,13 @@ class HARQPhyModem:
         total_coded_bits = len(rv_coded)
         m_pay = const_pay.bits_per_symbol
         syms_needed = int(math.ceil(total_coded_bits / float(m_pay)))
-        n_pay_blocks = max(1, int(math.ceil(syms_needed / float(n_data))))
+        n_pay_blocks = max(1, int(math.ceil(syms_needed / float(pay_n_data))))
         if n_pay_blocks > 255:
             raise ValueError(
                 f"Payload ({len(payload)} B) requires {n_pay_blocks} blocks in {gear.gear_id} (header max is 255); "
                 "split chunk to fit gear.max_chunk_bytes."
             )
-        slot_bits = n_pay_blocks * n_data * m_pay
+        slot_bits = n_pay_blocks * pay_n_data * m_pay
 
         perm_pay, _ = closed_form_interleaver(total_coded_bits, tag=_interleaver_tag_for_rv(rv))
         pay_interleaved = rv_coded[perm_pay]
@@ -246,11 +254,15 @@ class HARQPhyModem:
         # 3. Assemble symbol stream + RRC pulse-shaping
         pre = get_preamble_symbols(narrow)
         uw = zadoff_chu_sequence(n_uw, root=self.bench.ZC_ROOT)
-        all_data = np.concatenate([hdr_syms, pay_syms])
-        n_total_blocks = hdr_blk + n_pay_blocks
-        blocks = all_data.reshape(n_total_blocks, n_data)
-        uw_rep = np.broadcast_to(uw[None, :], (n_total_blocks, n_uw))
-        framed = np.concatenate([uw, np.concatenate([blocks, uw_rep], axis=1).reshape(-1)])
+        hdr_blocks_arr = hdr_syms.reshape(hdr_blk, n_data)
+        uw_hdr = np.broadcast_to(uw[None, :], (hdr_blk, n_uw))
+        pay_blocks_arr = pay_syms.reshape(n_pay_blocks, pay_n_data)
+        uw_pay = np.broadcast_to(uw[None, :], (n_pay_blocks, n_uw))
+        framed = np.concatenate([
+            uw,
+            np.concatenate([hdr_blocks_arr, uw_hdr], axis=1).reshape(-1),
+            np.concatenate([pay_blocks_arr, uw_pay], axis=1).reshape(-1),
+        ])
         stream = np.concatenate([pre, framed])
 
         tx_bb = rrc_upsample_filter(stream, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
@@ -279,6 +291,102 @@ class HARQPhyModem:
             papr_999_db=papr_999,
             spectrum=spec,
         )
+
+    def encode_narrow_short_sack(
+        self,
+        ss: ShortSack,
+        carrier_hz: float = USB_CARRIER_HZ,
+        peak_dbfs: float = -1.5,
+    ) -> TxResult:
+        """Encode Compact Narrow Short-SACK (1.48 s QPSK or 1.88 s pi/2-BPSK, bit-exact with Rust)."""
+        baud, alpha, sps, n_data, n_uw, _, _, _ = self.bench._mode_geom(True)
+        raw = pack_short_sack(ss)
+        info96 = bytes_to_bits(raw)
+        if ss.robust_bpsk:
+            rate, const_name, n_blocks = "2/3", "pi2_bpsk", SHORT_SACK_ROBUST_BLOCKS
+        else:
+            rate, const_name, n_blocks = "1/2", "qpsk", SHORT_SACK_FAST_BLOCKS
+        ldpc = get_ldpc_code(rate)
+        full_info = np.zeros(ldpc.k_bits, dtype=np.uint8)
+        full_info[:96] = info96
+        cw = ldpc.encode(full_info)
+        tx_bits = np.concatenate([cw[:96], cw[ldpc.k_bits :]])
+        perm, _ = closed_form_interleaver(len(tx_bits), tag=INTERLEAVER_TAG_HEADER)
+        syms = map_bits(tx_bits[perm], get_constellation(const_name))
+        assert len(syms) == n_blocks * n_data
+
+        pre = get_preamble_symbols(True)
+        uw = zadoff_chu_sequence(n_uw, root=self.bench.ZC_ROOT)
+        blocks = syms.reshape(n_blocks, n_data)
+        uw_rep = np.broadcast_to(uw[None, :], (n_blocks, n_uw))
+        framed = np.concatenate([uw, np.concatenate([blocks, uw_rep], axis=1).reshape(-1)])
+        stream = np.concatenate([pre, framed])
+        tx_bb = rrc_upsample_filter(stream, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
+        trim = self.bench.RRC_SPAN_SYM * sps
+        steady = tx_bb[trim:-trim]
+        rms = math.sqrt(float(np.mean(steady.real ** 2 + steady.imag ** 2)))
+        tx_bb = tx_bb / max(rms, 1e-12)
+        papr_999, _ = measure_papr(tx_bb[trim:-trim])
+        spec = measure_spectrum_and_acpr(tx_bb[trim:-trim], fs_hz=self.sim_cfg.fs_hz, mask_bw_hz=500.0)
+        usb_audio = baseband_to_usb_audio(
+            tx_bb,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            carrier_hz=carrier_hz,
+            peak_dbfs=peak_dbfs,
+        )
+        syn_hdr = BurstHeader(
+            gear_id="G0" if ss.robust_bpsk else "N0",
+            narrow_mode=True,
+            n_payload_blocks=n_blocks,
+            payload_len=len(raw),
+            callsign="",
+            seq_num=ss.ack_seq,
+            rv=0,
+        )
+        return TxResult(
+            header=syn_hdr,
+            baseband_iq=tx_bb,
+            usb_audio=usb_audio,
+            fs_bb=self.sim_cfg.fs_hz,
+            fs_audio=AUDIO_FS_HZ,
+            duration_sec=len(tx_bb) / self.sim_cfg.fs_hz,
+            papr_999_db=papr_999,
+            spectrum=spec,
+        )
+
+    def try_decode_narrow_short_sack_syms(
+        self,
+        rx_syms: np.ndarray,
+        robust_bpsk: bool,
+        llr_clip: float = 20.0,
+    ) -> tuple[ShortSack, float, float, float] | None:
+        """Attempt to decode a Compact Narrow Short-SACK from narrow symbols (matches Rust)."""
+        _, _, _, n_data, n_uw, _, l_pre, l_post = self.bench._mode_geom(True)
+        n_block = n_data + n_uw
+        if robust_bpsk:
+            rate, const_name, n_blocks = "2/3", "pi2_bpsk", SHORT_SACK_ROBUST_BLOCKS
+        else:
+            rate, const_name, n_blocks = "1/2", "qpsk", SHORT_SACK_FAST_BLOCKS
+        need_syms = n_uw + n_blocks * n_block
+        if len(rx_syms) < need_syms:
+            return None
+        llrs_all, _, _, est_nv, est_snr_db, evm_db = self._equalize_to_llrs(
+            rx_syms[:need_syms], n_blocks, n_data, n_uw, l_pre, l_post, const_name, llr_clip=llr_clip
+        )
+        ldpc = get_ldpc_code(rate)
+        m_bits = ldpc.n_bits - ldpc.k_bits
+        tx_len = 96 + m_bits
+        _, inv_perm = closed_form_interleaver(tx_len, tag=INTERLEAVER_TAG_HEADER)
+        full_llr = np.full(ldpc.n_bits, 30.0, dtype=np.float64)
+        full_llr[:96] = llrs_all[inv_perm[:96]]
+        full_llr[ldpc.k_bits :] = llrs_all[inv_perm[96:]]
+        dec_info, _, _, _ = ldpc.decode(full_llr[None, :], max_iter=50, llr_clip=llr_clip)
+        raw = bits_to_bytes(dec_info.reshape(-1)[:96])
+        ss = unpack_short_sack(raw)
+        if ss is None or ss.robust_bpsk != robust_bpsk:
+            return None
+        return ss, float(est_snr_db), float(evm_db), float(est_nv)
 
     def _equalize_to_llrs(
         self,
@@ -389,6 +497,75 @@ class HARQPhyModem:
         narrow = sync.narrow_mode
         baud, alpha, sps, n_data, n_uw, hdr_blk, l_pre, l_post = self.bench._mode_geom(narrow)
         n_block = n_data + n_uw
+        t_all = np.arange(len(sig), dtype=np.float64) / self.sim_cfg.fs_hz
+
+        def _try_short_sack_decode() -> HARQRxResult | None:
+            if not narrow:
+                return None
+            avail_samples = max(0, len(sig) - max(0, int(math.floor(sync.payload_start_sample_bb))))
+            avail_syms = avail_samples // sps
+            for rb in (False, True):
+                n_blk = SHORT_SACK_ROBUST_BLOCKS if rb else SHORT_SACK_FAST_BLOCKS
+                need_syms = n_uw + n_blk * n_block
+                if avail_syms + 4 < need_syms:
+                    continue
+                sig_ss = sig.copy()
+                lo = max(0, int(math.floor(sync.payload_start_sample_bb)) - 2 * sps)
+                hi = min(len(sig_ss), int(math.ceil(sync.payload_start_sample_bb + (need_syms + 4) * sps)))
+                bf = 0.0
+                if hi > lo + 64:
+                    sig_ss[lo:hi], bf = apply_qrn_blanker(sig[lo:hi], blk_cfg)
+                bb_1 = sig_ss * np.exp(-2j * np.pi * sync.cfo_hz * t_all)
+                mf_1 = _fast_matched_filter_bb(bb_1, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
+                st_ss = refine_earliest_path_from_uws(
+                    mf_1, sync.payload_start_sample_bb, n_blk, n_data, n_uw, sps, l_pre, l_post, self.bench.ZC_ROOT
+                )
+                trk_ss = track_fine_cfo_and_sro_from_uws(
+                    bb_1, st_ss, n_blk, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+                )
+                fine_cfo = trk_ss.fine_cfo_hz if (trk_ss.uw_coherence >= 0.70 or abs(trk_ss.fine_cfo_hz) < 1.2) else 0.0
+                tot_cfo = sync.cfo_hz + fine_cfo
+                bb_2 = sig_ss * np.exp(-2j * np.pi * tot_cfo * t_all)
+                mf_2 = _fast_matched_filter_bb(bb_2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
+                syms_raw = _sample_symbols_fractional(mf_2, st_ss, need_syms, sps)
+                syms_n, n_notches_ss = self.bench._suppress_narrowband_qrm(syms_raw, narrow_mode=True)
+                dec = self.try_decode_narrow_short_sack_syms(syms_n, rb, blk_cfg.llr_clip)
+                used_syms = syms_n
+                if dec is None and n_notches_ss > 0:
+                    dec = self.try_decode_narrow_short_sack_syms(syms_raw, rb, blk_cfg.llr_clip)
+                    used_syms = syms_raw
+                if dec is not None:
+                    ss, est_snr_ss, evm_ss, nvar_ss = dec
+                    tau_ss, coh_ss = self.bench.measure_uw_channel_metrics(
+                        used_syms, n_blk, n_data, n_uw, l_pre, l_post, baud
+                    )
+                    syn_hdr = BurstHeader(
+                        gear_id="G0" if ss.robust_bpsk else "N0",
+                        narrow_mode=True,
+                        n_payload_blocks=n_blk,
+                        payload_len=12,
+                        callsign="",
+                        seq_num=ss.ack_seq,
+                        rv=0,
+                    )
+                    return HARQRxResult(
+                        detected=True, header_ok=True, payload_ok=True, header=syn_hdr, payload=b"",
+                        rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
+                        total_cfo_hz=tot_cfo, sro_ppm=trk_ss.sro_ppm, est_snr_db=est_snr_ss, evm_db=evm_ss,
+                        delay_spread_ms=tau_ss, doppler_coherence=coh_ss,
+                        est_doppler_hz=doppler_hz_from_coherence(coh_ss, float(n_block) / float(baud)),
+                        est_noise_var=nvar_ss, blanked_fraction=float(bf),
+                        carrier_hz=float(carrier_hz), sync=sync, tracking=trk_ss,
+                        short_sack=ss,
+                    )
+            return None
+
+        if narrow:
+            avail_syms = max(0, len(sig) - max(0, int(math.floor(sync.payload_start_sample_bb)))) // sps
+            if avail_syms + 4 < n_uw + hdr_blk * n_block:
+                ss_res = _try_short_sack_decode()
+                if ss_res is not None:
+                    return ss_res
 
         # 2. Header-window blanking + earliest-path UW re-centering + fine CFO + rugged R=1/4 header decode
         sig_clean = sig.copy()
@@ -398,7 +575,6 @@ class HARQPhyModem:
         if hdr_hi > hdr_lo + 64:
             sig_clean[hdr_lo:hdr_hi], hdr_blanked_frac = apply_qrn_blanker(sig[hdr_lo:hdr_hi], blk_cfg)
 
-        t_all = np.arange(len(sig_clean), dtype=np.float64) / self.sim_cfg.fs_hz
         bb_c1 = sig_clean * np.exp(-2j * np.pi * sync.cfo_hz * t_all)
         mf_c1 = _fast_matched_filter_bb(bb_c1, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         hdr_start_bb = refine_earliest_path_from_uws(
@@ -413,10 +589,19 @@ class HARQPhyModem:
         mf_hdr = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         hdr_rx_syms = _sample_symbols_fractional(mf_hdr, hdr_start_bb, n_uw + hdr_blk * n_block, sps)
         hdr_rx_syms, _ = self.bench._suppress_narrowband_qrm(hdr_rx_syms, narrow_mode=narrow)
+        hdr_slot_key = (bool(narrow), int(round(float(carrier_hz) / 50.0)))
+        prev_hdr_soft = list(self._hdr_soft_buf[hdr_slot_key]) if (narrow and hdr_slot_key in self._hdr_soft_buf) else None
         hdr, hdr_ok, est_snr_hdr, evm_hdr = self._decode_header_with_combining(
             hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post, narrow, carrier_hz, blk_cfg.llr_clip
         )
         if not hdr_ok or hdr is None:
+            ss_res = _try_short_sack_decode()
+            if ss_res is not None:
+                if prev_hdr_soft is not None:
+                    self._hdr_soft_buf[hdr_slot_key] = prev_hdr_soft
+                else:
+                    self._hdr_soft_buf.pop(hdr_slot_key, None)
+                return ss_res
             return HARQRxResult(
                 detected=True, header_ok=False, payload_ok=False, header=None, payload=b"",
                 rv=0, harq_combined=False, harq_rv_count=0, next_rv_needed=0,
@@ -456,9 +641,24 @@ class HARQPhyModem:
             )
 
         # 3. Full active-burst blanking + earliest-path alignment + CFO/SRO tracking + blind UW mains-hum cancellation
-        n_total_blocks = hdr_blk + hdr.n_payload_blocks
-        burst_lo = max(0, int(math.floor(hdr_start_bb)) - 4 * sps)
-        burst_hi = min(len(sig), int(math.ceil(hdr_start_bb + (n_uw + n_total_blocks * n_block + 4) * sps)))
+        pay_n_data = payload_n_data_for_gear(hdr.gear_id, n_data)
+        pay_n_block = pay_n_data + n_uw
+        split_pay_geom = pay_n_data != n_data
+        if split_pay_geom:
+            trk_origin_guess = hdr_start_bb + float(hdr_blk * n_block * sps)
+            trk_blocks = int(hdr.n_payload_blocks)
+            trk_n_data = pay_n_data
+            trk_n_block = pay_n_block
+            pay_sym_off = 0
+        else:
+            trk_origin_guess = hdr_start_bb
+            trk_blocks = hdr_blk + hdr.n_payload_blocks
+            trk_n_data = n_data
+            trk_n_block = n_block
+            pay_sym_off = hdr_blk * n_block
+
+        burst_lo = max(0, int(math.floor(trk_origin_guess)) - 4 * sps)
+        burst_hi = min(len(sig), int(math.ceil(trk_origin_guess + (n_uw + trk_blocks * trk_n_block + 4) * sps)))
         sig_clean = sig.copy()
         burst_blanked_frac = float(hdr_blanked_frac)
         if burst_hi > burst_lo + 64:
@@ -466,18 +666,18 @@ class HARQPhyModem:
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_full_pre = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
         pay_origin = refine_earliest_path_from_uws(
-            mf_full_pre, hdr_start_bb, n_total_blocks, n_data, n_uw, sps, l_pre, l_post, self.bench.ZC_ROOT
+            mf_full_pre, trk_origin_guess, trk_blocks, trk_n_data, n_uw, sps, l_pre, l_post, self.bench.ZC_ROOT
         )
 
         trk_full = track_fine_cfo_and_sro_from_uws(
-            bb_c2, pay_origin, n_total_blocks, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+            bb_c2, pay_origin, trk_blocks, trk_n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
         )
         full_fine_cfo = trk_full.fine_cfo_hz if (trk_full.uw_coherence >= 0.70 or abs(trk_full.fine_cfo_hz) < 1.0) else 0.0
         total_cfo = cfo_so_far + full_fine_cfo
         sro_ppm = trk_full.sro_ppm
         bb_final = sig_clean * np.exp(-2j * np.pi * total_cfo * t_all)
 
-        est_drift_syms = abs(sro_ppm) * 1e-6 * float(n_total_blocks * n_block)
+        est_drift_syms = abs(sro_ppm) * 1e-6 * float(trk_blocks * trk_n_block)
         sro_pre_params: tuple[float, float] | None = None
         if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
             pre_pad = min(int(math.floor(pay_origin)), 256)
@@ -486,7 +686,7 @@ class HARQPhyModem:
             sub_corr = resample_fractional_sro(bb_final[anchor:], rate_ratio=rate_ratio)
             local_start = (pay_origin - anchor) / rate_ratio
             trk_post = track_fine_cfo_and_sro_from_uws(
-                sub_corr, local_start, n_total_blocks, n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
+                sub_corr, local_start, trk_blocks, trk_n_data, n_uw, baud, alpha, self.sim_cfg.fs_hz, self.bench.ZC_ROOT
             )
             total_cfo += trk_post.fine_cfo_hz
             t_sub = np.arange(len(sub_corr), dtype=np.float64) / self.sim_cfg.fs_hz
@@ -498,7 +698,7 @@ class HARQPhyModem:
             mf_final = _fast_matched_filter_bb(bb_final, sps=sps, alpha=alpha, span_symbols=self.bench.RRC_SPAN_SYM)
             start_final = pay_origin
 
-        all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_uw + n_total_blocks * n_block, sps)
+        all_rx_syms = _sample_symbols_fractional(mf_final, start_final, n_uw + trk_blocks * trk_n_block, sps)
         all_rx_syms_raw = all_rx_syms
         all_rx_syms_notched, n_notches = self.bench._suppress_narrowband_qrm(
             all_rx_syms_raw, narrow_mode=narrow
@@ -512,18 +712,18 @@ class HARQPhyModem:
         # the un-notched stream and fall back to it if the notched decode fails (matches Rust).
         def _prep_stream(syms: np.ndarray) -> dict[str, Any]:
             syms_h, hum_f0_c, hum_gain_c = self.bench._cancel_uw_mains_hum(
-                syms, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+                syms, trk_blocks, trk_n_data, n_uw, l_pre, l_post, baud
             )
             tau_c, coh_c = self.bench.measure_uw_channel_metrics(
-                syms_h, n_total_blocks, n_data, n_uw, l_pre, l_post, baud
+                syms_h, trk_blocks, trk_n_data, n_uw, l_pre, l_post, baud
             )
             return {
-                "pay_rx_syms": syms_h[hdr_blk * n_block :],
+                "pay_rx_syms": syms_h[pay_sym_off:],
                 "hum_f0": hum_f0_c,
                 "hum_gain_db": hum_gain_c,
                 "tau_rms_ms": tau_c,
                 "dop_coh": coh_c,
-                "est_dop_hz": doppler_hz_from_coherence(coh_c, float(n_block) / float(baud)),
+                "est_dop_hz": doppler_hz_from_coherence(coh_c, float(trk_n_block) / float(baud)),
             }
 
         preps = [_prep_stream(all_rx_syms_notched)]
@@ -591,7 +791,7 @@ class HARQPhyModem:
         if rv in (0, 3) and existing is None:
             for prep_idx, prep in enumerate(preps):
                 info_bits, eq_syms_fast, h_blocks_fast, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
-                    prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post,
+                    prep["pay_rx_syms"], hdr.n_payload_blocks, pay_n_data, n_uw, l_pre, l_post,
                     gear.modulation, gear.code_rate, n_cw, rv_tag,
                     turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
                 )
@@ -645,7 +845,7 @@ class HARQPhyModem:
         chosen: dict[str, Any] | None = None
         for prep_idx, prep in enumerate(preps):
             uw_res = self._equalize_to_llrs(
-                prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
+                prep["pay_rx_syms"], hdr.n_payload_blocks, pay_n_data, n_uw, l_pre, l_post, gear.modulation,
                 llr_clip=blk_cfg.llr_clip,
             )
             uw_prof = summarize_h_profile_db(uw_res[2])

@@ -201,9 +201,14 @@ fn gear_meta(gear: &str) -> Option<(u32, &'static str, bool)> {
         "G5" => Some((7500, "32-APSK R3/4", false)),
         "G6" => Some((9000, "64-APSK R5/6", false)),
         "G7" => Some((10500, "128-APSK R5/6", false)),
+        "N0" => Some((178, "QPSK R1/3", true)),
         "N1" => Some((240, "QPSK R1/2", true)),
+        "N1H" => Some((450, "QPSK R3/4", true)),
         "N2" => Some((480, "8-PSK R2/3", true)),
+        "N2H" => Some((762, "16-APSK R2/3", true)),
         "N3" => Some((720, "16-APSK R3/4", true)),
+        "N4" => Some((1000, "32-APSK R2/3", true)),
+        "N5" => Some((1500, "64-APSK R5/6", true)),
         _ => None,
     }
 }

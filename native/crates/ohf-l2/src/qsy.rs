@@ -30,7 +30,7 @@ pub const QSY_PROPOSAL_TIMEOUT_SEC: f64 = 12.0;
 pub fn qsy_proposal_timing(ctrl_gear: GearId) -> (f64, f64) {
     match ctrl_gear {
         GearId::G0 => (14.0, 42.0),
-        GearId::N1 | GearId::N2 | GearId::N3 => (9.0, 30.0),
+        g if g.is_narrow() => (9.0, 30.0),
         _ => (QSY_PROPOSAL_RETRY_SEC, QSY_PROPOSAL_TIMEOUT_SEC),
     }
 }

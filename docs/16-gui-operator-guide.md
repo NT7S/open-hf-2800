@@ -77,7 +77,7 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
   - **Remote Daemon (LAN / Pi):** Connect to an already-running `ohf-modemd` (or Python `ohf-daemon`) on another machine (`host`, API port `7350`, OHFT telemetry port `7351`).
 - **Daemon Binary Override (optional):** Leave blank to use the `ohf-modemd` installed next to `ohf-gui`; set it only to run a daemon from somewhere else (for example the Python `ohf-daemon` in a venv).
 - **Mode Options:**
-  - **500 Hz Narrow Only (30m / ACDS):** Hard-locks transmit gears to `G0` + `N1`–`N3` (≤ 500 Hz OBW).
+  - **500 Hz Narrow Only (30m / ACDS):** Hard-locks transmit gears to the 500 Hz narrowband ladder (`G0`, `N0`, `N1`, `N1H`, `N2H`, `N4`, `N5`, ≤ 500 Hz OBW; automatically falls back to legacy `G0` + `N1`–`N3` when talking to v0.5/v0.6 stations).
   - **4-Slot 500 Hz RX:** Simultaneously decodes all four 500 Hz slots (`600 / 1150 / 1700 / 2250 Hz`) inside your 2.8 kHz passband. Unchecked by default to keep CPU light on older shack laptops; enable it for 4-slot POTA/SOTA/contest monitoring.
   - **Monitor All QSOs:** Forwards overheard `DGRAM` exchanges into the Rapid QSO feed and Heard List so you can follow POTA/SOTA activations and tail-end cleanly.
   - **CW ID (EOT / 10m):** Sends a clean raised-cosine audio CW ID (`DE <CALL>`, ≤ 20 WPM) on disconnect/EOT and at the 10-minute § 97.119 interval (enabled by default).
@@ -201,7 +201,7 @@ Choose your PTT driver:
   - **Floating Callsign Tags:** Decoded bursts and micro-beacons stamp a green pill (`NT7S-2 G2 +22dB`) directly onto the waterfall that scrolls down in lockstep with the signal.
   - **Controls strip:** `FPS` selector, **`Ref` (dB)** ceiling, **`Span` (dB)** dynamic range, **`Colormap`** (`Classic SDR`, `Viridis`, `Inferno`, `Amber Mono`), **`Peak`** toggle, and **`Clr`**.
 - **Constellation Scope (top-right):**
-  - Plots the equalized I/Q symbol cloud from the most recent decoded burst along with Gear (`G0`–`G7` / `N1`–`N3`), **SNR**, **EVM**, and carrier frequency. Tight dots mean a clean linear link; smeared or compressed outer rings indicate noise, QSB, or transmitter overdrive.
+  - Plots the equalized I/Q symbol cloud from the most recent decoded burst along with Gear (`G0`–`G7` / `N0`, `N1`–`N5`, `N1H`, `N2H`), **SNR**, **EVM**, and carrier frequency. Tight dots mean a clean linear link; smeared or compressed outer rings indicate noise, QSB, or transmitter overdrive.
 - **RX & TX Audio Level Meters (bottom-right):**
   - Shows short-window RMS bar + amber Peak tick in dBFS. Keep idle RX band noise roughly between **−60 and −25 dBFS** so strong signals never hit `0 dBFS` (the **`RX`** label turns red if ADC clipping occurs).
 
@@ -214,7 +214,7 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
 - **Top Session Bar:**
   - **`IDLE` / `CONNECTED` pill** + **`Peer:`** field (automatically fills and locks when another station connects to you, and clears automatically when the link disconnects).
   - **`Heard...` dropdown:** Quick-pick any recently heard callsign.
-  - **Initial Gear dropdown (`G0`–`G7`, `N1`–`N3`):** Starting gear for `CONNECT` or `Send CQ` (once connected, ACM automatically climbs up to `G7` or drops down to `G0` as SNR changes).
+  - **Initial Gear dropdown (`G0`–`G7`, `N1`–`N3`):** Starting gear for `CONNECT` or `Send CQ` (stays on legacy-decodable gears so every station can hear your initial call; once connected, ACM automatically climbs up to `G7` in Wide or `N5` in 500 Hz Narrow with Phase B peers, and drops down to `G0` as SNR falls).
   - **`Connect` / `Disconnect` / `Abort` buttons:** Opens a 1-RTT L2 link, gracefully closes the session (sending an automatic § 97.119 EOT ID — plus raised-cosine audio CW ID at 18 WPM / 750 Hz when **CW ID (EOT / 10m)** is enabled in Setup), or immediately cancels any active TX / connect / retry loop via the red **`Abort`** button (also available in the Top HUD).
   - **One-Click CQ Connect:** Incoming `CQ` / datagram rows in the Chat pane include an inline **`Connect <CALL>`** button when `IDLE` so you can answer a CQ in one click without re-typing the callsign.
   - **`CQ` box + `Send CQ` button:** Transmits a single-shot FEC-protected `CQ` datagram on the active slot (`Stream #0`, zero ARQ turnaround).

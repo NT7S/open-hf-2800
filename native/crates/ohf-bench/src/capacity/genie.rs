@@ -8,7 +8,7 @@ use ohf_l2::{
     gear_profile, GearProfile, GEAR_LADDER, L2_HDR_BYTES, NARROW_GEAR_LADDER,
     SACK_BIN_BYTES, SUBFRAME_HDR_BYTES,
 };
-use ohf_phy::tables::RRC_SPAN_SYM;
+use ohf_phy::tables::{payload_geom, RRC_SPAN_SYM};
 use ohf_phy::{mode_geom, HarqPhyModem};
 use ohf_proto::GearId;
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,10 @@ const PREAMBLE_LEN_SYMS: usize = 256;
 /// matching `HarqPhyModem::encode_harq_burst`.
 pub fn exact_burst_duration_sec(gear: GearId, payload_bytes: usize, rv: u8) -> f64 {
     let geom = mode_geom(gear.is_narrow());
+    let pgeom = payload_geom(gear);
     let n_pay_blocks = HarqPhyModem::expected_payload_blocks(gear, payload_bytes, rv);
-    let n_total_blocks = geom.hdr_blocks + n_pay_blocks;
-    let data_and_uw_syms = geom.n_uw + n_total_blocks * geom.n_block();
+    let data_and_uw_syms =
+        geom.n_uw + geom.hdr_blocks * geom.n_block() + n_pay_blocks * pgeom.n_block();
     // Account for preamble + framed symbols + RRC filter tail
     let total_syms = PREAMBLE_LEN_SYMS + data_and_uw_syms + RRC_SPAN_SYM;
     (total_syms as f64) / geom.baud

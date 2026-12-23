@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use ciborium::Value as CborValue;
 use ohf_phy::{
-    cw_callsign_text, generate_cw_audio, CwAudioParams, HarqPhyModem, HarqRxResult,
+    cw_callsign_text, generate_cw_audio, CwAudioParams, HarqPhyModem, HarqRxResult, ShortSack,
     CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM,
 };
 use ohf_proto::{
@@ -29,7 +29,9 @@ use ohf_proto::{
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
-use crate::acm::{recommend_narrow_gear_for_channel, AcmController};
+use crate::acm::{
+    recommend_narrow_gear_for_channel, recommend_narrow_gear_for_channel_ext, AcmController,
+};
 use crate::ml_acm::{
     ml_recommend_gear, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
 };
@@ -567,6 +569,9 @@ struct PendingControl {
     /// True for periodic 9-minute `ID_FRAME`s queued during an active link (stripped on teardown so
     /// they never key PTT after transitioning to `Idle`).
     is_periodic_id: bool,
+    /// When set, transmit as a Compact Narrow Short-SACK (`1.48 s` QPSK or `1.88 s` `pi/2-BPSK`)
+    /// instead of a full L2 `SACK` frame.
+    short_sack: Option<ShortSack>,
     held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
@@ -593,6 +598,16 @@ pub const CAP_STREAM_ABORT: &str = "stream_abort";
 /// frames (no peer reads it), so the handshake costs no extra bytes, exactly like
 /// [`FLAG_WIDE_N1_BRIDGE`]. Older peers ignore the bit and are therefore never sent an abort.
 pub const FLAG_STREAM_ABORT_CAP: u8 = crate::frames::FLAG_URGENT;
+
+/// CONNECT / CONN_ACK capability advertising OHF500 Phase B support: Compact Narrow Short-SACK
+/// (`1.48 s` QPSK / `1.88 s` `pi/2-BPSK`) and extended 500 Hz narrow gears (`N0`, `N1H`, `N2H`,
+/// `N4`, `N5`). Older peers do not set this flag and continue receiving legacy `G0`/`N1`–`N3`
+/// bursts and full L2 SACKs.
+pub const CAP_NARROW_V2: &str = "narrow_v2";
+
+/// CONNECT / CONN_ACK header bit advertising [`CAP_NARROW_V2`] (`0x20`, unused RV bit 0 on
+/// handshake frames — zero extra bytes on the wire).
+pub use crate::frames::FLAG_NARROW_V2;
 
 /// Retransmissions of an unacknowledged STREAM_RESUME abort (after the first send).
 const MAX_ABORT_RETRIES: u32 = 3;
@@ -767,6 +782,13 @@ struct LastSentSack {
     carrier_hz: f64,
     sess_bound: bool,
     gear_id: GearId,
+    /// `Some(false)` = Fast QPSK Short-SACK (`1.48 s`), `Some(true)` = Robust BPSK Short-SACK
+    /// (`1.88 s`), `None` = legacy full L2 SACK.
+    short_sack_robust: Option<bool>,
+    /// True only when `force_robust` stepped Short-SACK down to Robust BPSK due to a lost SACK
+    /// (separate from one-off HARQ NACKs or transient `< 6.5 dB` bursts so clean bursts recover
+    /// immediately back to Fast QPSK).
+    short_sack_stepped_down: bool,
     retried: bool,
 }
 
@@ -797,6 +819,13 @@ struct EngineState {
     peer_capabilities: Vec<String>,
     /// Peer set [`FLAG_WIDE_N1_BRIDGE`] on its CONNECT / CONN_ACK.
     peer_wide_n1_bridge: bool,
+    /// Peer set [`FLAG_NARROW_V2`] on its CONNECT / CONN_ACK (Compact Narrow Short-SACK +
+    /// extended narrow gears `N0`, `N1H`, `N2H`, `N4`, `N5`).
+    peer_narrow_v2: bool,
+    /// Gear used for our most recent `CONN_ACK` in the active session so duplicate `CONNECT`s
+    /// over asymmetric paths (e.g. 100 W hunter calling 5 W QRP POTA) step `CONN_ACK` down
+    /// (`N1 -> N0 -> G0` for Phase B, `N1 -> G0` for legacy, `G1 -> N1 -> G0` in wide mode).
+    last_conn_ack_gear: Option<GearId>,
     narrow_only: bool,
     base_narrow_only: bool,
     session_forced_narrow: bool,
@@ -1159,6 +1188,9 @@ impl EngineState {
         self.session_id = 0;
         self.peer_capabilities.clear();
         self.peer_wide_n1_bridge = false;
+        self.peer_narrow_v2 = false;
+        self.last_conn_ack_gear = None;
+        self.acm.set_extended_narrow(false);
         self.peer_supports_zstd = false;
         self.conn_ack_received = false;
         self.last_connect_seq = None;
@@ -1391,6 +1423,7 @@ impl EngineState {
             expect_peer_followup: false,
             ends_disconnect: false,
             is_periodic_id: false,
+            short_sack: None,
             held_since: None,
             ctx_dial_hz: dial_hz,
             ctx_ignore_busy: self.ignore_busy,
@@ -1413,12 +1446,12 @@ impl EngineState {
         .with_mode(self.acm_mode);
         // Only the 500 Hz `N*` gears are invalid on the wide ladder. G0 is a valid wide control
         // gear (startup and Python keep it), even though `GearId::is_narrow()` counts it as narrow.
-        self.control_gear = if matches!(self.init_control_gear, GearId::N1 | GearId::N2 | GearId::N3)
-        {
-            GearId::G1
-        } else {
-            self.init_control_gear
-        };
+        self.control_gear =
+            if self.init_control_gear != GearId::G0 && self.init_control_gear.is_narrow() {
+                GearId::G1
+            } else {
+                self.init_control_gear
+            };
         self.rx_channel_tracker.reset();
         self.last_ml_decision = None;
     }
@@ -1458,6 +1491,28 @@ impl EngineState {
             .any(|c| c.frame.ftype == FrameType::QsyReq && c.frame.session_id == self.session_id)
     }
 
+    fn configured_narrow_max_gear(&self) -> GearId {
+        if self.init_max_gear.is_narrow() {
+            self.init_max_gear
+        } else {
+            GearId::N3
+        }
+    }
+
+    fn new_narrow_acm_locked(&self, extended_narrow: bool) -> AcmController {
+        let mut acm = AcmController::new(
+            GearId::N1,
+            GearId::G0,
+            self.configured_narrow_max_gear(),
+            true,
+            true,
+            0.35,
+        )
+        .with_mode(self.acm_mode);
+        acm.set_extended_narrow(extended_narrow);
+        acm
+    }
+
     fn apply_qsy_narrow_locked(&mut self, narrow: bool) {
         if self.narrow_locked {
             return;
@@ -1465,8 +1520,7 @@ impl EngineState {
         if narrow != self.narrow_only {
             self.narrow_only = narrow;
             if narrow {
-                self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                    .with_mode(self.acm_mode);
+                self.acm = self.new_narrow_acm_locked(self.peer_narrow_v2);
                 self.control_gear = GearId::N1;
                 self.rx_channel_tracker.reset();
                 self.last_ml_decision = None;
@@ -2162,19 +2216,80 @@ impl EngineState {
 
     /// A wide-session `rec_gear` of N1 means nothing to a peer without the N1 bridge (its wide
     /// ladder has no N1, so it would hold its current gear): recommend G0 as before instead.
-    fn rec_gear_for_peer_locked(&self, rec: GearId, use_narrow: bool) -> GearId {
+    fn rec_gear_for_peer_locked(&self, rec: GearId, use_narrow: bool, allow_narrow_v2: bool) -> GearId {
         if rec == GearId::N1 && !use_narrow && !self.narrow_only && !self.peer_wide_n1_bridge {
             GearId::G0
+        } else if rec.is_narrow_v2_ext() && !allow_narrow_v2 {
+            match rec {
+                GearId::N0 => GearId::G0,
+                GearId::N1H => GearId::N1,
+                GearId::N2H => GearId::N2,
+                GearId::N4 | GearId::N5 => GearId::N3,
+                _ => rec,
+            }
         } else {
             rec
         }
     }
 
+    /// Step `CONN_ACK` down on a duplicate `CONNECT` when the peer did not hear our prior reply
+    /// (e.g., an asymmetric 100 W hunter calling a 5 W QRP POTA activator). Respects `acm.min_idx`
+    /// and never uses Phase B `N0` unless the peer advertised `FLAG_NARROW_V2`.
+    fn step_down_dup_conn_ack_gear_locked(&self, computed: GearId) -> GearId {
+        let Some(prev) = self.last_conn_ack_gear else {
+            return computed;
+        };
+        let mut stepped = if self.narrow_only {
+            match prev {
+                GearId::G0 | GearId::N0 => GearId::G0,
+                GearId::N1 => {
+                    if self.peer_narrow_v2 {
+                        GearId::N0
+                    } else {
+                        GearId::G0
+                    }
+                }
+                _ => GearId::N1,
+            }
+        } else {
+            match prev {
+                GearId::G0 | GearId::N1 => GearId::G0,
+                _ => GearId::N1,
+            }
+        };
+        if crate::acm::gear_profile_for_mode(computed, self.narrow_only).net_bps
+            < crate::acm::gear_profile_for_mode(stepped, self.narrow_only).net_bps
+        {
+            stepped = computed;
+        }
+        let min_g = self.acm.ladder()[self.acm.min_idx].gear_id;
+        match self.acm.index_of(stepped) {
+            Some(i) if i >= self.acm.min_idx => stepped,
+            _ => min_g,
+        }
+    }
+
+    #[cfg(test)]
     fn reply_and_rec_gear_locked(
         &self,
         rx: &HarqRxResult,
         use_narrow: bool,
         wide_reply: GearId,
+    ) -> (GearId, GearId) {
+        self.reply_and_rec_gear_ext_locked(
+            rx,
+            use_narrow,
+            wide_reply,
+            use_narrow && self.narrow_only && self.peer_narrow_v2,
+        )
+    }
+
+    fn reply_and_rec_gear_ext_locked(
+        &self,
+        rx: &HarqRxResult,
+        use_narrow: bool,
+        wide_reply: GearId,
+        allow_narrow_v2: bool,
     ) -> (GearId, GearId) {
         let mut est = rx.est_snr_db;
         let mut evm = rx.evm_db;
@@ -2183,6 +2298,16 @@ impl EngineState {
             if !heard_narrow {
                 est += NARROW_SNR_OFFSET_DB;
                 evm -= NARROW_SNR_OFFSET_DB;
+            }
+            if allow_narrow_v2 {
+                let rec = recommend_narrow_gear_for_channel_ext(
+                    est,
+                    Some(evm),
+                    rx.delay_spread_ms,
+                    true,
+                );
+                let reply = if est < 5.0 { GearId::G0 } else { GearId::N1 };
+                return (reply, rec);
             }
             if est < NARROW_EST_SNR_FOR_N1_DB {
                 return (GearId::G0, GearId::G0);
@@ -2246,16 +2371,18 @@ impl EngineState {
         wide_reply: GearId,
         allow_ml_upshift_above_classic: bool,
     ) -> (GearId, GearId) {
-        let (reply_gear, classic_rec) = self.reply_and_rec_gear_locked(rx, use_narrow, wide_reply);
+        let allow_nv2 = use_narrow && self.narrow_only && self.peer_narrow_v2;
+        let (reply_gear, classic_rec) =
+            self.reply_and_rec_gear_ext_locked(rx, use_narrow, wide_reply, allow_nv2);
         if self.acm_mode == AcmMode::Classic {
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
         let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
-        if !use_narrow && heard_narrow {
+        if (!use_narrow && heard_narrow) || allow_nv2 {
             // Datagen trains one ladder per trajectory and never labels a wide session hearing
-            // a 400-baud narrow (G0/N1) burst. Preserve Classic's proven narrow-in-wide bridge
-            // rather than scoring narrow |H(f)| / EVM features on the wide GBDT.
+            // a 400-baud narrow (G0/N1) burst, nor the Phase B 7-rung extended narrow ladder.
+            // Preserve Classic's calibrated recommendation directly.
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
@@ -2263,7 +2390,7 @@ impl EngineState {
         let (lo, hi) = if use_narrow == self.acm.narrow_only {
             (self.acm.min_idx, self.acm.max_idx)
         } else if use_narrow {
-            (0, crate::acm::NARROW_GEAR_LADDER.len() - 1)
+            (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
         } else {
             (0, crate::acm::GEAR_LADDER.len() - 1)
         };
@@ -2273,7 +2400,7 @@ impl EngineState {
             ml_dec.rec_gear
         } else {
             let ladder = if use_narrow {
-                &crate::acm::NARROW_GEAR_LADDER[..]
+                &crate::acm::NARROW_GEAR_LADDER_LEGACY[..]
             } else {
                 &crate::acm::GEAR_LADDER[..]
             };
@@ -2547,6 +2674,8 @@ impl OpenHFLinkEngine {
             capabilities: config.capabilities,
             peer_capabilities: Vec::new(),
             peer_wide_n1_bridge: false,
+            peer_narrow_v2: false,
+            last_conn_ack_gear: None,
             narrow_only,
             base_narrow_only: narrow_only,
             session_forced_narrow: false,
@@ -3048,17 +3177,24 @@ impl OpenHFLinkEngine {
             if (st.session_carrier_hz - USB_CARRIER_HZ as f64).abs() > 50.0 && !st.narrow_only {
                 st.session_forced_narrow = true;
                 st.narrow_only = true;
-                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                    .with_mode(st.acm_mode);
+                st.acm = st.new_narrow_acm_locked(false);
                 st.control_gear = GearId::N1;
             }
             st.link_state = LinkState::Connecting;
             st.last_peer_rx_mono = Some(self.core.clock.now());
             if let Some(ig) = initial_gear {
                 let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
-                let max_g = st.acm.ladder()[st.acm.max_idx].gear_id;
+                let max_g = if st.narrow_only {
+                    st.configured_narrow_max_gear()
+                } else {
+                    st.acm.ladder()[st.acm.max_idx].gear_id
+                };
                 st.acm = AcmController::new(ig, min_g, max_g, true, st.narrow_only, 0.35)
                     .with_mode(st.acm_mode);
+                // Keep legacy 4-rung ladder until CONN_ACK confirms FLAG_NARROW_V2 so an
+                // explicit Phase B initial_gear + lost CONN_ACK + implicit promotion (#110)
+                // can never transmit Phase B gears to a legacy v0.5/v0.6 peer.
+                st.acm.set_extended_narrow(false);
             }
             let seq = st.alloc_seq();
             let comp_vals: Vec<CborValue> = supported_comp_names()
@@ -3085,7 +3221,7 @@ impl OpenHFLinkEngine {
                 cbor_kv("comp", CborValue::Array(comp_vals)),
                 cbor_kv("caps", CborValue::Array(cap_vals)),
             ];
-            frame.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP;
+            frame.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2;
             let ctrl_g = st.control_gear;
             st.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
             old_p
@@ -3299,8 +3435,7 @@ impl OpenHFLinkEngine {
                 st.base_narrow_only = true;
                 st.session_forced_narrow = false;
                 if !was_narrow {
-                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                        .with_mode(st.acm_mode);
+                    st.acm = st.new_narrow_acm_locked(st.peer_narrow_v2);
                     st.control_gear = GearId::N1;
                     st.rx_channel_tracker.reset();
                     st.last_ml_decision = None;
@@ -6260,9 +6395,42 @@ impl EngineCore {
         rv: u8,
         explicit_id: bool,
         label: &str,
+        carrier_hz: f64,
+        stream_id: Option<u8>,
+        force_interrogation_reply: bool,
+        pre_tx_gate: Option<F>,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        self.transmit_wire_inner(
+            wire_bytes,
+            gear_id,
+            seq_num,
+            rv,
+            explicit_id,
+            label,
+            carrier_hz,
+            stream_id,
+            force_interrogation_reply,
+            None,
+            pre_tx_gate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_wire_inner<F>(
+        &self,
+        wire_bytes: &[u8],
+        gear_id: GearId,
+        seq_num: u16,
+        rv: u8,
+        explicit_id: bool,
+        label: &str,
         mut carrier_hz: f64,
         stream_id: Option<u8>,
         force_interrogation_reply: bool,
+        short_sack: Option<&ShortSack>,
         pre_tx_gate: Option<F>,
     ) -> bool
     where
@@ -6321,19 +6489,23 @@ impl EngineCore {
 
         let tx_res = {
             let phy = self.phy.lock().unwrap();
-            match phy.encode_harq_burst(
-                wire_bytes,
-                gear_id,
-                &local_call,
-                seq_num,
-                rv,
-                carrier_hz,
-                DEFAULT_PEAK_DBFS,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.trace(&format!("[TX] Encode error for {label}: {e}"));
-                    return false;
+            if let Some(ss) = short_sack {
+                phy.encode_narrow_short_sack(ss, carrier_hz, DEFAULT_PEAK_DBFS)
+            } else {
+                match phy.encode_harq_burst(
+                    wire_bytes,
+                    gear_id,
+                    &local_call,
+                    seq_num,
+                    rv,
+                    carrier_hz,
+                    DEFAULT_PEAK_DBFS,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.trace(&format!("[TX] Encode error for {label}: {e}"));
+                        return false;
+                    }
                 }
             }
         };
@@ -6362,6 +6534,11 @@ impl EngineCore {
             self.track_busy_hold(self.clock.now(), false);
         }
 
+        let wire_len = if short_sack.is_some() {
+            ohf_phy::SHORT_SACK_BYTES
+        } else {
+            wire_bytes.len()
+        };
         let slot_s = if (carrier_hz - USB_CARRIER_HZ as f64).abs() > 1.0 {
             format!(" @{carrier_hz:.0}Hz")
         } else {
@@ -6370,7 +6547,7 @@ impl EngineCore {
         self.trace(&format!(
             "[TX] {label} seq={seq_num} gear={} rv={rv}{slot_s} ({} B, {:.2}s)",
             gear_id.as_str(),
-            wire_bytes.len(),
+            wire_len,
             tx_res.duration_sec
         ));
         if let Some(logger) = &self.logger {
@@ -6380,7 +6557,7 @@ impl EngineCore {
             m.insert("gear".to_owned(), json!(gear_id.as_str()));
             m.insert("rv".to_owned(), json!(rv));
             m.insert("carrier_hz".to_owned(), json!(round1(carrier_hz)));
-            m.insert("wire_bytes".to_owned(), json!(wire_bytes.len()));
+            m.insert("wire_bytes".to_owned(), json!(wire_len));
             m.insert("dur_sec".to_owned(), json!(round3(tx_res.duration_sec)));
             m.insert("tx_gain".to_owned(), json!(round3(self.backend.get_tx_gain())));
             m.insert("narrow_only".to_owned(), json!(narrow_only_tx));
@@ -6400,7 +6577,7 @@ impl EngineCore {
         let was_aborted = self.account_tx(explicit_id);
         if !was_aborted {
             let mut st = self.state.lock().unwrap();
-            st.bytes_tx_wire += wire_bytes.len() as u64;
+            st.bytes_tx_wire += wire_len as u64;
             if rv > 0 {
                 st.harq_repairs_tx += 1;
             }
@@ -6713,6 +6890,8 @@ impl EngineCore {
         let allow_ml_upshift = ok
             && (heard_max_subs <= 1
                 || (ack_bitmap.is_some() && (sub_count as usize) >= heard_max_subs));
+        let allow_narrow_v2 =
+            session_id != 0 && sess_bound && use_narrow && st.narrow_only && st.peer_narrow_v2;
         let now_sec = self.clock.now().as_secs_f64();
         let (mut ack_gear, raw_rec_gear) = if ml_observe_ok {
             st.reply_and_rec_gear_for_session_locked(
@@ -6723,9 +6902,9 @@ impl EngineCore {
                 allow_ml_upshift,
             )
         } else {
-            st.reply_and_rec_gear_locked(rx_res, use_narrow, wide_reply)
+            st.reply_and_rec_gear_ext_locked(rx_res, use_narrow, wide_reply, allow_narrow_v2)
         };
-        let rec_gear = st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow);
+        let rec_gear = st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow, allow_narrow_v2);
         if ml_observe_ok {
             if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
                 if st.acm_mode != AcmMode::Classic {
@@ -6851,19 +7030,58 @@ impl EngineCore {
         }
         .to_u8();
         sack.meta = meta;
-        if sess_bound {
+        let mut short_sack_tx: Option<ShortSack> = None;
+        let mut short_sack_stepped_down = false;
+        if allow_narrow_v2 && sub_count <= 8 && ack_bitmap.unwrap_or(0) <= 0xFF {
+            // Compact Narrow Short-SACK (1.48 s Fast QPSK / 1.88 s Robust pi/2-BPSK).
+            // Step-down chain on repeated `force_robust`: Fast QPSK -> Robust BPSK -> Legacy G0.
+            // Routine HARQ NACKs (`!ok`) and transient `< 6.5 dB` bursts use Robust BPSK without
+            // latching `short_sack_stepped_down`, so subsequent clean bursts recover to Fast QPSK.
+            let prev_stepped_down = st
+                .last_sent_sack
+                .as_ref()
+                .is_some_and(|ls| ls.short_sack_stepped_down);
+            let prev_legacy_g0 = st
+                .last_sent_sack
+                .as_ref()
+                .is_some_and(|ls| ls.short_sack_robust.is_none() && ls.gear_id == GearId::G0);
+            if force_robust && (prev_stepped_down || prev_legacy_g0) {
+                ack_gear = GearId::G0;
+                short_sack_tx = None;
+            } else {
+                let robust_bpsk = !ok || force_robust || rx_res.est_snr_db < 6.5;
+                short_sack_stepped_down = force_robust;
+                short_sack_tx = Some(ShortSack {
+                    session_id,
+                    ack_seq,
+                    ok,
+                    next_rv,
+                    sub_count,
+                    ack_bitmap: ack_bitmap.unwrap_or(0) as u8,
+                    rec_gear,
+                    snr_db: Some(round1(rx_res.est_snr_db)),
+                    evm_db: Some(round1(rx_res.evm_db)),
+                    robust_bpsk,
+                });
+                ack_gear = if robust_bpsk { GearId::G0 } else { GearId::N0 };
+            }
+        }
+        if sess_bound && session_id != 0 {
             st.last_sent_sack = Some(LastSentSack {
                 sack_seq: seq,
                 frame: sack.clone(),
                 carrier_hz,
                 sess_bound,
                 gear_id: ack_gear,
+                short_sack_robust: short_sack_tx.map(|ss| ss.robust_bpsk),
+                short_sack_stepped_down,
                 retried: false,
             });
         }
         st.queue_control_tx_locked(sack, ack_gear, carrier_hz, sess_bound, dial_hz);
-        if sess_bound && (!ok || expect_peer_followup) {
-            if let Some(last) = st.pending_control_tx.last_mut() {
+        if let Some(last) = st.pending_control_tx.last_mut() {
+            last.short_sack = short_sack_tx;
+            if sess_bound && (!ok || expect_peer_followup) {
                 last.expect_peer_followup = true;
             }
         }
@@ -6901,7 +7119,7 @@ impl EngineCore {
         st.stale_disc_reply_mono = Some(now);
         let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
         let use_narrow = heard_narrow || st.narrow_only || st.narrow_locked;
-        let (reply_gear, _) = st.reply_and_rec_gear_locked(rx, use_narrow, st.control_gear);
+        let (reply_gear, _) = st.reply_and_rec_gear_ext_locked(rx, use_narrow, st.control_gear, false);
         let reply_slot = if heard_narrow {
             pkt.carrier_hz
         } else {
@@ -6989,8 +7207,12 @@ impl EngineCore {
             } else {
                 GearId::G2
             };
-            let rec_narrow =
-                recommend_narrow_gear_for_channel(narrow_est, Some(narrow_evm), rx.delay_spread_ms);
+            let rec_narrow = recommend_narrow_gear_for_channel_ext(
+                narrow_est,
+                Some(narrow_evm),
+                rx.delay_spread_ms,
+                true,
+            );
             let prev = st.heard.get(&cs_key).cloned();
             st.heard.insert(
                 cs_key.clone(),
@@ -7200,7 +7422,7 @@ impl EngineCore {
             let hog = Arc::clone(&held_or_gone);
 
             let wire = pack_l2_frame(&frm).unwrap_or_default();
-            let sent_ctrl = self.transmit_wire(
+            let sent_ctrl = self.transmit_wire_inner(
                 &wire,
                 g,
                 frm.seq,
@@ -7210,6 +7432,7 @@ impl EngineCore {
                 c_hz,
                 None,
                 ctrl_item.is_interrogation_reply,
+                ctrl_item.short_sack.as_ref(),
                 Some(|| {
                     let h = self.is_tx_held();
                     self.service_tx_queue(self.clock.now(), h);
@@ -8327,6 +8550,129 @@ impl EngineCore {
             if rx.harq_combined && rx.payload_ok {
                 st.harq_repairs_rx += 1;
             }
+        }
+
+        // Case -1: Compact Narrow Short-SACK (OHF500 Phase B, 1.48 s QPSK / 1.88 s pi/2-BPSK)
+        if let Some(ss) = rx.short_sack {
+            let synth_opt: Option<L2Frame> = {
+                let mut st = self.state.lock().unwrap();
+                let slot_match = (pkt.carrier_hz - st.session_carrier_hz).abs() <= 150.0;
+                // We always advertise FLAG_NARROW_V2 and only a v2 peer can emit a Short-SACK, so a
+                // session-bound one is accepted even if CONN_ACK was missed (#110 implicit promotion
+                // never learned peer_narrow_v2); its arrival proves the peer is v2.
+                if st.link_state == LinkState::Connected
+                    && st.narrow_only
+                    && st.session_id != 0
+                    && st.session_id == ss.session_id
+                    && slot_match
+                {
+                    if let Some(peer) = st.peer_addr.clone() {
+                        if !st.peer_narrow_v2 {
+                            st.peer_narrow_v2 = true;
+                            st.acm.set_extended_narrow(true);
+                        }
+                        st.frames_rx += 1;
+                        st.last_peer_rx_mono = Some(self.clock.now());
+                        let mut meta = vec![
+                            cbor_kv("ack_seq", CborValue::Integer((ss.ack_seq as i64).into())),
+                            cbor_kv("ok", CborValue::Bool(ss.ok)),
+                            cbor_kv("next_rv", CborValue::Integer((ss.next_rv as i64).into())),
+                            cbor_kv("sub_count", CborValue::Integer((ss.sub_count as i64).into())),
+                            cbor_kv(
+                                "rec_gear",
+                                CborValue::Text(ss.rec_gear.as_str().to_owned()),
+                            ),
+                        ];
+                        if ss.ack_bitmap != 0 {
+                            meta.push(cbor_kv(
+                                "ack_bitmap",
+                                CborValue::Integer((ss.ack_bitmap as i64).into()),
+                            ));
+                        }
+                        if let Some(s) = ss.snr_db {
+                            meta.push(cbor_kv("snr", CborValue::Float(round1(s))));
+                        }
+                        if let Some(e) = ss.evm_db {
+                            meta.push(cbor_kv("evm", CborValue::Float(round1(e))));
+                        }
+                        let mut f =
+                            L2Frame::new(FrameType::Sack, peer, st.session_local_addr());
+                        f.seq = ss.ack_seq;
+                        f.session_id = ss.session_id;
+                        f.flags = FrameFlags {
+                            narrow: true,
+                            ..Default::default()
+                        }
+                        .to_u8();
+                        f.meta = meta;
+                        Some(f)
+                    } else {
+                        None
+                    }
+                } else {
+                    // Overheard third-party Short-SACK: reserve 2.5 s NAV so we don't key over the peer's next over.
+                    st.mac.set_nav(
+                        self.clock.now(),
+                        2.5,
+                        format!("SHORT_SACK 0x{:04x}", ss.session_id),
+                    );
+                    None
+                }
+            };
+            if let Some(synth_sack) = synth_opt {
+                self.backend.notify_peer_frame_decoded();
+                self.trace(&format!(
+                    "[RX] SHORT_SACK{} sid=0x{:04x} ack={} ok={} rv={} rec={} | SNR={:+.1}dB",
+                    if ss.robust_bpsk { "(BPSK)" } else { "(QPSK)" },
+                    ss.session_id,
+                    ss.ack_seq,
+                    ss.ok,
+                    ss.next_rv,
+                    ss.rec_gear.as_str(),
+                    rx.est_snr_db
+                ));
+                if let Some(logger) = &self.logger {
+                    let mut m = JsonMap::new();
+                    m.insert("detected".to_owned(), json!(true));
+                    m.insert("hdr_ok".to_owned(), json!(true));
+                    m.insert("pay_ok".to_owned(), json!(true));
+                    m.insert("ftype".to_owned(), json!("SHORT_SACK"));
+                    m.insert("src".to_owned(), json!(synth_sack.src.format_call()));
+                    m.insert("gear".to_owned(), json!(hdr.gear_id.as_str()));
+                    m.insert("seq".to_owned(), json!(ss.ack_seq));
+                    m.insert("snr_db".to_owned(), json!(round2(rx.est_snr_db)));
+                    m.insert("evm_db".to_owned(), json!(round2(rx.evm_db)));
+                    m.insert("delay_spread_ms".to_owned(), json!(round3(rx.delay_spread_ms)));
+                    m.insert("coherence".to_owned(), json!(round3(rx.doppler_coherence)));
+                    insert_rx_channel_fields(&mut m, &rx);
+                    m.insert("cfo_hz".to_owned(), json!(round2(rx.total_cfo_hz)));
+                    m.insert("carrier_hz".to_owned(), json!(round1(pkt.carrier_hz)));
+                    if let Some(d) = self.backend.cached_dial_freq_hz().filter(|&f| f > 0.0) {
+                        m.insert("dial_freq_hz".to_owned(), json!(d.round() as i64));
+                    }
+                    logger.log_event("rx", m);
+                }
+                let telem_cb = self.callbacks.lock().unwrap().on_burst_telemetry.clone();
+                if let Some(f) = telem_cb {
+                    let spot = json!({
+                        "src": synth_sack.src.format_call(),
+                        "dst": synth_sack.dst.format_call(),
+                        "ftype": "SHORT_SACK",
+                        "gear": hdr.gear_id.as_str(),
+                        "mode": "OHF500",
+                        "carrier_hz": round1(pkt.carrier_hz),
+                        "cfo_hz": round2(rx.total_cfo_hz),
+                        "snr_db": round2(rx.est_snr_db),
+                        "evm_db": round2(rx.evm_db),
+                        "delay_spread_ms": round3(rx.delay_spread_ms),
+                        "coherence": round3(rx.doppler_coherence),
+                    });
+                    f(rx.clone(), spot);
+                }
+                self.handle_sack(&synth_sack);
+                self.emit_status();
+            }
+            return;
         }
 
         // Case 0: L1 Header-Only Micro-Beacon
@@ -10528,7 +10874,7 @@ impl EngineCore {
                         if allow_busy_tx {
                             st.last_interrogation_mono = Some(now_b);
                             let (busy_gear, _) =
-                                st.reply_and_rec_gear_locked(rx, force_n_busy, st.control_gear);
+                                st.reply_and_rec_gear_ext_locked(rx, force_n_busy, st.control_gear, false);
                             let seq = st.alloc_seq();
                             let mut busy_frame =
                                 L2Frame::new(FrameType::ConnBusy, frame.dst.clone(), frame.src.clone());
@@ -10613,8 +10959,7 @@ impl EngineCore {
                     if force_session_narrow && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                            .with_mode(st.acm_mode);
+                        st.acm = st.new_narrow_acm_locked(false);
                         st.control_gear = GearId::N1;
                     }
                     if !is_dup_connect {
@@ -10653,16 +10998,33 @@ impl EngineCore {
                         .any(|s| s == "zstd");
                     st.peer_capabilities = peer_caps_with_flags(frame);
                     st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
+                    let nv2 = frame.flags & FLAG_NARROW_V2 != 0;
+                    st.peer_narrow_v2 = nv2;
+                    if st.narrow_only {
+                        st.acm.set_extended_narrow(nv2);
+                    }
 
                     let (narrow_c, ctrl_c) = (st.narrow_only, st.control_gear);
-                    let (reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
+                    let (mut reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
                         now_i.as_secs_f64(),
                         rx,
                         narrow_c,
                         ctrl_c,
                         false, // CONNECT is a short burst: never upshift above Classic on handshake alone
                     );
-                    let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
+                    if is_dup_connect {
+                        reply_gear = st.step_down_dup_conn_ack_gear_locked(reply_gear);
+                        let sid_dup = st.session_id;
+                        st.pending_control_tx.retain(|c| {
+                            !(c.frame.ftype == FrameType::ConnAck && c.frame.session_id == sid_dup)
+                        });
+                    }
+                    st.last_conn_ack_gear = Some(reply_gear);
+                    let peer_rec = st.rec_gear_for_peer_locked(
+                        rec_gear,
+                        st.narrow_only,
+                        st.narrow_only && st.peer_narrow_v2,
+                    );
                     let prev_gear = st.acm.current_gear().gear_id;
                     let next_gear = st
                         .acm
@@ -10714,7 +11076,7 @@ impl EngineCore {
                         cbor_kv("comp", CborValue::Array(comp_vals)),
                         cbor_kv("caps", CborValue::Array(cap_vals)),
                     ];
-                    reply.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP;
+                    reply.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2;
                     let sess_c = st.session_carrier_hz;
                     st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
                     emit_s = true;
@@ -10838,8 +11200,7 @@ impl EngineCore {
                 if frame.is_narrow() && !st.narrow_only {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
-                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                        .with_mode(st.acm_mode);
+                    st.acm = st.new_narrow_acm_locked(false);
                     st.control_gear = GearId::N1;
                 }
                 st.peer_supports_zstd = meta_string_list(frame, "comp")
@@ -10847,6 +11208,11 @@ impl EngineCore {
                     .any(|s| s == "zstd");
                 st.peer_capabilities = peer_caps_with_flags(frame);
                 st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
+                let nv2 = frame.flags & FLAG_NARROW_V2 != 0;
+                st.peer_narrow_v2 = nv2;
+                if st.narrow_only {
+                    st.acm.set_extended_narrow(nv2);
+                }
                 let snr = frame.meta_get("snr").and_then(cbor_as_f64);
                 let evm = frame.meta_get("evm").and_then(cbor_as_f64);
                 let rec = frame
@@ -11471,6 +11837,11 @@ impl EngineCore {
                         if let Some((mut retry_frame, c_hz, s_bound)) = retry_info {
                             let fallback_gear = if rec_gear == Some(GearId::G0) {
                                 GearId::G0
+                            } else if rec_gear == Some(GearId::N0)
+                                && st.peer_narrow_v2
+                                && st.narrow_only
+                            {
+                                GearId::N0
                             } else {
                                 st.control_gear
                             };
@@ -11537,9 +11908,10 @@ impl EngineCore {
                     if frame.is_narrow() && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                            .with_mode(st.acm_mode);
+                        st.acm = st.new_narrow_acm_locked(false);
                         st.control_gear = GearId::N1;
+                    } else if st.narrow_only && !st.peer_narrow_v2 {
+                        st.acm.set_extended_narrow(false);
                     }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA (sid=0x{:04x}); CONN_ACK was missed",
@@ -11653,9 +12025,10 @@ impl EngineCore {
                     if frame.is_narrow() && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35)
-                            .with_mode(st.acm_mode);
+                        st.acm = st.new_narrow_acm_locked(false);
                         st.control_gear = GearId::N1;
+                    } else if st.narrow_only && !st.peer_narrow_v2 {
+                        st.acm.set_extended_narrow(false);
                     }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA_BURST (sid=0x{:04x}); CONN_ACK was missed",
@@ -12049,6 +12422,9 @@ fn peer_caps_with_flags(frame: &L2Frame) -> Vec<String> {
     if frame.flags & FLAG_STREAM_ABORT_CAP != 0 && !caps.iter().any(|c| c == CAP_STREAM_ABORT) {
         caps.push(CAP_STREAM_ABORT.to_owned());
     }
+    if frame.flags & FLAG_NARROW_V2 != 0 && !caps.iter().any(|c| c == CAP_NARROW_V2) {
+        caps.push(CAP_NARROW_V2.to_owned());
+    }
     caps
 }
 
@@ -12133,6 +12509,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let mut m = JsonMap::new();
         insert_rx_channel_fields(&mut m, &rx);
@@ -12658,6 +13035,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let pkt = RxBurstPacket::from_baseband(Vec::new(), 1500.0, ohf_phy::DecodeMode::Auto);
 
@@ -12904,6 +13282,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let pkt_dummy = RxBurstPacket::from_baseband(Vec::new(), 1500.0, ohf_phy::DecodeMode::Auto);
         for i in 0..(MAX_HEARD_STATIONS + 25) {
@@ -13206,6 +13585,7 @@ mod tests {
                 tracking: None,
                 raw_decoded_bytes: Vec::new(),
                 eq_symbols: Vec::new(),
+                short_sack: None,
             }
         };
         {
@@ -13429,6 +13809,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let pop_sack_for = |dst: &CallsignAddress, sid: u16, snr: f64, evm: f64, ok: bool, force_robust: bool| -> GearId {
             let rx = make_rx(snr, evm);
@@ -13479,12 +13860,16 @@ mod tests {
             st.link_state = LinkState::Connected;
             st.peer_addr = Some(peer.clone());
             st.session_id = 0x414;
-            // Verify wide fallback ladder keeps nimble G0=48x1, N1=96x1 while narrow uses 96x1, 128x3.
+            // Verify wide fallback ladder keeps nimble G0=48x1, N1=96x1 while legacy narrow uses 96x1, 128x3
+            // and Phase B narrow uses codeword-aligned 112x1, 136x3.
             assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, false).max_chunk_bytes, 48);
             assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_chunk_bytes, 96);
             assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_subframes, 1);
-            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, true).max_chunk_bytes, 96);
-            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_chunk_bytes, 128);
+            assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[0].max_chunk_bytes, 96);
+            assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[1].max_chunk_bytes, 128);
+            assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[1].max_subframes, 3);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, true).max_chunk_bytes, 112);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_chunk_bytes, 136);
             assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, true).max_subframes, 3);
 
             st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G4, true, false, 0.35);
@@ -14021,6 +14406,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let pkt = RxBurstPacket::from_baseband(vec![], 1500.0, ohf_phy::DecodeMode::Narrow);
         {
@@ -14904,6 +15290,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
 
         // Active QSO with W7AW on +24 dB clean path.
@@ -15014,6 +15401,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
 
         // 1. Wide session hearing a narrow N1 burst at ~8 dB narrow SNR must preserve Classic's
@@ -15243,6 +15631,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
         let pkt = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
         let rms = CallsignAddress::parse("HB9AK-1").unwrap();
@@ -15394,5 +15783,592 @@ mod tests {
                 "data:5:PQ 12345678\r".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn narrow_v2_capability_negotiation_and_short_sack_stepdown() {
+        let (eng, _rig) = make_engine("NT7S", true);
+        let peer = CallsignAddress::parse("K5PO").unwrap();
+        let me = CallsignAddress::parse("NT7S").unwrap();
+
+        let make_rx = |snr: f64, evm: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                callsign: "K5PO".to_owned(),
+                gear_id: GearId::N1,
+                narrow_mode: true,
+                n_payload_blocks: 6,
+                seq_num: 10,
+                version: 2,
+                rv: 0,
+                payload_len: 100,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.2,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        let pkt = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Narrow);
+
+        // 1. Outbound CONNECT advertises FLAG_NARROW_V2.
+        eng.connect("K5PO", None, None).unwrap();
+        let conn_flags = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .expect("CONNECT in flight")
+            .frame
+            .flags;
+        assert_ne!(conn_flags & FLAG_NARROW_V2, 0, "CONNECT must advertise FLAG_NARROW_V2");
+
+        // 2. Legacy CONN_ACK (WITHOUT FLAG_NARROW_V2): must keep legacy 4-rung ladder & full L2 SACKs.
+        let mut legacy_ack = L2Frame::new(FrameType::ConnAck, peer.clone(), me.clone());
+        legacy_ack.session_id = eng.core.state.lock().unwrap().session_id;
+        legacy_ack.seq = 1;
+        legacy_ack.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        legacy_ack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Integer(22.into())),
+            cbor_kv("rec_gear", CborValue::Text("N3".to_owned())),
+        ];
+        eng.core.handle_conn_ack(&legacy_ack);
+        let sid = {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(!st.peer_narrow_v2, "legacy peer must not set peer_narrow_v2");
+            assert!(!st.acm.extended_narrow, "legacy peer must stay on 4-rung ladder");
+            assert_eq!(st.acm.current_gear().gear_id, GearId::N3);
+            let rx_hi = make_rx(22.0, -24.0);
+            let (_, rec) = st.reply_and_rec_gear_locked(&rx_hi, true, GearId::N1);
+            assert_eq!(rec, GearId::N3, "must never recommend Phase B gear to legacy peer");
+            st.pending_control_tx.clear();
+            st.session_id
+        };
+        let rx_hi = make_rx(22.0, -24.0);
+        eng.core.send_sack(
+            peer.clone(),
+            10,
+            true,
+            0,
+            &rx_hi,
+            Some(true),
+            USB_CARRIER_HZ as f64,
+            sid,
+            None,
+            5,
+            false,
+            false,
+        );
+        assert!(
+            eng.core
+                .state
+                .lock()
+                .unwrap()
+                .pending_control_tx
+                .last()
+                .unwrap()
+                .short_sack
+                .is_none(),
+            "must never send ShortSack to legacy peer"
+        );
+
+        // 3. Phase B CONNECT (WITH FLAG_NARROW_V2): enables extended 7-rung ladder & Short-SACK step-down.
+        eng.abort();
+        let mut v2_conn = L2Frame::new(FrameType::Connect, peer.clone(), me.clone());
+        v2_conn.session_id = 0x5544;
+        v2_conn.seq = 5;
+        v2_conn.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8()
+            | FLAG_NARROW_V2;
+        let rx_conn = make_rx(17.0, -20.0);
+        eng.core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(st.peer_narrow_v2);
+            assert!(st.acm.extended_narrow);
+            assert!(
+                st.peer_capabilities.iter().any(|c| c == CAP_NARROW_V2),
+                "peer_capabilities must include narrow_v2"
+            );
+            let conn_ack = st.pending_control_tx.pop().expect("CONN_ACK queued");
+            assert_ne!(
+                conn_ack.frame.flags & FLAG_NARROW_V2,
+                0,
+                "CONN_ACK must advertise FLAG_NARROW_V2"
+            );
+        }
+
+        // High-SNR clean ACK -> Fast QPSK Short-SACK (robust_bpsk = false).
+        let rx_hi = make_rx(14.0, -16.0);
+        eng.core.send_sack(
+            peer.clone(),
+            20,
+            true,
+            0,
+            &rx_hi,
+            Some(true),
+            USB_CARRIER_HZ as f64,
+            0x5544,
+            None,
+            5,
+            false,
+            false,
+        );
+        let ss_fast = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pending_control_tx
+            .pop()
+            .unwrap()
+            .short_sack
+            .expect("Phase B clean ACK must use ShortSack");
+        assert!(!ss_fast.robust_bpsk, "SNR >= 6.5 dB clean ACK uses Fast QPSK Short-SACK");
+        assert_eq!(ss_fast.rec_gear, GearId::N2H);
+
+        // First force_robust (lost SACK) -> steps down to Robust pi/2-BPSK Short-SACK.
+        eng.core.send_sack(
+            peer.clone(),
+            20,
+            true,
+            0,
+            &rx_hi,
+            Some(true),
+            USB_CARRIER_HZ as f64,
+            0x5544,
+            None,
+            5,
+            true,
+            false,
+        );
+        let ss_rob = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pending_control_tx
+            .pop()
+            .unwrap()
+            .short_sack
+            .expect("1st force_robust uses Robust BPSK Short-Sack");
+        assert!(ss_rob.robust_bpsk, "1st force_robust must step down to Robust BPSK");
+
+        // Second consecutive force_robust -> steps all the way down to Legacy G0 full SACK.
+        eng.core.send_sack(
+            peer.clone(),
+            20,
+            true,
+            0,
+            &rx_hi,
+            Some(true),
+            USB_CARRIER_HZ as f64,
+            0x5544,
+            None,
+            5,
+            true,
+            false,
+        );
+        let ss_legacy = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pending_control_tx
+            .pop()
+            .unwrap();
+        assert!(
+            ss_legacy.short_sack.is_none() && ss_legacy.gear_id == GearId::G0,
+            "2nd force_robust must fall back to Legacy G0 SACK"
+        );
+
+        // 4. Asymmetric POTA dup-CONNECT CONN_ACK step-down:
+        //    Phase B peer (FLAG_NARROW_V2): N1 -> N0 -> G0 -> G0.
+        eng.abort();
+        let mut p_conn = L2Frame::new(FrameType::Connect, peer.clone(), me.clone());
+        p_conn.session_id = 0x7711;
+        p_conn.seq = 1;
+        p_conn.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8()
+            | FLAG_NARROW_V2;
+        let rx_loud = make_rx(16.0, -19.0);
+        let mut gears_v2 = Vec::new();
+        for seq in 1u16..=4 {
+            p_conn.seq = seq;
+            eng.core
+                .handle_connect(&p_conn, rx_loud.header.as_ref().unwrap(), &rx_loud, &pkt);
+            gears_v2.push(
+                eng.core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_v2,
+            vec![GearId::N1, GearId::N0, GearId::G0, GearId::G0],
+            "Phase B dup CONNECT must step CONN_ACK down N1 -> N0 -> G0"
+        );
+
+        //    Legacy peer (no FLAG_NARROW_V2): N1 -> G0 -> G0 (never N0).
+        eng.abort();
+        p_conn.session_id = 0x7722;
+        p_conn.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        let mut gears_leg = Vec::new();
+        for seq in 1u16..=3 {
+            p_conn.seq = seq;
+            eng.core
+                .handle_connect(&p_conn, rx_loud.header.as_ref().unwrap(), &rx_loud, &pkt);
+            gears_leg.push(
+                eng.core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_leg,
+            vec![GearId::N1, GearId::G0, GearId::G0],
+            "Legacy peer dup CONNECT must step CONN_ACK directly N1 -> G0"
+        );
+
+        //    Wide session (100 W caller -> 5 W QRP): G1 -> N1 -> G0.
+        let (eng_w, _rig_w) = make_engine("NT7S", false);
+        let mut rx_w = make_rx(14.0, -16.0);
+        if let Some(h) = rx_w.header.as_mut() {
+            h.gear_id = GearId::G1;
+            h.narrow_mode = false;
+        }
+        let pkt_w = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+        let mut w_conn = L2Frame::new(FrameType::Connect, peer.clone(), me.clone());
+        w_conn.session_id = 0x7733;
+        let mut gears_w = Vec::new();
+        for seq in 1u16..=3 {
+            w_conn.seq = seq;
+            eng_w
+                .core
+                .handle_connect(&w_conn, rx_w.header.as_ref().unwrap(), &rx_w, &pkt_w);
+            gears_w.push(
+                eng_w
+                    .core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_w,
+            vec![GearId::G1, GearId::N1, GearId::G0],
+            "Wide dup CONNECT must step CONN_ACK down G1 -> N1 -> G0"
+        );
+
+        // 5. Review-hardening regressions:
+        // 5a. Short-SACK recovers to Fast QPSK after a routine HARQ NACK (`ok=false`) or `< 6.5 dB` dip
+        //     (must NOT latch permanently on Robust BPSK).
+        eng.abort();
+        v2_conn.session_id = 0x5588;
+        eng.core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        eng.core.state.lock().unwrap().pending_control_tx.clear();
+        let rx_hi = make_rx(14.0, -16.0);
+        // Routine HARQ NACK -> Robust BPSK (1.88 s)
+        eng.core.send_sack(peer.clone(), 30, false, 1, &rx_hi, Some(true), USB_CARRIER_HZ as f64, 0x5588, None, 5, false, false);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().short_sack.unwrap().robust_bpsk);
+        // Next clean high-SNR ACK -> MUST recover immediately to Fast QPSK (1.48 s)!
+        eng.core.send_sack(peer.clone(), 31, true, 0, &rx_hi, Some(true), USB_CARRIER_HZ as f64, 0x5588, None, 5, false, false);
+        assert!(
+            !eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().short_sack.unwrap().robust_bpsk,
+            "clean burst after HARQ NACK must recover to Fast QPSK Short-SACK"
+        );
+        // 5b. Connected peer sending connectionless DGRAM (`session_id == 0`) or third-party legacy
+        //     DGRAM must get a full L2 SACK (NOT ShortSack) and legacy `rec_gear` (<= N3).
+        eng.core.send_sack(peer.clone(), 32, true, 0, &make_rx(22.0, -24.0), Some(true), USB_CARRIER_HZ as f64, 0, None, 0, false, false);
+        let dgram_ctrl = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert!(dgram_ctrl.short_sack.is_none(), "session_id=0 DGRAM must not send ShortSack");
+        assert_eq!(dgram_ctrl.frame.meta_get("rec_gear").and_then(cbor_as_str), Some("N3"));
+        let third = CallsignAddress::parse("W1AW").unwrap();
+        eng.core.send_sack(third, 33, true, 0, &make_rx(22.0, -24.0), Some(true), USB_CARRIER_HZ as f64, 0, None, 0, false, false);
+        let third_ctrl = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert!(third_ctrl.short_sack.is_none());
+        assert_eq!(third_ctrl.frame.meta_get("rec_gear").and_then(cbor_as_str), Some("N3"));
+        // 5c. `sub_count > 8` or `ack_bitmap > 0xFF` falls back to full L2 SACK.
+        eng.core.send_sack(peer.clone(), 34, false, 0, &rx_hi, Some(true), USB_CARRIER_HZ as f64, 0x5588, Some(0x101), 9, false, false);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().short_sack.is_none());
+        // 5d. Mid-session QSY (`apply_qsy_narrow_locked`) preserves `extended_narrow` when `peer_narrow_v2`.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.narrow_locked = false;
+            st.apply_qsy_narrow_locked(false);
+            assert!(!st.narrow_only);
+            st.apply_qsy_narrow_locked(true);
+            assert!(st.narrow_only && st.acm.extended_narrow, "QSY back to narrow must restore extended_narrow");
+        }
+        // 5e. Dup-CONNECT prunes a still-queued superseded `ConnAck` instead of queuing two back-to-back.
+        eng.abort();
+        v2_conn.session_id = 0x5599;
+        v2_conn.seq = 1;
+        eng.core.handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        v2_conn.seq = 2;
+        eng.core.handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        {
+            let st = eng.core.state.lock().unwrap();
+            let cacks: Vec<GearId> = st
+                .pending_control_tx
+                .iter()
+                .filter(|c| c.frame.ftype == FrameType::ConnAck)
+                .map(|c| c.gear_id)
+                .collect();
+            assert_eq!(cacks, vec![GearId::N0], "dup CONNECT must replace queued N1 ConnAck with N0");
+        }
+        // 5f. Explicit Phase B `initial_gear` on outbound `connect` stays on legacy ladder until CONN_ACK.
+        eng.abort();
+        eng.connect("K5PO", Some(GearId::N2H), None).unwrap();
+        assert!(!eng.core.state.lock().unwrap().acm.extended_narrow, "outbound connect must wait for FLAG_NARROW_V2");
+        // 5g. `qsy_proposal_timing` treats all Phase B narrow gears as narrow (9.0, 30.0).
+        for g in [GearId::N0, GearId::N1H, GearId::N2H, GearId::N4, GearId::N5] {
+            assert_eq!(crate::qsy::qsy_proposal_timing(g), (9.0, 30.0));
+        }
+
+        // 6. Grok review regressions:
+        // 6a. Compact 8-byte binary SACK round-trips ALL 16 gears (including N0, N1H, N2H, N4, N5)
+        //     in exact 32 bytes without rewriting N0->G0 or N1H/N2H->N2.
+        for &g in &GearId::ALL {
+            let mut f = L2Frame::new(FrameType::Sack, me.clone(), peer.clone());
+            f.seq = 40;
+            f.session_id = 0x5588;
+            f.flags = FrameFlags {
+                narrow: g.is_narrow(),
+                ..Default::default()
+            }
+            .to_u8();
+            f.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer(40.into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+                cbor_kv("sub_count", CborValue::Integer(3.into())),
+                cbor_kv("ack_bitmap", CborValue::Integer(0b111.into())),
+                cbor_kv("rec_gear", CborValue::Text(g.as_str().to_owned())),
+                cbor_kv("snr", CborValue::Float(10.5)),
+                cbor_kv("evm", CborValue::Float(-14.0)),
+            ];
+            let wire = pack_l2_frame(&f).expect("pack compact SACK");
+            assert_eq!(wire.len(), crate::frames::L2_HDR_BYTES + 8, "compact SACK must stay 32 B for {g:?}");
+            let dec = unpack_l2_frame(&wire).expect("unpack compact SACK");
+            assert_eq!(
+                dec.meta_get("rec_gear").and_then(cbor_as_str),
+                Some(g.as_str()),
+                "compact SACK rec_gear round-trip failed for {g:?}"
+            );
+        }
+
+        // 6b. Short-SACK fallback to legacy G0 SACK preserves N0 / N1H / N2H across wire pack/unpack.
+        eng.abort();
+        v2_conn.session_id = 0x55AA;
+        v2_conn.seq = 1;
+        eng.core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        eng.core.state.lock().unwrap().pending_control_tx.clear();
+        let rx_3db = make_rx(3.0, -5.0); // recommends N0 on Phase B ladder
+        // 1st force_robust -> Robust BPSK Short-SACK; 2nd force_robust -> G0 full L2 SACK fallback.
+        eng.core.send_sack(peer.clone(), 50, true, 0, &rx_3db, Some(true), USB_CARRIER_HZ as f64, 0x55AA, None, 2, true, false);
+        let _ = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        eng.core.send_sack(peer.clone(), 50, true, 0, &rx_3db, Some(true), USB_CARRIER_HZ as f64, 0x55AA, None, 2, true, false);
+        let fb_ctrl = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert!(fb_ctrl.short_sack.is_none() && fb_ctrl.gear_id == GearId::G0);
+        let fb_wire = pack_l2_frame(&fb_ctrl.frame).expect("pack fallback G0 SACK");
+        let fb_dec = unpack_l2_frame(&fb_wire).expect("unpack fallback G0 SACK");
+        assert_eq!(
+            fb_dec.meta_get("rec_gear").and_then(cbor_as_str),
+            Some("N0"),
+            "G0 fallback SACK must preserve N0 (not rewrite to G0)"
+        );
+
+        // 6c. Short-SACK RX MUST be bound to `session_carrier_hz` (±150 Hz); a bound one also
+        //     proves the peer is v2 (missed CONN_ACK + #110 implicit promotion).
+        eng.abort();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.narrow_only = true;
+            st.peer_narrow_v2 = false; // CONN_ACK missed: v2 not yet learned
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x6677;
+            st.session_carrier_hz = 600.0;
+            let s = st.open_stream_locked(2, "file", false, false, 0);
+            s.tx_acked_offset = 0;
+            let mut df = L2Frame::new(FrameType::Data, me.clone(), peer.clone());
+            df.seq = 77;
+            df.stream_id = 2;
+            df.session_id = 0x6677;
+            df.stream_offset = 0;
+            df.payload = vec![0x42; 200];
+            st.set_in_flight_locked(df, GearId::N1, 200, vec![0x42; 200], false, None);
+        }
+        let ss_spoof = ohf_phy::framing::ShortSack {
+            session_id: 0x6677,
+            ack_seq: 77,
+            ok: true,
+            next_rv: 0,
+            sub_count: 1,
+            ack_bitmap: 0x01,
+            rec_gear: GearId::N5,
+            snr_db: Some(20.0),
+            evm_db: Some(-22.0),
+            robust_bpsk: false,
+        };
+        let phy = ohf_phy::modem::HarqPhyModem::new(16);
+        let ss_bb = phy
+            .encode_narrow_short_sack(&ss_spoof, 600.0, -3.0)
+            .baseband_iq;
+        let ss_pkt_600 =
+            RxBurstPacket::from_baseband(ss_bb.clone(), 600.0, ohf_phy::DecodeMode::Narrow);
+        // Deliver Short-SACK on WRONG slot (2250 Hz vs 600 Hz) -> MUST NOT ACK!
+        let ss_pkt_wrong_slot =
+            RxBurstPacket::from_baseband(ss_bb, 2250.0, ohf_phy::DecodeMode::Narrow);
+        eng.core.handle_rx_packet(ss_pkt_wrong_slot);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_some(), "Short-SACK on wrong carrier slot must not clear in_flight");
+            assert_eq!(st.streams.get(&2).unwrap().tx_acked_offset, 0);
+        }
+        // Deliver same Short-SACK on matching slot (600 Hz) with peer_narrow_v2 still false (missed
+        // CONN_ACK) -> MUST ACK, advance tx_acked_offset to 200 and learn peer_narrow_v2!
+        eng.core.handle_rx_packet(ss_pkt_600);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "bound Short-SACK on session slot must clear in_flight");
+            assert_eq!(st.streams.get(&2).unwrap().tx_acked_offset, 200);
+            assert!(st.peer_narrow_v2, "bound Short-SACK must mark the peer as narrow_v2");
+        }
+
+        // 6d. Heard-list narrow recommendation uses Phase B extended ladder (recommends N5 at 22 dB).
+        let rx_heard_hi = make_rx(22.0, -24.0);
+        eng.core.record_heard_and_spot(
+            "W1AW",
+            &rx_heard_hi,
+            &pkt,
+            "DGRAM",
+            "CQ",
+            "",
+            None,
+            0,
+            Some(0),
+            false,
+        );
+        assert_eq!(
+            eng.core.state.lock().unwrap().heard.get("W1AW").unwrap().rec_narrow_gear,
+            GearId::N5,
+            "heard-list narrow recommendation at 22 dB must use Phase B ladder (N5)"
+        );
+
+        // 6e. Compact SACK clears pre-set FLAG_NARROW when rec_gear is G1..G7.
+        let mut f_g2 = L2Frame::new(FrameType::Sack, me, peer);
+        f_g2.seq = 41;
+        f_g2.session_id = 0x5588;
+        f_g2.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        f_g2.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(41.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("rec_gear", CborValue::Text("G2".to_owned())),
+        ];
+        let dec_g2 = unpack_l2_frame(&pack_l2_frame(&f_g2).unwrap()).unwrap();
+        assert_eq!(dec_g2.meta_get("rec_gear").and_then(cbor_as_str), Some("G2"));
+
+        // 6f. Wide-started engine with `--max-gear N4` preserves ceiling N4 when entering narrow
+        //     via inbound narrow Phase B CONNECT or `set_narrow_only(true)`.
+        let mut cfg_w_n4 = EngineConfig::new("NT7S");
+        cfg_w_n4.narrow_only = false;
+        cfg_w_n4.max_gear = GearId::N4;
+        let eng_w_n4 = OpenHFLinkEngine::new(cfg_w_n4, _rig_w.clone(), None, None).unwrap();
+        eng_w_n4
+            .core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        {
+            let mut st = eng_w_n4.core.state.lock().unwrap();
+            assert!(st.narrow_only && st.acm.extended_narrow);
+            assert_eq!(
+                st.acm.ladder()[st.acm.max_idx].gear_id,
+                GearId::N4,
+                "inbound narrow Phase B CONNECT from wide must preserve --max-gear N4"
+            );
+            assert_eq!(
+                st.acm.update_from_feedback(Some(22.5), Some(-24.0), Some(GearId::N5), true, 0),
+                GearId::N4
+            );
+        }
+        eng_w_n4.abort();
+        eng_w_n4.set_narrow_only(true);
+        eng_w_n4
+            .core
+            .handle_connect(&v2_conn, rx_conn.header.as_ref().unwrap(), &rx_conn, &pkt);
+        {
+            let mut st = eng_w_n4.core.state.lock().unwrap();
+            assert_eq!(
+                st.acm.ladder()[st.acm.max_idx].gear_id,
+                GearId::N4,
+                "set_narrow_only(true) from wide must preserve --max-gear N4"
+            );
+            assert_eq!(
+                st.acm.update_from_feedback(Some(22.5), Some(-24.0), Some(GearId::N5), true, 0),
+                GearId::N4
+            );
+        }
     }
 }

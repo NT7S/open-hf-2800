@@ -19,8 +19,9 @@ pub mod telemetry;
 pub mod tx_quality;
 
 pub use acm::{
-    gear_profile, recommend_narrow_gear_for_channel, recommend_narrow_gear_for_snr, AcmController,
-    GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER,
+    gear_profile, gear_profile_for_mode, recommend_narrow_gear_for_channel,
+    recommend_narrow_gear_for_channel_ext, recommend_narrow_gear_for_snr, AcmController,
+    GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY,
 };
 pub use backend::{
     burst_overlaps_session, BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend,
@@ -44,7 +45,7 @@ pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,
     BeaconRxInfo, BusySensitivitySettings, DgramAckInfo, DgramRxMeta, EngineCallbacks,
     EngineConfig, EngineError, HeardStation, LinkState, OpenHFLinkEngine, QsyProposeError,
-    StreamState, TalkgroupRxEvent, CAP_STREAM_ABORT,
+    StreamState, TalkgroupRxEvent, CAP_NARROW_V2, CAP_STREAM_ABORT, FLAG_NARROW_V2,
 };
 pub use mac::{
     estimate_burst_airtime_sec, nav_reservation_for_overheard, normalize_talkgroup,

@@ -68,7 +68,11 @@ Bits   | Mask | Name / Context-Specific Meaning
   3    | 0x08 | FLAG_EOT_ID (station identification / end-of-transmission marker)
   4    | 0x10 | FLAG_URGENT (DATA preemptive chat priority)
        |      | FLAG_STREAM_ABORT_CAP (CONNECT / CONN_ACK file-transfer abort cap)
- 6..5  | 0x60 | FLAG_RV (2-bit redundancy version hint, shifted by 5)
+  5    | 0x20 | FLAG_NARROW_V2 (CONNECT / CONN_ACK: advertises OHF500 Phase B N0..N5 gears +
+       |      |                 Compact Narrow Short-SACK; SACK with FLAG_NARROW: selects Phase B
+       |      |                 rec_gear table in Section 4.1)
+ 6..5  | 0x60 | FLAG_RV (2-bit redundancy version hint on DATA frames; HARQ RV is authoritative
+       |      |          in the L1 BurstHeader so bit 5 on CONNECT/CONN_ACK/SACK does not affect RV)
   7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY narrow-only session mode;
        |      |              SACK narrow rec_gear qualifier)
        |      | FLAG_TX_EPOCH (DATA / SubFrame 1-bit transfer epoch toggle)
@@ -86,8 +90,8 @@ Every CBOR body in this document (control frames, and the `QSO`, `BULLETIN`, `RE
 
 | Code | Name | Body Encoding |
 | :---: | :--- | :--- |
-| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, and `FLAG_STREAM_ABORT_CAP` in `flags`. |
-| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, and `FLAG_STREAM_ABORT_CAP`. |
+| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, and `FLAG_NARROW_V2` in `flags`. |
+| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, and `FLAG_NARROW_V2`. |
 | `0x03` | `DATA` | `stream_offset` (`u32` big-endian, 4 bytes) followed by stream payload bytes (decompressed according to `flags & 0x03`). |
 | `0x04` | `SACK` | Exact **8-byte compact binary body** (32 bytes total including 24-byte header — fits in 1 `G2`/`N1` codeword). See Section 4.1. |
 | `0x05` | `STREAM_RESUME` | CBOR map: `rx_offset` (int). For mid-session stream abort (only when peer advertised `FLAG_STREAM_ABORT_CAP`), also carries `abort: true`, `side: "tx"\|"rx"`, `epoch: 0\|1`. |
@@ -106,9 +110,10 @@ Byte  2..3 : ack_bitmap (u16 big-endian; bit i = subframe i received OK)
 Byte  4    : packed_bits
                bit  0   : ok (1 = all subframes / frame acknowledged)
                bits 2..1: next_rv (0..=3, requested IR-HARQ RV on NACK)
-               bits 5..3: rec_gear_num (0..=7; combined with header FLAG_NARROW:
-                            FLAG_NARROW=0 -> G0..G7;
-                            FLAG_NARROW=1 -> 0 -> G0, 1..=3 -> N1..N3, 4..=7 invalid)
+               bits 5..3: rec_gear_num (0..=7; combined with header FLAG_NARROW and FLAG_NARROW_V2:
+                            FLAG_NARROW=0                       -> G0..G7;
+                            FLAG_NARROW=1, FLAG_NARROW_V2=0     -> 0 -> G0, 1..=3 -> N1..N3, 4..=7 invalid;
+                            FLAG_NARROW=1, FLAG_NARROW_V2=1     -> 0 -> N0, 1 -> N1H, 2 -> N2H, 3 -> N4, 4 -> N5)
                bit  6   : has_snr
                bit  7   : has_evm
 Byte  5    : sub_count  (u8, 0..=16)
@@ -131,6 +136,30 @@ For each subframe i = 0 .. sub_count - 1:
   [payload_len bytes: subframe payload]
   [4B sf_crc32: big-endian IEEE CRC-32 over (sf_stream_id || sf_flags || sf_stream_offset || payload)]
 ```
+
+### 4.3 Compact Narrow Short-SACK (OHF500 Phase B, `OHF-001` Section 7.5)
+When a connected 500 Hz narrow session has negotiated `FLAG_NARROW_V2` on both `CONNECT` and `CONN_ACK` (and `session_id != 0`, `sub_count <= 8`, `ack_bitmap <= 0xFF`), the receiver MAY replace a 32-byte L2 `SACK` with a 12-byte headerless Short-SACK transmitted directly at L1:
+```text
+Byte  0    : 0xA0 | ok << 3 | robust_bpsk << 2 | (next_rv & 0x03)
+               bits 7..4: magic nibble 0xA
+               bit  3   : ok (1 = all subframes acknowledged)
+               bit  2   : robust_bpsk (1 = sent as Robust π/2-BPSK, OHF-001 Section 7.5)
+               bits 1..0: next_rv (0..=3)
+Bytes 1..2 : session_id (u16 big-endian, non-zero)
+Bytes 3..4 : ack_seq    (u16 big-endian)
+Byte  5    : (sub_count & 0x0F) << 4 | (rec_gear_idx & 0x0F)
+               bits 7..4: sub_count (0..=8)
+               bits 3..0: rec_gear_idx (4-bit L1 GearId 0..=15)
+Byte  6    : ack_bitmap (u8; bit i = subframe i received OK, 0..=7)
+Byte  7    : snr_u8 (u8 = round_half_away((snr_db + 30) * 2), clamped 0..=254; SNR = snr_u8 / 2 - 30,
+             0.5 dB steps; 0xFF = no SNR report)
+Byte  8    : evm_u8 (u8 = round_half_away(-evm_db * 4), clamped 0..=254, only for evm_db <= 0;
+             EVM = -evm_u8 / 4, 0.25 dB steps; 0xFF = no EVM report)
+Bytes 9..11: CRC-24Q over bytes 0..=8 (3 bytes big-endian)
+```
+**Normative Binding & Step-Down Rules:**
+- Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `narrow_only` is active, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Because every `FLAG_NARROW_V2` station advertises the flag and only such a peer can emit a Short-SACK, a bound Short-SACK is accepted even if `CONN_ACK` was missed (implicit promotion); its arrival marks the peer as `peer_narrow_v2`. Any other decoded Short-SACK MUST be ignored for session ACK state (and, on shared-channel MAC implementations, sets a `2.5 s` third-party NAV).
+- Senders MUST step down lost Short-SACKs on repeated duplicate frames: `Fast QPSK (8 blocks) → Robust π/2-BPSK (12 blocks) → Legacy G0 full L2 SACK`, while keeping `DGRAM` (`session_id = 0`) and `sub_count > 8` ACKs on standard L2 `SACK`.
 
 ## 5. Open Lossless Compression (47 CFR § 97.309(a)(4))
 

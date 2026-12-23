@@ -38,7 +38,9 @@ from open_hf_bench.framing import (  # noqa: E402
     BeaconCaps,
     BeaconInfo,
     BurstHeader,
+    ShortSack,
     pack_header,
+    pack_short_sack,
 )
 from open_hf_bench.impairments import apply_cfo_and_sro  # noqa: E402
 from open_hf_l2.callsign import CallsignAddress, pack_callsign_8b  # noqa: E402
@@ -254,12 +256,15 @@ def export_all() -> dict:
             "points": [[float(p.real), float(p.imag)] for p in c.points],
         }
 
-    # 5. All 11 gears (G0..G7, N1..N3) end-to-end L1 bursts (rv=0 + rv=1)
+    # 5. All 16 gears (G0..G7, N0..N5) end-to-end L1 bursts (rv=0 + rv=1)
     phy = HARQPhyModem()
     sample_msg = b"CQ CQ DE NT7S OPEN-HF-2800 L1 V2 GOLDEN VECTOR 73"
     out["bursts"] = {}
-    usb_check_keys = {"G0_rv0", "G4_rv0", "N2_rv0"}
-    for gid in ("G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"):
+    usb_check_keys = {"G0_rv0", "G4_rv0", "N2_rv0", "N2H_rv0", "N5_rv0"}
+    for gid in (
+        "G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7",
+        "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5",
+    ):
         for rv in (0, 1):
             tx = phy.encode_harq_burst(sample_msg, gear_id=gid, callsign="NT7S-7", seq_num=1234, rv=rv)
             key = f"{gid}_rv{rv}"
@@ -273,6 +278,49 @@ def export_all() -> dict:
                 entry["n_usb_samples"] = int(len(tx.usb_audio))
                 entry["usb_sha256"] = _sha256_real(tx.usb_audio)
             out["bursts"][key] = entry
+
+    # 5a. OHF500 Phase B Compact Narrow Short-SACKs (Fast QPSK 1.48 s + Robust pi/2-BPSK 1.88 s)
+    out["short_sacks"] = {}
+    for sname, ss in (
+        (
+            "fast_qpsk",
+            ShortSack(
+                session_id=0x5150,
+                ack_seq=73,
+                ok=True,
+                next_rv=0,
+                sub_count=5,
+                ack_bitmap=0,
+                rec_gear="N2H",
+                snr_db=13.5,
+                evm_db=-16.5,
+                robust_bpsk=False,
+            ),
+        ),
+        (
+            "robust_bpsk",
+            ShortSack(
+                session_id=0xBEEF,
+                ack_seq=421,
+                ok=False,
+                next_rv=1,
+                sub_count=6,
+                ack_bitmap=0x2D,
+                rec_gear="N0",
+                snr_db=2.5,
+                evm_db=-4.0,
+                robust_bpsk=True,
+            ),
+        ),
+    ):
+        stx = phy.encode_narrow_short_sack(ss)
+        out["short_sacks"][sname] = {
+            "packed_hex": pack_short_sack(ss).hex(),
+            "n_bb_samples": int(len(stx.baseband_iq)),
+            "bb_sha256": _sha256_complex(stx.baseband_iq),
+            "n_usb_samples": int(len(stx.usb_audio)),
+            "usb_sha256": _sha256_real(stx.usb_audio),
+        }
 
     # 5b. Full Header-Only Micro-Beacons (narrow & wide)
     out["beacons"] = {}

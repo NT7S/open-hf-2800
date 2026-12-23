@@ -271,7 +271,8 @@ mod tests {
         assert_eq!(v["l1_header_bytes"], 18);
         assert_eq!(v["l2_magic_ver"], 0x32);
         assert_eq!(v["l2_header_bytes"], 24);
-        assert_eq!(v["bursts"].as_object().unwrap().len(), 22);
+        assert_eq!(v["bursts"].as_object().unwrap().len(), 32);
+        assert_eq!(v["short_sacks"].as_object().unwrap().len(), 2);
         assert_eq!(v["l2_frames"].as_object().unwrap().len(), 9);
     }
 

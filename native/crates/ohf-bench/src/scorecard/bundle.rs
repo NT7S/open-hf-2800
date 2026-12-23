@@ -125,20 +125,7 @@ fn parse_ts_unix_sec(ts_str: &str) -> Option<(f64, f64, (i32, u32))> {
 }
 
 fn parse_gear_str(s: &str) -> Option<GearId> {
-    match s.trim().to_ascii_uppercase().as_str() {
-        "G0" => Some(GearId::G0),
-        "G1" => Some(GearId::G1),
-        "G2" => Some(GearId::G2),
-        "G3" => Some(GearId::G3),
-        "G4" => Some(GearId::G4),
-        "G5" => Some(GearId::G5),
-        "G6" => Some(GearId::G6),
-        "G7" => Some(GearId::G7),
-        "N1" => Some(GearId::N1),
-        "N2" => Some(GearId::N2),
-        "N3" => Some(GearId::N3),
-        _ => None,
-    }
+    GearId::from_str_id(s)
 }
 
 /// Largest decompressed session log read from an `ohf-report-*.zip` bundle.
@@ -521,7 +508,7 @@ pub fn grade_on_air_qso(
     let sacks_decoded = rx_log
         .rx_events
         .iter()
-        .any(|r| r.pay_ok && r.ftype == "SACK");
+        .any(|r| r.pay_ok && matches!(r.ftype.as_str(), "SACK" | "SHORT_SACK"));
     if !data_decoded && sacks_decoded {
         return Err(format!(
             "the receiving-side log ({rx_cs}) holds only SACK/control frames and no received data \

@@ -23,7 +23,7 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench", _MODEM_DIR):
 import open_hf_bench.modem as bench_modem  # noqa: E402
 import open_hf_l2.phy_bridge as phy_bridge  # noqa: E402
 from open_hf_bench.framing import pack_header as _real_pack_header  # noqa: E402
-from open_hf_bench.modem import BenchModem, expected_payload_blocks  # noqa: E402
+from open_hf_bench.modem import BenchModem, expected_payload_blocks, payload_n_data_for_gear  # noqa: E402
 from open_hf_l2.phy_bridge import HARQPhyModem  # noqa: E402
 
 MSG = b"CQ CQ DE NT7S OPEN-HF-2800 L1 V2 GOLDEN VECTOR 73"
@@ -93,9 +93,10 @@ def test_honest_bursts_still_decode() -> None:
 
 def test_expected_payload_blocks_matches_encoder() -> None:
     phy = HARQPhyModem()
-    for gid in ("G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"):
+    for gid in ("G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3", "N0", "N1H", "N2H", "N4", "N5"):
         gear = phy.gears[gid]
-        n_data = phy.bench._mode_geom(gear.narrow_mode)[3]
+        base_n_data = phy.bench._mode_geom(gear.narrow_mode)[3]
+        n_data = payload_n_data_for_gear(gid, base_n_data)
         for plen in (0, 1, 49, 300):
             for rv in range(4):
                 try:

@@ -265,7 +265,7 @@ pub fn estimate_uw_cirs(
     let est_sig_raw = median_f64(&sig_pwrs).max(1e-18);
     let est_noise_var = median_f64(&resid_pwrs).max(est_sig_raw * 1e-6).max(1e-18);
     let mut gram_lmmse = gram0;
-    let est_snr_db = if n_data <= 32 {
+    let est_snr_db = if n_data <= 48 {
         // Narrow mode (16-symbol UW, n_taps=6, n_obs=11, dof=5): remove LS noise-projection
         // bias from both the reported SNR and an Empirical-Bayes per-tap PDP prior so empty
         // taps do not inject noise into TV-MMSE while real multipath taps stay untouched.
@@ -396,7 +396,7 @@ fn build_tv_mmse_blocks(
 
     for k in 0..n_blocks {
         let mut h_row = vec![Complex64::new(0.0, 0.0); n_y * n_taps];
-        if cir.coh > 0.985 && n_blocks >= 4 {
+        if cir.coh > 0.996 && n_blocks >= 4 {
             let lo = k.saturating_sub(2);
             let hi = (k + 4).min(n_blocks + 1);
             let inv_cnt = 1.0 / ((hi - lo) as f64);
@@ -525,7 +525,7 @@ pub fn equalize_blocks_to_llrs_with_cir(
 ) -> EqualizeLlrsResult {
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
-    let use_tv = (n_data <= 32) || (cir.coh <= 0.96 && cir.est_snr_db >= 6.0);
+    let use_tv = (n_data <= 48) || (cir.coh <= 0.96 && cir.est_snr_db >= 6.0);
 
     let mut eq_data = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
     let mut eq_var = vec![1.0f64; n_blocks * n_data];
@@ -658,7 +658,7 @@ pub fn equalize_and_decode_blocks_with_cir(
     let total_coded_bits = n_cw * ldpc.n_bits;
     let (perm, inv_perm) = closed_form_interleaver(total_coded_bits, interleaver_tag);
     let slot_bits = n_blocks * n_data * c.bits_per_symbol;
-    let use_tv = (n_data <= 32) || (cir.coh <= 0.96 && cir.est_snr_db >= 6.0);
+    let use_tv = (n_data <= 48) || (cir.coh <= 0.96 && cir.est_snr_db >= 6.0);
     let passes = turbo_passes.max(1);
     let ldpc_iters = ldpc_max_iter.max(25);
 
@@ -865,7 +865,7 @@ pub fn estimate_preamble_wide_cir(
     l_post_uw: usize,
 ) -> Option<UwCirEstimate> {
     let pre = crate::tables::lfsr_preamble_symbols(false);
-    if pre_rx_syms.len() < pre.len() || n_data <= 32 || n_blocks == 0 {
+    if pre_rx_syms.len() < pre.len() || n_data <= 48 || n_blocks == 0 {
         return None;
     }
     let n_block = n_data + n_uw;

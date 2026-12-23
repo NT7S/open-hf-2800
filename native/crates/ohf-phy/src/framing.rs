@@ -395,3 +395,102 @@ pub fn unpack_payload_with_crc32(raw: &[u8], payload_len: usize) -> (Vec<u8>, bo
     let calc_crc = crc32_ieee(data);
     (data.to_vec(), rx_crc == calc_crc)
 }
+
+/// Wire byte length of a Compact Narrow Short-SACK (9-byte body + 3-byte CRC-24Q = 96 bits).
+pub const SHORT_SACK_BYTES: usize = 12;
+/// Upper-nibble magic marker for Compact Narrow Short-SACK (`0xA_`).
+pub const SHORT_SACK_MAGIC_NIBBLE: u8 = 0xA0;
+/// Narrow block count for Fast QPSK Short-SACK (shortened `R1/2`, 384 bits = 8 blocks = 1.48 s).
+pub const SHORT_SACK_FAST_BLOCKS: usize = 8;
+/// Narrow block count for Robust `pi/2-BPSK` Short-SACK (shortened `R2/3`, 288 bits = 12 blocks = 1.88 s).
+pub const SHORT_SACK_ROBUST_BLOCKS: usize = 12;
+
+/// Compact 12-byte (96-bit) Narrowband Short-SACK carried directly after the narrow 256-sym
+/// preamble with shortened QC-LDPC (`1.48 s` QPSK or `1.88 s` `pi/2-BPSK`) — negotiated via
+/// `FLAG_NARROW_V2` (`0x20`) on `CONNECT`/`CONN_ACK`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortSack {
+    pub session_id: u16,
+    pub ack_seq: u16,
+    pub ok: bool,
+    pub next_rv: u8,
+    pub sub_count: u8,
+    pub ack_bitmap: u8,
+    pub rec_gear: GearId,
+    pub snr_db: Option<f64>,
+    pub evm_db: Option<f64>,
+    pub robust_bpsk: bool,
+}
+
+/// Serialize [`ShortSack`] into exact 12 bytes (9-byte body + 3-byte big-endian CRC-24Q).
+pub fn pack_short_sack(ss: &ShortSack) -> [u8; SHORT_SACK_BYTES] {
+    let mut body = [0u8; 9];
+    body[0] = SHORT_SACK_MAGIC_NIBBLE
+        | (if ss.ok { 0x08 } else { 0x00 })
+        | (if ss.robust_bpsk { 0x04 } else { 0x00 })
+        | (ss.next_rv & 0x03);
+    body[1..3].copy_from_slice(&ss.session_id.to_be_bytes());
+    body[3..5].copy_from_slice(&ss.ack_seq.to_be_bytes());
+    body[5] = ((ss.sub_count & 0x0F) << 4) | ((ss.rec_gear as u8) & 0x0F);
+    body[6] = ss.ack_bitmap;
+    body[7] = match ss.snr_db {
+        Some(v) if v.is_finite() => ((v + 30.0) * 2.0).round().clamp(0.0, 254.0) as u8,
+        _ => 0xFF,
+    };
+    body[8] = match ss.evm_db {
+        Some(v) if v.is_finite() && v <= 0.0 => ((-v) * 4.0).round().clamp(0.0, 254.0) as u8,
+        _ => 0xFF,
+    };
+    let crc = crc24q(&body);
+    let mut out = [0u8; SHORT_SACK_BYTES];
+    out[..9].copy_from_slice(&body);
+    out[9] = ((crc >> 16) & 0xFF) as u8;
+    out[10] = ((crc >> 8) & 0xFF) as u8;
+    out[11] = (crc & 0xFF) as u8;
+    out
+}
+
+/// Parse 12-byte [`ShortSack`], verifying `0xA_` magic nibble, valid `GearId`, and CRC-24Q.
+pub fn unpack_short_sack(raw: &[u8]) -> Option<ShortSack> {
+    if raw.len() != SHORT_SACK_BYTES {
+        return None;
+    }
+    let body = &raw[..9];
+    let rx_crc = ((raw[9] as u32) << 16) | ((raw[10] as u32) << 8) | (raw[11] as u32);
+    if rx_crc != crc24q(body) {
+        return None;
+    }
+    if (body[0] & 0xF0) != SHORT_SACK_MAGIC_NIBBLE {
+        return None;
+    }
+    let ok = (body[0] & 0x08) != 0;
+    let robust_bpsk = (body[0] & 0x04) != 0;
+    let next_rv = body[0] & 0x03;
+    let session_id = u16::from_be_bytes([body[1], body[2]]);
+    let ack_seq = u16::from_be_bytes([body[3], body[4]]);
+    let sub_count = (body[5] >> 4) & 0x0F;
+    let rec_gear = GearId::from_idx(body[5] & 0x0F)?;
+    let ack_bitmap = body[6];
+    let snr_db = if body[7] == 0xFF {
+        None
+    } else {
+        Some((body[7] as f64) * 0.5 - 30.0)
+    };
+    let evm_db = if body[8] == 0xFF {
+        None
+    } else {
+        Some(-((body[8] as f64) * 0.25))
+    };
+    Some(ShortSack {
+        session_id,
+        ack_seq,
+        ok,
+        next_rv,
+        sub_count,
+        ack_bitmap,
+        rec_gear,
+        snr_db,
+        evm_db,
+        robust_bpsk,
+    })
+}

@@ -2365,6 +2365,7 @@ mod tests {
             tracking: None,
             raw_decoded_bytes: Vec::new(),
             eq_symbols: Vec::new(),
+            short_sack: None,
         };
 
         // Non-HDR_ONLY bursts must still reach the existing telemetry handler, but NOT be submitted

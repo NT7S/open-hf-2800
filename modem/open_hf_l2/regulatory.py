@@ -123,7 +123,7 @@ VHF_6M_CW_ONLY_SEGMENTS_HZ: tuple[tuple[float, float], ...] = (
     (50_000_000.0, 50_100_000.0),
 )
 
-NARROW_GEARS: frozenset[str] = frozenset({"G0", "N1", "N2", "N3"})
+NARROW_GEARS: frozenset[str] = frozenset({"G0", "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5"})
 
 
 def is_narrow_gear(gear_id: str) -> bool:

@@ -49,12 +49,17 @@ from ic705_far_skirt import DEFAULT_IC705_ADDR, DEFAULT_IC705_CIV, record_audio_
 from spectrum_test import analyze_trace_arrays, is_narrow_trace_name, read_trace  # noqa: E402
 
 
-NARROW_GEARS = frozenset({"G0", "N1", "N2", "N3"})
+NARROW_GEARS = frozenset({"G0", "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5"})
 BURST_BYTES = {
     "G0": 40,
+    "N0": 60,
     "N1": 80,
+    "N1H": 120,
     "N2": 140,
+    "N2H": 200,
     "N3": 200,
+    "N4": 260,
+    "N5": 360,
     "G1": 120,
     "G2": 240,
     "G3": 400,

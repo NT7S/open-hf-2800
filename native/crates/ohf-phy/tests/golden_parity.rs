@@ -362,6 +362,70 @@ fn golden_all_11_gears_bursts_and_beacons_bit_exact() {
         sha256_real_quantized(&b_wide.usb_audio),
         beacons["wide_4char"]["usb_sha256"].as_str().unwrap()
     );
+
+    // Compact Narrow Short-SACKs (OHF500 Phase B: Fast QPSK + Robust pi/2-BPSK)
+    let short_sacks = g["short_sacks"].as_object().unwrap();
+    for (sname, ss) in [
+        (
+            "fast_qpsk",
+            ohf_phy::ShortSack {
+                session_id: 0x5150,
+                ack_seq: 73,
+                ok: true,
+                next_rv: 0,
+                sub_count: 5,
+                ack_bitmap: 0,
+                rec_gear: GearId::N2H,
+                snr_db: Some(13.5),
+                evm_db: Some(-16.5),
+                robust_bpsk: false,
+            },
+        ),
+        (
+            "robust_bpsk",
+            ohf_phy::ShortSack {
+                session_id: 0xBEEF,
+                ack_seq: 421,
+                ok: false,
+                next_rv: 1,
+                sub_count: 6,
+                ack_bitmap: 0x2D,
+                rec_gear: GearId::N0,
+                snr_db: Some(2.5),
+                evm_db: Some(-4.0),
+                robust_bpsk: true,
+            },
+        ),
+    ] {
+        let entry = &short_sacks[sname];
+        let packed = ohf_phy::pack_short_sack(&ss);
+        assert_eq!(
+            to_hex(&packed),
+            entry["packed_hex"].as_str().unwrap(),
+            "{sname} packed hex mismatch"
+        );
+        let stx = phy.encode_narrow_short_sack(&ss, USB_CARRIER_HZ as f64, -1.5);
+        assert_eq!(
+            stx.baseband_iq.len() as u64,
+            entry["n_bb_samples"].as_u64().unwrap(),
+            "{sname} n_bb mismatch"
+        );
+        assert_eq!(
+            sha256_complex_quantized(&stx.baseband_iq),
+            entry["bb_sha256"].as_str().unwrap(),
+            "{sname} baseband IQ sha256 mismatch"
+        );
+        assert_eq!(
+            stx.usb_audio.len() as u64,
+            entry["n_usb_samples"].as_u64().unwrap(),
+            "{sname} n_usb mismatch"
+        );
+        assert_eq!(
+            sha256_real_quantized(&stx.usb_audio),
+            entry["usb_sha256"].as_str().unwrap(),
+            "{sname} USB audio sha256 mismatch"
+        );
+    }
 }
 
 #[test]
