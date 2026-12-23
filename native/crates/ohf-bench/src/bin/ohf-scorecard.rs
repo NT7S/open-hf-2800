@@ -300,8 +300,13 @@ fn main() {
                 } else {
                     String::new()
                 };
+                let sack_note = if sc.data_direction.contains("(SACK)") {
+                    " [SACK-est: flat-channel bound]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  [{}] {} | {} | {} B in {:.1}s active{idle_note}",
+                    "  [{}] {} | {} | {} B in {:.1}s active{idle_note}{sack_note}",
                     sc.scenario_name,
                     sc.mode,
                     sc.data_direction,

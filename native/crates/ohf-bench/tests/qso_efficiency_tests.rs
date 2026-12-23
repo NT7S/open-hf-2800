@@ -462,8 +462,8 @@ fn debiased_doppler_coherence_avoids_low_snr_thermal_inflation() {
 
 #[test]
 fn multi_session_auto_split_single_sided_tx_and_idle_gap_exclusion() {
-    // One daemon JSONL containing 3 separate QSOs with 5-minute idle gaps between them:
-    //  - Session 1 (09:40Z): tiny connect/disconnect handshake (100 B) -> skipped when larger QSOs exist
+    // One daemon JSONL containing 3 separate sessions with 5-minute idle gaps between them:
+    //  - Session 1 (09:40Z): handshake-only connect/disconnect (no DATA) -> skipped by split
     //  - Session 2 (09:45Z): OHF500 Narrow TX transfer (907 B + 363 B with RV0->RV1 HARQ) + 184 B Winlink RX banners
     //  - Session 3 (09:52Z): Wide G2 RX download (2x 900 B) with 2 reverse-direction TX prompts
     let multi = r#"
@@ -471,7 +471,6 @@ fn multi_session_auto_split_single_sided_tx_and_idle_gap_exclusion() {
 {"ts_utc":"2026-12-23T09:40:00.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
 {"ts_utc":"2026-12-23T09:40:06.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
 {"ts_utc":"2026-12-23T09:40:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"G1","seq":20,"rv":0,"payload_bytes":100,"snr_db":6.0,"evm_db":-5.0}
-{"ts_utc":"2026-12-23T09:40:14.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"HB9AK-1","dst":"HB9BRJ","gear":"G1","seq":21,"rv":0,"payload_bytes":100,"snr_db":6.0,"evm_db":-5.0}
 {"ts_utc":"2026-12-23T09:40:18.000Z","kind":"tx","ftype":"DISCONNECT","dst":"HB9AK-1","gear":"G1","seq":11,"rv":0,"wire_bytes":41,"dur_sec":1.1}
 {"ts_utc":"2026-12-23T09:45:00.000Z","kind":"tx","ftype":"CONNECT","dst":"HB9AK-1","gear":"N1","seq":100,"rv":0,"wire_bytes":99,"dur_sec":6.74}
 {"ts_utc":"2026-12-23T09:45:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"HB9AK-1","dst":"HB9BRJ","gear":"N1","seq":200,"rv":0,"payload_bytes":103,"snr_db":6.1,"evm_db":-6.1}
@@ -494,7 +493,7 @@ fn multi_session_auto_split_single_sided_tx_and_idle_gap_exclusion() {
 "#;
     let parsed = parse_session_jsonl_str(multi).unwrap();
     let slices = split_session_log(&parsed);
-    assert_eq!(slices.len(), 3, "expected 3 split QSO slices (dup CONNECT kept with S1)");
+    assert_eq!(slices.len(), 2, "handshake-only S1 (no DATA) must be skipped by split");
 
     let reports = grade_on_air_sessions(
         "hb9brj",
@@ -611,17 +610,16 @@ fn single_rebased_rx_burst_preserves_exact_duration_and_nan_idle_gap_is_safe() {
 
 #[test]
 fn sack_synthesis_handles_partial_late_rechunk_repeated_seq_rv3_and_wide_g0_scale() {
-    // 1. Chronological matching across repeated seq=5, sack_partial, sack_late_rechunk, and RV3
-    //    (where acm_step logs rv_used=1 even though the actual TX burst was rv=3), plus exact
-    //    HARQ retry airtime & zero false timeouts.
+    // 1. Chronological matching across repeated seq=5 and RV3 (where acm_step logs rv_used=1
+    //    even though the actual TX burst was rv=3), plus exact HARQ retry airtime & zero timeouts.
     let tx_log = r#"
 {"ts_utc":"2026-12-23T13:00:00.000Z","kind":"startup","callsign":"HB9BRJ","narrow_only":true}
 {"ts_utc":"2026-12-23T13:00:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":0,"wire_bytes":907,"dur_sec":19.46}
 {"ts_utc":"2026-12-23T13:00:23.000Z","kind":"acm_step","trigger":"sack_nack","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":false,"rv_used":0,"rx_snr_db":9.0,"rx_evm_db":null,"narrow_only":true}
 {"ts_utc":"2026-12-23T13:00:24.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":3,"wire_bytes":907,"dur_sec":11.20}
-{"ts_utc":"2026-12-23T13:00:37.000Z","kind":"acm_step","trigger":"sack_partial","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":1,"rx_snr_db":10.5,"rx_evm_db":-9.0,"narrow_only":true}
+{"ts_utc":"2026-12-23T13:00:37.000Z","kind":"acm_step","trigger":"sack_ack","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":1,"rx_snr_db":10.5,"rx_evm_db":-9.0,"narrow_only":true}
 {"ts_utc":"2026-12-23T13:00:39.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":0,"wire_bytes":400,"dur_sec":9.50}
-{"ts_utc":"2026-12-23T13:00:50.000Z","kind":"acm_step","trigger":"sack_late_rechunk","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":0,"rx_snr_db":11.0,"rx_evm_db":-10.0,"narrow_only":true}
+{"ts_utc":"2026-12-23T13:00:50.000Z","kind":"acm_step","trigger":"sack_ack","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":0,"rx_snr_db":11.0,"rx_evm_db":-10.0,"narrow_only":true}
 "#;
     let parsed = parse_session_jsonl_str(tx_log).unwrap();
     let synth = synthesize_peer_rx_from_tx_log(&parsed).expect("synthesize peer rx");
@@ -790,4 +788,127 @@ fn mixed_chat_and_bulk_file_qso_emits_isolated_file_transfer_row() {
         reps[1].scorecard.actual_goodput_bps,
         reps[0].scorecard.actual_goodput_bps
     );
+}
+
+#[test]
+fn partial_sack_and_late_rechunk_do_not_double_count_delivered_bytes() {
+    // 1. A 1600 B burst with sack_partial followed by a 400 B selective retry (new seq) with
+    //    sack_ack must deliver 1576 B (the original burst's app payload), NEVER 1952 B.
+    let partial_and_retry = r#"
+{"ts_utc":"2026-12-23T17:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T17:00:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":10,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T17:00:06.000Z","kind":"acm_step","trigger":"sack_partial","peer":"W7AW","seq":10,"tx_gear":"G4","acked":true,"rv_used":1,"rx_snr_db":16.0,"rx_evm_db":-20.0,"narrow_only":false}
+{"ts_utc":"2026-12-23T17:00:07.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":11,"rv":0,"wire_bytes":400,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T17:00:09.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":11,"tx_gear":"G4","acked":true,"rv_used":0,"rx_snr_db":16.2,"rx_evm_db":-20.5,"narrow_only":false}
+"#;
+    let p1 = parse_session_jsonl_str(partial_and_retry).unwrap();
+    let r1 = grade_on_air_sessions("partial", &p1, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(
+        r1[0].scorecard.bytes_delivered, 1576,
+        "1600 B partial + 400 B retry must equal 1576 B, not double-count"
+    );
+
+    // 2. When a partial SACK is followed by an equally large burst (retry + new data), we cannot
+    //    prove the non-overlapping split without acked_bytes, so we never over-count.
+    let partial_same_size = r#"
+{"ts_utc":"2026-12-23T17:05:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T17:05:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":10,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T17:05:06.000Z","kind":"acm_step","trigger":"sack_partial","peer":"W7AW","seq":10,"tx_gear":"G4","acked":true,"rv_used":1,"rx_snr_db":16.0,"rx_evm_db":-20.0,"narrow_only":false}
+{"ts_utc":"2026-12-23T17:05:07.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":11,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T17:05:11.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":11,"tx_gear":"G4","acked":true,"rv_used":0,"rx_snr_db":16.2,"rx_evm_db":-20.5,"narrow_only":false}
+"#;
+    let p2 = parse_session_jsonl_str(partial_same_size).unwrap();
+    let r2 = grade_on_air_sessions("partial_same", &p2, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(r2[0].scorecard.bytes_delivered, 1576);
+
+    // 3. A timed-out 1600 B burst whose 800 B rechunk already got sack_ack, followed by a late
+    //    sack_late_rechunk for the original seq, must deliver 1576 B, not 2352 B.
+    let late_rechunk = r#"
+{"ts_utc":"2026-12-23T17:10:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T17:10:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":20,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T17:10:12.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G3","seq":21,"rv":0,"wire_bytes":800,"dur_sec":2.4}
+{"ts_utc":"2026-12-23T17:10:15.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":21,"tx_gear":"G3","acked":true,"rv_used":0,"rx_snr_db":14.0,"rx_evm_db":-18.0,"narrow_only":false}
+{"ts_utc":"2026-12-23T17:10:16.000Z","kind":"acm_step","trigger":"sack_late_rechunk","peer":"W7AW","seq":20,"tx_gear":"G4","acked":true,"rv_used":1,"rx_snr_db":14.5,"rx_evm_db":-18.5,"narrow_only":false}
+"#;
+    let p3 = parse_session_jsonl_str(late_rechunk).unwrap();
+    let r3 = grade_on_air_sessions("late_rechunk", &p3, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(r3[0].scorecard.bytes_delivered, 1576);
+}
+
+#[test]
+fn short_qso_is_preserved_alongside_large_transfer_and_post_disconnect_dgram_opens_new_slice() {
+    // Session 1: genuine 180 B short QSO (156 B app payload)
+    // Session 2: 1600 B QSO ending with DISCONNECT
+    // Session 3: 320 B connectionless DGRAM arriving 30 s after DISCONNECT
+    let log = r#"
+{"ts_utc":"2026-12-23T18:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T18:00:05.000Z","kind":"tx","ftype":"CONNECT","dst":"W7AW","gear":"G1","seq":1,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T18:00:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"W7AW","dst":"NT7S","gear":"G2","seq":2,"rv":0,"payload_bytes":180,"snr_db":12.0,"evm_db":-15.0}
+{"ts_utc":"2026-12-23T18:00:15.000Z","kind":"tx","ftype":"DISCONNECT","dst":"W7AW","gear":"G1","seq":3,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T18:05:00.000Z","kind":"tx","ftype":"CONNECT","dst":"W7AW","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T18:05:08.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"W7AW","dst":"NT7S","gear":"G4","seq":11,"rv":0,"payload_bytes":1600,"snr_db":16.0,"evm_db":-20.0}
+{"ts_utc":"2026-12-23T18:05:14.000Z","kind":"tx","ftype":"DISCONNECT","dst":"W7AW","gear":"G1","seq":12,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T18:05:44.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DGRAM","src":"K5PO","dst":"NT7S","gear":"G1","seq":20,"rv":0,"payload_bytes":320,"snr_db":9.0,"evm_db":-11.0}
+"#;
+    let parsed = parse_session_jsonl_str(log).unwrap();
+    let slices = split_session_log(&parsed);
+    assert_eq!(slices.len(), 3, "short QSO + large QSO + post-DISCONNECT DGRAM must yield 3 slices");
+
+    let reps = grade_on_air_sessions("all3", &parsed, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 3, "real 180 B short QSO and post-DISCONNECT DGRAM must both be graded");
+    assert_eq!(reps[0].scorecard.bytes_delivered, 156);
+    assert_eq!(reps[1].scorecard.bytes_delivered, 1576);
+    assert_eq!(reps[2].scorecard.bytes_delivered, 296);
+}
+
+#[test]
+fn paired_multi_qso_logs_split_and_no_split_bidirectional_grades_both_legs() {
+    // 1. Paired multi-QSO logs (180 B QSO + 1600 B QSO separated by 5 minutes) must split into 2
+    //    separate reports when split_sessions=true.
+    let log_a = r#"
+{"ts_utc":"2026-12-23T19:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T19:00:05.000Z","kind":"tx","ftype":"CONNECT","dst":"W7AW","gear":"G1","seq":1,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T19:00:10.000Z","kind":"tx","ftype":"DATA","dst":"W7AW","gear":"G2","seq":2,"rv":0,"wire_bytes":180,"dur_sec":1.5}
+{"ts_utc":"2026-12-23T19:00:15.000Z","kind":"tx","ftype":"DISCONNECT","dst":"W7AW","gear":"G1","seq":3,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T19:05:00.000Z","kind":"tx","ftype":"CONNECT","dst":"W7AW","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T19:05:06.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":11,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T19:05:14.000Z","kind":"tx","ftype":"DISCONNECT","dst":"W7AW","gear":"G1","seq":12,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+"#;
+    let log_b = r#"
+{"ts_utc":"2026-12-23T19:00:00.000Z","kind":"startup","callsign":"W7AW","narrow_only":false}
+{"ts_utc":"2026-12-23T19:00:12.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"NT7S","dst":"W7AW","gear":"G2","seq":2,"rv":0,"payload_bytes":180,"snr_db":12.0,"evm_db":-15.0}
+{"ts_utc":"2026-12-23T19:05:09.500Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S","dst":"W7AW","gear":"G4","seq":11,"rv":0,"payload_bytes":1600,"snr_db":16.0,"evm_db":-20.0}
+"#;
+    let pa = parse_session_jsonl_str(log_a).unwrap();
+    let pb = parse_session_jsonl_str(log_b).unwrap();
+    let paired_split = grade_on_air_sessions("paired", &pa, Some(&pb), None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(paired_split.len(), 2, "paired multi-QSO logs must split into 2 reports");
+    assert_eq!(paired_split[0].scorecard.bytes_delivered, 156);
+    assert_eq!(paired_split[1].scorecard.bytes_delivered, 1576);
+
+    // 2. Single-station bidirectional session (1600 B TX + 1600 B RX) must emit BOTH _tx and _rx
+    //    even when split_sessions = false (--no-split).
+    let bidir_equal = r#"
+{"ts_utc":"2026-12-23T19:20:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T19:20:05.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":1,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T19:20:09.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":1,"tx_gear":"G4","acked":true,"rv_used":0,"rx_snr_db":16.0,"rx_evm_db":-20.0,"narrow_only":false}
+{"ts_utc":"2026-12-23T19:20:15.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"W7AW","dst":"NT7S","gear":"G4","seq":2,"rv":0,"payload_bytes":1600,"snr_db":15.0,"evm_db":-19.0}
+"#;
+    let pb_eq = parse_session_jsonl_str(bidir_equal).unwrap();
+    let no_split_reps = grade_on_air_sessions(
+        "nosplit_bidir",
+        &pb_eq,
+        None,
+        None,
+        None,
+        false,
+        GradeOptions {
+            max_idle_gap_sec: 30.0,
+            split_sessions: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(no_split_reps.len(), 2, "--no-split bidirectional QSO must emit both _tx and _rx");
+    assert!(no_split_reps.iter().any(|r| r.scorecard.scenario_name == "nosplit_bidir_tx"));
+    assert!(no_split_reps.iter().any(|r| r.scorecard.scenario_name == "nosplit_bidir_rx"));
 }

@@ -99,6 +99,8 @@ pub struct ParsedAcmStep {
     pub peer_snr_db: Option<f64>,
     pub peer_evm_db: Option<f64>,
     pub narrow_only: bool,
+    #[serde(default)]
+    pub acked_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +531,10 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                         dial_freq_hz = Some(f);
                     }
                 }
+                let acked_bytes = obj
+                    .get("acked_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
                 acm_steps.push(ParsedAcmStep {
                     ts_sec,
                     trigger,
@@ -540,6 +546,7 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                     peer_snr_db,
                     peer_evm_db,
                     narrow_only: narrow,
+                    acked_bytes,
                 });
             }
             "tx" => {
@@ -779,10 +786,18 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
     let mut cut_starts: Vec<f64> = Vec::new();
     let mut cut_ends: Vec<Option<f64>> = Vec::new();
     let mut in_session = false;
+    let mut active_disc_end: Option<f64> = None;
     let mut had_traffic_or_disconnect = false;
     let mut first_connect_ts = f64::NEG_INFINITY;
 
     for ev in timeline {
+        let ev_ts = match ev {
+            Ev::Connect(t) | Ev::SessionTraffic(t) | Ev::Disconnect(t) => t,
+        };
+        if active_disc_end.is_some_and(|de| ev_ts >= de) {
+            in_session = false;
+            active_disc_end = None;
+        }
         match ev {
             Ev::Connect(t) => {
                 let is_dup_retry =
@@ -791,6 +806,7 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
                     cut_starts.push(t);
                     cut_ends.push(None);
                     in_session = true;
+                    active_disc_end = None;
                     had_traffic_or_disconnect = false;
                     first_connect_ts = t;
                 }
@@ -800,15 +816,19 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
                     cut_starts.push(t);
                     cut_ends.push(None);
                     in_session = true;
+                    active_disc_end = None;
                 }
                 had_traffic_or_disconnect = true;
             }
             Ev::Disconnect(t) => {
                 if in_session {
                     had_traffic_or_disconnect = true;
-                    // Allow up to 15 s after DISCONNECT for a trailing EOT CW ID.
+                    // Allow up to 15 s after DISCONNECT for a trailing EOT CW ID; once past that
+                    // window, `in_session` resets so later connectionless DGRAMs open a new slice.
+                    let disc_end = t + 15.0;
+                    active_disc_end = Some(disc_end);
                     if let Some(last_end) = cut_ends.last_mut() {
-                        *last_end = Some(t + 15.0);
+                        *last_end = Some(disc_end);
                     }
                 }
             }
@@ -1039,30 +1059,25 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
         } else {
             step.tx_gear.clone()
         };
-        let is_ok = step.acked
-            || matches!(
-                step.trigger.as_str(),
-                "sack_partial" | "sack_late_rechunk"
-            );
-        if is_ok {
-            acked_count += 1;
-            rx_events.push(ParsedRxEvent {
+        let dst_call = if !matched_tx.dst.is_empty() {
+            matched_tx.dst.clone()
+        } else {
+            peer_call.clone()
+        };
+        let push_ok = |events: &mut Vec<ParsedRxEvent>, wire_bytes: usize| {
+            events.push(ParsedRxEvent {
                 ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
                 hdr_ok: true,
                 pay_ok: true,
                 ftype: matched_tx.ftype.clone(),
                 stream_id: None,
                 src: tx_log.callsign.clone(),
-                dst: if !matched_tx.dst.is_empty() {
-                    matched_tx.dst.clone()
-                } else {
-                    peer_call.clone()
-                },
-                gear,
+                dst: dst_call.clone(),
+                gear: gear.clone(),
                 seq: step.seq,
                 rv: matched_tx.rv,
                 harq_rvs: attempt_count,
-                payload_bytes: matched_tx.wire_bytes,
+                payload_bytes: wire_bytes,
                 snr_db,
                 evm_db: step.peer_evm_db,
                 delay_spread_ms: 0.0,
@@ -1071,8 +1086,9 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
                 blanked_frac: 0.0,
                 h_profile_db: Vec::new(),
             });
-        } else {
-            rx_events.push(ParsedRxEvent {
+        };
+        let push_fail = |events: &mut Vec<ParsedRxEvent>| {
+            events.push(ParsedRxEvent {
                 ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
                 hdr_ok: true,
                 pay_ok: false,
@@ -1080,7 +1096,7 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
                 stream_id: None,
                 src: tx_log.callsign.clone(),
                 dst: peer_call.clone(),
-                gear,
+                gear: gear.clone(),
                 seq: step.seq,
                 rv: matched_tx.rv,
                 harq_rvs: attempt_count,
@@ -1093,6 +1109,58 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
                 blanked_frac: 0.0,
                 h_profile_db: Vec::new(),
             });
+        };
+
+        if step.trigger == "sack_ack"
+            || (step.acked && !matches!(step.trigger.as_str(), "sack_partial" | "sack_late_rechunk"))
+        {
+            acked_count += 1;
+            push_ok(&mut rx_events, matched_tx.wire_bytes);
+        } else if step.trigger == "sack_partial" {
+            // Partial SACK: only a subset of subframes landed and the missing subframes are
+            // retransmitted in a *new* frame with a new seq. Never credit the full original burst
+            // on top of the selective retry!
+            let credited_wire = if let Some(acked_b) = step.acked_bytes {
+                (acked_b > 0).then_some(acked_b.saturating_add(24))
+            } else {
+                let next_rv0 = data_tx[idx + 1..]
+                    .iter()
+                    .find(|t| t.rv == 0 && t.seq != matched_tx.seq);
+                next_rv0.and_then(|nt| {
+                    let retry_app = nt.wire_bytes.saturating_sub(24);
+                    let orig_app = matched_tx.wire_bytes.saturating_sub(24);
+                    if nt.wire_bytes < matched_tx.wire_bytes && orig_app > retry_app {
+                        Some((orig_app - retry_app) + 24)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(wire_b) = credited_wire {
+                acked_count += 1;
+                push_ok(&mut rx_events, wire_b);
+            } else {
+                push_fail(&mut rx_events);
+            }
+        } else if step.trigger == "sack_late_rechunk" {
+            // Late full ACK for an older rechunked burst: debit any intermediate rechunk bursts
+            // already counted as ACKed so we never double-count the rechunked payload.
+            let intermediate_acked_app: usize = rx_events
+                .iter()
+                .filter(|r| r.pay_ok && r.ts_sec > matched_tx.ts_sec + matched_tx.dur_sec - 0.1)
+                .map(|r| r.payload_bytes.saturating_sub(24))
+                .sum();
+            let orig_app = step
+                .acked_bytes
+                .unwrap_or_else(|| matched_tx.wire_bytes.saturating_sub(24));
+            if orig_app > intermediate_acked_app {
+                acked_count += 1;
+                push_ok(&mut rx_events, (orig_app - intermediate_acked_app) + 24);
+            } else {
+                push_fail(&mut rx_events);
+            }
+        } else {
+            push_fail(&mut rx_events);
         }
     }
 
@@ -1209,13 +1277,6 @@ fn compute_active_transfer_time(
     (active, excluded)
 }
 
-/// Grade a real on-air QSO from sender log A (`log_a`) and optional receiver log B (`log_b`).
-///
-/// If only one log is provided (`log_b = None`), it must be the *receiving* station's log: the
-/// grade comes strictly from the data bursts it received. A sending station's own log only
-/// holds the peer's `SACK`/control frames, so grading it would score the reverse control
-/// channel as if it were the forward transfer; that (and a log with no received data bursts at
-/// all) is refused with an `Err` explaining which log to pass.
 /// Extract an isolated bulk-file transfer slice (`stream_id == 2`, plus any `HDR_ONLY` bursts
 /// falling inside that file's time span) when a single QSO mixes interactive chat (`stream_id == 1`)
 /// and a substantial file transfer (`>= 1000 B` across `>= 2` bursts).
@@ -1259,6 +1320,106 @@ fn extract_mixed_qso_bulk_file_rx(sess: &ParsedSessionLog) -> Option<ParsedSessi
     Some(sub)
 }
 
+/// Extract a `[start, end)` time slice from `log`, rebasing timestamps relative to `base` and
+/// adjusting `start_unix_sec` so paired-log clock offsets remain exact.
+fn slice_log_window(
+    log: &ParsedSessionLog,
+    start: f64,
+    end: f64,
+    base: f64,
+) -> ParsedSessionLog {
+    let tx_events: Vec<ParsedTxEvent> = log
+        .tx_events
+        .iter()
+        .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+        .map(|e| {
+            let mut c = e.clone();
+            c.ts_sec = (c.ts_sec - base).max(0.0);
+            c
+        })
+        .collect();
+    let rx_events: Vec<ParsedRxEvent> = log
+        .rx_events
+        .iter()
+        .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+        .map(|e| {
+            let mut c = e.clone();
+            c.ts_sec = (c.ts_sec - base).max(0.0);
+            c
+        })
+        .collect();
+    let acm_steps: Vec<ParsedAcmStep> = log
+        .acm_steps
+        .iter()
+        .filter(|e| e.ts_sec >= start && e.ts_sec < end)
+        .map(|e| {
+            let mut c = e.clone();
+            c.ts_sec = (c.ts_sec - base).max(0.0);
+            c
+        })
+        .collect();
+    let cw_id_events: Vec<(f64, f64)> = log
+        .cw_id_events
+        .iter()
+        .filter(|&&(t, _)| t >= start && t < end)
+        .map(|&(t, d)| ((t - base).max(0.0), d))
+        .collect();
+    let cw_id_sec: f64 = cw_id_events.iter().map(|&(_, d)| d).sum();
+
+    let last_traffic_ts = tx_events
+        .iter()
+        .map(|e| e.ts_sec + base)
+        .chain(rx_events.iter().map(|e| e.ts_sec + base))
+        .fold(base, f64::max);
+    let slice_dial_hz = log
+        .dial_freq_events
+        .iter()
+        .rev()
+        .find(|&&(t, _)| t >= start && t <= last_traffic_ts + 0.001)
+        .or_else(|| log.dial_freq_events.iter().rev().find(|&&(t, _)| t <= start))
+        .map(|&(_, f)| f)
+        .or(log.dial_freq_hz);
+    let slice_dial_events: Vec<(f64, f64)> = log
+        .dial_freq_events
+        .iter()
+        .filter(|&&(t, _)| t >= start && t <= last_traffic_ts + 0.001)
+        .map(|&(t, f)| ((t - base).max(0.0), f))
+        .collect();
+    let slice_narrow = recompute_slice_narrow(&tx_events, &rx_events, &acm_steps, log.narrow_only);
+    let slice_unix = log.start_unix_sec.map(|u| u + base);
+    let (slice_utc_hour, slice_ym) = match slice_unix.and_then(utc_hour_and_ym_from_unix) {
+        Some((hr, ym)) => (Some(hr), Some(ym)),
+        None => (
+            log.start_utc_hour
+                .map(|h| (h + base / 3600.0).rem_euclid(24.0)),
+            log.start_utc_year_month,
+        ),
+    };
+
+    ParsedSessionLog {
+        callsign: log.callsign.clone(),
+        dial_freq_hz: slice_dial_hz,
+        dial_freq_events: slice_dial_events,
+        narrow_only: slice_narrow,
+        is_sack_synthesized: log.is_sack_synthesized,
+        tx_events,
+        rx_events,
+        acm_steps,
+        cw_id_events,
+        cw_id_sec,
+        start_unix_sec: slice_unix,
+        start_utc_hour: slice_utc_hour,
+        start_utc_year_month: slice_ym,
+    }
+}
+
+/// Grade a single on-air QSO leg directly from sender log A (`log_a`) and optional receiver log B
+/// (`log_b`).
+///
+/// This low-level entry point does not auto-split multi-QSO logs or synthesize peer RX views from
+/// native `acm_step` records; when `log_b` is `None`, `log_a` must contain received data bursts.
+/// For automatic multi-QSO splitting, single-sided native TX grading via peer SACK reports,
+/// bidirectional `_tx`/`_rx` grading, and bulk-file isolation, call [`grade_on_air_sessions`].
 pub fn grade_on_air_qso(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -1282,8 +1443,9 @@ pub fn grade_on_air_qso(
 }
 
 /// Grade one or more on-air QSOs from `log_a` (and optional `log_b`), auto-splitting multi-QSO
-/// daemon logs, grading single-sided TX sessions from peer SACK feedback, and isolating bulk file
-/// transfers inside mixed chat+file QSOs when `log_b` is `None`.
+/// daemon logs (both single-station and paired `--log-b` logs), grading single-sided native TX
+/// sessions from peer SACK feedback, grading both legs of bidirectional single-station sessions,
+/// and isolating bulk file transfers inside mixed chat+file QSOs.
 pub fn grade_on_air_sessions(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -1293,13 +1455,109 @@ pub fn grade_on_air_sessions(
     enable_voacap: bool,
     opts: GradeOptions,
 ) -> Result<Vec<OnAirGradeReport>, String> {
-    if log_b.is_some() || !opts.split_sessions {
-        let rep =
-            grade_single_leg_or_auto_tx(name, log_a, log_b, meta, space_weather, enable_voacap, opts)?;
-        return Ok(vec![rep]);
+    if let Some(lb) = log_b {
+        if !opts.split_sessions {
+            let rep = grade_on_air_qso_with_options(
+                name,
+                log_a,
+                Some(lb),
+                meta,
+                space_weather,
+                enable_voacap,
+                opts,
+            )?;
+            return Ok(vec![rep]);
+        }
+        let sessions_a = split_session_log(log_a);
+        if sessions_a.len() <= 1 {
+            let rep = grade_on_air_qso_with_options(
+                name,
+                log_a,
+                Some(lb),
+                meta,
+                space_weather,
+                enable_voacap,
+                opts,
+            )?;
+            return Ok(vec![rep]);
+        }
+
+        // Split `log_b` onto the same UTC session windows as `log_a` (with a 5 s clock-skew pad).
+        let sessions_b: Vec<ParsedSessionLog> = match (log_a.start_unix_sec, lb.start_unix_sec) {
+            (Some(_), Some(tb)) => (0..sessions_a.len())
+                .map(|i| {
+                    let ta_i = sessions_a[i].start_unix_sec.unwrap_or(tb);
+                    let b_start = (ta_i - tb) - 5.0;
+                    let b_end = if i + 1 < sessions_a.len() {
+                        sessions_a[i + 1]
+                            .start_unix_sec
+                            .map(|ta_next| (ta_next - tb) - 5.0)
+                            .unwrap_or(f64::INFINITY)
+                    } else {
+                        f64::INFINITY
+                    };
+                    slice_log_window(lb, b_start, b_end, b_start)
+                })
+                .collect(),
+            _ => {
+                let sb = split_session_log(lb);
+                if sb.len() == sessions_a.len() {
+                    sb
+                } else {
+                    return Err(format!(
+                        "paired multi-QSO logs ({} sessions in A vs {} in B) lack UTC timestamps \
+                         for alignment; pass --no-split or split the logs manually",
+                        sessions_a.len(),
+                        sb.len()
+                    ));
+                }
+            }
+        };
+
+        let mut reports = Vec::new();
+        let mut last_err = None;
+        for (idx, (sa, sb)) in sessions_a.iter().zip(sessions_b.iter()).enumerate() {
+            let tag = format!("{name}_s{}", idx + 1);
+            let slice_meta = meta.map(|m| {
+                let mut cm = m.clone();
+                if let Some(f) = sa.dial_freq_hz.or(sb.dial_freq_hz).filter(|&f| f > 0.0) {
+                    cm.freq_mhz = f / 1e6;
+                }
+                cm
+            });
+            match grade_on_air_qso_with_options(
+                &tag,
+                sa,
+                Some(sb),
+                slice_meta.as_ref(),
+                space_weather,
+                enable_voacap,
+                opts,
+            ) {
+                Ok(r) => reports.push(r),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if reports.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                "no gradable paired QSO data transfers found in the session logs".to_owned()
+            }));
+        }
+        return Ok(reports);
     }
 
-    let sessions = split_session_log(log_a);
+    let sessions = if opts.split_sessions {
+        split_session_log(log_a)
+    } else {
+        let mut single = log_a.clone();
+        single.narrow_only = recompute_slice_narrow(
+            &single.tx_events,
+            &single.rx_events,
+            &single.acm_steps,
+            single.narrow_only,
+        );
+        vec![single]
+    };
     let multi = sessions.len() > 1;
     let mut reports: Vec<OnAirGradeReport> = Vec::new();
     let mut last_err: Option<String> = None;
@@ -1396,11 +1654,12 @@ pub fn grade_on_air_sessions(
         }));
     }
 
-    // Drop tiny handshake-only sessions (< 250 delivered bytes) when substantial transfer QSOs exist.
-    let has_substantial = reports.iter().any(|r| r.scorecard.bytes_delivered >= 250);
+    // Drop zero-byte failed/handshake-only slices when at least one real data QSO was graded,
+    // without discarding genuine short QSOs (e.g. a 180 B chat exchange).
+    let has_data_qso = reports.iter().any(|r| r.scorecard.bytes_delivered > 0);
     let out: Vec<OnAirGradeReport> = reports
         .into_iter()
-        .filter(|r| !has_substantial || r.scorecard.bytes_delivered >= 250)
+        .filter(|r| !has_data_qso || r.scorecard.bytes_delivered > 0)
         .collect();
     Ok(out)
 }
