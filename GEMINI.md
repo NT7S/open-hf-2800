@@ -1529,6 +1529,106 @@ match the bytes Python and Rust actually send.
 - Scorecard, XARA table, workspace clippy, and full `cargo test --workspace`
   were not re-run on `e4413ba`.
 
+## PR #119 follow-up review (`0eebfc0`, after `e4413ba`)
+
+`0eebfc0` ("Harden Phase B ML ACM, FFI header, datagen, compact SACK flags, and
+custom max-gear") is the new head. It does not touch `spec/`. The Short-SACK
+layout in OHF-003 Section 4.3 is still the layout the modem does not send.
+The modem changes in this commit hold on the paths that were re-run.
+
+**Closed or verified on this head:**
+- Compact 8-byte SACK that recommends `G1`..`G7` now clears `FLAG_NARROW` and
+  `FLAG_NARROW_V2`. A SACK built with `FLAG_NARROW` already set and
+  `rec_gear=G2` unpacked as `G2`. `G0` still clears only `FLAG_NARROW_V2` and
+  unpacked as `G0` with `FLAG_NARROW` left set. `N0` still packs as flags
+  `0xA0` and unpacks as `N0`. An unknown `rec_gear` clears both flags and
+  stores index 2, which unpacks as `G2`.
+- A station that starts `--narrow-only --max-gear N4` keeps ceiling `N4`
+  after a Phase B CONNECT. At 22.5 dB with a peer recommendation of `N5`,
+  local TX stopped at `N4`. The same feedback on the default narrow ceiling
+  (`max_gear=G7`, which the narrow constructor treats as the legacy top)
+  climbed to `N5`. Explicit `max_gear=N3` is still treated as that uncapped
+  top, so a Phase B peer can climb to `N5`. That matches the previous
+  "already at the legacy top" rule.
+- Short-SACK acceptance gates from `e4413ba` still hold. With 200 bytes in
+  flight on slot 600 Hz: `peer_narrow_v2=false`, carrier 2250 Hz, and
+  carrier 751 Hz left `tx_acked_offset` at 0. Carrier 750 Hz acknowledged
+  and advanced the offset to 200.
+- Python and Rust Short-SACK early decode now use the same window: wait
+  `n_uw + n_blk*n_block + 32` symbols, and on success hold the burst through
+  `need_syms+36` symbols plus 60 ms. The skywave detector test and Rust
+  `streaming_detector_early_exits_short_sack_and_frames_narrow_v2_gears`
+  passed.
+- Rust `AcmMode::Ml` on a Phase B narrow session (`narrow_only &&
+  extended_narrow`) uses the classic Phase B policy. The new ACM test holds
+  `N4` across a 1-gear peer dip at SNR 15.5 / EVM -18.5. Inbound-only ML
+  feedback (`rx_snr_db=None`) did not upshift from `N1` or from survival
+  `G0`. Python ACM has no ML mode.
+- `ohf-ffi/include/ohf.h` now lists `OHF_GEAR_N0=11` through
+  `OHF_GEAR_N5=15`, matching `GearId`. `ohf-ml-datagen` pre-encodes
+  `GearId::ALL` and starts a narrow probe on `N1` by ladder lookup.
+- Wide ACM construction uses `.get()`, so `initial_gear=N2H` starts at `G2`
+  instead of raising.
+- Local passes on this head: `spec/verify_cleanroom.py`,
+  `test_skywave_acm_fixes.py`, `test_header_consistency.py`,
+  `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, Rust
+  `narrow_v2_capability_negotiation_and_short_sack_stepdown`,
+  `acm::tests`, and the Short-SACK detector test.
+- CI on `0eebfc0`: Python L2, Linux Rust, ARM64 Rust, Windows, Arch, macOS
+  ARM64, Linux ARM64 smoke, and Linux x86_64 smoke succeeded. The release
+  publish job was skipped. The PR is mergeable and clean against `main`
+  `8bbc9c0`.
+
+**Should fix:**
+
+1. **OHF-003 Section 4.3 still documents a Short-SACK layout the modem does
+   not use.** This commit did not change the spec. Live byte 0 is the `0xA`
+   magic plus `ok` (`0x08`), `robust_bpsk` (`0x04`), and `next_rv`. Live
+   byte 5 is `sub_count` in the high nibble and the L1 gear index in the low
+   nibble. SNR is `round((snr_db+30)*2)` and EVM is `round((-evm_db)*4)`,
+   with `0xFF` meaning absent. A CRC-valid frame built to the spec (`N5`,
+   session `0x6677`, ack 77, ok, rv 1, sub_count 2, SNR 20, EVM -22)
+   unpacked with the live decoder as `rec_gear=G3`, `next_rv=3`,
+   `sub_count=9`, `robust_bpsk=true`, SNR -10, EVM -53. The live pack of
+   that same ACK is `ad6677004d2f036458897167` and round-trips as `N5`.
+   `verify_cleanroom.py` still has no Short-SACK vector, so CI stays green
+   while the published layout disagrees with the wire. OHF-001 Section 7.5
+   points at this Section 4.3 layout.
+
+**Also fix:**
+
+2. **The spec still requires a 2.5 s NAV that only Rust applies.** A
+   rejected Short-SACK still sets that NAV in Rust `engine.rs`. The Python
+   Short-SACK receive path ignores the burst and returns, with no NAV.
+
+3. **Heard-list narrow recommendation still always uses the Phase B
+   ladder.** At 22 dB the heard entry is `N5` even for a station that never
+   advertised `FLAG_NARROW_V2`. CONNECT still starts on a legacy-decodable
+   gear.
+
+4. **`--max-gear N4` is kept only when the station starts `--narrow-only`.**
+   The ACM controller now restores a configured `N4` across
+   `set_extended_narrow(false)` then `true`, and a narrow-started engine
+   honours that. Entering narrow from wide still rebuilds ACM with a
+   hardcoded max of `N3`: Python `set_narrow_only(True)`, the inbound
+   narrow CONNECT path, and the matching Rust rebuilds. Wide construction
+   also does not know `N4`, so a wide engine started with `max_gear=N4`
+   reports ceiling `G7`. After `set_narrow_only(True)` and a Phase B
+   CONNECT, that engine's configured max was `N3`, the ceiling became
+   `N5`, and 22.5 dB feedback moved local TX to `N5`. Rebuild those narrow
+   entry paths from the configured max gear, the same way the wide restore
+   already uses `--max-gear`.
+
+**Residual:**
+- A compact SACK from this head, decoded by the `6958052` unpacker, still
+  maps `N0` to `G0`. Both peers need this head.
+- `session_id` is still 16 bits and still sent in the clear. Slot binding
+  stops a Short-SACK on another 500 Hz slot from retiring this session's
+  bytes. A colliding id on the same slot can still do that.
+- Scorecard, XARA table, workspace clippy, full `cargo test --workspace`,
+  and `ohf-ml-datagen` were not re-run on `0eebfc0`. CI Linux Rust on this
+  head did succeed, including clippy.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
