@@ -172,6 +172,18 @@ def test_mycall_l1_header_peer_l1_harq_and_acm_session_reset() -> None:
     assert cli.acm.snr_ewma_db is None and cli.acm.evm_ewma_db is None
     assert cli.acm.consecutive_failures == 0
     assert cli.acm.update_from_feedback(rx_snr_db=5.0, rx_evm_db=-1.0, peer_recommended_gear="G1", acked=True, rv_used=0) == "G1"
+
+    # Narrow-only with a Phase B initial_gear (not on the legacy ladder) falls back to N1 on reset;
+    # wide mode with a narrow-only initial_gear falls back to G2 on reset.
+    for init_g in ("G2", "N4", "N2H"):
+        n_eng = OpenHFLinkEngine("HB9BRJ-2", hub.register(f"HB9BRJ-{init_g}"), initial_gear=init_g, narrow_only=True)
+        n_eng.acm.reset_to("G0")
+        n_eng._reset_session_state()
+        assert n_eng.acm.current_gear.gear_id == "N1", (init_g, n_eng.acm.current_gear.gear_id)
+    w_eng = OpenHFLinkEngine("HB9BRJ-3", hub.register("HB9BRJ-3"), initial_gear="N2", narrow_only=False)
+    w_eng.acm.reset_to("G0")
+    w_eng._reset_session_state()
+    assert w_eng.acm.current_gear.gear_id == "G2"
     print("[PASS] MYCALL L1 header, peer_l1_callsign HARQ NACK, and ACM session reset verified")
 
 

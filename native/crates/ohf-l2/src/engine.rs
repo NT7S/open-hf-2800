@@ -1215,10 +1215,12 @@ impl EngineState {
         self.peer_narrow_v2 = false;
         self.last_conn_ack_gear = None;
         self.acm.set_extended_narrow(false);
-        let init_g = if self.narrow_only && !self.init_initial_gear.is_narrow() {
+        let init_g = if self.acm.index_of(self.init_initial_gear).is_some() {
+            self.init_initial_gear
+        } else if self.narrow_only {
             GearId::N1
         } else {
-            self.init_initial_gear
+            GearId::G2
         };
         self.acm.reset_to(init_g);
         self.peer_supports_zstd = false;
@@ -7452,14 +7454,17 @@ impl EngineCore {
             let session_bound = ctrl_item.session_bound;
             let expect_peer_followup = ctrl_item.expect_peer_followup;
             let ends_disconnect = ctrl_item.ends_disconnect;
-            let is_id = matches!(
-                frm.ftype,
+            let is_id = match frm.ftype {
                 FrameType::IdFrame
-                    | FrameType::Disconnect
-                    | FrameType::Connect
-                    | FrameType::ConnAck
-                    | FrameType::ConnBusy
-            );
+                | FrameType::Disconnect
+                | FrameType::Connect
+                | FrameType::ConnBusy => true,
+                FrameType::ConnAck => {
+                    let local_base = self.state.lock().unwrap().local_addr.callsign.clone();
+                    frm.src.callsign.eq_ignore_ascii_case(&local_base)
+                }
+                _ => false,
+            };
 
             let gate_passed = Arc::new(AtomicBool::new(false));
             let held_or_gone = Arc::new(AtomicBool::new(false));
@@ -8797,6 +8802,11 @@ impl EngineCore {
                                 && sess_ok_p
                             {
                                 salvaged_ok = true;
+                                if !hdr.callsign.is_empty()
+                                    && !hdr.callsign.eq_ignore_ascii_case(&p_hdr.src.format_call())
+                                {
+                                    st.peer_l1_callsign = Some(hdr.callsign.clone());
+                                }
                                 st.frames_rx += 1;
                                 st.consecutive_link_timeouts = 0;
                                 st.last_peer_rx_mono = Some(self.clock.now());
@@ -16609,32 +16619,54 @@ mod tests {
             st.acm.evm_ewma_db = Some(-0.5);
             st.acm.consecutive_failures = 2;
             st.acm.consecutive_rv0_acks = 1;
+            st.acm.consecutive_lower_recs = 1;
             let _ = st.finish_disconnect_to_idle_locked();
             assert_eq!(st.acm.current_gear().gear_id, init_g);
             assert_eq!(st.acm.snr_ewma_db, None);
             assert_eq!(st.acm.evm_ewma_db, None);
             assert_eq!(st.acm.consecutive_failures, 0);
             assert_eq!(st.acm.consecutive_rv0_acks, 0);
+            assert_eq!(st.acm.consecutive_lower_recs, 0);
 
             // Session 2 CONN_ACK at +5 dB SNR recommending G1 now steps initial -> G1 (wide), not G0 -> N1.
             let next = st.acm.update_from_feedback(Some(5.0), Some(-1.0), Some(GearId::G1), true, 0);
             assert_eq!(next, GearId::G1);
         }
 
-        // In narrow-only mode with a wide configured initial_gear, reset restores N1.
+        // In narrow-only mode with a wide OR Phase B initial_gear (not on the legacy narrow ladder
+        // after set_extended_narrow(false)), reset restores N1 instead of staying stuck at G0.
         let hub = SimChannelHub::new();
-        let nrig = hub.attach("HB9BRJ-2");
-        let mut ncfg = EngineConfig::new("HB9BRJ-2");
-        ncfg.narrow_only = true;
-        ncfg.initial_gear = GearId::G2;
-        let neng = OpenHFLinkEngine::new(ncfg, nrig, None, None).unwrap();
-        {
+        for init_g in [GearId::G2, GearId::N4, GearId::N2H] {
+            let nrig = hub.attach("HB9BRJ-2");
+            let mut ncfg = EngineConfig::new("HB9BRJ-2");
+            ncfg.narrow_only = true;
+            ncfg.initial_gear = init_g;
+            let neng = OpenHFLinkEngine::new(ncfg, nrig, None, None).unwrap();
             let mut st = neng.core.state.lock().unwrap();
             st.acm.reset_to(GearId::G0);
             st.acm.snr_ewma_db = Some(-3.0);
+            st.acm.consecutive_lower_recs = 1;
             let _ = st.reset_session_state_locked(false);
-            assert_eq!(st.acm.current_gear().gear_id, GearId::N1);
+            assert_eq!(
+                st.acm.current_gear().gear_id,
+                GearId::N1,
+                "narrow reset with init_initial_gear={init_g:?} must fall back to N1"
+            );
             assert_eq!(st.acm.snr_ewma_db, None);
+            assert_eq!(st.acm.consecutive_lower_recs, 0);
+        }
+
+        // Wide mode with a narrow-only initial_gear falls back to G2 on reset (not stuck at G0).
+        let wrig = hub.attach("HB9BRJ-3");
+        let mut wcfg = EngineConfig::new("HB9BRJ-3");
+        wcfg.narrow_only = false;
+        wcfg.initial_gear = GearId::N2;
+        let weng = OpenHFLinkEngine::new(wcfg, wrig, None, None).unwrap();
+        {
+            let mut st = weng.core.state.lock().unwrap();
+            st.acm.reset_to(GearId::G0);
+            let _ = st.reset_session_state_locked(false);
+            assert_eq!(st.acm.current_gear().gear_id, GearId::G2);
         }
     }
 }

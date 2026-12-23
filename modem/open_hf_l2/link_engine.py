@@ -708,7 +708,11 @@ class OpenHFLinkEngine:
         self.peer_narrow_v2 = False
         self._last_conn_ack_gear = None
         self.acm.set_extended_narrow(False)
-        init_g = "N1" if (self.narrow_only and not is_narrow_gear(self._init_initial_gear)) else self._init_initial_gear
+        init_g = (
+            self._init_initial_gear
+            if self._init_initial_gear in self.acm.index_map
+            else ("N1" if self.narrow_only else "G2")
+        )
         self.acm.reset_to(init_g)
         self._conn_ack_received = False
         self._last_connect_seq = None
@@ -3392,13 +3396,15 @@ class OpenHFLinkEngine:
                 frm = ctrl_item.frame
                 g = ctrl_item.gear_id
                 c_hz = ctrl_item.carrier_hz
-                is_id = frm.ftype in (
-                    FrameType.ID_FRAME,
-                    FrameType.DISCONNECT,
-                    FrameType.CONNECT,
-                    FrameType.CONN_ACK,
-                    FrameType.CONN_BUSY,
-                )
+                if frm.ftype == FrameType.CONN_ACK:
+                    is_id = frm.src.callsign.upper() == self.local_addr.callsign.upper()
+                else:
+                    is_id = frm.ftype in (
+                        FrameType.ID_FRAME,
+                        FrameType.DISCONNECT,
+                        FrameType.CONNECT,
+                        FrameType.CONN_BUSY,
+                    )
                 ctrl_gate_passed = False
                 ctrl_held_or_gone = False
 
@@ -4882,6 +4888,8 @@ class OpenHFLinkEngine:
                             and sess_ok_p
                         ):
                             salvaged_ok = True
+                            if rx.header.callsign and rx.header.callsign.upper() != p_hdr.src.format().upper():
+                                self._peer_l1_callsign = rx.header.callsign
                             self.frames_rx += 1
                             self._consecutive_link_timeouts = 0
                             self._last_peer_rx_mono = time.monotonic()

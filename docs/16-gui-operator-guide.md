@@ -184,7 +184,7 @@ Choose your PTT driver:
     - Grey **`TX CHECK: --`**: No wide-gear peer reports yet.
     - Amber **`TX UNCONF (-21.0 dB)`**: Reports received, none yet ≤ −26 dB EVM (normal on noisy/fading paths).
     - Green **`TX CLEAN (-27.5 dB)`**: Peer measured ≤ −26 dB EVM — proves your transmitter splatter is well inside the 2.8 kHz Part 97 limit with margin.
-    - Red **`CHECK ALC (-16.0 dB)`**: 10+ reports all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
+    - Red **`CHECK ALC (-16.0 dB)`**: 10+ strong-path reports (**≥ +20 dB SNR** with ≥ 3.5 dB SNR/EVM divergence) all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
   - **Live Operator Coaching & Channel Health (`ohf-app::coaching`):**
     - **Channel-Health Strip:** Shows live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` so you can see immediately why ACM is holding a lower gear vs. climbing.
     - **`TX DRIVE HOT` & `NARROW IF FILTER` coaching pills:** Automatically flags flat-channel TX EVM/SNR divergence (ALC/drive too hot) or consistent outer-edge IF filter roll-off, paired with a compact **16-bin `H(f)` passband sparkline** next to the constellation.
