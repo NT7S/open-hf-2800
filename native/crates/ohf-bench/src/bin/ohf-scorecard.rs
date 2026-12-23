@@ -270,6 +270,10 @@ fn main() {
                 })
             });
 
+            if !max_idle_gap.is_finite() || max_idle_gap < 0.0 {
+                eprintln!("Invalid --max-idle-gap: {max_idle_gap} (must be a finite number >= 0; use 0 to disable)");
+                std::process::exit(2);
+            }
             let opts = GradeOptions {
                 max_idle_gap_sec: max_idle_gap,
                 split_sessions: !no_split,
@@ -325,11 +329,8 @@ fn main() {
                 }
             }
             if let Some(p) = json_out {
-                let txt = if reports.len() == 1 {
-                    serde_json::to_string_pretty(&reports[0]).unwrap()
-                } else {
-                    serde_json::to_string_pretty(&reports).unwrap()
-                };
+                // Always emit a JSON array (consistent with `ohf-scorecard sim --json-out`).
+                let txt = serde_json::to_string_pretty(&reports).unwrap();
                 fs::write(&p, txt).expect("write json_out");
             }
             if let Some(p) = html_out {

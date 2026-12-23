@@ -107,6 +107,8 @@ pub struct ParsedRxEvent {
     pub hdr_ok: bool,
     pub pay_ok: bool,
     pub ftype: String,
+    #[serde(default)]
+    pub stream_id: Option<u8>,
     pub src: String,
     pub dst: String,
     pub gear: String,
@@ -127,12 +129,17 @@ pub struct ParsedRxEvent {
 pub struct ParsedSessionLog {
     pub callsign: String,
     pub dial_freq_hz: Option<f64>,
+    pub dial_freq_events: Vec<(f64, f64)>,
     pub narrow_only: bool,
+    /// True when this `ParsedSessionLog` was synthesized as a receiver view from a sender's
+    /// `acm_step` SACK feedback (so wide-mode `G0`/`N1` fallback SNR is already wide-normalized).
+    pub is_sack_synthesized: bool,
     pub tx_events: Vec<ParsedTxEvent>,
     pub rx_events: Vec<ParsedRxEvent>,
     pub acm_steps: Vec<ParsedAcmStep>,
     pub cw_id_events: Vec<(f64, f64)>,
     pub cw_id_sec: f64,
+    pub start_unix_sec: Option<f64>,
     pub start_utc_hour: Option<f64>,
     /// UTC `(year, month)` of the first timestamped event (selects the VOACAP month).
     pub start_utc_year_month: Option<(i32, u32)>,
@@ -240,24 +247,64 @@ fn load_session_input_capped(
             path.display()
         ));
     }
-    // Prefer `logs/*.jsonl`, and sort descending so newest UTC filename (`YYYYMMDD_HHMMSSZ`) wins.
+    // Prefer `logs/ohf_session_*.jsonl` over other `*.jsonl` (notably `logs/ohfd_decodes_*.jsonl`,
+    // which otherwise sorts higher in ASCII because `'d' > '_'`), newest UTC filename first.
     jsonl_names.sort_by(|a, b| {
-        let a_logs = a.starts_with("logs/");
-        let b_logs = b.starts_with("logs/");
-        b_logs.cmp(&a_logs).then_with(|| b.cmp(a))
+        let rank = |s: &str| -> u8 {
+            let lower = s.to_ascii_lowercase();
+            let is_ohfd = lower.contains("ohfd_decodes");
+            let is_sess = lower.contains("ohf_session");
+            let in_logs = lower.starts_with("logs/");
+            match (is_ohfd, is_sess, in_logs) {
+                (false, true, true) => 4,
+                (false, true, false) => 3,
+                (false, false, true) => 2,
+                (false, false, false) => 1,
+                (true, _, _) => 0,
+            }
+        };
+        rank(b).cmp(&rank(a)).then_with(|| b.cmp(a))
     });
-    let chosen_name = jsonl_names[0].clone();
 
-    let jsonl_txt = {
-        let entry = archive
-            .by_name(&chosen_name)
-            .map_err(|e| format!("extract {chosen_name} from {}: {e}", path.display()))?;
-        read_text_capped(
-            entry,
-            max_jsonl_bytes,
-            &format!("{chosen_name} from {}", path.display()),
-        )?
-    };
+    // Pick the newest session log that actually contains data/session activity; fall back to the
+    // first non-empty log if none have traffic (e.g., an idle/startup-only test bundle).
+    let mut chosen_name = jsonl_names[0].clone();
+    let mut chosen_parsed: Option<ParsedSessionLog> = None;
+    let mut first_parsed: Option<ParsedSessionLog> = None;
+    for cand_name in &jsonl_names {
+        let lower = cand_name.to_ascii_lowercase();
+        if lower.contains("ohfd_decodes") && first_parsed.is_some() {
+            continue;
+        }
+        let jsonl_txt = {
+            let entry = archive
+                .by_name(cand_name)
+                .map_err(|e| format!("extract {cand_name} from {}: {e}", path.display()))?;
+            read_text_capped(
+                entry,
+                max_jsonl_bytes,
+                &format!("{cand_name} from {}", path.display()),
+            )?
+        };
+        let parsed = parse_session_jsonl_str(&jsonl_txt)?;
+        let has_traffic = parsed
+            .tx_events
+            .iter()
+            .any(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
+            || parsed
+                .rx_events
+                .iter()
+                .any(|r| r.hdr_ok && (is_data_bearing_ftype(&r.ftype) || !r.pay_ok));
+        if first_parsed.is_none() {
+            first_parsed = Some(parsed.clone());
+            chosen_name = cand_name.clone();
+        }
+        if has_traffic {
+            chosen_name = cand_name.clone();
+            chosen_parsed = Some(parsed);
+            break;
+        }
+    }
 
     let mut hints = BundleReportHints {
         source_entry: chosen_name,
@@ -306,14 +353,32 @@ fn load_session_input_capped(
         }
     }
 
-    let mut parsed = parse_session_jsonl_str(&jsonl_txt)?;
+    let mut parsed = chosen_parsed
+        .or(first_parsed)
+        .ok_or_else(|| format!("no readable .jsonl session log found inside {}", path.display()))?;
     if parsed.callsign.is_empty() {
         if let Some(cs) = &hints.callsign {
             parsed.callsign = cs.clone();
         }
     }
     if let Some(n) = hints.narrow_only {
-        parsed.narrow_only = parsed.narrow_only || n;
+        // Only apply hint narrow_only when the log itself has no burst gear evidence; actual
+        // session gears take precedence when an operator toggles Wide/Narrow live.
+        let has_wide_gear = parsed
+            .tx_events
+            .iter()
+            .filter_map(|t| parse_gear_str(&t.gear))
+            .chain(
+                parsed
+                    .rx_events
+                    .iter()
+                    .filter(|r| r.hdr_ok)
+                    .filter_map(|r| parse_gear_str(&r.gear)),
+            )
+            .any(|g| !g.is_narrow());
+        if !has_wide_gear {
+            parsed.narrow_only = parsed.narrow_only || n;
+        }
     }
     Ok((parsed, Some(hints)))
 }
@@ -343,9 +408,8 @@ pub fn synthesize_metadata_from_hints(
         ant_gain_a_dbi: 0.0,
         ant_gain_b_dbi: 0.0,
         rx_noise_env: "rural".to_owned(),
-        utc_hour: log_a
-            .start_utc_hour
-            .or_else(|| log_b.and_then(|b| b.start_utc_hour)),
+        // Leave `utc_hour: None` so per-session grading uses each slice's exact UTC hour.
+        utc_hour: None,
         ptt_turnaround_sec: Some(0.30),
         payload_bytes: None,
     })
@@ -358,6 +422,7 @@ pub fn load_session_jsonl(path: &Path) -> Result<ParsedSessionLog, String> {
 pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
     let mut callsign = String::new();
     let mut dial_freq_hz = None;
+    let mut dial_freq_events: Vec<(f64, f64)> = Vec::new();
     let mut narrow_only = false;
     let mut tx_events = Vec::new();
     let mut rx_events = Vec::new();
@@ -404,13 +469,21 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                 if let Some(n) = obj.get("narrow_only").and_then(Value::as_bool) {
                     narrow_only = n;
                 }
-                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64) {
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64).filter(|&f| f > 0.0) {
                     dial_freq_hz = Some(f);
+                    dial_freq_events.push((ts_sec, f));
                 }
             }
-            "qsy" => {
-                if let Some(f) = obj.get("freq_hz").and_then(Value::as_f64) {
+            "qsy" | "dial_changed" => {
+                if let Some(f) = obj
+                    .get("freq_hz")
+                    .or_else(|| obj.get("new_freq_hz"))
+                    .or_else(|| obj.get("dial_freq_hz"))
+                    .and_then(Value::as_f64)
+                    .filter(|&f| f > 0.0)
+                {
                     dial_freq_hz = Some(f);
+                    dial_freq_events.push((ts_sec, f));
                 }
             }
             "cw_id_tx" => {
@@ -450,8 +523,9 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                     .get("narrow_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(narrow_only);
-                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64) {
-                    if dial_freq_hz.is_none() && f > 0.0 {
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64).filter(|&f| f > 0.0) {
+                    dial_freq_events.push((ts_sec, f));
+                    if dial_freq_hz.is_none() {
                         dial_freq_hz = Some(f);
                     }
                 }
@@ -469,8 +543,9 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                 });
             }
             "tx" => {
-                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64) {
-                    if dial_freq_hz.is_none() && f > 0.0 {
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64).filter(|&f| f > 0.0) {
+                    dial_freq_events.push((ts_sec, f));
+                    if dial_freq_hz.is_none() {
                         dial_freq_hz = Some(f);
                     }
                 }
@@ -523,6 +598,12 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                     })
                     .unwrap_or_default();
 
+                if let Some(f) = obj.get("dial_freq_hz").and_then(Value::as_f64).filter(|&f| f > 0.0) {
+                    dial_freq_events.push((ts_sec, f));
+                    if dial_freq_hz.is_none() {
+                        dial_freq_hz = Some(f);
+                    }
+                }
                 rx_events.push(ParsedRxEvent {
                     ts_sec,
                     hdr_ok,
@@ -532,6 +613,10 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
+                    stream_id: obj
+                        .get("stream_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v).ok()),
                     src: obj
                         .get("src")
                         .and_then(Value::as_str)
@@ -575,15 +660,63 @@ pub fn parse_session_jsonl_str(txt: &str) -> Result<ParsedSessionLog, String> {
     Ok(ParsedSessionLog {
         callsign,
         dial_freq_hz,
+        dial_freq_events,
         narrow_only,
+        is_sack_synthesized: false,
         tx_events,
         rx_events,
         acm_steps,
         cw_id_events,
         cw_id_sec,
+        start_unix_sec: t0_unix,
         start_utc_hour,
         start_utc_year_month,
     })
+}
+
+fn base_callsign(call: &str) -> &str {
+    call.split('-').next().unwrap_or(call)
+}
+
+fn same_station(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && base_callsign(a).eq_ignore_ascii_case(base_callsign(b))
+}
+
+fn recompute_slice_narrow(
+    tx_events: &[ParsedTxEvent],
+    rx_events: &[ParsedRxEvent],
+    acm_steps: &[ParsedAcmStep],
+    fallback: bool,
+) -> bool {
+    if !acm_steps.is_empty() {
+        return acm_steps.iter().all(|a| a.narrow_only);
+    }
+    let mut gears = tx_events
+        .iter()
+        .filter_map(|t| parse_gear_str(&t.gear))
+        .chain(
+            rx_events
+                .iter()
+                .filter(|r| r.hdr_ok)
+                .filter_map(|r| parse_gear_str(&r.gear)),
+        )
+        .peekable();
+    if gears.peek().is_some() {
+        gears.all(|g| g.is_narrow())
+    } else {
+        fallback
+    }
+}
+
+fn utc_hour_and_ym_from_unix(unix_sec: f64) -> Option<(f64, (i32, u32))> {
+    if !unix_sec.is_finite() {
+        return None;
+    }
+    let whole = unix_sec.floor() as i64;
+    let nanos = ((unix_sec - unix_sec.floor()) * 1e9).round().clamp(0.0, 999_999_999.0) as u32;
+    let dt = DateTime::<Utc>::from_timestamp(whole, nanos)?;
+    let hr = ((dt.timestamp().rem_euclid(86_400)) as f64) / 3600.0;
+    Some((hr, (dt.year(), dt.month())))
 }
 
 /// Frame types that carry forward (graded) data: file/stream bursts and unaddressed sounding
@@ -593,9 +726,10 @@ fn is_data_bearing_ftype(ftype: &str) -> bool {
 }
 
 /// Split a multi-QSO daemon session log into individual QSO slices at `CONNECT` / `DISCONNECT`
-/// boundaries (keeping duplicate `CONNECT` retries within the same session together).
+/// boundaries (keeping duplicate `CONNECT` retries within the same session together, preserving
+/// pre-`CONNECT` `DGRAM`s, ignoring overheard third-party `CONNECT`s, and resolving per-session
+/// `dial_freq_hz`, `narrow_only`, and UTC rollover).
 pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
-    // Collect session start timestamps by walking TX and RX control events chronologically.
     #[derive(Clone, Copy)]
     enum Ev {
         Connect(f64),
@@ -607,7 +741,9 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
         match t.ftype.as_str() {
             "CONNECT" => timeline.push(Ev::Connect(t.ts_sec)),
             "DISCONNECT" => timeline.push(Ev::Disconnect(t.ts_sec)),
-            "CONN_ACK" | "DATA" | "DATA_BURST" | "SACK" => timeline.push(Ev::SessionTraffic(t.ts_sec)),
+            "CONN_ACK" | "DATA" | "DATA_BURST" | "SACK" | "SHORT_SACK" | "DGRAM" => {
+                timeline.push(Ev::SessionTraffic(t.ts_sec));
+            }
             _ => {}
         }
     }
@@ -615,10 +751,16 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
         if !r.hdr_ok {
             continue;
         }
+        let involves_us = log.callsign.is_empty()
+            || same_station(&r.dst, &log.callsign)
+            || same_station(&r.src, &log.callsign);
         match r.ftype.as_str() {
-            "CONNECT" => timeline.push(Ev::Connect(r.ts_sec)),
-            "DISCONNECT" => timeline.push(Ev::Disconnect(r.ts_sec)),
-            "CONN_ACK" | "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL" | "SACK" | "SHORT_SACK" => {
+            "CONNECT" if involves_us => timeline.push(Ev::Connect(r.ts_sec)),
+            "DISCONNECT" if involves_us => timeline.push(Ev::Disconnect(r.ts_sec)),
+            "CONN_ACK" | "DATA" | "DATA_BURST" | "DATA_BURST_PARTIAL" | "SACK" | "SHORT_SACK"
+            | "DGRAM"
+                if involves_us || r.dst.eq_ignore_ascii_case("CQ") =>
+            {
                 timeline.push(Ev::SessionTraffic(r.ts_sec));
             }
             _ => {}
@@ -635,48 +777,66 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
     });
 
     let mut cut_starts: Vec<f64> = Vec::new();
+    let mut cut_ends: Vec<Option<f64>> = Vec::new();
     let mut in_session = false;
     let mut had_traffic_or_disconnect = false;
-    let mut last_connect_ts = f64::NEG_INFINITY;
+    let mut first_connect_ts = f64::NEG_INFINITY;
 
     for ev in timeline {
         match ev {
             Ev::Connect(t) => {
                 let is_dup_retry =
-                    in_session && !had_traffic_or_disconnect && (t - last_connect_ts) <= 45.0;
+                    in_session && !had_traffic_or_disconnect && (t - first_connect_ts) <= 45.0;
                 if !is_dup_retry {
                     cut_starts.push(t);
+                    cut_ends.push(None);
                     in_session = true;
                     had_traffic_or_disconnect = false;
+                    first_connect_ts = t;
                 }
-                last_connect_ts = t;
             }
             Ev::SessionTraffic(t) => {
                 if !in_session {
                     cut_starts.push(t);
+                    cut_ends.push(None);
                     in_session = true;
                 }
                 had_traffic_or_disconnect = true;
             }
-            Ev::Disconnect(_) => {
+            Ev::Disconnect(t) => {
                 if in_session {
                     had_traffic_or_disconnect = true;
+                    // Allow up to 15 s after DISCONNECT for a trailing EOT CW ID.
+                    if let Some(last_end) = cut_ends.last_mut() {
+                        *last_end = Some(t + 15.0);
+                    }
                 }
             }
         }
     }
 
-    if cut_starts.len() <= 1 {
-        return vec![log.clone()];
+    if cut_starts.is_empty() {
+        let mut single = log.clone();
+        single.narrow_only = recompute_slice_narrow(
+            &single.tx_events,
+            &single.rx_events,
+            &single.acm_steps,
+            single.narrow_only,
+        );
+        return vec![single];
     }
 
     let mut slices = Vec::with_capacity(cut_starts.len());
     for i in 0..cut_starts.len() {
         let start = cut_starts[i] - 0.001;
-        let end = if i + 1 < cut_starts.len() {
+        let next_start = if i + 1 < cut_starts.len() {
             cut_starts[i + 1] - 0.001
         } else {
             f64::INFINITY
+        };
+        let end = match cut_ends[i] {
+            Some(disc_end) => disc_end.min(next_start),
+            None => next_start,
         };
         let base = cut_starts[i];
 
@@ -720,7 +880,7 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
 
         let has_data = tx_events
             .iter()
-            .any(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
+            .any(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST" | "DGRAM"))
             || rx_events
                 .iter()
                 .any(|r| r.hdr_ok && is_data_bearing_ftype(&r.ftype));
@@ -728,156 +888,211 @@ pub fn split_session_log(log: &ParsedSessionLog) -> Vec<ParsedSessionLog> {
             continue;
         }
 
-        let slice_narrow = if !acm_steps.is_empty() {
-            acm_steps.iter().all(|a| a.narrow_only)
-        } else {
-            let mut gears = tx_events
-                .iter()
-                .filter_map(|t| parse_gear_str(&t.gear))
-                .chain(
-                    rx_events
-                        .iter()
-                        .filter(|r| r.hdr_ok)
-                        .filter_map(|r| parse_gear_str(&r.gear)),
-                )
-                .peekable();
-            if gears.peek().is_some() {
-                gears.all(|g| g.is_narrow())
-            } else {
-                log.narrow_only
-            }
+        // Resolve the active dial frequency during this slice's actual traffic span (not up to
+        // `next_start`, because operators QSY before starting the *next* session's CONNECT).
+        let last_traffic_ts = tx_events
+            .iter()
+            .map(|e| e.ts_sec + base)
+            .chain(rx_events.iter().map(|e| e.ts_sec + base))
+            .fold(base, f64::max);
+        let slice_dial_hz = log
+            .dial_freq_events
+            .iter()
+            .rev()
+            .find(|&&(t, _)| t >= start && t <= last_traffic_ts + 0.001)
+            .or_else(|| log.dial_freq_events.iter().rev().find(|&&(t, _)| t <= start))
+            .map(|&(_, f)| f)
+            .or(log.dial_freq_hz);
+        let slice_dial_events: Vec<(f64, f64)> = log
+            .dial_freq_events
+            .iter()
+            .filter(|&&(t, _)| t >= start && t <= last_traffic_ts + 0.001)
+            .map(|&(t, f)| ((t - base).max(0.0), f))
+            .collect();
+
+        let slice_narrow =
+            recompute_slice_narrow(&tx_events, &rx_events, &acm_steps, log.narrow_only);
+
+        let slice_unix = log.start_unix_sec.map(|u| u + base);
+        let (slice_utc_hour, slice_ym) = match slice_unix.and_then(utc_hour_and_ym_from_unix) {
+            Some((hr, ym)) => (Some(hr), Some(ym)),
+            None => (
+                log.start_utc_hour
+                    .map(|h| (h + base / 3600.0).rem_euclid(24.0)),
+                log.start_utc_year_month,
+            ),
         };
 
         slices.push(ParsedSessionLog {
             callsign: log.callsign.clone(),
-            dial_freq_hz: log.dial_freq_hz,
+            dial_freq_hz: slice_dial_hz,
+            dial_freq_events: slice_dial_events,
             narrow_only: slice_narrow,
+            is_sack_synthesized: false,
             tx_events,
             rx_events,
             acm_steps,
             cw_id_events,
             cw_id_sec,
-            start_utc_hour: log
-                .start_utc_hour
-                .map(|h| (h + base / 3600.0).rem_euclid(24.0)),
-            start_utc_year_month: log.start_utc_year_month,
+            start_unix_sec: slice_unix,
+            start_utc_hour: slice_utc_hour,
+            start_utc_year_month: slice_ym,
         });
     }
 
     if slices.is_empty() {
-        vec![log.clone()]
+        let mut single = log.clone();
+        single.narrow_only = recompute_slice_narrow(
+            &single.tx_events,
+            &single.rx_events,
+            &single.acm_steps,
+            single.narrow_only,
+        );
+        vec![single]
     } else {
         slices
     }
 }
 
 /// Reconstruct a synthetic receiver (`log_b`) view from a sender's own log using its TX
-/// `DATA`/`DATA_BURST` events paired with the peer's SACK SNR/EVM reports logged in `acm_step`.
+/// `DATA`/`DATA_BURST` events paired chronologically with the peer's SACK SNR/EVM reports logged in
+/// `acm_step` (`sack_ack`, `sack_nack`, `sack_partial`, `sack_late_rechunk`).
 ///
 /// Returns `None` if there are no acked TX data bursts backed by peer SNR reports (e.g. a
 /// sender-only log without `acm_step` telemetry).
 pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<ParsedSessionLog> {
-    let mut tx_by_seq: BTreeMap<u16, Vec<&ParsedTxEvent>> = BTreeMap::new();
-    for t in &tx_log.tx_events {
-        if matches!(t.ftype.as_str(), "DATA" | "DATA_BURST") {
-            tx_by_seq.entry(t.seq).or_default().push(t);
-        }
-    }
-    if tx_by_seq.is_empty() {
+    let data_tx: Vec<&ParsedTxEvent> = tx_log
+        .tx_events
+        .iter()
+        .filter(|t| matches!(t.ftype.as_str(), "DATA" | "DATA_BURST"))
+        .collect();
+    if data_tx.is_empty() {
         return None;
     }
 
-    let mut acks_by_seq: BTreeMap<u16, Vec<&ParsedAcmStep>> = BTreeMap::new();
-    for a in &tx_log.acm_steps {
-        if matches!(a.trigger.as_str(), "sack_ack" | "sack_nack") && a.peer_snr_db.is_some() {
-            acks_by_seq.entry(a.seq).or_default().push(a);
-        }
-    }
-    if acks_by_seq.is_empty() {
+    let mut sack_steps: Vec<&ParsedAcmStep> = tx_log
+        .acm_steps
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.trigger.as_str(),
+                "sack_ack" | "sack_nack" | "sack_partial" | "sack_late_rechunk"
+            ) && a.peer_snr_db.is_some()
+        })
+        .collect();
+    if sack_steps.is_empty() {
         return None;
     }
+    sack_steps.sort_by(|a, b| a.ts_sec.total_cmp(&b.ts_sec));
 
     let mut peer_call = String::new();
     let mut rx_events: Vec<ParsedRxEvent> = Vec::new();
     let mut narrow_votes = 0usize;
     let mut wide_votes = 0usize;
     let mut acked_count = 0usize;
+    let mut consumed_tx_idx: Vec<bool> = vec![false; data_tx.len()];
 
-    for (seq, attempts) in &tx_by_seq {
-        let Some(steps) = acks_by_seq.get(seq) else {
+    for step in sack_steps {
+        if peer_call.is_empty() && !step.peer.is_empty() {
+            peer_call = step.peer.clone();
+        }
+        if step.narrow_only {
+            narrow_votes += 1;
+        } else {
+            wide_votes += 1;
+        }
+        let Some(snr_db) = step.peer_snr_db else {
             continue;
         };
-        for step in steps {
-            if peer_call.is_empty() && !step.peer.is_empty() {
-                peer_call = step.peer.clone();
+
+        // Match chronologically: latest unconsumed TX with matching seq at or before step.ts_sec,
+        // preferring matching `rv == step.rv_used` (while falling back to any rv for e.g. RV3
+        // timeout-retransmit ACKs that log `rv_used = 1`).
+        let mut best_idx: Option<usize> = None;
+        for (i, t) in data_tx.iter().enumerate() {
+            if t.seq == step.seq
+                && t.ts_sec <= step.ts_sec + 1.0
+                && !consumed_tx_idx[i]
+                && (t.rv == step.rv_used
+                    || best_idx.is_none_or(|b| data_tx[b].rv != step.rv_used))
+            {
+                best_idx = Some(i);
             }
-            if step.narrow_only {
-                narrow_votes += 1;
-            } else {
-                wide_votes += 1;
-            }
-            let Some(snr_db) = step.peer_snr_db else {
-                continue;
-            };
-            let matched_tx = attempts
-                .iter()
-                .rev()
-                .find(|t| t.rv == step.rv_used)
-                .copied()
-                .unwrap_or_else(|| *attempts.last().unwrap());
-            let gear = if !matched_tx.gear.is_empty() {
-                matched_tx.gear.clone()
-            } else {
-                step.tx_gear.clone()
-            };
-            if step.acked {
-                acked_count += 1;
-                rx_events.push(ParsedRxEvent {
-                    ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
-                    hdr_ok: true,
-                    pay_ok: true,
-                    ftype: matched_tx.ftype.clone(),
-                    src: tx_log.callsign.clone(),
-                    dst: if !matched_tx.dst.is_empty() {
-                        matched_tx.dst.clone()
-                    } else {
-                        peer_call.clone()
-                    },
-                    gear,
-                    seq: *seq,
-                    rv: step.rv_used,
-                    harq_rvs: attempts.len().max(1),
-                    payload_bytes: matched_tx.wire_bytes,
-                    snr_db,
-                    evm_db: step.peer_evm_db,
-                    delay_spread_ms: 0.0,
-                    coherence: 0.99,
-                    doppler_hz: 0.5,
-                    blanked_frac: 0.0,
-                    h_profile_db: Vec::new(),
-                });
-            } else {
-                rx_events.push(ParsedRxEvent {
-                    ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
-                    hdr_ok: true,
-                    pay_ok: false,
-                    ftype: String::new(),
-                    src: tx_log.callsign.clone(),
-                    dst: peer_call.clone(),
-                    gear,
-                    seq: *seq,
-                    rv: step.rv_used,
-                    harq_rvs: (step.rv_used as usize) + 1,
-                    payload_bytes: matched_tx.wire_bytes,
-                    snr_db,
-                    evm_db: step.peer_evm_db,
-                    delay_spread_ms: 0.0,
-                    coherence: 0.99,
-                    doppler_hz: 0.5,
-                    blanked_frac: 0.0,
-                    h_profile_db: Vec::new(),
-                });
-            }
+        }
+        let Some(idx) = best_idx else {
+            continue;
+        };
+        consumed_tx_idx[idx] = true;
+        let matched_tx = data_tx[idx];
+
+        // Count attempts for this seq leading up to `step.ts_sec` within the current retry run.
+        let attempt_count = data_tx[..=idx]
+            .iter()
+            .rev()
+            .take_while(|t| (matched_tx.ts_sec - t.ts_sec) <= 120.0)
+            .filter(|t| t.seq == step.seq)
+            .count()
+            .max(1);
+
+        let gear = if !matched_tx.gear.is_empty() {
+            matched_tx.gear.clone()
+        } else {
+            step.tx_gear.clone()
+        };
+        let is_ok = step.acked
+            || matches!(
+                step.trigger.as_str(),
+                "sack_partial" | "sack_late_rechunk"
+            );
+        if is_ok {
+            acked_count += 1;
+            rx_events.push(ParsedRxEvent {
+                ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
+                hdr_ok: true,
+                pay_ok: true,
+                ftype: matched_tx.ftype.clone(),
+                stream_id: None,
+                src: tx_log.callsign.clone(),
+                dst: if !matched_tx.dst.is_empty() {
+                    matched_tx.dst.clone()
+                } else {
+                    peer_call.clone()
+                },
+                gear,
+                seq: step.seq,
+                rv: matched_tx.rv,
+                harq_rvs: attempt_count,
+                payload_bytes: matched_tx.wire_bytes,
+                snr_db,
+                evm_db: step.peer_evm_db,
+                delay_spread_ms: 0.0,
+                coherence: 0.99,
+                doppler_hz: 0.5,
+                blanked_frac: 0.0,
+                h_profile_db: Vec::new(),
+            });
+        } else {
+            rx_events.push(ParsedRxEvent {
+                ts_sec: matched_tx.ts_sec + matched_tx.dur_sec,
+                hdr_ok: true,
+                pay_ok: false,
+                ftype: String::new(),
+                stream_id: None,
+                src: tx_log.callsign.clone(),
+                dst: peer_call.clone(),
+                gear,
+                seq: step.seq,
+                rv: matched_tx.rv,
+                harq_rvs: attempt_count,
+                payload_bytes: matched_tx.wire_bytes,
+                snr_db,
+                evm_db: step.peer_evm_db,
+                delay_spread_ms: 0.0,
+                coherence: 0.99,
+                doppler_hz: 0.5,
+                blanked_frac: 0.0,
+                h_profile_db: Vec::new(),
+            });
         }
     }
 
@@ -897,12 +1112,15 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
     Some(ParsedSessionLog {
         callsign: format!("{peer_call} (SACK)"),
         dial_freq_hz: tx_log.dial_freq_hz,
+        dial_freq_events: tx_log.dial_freq_events.clone(),
         narrow_only: narrow_votes > wide_votes,
+        is_sack_synthesized: true,
         tx_events: Vec::new(),
         rx_events,
         acm_steps: Vec::new(),
         cw_id_events: Vec::new(),
         cw_id_sec: 0.0,
+        start_unix_sec: tx_log.start_unix_sec,
         start_utc_hour: tx_log.start_utc_hour,
         start_utc_year_month: tx_log.start_utc_year_month,
     })
@@ -910,9 +1128,9 @@ pub fn synthesize_peer_rx_from_tx_log(tx_log: &ParsedSessionLog) -> Option<Parse
 
 /// Compute active transfer time and excluded silent operator idle pauses (`idle_pause_sec`).
 ///
-/// Only completely silent stretches between consecutive forward bursts exceeding
-/// `max_idle_gap_sec` (with zero TX, RX, SACK, HDR_ONLY, or CW ID activity in `all_activity_ts`)
-/// are excluded as operator idle time. Protocol stalls with active retries, SACKs, or HDR_ONLY
+/// Merges overlapping/nested burst intervals first, then sums all completely silent stretches
+/// exceeding `max_idle_gap_sec` (with zero relevant radio activity in `all_activity_ts`) and
+/// excludes them as operator idle time. Protocol stalls with active retries, SACKs, or HDR_ONLY
 /// failures remain fully counted in `active_sec`.
 fn compute_active_transfer_time(
     intervals: &[(f64, f64)],
@@ -922,26 +1140,51 @@ fn compute_active_transfer_time(
     if intervals.is_empty() {
         return (1.0, 0.0);
     }
-    let mut sorted: Vec<(f64, f64)> = intervals.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut sorted: Vec<(f64, f64)> = intervals
+        .iter()
+        .filter(|&&(s, e)| s.is_finite() && e.is_finite())
+        .map(|&(s, e)| (s, e.max(s)))
+        .collect();
+    if sorted.is_empty() {
+        return (1.0, 0.0);
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    let raw_span = (sorted.last().unwrap().1 - sorted.first().unwrap().0).max(1.0);
-    if max_idle_gap_sec <= 0.0 || sorted.len() < 2 {
+    // Merge overlapping or nested intervals so `raw_span` and inter-burst gaps stay monotonic.
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let raw_span = (merged.last().unwrap().1 - merged.first().unwrap().0).max(1.0);
+    if !max_idle_gap_sec.is_finite() || max_idle_gap_sec <= 0.0 || merged.len() < 2 {
         return (raw_span, 0.0);
     }
 
-    let mut act: Vec<f64> = all_activity_ts.to_vec();
+    let mut act: Vec<f64> = all_activity_ts
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .collect();
     act.sort_by(|a, b| a.total_cmp(b));
 
+    let margin = 2.0_f64.min(max_idle_gap_sec);
     let mut excluded = 0.0f64;
-    for w in sorted.windows(2) {
+    for w in merged.windows(2) {
         let end_prev = w[0].1;
         let start_next = w[1].0;
         let gap = start_next - end_prev;
         if gap <= max_idle_gap_sec {
             continue;
         }
-        // Find the longest completely silent sub-interval inside [end_prev, start_next].
+        // Exclude every completely silent sub-interval inside [end_prev, start_next] exceeding
+        // `max_idle_gap_sec`, preserving `margin` seconds of normal turnaround time.
         let mut cursor = end_prev;
         for &t in &act {
             if t <= end_prev {
@@ -952,14 +1195,13 @@ fn compute_active_transfer_time(
             }
             let silent = t - cursor;
             if silent > max_idle_gap_sec {
-                // Keep 2.0 s of normal turnaround margin and exclude the remaining dead air.
-                excluded += (silent - 2.0).max(0.0);
+                excluded += (silent - margin).max(0.0);
             }
             cursor = t;
         }
         let tail_silent = start_next - cursor;
         if tail_silent > max_idle_gap_sec {
-            excluded += (tail_silent - 2.0).max(0.0);
+            excluded += (tail_silent - margin).max(0.0);
         }
     }
 
@@ -974,6 +1216,49 @@ fn compute_active_transfer_time(
 /// holds the peer's `SACK`/control frames, so grading it would score the reverse control
 /// channel as if it were the forward transfer; that (and a log with no received data bursts at
 /// all) is refused with an `Err` explaining which log to pass.
+/// Extract an isolated bulk-file transfer slice (`stream_id == 2`, plus any `HDR_ONLY` bursts
+/// falling inside that file's time span) when a single QSO mixes interactive chat (`stream_id == 1`)
+/// and a substantial file transfer (`>= 1000 B` across `>= 2` bursts).
+fn extract_mixed_qso_bulk_file_rx(sess: &ParsedSessionLog) -> Option<ParsedSessionLog> {
+    let chat_count = sess
+        .rx_events
+        .iter()
+        .filter(|r| r.hdr_ok && r.pay_ok && r.stream_id == Some(1))
+        .count();
+    if chat_count < 2 {
+        return None;
+    }
+    let file_ok: Vec<&ParsedRxEvent> = sess
+        .rx_events
+        .iter()
+        .filter(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype) && r.stream_id == Some(2))
+        .collect();
+    let file_bytes: usize = file_ok.iter().map(|r| r.payload_bytes).sum();
+    if file_ok.len() < 2 || file_bytes < 1000 {
+        return None;
+    }
+    let t_start = file_ok.first().unwrap().ts_sec - 15.0;
+    let t_end = file_ok.last().unwrap().ts_sec + 1.0;
+
+    let rx_events: Vec<ParsedRxEvent> = sess
+        .rx_events
+        .iter()
+        .filter(|r| {
+            r.hdr_ok
+                && ((r.pay_ok && is_data_bearing_ftype(&r.ftype) && r.stream_id == Some(2))
+                    || (!r.pay_ok && r.ts_sec >= t_start && r.ts_sec <= t_end))
+        })
+        .cloned()
+        .collect();
+    let mut sub = sess.clone();
+    sub.rx_events = rx_events;
+    sub.tx_events.clear();
+    sub.acm_steps.clear();
+    sub.cw_id_events.clear();
+    sub.cw_id_sec = 0.0;
+    Some(sub)
+}
+
 pub fn grade_on_air_qso(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -997,7 +1282,8 @@ pub fn grade_on_air_qso(
 }
 
 /// Grade one or more on-air QSOs from `log_a` (and optional `log_b`), auto-splitting multi-QSO
-/// daemon logs and grading single-sided TX sessions from peer SACK feedback when `log_b` is `None`.
+/// daemon logs, grading single-sided TX sessions from peer SACK feedback, and isolating bulk file
+/// transfers inside mixed chat+file QSOs when `log_b` is `None`.
 pub fn grade_on_air_sessions(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -1014,16 +1300,24 @@ pub fn grade_on_air_sessions(
     }
 
     let sessions = split_session_log(log_a);
-    if sessions.len() <= 1 {
-        let s = sessions.first().unwrap_or(log_a);
-        let rep =
-            grade_single_leg_or_auto_tx(name, s, None, meta, space_weather, enable_voacap, opts)?;
-        return Ok(vec![rep]);
-    }
+    let multi = sessions.len() > 1;
+    let mut reports: Vec<OnAirGradeReport> = Vec::new();
+    let mut last_err: Option<String> = None;
 
-    // Score every session slice that carried data, naming them `<name>_s1`, `<name>_s2`, ...
-    let mut reports: Vec<(usize, OnAirGradeReport)> = Vec::new();
     for (idx, sess) in sessions.iter().enumerate() {
+        let tag = if multi {
+            format!("{name}_s{}", idx + 1)
+        } else {
+            name.to_owned()
+        };
+        let slice_meta = meta.map(|m| {
+            let mut cm = m.clone();
+            if let Some(f) = sess.dial_freq_hz.filter(|&f| f > 0.0) {
+                cm.freq_mhz = f / 1e6;
+            }
+            cm
+        });
+
         let tx_bytes: usize = sess
             .tx_events
             .iter()
@@ -1036,51 +1330,77 @@ pub fn grade_on_air_sessions(
             .filter(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype))
             .map(|r| r.payload_bytes)
             .sum();
-        let has_peer_tx = synthesize_peer_rx_from_tx_log(sess);
-        let tag = format!("{name}_s{}", idx + 1);
+        let synth_tx = synthesize_peer_rx_from_tx_log(sess);
 
-        if tx_bytes >= 500 && rx_bytes >= 500 && has_peer_tx.is_some() {
-            if let Ok(r_tx) = grade_on_air_qso_with_options(
+        if tx_bytes >= 500 && rx_bytes >= 500 && synth_tx.is_some() {
+            match grade_on_air_qso_with_options(
                 &format!("{tag}_tx"),
                 sess,
-                has_peer_tx.as_ref(),
-                meta,
+                synth_tx.as_ref(),
+                slice_meta.as_ref(),
                 space_weather,
                 enable_voacap,
                 opts,
             ) {
-                reports.push((tx_bytes, r_tx));
+                Ok(r) => reports.push(r),
+                Err(e) => last_err = Some(e),
             }
-            if let Ok(r_rx) = grade_on_air_qso_with_options(
+            match grade_on_air_qso_with_options(
                 &format!("{tag}_rx"),
                 sess,
                 None,
-                meta,
+                slice_meta.as_ref(),
                 space_weather,
                 enable_voacap,
                 opts,
             ) {
-                reports.push((rx_bytes, r_rx));
+                Ok(r) => reports.push(r),
+                Err(e) => last_err = Some(e),
             }
-        } else if let Ok(rep) =
-            grade_single_leg_or_auto_tx(&tag, sess, None, meta, space_weather, enable_voacap, opts)
-        {
-            reports.push((tx_bytes.max(rx_bytes), rep));
+        } else {
+            match grade_single_leg_or_auto_tx(
+                &tag,
+                sess,
+                None,
+                slice_meta.as_ref(),
+                space_weather,
+                enable_voacap,
+                opts,
+            ) {
+                Ok(r) => reports.push(r),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        // If this QSO mixed interactive keyboard chat (stream 1) with a bulk file transfer
+        // (stream 2), also emit an isolated `<tag>_file` row so typing pauses don't obscure the
+        // file transfer's true link efficiency.
+        if let Some(file_sub) = extract_mixed_qso_bulk_file_rx(sess) {
+            if let Ok(r_file) = grade_on_air_qso_with_options(
+                &format!("{tag}_file"),
+                &file_sub,
+                None,
+                slice_meta.as_ref(),
+                space_weather,
+                enable_voacap,
+                opts,
+            ) {
+                reports.push(r_file);
+            }
         }
     }
 
     if reports.is_empty() {
-        return Err(
-            "no gradable QSO data transfers found in the session log".to_owned(),
-        );
+        return Err(last_err.unwrap_or_else(|| {
+            "no gradable QSO data transfers found in the session log".to_owned()
+        }));
     }
 
-    // Drop tiny handshake-only sessions (< 250 B) when substantial transfer QSOs are present.
-    let has_substantial = reports.iter().any(|(b, _)| *b >= 250);
+    // Drop tiny handshake-only sessions (< 250 delivered bytes) when substantial transfer QSOs exist.
+    let has_substantial = reports.iter().any(|r| r.scorecard.bytes_delivered >= 250);
     let out: Vec<OnAirGradeReport> = reports
         .into_iter()
-        .filter(|(b, _)| !has_substantial || *b >= 250)
-        .map(|(_, r)| r)
+        .filter(|r| !has_substantial || r.scorecard.bytes_delivered >= 250)
         .collect();
     Ok(out)
 }
@@ -1117,7 +1437,7 @@ fn grade_single_leg_or_auto_tx(
         .filter(|r| r.hdr_ok && r.pay_ok && is_data_bearing_ftype(&r.ftype))
         .map(|r| r.payload_bytes)
         .sum();
-    if tx_bytes > 0 && (rx_bytes == 0 || tx_bytes > rx_bytes.saturating_mul(2)) {
+    if tx_bytes > 0 && (rx_bytes == 0 || tx_bytes > rx_bytes) {
         if let Some(synth_b) = synthesize_peer_rx_from_tx_log(log_a) {
             return grade_on_air_qso_with_options(
                 name,
@@ -1133,7 +1453,7 @@ fn grade_single_leg_or_auto_tx(
     grade_on_air_qso_with_options(name, log_a, None, meta, space_weather, enable_voacap, opts)
 }
 
-fn grade_on_air_qso_with_options(
+pub(crate) fn grade_on_air_qso_with_options(
     name: &str,
     log_a: &ParsedSessionLog,
     log_b: Option<&ParsedSessionLog>,
@@ -1175,11 +1495,18 @@ fn grade_on_air_qso_with_options(
         ));
     }
 
-    let narrow_only = rx_log.narrow_only
-        || (!eval_rx.is_empty()
-            && eval_rx
-                .iter()
-                .all(|r| parse_gear_str(&r.gear).is_some_and(|g| g.is_narrow())));
+    // For SACK-synthesized TX logs, wide sessions normalize G0/N1 fallback SNR onto the 2500 Hz
+    // wide scale (`-7.8 dB`), so keep `rx_log.narrow_only` authoritative rather than switching a
+    // wide G0/N1 fallback session onto the 400 Hz narrow reference bandwidth.
+    let narrow_only = if rx_log.is_sack_synthesized {
+        rx_log.narrow_only
+    } else {
+        rx_log.narrow_only
+            || (!eval_rx.is_empty()
+                && eval_rx
+                    .iter()
+                    .all(|r| parse_gear_str(&r.gear).is_some_and(|g| g.is_narrow())))
+    };
 
     let occ_bw_hz = if narrow_only { 400.0 } else { 2400.0 };
     let snr_ref_bw_hz = if narrow_only { 400.0 } else { REF_NOISE_BW_HZ };
@@ -1271,8 +1598,25 @@ fn grade_on_air_qso_with_options(
             all_activity_ts.push(t.ts_sec + t.dur_sec);
         }
     }
+    let rx_peer_hint = eval_rx
+        .iter()
+        .find(|r| r.pay_ok && !r.src.is_empty())
+        .map(|r| r.src.as_str())
+        .unwrap_or("");
     for r in &tx_log.rx_events {
-        all_activity_ts.push(r.ts_sec);
+        // Ignore non-header QRN false triggers, beacons, and unrelated third-party traffic so a
+        // busy band doesn't mask a genuine silent operator pause; keep HDR_ONLY (may be our peer).
+        if !r.hdr_ok || r.ftype == "BEACON" {
+            continue;
+        }
+        let relevant = !r.pay_ok
+            || tx_log.callsign.is_empty()
+            || same_station(&r.dst, &tx_log.callsign)
+            || same_station(&r.src, &tx_log.callsign)
+            || (!rx_peer_hint.is_empty() && same_station(&r.src, rx_peer_hint));
+        if relevant {
+            all_activity_ts.push(r.ts_sec);
+        }
     }
     for &(t, d) in &tx_log.cw_id_events {
         all_activity_ts.push(t);
@@ -1281,11 +1625,34 @@ fn grade_on_air_qso_with_options(
         }
     }
     if let Some(b) = log_b {
-        for t in &b.tx_events {
-            all_activity_ts.push(t.ts_sec);
-        }
-        for r in &b.rx_events {
-            all_activity_ts.push(r.ts_sec);
+        // Only merge `log_b` activity when it shares `tx_log`'s clock (SACK-synthesized) or both
+        // logs have absolute UTC origins so we can align `log_b` onto `tx_log`'s clock.
+        let b_offset = if b.is_sack_synthesized {
+            Some(0.0)
+        } else {
+            tx_log
+                .start_unix_sec
+                .zip(b.start_unix_sec)
+                .map(|(ta, tb)| tb - ta)
+        };
+        if let Some(off) = b_offset {
+            for t in &b.tx_events {
+                all_activity_ts.push(t.ts_sec + off);
+                if t.dur_sec > 0.0 {
+                    all_activity_ts.push(t.ts_sec + t.dur_sec + off);
+                }
+            }
+            for r in &b.rx_events {
+                if r.hdr_ok && r.ftype != "BEACON" {
+                    all_activity_ts.push(r.ts_sec + off);
+                }
+            }
+            for &(t, d) in &b.cw_id_events {
+                all_activity_ts.push(t + off);
+                if d > 0.0 {
+                    all_activity_ts.push(t + d + off);
+                }
+            }
         }
     }
 
@@ -1301,7 +1668,9 @@ fn grade_on_air_qso_with_options(
                 let dur = parse_gear_str(&r.gear)
                     .map(|g| exact_burst_duration_sec(g, r.payload_bytes.max(32), r.rv))
                     .unwrap_or(2.0);
-                ((r.ts_sec - dur).max(0.0), r.ts_sec)
+                // Do not clamp start to 0.0: rebased sessions start at ts_sec = 0.0 and
+                // `compute_active_transfer_time` uses differences only.
+                (r.ts_sec - dur, r.ts_sec)
             })
             .collect()
     };
@@ -1316,24 +1685,80 @@ fn grade_on_air_qso_with_options(
     } else {
         eval_rx.len()
     };
+
+    // Compute extra HARQ / retransmission airtime without double-counting:
+    //  - Every `rv > 0` burst is incremental redundancy repair airtime beyond the initial RV0.
+    //  - For `rv == 0` bursts of a given `seq`: if that `seq` was eventually decoded (either at
+    //    RV0 or after RV>0 soft-combining), one RV0 contributed to the delivery and any extra
+    //    duplicate RV0s were wasted retries; if `seq` was never decoded, all its RV0s were wasted.
+    let acked_seqs: std::collections::HashSet<u16> = eval_rx
+        .iter()
+        .filter(|r| r.pay_ok)
+        .map(|r| r.seq)
+        .collect();
     let harq_retry_air_sec: f64 = if !data_tx.is_empty() {
+        let mut rv0_kept: std::collections::HashSet<u16> = std::collections::HashSet::new();
         data_tx
             .iter()
-            .filter(|t| t.rv > 0)
+            .filter(|t| {
+                if t.rv > 0 {
+                    true
+                } else if acked_seqs.contains(&t.seq) {
+                    // First RV0 for an eventually-delivered seq is useful; any extra RV0 is a retry.
+                    !rv0_kept.insert(t.seq)
+                } else {
+                    true
+                }
+            })
             .map(|t| t.dur_sec)
             .sum::<f64>()
-            + (tx_fwd_count.saturating_sub(rx_ok_n) as f64)
-                * (data_tx.first().map(|t| t.dur_sec).unwrap_or(2.0))
     } else {
+        let mut rv0_failed_kept_for_repair: std::collections::HashSet<u16> =
+            std::collections::HashSet::new();
+        let rv_repaired_seqs: std::collections::HashSet<u16> = eval_rx
+            .iter()
+            .filter(|r| r.pay_ok && r.rv > 0)
+            .map(|r| r.seq)
+            .collect();
         eval_rx
             .iter()
-            .filter(|r| !r.pay_ok || r.rv > 0)
+            .filter(|r| {
+                if r.rv > 0 {
+                    true
+                } else if !r.pay_ok {
+                    // If this failed RV0 soft-combined into a later RV>0 decode, only the RV>0
+                    // burst is extra airtime; count additional failed RV0s or unrepaired failures.
+                    !(rv_repaired_seqs.contains(&r.seq) && rv0_failed_kept_for_repair.insert(r.seq))
+                } else {
+                    false
+                }
+            })
             .map(|r| {
                 parse_gear_str(&r.gear)
                     .map(|g| exact_burst_duration_sec(g, r.payload_bytes.max(32), r.rv))
                     .unwrap_or(2.0)
             })
             .sum::<f64>()
+    };
+
+    // Separate real ACK timeouts from immediate HARQ NACK -> RV1..3 repairs so an immediate
+    // HARQ repair is never billed as a 5 s timeout.
+    let timeout_count = if !tx_log.acm_steps.is_empty() && paired_tx {
+        tx_log
+            .acm_steps
+            .iter()
+            .filter(|a| a.trigger == "timeout")
+            .count()
+    } else if !data_tx.is_empty() {
+        let harq_repairs = data_tx.iter().filter(|t| t.rv > 0).count();
+        tx_fwd_count
+            .saturating_sub(rx_ok_n)
+            .saturating_sub(harq_repairs)
+    } else {
+        let harq_repairs = eval_rx.iter().filter(|r| !r.pay_ok || r.rv > 0).count();
+        tx_fwd_count
+            .saturating_sub(rx_ok_n)
+            .saturating_sub(harq_repairs)
     };
 
     let inferred_src = if !paired_tx {
@@ -1381,10 +1806,14 @@ fn grade_on_air_qso_with_options(
         tx_bursts_fwd: tx_fwd_count,
         rx_ok_fwd: rx_ok_n,
         tx_bursts_rev: log_b.map_or(0, |b| b.tx_events.len()),
-        rx_ok_rev: tx_log.rx_events.iter().filter(|r| r.pay_ok).count(),
+        rx_ok_rev: tx_log
+            .rx_events
+            .iter()
+            .filter(|r| r.pay_ok && matches!(r.ftype.as_str(), "SACK" | "SHORT_SACK"))
+            .count(),
         harq_rv_hist: rv_hist,
         gear_hist,
-        timeout_count: tx_fwd_count.saturating_sub(rx_ok_n),
+        timeout_count,
         ack_timeout_sec: 5.0,
         busy_hold_sec: 0.0,
         cw_id_sec: tx_log.cw_id_sec + log_b.map_or(0.0, |b| b.cw_id_sec),

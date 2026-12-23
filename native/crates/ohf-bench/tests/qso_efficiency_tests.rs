@@ -8,7 +8,7 @@ use ohf_bench::scorecard::{
     default_usb_carrier_hz, extract_empirical_trace_from_wav, format_terminal_table,
     grade_on_air_qso, grade_on_air_sessions, load_session_input, parse_session_jsonl_str,
     render_html_report, run_digital_twin, split_session_log, synthesize_metadata_from_hints,
-    GradeOptions, QsoMetadata,
+    synthesize_peer_rx_from_tx_log, GradeOptions, QsoMetadata,
 };
 use ohf_l2::write_wav_mono_16bit;
 use ohf_phy::filters::baseband_to_usb_audio;
@@ -570,4 +570,224 @@ fn idle_gap_excludes_silent_chat_pauses_but_preserves_harq_timeout_stalls() {
     let rep_h = grade_on_air_sessions("stall", &ph, None, None, None, false, GradeOptions::default()).unwrap();
     assert_eq!(rep_h[0].idle_pause_sec, 0.0, "real HARQ timeout stalls must NOT be excused as idle");
     assert!(rep_h[0].scorecard.transfer_time_sec >= 39.0, "got {:.1}s", rep_h[0].scorecard.transfer_time_sec);
+}
+
+#[test]
+fn single_rebased_rx_burst_preserves_exact_duration_and_nan_idle_gap_is_safe() {
+    // A single RX burst rebased to ts_sec = 0.0 must retain its full PHY airtime (~6.1s for G2 900B),
+    // never clamping its start to 0.0 and collapsing duration to 1.0 s.
+    let single_rx = r#"
+{"ts_utc":"2026-12-23T12:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T12:00:06.100Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"K5PO","dst":"NT7S","gear":"G2","seq":1,"rv":0,"payload_bytes":900,"snr_db":10.0,"evm_db":-12.0}
+"#;
+    let p = parse_session_jsonl_str(single_rx).unwrap();
+    let reps = grade_on_air_sessions("single", &p, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 1);
+    assert!(
+        reps[0].scorecard.transfer_time_sec > 4.0 && reps[0].scorecard.transfer_time_sec < 10.0,
+        "rebased single RX burst must keep exact burst duration, got {:.2}s",
+        reps[0].scorecard.transfer_time_sec
+    );
+
+    // Non-finite or negative max_idle_gap_sec must never panic or produce NaN.
+    for bad_gap in [f64::NAN, f64::INFINITY, -10.0] {
+        let r = grade_on_air_sessions(
+            "nan_guard",
+            &p,
+            None,
+            None,
+            None,
+            false,
+            GradeOptions {
+                max_idle_gap_sec: bad_gap,
+                split_sessions: true,
+            },
+        )
+        .unwrap();
+        assert!(r[0].scorecard.transfer_time_sec.is_finite());
+        assert_eq!(r[0].idle_pause_sec, 0.0);
+    }
+}
+
+#[test]
+fn sack_synthesis_handles_partial_late_rechunk_repeated_seq_rv3_and_wide_g0_scale() {
+    // 1. Chronological matching across repeated seq=5, sack_partial, sack_late_rechunk, and RV3
+    //    (where acm_step logs rv_used=1 even though the actual TX burst was rv=3), plus exact
+    //    HARQ retry airtime & zero false timeouts.
+    let tx_log = r#"
+{"ts_utc":"2026-12-23T13:00:00.000Z","kind":"startup","callsign":"HB9BRJ","narrow_only":true}
+{"ts_utc":"2026-12-23T13:00:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":0,"wire_bytes":907,"dur_sec":19.46}
+{"ts_utc":"2026-12-23T13:00:23.000Z","kind":"acm_step","trigger":"sack_nack","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":false,"rv_used":0,"rx_snr_db":9.0,"rx_evm_db":null,"narrow_only":true}
+{"ts_utc":"2026-12-23T13:00:24.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":3,"wire_bytes":907,"dur_sec":11.20}
+{"ts_utc":"2026-12-23T13:00:37.000Z","kind":"acm_step","trigger":"sack_partial","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":1,"rx_snr_db":10.5,"rx_evm_db":-9.0,"narrow_only":true}
+{"ts_utc":"2026-12-23T13:00:39.000Z","kind":"tx","ftype":"DATA_BURST","dst":"HB9AK-1","gear":"N1H","seq":5,"rv":0,"wire_bytes":400,"dur_sec":9.50}
+{"ts_utc":"2026-12-23T13:00:50.000Z","kind":"acm_step","trigger":"sack_late_rechunk","peer":"HB9AK-1","seq":5,"tx_gear":"N1H","acked":true,"rv_used":0,"rx_snr_db":11.0,"rx_evm_db":-10.0,"narrow_only":true}
+"#;
+    let parsed = parse_session_jsonl_str(tx_log).unwrap();
+    let synth = synthesize_peer_rx_from_tx_log(&parsed).expect("synthesize peer rx");
+    assert!(synth.is_sack_synthesized);
+    assert_eq!(synth.rx_events.len(), 3, "expected 1 NACK + 2 ACK synthesized RX events");
+    assert_eq!(synth.rx_events[0].rv, 0);
+    assert!(!synth.rx_events[0].pay_ok);
+    assert_eq!(synth.rx_events[1].rv, 3, "must take actual TX rv=3, not acm_step rv_used=1");
+    assert!(synth.rx_events[1].pay_ok);
+    assert_eq!(synth.rx_events[1].payload_bytes, 907);
+    assert_eq!(synth.rx_events[2].rv, 0);
+    assert!(synth.rx_events[2].pay_ok);
+    assert_eq!(synth.rx_events[2].payload_bytes, 400, "chronological match must bind second seq=5");
+
+    let reps = grade_on_air_sessions("harq_check", &parsed, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 1);
+    assert_eq!(reps[0].scorecard.timeout_count, 0, "immediate HARQ NACK->RV3 must not count as timeout");
+    assert_eq!(reps[0].scorecard.loss_budget.timeout_and_lost_sack_loss_bps, 0.0);
+    assert!(
+        reps[0].scorecard.loss_budget.harq_repair_and_retry_loss_bps > 0.0,
+        "RV3 repair should attribute non-zero HARQ repair loss"
+    );
+    let max_expected_harq_loss =
+        reps[0].scorecard.genie_l2_bps * (11.20 / reps[0].scorecard.transfer_time_sec) + 1.0;
+    assert!(
+        reps[0].scorecard.loss_budget.harq_repair_and_retry_loss_bps <= max_expected_harq_loss,
+        "HARQ retry loss ({:.1} bps) exceeded single RV3 repair bound ({:.1} bps)",
+        reps[0].scorecard.loss_budget.harq_repair_and_retry_loss_bps,
+        max_expected_harq_loss
+    );
+
+    // 2. Wide session that fell back to G0/N1 (2500 Hz reference SNR scale) must stay OHF2800.
+    let wide_g0 = r#"
+{"ts_utc":"2026-12-23T13:10:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T13:10:02.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G0","seq":1,"rv":0,"wire_bytes":400,"dur_sec":12.0}
+{"ts_utc":"2026-12-23T13:10:15.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":1,"tx_gear":"G0","acked":true,"rv_used":0,"rx_snr_db":-1.5,"rx_evm_db":-5.0,"narrow_only":false}
+"#;
+    let pw = parse_session_jsonl_str(wide_g0).unwrap();
+    let rw = grade_on_air_sessions("wide_g0", &pw, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(rw[0].scorecard.mode, "OHF2800", "wide G0 fallback must remain OHF2800 (2500 Hz scale)");
+}
+
+#[test]
+fn split_session_handles_dgrams_third_party_connects_qsy_and_bidirectional_single_session() {
+    let log = r#"
+{"ts_utc":"2026-12-23T14:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false,"dial_freq_hz":7058000}
+{"ts_utc":"2026-12-23T14:00:05.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DGRAM","src":"K5PO","dst":"NT7S","gear":"G1","seq":1,"rv":0,"payload_bytes":320,"snr_db":8.0,"evm_db":-10.0}
+{"ts_utc":"2026-12-23T14:05:00.000Z","kind":"qsy","dial_freq_hz":14105000}
+{"ts_utc":"2026-12-23T14:05:10.000Z","kind":"tx","ftype":"CONNECT","dst":"W7AW","gear":"G1","seq":10,"rv":0,"wire_bytes":99,"dur_sec":2.0}
+{"ts_utc":"2026-12-23T14:05:14.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"W7AW","dst":"NT7S","gear":"G1","seq":20,"rv":0,"payload_bytes":100,"snr_db":14.0,"evm_db":-18.0}
+{"ts_utc":"2026-12-23T14:05:18.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONNECT","src":"K1ABC","dst":"W2XYZ","gear":"G1","seq":99,"rv":0,"payload_bytes":99,"snr_db":5.0,"evm_db":-6.0}
+{"ts_utc":"2026-12-23T14:05:20.000Z","kind":"tx","ftype":"DATA_BURST","dst":"W7AW","gear":"G4","seq":11,"rv":0,"wire_bytes":1600,"dur_sec":3.2}
+{"ts_utc":"2026-12-23T14:05:25.000Z","kind":"acm_step","trigger":"sack_ack","peer":"W7AW","seq":11,"tx_gear":"G4","acked":true,"rv_used":0,"rx_snr_db":16.0,"rx_evm_db":-20.0,"narrow_only":false}
+{"ts_utc":"2026-12-23T14:05:30.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"W7AW","dst":"NT7S","gear":"G4","seq":21,"rv":0,"payload_bytes":1600,"snr_db":15.0,"evm_db":-19.0}
+{"ts_utc":"2026-12-23T14:05:36.000Z","kind":"tx","ftype":"DISCONNECT","dst":"W7AW","gear":"G1","seq":12,"rv":0,"wire_bytes":41,"dur_sec":1.1}
+{"ts_utc":"2026-12-23T14:06:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"BEACON","src":"K1ABC","dst":"CQ","gear":"G1","seq":100,"rv":0,"payload_bytes":40,"snr_db":4.0,"evm_db":-5.0}
+"#;
+    let parsed = parse_session_jsonl_str(log).unwrap();
+    let slices = split_session_log(&parsed);
+    // Slice 0: pre-CONNECT DGRAM on 7.058 MHz; Slice 1: NT7S<->W7AW QSO on 14.105 MHz
+    // (overheard K1ABC->W2XYZ CONNECT did NOT split Slice 1; trailing +34s BEACON is outside the +15s DISCONNECT cap)
+    assert_eq!(slices.len(), 2, "expected 2 slices (DGRAM + QSO), got {}", slices.len());
+    assert_eq!(slices[0].dial_freq_hz, Some(7_058_000.0));
+    assert_eq!(slices[1].dial_freq_hz, Some(14_105_000.0));
+    assert!(
+        slices[1].rx_events.iter().all(|r| r.ftype != "BEACON"),
+        "post-DISCONNECT beacon >15s later should be excluded from QSO slice"
+    );
+
+    // Single-session bidirectional log emits both _tx and _rx legs!
+    let bidir_reports = grade_on_air_sessions(
+        "bidir",
+        &slices[1],
+        None,
+        None,
+        None,
+        false,
+        GradeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(bidir_reports.len(), 2, "bidirectional single session should emit both _tx and _rx");
+    assert!(bidir_reports.iter().any(|r| r.scorecard.scenario_name.ends_with("_tx")));
+    assert!(bidir_reports.iter().any(|r| r.scorecard.scenario_name.ends_with("_rx")));
+}
+
+#[test]
+fn idle_gap_ignores_qrn_beacons_and_third_party_rx_and_rx_ok_rev_counts_only_sacks() {
+    let clean_noisy_pause = r#"
+{"ts_utc":"2026-12-23T15:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T15:00:10.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"K5PO","dst":"NT7S","gear":"G4","seq":1,"rv":0,"payload_bytes":1200,"snr_db":18.0,"evm_db":-22.0}
+{"ts_utc":"2026-12-23T15:00:25.000Z","kind":"rx","hdr_ok":false,"pay_ok":false,"ftype":"","src":"","dst":"","gear":"G1","seq":0,"rv":0,"payload_bytes":0,"snr_db":-4.0}
+{"ts_utc":"2026-12-23T15:00:45.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"BEACON","src":"K9ZZZ","dst":"CQ","gear":"G1","seq":2,"rv":0,"payload_bytes":40,"snr_db":5.0}
+{"ts_utc":"2026-12-23T15:01:05.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"CONN_ACK","src":"K1ABC","dst":"W2XYZ","gear":"G1","seq":3,"rv":0,"payload_bytes":100,"snr_db":7.0}
+{"ts_utc":"2026-12-23T15:01:25.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"SACK","src":"K1ABC","dst":"W2XYZ","gear":"G1","seq":4,"rv":0,"payload_bytes":32,"snr_db":7.0}
+{"ts_utc":"2026-12-23T15:01:45.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"K5PO","dst":"NT7S","gear":"G4","seq":2,"rv":0,"payload_bytes":1200,"snr_db":18.0,"evm_db":-22.0}
+"#;
+    let pc = parse_session_jsonl_str(clean_noisy_pause).unwrap();
+    let r = grade_on_air_sessions("noisy_pause", &pc, None, None, None, false, GradeOptions::default()).unwrap();
+    assert!(
+        r[0].idle_pause_sec > 80.0,
+        "QRN/BEACON/third-party frames must not mask a 95s silent pause (got {:.1}s)",
+        r[0].idle_pause_sec
+    );
+    // rx_ok_rev counts only SACK/SHORT_SACK (1 in this log), not DATA_BURST/BEACON/CONN_ACK
+    assert_eq!(r[0].scorecard.rx_ok_rev, 1);
+}
+
+#[test]
+fn zip_loader_skips_ohfd_decodes_and_empty_startup_logs() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let p = std::env::temp_dir().join(format!("ohf_zip_rank_test_{}.zip", std::process::id()));
+    {
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        // report.json says narrow_only: true, but the real session has wide G3 traffic
+        zw.start_file("report.json", opts).unwrap();
+        zw.write_all(br#"{"station":{"callsign":"HB9BRJ","grid":"JN47","narrow_only":true}}"#).unwrap();
+        // Alphabetically greater than ohf_session_*, must be ignored
+        zw.start_file("logs/ohfd_decodes_20261223_151000Z.jsonl", opts).unwrap();
+        zw.write_all(br#"{"ts_utc":"2026-12-23T15:10:00Z","mode":"OHFD-S1","callsign":"NT7S"}"#).unwrap();
+        // Newer startup-only empty session log, must be skipped in favor of traffic log
+        zw.start_file("logs/ohf_session_20261223_150900Z.jsonl", opts).unwrap();
+        zw.write_all(br#"{"ts_utc":"2026-12-23T15:09:00.000Z","kind":"startup","callsign":"HB9BRJ","narrow_only":true}"#).unwrap();
+        // Older session log with real Wide G3 traffic
+        zw.start_file("logs/ohf_session_20261223_150420Z.jsonl", opts).unwrap();
+        zw.write_all(
+            b"{\"ts_utc\":\"2026-12-23T15:04:20.000Z\",\"kind\":\"startup\",\"callsign\":\"HB9BRJ\",\"narrow_only\":false}\n\
+{\"ts_utc\":\"2026-12-23T15:04:30.000Z\",\"kind\":\"rx\",\"hdr_ok\":true,\"pay_ok\":true,\"ftype\":\"DATA_BURST\",\"src\":\"HB9AK-1\",\"dst\":\"HB9BRJ\",\"gear\":\"G3\",\"seq\":1,\"rv\":0,\"payload_bytes\":1500,\"snr_db\":14.0,\"evm_db\":-18.0}\n",
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let (log, _hints) = load_session_input(&p).expect("load ranked zip");
+    let _ = std::fs::remove_file(&p);
+
+    assert_eq!(log.rx_events.len(), 1, "must pick the traffic-bearing ohf_session log");
+    assert!(!log.narrow_only, "report.json narrow_only=true must not override wide G3 bursts");
+}
+
+#[test]
+fn mixed_chat_and_bulk_file_qso_emits_isolated_file_transfer_row() {
+    // One QSO mixing 3 small stream_id=1 chat turns + 4 bulk stream_id=2 G4 file bursts
+    let mixed = r#"
+{"ts_utc":"2026-12-23T16:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":false}
+{"ts_utc":"2026-12-23T16:00:05.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","stream_id":1,"src":"K5PO","dst":"NT7S","gear":"G2","seq":1,"rv":0,"payload_bytes":80,"snr_db":16.0,"evm_db":-20.0}
+{"ts_utc":"2026-12-23T16:00:25.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","stream_id":1,"src":"K5PO","dst":"NT7S","gear":"G2","seq":2,"rv":0,"payload_bytes":80,"snr_db":16.0,"evm_db":-20.0}
+{"ts_utc":"2026-12-23T16:00:40.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","stream_id":2,"src":"K5PO","dst":"NT7S","gear":"G4","seq":3,"rv":0,"payload_bytes":1600,"snr_db":16.5,"evm_db":-21.0}
+{"ts_utc":"2026-12-23T16:00:45.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","stream_id":2,"src":"K5PO","dst":"NT7S","gear":"G4","seq":4,"rv":0,"payload_bytes":1600,"snr_db":16.5,"evm_db":-21.0}
+{"ts_utc":"2026-12-23T16:00:50.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","stream_id":2,"src":"K5PO","dst":"NT7S","gear":"G4","seq":5,"rv":0,"payload_bytes":1600,"snr_db":16.5,"evm_db":-21.0}
+{"ts_utc":"2026-12-23T16:00:55.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","stream_id":2,"src":"K5PO","dst":"NT7S","gear":"G4","seq":6,"rv":0,"payload_bytes":1600,"snr_db":16.5,"evm_db":-21.0}
+{"ts_utc":"2026-12-23T16:01:15.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","stream_id":1,"src":"K5PO","dst":"NT7S","gear":"G2","seq":7,"rv":0,"payload_bytes":80,"snr_db":16.0,"evm_db":-20.0}
+"#;
+    let p = parse_session_jsonl_str(mixed).unwrap();
+    let reps = grade_on_air_sessions("k5po", &p, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 2, "mixed chat+file QSO should emit full QSO + isolated _file row");
+    assert_eq!(reps[0].scorecard.scenario_name, "k5po");
+    assert_eq!(reps[1].scorecard.scenario_name, "k5po_file");
+    assert!(
+        reps[1].scorecard.actual_goodput_bps > reps[0].scorecard.actual_goodput_bps * 2.0,
+        "isolated _file row ({:.0} bps) should be much faster than mixed chat+file ({:.0} bps)",
+        reps[1].scorecard.actual_goodput_bps,
+        reps[0].scorecard.actual_goodput_bps
+    );
 }
