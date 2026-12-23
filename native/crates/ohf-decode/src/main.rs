@@ -1111,9 +1111,28 @@ fn run() -> Result<(), String> {
     };
 
     let directory = if let Some(ref dir_url) = cli.directory_url {
+        if wav_path.is_some() && ohf_igate::is_public_directory_url(dir_url) {
+            return Err(format!(
+                "refusing live directory upload to public '{dir_url}' in offline --wav mode (use a localhost test server or live stdin/UDP audio)"
+            ));
+        }
         let d_hz = dial_hz.ok_or_else(|| {
             "--directory-url requires --dial <freq> so monitored band and RF spot frequencies are valid".to_owned()
         })?;
+        let d_hz_u64 = d_hz.round() as u64;
+        let reported_dial_hz = if ohf_igate::is_public_directory_url(dir_url) {
+            ohf_igate::canonical_ohfd_band_for_rx_freq(d_hz_u64, cli.center_hz)
+                .map(|(_, canonical_dial)| canonical_dial)
+                .ok_or_else(|| {
+                    format!(
+                        "--directory-url '{dir_url}' requires a canonical OHFD Narrow calling dial frequency (got {:.4} MHz with --center-hz {:.0}; e.g. 14.085M on 20m, 10.145M on 30m, 7.044M on 40m)",
+                        d_hz / 1e6,
+                        cli.center_hz
+                    )
+                })?
+        } else {
+            d_hz_u64
+        };
         let token = std::env::var("OHF_DIRECTORY_TOKEN")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -1122,7 +1141,7 @@ fn run() -> Result<(), String> {
             base_url: dir_url.clone(),
             rx_callsign: cli.rx_call.clone(),
             rx_grid: cli.rx_grid.clone(),
-            dials_hz: vec![d_hz.round() as u64],
+            dials_hz: vec![reported_dial_hz],
             software: format!("ohfd-decode {}", env!("CARGO_PKG_VERSION")),
             rig: cli.rig.clone(),
             antenna: cli.antenna.clone(),

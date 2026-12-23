@@ -755,13 +755,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         }
     }
     let psk_host = cfg.effective_pskreporter_host();
-    if cfg.pskreporter_enabled
+    let psk_args_active = cfg.pskreporter_enabled
         && !udp_backend_blocks_live_pskreporter(
             &cfg.audio_backend,
             &psk_host,
             cfg.effective_pskreporter_port(),
-        )
-    {
+        );
+    if psk_args_active {
         args.push("--pskreporter".into());
         // Pass `--flag=value` so hyphen-leading text (e.g. `-3 dB loop`) is never parsed as a CLI option.
         args.push(format!("--pskreporter-host={psk_host}"));
@@ -773,6 +773,11 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         if !mode.is_empty() {
             args.push(format!("--pskreporter-mode={mode}"));
         }
+        if cfg.pskreporter_include_hdr_only {
+            args.push("--pskreporter-include-hdr-only".into());
+        }
+    }
+    if psk_args_active || cfg.ohfd_directory_enabled {
         let ant = cfg.effective_pskreporter_antenna();
         if !ant.is_empty() {
             args.push(format!("--pskreporter-antenna={ant}"));
@@ -780,9 +785,6 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         let rig = cfg.effective_pskreporter_rig();
         if !rig.is_empty() {
             args.push(format!("--pskreporter-rig={rig}"));
-        }
-        if cfg.pskreporter_include_hdr_only {
-            args.push("--pskreporter-include-hdr-only".into());
         }
     }
 
@@ -814,6 +816,19 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push("--pskreporter-ohfd".into());
     } else {
         args.push("--no-pskreporter-ohfd".into());
+    }
+    if cfg.ohfd_directory_enabled {
+        let dir_url = cfg.effective_ohfd_directory_url();
+        if crate::config::is_valid_ohfd_directory_url(&dir_url) {
+            args.push(format!("--directory-url={dir_url}"));
+            let web_url = cfg.ohfd_directory_web_url.trim();
+            if !web_url.is_empty() && crate::config::is_valid_public_https_url(web_url) {
+                args.push(format!("--directory-web-url={web_url}"));
+            }
+            if cfg.ohfd_directory_no_spots {
+                args.push("--directory-no-spots".into());
+            }
+        }
     }
     if cfg.ml_telemetry_enabled {
         args.push("--ml-telemetry".into());
@@ -1649,6 +1664,27 @@ mod tests {
         assert!(on.iter().any(|a| a == "--sondehub"));
         assert!(on.iter().any(|a| a == "--pskreporter-ohfd"));
         assert!(!on.iter().any(|a| a.contains("passcode")));
+    }
+
+    #[test]
+    fn ohfd_directory_flags_default_off_and_forward_rig_antenna_and_web_url() {
+        let mut cfg = ClientConfig::default();
+        assert!(!cfg.ohfd_directory_enabled);
+        let def = build_daemon_args(&cfg, None);
+        assert!(!def.iter().any(|a| a.starts_with("--directory-url")));
+        assert!(!def.iter().any(|a| a == "--directory-no-spots"));
+
+        cfg.ohfd_directory_enabled = true;
+        cfg.ohfd_directory_no_spots = true;
+        cfg.ohfd_directory_web_url = "https://nt7s.com".into();
+        cfg.pskreporter_rig = "IC-7300".into();
+        cfg.pskreporter_antenna = "EFHW".into();
+        let on = build_daemon_args(&cfg, None);
+        assert!(on.iter().any(|a| a == "--directory-url=https://ohfd.org"));
+        assert!(on.iter().any(|a| a == "--directory-web-url=https://nt7s.com"));
+        assert!(on.iter().any(|a| a == "--directory-no-spots"));
+        assert!(on.iter().any(|a| a == "--pskreporter-rig=IC-7300"));
+        assert!(on.iter().any(|a| a == "--pskreporter-antenna=EFHW"));
     }
 
     #[test]

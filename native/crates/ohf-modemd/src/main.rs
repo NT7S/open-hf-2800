@@ -1879,6 +1879,7 @@ fn main() -> ExitCode {
                 .filter(|s| !s.is_empty());
             let eng_dial = Arc::clone(&engine);
             let eng_cs = Arc::clone(&engine);
+            let ohfd_dir_svc = ohfd_service.clone();
             let dir_cfg = ohf_igate::DirectoryConfig {
                 base_url: cli.directory_url.clone(),
                 rx_callsign: engine.local_callsign(),
@@ -1890,12 +1891,21 @@ fn main() -> ExitCode {
                 token,
                 report_spots: !cli.directory_no_spots,
                 simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+                // Only report as monitoring OHFD when Deep-SNR OHFD RX is enabled AND the dial is
+                // tuned to a canonical OHFD Narrow calling frequency (never on Wide or other freqs).
                 dial_source: Some(Arc::new(move || {
-                    eng_dial
+                    let ohfd_svc = ohfd_dir_svc.as_ref()?;
+                    let ohfd_st = ohfd_svc.status();
+                    if !ohfd_st.enabled {
+                        return None;
+                    }
+                    let hz = eng_dial
                         .get_status()
                         .dial_freq_hz
                         .filter(|f| f.is_finite() && *f > 0.0)
-                        .map(|f| f.round() as u64)
+                        .map(|f| f.round() as u64)?;
+                    ohf_igate::canonical_ohfd_band_for_rx_freq(hz, f64::from(ohfd_st.center_hz))
+                        .map(|(_, canonical_dial_hz)| canonical_dial_hz)
                 }) as ohf_igate::DialFreqSourceFn),
                 callsign_source: Some(Arc::new(move || eng_cs.local_callsign())
                     as ohf_igate::DirectoryCallsignSourceFn),

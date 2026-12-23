@@ -307,6 +307,19 @@ pub struct ClientConfig {
     /// Opt-in forwarding of `OHFD30/60/120` decodes to the PSKReporter IPFIX worker.
     #[serde(default)]
     pub pskreporter_ohfd_enabled: bool,
+    /// Opt-in reporting to the public OHFD Skimmer Directory (`ohfd.org`, default OFF).
+    /// Only reports online while Deep-SNR OHFD RX is enabled and tuned to a canonical Narrow calling frequency.
+    #[serde(default)]
+    pub ohfd_directory_enabled: bool,
+    /// Base URL for the OHFD Skimmer Directory (default `https://ohfd.org`).
+    #[serde(default = "default_ohfd_directory_url")]
+    pub ohfd_directory_url: String,
+    /// Optional public HTTPS station / KiwiSDR / WebSDR URL displayed in the OHFD directory.
+    #[serde(default)]
+    pub ohfd_directory_web_url: String,
+    /// When `true` alongside `ohfd_directory_enabled`, send monitor heartbeats only (no spot uploads).
+    #[serde(default)]
+    pub ohfd_directory_no_spots: bool,
     /// Opt-in upload of anonymized PHY/L2/ACM/BUSY/propagation telemetry for ML training (default OFF).
     #[serde(default)]
     pub ml_telemetry_enabled: bool,
@@ -432,6 +445,10 @@ impl Default for ClientConfig {
             aprs_port: default_aprs_port(),
             sondehub_enabled: false,
             pskreporter_ohfd_enabled: false,
+            ohfd_directory_enabled: false,
+            ohfd_directory_url: default_ohfd_directory_url(),
+            ohfd_directory_web_url: String::new(),
+            ohfd_directory_no_spots: false,
             ml_telemetry_enabled: false,
             ml_telemetry_include_audio: false,
             ml_telemetry_url: default_ml_telemetry_url(),
@@ -479,6 +496,7 @@ fn default_ohfd_tx_power_dbm() -> i8 {
 
 pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
 pub const DEFAULT_APRS_PORT: u16 = 14580;
+pub const DEFAULT_OHFD_DIRECTORY_URL: &str = "https://ohfd.org";
 pub const DEFAULT_ML_TELEMETRY_URL: &str =
     "https://ohf-telemetry-ingest.nt7s.workers.dev/v1/telemetry";
 
@@ -488,8 +506,41 @@ fn default_aprs_host() -> String {
 fn default_aprs_port() -> u16 {
     DEFAULT_APRS_PORT
 }
+fn default_ohfd_directory_url() -> String {
+    DEFAULT_OHFD_DIRECTORY_URL.to_owned()
+}
 fn default_ml_telemetry_url() -> String {
     DEFAULT_ML_TELEMETRY_URL.to_owned()
+}
+
+/// Validates an OHFD directory base URL (`https://...` or loopback `http://127.0.0.1` / `localhost` / `[::1]`).
+pub fn is_valid_ohfd_directory_url(raw: &str) -> bool {
+    is_valid_ml_telemetry_url(raw)
+}
+
+/// Validates an optional public station URL (`https://...` with a public non-loopback host).
+pub fn is_valid_public_https_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 200 || !s.starts_with("https://") || !is_valid_ml_telemetry_url(s) {
+        return false;
+    }
+    let rest = &s["https://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        &after_open[..close]
+    } else {
+        authority.split_once(':').map_or(authority, |(h, _)| h)
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    !host.is_empty()
+        && host != "localhost"
+        && host != "127.0.0.1"
+        && host != "::1"
+        && !host.ends_with(".local")
 }
 
 pub fn normalize_acm_mode(raw: &str) -> &'static str {
@@ -1048,6 +1099,16 @@ impl ClientConfig {
             self.pskreporter_port
         } else {
             DEFAULT_PSKREPORTER_PORT
+        }
+    }
+
+    /// Effective OHFD Skimmer Directory base URL (defaults to `https://ohfd.org`).
+    pub fn effective_ohfd_directory_url(&self) -> String {
+        let t = self.ohfd_directory_url.trim();
+        if t.is_empty() {
+            DEFAULT_OHFD_DIRECTORY_URL.to_owned()
+        } else {
+            t.trim_end_matches('/').to_owned()
         }
     }
 
@@ -1768,6 +1829,16 @@ mod tests {
         assert!(!is_valid_ml_telemetry_url("http://localhost@evil.com/v1/telemetry"));
         assert!(!is_valid_ml_telemetry_url("https://:443/v1"));
         assert!(!is_valid_ml_telemetry_url("file:///etc/passwd"));
+
+        assert!(is_valid_ohfd_directory_url(DEFAULT_OHFD_DIRECTORY_URL));
+        assert!(is_valid_ohfd_directory_url("http://127.0.0.1:8787"));
+        assert!(!is_valid_ohfd_directory_url("http://ohfd.org"));
+        assert!(is_valid_public_https_url("https://nt7s.com"));
+        assert!(!is_valid_public_https_url("http://nt7s.com"));
+        assert!(!is_valid_public_https_url("https://localhost/test"));
+        assert!(!is_valid_public_https_url("https://127.0.0.1/test"));
+        assert!(!is_valid_public_https_url("https://[::1]/test"));
+        assert!(!is_valid_public_https_url("https://rig.local/test"));
     }
 
     #[test]

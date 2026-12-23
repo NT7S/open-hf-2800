@@ -24,6 +24,7 @@ makedepends=(
 optdepends=(
   'hamlib: CAT/PTT radio control via rigctld'
   'pat: Winlink email client integration via built-in VARA-compatible TNC shim'
+  'curl: opt-in ohfd.org directory, SondeHub, and ML telemetry uploads'
 )
 backup=('etc/open-hf-2800/modemd.env')
 # Disable LTO and makepkg's default `debug` (`DEBUG_RUSTFLAGS="-C debuginfo=2"`),

@@ -366,7 +366,7 @@ def build_deb_package(
             "Maintainer: Jason Milldrum <milldrum@gmail.com>",
             "Homepage: https://github.com/NT7S/open-hf-2800",
             "Depends: libc6, libasound2t64 | libasound2, libudev1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libgl1, libegl1",
-            "Recommends: libhamlib-utils",
+            "Recommends: libhamlib-utils, curl",
             "Description: Open-source 2.8 kHz high-throughput HF digital modem",
             " Native Rust Layer 1/Layer 2 UW-SC-FDE + APSK + QC-LDPC + IR-HARQ HF data",
             " modem daemon (ohf-modemd), desktop GUI (ohf-gui), terminal UI (ohf-tui),",

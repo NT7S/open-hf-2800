@@ -123,6 +123,9 @@ pub enum SetupField {
     AprsPort,
     SondeHubEnabled,
     PskReporterOhfdEnabled,
+    OhfdDirectoryEnabled,
+    OhfdDirectoryNoSpots,
+    OhfdDirectoryWebUrl,
     MlTelemetryEnabled,
     MlTelemetryIncludeAudio,
     MlTelemetryUrl,
@@ -173,6 +176,9 @@ impl SetupField {
         Self::AprsPort,
         Self::SondeHubEnabled,
         Self::PskReporterOhfdEnabled,
+        Self::OhfdDirectoryEnabled,
+        Self::OhfdDirectoryNoSpots,
+        Self::OhfdDirectoryWebUrl,
         Self::MlTelemetryEnabled,
         Self::MlTelemetryIncludeAudio,
         Self::MlTelemetryUrl,
@@ -223,6 +229,11 @@ impl SetupField {
             Self::AprsPort => "APRS-IS Port",
             Self::SondeHubEnabled => "SondeHub Amateur Upload (Enter=toggle)",
             Self::PskReporterOhfdEnabled => "PSKReporter OHFD Spots (Enter=toggle)",
+            Self::OhfdDirectoryEnabled => {
+                "OHFD Directory ohfd.org (Enter=toggle, Narrow freqs only)"
+            }
+            Self::OhfdDirectoryNoSpots => "OHFD Directory Heartbeats Only (Enter=toggle)",
+            Self::OhfdDirectoryWebUrl => "OHFD Directory Station URL (optional https://)",
             Self::MlTelemetryEnabled => "ML Training Telemetry Upload (Enter=toggle, opt-in)",
             Self::MlTelemetryIncludeAudio => {
                 "ML Training RX Audio Clips (Enter=toggle, raw audio can identify stations)"
@@ -356,6 +367,9 @@ impl SetupField {
             Self::AprsPort => cfg.aprs_port.to_string(),
             Self::SondeHubEnabled => yes_no(cfg.sondehub_enabled).into(),
             Self::PskReporterOhfdEnabled => yes_no(cfg.pskreporter_ohfd_enabled).into(),
+            Self::OhfdDirectoryEnabled => yes_no(cfg.ohfd_directory_enabled).into(),
+            Self::OhfdDirectoryNoSpots => yes_no(cfg.ohfd_directory_no_spots).into(),
+            Self::OhfdDirectoryWebUrl => cfg.ohfd_directory_web_url.clone(),
             Self::MlTelemetryEnabled => yes_no(cfg.ml_telemetry_enabled).into(),
             Self::MlTelemetryIncludeAudio => yes_no(cfg.ml_telemetry_include_audio).into(),
             Self::MlTelemetryUrl => cfg.ml_telemetry_url.clone(),
@@ -1365,6 +1379,14 @@ impl TuiApp {
                 st.config.pskreporter_ohfd_enabled = !st.config.pskreporter_ohfd_enabled;
                 self.setup_dirty = true;
             }
+            SetupField::OhfdDirectoryEnabled => {
+                st.config.ohfd_directory_enabled = !st.config.ohfd_directory_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::OhfdDirectoryNoSpots => {
+                st.config.ohfd_directory_no_spots = !st.config.ohfd_directory_no_spots;
+                self.setup_dirty = true;
+            }
             SetupField::MlTelemetryEnabled => {
                 st.config.ml_telemetry_enabled = !st.config.ml_telemetry_enabled;
                 self.setup_dirty = true;
@@ -1611,6 +1633,22 @@ impl TuiApp {
                     Ok(p) if p > 0 => st.config.aprs_port = p,
                     _ => err = Some("APRS-IS port must be 1..=65535".into()),
                 },
+                SetupField::OhfdDirectoryWebUrl => {
+                    let clean: String = trimmed
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+                        .collect();
+                    if clean.is_empty() {
+                        st.config.ohfd_directory_web_url.clear();
+                    } else if ohf_app::config::is_valid_public_https_url(&clean) {
+                        st.config.ohfd_directory_web_url = clean;
+                    } else {
+                        err = Some(
+                            "OHFD Directory station URL must be a public https:// URL (or blank)"
+                                .into(),
+                        );
+                    }
+                }
                 SetupField::MlTelemetryUrl => {
                     let clean: String = trimmed
                         .chars()
@@ -1710,13 +1748,16 @@ impl TuiApp {
                 )
             )
         };
+        let lower_trimmed = trimmed.to_ascii_lowercase();
         if matches!(outcome, CommandOutcome::Notice(_))
-            && (trimmed.starts_with("/igate aprs")
-                || trimmed.starts_with("/igate sondehub")
-                || trimmed.starts_with("/igate psk")
-                || trimmed.starts_with("/mltelem on")
-                || trimmed.starts_with("/mltelem off")
-                || trimmed.starts_with("/mltelem audio")
+            && (lower_trimmed.starts_with("/igate aprs")
+                || lower_trimmed.starts_with("/igate sondehub")
+                || lower_trimmed.starts_with("/igate psk")
+                || lower_trimmed.starts_with("/igate directory")
+                || lower_trimmed.starts_with("/igate ohfd.org")
+                || lower_trimmed.starts_with("/mltelem on")
+                || lower_trimmed.starts_with("/mltelem off")
+                || lower_trimmed.starts_with("/mltelem audio")
                 || is_acm_change)
         {
             self.setup_dirty = true;
@@ -2485,5 +2526,20 @@ mod tests {
         assert!(ctrl.state.lock().unwrap().band_advisor_report.is_some());
         let (out_a_bad, _) = app.run_command("/advise ZZ99BAD");
         assert!(matches!(out_a_bad, CommandOutcome::Error(_)));
+
+        // /igate directory on|off toggles ohfd_directory_enabled, marks setup_dirty, and Setup validates station URL.
+        app.setup_dirty = false;
+        assert!(!ctrl.state.lock().unwrap().config.ohfd_directory_enabled);
+        let (out_dir, _) = app.run_command("/igate directory on");
+        assert!(matches!(out_dir, CommandOutcome::Notice(_)));
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.ohfd_directory_enabled);
+        app.apply_setup_text_edit(SetupField::OhfdDirectoryWebUrl, "http://insecure.example");
+        assert!(ctrl.state.lock().unwrap().config.ohfd_directory_web_url.is_empty());
+        app.apply_setup_text_edit(SetupField::OhfdDirectoryWebUrl, "https://nt7s.com");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.ohfd_directory_web_url,
+            "https://nt7s.com"
+        );
     }
 }

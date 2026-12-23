@@ -105,7 +105,7 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-gri
 
 ## 5. Opt-In Reporting to the Public OHFD Skimmer Directory (`ohfd.org`)
 
-Both `ohfd-decode` and `ohf-modemd` can optionally list your monitoring station as **online** on [ohfd.org](https://ohfd.org) (sending a lightweight heartbeat every 5 minutes) and forward decoded OHFD spots and telemetry (including Sub-Milliwatt Club entries). Directory reporting is **disabled by default** and only runs when you explicitly pass `--directory-url`:
+Both `ohfd-decode` and `ohf-modemd` can optionally list your monitoring station as **online** on [ohfd.org](https://ohfd.org) (sending a lightweight heartbeat every 10 minutes) and forward decoded OHFD spots and telemetry (including Sub-Milliwatt Club entries). Directory reporting is **disabled by default** and only runs when you explicitly pass `--directory-url`:
 
 ```bash
 kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
@@ -116,18 +116,20 @@ ohfd-decode --rate 12000 --format s16le \
   --directory-web-url https://your-websdr.example/ --pretty
 ```
 
-The same flags work on `ohf-modemd`:
+The same flags work on `ohf-modemd` (or check **OHFD Directory (ohfd.org)** under Setup → *iGate / Fan-Out* in `ohf-gui`, or toggle it in `ohf-tui` Setup / `/igate directory on`):
 
 ```bash
-ohf-modemd --callsign N0CALL --grid CN85kc --rig "IC-7300" --antenna "EFHW" \
+ohf-modemd --callsign N0CALL --grid CN85kc --pskreporter-rig "IC-7300" --pskreporter-antenna "EFHW" \
   --pskreporter --directory-url https://ohfd.org
 ```
+
+> **Narrow-frequency-only guarantee:** `ohf-modemd` (and `ohf-gui` / `ohf-tui`) only sends `ohfd.org` heartbeats while **Deep-SNR OHFD RX is enabled** *and* your dial is tuned to a canonical OHFD Narrow calling frequency (within ±200 Hz of the band's OHFD RF center, e.g. `14.0850 MHz` on 20 m). When you QSY to a Wide calling frequency (`14.1450 MHz`), FT8, SSB, or another non-OHFD frequency, directory heartbeats automatically pause so `ohfd.org` never shows you as monitoring OHFD when you aren't.
 
 Useful options:
 - `--directory-url <URL>` — Base URL of an OHFD skimmer directory (for example `https://ohfd.org`). Requires a real `--rx-call` / `--callsign` and `--dial` (or live CAT dial frequency on `ohf-modemd`).
 - `--directory-web-url <URL>` — Optional public WebSDR / KiwiSDR / station page URL displayed in the directory table.
 - `--directory-no-spots` — Send monitor heartbeats only (show your station's bands/status on the directory without uploading spots).
-- `OHF_DIRECTORY_TOKEN` (environment variable) — Optional bearer token for private or authenticated directory instances. Never pass tokens on the command line.
+- `OHF_DIRECTORY_TOKEN` (environment variable) — Optional soft station-ownership token (sent in the JSON heartbeat body over HTTPS) to claim your callsign against unauthorized overwrites. Never pass tokens on the command line.
 
 ---
 

@@ -3665,7 +3665,56 @@ impl OhfGuiApp {
                                 .on_hover_text("Upload OHFD schema 1 balloon telemetry via OS curl (restart modem to apply)");
                             ui.checkbox(&mut cfg.pskreporter_ohfd_enabled, "PSKReporter OHFD")
                                 .on_hover_text("Forward OHFD30/60/120 spots into the opt-in PSKReporter IPFIX worker (requires PSKReporter enabled + restart)");
+                            ui.checkbox(&mut cfg.ohfd_directory_enabled, "OHFD Directory (ohfd.org)")
+                                .on_hover_text("List your station on ohfd.org and upload decoded OHFD spots while tuned to a canonical OHFD Narrow calling frequency (never reports on Wide or other frequencies; Save & Restart to apply)");
                         });
+                        if cfg.ohfd_directory_enabled {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut cfg.ohfd_directory_no_spots, "Directory heartbeats only (no spots)")
+                                    .on_hover_text("Show your station as online on ohfd.org without uploading decoded spots");
+                                ui.label("Station URL:");
+                                let web_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.ohfd_directory_web_url)
+                                        .desired_width(200.0)
+                                        .hint_text("https://... (optional KiwiSDR / page)"),
+                                );
+                                if web_resp.changed() {
+                                    cfg.ohfd_directory_web_url
+                                        .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                                }
+                            });
+                            if !cfg.ohfd_directory_web_url.trim().is_empty()
+                                && !ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url)
+                            {
+                                ui.label(
+                                    RichText::new("Station URL must be a public https:// URL (or leave blank).")
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(255, 130, 120)),
+                                );
+                            }
+                            if !cfg.ohfd_enabled {
+                                ui.label(
+                                    RichText::new("OHFD Directory requires Deep-SNR OHFD RX enabled above.")
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            } else if cfg.callsign.trim().is_empty()
+                                || cfg.callsign.trim().eq_ignore_ascii_case("N0CALL")
+                                || cfg.grid.trim().len() < 4
+                            {
+                                ui.label(
+                                    RichText::new("OHFD Directory requires a valid station callsign and 4- or 6-char Maidenhead grid.")
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Reports online to ohfd.org only when tuned to a canonical OHFD Narrow calling frequency (e.g. 20m N 14.0850 MHz, 30m N 10.1450 MHz, 40m N 7.0440 MHz).")
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(155, 180, 205)),
+                                );
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.label("APRS Host:");
                             let host_resp = ui.add(
@@ -4531,6 +4580,9 @@ impl OhfGuiApp {
             let busy_fields = (cfg.busy_sensitivity.clone(), cfg.busy_threshold_offset_db);
             let ml_telem_url_ok = cfg.ml_telemetry_url.trim().is_empty()
                 || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url);
+            let ohfd_dir_web_url_ok = !cfg.ohfd_directory_enabled
+                || cfg.ohfd_directory_web_url.trim().is_empty()
+                || ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url);
             drop(st);
             if let Some((g, force)) = live_gain_update.take() {
                 self.push_live_tx_gain(g, is_connected, force);
@@ -4650,7 +4702,8 @@ impl OhfGuiApp {
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
                     && self.aprs_port_err.is_none()
-                    && ml_telem_url_ok;
+                    && ml_telem_url_ok
+                    && ohfd_dir_web_url_ok;
                 let start_label = if lifecycle_busy {
                     "Starting / Stopping Modem..."
                 } else {
