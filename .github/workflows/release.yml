@@ -711,7 +711,7 @@ jobs:
             cat <<EOF
           ## open-hf-2800 ${TAG} — Native Rust Multi-Platform Release
 
-          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`), terminal UI (\`ohf-tui\`), and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. Existing \`v0.4.x\` / \`v0.5.x\` L1/L2 air-interface links remain over-the-air compatible.
+          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`), terminal UI (\`ohf-tui\`), Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`), and standalone headless OHFD skimmer CLI (\`ohfd-decode\`) — no Python, NumPy, or Visual C++ runtime required. Existing \`v0.4.x\` / \`v0.5.x\` L1/L2 air-interface links remain over-the-air compatible.
           EOF
 
             if [ -f "$NOTES_FILE" ]; then
@@ -728,11 +728,11 @@ jobs:
 
           | Platform | Package | Notes |
           | :--- | :--- | :--- |
-          | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-tui.exe\`, \`ohf-modemd.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
-          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`ohf-gui\`, \`ohf-tui\`, \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
-          | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, and \`ohf-modemd\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
-          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35 — Raspberry Pi OS Bookworm / Debian 12+). Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
-          | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\` and \`ohf-modemd\`. |
+          | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-tui.exe\`, \`ohf-modemd.exe\`, \`ohfd-decode.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
+          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`ohf-gui\`, \`ohf-tui\`, \`ohf-modemd\`, \`ohfd-decode\` (\`--ohfd-decode\` in AppImage), \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
+          | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, \`ohf-modemd\`, and \`ohfd-decode\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
+          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35 — Raspberry Pi OS Bookworm / Debian 12+). Native ARM64 build for desktop, SSH \`ohf-tui\`, headless \`ohf-modemd\`, or \`ohfd-decode\` skimmer operation. |
+          | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\`, \`ohf-modemd\`, and \`ohfd-decode\`. |
           | **C ABI SDK (\`libohf\` + \`ohf.h\`)** | \`open-hf-2800-${VER}-windows-x64-sdk.zip\`<br>\`open-hf-2800-${VER}-linux-x86_64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-linux-arm64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-macos-arm64-sdk.tar.gz\` | Shared & static \`libohf\`, \`include/ohf.h\`, \`ohf.pc\`, and C99 example for third-party embedding (PHY + Detector/BUSY + full L2 ARQ engine). |
 
           ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
