@@ -464,7 +464,42 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     eng._send_sack(peer, 20, True, 0, rx_hi, reply_narrow=True, session_id=0x5544, sub_count=5, force_robust=True)
     c3 = eng._pending_control_tx.pop()
     assert c3.short_sack is None and c3.gear_id == "G0"
-    print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit & FLAG_NARROW_V2 compat")
+
+    # 4. Asymmetric POTA dup-CONNECT CONN_ACK step-down: Phase B (N1 -> N0 -> G0) & legacy (N1 -> G0).
+    eng.abort()
+    gears_v2 = []
+    for seq in (1, 2, 3, 4):
+        dc = L2Frame(
+            ftype=FrameType.CONNECT,
+            src=peer,
+            dst=me,
+            seq=seq,
+            session_id=0x7711,
+            flags=make_flags(narrow=True) | FLAG_NARROW_V2,
+            meta={"gear": "N1", "caps": ["chat", "file"]},
+        )
+        bb_dc = phy.encode_harq_burst(pack_l2_frame(dc), "N1", "K5PO", seq, 0).baseband_iq
+        eng._handle_rx_packet(RxBurstPacket(samples=bb_dc, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+        gears_v2.append(eng._pending_control_tx.pop().gear_id)
+    assert gears_v2 == ["N1", "N0", "G0", "G0"], gears_v2
+
+    eng.abort()
+    gears_leg = []
+    for seq in (1, 2, 3):
+        dc = L2Frame(
+            ftype=FrameType.CONNECT,
+            src=peer,
+            dst=me,
+            seq=seq,
+            session_id=0x7722,
+            flags=make_flags(narrow=True),
+            meta={"gear": "N1", "caps": ["chat", "file"]},
+        )
+        bb_dc = phy.encode_harq_burst(pack_l2_frame(dc), "N1", "K5PO", seq, 0).baseband_iq
+        eng._handle_rx_packet(RxBurstPacket(samples=bb_dc, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="narrow"))
+        gears_leg.append(eng._pending_control_tx.pop().gear_id)
+    assert gears_leg == ["N1", "G0", "G0"], gears_leg
+    print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 
 if __name__ == "__main__":

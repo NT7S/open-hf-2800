@@ -26,7 +26,7 @@ import numpy as np
 from open_hf_bench.audio_io import USB_CARRIER_HZ
 from open_hf_bench.framing import BeaconCaps, BeaconInfo, ShortSack
 
-from .acm import ACMController, GEAR_LADDER, recommend_narrow_gear_for_snr
+from .acm import ACMController, ALL_GEARS_BY_ID, GEAR_LADDER, recommend_narrow_gear_for_snr
 from .callsign import CallsignAddress, StationIDTracker
 from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, generate_cw_audio
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
@@ -431,6 +431,7 @@ class OpenHFLinkEngine:
         self.peer_capabilities: list[str] = []
         self.peer_wide_n1_bridge = False  # peer set FLAG_WIDE_N1_BRIDGE on its CONNECT / CONN_ACK
         self.peer_narrow_v2 = False  # peer set FLAG_NARROW_V2 on its CONNECT / CONN_ACK
+        self._last_conn_ack_gear: str | None = None
         self.narrow_only = bool(narrow_only)
         self._base_narrow_only: bool = bool(narrow_only)
         self._session_forced_narrow: bool = False
@@ -692,6 +693,7 @@ class OpenHFLinkEngine:
         self.peer_supports_zstd = False
         self.peer_wide_n1_bridge = False
         self.peer_narrow_v2 = False
+        self._last_conn_ack_gear = None
         self.acm.set_extended_narrow(False)
         self._conn_ack_received = False
         self._last_connect_seq = None
@@ -3881,6 +3883,28 @@ class OpenHFLinkEngine:
                         self._in_flight.blocked_since = 0.0
                         self._in_flight.last_tx_time = time.monotonic()
 
+    def _step_down_dup_conn_ack_gear(self, computed: str) -> str:
+        """Step CONN_ACK down on duplicate CONNECTs over asymmetric paths (matches Rust)."""
+        prev = self._last_conn_ack_gear
+        if prev is None:
+            return computed
+        if self.narrow_only:
+            if prev in ("G0", "N0"):
+                stepped = "G0"
+            elif prev == "N1":
+                stepped = "N0" if self.peer_narrow_v2 else "G0"
+            else:
+                stepped = "N1"
+        else:
+            stepped = "G0" if prev in ("G0", "N1") else "N1"
+        comp_bps = ALL_GEARS_BY_ID[computed].net_bps if computed in ALL_GEARS_BY_ID else 0
+        step_bps = ALL_GEARS_BY_ID[stepped].net_bps if stepped in ALL_GEARS_BY_ID else 0
+        if comp_bps < step_bps:
+            stepped = computed
+        min_g = self.acm.ladder[self.acm.min_idx].gear_id
+        idx = self.acm.index_map.get(stepped)
+        return stepped if (idx is not None and idx >= self.acm.min_idx) else min_g
+
     def _reply_and_rec_gear(self, rx_res: HARQRxResult, use_narrow: bool, wide_reply: str) -> tuple[str, str]:
         """Pick (gear for our reply, TX gear to recommend to the peer) from how well we heard the peer's burst."""
         est, evm = rx_res.est_snr_db, rx_res.evm_db
@@ -5199,6 +5223,9 @@ class OpenHFLinkEngine:
                 if self.narrow_only:
                     self.acm.set_extended_narrow(nv2)
                 reply_gear, rec_gear = self._reply_and_rec_gear(rx, self.narrow_only, self.control_gear)
+                if is_dup_connect:
+                    reply_gear = self._step_down_dup_conn_ack_gear(reply_gear)
+                self._last_conn_ack_gear = reply_gear
                 self.acm.update_from_feedback(peer_recommended_gear=rec_gear, acked=True, rv_used=0)
                 reply = L2Frame(
                     ftype=FrameType.CONN_ACK,

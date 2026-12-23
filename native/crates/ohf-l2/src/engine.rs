@@ -818,6 +818,10 @@ struct EngineState {
     /// Peer set [`FLAG_NARROW_V2`] on its CONNECT / CONN_ACK (Compact Narrow Short-SACK +
     /// extended narrow gears `N0`, `N1H`, `N2H`, `N4`, `N5`).
     peer_narrow_v2: bool,
+    /// Gear used for our most recent `CONN_ACK` in the active session so duplicate `CONNECT`s
+    /// over asymmetric paths (e.g. 100 W hunter calling 5 W QRP POTA) step `CONN_ACK` down
+    /// (`N1 -> N0 -> G0` for Phase B, `N1 -> G0` for legacy, `G1 -> N1 -> G0` in wide mode).
+    last_conn_ack_gear: Option<GearId>,
     narrow_only: bool,
     base_narrow_only: bool,
     session_forced_narrow: bool,
@@ -1181,6 +1185,7 @@ impl EngineState {
         self.peer_capabilities.clear();
         self.peer_wide_n1_bridge = false;
         self.peer_narrow_v2 = false;
+        self.last_conn_ack_gear = None;
         self.acm.set_extended_narrow(false);
         self.peer_supports_zstd = false;
         self.conn_ack_received = false;
@@ -2194,6 +2199,43 @@ impl EngineState {
         }
     }
 
+    /// Step `CONN_ACK` down on a duplicate `CONNECT` when the peer did not hear our prior reply
+    /// (e.g., an asymmetric 100 W hunter calling a 5 W QRP POTA activator). Respects `acm.min_idx`
+    /// and never uses Phase B `N0` unless the peer advertised `FLAG_NARROW_V2`.
+    fn step_down_dup_conn_ack_gear_locked(&self, computed: GearId) -> GearId {
+        let Some(prev) = self.last_conn_ack_gear else {
+            return computed;
+        };
+        let mut stepped = if self.narrow_only {
+            match prev {
+                GearId::G0 | GearId::N0 => GearId::G0,
+                GearId::N1 => {
+                    if self.peer_narrow_v2 {
+                        GearId::N0
+                    } else {
+                        GearId::G0
+                    }
+                }
+                _ => GearId::N1,
+            }
+        } else {
+            match prev {
+                GearId::G0 | GearId::N1 => GearId::G0,
+                _ => GearId::N1,
+            }
+        };
+        if crate::acm::gear_profile_for_mode(computed, self.narrow_only).net_bps
+            < crate::acm::gear_profile_for_mode(stepped, self.narrow_only).net_bps
+        {
+            stepped = computed;
+        }
+        let min_g = self.acm.ladder()[self.acm.min_idx].gear_id;
+        match self.acm.index_of(stepped) {
+            Some(i) if i >= self.acm.min_idx => stepped,
+            _ => min_g,
+        }
+    }
+
     fn reply_and_rec_gear_locked(
         &self,
         rx: &HarqRxResult,
@@ -2582,6 +2624,7 @@ impl OpenHFLinkEngine {
             peer_capabilities: Vec::new(),
             peer_wide_n1_bridge: false,
             peer_narrow_v2: false,
+            last_conn_ack_gear: None,
             narrow_only,
             base_narrow_only: narrow_only,
             session_forced_narrow: false,
@@ -10857,13 +10900,17 @@ impl EngineCore {
                     }
 
                     let (narrow_c, ctrl_c) = (st.narrow_only, st.control_gear);
-                    let (reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
+                    let (mut reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
                         now_i.as_secs_f64(),
                         rx,
                         narrow_c,
                         ctrl_c,
                         false, // CONNECT is a short burst: never upshift above Classic on handshake alone
                     );
+                    if is_dup_connect {
+                        reply_gear = st.step_down_dup_conn_ack_gear_locked(reply_gear);
+                    }
+                    st.last_conn_ack_gear = Some(reply_gear);
                     let peer_rec = st.rec_gear_for_peer_locked(rec_gear, st.narrow_only);
                     let prev_gear = st.acm.current_gear().gear_id;
                     let next_gear = st
@@ -15848,6 +15895,105 @@ mod tests {
         assert!(
             ss_legacy.short_sack.is_none() && ss_legacy.gear_id == GearId::G0,
             "2nd force_robust must fall back to Legacy G0 SACK"
+        );
+
+        // 4. Asymmetric POTA dup-CONNECT CONN_ACK step-down:
+        //    Phase B peer (FLAG_NARROW_V2): N1 -> N0 -> G0 -> G0.
+        eng.abort();
+        let mut p_conn = L2Frame::new(FrameType::Connect, peer.clone(), me.clone());
+        p_conn.session_id = 0x7711;
+        p_conn.seq = 1;
+        p_conn.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8()
+            | FLAG_NARROW_V2;
+        let rx_loud = make_rx(16.0, -19.0);
+        let mut gears_v2 = Vec::new();
+        for seq in 1u16..=4 {
+            p_conn.seq = seq;
+            eng.core
+                .handle_connect(&p_conn, rx_loud.header.as_ref().unwrap(), &rx_loud, &pkt);
+            gears_v2.push(
+                eng.core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_v2,
+            vec![GearId::N1, GearId::N0, GearId::G0, GearId::G0],
+            "Phase B dup CONNECT must step CONN_ACK down N1 -> N0 -> G0"
+        );
+
+        //    Legacy peer (no FLAG_NARROW_V2): N1 -> G0 -> G0 (never N0).
+        eng.abort();
+        p_conn.session_id = 0x7722;
+        p_conn.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        let mut gears_leg = Vec::new();
+        for seq in 1u16..=3 {
+            p_conn.seq = seq;
+            eng.core
+                .handle_connect(&p_conn, rx_loud.header.as_ref().unwrap(), &rx_loud, &pkt);
+            gears_leg.push(
+                eng.core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_leg,
+            vec![GearId::N1, GearId::G0, GearId::G0],
+            "Legacy peer dup CONNECT must step CONN_ACK directly N1 -> G0"
+        );
+
+        //    Wide session (100 W caller -> 5 W QRP): G1 -> N1 -> G0.
+        let (eng_w, _rig_w) = make_engine("NT7S", false);
+        let mut rx_w = make_rx(14.0, -16.0);
+        if let Some(h) = rx_w.header.as_mut() {
+            h.gear_id = GearId::G1;
+            h.narrow_mode = false;
+        }
+        let pkt_w = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+        let mut w_conn = L2Frame::new(FrameType::Connect, peer, me);
+        w_conn.session_id = 0x7733;
+        let mut gears_w = Vec::new();
+        for seq in 1u16..=3 {
+            w_conn.seq = seq;
+            eng_w
+                .core
+                .handle_connect(&w_conn, rx_w.header.as_ref().unwrap(), &rx_w, &pkt_w);
+            gears_w.push(
+                eng_w
+                    .core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_control_tx
+                    .pop()
+                    .unwrap()
+                    .gear_id,
+            );
+        }
+        assert_eq!(
+            gears_w,
+            vec![GearId::G1, GearId::N1, GearId::G0],
+            "Wide dup CONNECT must step CONN_ACK down G1 -> N1 -> G0"
         );
     }
 }
