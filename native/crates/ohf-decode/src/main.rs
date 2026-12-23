@@ -25,7 +25,7 @@ use ohf_phy::{
     decode_ohfd_baseband, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload,
     OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
 };
-use ohf_proto::pskreporter::normalized_station_callsign;
+use ohf_proto::pskreporter::{extract_base_call, is_valid_callsign};
 use serde_json::{json, Value};
 
 use crate::audio::{
@@ -945,12 +945,15 @@ fn run() -> Result<(), String> {
     };
 
     let igate = if cli.aprs || cli.sondehub {
-        let valid_rx_call = normalized_station_callsign(&cli.rx_call).ok_or_else(|| {
-            format!(
-                "--aprs/--sondehub require a valid --rx-call (got '{}'; placeholder N0CALL is rejected)",
-                cli.rx_call
-            )
-        })?;
+        let valid_rx_call = extract_base_call(&cli.rx_call)
+            .filter(|(_, base)| is_valid_callsign(base))
+            .map(|(full, _)| full)
+            .ok_or_else(|| {
+                format!(
+                    "--aprs/--sondehub require a valid --rx-call (got '{}'; placeholder N0CALL is rejected)",
+                    cli.rx_call
+                )
+            })?;
         let aprs_passcode = std::env::var("OHF_APRS_PASSCODE")
             .ok()
             .filter(|s| !s.trim().is_empty());
