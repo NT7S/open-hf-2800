@@ -1269,7 +1269,11 @@ impl EngineState {
             .collect();
         for sid in ready_sids {
             if let Some(s) = self.streams.get_mut(&sid) {
-                if let Some(next) = s.pending_transfers.pop_front() {
+                // Skip any empty queued entries that would flip tx_epoch without emitting a frame.
+                while let Some(next) = s.pending_transfers.pop_front() {
+                    if next.data.is_empty() {
+                        continue;
+                    }
                     s.tx_offset = 0;
                     s.tx_acked_offset = 0;
                     s.tx_closed = next.fin;
@@ -1281,6 +1285,7 @@ impl EngineState {
                         s.urgent = u;
                     }
                     s.tx_buf.extend_from_slice(&next.data);
+                    break;
                 }
             }
         }
@@ -3762,7 +3767,7 @@ impl OpenHFLinkEngine {
                             if urgent.is_some() {
                                 back.urgent = urgent;
                             }
-                        } else {
+                        } else if !data.is_empty() {
                             s.pending_transfers.push_back(PendingStreamTransfer {
                                 data: data.to_vec(),
                                 fin,
@@ -3770,6 +3775,9 @@ impl OpenHFLinkEngine {
                                 urgent,
                             });
                         }
+                        Ok(s.total_queued_tx_bytes() as usize)
+                    } else if s.tx_closed && data.is_empty() {
+                        // Do not flip tx_epoch for a 0-byte transfer that emits no wire frame.
                         Ok(s.total_queued_tx_bytes() as usize)
                     } else {
                         if s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0 {
@@ -11694,10 +11702,10 @@ impl EngineCore {
                 s.tx_offset = rx_off;
                 s.tx_acked_offset = rx_off;
                 s.tx_buf.clear();
+                s.tx_closed = false;
                 if is_abort {
                     // Peer aborted its incoming transfer: restart on the epoch it now accepts.
                     s.pending_transfers.clear();
-                    s.tx_closed = false;
                     s.tx_epoch = match peer_epoch {
                         Some(next) => next,
                         None => (s.tx_epoch & 1) ^ 1,
@@ -11799,17 +11807,24 @@ impl EngineCore {
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if sess_ok && st.peer_addr.as_ref() == Some(&frame.src) {
                 st.unacked_aborts.retain(|u| i64::from(u.seq) != ack_seq);
-                // SACK carries FLAG_NARROW (0x80) only when the peer's session is 500 Hz narrow
-                // (never on a wide station's G0/N1 fallback). If a wide caller promoted on a lost
-                // CONN_ACK (#134), switch to narrow immediately on the peer's first narrow SACK.
+                // Compact binary SACK forces FLAG_NARROW=1 whenever rec_gear starts with 'N'
+                // (including "N1" on a wide session's FLAG_WIDE_N1_BRIDGE dip!). Only treat a
+                // SACK as proof of a 500 Hz narrow session when rec_gear is narrow-only
+                // (N0, N1H, N2..N5) or when FLAG_NARROW=1 with rec_gear == G0 (#134).
+                let sack_proves_narrow = rec_gear.is_some_and(is_narrow_only_gear)
+                    || (frame.is_narrow() && rec_gear == Some(GearId::G0));
+                let sack_proves_nv2 = rec_gear.is_some_and(is_narrow_v2_only_gear);
                 if st.link_state == LinkState::Connected
                     && st.session_id != 0
                     && frame.session_id == st.session_id
-                    && frame.is_narrow()
+                    && sack_proves_narrow
                     && !st.narrow_only
                 {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
+                    if sack_proves_nv2 {
+                        st.peer_narrow_v2 = true;
+                    }
                     let nv2 = st.peer_narrow_v2;
                     st.acm = st.new_narrow_acm_locked(nv2);
                     st.control_gear = GearId::N1;
@@ -11817,6 +11832,15 @@ impl EngineCore {
                         "[L2] Switched session to 500 Hz narrow on matching-session SACK (sid=0x{:04x})",
                         st.session_id
                     ));
+                } else if st.link_state == LinkState::Connected
+                    && st.session_id != 0
+                    && frame.session_id == st.session_id
+                    && st.narrow_only
+                    && sack_proves_nv2
+                    && !st.peer_narrow_v2
+                {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
                 }
             }
             let matches_inf = st.in_flight.as_ref().is_some_and(|inf| {
@@ -11826,12 +11850,19 @@ impl EngineCore {
             });
             if matches_inf {
                 let inf = st.in_flight.clone().unwrap();
-                // Normalize narrow 400-Hz peer SNR/EVM onto the wide 2500-Hz ACM scale when
-                // operating on the wide ladder (`G0`/`N1` fallback inside a wide session).
+                // Normalize peer SNR/EVM across 400 Hz <-> 2500 Hz noise bandwidths whenever the
+                // transmitted burst's bandwidth differs from the active ACM ladder (e.g. G0/N1
+                // bridge inside a wide session, or a wide burst ACKed by a SHORT_SACK that just
+                // switched this session into 500 Hz narrow mode, #134).
                 let (acm_snr, acm_evm) = if !st.narrow_only && inf.gear_id.is_narrow() {
                     (
                         peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
                         peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                    )
+                } else if st.narrow_only && inf.gear_id.is_wide() {
+                    (
+                        peer_snr.map(|s| s + NARROW_SNR_OFFSET_DB),
+                        peer_evm.map(|e| e - NARROW_SNR_OFFSET_DB),
                     )
                 } else {
                     (peer_snr, peer_evm)
@@ -12236,35 +12267,35 @@ impl EngineCore {
                 (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false)
             } else {
                 let mut promo_trace = None;
+                // On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
+                // 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5)
+                // both on implicit promotion and if already CONNECTED after an ambiguous N1 DATA.
+                let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    // On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
-                    // 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5);
-                    // ambiguous N1/G0 resolves on the responder's first SACK / SHORT_SACK / CONN_ACK.
-                    let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
-                    let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
-                    let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
-                    if narrow_from_gear && !st.narrow_only {
-                        st.session_forced_narrow = true;
-                        st.narrow_only = true;
-                        if nv2_from_gear {
-                            st.peer_narrow_v2 = true;
-                        }
-                        let nv2 = st.peer_narrow_v2;
-                        st.acm = st.new_narrow_acm_locked(nv2);
-                        st.control_gear = GearId::N1;
-                    } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
-                        st.peer_narrow_v2 = true;
-                        st.acm.set_extended_narrow(true);
-                    } else if st.narrow_only && !st.peer_narrow_v2 {
-                        st.acm.set_extended_narrow(false);
-                    }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA (sid=0x{:04x}); CONN_ACK was missed",
                         frame.src.format_call(),
                         st.session_id
                     ));
+                }
+                if narrow_from_gear && !st.narrow_only {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    if nv2_from_gear {
+                        st.peer_narrow_v2 = true;
+                    }
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
+                } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
+                    st.acm.set_extended_narrow(false);
                 }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
@@ -12324,6 +12355,7 @@ impl EngineCore {
             force_robust,
             expect_followup,
         );
+        self.maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx);
         let delivered = {
             let mut st = self.state.lock().unwrap();
             st.deliver_stream_subframe_locked(
@@ -12366,34 +12398,34 @@ impl EngineCore {
                 (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false, false)
             } else {
                 let mut promo_trace = None;
+                // On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
+                // subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
+                let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    // On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
-                    // subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
-                    let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
-                    let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
-                    let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
-                    if (frame.is_narrow() || narrow_from_gear) && !st.narrow_only {
-                        st.session_forced_narrow = true;
-                        st.narrow_only = true;
-                        if nv2_from_gear {
-                            st.peer_narrow_v2 = true;
-                        }
-                        let nv2 = st.peer_narrow_v2;
-                        st.acm = st.new_narrow_acm_locked(nv2);
-                        st.control_gear = GearId::N1;
-                    } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
-                        st.peer_narrow_v2 = true;
-                        st.acm.set_extended_narrow(true);
-                    } else if st.narrow_only && !st.peer_narrow_v2 {
-                        st.acm.set_extended_narrow(false);
-                    }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA_BURST (sid=0x{:04x}); CONN_ACK was missed",
                         frame.src.format_call(),
                         st.session_id
                     ));
+                }
+                if (frame.is_narrow() || narrow_from_gear) && !st.narrow_only {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    if nv2_from_gear {
+                        st.peer_narrow_v2 = true;
+                    }
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
+                } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
+                    st.acm.set_extended_narrow(false);
                 }
                 let mut aborted_streams: Vec<(u8, u8)> = Vec::new();
                 let mut non_aborted_count = 0usize;
@@ -12473,6 +12505,7 @@ impl EngineCore {
             force_robust,
             !any_fin && !has_aborted_sub,
         );
+        self.maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx);
         if any_fin || has_aborted_sub {
             self.state.lock().unwrap().sack_yield_until = None;
         }
@@ -17354,6 +17387,170 @@ mod tests {
                 .expect("narrow responder must re-emit CONN_ACK on wide-only SACK");
             assert!(ca.frame.is_narrow());
             assert_eq!(ca.frame.session_id, 0x3a5f);
+        }
+
+        // 5. Critical PR #136 regression: compact binary SACK for a WIDE session recommending "N1"
+        //    sets FLAG_NARROW=1 on the wire (`pack_l2_frame` -> `unpack_l2_frame`), and MUST NOT
+        //    downgrade the wide session to 500 Hz narrow_only!
+        let (wide_eng, _rig_w) = make_engine("W1AAA", false);
+        wide_eng.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.session_id = 0x5151;
+            st.narrow_only = false;
+            st.peer_wide_n1_bridge = true;
+        }
+        let mut wide_n1_sack = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        wide_n1_sack.session_id = 0x5151;
+        wide_n1_sack.seq = 10;
+        wide_n1_sack.flags = 0; // wide session SACK
+        wide_n1_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(1.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Float(1.0)),
+            cbor_kv("evm", CborValue::Float(-2.0)),
+            cbor_kv("rec_gear", CborValue::Text("N1".to_owned())),
+        ];
+        let wire_n1 = pack_l2_frame(&wide_n1_sack).unwrap();
+        let unpacked_n1 = unpack_l2_frame(&wire_n1).unwrap();
+        assert!(
+            unpacked_n1.is_narrow(),
+            "wire format sets FLAG_NARROW=1 for N1 rec_gear qualifier"
+        );
+        wide_eng.core.handle_sack(&unpacked_n1);
+        assert!(
+            !wide_eng.is_narrow_only(),
+            "wide-session SACK recommending N1 MUST NOT downgrade a wide session to 500 Hz"
+        );
+
+        // Whereas a matching-session SACK with narrow-only rec_gear="N4" DOES switch to 500 Hz v2,
+        // and a wide-burst in_flight ACKed by SHORT_SACK shifts SNR +7.8 dB onto the 400 Hz scale.
+        let mut n4_sack = wide_n1_sack.clone();
+        n4_sack.seq = 11;
+        n4_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(2.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Float(12.0)),
+            cbor_kv("evm", CborValue::Float(-14.0)),
+            cbor_kv("rec_gear", CborValue::Text("N4".to_owned())),
+        ];
+        let unpacked_n4 = unpack_l2_frame(&pack_l2_frame(&n4_sack).unwrap()).unwrap();
+        wide_eng.core.handle_sack(&unpacked_n4);
+        assert!(wide_eng.is_narrow_only(), "SACK rec_gear=N4 must switch to 500 Hz narrow");
+        assert!(wide_eng.core.state.lock().unwrap().peer_narrow_v2);
+
+        // 6. Symmetric SNR/EVM scale shift: wide G2 in_flight ACKed by SHORT_SACK (+12 dB wide)
+        //    seeds narrow ACM EWMA at ~+19.8 dB (12.0 + 7.8 dB), not raw +12.0 dB.
+        {
+            let st = caller.core.state.lock().unwrap();
+            let ewma = st.acm.snr_ewma_db.expect("SHORT_SACK must seed narrow ACM SNR EWMA");
+            assert!(
+                (ewma - (22.0 + NARROW_SNR_OFFSET_DB)).abs() < 0.25,
+                "wide burst ACKed by SHORT_SACK must shift SNR +7.8 dB onto 400 Hz scale, got {ewma}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_abort_stream_resume_and_zero_byte_fin_preserve_epoch_and_pending_queue_issue_133() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x7777;
+        }
+
+        // 1. 0-byte fin=true on an already-closed drained stream must NOT double-flip tx_epoch!
+        eng.send_stream_data(2, b"file1", true, Some(false), Some(false))
+            .unwrap();
+        let (f1, _, _) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert_eq!(f1.tx_epoch() & 1, 0);
+        // Drain complete (no in_flight); send an empty fin=true, then real file 2.
+        eng.send_stream_data(2, b"", true, Some(false), Some(false))
+            .unwrap();
+        eng.send_stream_data(2, b"file2", true, Some(false), Some(false))
+            .unwrap();
+        let (f2, g2, subs2) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert_eq!(
+            f2.tx_epoch() & 1,
+            1,
+            "0-byte fin=true must not double-flip tx_epoch back to 0"
+        );
+
+        // 2. Non-abort STREAM_RESUME clears tx_closed so pending_transfers does NOT clobber resume.
+        // Put f2 in flight so file3 queues into `pending_transfers`, then clear in_flight and send
+        // non-abort STREAM_RESUME before resumed bytes arrive.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(f2, g2, 0, Vec::new(), false, Some(subs2));
+        }
+        eng.send_stream_data(2, b"file3_queued", true, Some(false), Some(false))
+            .unwrap();
+        eng.core.state.lock().unwrap().in_flight = None;
+        let mut resume_f = L2Frame::new(FrameType::StreamResume, peer, me);
+        resume_f.session_id = 0x7777;
+        resume_f.stream_id = 2;
+        resume_f.seq = 99;
+        resume_f.meta = vec![cbor_kv("rx_offset", CborValue::Integer(2.into()))];
+        let rx_ok = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 18.0,
+            evm_db: -20.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.1,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        eng.core.handle_stream_resume(&resume_f, &rx_ok);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(!st.streams[&2].tx_closed, "non-abort STREAM_RESUME must clear tx_closed");
+            assert_eq!(st.streams[&2].tx_offset, 2);
+            // Calling pick_next_data_frame_locked before resumed bytes arrive must NOT promote file3!
+            assert!(st.pick_next_data_frame_locked().is_none());
+            assert_eq!(st.streams[&2].tx_offset, 2);
+            assert_eq!(st.streams[&2].pending_transfers.len(), 1);
         }
     }
 }

@@ -1050,16 +1050,20 @@ class OpenHFLinkEngine:
                 and st.pending_transfers
                 and self._active_stream_tx_unacked_bytes_locked(sid) == 0
             ):
-                nxt = st.pending_transfers.pop(0)
-                st.tx_offset = 0
-                st.tx_acked_offset = 0
-                st.tx_closed = nxt.fin
-                st.tx_epoch ^= 1
-                if nxt.compressible is not None:
-                    st.compressible = nxt.compressible
-                if nxt.urgent is not None:
-                    st.urgent = nxt.urgent
-                st.tx_buf.extend(nxt.data)
+                while st.pending_transfers:
+                    nxt = st.pending_transfers.pop(0)
+                    if not nxt.data:
+                        continue
+                    st.tx_offset = 0
+                    st.tx_acked_offset = 0
+                    st.tx_closed = nxt.fin
+                    st.tx_epoch ^= 1
+                    if nxt.compressible is not None:
+                        st.compressible = nxt.compressible
+                    if nxt.urgent is not None:
+                        st.urgent = nxt.urgent
+                    st.tx_buf.extend(nxt.data)
+                    break
 
     def stream_tx_unacked_bytes(self, stream_id: int) -> int:
         """Return total untransmitted + selective-retry + currently in-flight + queued follow-up un-ACKed app bytes on a stream."""
@@ -1196,7 +1200,7 @@ class OpenHFLinkEngine:
                         back.compressible = compressible
                     if urgent is not None:
                         back.urgent = urgent
-                else:
+                elif len(data) > 0:
                     st.pending_transfers.append(
                         PendingStreamTransfer(
                             data=bytearray(data),
@@ -1205,6 +1209,9 @@ class OpenHFLinkEngine:
                             urgent=urgent,
                         )
                     )
+                return st.total_queued_tx_bytes()
+            if st.tx_closed and len(data) == 0:
+                # Do not flip tx_epoch for a 0-byte transfer that emits no wire frame.
                 return st.total_queued_tx_bytes()
             if st.tx_closed and len(st.tx_buf) == 0 and active_unacked == 0:
                 # Fresh transfer sent directly via send_stream_data after previous transfer completed
@@ -4571,7 +4578,10 @@ class OpenHFLinkEngine:
             ):
                 self._last_conn_ack_reemit_mono = now
                 reply_gear, rec_gear = self._reply_and_rec_gear(
-                    rx, reply_narrow=True, allow_fast_sack=False, allow_narrow_v2=True
+                    rx,
+                    reply_narrow=True,
+                    allow_fast_sack=False,
+                    allow_narrow_v2=bool(self.peer_narrow_v2),
                 )
                 reply = L2Frame(
                     ftype=FrameType.CONN_ACK,
@@ -4622,21 +4632,41 @@ class OpenHFLinkEngine:
             sess_ok = self.session_id == 0 or frame.session_id == self.session_id
             if sess_ok and self.peer_addr is not None and frame.src == self.peer_addr:
                 self._unacked_aborts = [u for u in self._unacked_aborts if u.seq != ack_seq]
-                # SACK sets FLAG_NARROW only when the peer's session is 500 Hz narrow (#134).
+                # Compact binary SACK forces FLAG_NARROW=1 whenever rec_gear starts with 'N'
+                # (including "N1" on a wide session's FLAG_WIDE_N1_BRIDGE dip!). Only treat a
+                # SACK as proof of a 500 Hz narrow session when rec_gear is narrow-only
+                # (N0, N1H, N2..N5) or when FLAG_NARROW=1 with rec_gear == "G0" (#134).
+                sack_proves_narrow = (
+                    rec_gear in ("N0", "N1H", "N2", "N2H", "N3", "N4", "N5")
+                    or (frame.is_narrow and rec_gear == "G0")
+                )
+                sack_proves_nv2 = rec_gear in ("N0", "N1H", "N2H", "N4", "N5")
                 if (
                     self.state == "CONNECTED"
                     and self.session_id != 0
                     and frame.session_id == self.session_id
-                    and frame.is_narrow
+                    and sack_proves_narrow
                     and not self.narrow_only
                 ):
                     self._session_forced_narrow = True
                     self.narrow_only = True
+                    if sack_proves_nv2:
+                        self.peer_narrow_v2 = True
                     self.acm = self._new_narrow_acm(self.peer_narrow_v2)
                     self.control_gear = "N1"
                     self._trace(
                         f"[L2] Switched session to 500 Hz narrow on matching-session SACK (sid=0x{self.session_id:04x})"
                     )
+                elif (
+                    self.state == "CONNECTED"
+                    and self.session_id != 0
+                    and frame.session_id == self.session_id
+                    and self.narrow_only
+                    and sack_proves_nv2
+                    and not self.peer_narrow_v2
+                ):
+                    self.peer_narrow_v2 = True
+                    self.acm.set_extended_narrow(True)
             if (
                 inf is not None
                 and inf.seq == ack_seq
@@ -4648,6 +4678,9 @@ class OpenHFLinkEngine:
                 if (not self.narrow_only) and inf_narrow:
                     acm_snr = (float(peer_snr) - NARROW_SNR_OFFSET_DB) if peer_snr is not None else None
                     acm_evm = (float(peer_evm) + NARROW_SNR_OFFSET_DB) if peer_evm is not None else None
+                elif self.narrow_only and (not inf_narrow):
+                    acm_snr = (float(peer_snr) + NARROW_SNR_OFFSET_DB) if peer_snr is not None else None
+                    acm_evm = (float(peer_evm) - NARROW_SNR_OFFSET_DB) if peer_evm is not None else None
                 else:
                     acm_snr = peer_snr
                     acm_evm = peer_evm
@@ -5761,11 +5794,11 @@ class OpenHFLinkEngine:
                     st.tx_offset = rx_off
                     st.tx_acked_offset = rx_off
                     st.tx_buf.clear()
+                    st.tx_closed = False
                     if is_abort:
                         # Peer aborted its incoming transfer: restart on the epoch it now accepts.
                         self._remember_peer_abort_locked(frame.stream_id, frame.seq)
                         st.pending_transfers.clear()
-                        st.tx_closed = False
                         st.tx_epoch = peer_epoch if peer_epoch is not None else ((st.tx_epoch & 1) ^ 1)
                         self._purge_stream_tx_locked(frame.stream_id)
                         abort_local_side = "tx"
@@ -5824,32 +5857,32 @@ class OpenHFLinkEngine:
                 ):
                     self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
+                # On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
+                # 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5),
+                # both on implicit promotion and if already CONNECTED after an ambiguous N1 DATA.
+                rx_gear = rx.header.gear_id if rx.header is not None else ""
+                narrow_from_gear = rx_gear in ("N0", "N1H", "N2", "N2H", "N3", "N4", "N5")
+                nv2_from_gear = rx_gear in ("N0", "N1H", "N2H", "N4", "N5")
                 if can_promote:
                     self._in_flight = None
                     self.state = "CONNECTED"
                     promoted = True
-                    # On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
-                    # 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5);
-                    # ambiguous N1/G0 resolves on the responder's first SACK / SHORT_SACK / CONN_ACK.
-                    rx_gear = rx.header.gear_id if rx.header is not None else ""
-                    narrow_from_gear = rx_gear in ("N0", "N1H", "N2", "N2H", "N3", "N4", "N5")
-                    nv2_from_gear = rx_gear in ("N0", "N1H", "N2H", "N4", "N5")
-                    if narrow_from_gear and not self.narrow_only:
-                        self._session_forced_narrow = True
-                        self.narrow_only = True
-                        if nv2_from_gear:
-                            self.peer_narrow_v2 = True
-                        self.acm = self._new_narrow_acm(self.peer_narrow_v2)
-                        self.control_gear = "N1"
-                    elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
-                        self.peer_narrow_v2 = True
-                        self.acm.set_extended_narrow(True)
-                    elif self.narrow_only and not self.peer_narrow_v2:
-                        self.acm.set_extended_narrow(False)
                     promo_trace = (
                         f"[L2] Implicitly completed CONNECT with {frame.src.format()} "
                         f"on matching-session DATA (sid=0x{self.session_id:04x}); CONN_ACK was missed"
                     )
+                if narrow_from_gear and not self.narrow_only:
+                    self._session_forced_narrow = True
+                    self.narrow_only = True
+                    if nv2_from_gear:
+                        self.peer_narrow_v2 = True
+                    self.acm = self._new_narrow_acm(self.peer_narrow_v2)
+                    self.control_gear = "N1"
+                elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
+                    self.peer_narrow_v2 = True
+                    self.acm.set_extended_narrow(True)
+                elif can_promote and self.narrow_only and not self.peer_narrow_v2:
+                    self.acm.set_extended_narrow(False)
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
                 is_dup = self._last_data_ack_seq == frame.seq
@@ -5896,6 +5929,7 @@ class OpenHFLinkEngine:
                 force_robust=is_dup,
                 expect_peer_followup=(not frame.is_urgent) and (not frame.is_fin),
             )
+            self._maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx)
             with self._lock:
                 delivered = self._deliver_stream_subframe_locked(
                     seq=frame.seq,
@@ -5936,31 +5970,31 @@ class OpenHFLinkEngine:
                 ):
                     self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
                     return
+                # On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
+                # subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
+                rx_gear = rx.header.gear_id if rx.header is not None else ""
+                narrow_from_gear = rx_gear in ("N0", "N1H", "N2", "N2H", "N3", "N4", "N5")
+                nv2_from_gear = rx_gear in ("N0", "N1H", "N2H", "N4", "N5")
                 if can_promote:
                     self._in_flight = None
                     self.state = "CONNECTED"
                     promoted = True
-                    # On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
-                    # subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
-                    rx_gear = rx.header.gear_id if rx.header is not None else ""
-                    narrow_from_gear = rx_gear in ("N0", "N1H", "N2", "N2H", "N3", "N4", "N5")
-                    nv2_from_gear = rx_gear in ("N0", "N1H", "N2H", "N4", "N5")
-                    if (frame.is_narrow or narrow_from_gear) and not self.narrow_only:
-                        self._session_forced_narrow = True
-                        self.narrow_only = True
-                        if nv2_from_gear:
-                            self.peer_narrow_v2 = True
-                        self.acm = self._new_narrow_acm(self.peer_narrow_v2)
-                        self.control_gear = "N1"
-                    elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
-                        self.peer_narrow_v2 = True
-                        self.acm.set_extended_narrow(True)
-                    elif self.narrow_only and not self.peer_narrow_v2:
-                        self.acm.set_extended_narrow(False)
                     promo_trace = (
                         f"[L2] Implicitly completed CONNECT with {frame.src.format()} "
                         f"on matching-session DATA_BURST (sid=0x{self.session_id:04x}); CONN_ACK was missed"
                     )
+                if (frame.is_narrow or narrow_from_gear) and not self.narrow_only:
+                    self._session_forced_narrow = True
+                    self.narrow_only = True
+                    if nv2_from_gear:
+                        self.peer_narrow_v2 = True
+                    self.acm = self._new_narrow_acm(self.peer_narrow_v2)
+                    self.control_gear = "N1"
+                elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
+                    self.peer_narrow_v2 = True
+                    self.acm.set_extended_narrow(True)
+                elif can_promote and self.narrow_only and not self.peer_narrow_v2:
+                    self.acm.set_extended_narrow(False)
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
                 is_dup = self._last_data_ack_seq == frame.seq
@@ -6021,6 +6055,7 @@ class OpenHFLinkEngine:
                 force_robust=is_dup,
                 expect_peer_followup=(not any_fin) and (not has_aborted_sub),
             )
+            self._maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx)
             if any_fin or has_aborted_sub:
                 with self._lock:
                     self._sack_yield_until = 0.0

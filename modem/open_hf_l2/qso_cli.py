@@ -265,24 +265,35 @@ class QsoSessionState:
                 their_sig = my_sig or "POTA"
                 their_sig_info = caller.qso_msg.ref
         elif caller.last_text:
-            # Parse plain-text Rapid QSO exchange (e.g. "559 OR US-1234" or "NT7S 559 W7O/WV-001", #135).
-            tokens = caller.last_text.strip().split()
-            ref_start = 0
-            if tokens and re.fullmatch(r"[1-5][1-9][1-9]", tokens[0]):
-                rst_rcvd = tokens[0]
-                ref_start = 1
-            elif (
-                len(tokens) >= 2
-                and self.my_call
-                and tokens[0].upper() == self.my_call.upper()
-                and re.fullmatch(r"[1-5][1-9][1-9]", tokens[1])
-            ):
-                rst_rcvd = tokens[1]
-                ref_start = 2
-            for tok in tokens[ref_start:]:
-                up = tok.upper().strip(",.;")
+            # Parse plain-text Rapid QSO exchange (e.g. "559 OR US-1234", "R 559, US-1234",
+            # "TU K7ABC 559 OR", or "NT7S 579 W7O/WV-001", #135).
+            raw_tokens = caller.last_text.strip().split()
+            tokens = [t.strip(",.;:!?") for t in raw_tokens]
+            tokens = [t for t in tokens if t]
+            my_base = self.my_call.upper().split("-")[0] if self.my_call else ""
+            idx = 0
+            # Skip common leading conversational/addressing tokens before an RST report.
+            while idx < len(tokens):
+                up = tokens[idx].upper()
+                if re.fullmatch(r"[1-5][1-9][1-9]", up):
+                    rst_rcvd = up
+                    idx += 1
+                    break
+                if up in ("R", "RR", "TU", "QSL", "DE", "FB", "UR"):
+                    idx += 1
+                    # After TU/DE, skip one addressed callsign token (e.g. "TU K7ABC 559 OR").
+                    if up in ("TU", "DE") and idx < len(tokens) and re.fullmatch(r"[A-Z0-9/]{3,12}(?:-\d{1,2})?", tokens[idx].upper()):
+                        if not re.fullmatch(r"[1-5][1-9][1-9]", tokens[idx]):
+                            idx += 1
+                    continue
+                if my_base and up.split("-")[0] == my_base:
+                    idx += 1
+                    continue
+                break
+            for tok in tokens[idx:]:
+                up = tok.upper()
                 if re.fullmatch(r"[A-Z0-9]{1,3}-\d{4,5}", up):
-                    their_sig = my_sig or "POTA"
+                    their_sig = "POTA"
                     their_sig_info = up
                     break
                 if re.fullmatch(r"[A-Z0-9]{1,4}/[A-Z0-9]{2}-\d{3}", up):

@@ -73,8 +73,8 @@ Bits   | Mask | Name / Context-Specific Meaning
        |      |                 rec_gear table in Section 4.1)
  6..5  | 0x60 | FLAG_RV (2-bit redundancy version hint on DATA frames; HARQ RV is authoritative
        |      |          in the L1 BurstHeader so bit 5 on CONNECT/CONN_ACK/SACK does not affect RV)
-  7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY narrow-only session mode;
-       |      |              SACK narrow rec_gear qualifier)
+  7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY / top-level DATA_BURST narrow-only
+       |      |              session mode; SACK narrow rec_gear qualifier)
        |      | FLAG_TX_EPOCH (DATA / SubFrame 1-bit transfer epoch toggle)
 ```
 
@@ -158,7 +158,7 @@ Byte  8    : evm_u8 (u8 = round_half_away(-evm_db * 4), clamped 0..=254, only fo
 Bytes 9..11: CRC-24Q over bytes 0..=8 (3 bytes big-endian)
 ```
 **Normative Binding & Step-Down Rules:**
-- Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `narrow_only` is active, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Because every `FLAG_NARROW_V2` station advertises the flag and only such a peer can emit a Short-SACK, a bound Short-SACK is accepted even if `CONN_ACK` was missed (implicit promotion); its arrival marks the peer as `peer_narrow_v2`. Any other decoded Short-SACK MUST be ignored for session ACK state (and, on shared-channel MAC implementations, sets a `2.5 s` third-party NAV).
+- Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Because only a `FLAG_NARROW_V2` 500 Hz peer can emit a session-bound Short-SACK, a bound Short-SACK is accepted even if `CONN_ACK` was missed (implicit promotion, including when the caller initially promoted as wide on an ambiguous `N1` `DATA` frame); its arrival switches the session to 500 Hz `narrow_only` and marks the peer as `peer_narrow_v2`. Any other decoded Short-SACK MUST be ignored for session ACK state (and, on shared-channel MAC implementations, sets a `2.5 s` third-party NAV).
 - Senders MUST step down lost Short-SACKs on repeated duplicate frames: `Fast QPSK (8 blocks) → Robust π/2-BPSK (12 blocks) → Legacy G0 full L2 SACK`, while keeping `DGRAM` (`session_id = 0`) and `sub_count > 8` ACKs on standard L2 `SACK`.
 
 ## 5. Open Lossless Compression (47 CFR § 97.309(a)(4))

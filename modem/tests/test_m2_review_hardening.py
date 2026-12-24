@@ -614,6 +614,49 @@ def test_acm_g6_g7_evm_guard_issue_135() -> None:
     print("[PASS] Issue #135: Python ACM G6/G7 EVM guard matches Rust")
 
 
+def test_wide_sack_rec_n1_does_not_downgrade_and_zero_byte_fin_no_double_flip() -> None:
+    """PR #136 review regressions: wide-session SACK recommending N1 keeps wide mode; 0-byte fin=True does not double-flip."""
+    from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, pack_l2_frame, unpack_l2_frame
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=11)
+    eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), narrow_only=False)
+    peer = CallsignAddress.parse("W2BBB")
+    me = CallsignAddress.parse("W1AAA")
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = peer
+        eng.session_id = 0x5151
+        eng.peer_wide_n1_bridge = True
+
+    wide_n1_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=peer,
+        dst=me,
+        seq=10,
+        session_id=0x5151,
+        flags=0,
+        meta={"ack_seq": 1, "ok": True, "next_rv": 0, "sub_count": 1, "snr": 1.0, "evm": -2.0, "rec_gear": "N1"},
+    )
+    unpacked = unpack_l2_frame(pack_l2_frame(wide_n1_sack))
+    assert unpacked.is_narrow is True, "compact SACK wire encoding sets FLAG_NARROW=1 for N1 rec_gear"
+    eng._handle_sack_frame(unpacked)
+    assert eng.narrow_only is False, "wide-session SACK with rec_gear=N1 must NOT downgrade wide session"
+
+    # 0-byte fin=True after a closed drained stream must not double-flip tx_epoch back to 0.
+    eng.send_stream_data(2, b"file1", fin=True, compressible=False)
+    with eng._lock:
+        f1, _, _ = eng._pick_next_data_frame()
+        assert (f1.tx_epoch & 1) == 0
+    eng.send_stream_data(2, b"", fin=True, compressible=False)
+    eng.send_stream_data(2, b"file2", fin=True, compressible=False)
+    with eng._lock:
+        f2, _, _ = eng._pick_next_data_frame()
+        assert (f2.tx_epoch & 1) == 1, "0-byte fin=True must not double-flip tx_epoch"
+    print("[PASS] PR #136 review regressions: wide N1 SACK keeps wide & 0-byte fin=True preserves epoch")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -625,4 +668,5 @@ if __name__ == "__main__":
     test_second_file_queued_before_first_acked_delivers_both_issue_133()
     test_lost_conn_ack_bandwidth_and_short_sack_recovery_issue_134()
     test_acm_g6_g7_evm_guard_issue_135()
+    test_wide_sack_rec_n1_does_not_downgrade_and_zero_byte_fin_no_double_flip()
     print("[PASS] All M2 review hardening tests passed!")

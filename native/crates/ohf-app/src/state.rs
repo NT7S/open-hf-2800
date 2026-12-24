@@ -738,6 +738,9 @@ pub struct AppState {
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
+    /// Outgoing Stream #2 file bytes pushed into `self.transfers` whose `ControlCmd::StreamData`
+    /// RPC has not yet been accepted by the daemon (#133).
+    stream2_unsubmitted_bytes: u64,
 }
 
 /// Rugged gear for rapid-QSO macros, CQ and Auto-CQ on a 500 Hz narrow session or slot (PR #79).
@@ -870,6 +873,7 @@ impl AppState {
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
+            stream2_unsubmitted_bytes: 0,
         }
     }
 
@@ -1215,30 +1219,39 @@ impl AppState {
     pub fn apply_event(&mut self, ev: ServerEvent) {
         match ev {
             ServerEvent::LinkStatus(st) => {
-                // Update outgoing file transfer ack progress from Stream #2 counters (FIFO order
-                // so queued back-to-back files advance in transmission order, #133).
-                if let Some(&acked) = st.stream_tx_acked.get("2") {
+                // Update outgoing file transfer ack progress from Stream #2 counters in FIFO order
+                // only while CONNECTED (#133). Accounting for `stream2_unsubmitted_bytes` prevents
+                // stale pre-RPC `acked`/`unacked` snapshots from prematurely completing newly
+                // queued files, and comparing `total_unacked <= remaining_after_first` handles
+                // 1-burst completions and back-to-back promotions without deadlocking.
+                if st.state == "CONNECTED" && st.stream_tx_unacked.contains_key("2") {
                     let unacked = st.stream_tx_unacked.get("2").copied().unwrap_or(0);
-                    let remaining_after_first: u64 = self
-                        .transfers
-                        .iter()
-                        .filter(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
-                        .skip(1)
-                        .map(|t| t.size)
-                        .sum();
-                    if let Some(tx) = self
-                        .transfers
-                        .iter_mut()
-                        .find(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
-                    {
-                        if unacked <= remaining_after_first
-                            && (acked >= tx.size || (tx.bytes_done > 0 && acked < tx.bytes_done))
-                        {
-                            tx.bytes_done = tx.size;
-                            tx.done = true;
-                        } else {
-                            tx.bytes_done = acked.min(tx.size);
+                    let total_unacked = unacked.saturating_add(self.stream2_unsubmitted_bytes);
+                    loop {
+                        let mut first_idx = None;
+                        let mut remaining_after_first: u64 = 0;
+                        for (i, t) in self.transfers.iter().enumerate() {
+                            if t.dir == TransferDir::Outgoing && !t.done && t.error.is_none() {
+                                if first_idx.is_none() {
+                                    first_idx = Some(i);
+                                } else {
+                                    remaining_after_first =
+                                        remaining_after_first.saturating_add(t.size);
+                                }
+                            }
                         }
+                        let Some(idx) = first_idx else {
+                            break;
+                        };
+                        if total_unacked <= remaining_after_first {
+                            self.transfers[idx].bytes_done = self.transfers[idx].size;
+                            self.transfers[idx].done = true;
+                            continue;
+                        }
+                        let tx = &mut self.transfers[idx];
+                        let active_remaining = total_unacked.saturating_sub(remaining_after_first);
+                        tx.bytes_done = tx.size.saturating_sub(active_remaining).min(tx.size);
+                        break;
                     }
                 }
                 // Reconcile local Chat TX badges (DGRAM + reliable ARQ Stream #1) and latch terminal states.
@@ -1419,8 +1432,18 @@ impl AppState {
                 self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
                 if state != "CONNECTED" && state != "CONNECTING" {
                     self.stream1_queued_bytes = 0;
+                    self.stream2_unsubmitted_bytes = 0;
                     self.pending_qsy = None;
                     self.pending_qsy_confirm = None;
+                    for item in self
+                        .transfers
+                        .iter_mut()
+                        .filter(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
+                    {
+                        item.done = true;
+                        item.sha_ok = None;
+                        item.error = Some("Link disconnected before delivery".into());
+                    }
                     for m in &mut self.chat {
                         if matches!(m.tx_status, Some(ChatTxStatus::Stream { .. })) {
                             m.tx_status = Some(ChatTxStatus::Terminal {
@@ -1432,6 +1455,7 @@ impl AppState {
                     }
                 } else if state == "CONNECTING" {
                     self.stream1_queued_bytes = 0;
+                    self.stream2_unsubmitted_bytes = 0;
                 }
                 if self.auto_cq.active && state != "IDLE" {
                     let reason = format!("Link active: {state} ({p})");
@@ -1776,6 +1800,9 @@ impl AppState {
                     // unfinished card is aborted, not just one. (An incoming abort normally
                     // arrives first as `FILE_RX phase="aborted"`, leaving nothing to mark here.)
                     let mut names = Vec::new();
+                    if target_dir == TransferDir::Outgoing {
+                        self.stream2_unsubmitted_bytes = 0;
+                    }
                     for item in self
                         .transfers
                         .iter_mut()
@@ -3268,7 +3295,8 @@ impl AppController {
         }
         match pack_file_bytes_payload(name, raw) {
             Ok((stream_bytes, sha256, size)) => {
-                {
+                let wire_len = stream_bytes.len() as u64;
+                let id = {
                     let mut st = self.state.lock().unwrap();
                     let id = st.next_transfer_id;
                     st.next_transfer_id += 1;
@@ -3282,7 +3310,7 @@ impl AppController {
                         dir: TransferDir::Outgoing,
                         name: name.to_owned(),
                         peer,
-                        size: stream_bytes.len() as u64,
+                        size: wire_len,
                         bytes_done: 0,
                         sha256,
                         sha_ok: Some(true),
@@ -3290,20 +3318,55 @@ impl AppController {
                         done: false,
                         error: None,
                     });
+                    st.stream2_unsubmitted_bytes =
+                        st.stream2_unsubmitted_bytes.saturating_add(wire_len);
                     st.push_chat(
                         "FILE",
                         format!("Queued outgoing file '{name}' ({size} B)"),
                         true,
                         true,
                     );
-                }
+                    id
+                };
                 (self.wake_ui)();
-                self.send_cmd_async(ControlCmd::StreamData {
+                let conn = self.conn.lock().unwrap().clone();
+                let st_c = Arc::clone(&self.state);
+                let wake = Arc::clone(&self.wake_ui);
+                let cmd = ControlCmd::StreamData {
                     stream_id: StreamId::File as u8,
                     data_b64: B64.encode(&stream_bytes),
                     fin: true,
                     urgent: Some(false),
                     compressible: Some(true),
+                };
+                thread::spawn(move || {
+                    let err_msg: Option<String> = match conn {
+                        None => Some(
+                            "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
+                                .into(),
+                        ),
+                        Some(c) => match c.send_cmd(&cmd) {
+                            Ok(resp) if resp.ok => None,
+                            Ok(resp) => Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon rejected file transfer".into()),
+                            ),
+                            Err(e) => Some(e.to_string()),
+                        },
+                    };
+                    if let Ok(mut s) = st_c.lock() {
+                        s.stream2_unsubmitted_bytes =
+                            s.stream2_unsubmitted_bytes.saturating_sub(wire_len);
+                        if let Some(err) = err_msg {
+                            if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == id) {
+                                tx.done = true;
+                                tx.sha_ok = None;
+                                tx.error = Some(err.clone());
+                            }
+                            s.set_last_notice(err);
+                        }
+                    }
+                    wake();
                 });
             }
             Err(e) => {
@@ -7446,5 +7509,92 @@ mod lifecycle_tests {
         st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
         assert_eq!(st.transfers[1].bytes_done, 400);
         assert!(st.transfers[1].done);
+    }
+
+    #[test]
+    fn outgoing_file_progress_handles_disconnect_stale_acked_and_fast_1burst_promotion_issue_133() {
+        // 1. Link disconnect (IDLE, acked=0, unacked=0) must mark partial file FAILED, never 100% done!
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.transfers.push(FileTransferItem {
+            id: 1,
+            dir: TransferDir::Outgoing,
+            name: "partial.bin".into(),
+            peer: "W2BBB".into(),
+            size: 6000,
+            bytes_done: 3000,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+        });
+        let mut idle_ls = make_test_link_status(false, false);
+        idle_ls.state = "IDLE".into();
+        idle_ls.stream_tx_acked.insert("2".into(), 0);
+        idle_ls.stream_tx_unacked.insert("2".into(), 0);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(idle_ls)));
+        assert!(!st.transfers[0].done, "IDLE LinkStatus must never falsely mark partial file done");
+        st.apply_event(ServerEvent::State {
+            state: "IDLE".into(),
+            peer: None,
+        });
+        assert!(st.transfers[0].done);
+        assert!(st.transfers[0].error.is_some(), "disconnect must mark unfinished file as errored");
+
+        // 2. Stale (acked=6000, unacked=0) from prior file must NOT complete newly queued File 2
+        //    while its StreamData RPC is still unsubmitted (`stream2_unsubmitted_bytes == 400`).
+        let mut st2 = AppState::new(ClientConfig::default(), None);
+        st2.transfers.push(FileTransferItem {
+            id: 2,
+            dir: TransferDir::Outgoing,
+            name: "two.bin".into(),
+            peer: "W2BBB".into(),
+            size: 400,
+            bytes_done: 0,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+        });
+        st2.stream2_unsubmitted_bytes = 400;
+        let mut stale_ls = make_test_link_status(false, false);
+        stale_ls.state = "CONNECTED".into();
+        stale_ls.stream_tx_acked.insert("2".into(), 6000);
+        stale_ls.stream_tx_unacked.insert("2".into(), 0);
+        st2.apply_event(ServerEvent::LinkStatus(Box::new(stale_ls)));
+        assert!(!st2.transfers[0].done, "unsubmitted File 2 must not complete on stale acked");
+        assert_eq!(st2.transfers[0].bytes_done, 0);
+
+        // 3. Fast 1-burst File 1 (500 B, bytes_done==0) finishes AND promotes File 2 (300 B)
+        //    before LinkStatus fires (acked=0, unacked=300): File 1 completes cleanly, no deadlock!
+        let mut st3 = AppState::new(ClientConfig::default(), None);
+        for (id, sz) in [(1, 500u64), (2, 300u64)] {
+            st3.transfers.push(FileTransferItem {
+                id,
+                dir: TransferDir::Outgoing,
+                name: format!("f{id}.bin"),
+                peer: "W2BBB".into(),
+                size: sz,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+            });
+        }
+        let mut race_ls = make_test_link_status(false, false);
+        race_ls.state = "CONNECTED".into();
+        race_ls.stream_tx_acked.insert("2".into(), 0);
+        race_ls.stream_tx_unacked.insert("2".into(), 300);
+        st3.apply_event(ServerEvent::LinkStatus(Box::new(race_ls.clone())));
+        assert!(st3.transfers[0].done && st3.transfers[0].bytes_done == 500);
+        assert!(!st3.transfers[1].done && st3.transfers[1].bytes_done == 0);
+        // File 2 finishes:
+        race_ls.stream_tx_acked.insert("2".into(), 300);
+        race_ls.stream_tx_unacked.insert("2".into(), 0);
+        st3.apply_event(ServerEvent::LinkStatus(Box::new(race_ls)));
+        assert!(st3.transfers[1].done && st3.transfers[1].bytes_done == 300);
     }
 }
