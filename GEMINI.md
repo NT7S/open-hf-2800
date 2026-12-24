@@ -1077,7 +1077,36 @@ daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm
 
 ## [PR #138](https://github.com/NT7S/open-hf-2800/pull/138) review — scanning gateways and auto-start (2026-12-24)
 
-### Re-review at `08c08bc` — one remaining watchdog issue
+### Watchdog recheck at `305aed7`
+
+**Resolved — sustained RX backlog no longer stalls CONNECT.** With the default settings,
+nine noise packets initially and eight more per 5 s tick, both Rust and Python returned
+to `IDLE` at 30 s with only one transmission. Stopping replenishment after tick 2 let
+both send attempt 2 at 15 s. Four focused Rust tests and the Python scanning-gateway
+regression passed, including recovery when a queued `CONN_ACK` arrives.
+
+**P2 — A valid narrow Short-SACK leaves the RX watchdog running.** The matching-session
+Short-SACK paths in `native/crates/ohf-l2/src/engine.rs:9220–9222,9320–9323` and
+`modem/open_hf_l2/link_engine.py:5215–5217,5284–5285` update the last peer RX time and
+handle the ACK, then return before the ordinary peer-frame path clears `rx_defer_wait_since`.
+The next unrelated deferral can therefore time out a healthy session immediately.
+
+Reproduced with two simulated peers in both engines:
+
+1. Establish a 500 Hz v2 session, send DATA, and put nine noise packets ahead of the
+   peer's Short-SACK when the retry is due. The first tick defers the retry; the next
+   drains the queue and acknowledges all outstanding data.
+2. Advance past the watchdog interval with no outstanding DATA (40 s with a 6 s ACK
+   timeout). Queue new DATA and a fresh batch of nine noise packets.
+3. Both senders immediately drop to `IDLE` with reason `timeout` before sending the new
+   DATA. The same sequence with a full SACK stays `CONNECTED`. Python also reproduced
+   this with default settings and both peers ticking throughout a 25 s quiet interval.
+
+Clear the RX deferral timer when accepting a matching peer Short-SACK, as for a full
+SACK. Add a two-backlog regression that verifies the second batch gets a fresh timeout
+budget and the new DATA transmits once the queue drains.
+
+### Re-review at `08c08bc` (historical)
 
 **P2 — Sustained RX backlog can still leave an ordinary CONNECT retry stuck.**
 In `native/crates/ohf-l2/src/engine.rs:8755–8764,8845,8976–9003` and
