@@ -17,6 +17,7 @@ import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -263,6 +264,31 @@ class QsoSessionState:
             if caller.qso_msg.ref:
                 their_sig = my_sig or "POTA"
                 their_sig_info = caller.qso_msg.ref
+        elif caller.last_text:
+            # Parse plain-text Rapid QSO exchange (e.g. "559 OR US-1234" or "NT7S 559 W7O/WV-001", #135).
+            tokens = caller.last_text.strip().split()
+            ref_start = 0
+            if tokens and re.fullmatch(r"[1-5][1-9][1-9]", tokens[0]):
+                rst_rcvd = tokens[0]
+                ref_start = 1
+            elif (
+                len(tokens) >= 2
+                and self.my_call
+                and tokens[0].upper() == self.my_call.upper()
+                and re.fullmatch(r"[1-5][1-9][1-9]", tokens[1])
+            ):
+                rst_rcvd = tokens[1]
+                ref_start = 2
+            for tok in tokens[ref_start:]:
+                up = tok.upper().strip(",.;")
+                if re.fullmatch(r"[A-Z0-9]{1,3}-\d{4,5}", up):
+                    their_sig = my_sig or "POTA"
+                    their_sig_info = up
+                    break
+                if re.fullmatch(r"[A-Z0-9]{1,4}/[A-Z0-9]{2}-\d{3}", up):
+                    their_sig = "SOTA"
+                    their_sig_info = up
+                    break
         submode = "OHF500" if (self.gear.startswith("N") or self.gear == "G0") else "OHF2800"
         freq_hz = caller.rf_freq_hz or (
             (self.dial_freq_hz + caller.carrier_hz) if self.dial_freq_hz else None

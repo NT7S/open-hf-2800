@@ -93,6 +93,23 @@ pub const ID_DROP_RETRY_SEC: f64 = 15.0;
 /// Maximum time an active session teardown (`DISCONNECT` or EOT `ID_FRAME` / CW ID) may stay held
 /// (e.g. under `tx_hold`, continuous incoming burst, or `Connecting` busy channel) before closing locally.
 pub const DISCONNECT_MAX_HOLD_SEC: f64 = 5.0;
+
+/// Gears that occur exclusively in 500 Hz narrow sessions (excludes `G0` and `N1`, which also
+/// appear on the wide ladder's weak-signal survival fallback).
+fn is_narrow_only_gear(g: GearId) -> bool {
+    matches!(
+        g,
+        GearId::N0 | GearId::N1H | GearId::N2 | GearId::N2H | GearId::N3 | GearId::N4 | GearId::N5
+    )
+}
+
+/// Gears that occur exclusively in OHF500 Phase B (`FLAG_NARROW_V2`) narrow sessions.
+fn is_narrow_v2_only_gear(g: GearId) -> bool {
+    matches!(
+        g,
+        GearId::N0 | GearId::N1H | GearId::N2H | GearId::N4 | GearId::N5
+    )
+}
 /// Maximum busy-hold window for a connectionless stale-`DISCONNECT` interrogation reply sent while `IDLE`.
 pub const STALE_DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
 pub const BUSY_RELEARN_QSY_HZ: f64 = 100.0;
@@ -651,6 +668,14 @@ struct InFlightFrame {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingStreamTransfer {
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub compressible: Option<bool>,
+    pub urgent: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
 pub struct StreamState {
     pub stream_id: u8,
     pub name: String,
@@ -669,6 +694,10 @@ pub struct StreamState {
     pub tx_closed: bool,
     pub tx_epoch: u8,
     pub tx_buf: Vec<u8>,
+    /// Queued follow-up transfers submitted after `tx_closed` was set while the active transfer is
+    /// still draining or awaiting final SACK (#133). Promoted one at a time onto a flipped
+    /// `tx_epoch` once the active transfer has 0 un-ACKed bytes.
+    pub pending_transfers: std::collections::VecDeque<PendingStreamTransfer>,
     pub rx_ooo: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -695,8 +724,24 @@ impl StreamState {
             tx_closed: false,
             tx_epoch: 0,
             tx_buf: Vec::new(),
+            pending_transfers: std::collections::VecDeque::new(),
             rx_ooo: BTreeMap::new(),
         }
+    }
+
+    pub fn pending_tx_bytes(&self) -> u64 {
+        self.pending_transfers
+            .iter()
+            .map(|t| t.data.len() as u64)
+            .sum()
+    }
+
+    pub fn total_queued_tx_bytes(&self) -> u64 {
+        self.tx_buf.len() as u64 + self.pending_tx_bytes()
+    }
+
+    pub fn has_tx_data(&self) -> bool {
+        !self.tx_buf.is_empty() || self.pending_transfers.iter().any(|t| !t.data.is_empty())
     }
 }
 
@@ -884,6 +929,7 @@ struct EngineState {
     connect_originator: String,
     session_carrier_hz: f64,
     last_connect_seq: Option<u16>,
+    last_conn_ack_reemit_at: Option<MonoTime>,
     last_sent_sack: Option<LastSentSack>,
     /// When the peer last reported SNR on one of our bursts (feeds `acm.snr_ewma_db`).
     outbound_report_at: Option<MonoTime>,
@@ -1134,27 +1180,40 @@ impl EngineState {
                 resume_offset,
             ));
         } else {
+            let active_unacked = self.active_stream_tx_unacked_bytes_locked(stream_id);
             let st = self.streams.get_mut(&stream_id).unwrap();
             if !name.is_empty() {
                 st.name = name.to_owned();
             }
-            st.compressible = compressible;
-            st.urgent = urgent;
             if resume_offset > 0 {
+                st.compressible = compressible;
+                st.urgent = urgent;
                 st.tx_offset = resume_offset;
                 st.tx_acked_offset = resume_offset;
                 st.tx_closed = false;
-            } else if st.tx_closed && st.tx_buf.is_empty() {
+                st.pending_transfers.clear();
+            } else if st.tx_closed
+                && st.tx_buf.is_empty()
+                && active_unacked == 0
+                && st.pending_transfers.is_empty()
+            {
+                st.compressible = compressible;
+                st.urgent = urgent;
                 st.tx_offset = 0;
                 st.tx_acked_offset = 0;
                 st.tx_closed = false;
                 st.tx_epoch ^= 1;
+            } else if !st.tx_closed {
+                st.compressible = compressible;
+                st.urgent = urgent;
             }
         }
         self.streams.get_mut(&stream_id).unwrap()
     }
 
-    fn stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
+    /// Active-epoch un-ACKed bytes on `stream_id` (excluding queued follow-up transfers in
+    /// `pending_transfers`).
+    fn active_stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
         let queued = self
             .streams
             .get(&stream_id)
@@ -1183,6 +1242,48 @@ impl EngineState {
             None => 0,
         };
         queued + retry_b + inflight
+    }
+
+    fn stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
+        let pending = self
+            .streams
+            .get(&stream_id)
+            .map(StreamState::pending_tx_bytes)
+            .unwrap_or(0);
+        self.active_stream_tx_unacked_bytes_locked(stream_id) + pending
+    }
+
+    /// Promote the next queued follow-up transfer onto a flipped `tx_epoch` for any stream whose
+    /// previous FIN-terminated transfer has been completely ACKed (#133).
+    fn promote_pending_transfers_locked(&mut self) {
+        let ready_sids: Vec<u8> = self
+            .streams
+            .iter()
+            .filter(|(&sid, s)| {
+                s.tx_closed
+                    && s.tx_buf.is_empty()
+                    && !s.pending_transfers.is_empty()
+                    && self.active_stream_tx_unacked_bytes_locked(sid) == 0
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in ready_sids {
+            if let Some(s) = self.streams.get_mut(&sid) {
+                if let Some(next) = s.pending_transfers.pop_front() {
+                    s.tx_offset = 0;
+                    s.tx_acked_offset = 0;
+                    s.tx_closed = next.fin;
+                    s.tx_epoch ^= 1;
+                    if let Some(c) = next.compressible {
+                        s.compressible = c;
+                    }
+                    if let Some(u) = next.urgent {
+                        s.urgent = u;
+                    }
+                    s.tx_buf.extend_from_slice(&next.data);
+                }
+            }
+        }
     }
 
     fn remember_peer_abort_locked(&mut self, stream_id: u8, seq: u16) {
@@ -1226,6 +1327,7 @@ impl EngineState {
         self.peer_supports_zstd = false;
         self.conn_ack_received = false;
         self.last_connect_seq = None;
+        self.last_conn_ack_reemit_at = None;
         self.last_sent_sack = None;
         self.outbound_report_at = None;
         self.sack_upgrade_blocked_at = None;
@@ -1252,8 +1354,20 @@ impl EngineState {
             st.rx_ooo.clear();
             if !keep_queued {
                 st.tx_buf.clear();
+                st.pending_transfers.clear();
+            } else if st.tx_buf.is_empty() {
+                if let Some(next) = st.pending_transfers.pop_front() {
+                    st.tx_closed = next.fin;
+                    if let Some(c) = next.compressible {
+                        st.compressible = c;
+                    }
+                    if let Some(u) = next.urgent {
+                        st.urgent = u;
+                    }
+                    st.tx_buf.extend_from_slice(&next.data);
+                }
             }
-            if st.tx_buf.is_empty() {
+            if st.tx_buf.is_empty() && st.pending_transfers.is_empty() {
                 st.tx_closed = false;
             }
         }
@@ -1719,6 +1833,7 @@ impl EngineState {
         if self.link_state != LinkState::Connected {
             return None;
         }
+        self.promote_pending_transfers_locked();
         let peer = self.peer_addr.clone()?;
         let gear = self.acm.current_gear();
         let max_raw = gear.max_chunk_bytes;
@@ -1911,6 +2026,13 @@ impl EngineState {
         frame.seq = seq;
         frame.stream_id = chosen[0].stream_id;
         frame.session_id = self.session_id;
+        // Top-level DATA_BURST flags do not carry tx_epoch (each SubFrame carries its own), so
+        // bit 0x80 safely advertises 500 Hz narrow mode for #110/#134 implicit CONNECT promotion.
+        frame.flags = FrameFlags {
+            narrow: self.narrow_only,
+            ..Default::default()
+        }
+        .to_u8();
         frame.subframes = wire_subs;
         Some((frame, gear.gear_id, chosen))
     }
@@ -2092,7 +2214,9 @@ impl EngineState {
         if silent_sec < PEER_SILENT_PROBE_SEC {
             return (false, None);
         }
-        if !self.retry_subframes.is_empty() || self.streams.values().any(|s| !s.tx_buf.is_empty()) {
+        if !self.retry_subframes.is_empty()
+            || self.streams.values().any(StreamState::has_tx_data)
+        {
             return (false, None);
         }
         let seq = self.alloc_seq();
@@ -2478,7 +2602,7 @@ impl EngineState {
             || (self.link_state == LinkState::Connected && !self.session_is_narrow_locked()))
             && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                 || !self.retry_subframes.is_empty()
-                || self.streams.values().any(|s| !s.tx_buf.is_empty()))
+                || self.streams.values().any(StreamState::has_tx_data))
         {
             let what = self
                 .in_flight
@@ -2760,6 +2884,7 @@ impl OpenHFLinkEngine {
             connect_originator: String::new(),
             session_carrier_hz: USB_CARRIER_HZ as f64,
             last_connect_seq: None,
+            last_conn_ack_reemit_at: None,
             last_sent_sack: None,
             outbound_report_at: None,
             sack_upgrade_blocked_at: None,
@@ -3615,28 +3740,57 @@ impl OpenHFLinkEngine {
                         urgent.unwrap_or(false),
                         0,
                     );
-                } else {
-                    let unacked = st.stream_tx_unacked_bytes_locked(stream_id);
                     let s = st.streams.get_mut(&stream_id).unwrap();
-                    if s.tx_closed && s.tx_buf.is_empty() && unacked == 0 {
-                        s.tx_offset = 0;
-                        s.tx_acked_offset = 0;
-                        s.tx_closed = false;
-                        s.tx_epoch ^= 1;
+                    s.tx_buf.extend_from_slice(data);
+                    if fin {
+                        s.tx_closed = true;
+                    }
+                    Ok(s.total_queued_tx_bytes() as usize)
+                } else {
+                    let active_unacked = st.active_stream_tx_unacked_bytes_locked(stream_id);
+                    let s = st.streams.get_mut(&stream_id).unwrap();
+                    if s.tx_closed && (active_unacked > 0 || !s.pending_transfers.is_empty()) {
+                        // A previous FIN-terminated transfer on this stream is still draining or
+                        // awaiting SACK (#133): queue this follow-up transfer cleanly so it starts
+                        // at offset 0 on a flipped tx_epoch once the active transfer finishes.
+                        if let Some(back) = s.pending_transfers.back_mut().filter(|b| !b.fin) {
+                            back.data.extend_from_slice(data);
+                            back.fin = fin;
+                            if compressible.is_some() {
+                                back.compressible = compressible;
+                            }
+                            if urgent.is_some() {
+                                back.urgent = urgent;
+                            }
+                        } else {
+                            s.pending_transfers.push_back(PendingStreamTransfer {
+                                data: data.to_vec(),
+                                fin,
+                                compressible,
+                                urgent,
+                            });
+                        }
+                        Ok(s.total_queued_tx_bytes() as usize)
+                    } else {
+                        if s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0 {
+                            s.tx_offset = 0;
+                            s.tx_acked_offset = 0;
+                            s.tx_closed = false;
+                            s.tx_epoch ^= 1;
+                        }
+                        if let Some(u) = urgent {
+                            s.urgent = u;
+                        }
+                        if let Some(c) = compressible {
+                            s.compressible = c;
+                        }
+                        s.tx_buf.extend_from_slice(data);
+                        if fin {
+                            s.tx_closed = true;
+                        }
+                        Ok(s.total_queued_tx_bytes() as usize)
                     }
                 }
-                let s = st.streams.get_mut(&stream_id).unwrap();
-                if let Some(u) = urgent {
-                    s.urgent = u;
-                }
-                if let Some(c) = compressible {
-                    s.compressible = c;
-                }
-                s.tx_buf.extend_from_slice(data);
-                if fin {
-                    s.tx_closed = true;
-                }
-                Ok(s.tx_buf.len())
             }
         };
         if let Some(m) = reg_trace {
@@ -3699,10 +3853,16 @@ impl OpenHFLinkEngine {
             let mut active = false;
             let next_epoch = if side_norm == "tx" {
                 let s = st.get_or_create_stream_locked(stream_id);
-                if !s.tx_buf.is_empty() || s.tx_closed || s.tx_offset > 0 || s.tx_acked_offset > 0 {
+                if !s.tx_buf.is_empty()
+                    || !s.pending_transfers.is_empty()
+                    || s.tx_closed
+                    || s.tx_offset > 0
+                    || s.tx_acked_offset > 0
+                {
                     active = true;
                 }
                 s.tx_buf.clear();
+                s.pending_transfers.clear();
                 s.tx_offset = 0;
                 s.tx_acked_offset = 0;
                 s.tx_closed = false;
@@ -5250,7 +5410,7 @@ impl OpenHFLinkEngine {
             && st.pending_control_tx.is_empty()
             && st.pending_dgrams_tx.is_empty()
             && st.pending_beacons_tx.is_empty()
-            && st.streams.values().all(|s| s.tx_buf.is_empty())
+            && st.streams.values().all(|s| !s.has_tx_data())
     }
 
     pub fn set_acm_mode(&self, mode: AcmMode) {
@@ -5667,7 +5827,11 @@ impl EngineCore {
         let tx_check = self.tx_quality.status();
 
         let st = self.state.lock().unwrap();
-        let tx_q_bytes: u64 = st.streams.values().map(|s| s.tx_buf.len() as u64).sum::<u64>()
+        let tx_q_bytes: u64 = st
+            .streams
+            .values()
+            .map(StreamState::total_queued_tx_bytes)
+            .sum::<u64>()
             + st.retry_subframes.iter().map(|sf| sf.raw_data.len() as u64).sum::<u64>();
         let g = st.acm.current_gear();
 
@@ -5702,7 +5866,7 @@ impl EngineCore {
         let stream_tx_queued: BTreeMap<String, u64> = st
             .streams
             .iter()
-            .map(|(sid, s)| (sid.to_string(), s.tx_buf.len() as u64))
+            .map(|(sid, s)| (sid.to_string(), s.total_queued_tx_bytes()))
             .collect();
         let stream_tx_unacked: BTreeMap<String, u64> = st
             .streams
@@ -7656,7 +7820,7 @@ impl EngineCore {
                 let wants_tx = matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
                     && (st.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                         || !st.retry_subframes.is_empty()
-                        || st.streams.values().any(|s| !s.tx_buf.is_empty()));
+                        || st.streams.values().any(StreamState::has_tx_data));
                 // VARA HF / PACTOR LBT semantics: Connecting defers to full passband BUSY, while an
                 // already-Connected narrow link only defers to a burst on its own slot (#62).
                 let data_held_now = if st.link_state == LinkState::Connected {
@@ -8592,20 +8756,30 @@ impl EngineCore {
 
         // Case -1: Compact Narrow Short-SACK (OHF500 Phase B, 1.48 s QPSK / 1.88 s pi/2-BPSK)
         if let Some(ss) = rx.short_sack {
+            let mut switched_narrow_trace: Option<String> = None;
             let synth_opt: Option<L2Frame> = {
                 let mut st = self.state.lock().unwrap();
                 let slot_match = (pkt.carrier_hz - st.session_carrier_hz).abs() <= 150.0;
-                // We always advertise FLAG_NARROW_V2 and only a v2 peer can emit a Short-SACK, so a
-                // session-bound one is accepted even if CONN_ACK was missed (#110 implicit promotion
-                // never learned peer_narrow_v2); its arrival proves the peer is v2.
+                // Only a 500 Hz v2 peer can emit a session-bound Short-SACK matching our active
+                // session_id and carrier slot. Accept it even if we promoted as wide after a lost
+                // CONN_ACK (#110/#134): its arrival proves the session is 500 Hz narrow v2.
                 if st.link_state == LinkState::Connected
-                    && st.narrow_only
                     && st.session_id != 0
                     && st.session_id == ss.session_id
                     && slot_match
                 {
                     if let Some(peer) = st.peer_addr.clone() {
-                        if !st.peer_narrow_v2 {
+                        if !st.narrow_only {
+                            st.session_forced_narrow = true;
+                            st.narrow_only = true;
+                            st.peer_narrow_v2 = true;
+                            st.acm = st.new_narrow_acm_locked(true);
+                            st.control_gear = GearId::N1;
+                            switched_narrow_trace = Some(format!(
+                                "[L2] Switched session to 500 Hz narrow v2 on matching-session SHORT_SACK (sid=0x{:04x})",
+                                st.session_id
+                            ));
+                        } else if !st.peer_narrow_v2 {
                             st.peer_narrow_v2 = true;
                             st.acm.set_extended_narrow(true);
                         }
@@ -8657,6 +8831,9 @@ impl EngineCore {
                     None
                 }
             };
+            if let Some(m) = switched_narrow_trace {
+                self.trace(&m);
+            }
             if let Some(synth_sack) = synth_opt {
                 self.backend.notify_peer_frame_decoded();
                 self.trace(&format!(
@@ -9449,6 +9626,7 @@ impl EngineCore {
                 if !addressed_to_us {
                     return;
                 }
+                self.maybe_reemit_narrow_conn_ack_on_wide_rx(&frame, &rx);
                 self.handle_sack(&frame);
             }
             FrameType::Data => {
@@ -11518,6 +11696,7 @@ impl EngineCore {
                 s.tx_buf.clear();
                 if is_abort {
                     // Peer aborted its incoming transfer: restart on the epoch it now accepts.
+                    s.pending_transfers.clear();
                     s.tx_closed = false;
                     s.tx_epoch = match peer_epoch {
                         Some(next) => next,
@@ -11613,12 +11792,32 @@ impl EngineCore {
         let mut dgram_ack_evt: Option<DgramAckInfo> = None;
         let mut tx_check_gear: Option<GearId> = None;
         let mut partial_trace: Option<String> = None;
+        let mut narrow_switch_trace: Option<String> = None;
 
         {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if sess_ok && st.peer_addr.as_ref() == Some(&frame.src) {
                 st.unacked_aborts.retain(|u| i64::from(u.seq) != ack_seq);
+                // SACK carries FLAG_NARROW (0x80) only when the peer's session is 500 Hz narrow
+                // (never on a wide station's G0/N1 fallback). If a wide caller promoted on a lost
+                // CONN_ACK (#134), switch to narrow immediately on the peer's first narrow SACK.
+                if st.link_state == LinkState::Connected
+                    && st.session_id != 0
+                    && frame.session_id == st.session_id
+                    && frame.is_narrow()
+                    && !st.narrow_only
+                {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                    narrow_switch_trace = Some(format!(
+                        "[L2] Switched session to 500 Hz narrow on matching-session SACK (sid=0x{:04x})",
+                        st.session_id
+                    ));
+                }
             }
             let matches_inf = st.in_flight.as_ref().is_some_and(|inf| {
                 inf.seq as i64 == ack_seq
@@ -11908,6 +12107,9 @@ impl EngineCore {
             }
         }
 
+        if let Some(m) = narrow_switch_trace {
+            self.trace(&m);
+        }
         if let Some(m) = partial_trace {
             self.trace(&m);
         }
@@ -11928,6 +12130,89 @@ impl EngineCore {
             }
         }
         self.emit_status();
+    }
+
+    /// If a 500 Hz narrow responder receives a wide-only (`G1`–`G7`) frame from its connected
+    /// caller, the caller missed our `CONN_ACK` and promoted implicitly on an ambiguous `N1` frame
+    /// (#134). Re-emit `CONN_ACK` (rate-limited) so the caller hydrates narrow mode + capabilities.
+    fn maybe_reemit_narrow_conn_ack_on_wide_rx(&self, frame: &L2Frame, rx: &HarqRxResult) {
+        let Some(rx_gear) = rx.header.as_ref().map(|h| h.gear_id) else {
+            return;
+        };
+        if !rx_gear.is_wide() {
+            return;
+        }
+        let cached_dial = self.backend.cached_dial_freq_hz();
+        let now = self.clock.now();
+        let trace_msg: Option<String> = {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id != 0 && frame.session_id == st.session_id;
+            let cooled_down = st
+                .last_conn_ack_reemit_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= 10.0);
+            let already_queued = st
+                .pending_control_tx
+                .iter()
+                .any(|c| c.frame.ftype == FrameType::ConnAck);
+            if st.link_state == LinkState::Connected
+                && st.narrow_only
+                && st.connect_originator == "remote"
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && sess_ok
+                && cooled_down
+                && !already_queued
+            {
+                st.last_conn_ack_reemit_at = Some(now);
+                let (reply_gear, rec_gear) =
+                    st.reply_and_rec_gear_ext_locked(rx, true, GearId::N1, st.peer_narrow_v2);
+                let peer_rec = st.rec_gear_for_peer_locked(rec_gear, true, st.peer_narrow_v2);
+                let comp_vals: Vec<CborValue> = supported_comp_names()
+                    .into_iter()
+                    .map(|s| CborValue::Text(s.to_owned()))
+                    .collect();
+                let cap_vals: Vec<CborValue> = st
+                    .capabilities
+                    .iter()
+                    .map(|s| CborValue::Text(s.clone()))
+                    .collect();
+                let seq = st.alloc_seq();
+                let ack_seq = st.last_connect_seq.unwrap_or(0);
+                let mut reply =
+                    L2Frame::new(FrameType::ConnAck, st.session_local_addr(), frame.src.clone());
+                reply.seq = seq;
+                reply.session_id = st.session_id;
+                reply.flags = FrameFlags {
+                    eot_id: true,
+                    narrow: true,
+                    ..Default::default()
+                }
+                .to_u8()
+                    | FLAG_WIDE_N1_BRIDGE
+                    | FLAG_STREAM_ABORT_CAP
+                    | FLAG_NARROW_V2;
+                reply.meta = vec![
+                    cbor_kv("ack_seq", CborValue::Integer((ack_seq as i64).into())),
+                    cbor_kv("snr", CborValue::Integer((rx.est_snr_db.round() as i64).into())),
+                    cbor_kv("evm", CborValue::Integer((rx.evm_db.round() as i64).into())),
+                    cbor_kv("rec_gear", CborValue::Text(peer_rec.as_str().to_owned())),
+                    cbor_kv("comp", CborValue::Array(comp_vals)),
+                    cbor_kv("caps", CborValue::Array(cap_vals)),
+                ];
+                let sess_c = st.session_carrier_hz;
+                st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
+                Some(format!(
+                    "[L2] Heard wide {} from {} in 500 Hz session — re-sending CONN_ACK (sid=0x{:04x})",
+                    rx_gear.as_str(),
+                    frame.src.format_call(),
+                    st.session_id
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(m) = trace_msg {
+            self.trace(&m);
+        }
     }
 
     fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
@@ -11954,11 +12239,24 @@ impl EngineCore {
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    if frame.is_narrow() && !st.narrow_only {
+                    // On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
+                    // 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5);
+                    // ambiguous N1/G0 resolves on the responder's first SACK / SHORT_SACK / CONN_ACK.
+                    let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                    let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                    let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
+                    if narrow_from_gear && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = st.new_narrow_acm_locked(false);
+                        if nv2_from_gear {
+                            st.peer_narrow_v2 = true;
+                        }
+                        let nv2 = st.peer_narrow_v2;
+                        st.acm = st.new_narrow_acm_locked(nv2);
                         st.control_gear = GearId::N1;
+                    } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                        st.peer_narrow_v2 = true;
+                        st.acm.set_extended_narrow(true);
                     } else if st.narrow_only && !st.peer_narrow_v2 {
                         st.acm.set_extended_narrow(false);
                     }
@@ -12071,11 +12369,23 @@ impl EngineCore {
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    if frame.is_narrow() && !st.narrow_only {
+                    // On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
+                    // subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
+                    let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                    let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                    let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
+                    if (frame.is_narrow() || narrow_from_gear) && !st.narrow_only {
                         st.session_forced_narrow = true;
                         st.narrow_only = true;
-                        st.acm = st.new_narrow_acm_locked(false);
+                        if nv2_from_gear {
+                            st.peer_narrow_v2 = true;
+                        }
+                        let nv2 = st.peer_narrow_v2;
+                        st.acm = st.new_narrow_acm_locked(nv2);
                         st.control_gear = GearId::N1;
+                    } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                        st.peer_narrow_v2 = true;
+                        st.acm.set_extended_narrow(true);
                     } else if st.narrow_only && !st.peer_narrow_v2 {
                         st.acm.set_extended_narrow(false);
                     }
@@ -16694,6 +17004,356 @@ mod tests {
             st.acm.reset_to(GearId::G0);
             let _ = st.reset_session_state_locked(false);
             assert_eq!(st.acm.current_gear().gear_id, GearId::G2);
+        }
+    }
+
+    #[test]
+    fn queued_second_file_while_first_buffered_or_unacked_delivers_both_with_flipped_epoch_issue_133() {
+        // Reproduces issue #133 for both cases:
+        //  (a) file 2 queued while file 1 is still in tx_buf
+        //  (b) file 2 queued while file 1's FIN is in_flight (un-ACKed)
+        for queue_while_inflight in [false, true] {
+            let (tx_eng, _rig_a) = make_engine("W1AAA", false);
+            let (rx_eng, _rig_b) = make_engine("W2BBB", false);
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.link_state = LinkState::Connected;
+                a.peer_addr = Some(CallsignAddress::parse("W2BBB").unwrap());
+                a.session_id = 0x4242;
+                let mut b = rx_eng.core.state.lock().unwrap();
+                b.link_state = LinkState::Connected;
+                b.peer_addr = Some(CallsignAddress::parse("W1AAA").unwrap());
+                b.session_id = 0x4242;
+            }
+
+            let file1 = vec![b'1'; 150];
+            let file2 = vec![b'2'; 150];
+            tx_eng
+                .send_stream_data(2, &file1, true, Some(false), Some(false))
+                .unwrap();
+
+            if !queue_while_inflight {
+                // Case (a): queue file 2 immediately while file 1 is still in tx_buf.
+                tx_eng
+                    .send_stream_data(2, &file2, true, Some(false), Some(false))
+                    .unwrap();
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 300);
+            }
+
+            // Pop and deliver file 1 (epoch 0, fin=true).
+            let (f1, g1, subs1) = tx_eng
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .pick_next_data_frame_locked()
+                .expect("file 1 frame");
+            assert_eq!(f1.ftype, FrameType::Data);
+            assert!(f1.is_fin(), "file 1 must carry its own FIN");
+            assert_eq!(f1.tx_epoch() & 1, 0);
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.set_in_flight_locked(f1.clone(), g1, 0, Vec::new(), false, Some(subs1));
+            }
+
+            if queue_while_inflight {
+                // Case (b): file 1's tx_buf is drained into in_flight (FIN un-ACKed); queue file 2 now.
+                assert!(tx_eng.core.state.lock().unwrap().streams[&2].tx_buf.is_empty());
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 150);
+                tx_eng
+                    .send_stream_data(2, &file2, true, Some(false), Some(false))
+                    .unwrap();
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 300);
+            }
+
+            // Receiver processes file 1.
+            let mut got_files: Vec<(Vec<u8>, bool)> = Vec::new();
+            {
+                let mut b = rx_eng.core.state.lock().unwrap();
+                let del = b.deliver_stream_subframe_locked(
+                    f1.seq,
+                    -1,
+                    f1.stream_id,
+                    f1.stream_offset as u64,
+                    &f1.payload,
+                    f1.comp_alg(),
+                    f1.is_fin(),
+                    f1.is_urgent(),
+                    f1.tx_epoch(),
+                );
+                for (_, _, chunk, fin) in del {
+                    got_files.push((chunk, fin));
+                }
+            }
+
+            // Sender receives SACK for file 1.
+            let mut sack1 = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("W2BBB").unwrap(),
+                CallsignAddress::parse("W1AAA").unwrap(),
+            );
+            sack1.session_id = 0x4242;
+            sack1.seq = 1;
+            sack1.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer((f1.seq as i64).into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+            ];
+            tx_eng.core.handle_sack(&sack1);
+            assert_eq!(
+                tx_eng.stream_tx_unacked_bytes(2),
+                150,
+                "file 2 must still be reported unacked after file 1 is SACKed"
+            );
+            assert!(!tx_eng.is_tx_idle(), "sender must not report idle while file 2 is pending");
+
+            // Pop and deliver file 2: must promote onto offset 0 with flipped tx_epoch = 1!
+            let (f2, g2, subs2) = tx_eng
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .pick_next_data_frame_locked()
+                .expect("file 2 frame");
+            assert_eq!(f2.ftype, FrameType::Data);
+            assert_eq!(f2.stream_offset, 0, "file 2 must restart at offset 0");
+            assert!(f2.is_fin(), "file 2 must carry its own FIN");
+            assert_eq!(f2.tx_epoch() & 1, 1, "file 2 must flip tx_epoch to 1");
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.set_in_flight_locked(f2.clone(), g2, 0, Vec::new(), false, Some(subs2));
+            }
+            {
+                let mut b = rx_eng.core.state.lock().unwrap();
+                let del = b.deliver_stream_subframe_locked(
+                    f2.seq,
+                    -1,
+                    f2.stream_id,
+                    f2.stream_offset as u64,
+                    &f2.payload,
+                    f2.comp_alg(),
+                    f2.is_fin(),
+                    f2.is_urgent(),
+                    f2.tx_epoch(),
+                );
+                for (_, _, chunk, fin) in del {
+                    got_files.push((chunk, fin));
+                }
+            }
+            let mut sack2 = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("W2BBB").unwrap(),
+                CallsignAddress::parse("W1AAA").unwrap(),
+            );
+            sack2.session_id = 0x4242;
+            sack2.seq = 2;
+            sack2.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer((f2.seq as i64).into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+            ];
+            tx_eng.core.handle_sack(&sack2);
+
+            assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 0);
+            assert!(tx_eng.is_tx_idle());
+            assert_eq!(got_files.len(), 2, "receiver must receive both files with 2 separate FINs");
+            assert_eq!(got_files[0], (file1, true));
+            assert_eq!(got_files[1], (file2, true));
+        }
+    }
+
+    #[test]
+    fn lost_conn_ack_implicit_promotion_does_not_misread_tx_epoch_and_recovers_narrow_on_short_sack_issue_134() {
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let pkt = RxBurstPacket::from_baseband(Vec::new(), USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+
+        // 1. Wide responder DATA with tx_epoch=1 (bit 0x80 set!) after lost CONN_ACK must NOT
+        //    misinterpret 0x80 as FLAG_NARROW and switch the wide caller into 500 Hz mode.
+        let (caller, _rig) = make_engine("W1AAA", false);
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5c;
+            st.link_state = LinkState::Connecting;
+        }
+        let mut wide_ep1 = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        wide_ep1.session_id = 0x3a5c;
+        wide_ep1.seq = 100;
+        wide_ep1.stream_id = 2;
+        wide_ep1.flags = FrameFlags {
+            tx_epoch: 1,
+            fin: true,
+            ..Default::default()
+        }
+        .to_u8();
+        wide_ep1.payload = b"wide epoch 1".to_vec();
+        let rx_g2 = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(ohf_phy::BurstHeader {
+                callsign: "W2BBB".to_owned(),
+                gear_id: GearId::G2,
+                narrow_mode: false,
+                n_payload_blocks: 1,
+                seq_num: 100,
+                version: 2,
+                rv: 0,
+                payload_len: 40,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 20.0,
+            evm_db: -22.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.2,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        caller.core.handle_data(&wide_ep1, &rx_g2, &pkt);
+        assert_eq!(caller.link_state(), LinkState::Connected);
+        assert!(
+            !caller.is_narrow_only(),
+            "wide DATA with tx_epoch=1 (0x80) must NOT switch caller to narrow"
+        );
+
+        // 2. Narrow-only L1 gear (N1H) on DATA after lost CONN_ACK switches caller immediately
+        //    to 500 Hz narrow v2.
+        caller.abort();
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5d;
+            st.link_state = LinkState::Connecting;
+            st.narrow_only = false;
+        }
+        let mut n1h_data = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        n1h_data.session_id = 0x3a5d;
+        n1h_data.seq = 101;
+        n1h_data.stream_id = 5;
+        n1h_data.flags = 0; // tx_epoch = 0
+        n1h_data.payload = b"hello narrow".to_vec();
+        let mut rx_n1h = rx_g2.clone();
+        rx_n1h.header.as_mut().unwrap().gear_id = GearId::N1H;
+        rx_n1h.header.as_mut().unwrap().narrow_mode = true;
+        caller.core.handle_data(&n1h_data, &rx_n1h, &pkt);
+        assert_eq!(caller.link_state(), LinkState::Connected);
+        assert!(caller.is_narrow_only(), "N1H DATA must switch caller to 500 Hz narrow");
+        assert!(
+            caller.core.state.lock().unwrap().peer_narrow_v2,
+            "N1H L1 gear proves Phase B narrow_v2"
+        );
+
+        // 3. Wide caller that promoted on ambiguous N1 DATA (stayed wide) receives a matching-
+        //    session SHORT_SACK -> MUST switch to 500 Hz narrow v2, accept the SACK, ACK in_flight,
+        //    and NOT set third-party NAV.
+        caller.abort();
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5e;
+            st.link_state = LinkState::Connected;
+            st.narrow_only = false;
+            st.peer_narrow_v2 = false;
+            let mut tx_f = L2Frame::new(FrameType::Data, me.clone(), peer.clone());
+            tx_f.seq = 62621;
+            tx_f.stream_id = 2;
+            tx_f.session_id = 0x3a5e;
+            let s = st.open_stream_locked(2, "", false, false, 0);
+            s.tx_offset = 110;
+            st.set_in_flight_locked(
+                tx_f,
+                GearId::G2,
+                0,
+                Vec::new(),
+                false,
+                Some(vec![SubframeState {
+                    stream_id: 2,
+                    stream_offset: 0,
+                    raw_data: vec![0x42; 110],
+                    was_fin: true,
+                    urgent: false,
+                    epoch: 0,
+                }]),
+            );
+        }
+        let ss = ShortSack {
+            session_id: 0x3a5e,
+            ack_seq: 62621,
+            ok: true,
+            robust_bpsk: false,
+            next_rv: 0,
+            sub_count: 1,
+            rec_gear: GearId::N5,
+            ack_bitmap: 0x01,
+            snr_db: Some(22.0),
+            evm_db: Some(-24.0),
+        };
+        let phy = HarqPhyModem::default();
+        let ss_tx = phy.encode_narrow_short_sack(&ss, 1500.0, -3.0);
+        caller.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            ss_tx.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Auto,
+        ));
+        {
+            let st = caller.core.state.lock().unwrap();
+            assert!(st.narrow_only, "matching-session SHORT_SACK must switch caller to narrow");
+            assert!(st.peer_narrow_v2, "SHORT_SACK proves peer_narrow_v2");
+            assert!(st.in_flight.is_none(), "SHORT_SACK must ACK the in-flight burst");
+            assert_eq!(st.streams[&2].tx_acked_offset, 110);
+            assert_eq!(
+                st.mac.nav_remaining_sec(caller.core.clock.now()),
+                0.0,
+                "own session SHORT_SACK must NOT set third-party NAV"
+            );
+        }
+
+        // 4. Narrow responder hearing wide G1 SACK from its connected caller re-emits CONN_ACK.
+        let (resp, _rig_r) = make_engine("W2BBB", false);
+        {
+            let mut st = resp.core.state.lock().unwrap();
+            st.narrow_only = true;
+            st.link_state = LinkState::Connected;
+            st.connect_originator = "remote".to_owned();
+            st.peer_addr = Some(me.clone());
+            st.session_id = 0x3a5f;
+            st.last_connect_seq = Some(77);
+        }
+        let mut wide_sack = L2Frame::new(FrameType::Sack, me.clone(), peer.clone());
+        wide_sack.session_id = 0x3a5f;
+        wide_sack.seq = 62620;
+        let mut rx_g1 = rx_g2.clone();
+        rx_g1.header.as_mut().unwrap().gear_id = GearId::G1;
+        resp.core.maybe_reemit_narrow_conn_ack_on_wide_rx(&wide_sack, &rx_g1);
+        {
+            let st = resp.core.state.lock().unwrap();
+            let ca = st
+                .pending_control_tx
+                .iter()
+                .find(|c| c.frame.ftype == FrameType::ConnAck)
+                .expect("narrow responder must re-emit CONN_ACK on wide-only SACK");
+            assert!(ca.frame.is_narrow());
+            assert_eq!(ca.frame.session_id, 0x3a5f);
         }
     }
 }

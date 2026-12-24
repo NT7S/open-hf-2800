@@ -1215,17 +1215,29 @@ impl AppState {
     pub fn apply_event(&mut self, ev: ServerEvent) {
         match ev {
             ServerEvent::LinkStatus(st) => {
-                // Update outgoing file transfer ack progress from Stream #2 counters
+                // Update outgoing file transfer ack progress from Stream #2 counters (FIFO order
+                // so queued back-to-back files advance in transmission order, #133).
                 if let Some(&acked) = st.stream_tx_acked.get("2") {
+                    let unacked = st.stream_tx_unacked.get("2").copied().unwrap_or(0);
+                    let remaining_after_first: u64 = self
+                        .transfers
+                        .iter()
+                        .filter(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
+                        .skip(1)
+                        .map(|t| t.size)
+                        .sum();
                     if let Some(tx) = self
                         .transfers
                         .iter_mut()
-                        .rev()
-                        .find(|t| t.dir == TransferDir::Outgoing && !t.done)
+                        .find(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
                     {
-                        tx.bytes_done = acked.min(tx.size);
-                        if tx.bytes_done >= tx.size && st.stream_tx_unacked.get("2").copied().unwrap_or(0) == 0 {
+                        if unacked <= remaining_after_first
+                            && (acked >= tx.size || (tx.bytes_done > 0 && acked < tx.bytes_done))
+                        {
+                            tx.bytes_done = tx.size;
                             tx.done = true;
+                        } else {
+                            tx.bytes_done = acked.min(tx.size);
                         }
                     }
                 }
@@ -7377,5 +7389,62 @@ mod lifecycle_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_outgoing_files_advance_in_fifo_order_issue_133() {
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.transfers.push(FileTransferItem {
+            id: 1,
+            dir: TransferDir::Outgoing,
+            name: "one.txt".into(),
+            peer: "W2BBB".into(),
+            size: 6000,
+            bytes_done: 0,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+        });
+        st.transfers.push(FileTransferItem {
+            id: 2,
+            dir: TransferDir::Outgoing,
+            name: "two.txt".into(),
+            peer: "W2BBB".into(),
+            size: 400,
+            bytes_done: 0,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+        });
+
+        let mut ls = make_test_link_status(false, false);
+        ls.state = "CONNECTED".into();
+        // Mid-way through file 1 (3000 acked, 3000 + 400 unacked): must advance file 1, NOT file 2!
+        ls.stream_tx_acked.insert("2".into(), 3000);
+        ls.stream_tx_unacked.insert("2".into(), 3400);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.transfers[0].bytes_done, 3000);
+        assert!(!st.transfers[0].done);
+        assert_eq!(st.transfers[1].bytes_done, 0);
+        assert!(!st.transfers[1].done);
+
+        // File 1 finishes (6000 acked, 400 remaining for queued file 2): file 1 completes, file 2 still pending.
+        ls.stream_tx_acked.insert("2".into(), 6000);
+        ls.stream_tx_unacked.insert("2".into(), 400);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.transfers[0].bytes_done, 6000);
+        assert!(st.transfers[0].done);
+        assert!(!st.transfers[1].done);
+
+        // File 2 promotes and finishes (400 acked, 0 unacked): file 2 completes.
+        ls.stream_tx_acked.insert("2".into(), 400);
+        ls.stream_tx_unacked.insert("2".into(), 0);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+        assert_eq!(st.transfers[1].bytes_done, 400);
+        assert!(st.transfers[1].done);
     }
 }

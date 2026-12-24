@@ -478,6 +478,142 @@ def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -
     print("[PASS] Issue #110: CONNECTING promotes to CONNECTED on matching-session DATA & DATA_BURST")
 
 
+def test_second_file_queued_before_first_acked_delivers_both_issue_133() -> None:
+    """Issue #133: queueing file 2 while file 1 is buffered or un-ACKed must deliver both intact."""
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    def wait(pred, timeout: float = 25.0) -> bool:
+        end = time.monotonic() + timeout
+        while not pred() and time.monotonic() < end:
+            time.sleep(0.005)
+        return bool(pred())
+
+    for case in ("after", "inflight", "tx_buf"):
+        hub = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=7)
+        a = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), ack_timeout_sec=0.5)
+        b = OpenHFLinkEngine("W2BBB", hub.register("W2BBB"), ack_timeout_sec=0.5)
+        rx_chunks: list[tuple[bytes, bool]] = []
+        b.on_stream_data = lambda sid, off, data, fin: rx_chunks.append((bytes(data), bool(fin)))
+        a.start()
+        b.start()
+        try:
+            a.connect("W2BBB")
+            assert wait(lambda: a.state == "CONNECTED" and b.state == "CONNECTED")
+            assert wait(lambda: a.is_tx_idle() and b.is_tx_idle())
+            a.send_stream_data(2, b"1" * 150, fin=True, compressible=False)
+            if case == "after":
+                assert wait(lambda: a.stream_tx_unacked_bytes(2) == 0 and a.is_tx_idle())
+            elif case == "inflight":
+                assert wait(lambda: len(a._streams[2].tx_buf) == 0 and a.stream_tx_unacked_bytes(2) > 0)
+            a.send_stream_data(2, b"2" * 150, fin=True, compressible=False)
+            assert wait(lambda: a.stream_tx_unacked_bytes(2) == 0 and a.is_tx_idle())
+            assert wait(lambda: sum(1 for _, fin in rx_chunks if fin) >= 2, timeout=5.0)
+            got = b"".join(d for d, _ in rx_chunks)
+            assert got.count(b"1") == 150, f"{case}: expected 150 '1' bytes, got {got.count(b'1')}"
+            assert got.count(b"2") == 150, f"{case}: expected 150 '2' bytes, got {got.count(b'2')}"
+            assert sum(1 for _, fin in rx_chunks if fin) == 2, f"{case}: expected 2 FINs"
+        finally:
+            a.stop()
+            b.stop()
+    print("[PASS] Issue #133: back-to-back queued files deliver both intact across all 3 timing cases")
+
+
+def test_lost_conn_ack_bandwidth_and_short_sack_recovery_issue_134() -> None:
+    """Issue #134: lost CONN_ACK must not misread tx_epoch as narrow, and must recover 500 Hz via CONN_ACK/Short-SACK."""
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    def wait(pred, timeout: float = 25.0) -> bool:
+        end = time.monotonic() + timeout
+        while not pred() and time.monotonic() < end:
+            time.sleep(0.005)
+        return bool(pred())
+
+    # 1. Wide responder, CONN_ACK lost, DATA on tx_epoch=1 (0x80 set): caller must stay WIDE.
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=9)
+    a = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), ack_timeout_sec=0.5)
+    b = OpenHFLinkEngine("W2BBB", hub.register("W2BBB"), ack_timeout_sec=0.5, narrow_only=False)
+    real_bcast = hub.broadcast
+    state = {"lose": True, "n": 0}
+
+    def bcast(sender, iq, *k, **kw):
+        if sender == "W2BBB":
+            state["n"] += 1
+            if state["lose"]:
+                return
+        real_bcast(sender, iq, *k, **kw)
+
+    hub.broadcast = bcast
+    a.start()
+    b.start()
+    try:
+        a.connect("W2BBB")
+        assert wait(lambda: b.state == "CONNECTED" and state["n"] >= 1)
+        b.send_stream_data(2, b"x" * 40, fin=True)
+        time.sleep(0.2)
+        b.abort_stream(2)
+        with b._lock:
+            b._unacked_aborts.clear()
+            b._pending_control_tx.clear()
+        b.send_stream_data(2, b"y" * 40, fin=True)
+        state["lose"] = False
+        assert wait(lambda: a.state == "CONNECTED")
+        assert a.narrow_only is False, "wide responder DATA on tx_epoch=1 must NOT force caller narrow"
+    finally:
+        a.stop()
+        b.stop()
+
+    # 2. Narrow responder, CONN_ACK lost: caller promotes on N1 DATA, then switches to 500 Hz narrow
+    #    v2 when responder hears caller's wide SACK / sends SHORT_SACK, and delivers caller's file cleanly.
+    hub2 = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=10)
+    a2 = OpenHFLinkEngine("W1AAA", hub2.register("W1AAA"), ack_timeout_sec=0.5, narrow_only=False)
+    b2 = OpenHFLinkEngine("W2BBB", hub2.register("W2BBB"), ack_timeout_sec=0.5, narrow_only=True)
+    real_bcast2 = hub2.broadcast
+    state2 = {"lose": True, "n": 0}
+
+    def bcast2(sender, iq, *k, **kw):
+        if sender == "W2BBB":
+            state2["n"] += 1
+            if state2["lose"]:
+                return
+        real_bcast2(sender, iq, *k, **kw)
+
+    hub2.broadcast = bcast2
+    got_on_b: list[bytes] = []
+    b2.on_stream_data = lambda sid, off, data, fin: got_on_b.append(bytes(data))
+    a2.start()
+    b2.start()
+    try:
+        a2.connect("W2BBB")
+        assert wait(lambda: b2.state == "CONNECTED" and state2["n"] >= 1)
+        b2.send_stream_data(2, b"hello", fin=True)
+        state2["lose"] = False
+        assert wait(lambda: a2.state == "CONNECTED")
+        # Wait for caller to switch to narrow via responder's re-emitted CONN_ACK or SHORT_SACK on reply.
+        a2.send_stream_data(2, b"Z" * 120, fin=True, compressible=False)
+        assert wait(lambda: a2.narrow_only is True and a2.peer_narrow_v2 is True, timeout=20.0)
+        assert wait(lambda: b"".join(got_on_b) == b"Z" * 120 and a2.stream_tx_unacked_bytes(2) == 0, timeout=20.0)
+    finally:
+        a2.stop()
+        b2.stop()
+    print("[PASS] Issue #134: lost CONN_ACK does not misread tx_epoch and recovers 500 Hz v2 cleanly")
+
+
+def test_acm_g6_g7_evm_guard_issue_135() -> None:
+    """Issue #135: ACM must not recommend G6/G7 when PA compression caps EVM below min_snr_db."""
+    from open_hf_l2.acm import ACMController
+
+    acm = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7", narrow_only=False)
+    assert acm.recommend_gear_for_snr(26.4, evm_db=-20.1, delay_spread_ms=0.00) == "G5"
+    assert acm.recommend_gear_for_snr(25.8, evm_db=-19.9, delay_spread_ms=0.25) == "G5"
+    assert acm.recommend_gear_for_snr(30.4, evm_db=-23.6, delay_spread_ms=0.00) == "G6"
+    assert acm.recommend_gear_for_snr(29.2, evm_db=-23.3, delay_spread_ms=0.26) == "G6"
+    assert acm.recommend_gear_for_snr(26.9, evm_db=-24.2, delay_spread_ms=0.26) == "G7"
+    assert acm.recommend_gear_for_snr(21.5, evm_db=-15.0, delay_spread_ms=0.60) == "G5"
+    print("[PASS] Issue #135: Python ACM G6/G7 EVM guard matches Rust")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -486,4 +622,7 @@ if __name__ == "__main__":
     test_oversized_file_refused_by_sender_and_reported_by_receiver()
     test_heard_and_rx_ooo_caps_and_bad_sack_rec_gear_logged()
     test_connecting_promotes_to_connected_on_matching_session_data_issue_110()
+    test_second_file_queued_before_first_acked_delivers_both_issue_133()
+    test_lost_conn_ack_bandwidth_and_short_sack_recovery_issue_134()
+    test_acm_g6_g7_evm_guard_issue_135()
     print("[PASS] All M2 review hardening tests passed!")
