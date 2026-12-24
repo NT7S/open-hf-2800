@@ -84,6 +84,12 @@ pub const FLAG_WIDE_N1_BRIDGE: u8 = crate::frames::FLAG_FIN;
 
 pub const PEER_SILENT_PROBE_SEC: f64 = 30.0;
 pub const PEER_PROBE_ATTEMPTS: u32 = 3;
+/// Cap `CONNECT` retry listen gaps for Winlink / BPQ32 scanning gateways (typically 3–4 s dwell
+/// per frequency, Issue #111). Capping silent wait after TX at 2.5 s (wide `G1`, ~3.4 s cycle) or
+/// 3.0 s (narrow `N1`/`N0` or wide `G0`) ensures a 3–4 s scanner catches a preamble on its first
+/// pass while leaving full margin for `CONN_ACK` to start arriving and defer retries via LBT.
+pub const CONNECT_RETRY_WIDE_SEC: f64 = 2.5;
+pub const CONNECT_RETRY_NARROW_OR_ROBUST_SEC: f64 = 3.0;
 /// Cap HARQ retries on consecutive zero-response timeout cycles (no NACK / no RV0 heard)
 /// to RV0 + RV3 (2 bursts) so a vanished/aborted narrow peer drops in ~60-90 s while live weak
 /// peers that send HARQ NACKs still get full `max_harq_attempts`.
@@ -990,6 +996,10 @@ struct EngineState {
     busy_hold_items: Vec<String>,
     /// Timestamp when the most recent RF burst arrived (used for real-radio RX->TX turnaround guard).
     last_rx_burst_mono: Option<MonoTime>,
+    /// True when the most recently processed RF burst decoded a valid L1 header from another station
+    /// (`HDR_ONLY`, non-beacon) whose payload CRC failed without partial salvage. Used by the
+    /// Winlink TNC shim to hold `PENDING` briefly for a scanning-gateway `CONNECT` retry (#111).
+    last_rx_was_hdr_only: bool,
     /// Half-duplex yield deadline after SACKing a mid-transfer DATA_BURST or sending a HARQ NACK.
     sack_yield_until: Option<MonoTime>,
     /// Trace lines produced while the state lock is held; `EngineCore::flush_deferred_traces` emits them.
@@ -1080,6 +1090,16 @@ impl EngineState {
         self.local_aliases
             .iter()
             .any(|a| dst.callsign == a.callsign && dst.ssid == a.ssid)
+    }
+
+    /// True if an L1 header source callsign matches our own station or any registered `MYCALL` alias.
+    fn is_local_l1_call(&self, hdr_call: &str) -> bool {
+        if self.local_addr.format_call().eq_ignore_ascii_case(hdr_call) {
+            return true;
+        }
+        self.local_aliases
+            .iter()
+            .any(|a| a.format_call().eq_ignore_ascii_case(hdr_call))
     }
 
     fn session_local_addr(&self) -> CallsignAddress {
@@ -1850,6 +1870,19 @@ impl EngineState {
             (Vec::new(), raw_payload_len, raw_data, was_fin)
         };
 
+        let init_retry_timeout = if frame.ftype == FrameType::Connect
+            && self.link_state == LinkState::Connecting
+        {
+            let cap = if gear_id.is_narrow() || gear_id == GearId::G0 {
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+            } else {
+                CONNECT_RETRY_WIDE_SEC
+            };
+            self.ack_timeout_sec.min(cap)
+        } else {
+            self.ack_timeout_sec
+        };
+
         self.in_flight = Some(InFlightFrame {
             seq: frame.seq,
             frame,
@@ -1868,17 +1901,33 @@ impl EngineState {
             blocked_until: None,
             blocked_since: None,
             is_probe: false,
-            retry_timeout_sec: self.ack_timeout_sec,
+            retry_timeout_sec: init_retry_timeout,
         });
     }
 
     /// Compute the ACK-timeout wait before retrying a frame.
     ///
-    /// Uses deterministic caller-vs-responder separation + small random jitter on connected
-    /// DATA/DATA_BURST frames so two stations that collide once in half-duplex never stay
-    /// locked in repeated synchronized collisions (zero impact when SACKs arrive normally).
-    fn compute_retry_timeout_locked(&mut self, is_data_like: bool, is_probe: bool) -> f64 {
+    /// Uses a shorter scanning-gateway cadence on outbound `CONNECT` frames so 3–4 s Winlink /
+    /// BPQ32 scanners catch a preamble before stepping off frequency, and deterministic
+    /// caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST frames
+    /// so two stations that collide once in half-duplex never stay locked in repeated synchronized
+    /// collisions (zero impact when SACKs arrive normally).
+    fn compute_retry_timeout_locked(
+        &mut self,
+        is_data_like: bool,
+        is_probe: bool,
+        is_connect: bool,
+        tx_gear: GearId,
+    ) -> f64 {
         let base = self.ack_timeout_sec;
+        if is_connect && self.link_state == LinkState::Connecting {
+            let cap = if tx_gear.is_narrow() || tx_gear == GearId::G0 {
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+            } else {
+                CONNECT_RETRY_WIDE_SEC
+            };
+            return base.min(cap);
+        }
         if !is_data_like || is_probe || self.link_state != LinkState::Connected {
             return base;
         }
@@ -3046,6 +3095,7 @@ impl OpenHFLinkEngine {
             busy_hold_logged: None,
             busy_hold_items: Vec::new(),
             last_rx_burst_mono: None,
+            last_rx_was_hdr_only: false,
             sack_yield_until: None,
             deferred_traces: Vec::new(),
 
@@ -5625,6 +5675,12 @@ impl OpenHFLinkEngine {
 
     pub fn is_burst_active(&self) -> bool {
         self.core.backend.is_burst_active()
+    }
+
+    /// True if the most recently decoded RX burst was a non-beacon, non-self `HDR_ONLY` burst
+    /// (valid L1 header CRC, failed payload CRC).
+    pub fn last_rx_was_hdr_only(&self) -> bool {
+        self.core.state.lock().unwrap().last_rx_was_hdr_only
     }
 
     pub fn is_tx_active(&self) -> bool {
@@ -8762,7 +8818,21 @@ impl EngineCore {
                         let min_g = st.acm.ladder()[st.acm.min_idx].gear_id;
                         let carrier = st.session_carrier_hz;
                         let is_probe_cur = st.in_flight.as_ref().is_some_and(|i| i.is_probe);
-                        let retry_t = st.compute_retry_timeout_locked(is_data_like, is_probe_cur);
+                        let is_connect_cur = st
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|i| i.frame.ftype == FrameType::Connect);
+                        let gear_cur = st
+                            .in_flight
+                            .as_ref()
+                            .map(|i| i.gear_id)
+                            .unwrap_or(st.control_gear);
+                        let retry_t = st.compute_retry_timeout_locked(
+                            is_data_like,
+                            is_probe_cur,
+                            is_connect_cur,
+                            gear_cur,
+                        );
                         if let Some(inf) = st.in_flight.as_mut() {
                             if inf.is_probe && inf.attempts == probe_limit.saturating_sub(1) {
                                 inf.gear_id = min_g;
@@ -8892,7 +8962,11 @@ impl EngineCore {
     }
 
     fn handle_rx_packet_inner(&self, pkt: RxBurstPacket) {
-        self.state.lock().unwrap().last_rx_burst_mono = Some(self.clock.now());
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_rx_burst_mono = Some(self.clock.now());
+            st.last_rx_was_hdr_only = false;
+        }
         let (rx_peak, rx_rms) = pkt.peak_and_rms();
         let now_sec_phy = self.clock.now().as_secs_f64();
         let mut rx = {
@@ -9323,6 +9397,8 @@ impl EngineCore {
             {
                 let now_nav = self.clock.now();
                 let mut st = self.state.lock().unwrap();
+                st.last_rx_was_hdr_only =
+                    !hdr.callsign.is_empty() && !st.is_local_l1_call(&hdr.callsign);
                 let from_our_peer = st.is_peer_l1_call(&hdr.callsign);
                 if let Some((dur, src_lbl)) =
                     nav_reservation_for_overheard(None, &hdr, false, false, from_our_peer)
@@ -14481,12 +14557,12 @@ mod tests {
             let mut st = eng.core.state.lock().unwrap();
             st.connect_originator = "local".into();
             let caller_max = (0..16)
-                .map(|_| st.compute_retry_timeout_locked(true, false))
+                .map(|_| st.compute_retry_timeout_locked(true, false, false, GearId::G2))
                 .fold(0.0_f64, f64::max);
             assert!((caller_max - st.ack_timeout_sec).abs() < 1e-9);
             st.connect_originator = "remote".into();
             let resp_min = (0..16)
-                .map(|_| st.compute_retry_timeout_locked(true, false))
+                .map(|_| st.compute_retry_timeout_locked(true, false, false, GearId::G2))
                 .fold(f64::INFINITY, f64::min);
             assert!(
                 resp_min - caller_max >= 1.0,
@@ -18289,5 +18365,129 @@ mod tests {
             .unwrap();
         assert!(!fc.is_urgent(), "C must not inherit urgent=true from B");
         assert!(fc.payload.len() < 40, "C must be compressed, got {} B", fc.payload.len());
+    }
+
+    #[test]
+    fn connect_retry_timeout_capped_for_scanning_gateways_issue_111() {
+        let (wide_eng, _rig_w) = make_engine("W1AAA", false);
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            st.ack_timeout_sec = 6.0;
+            st.link_state = LinkState::Connecting;
+            // Wide G1 CONNECT caps at 2.5 s (~3.4 s total cycle for 3-4 s scanners).
+            let t_g1 = st.compute_retry_timeout_locked(false, false, true, GearId::G1);
+            assert!(
+                (t_g1 - CONNECT_RETRY_WIDE_SEC).abs() < 1e-9,
+                "wide G1 CONNECT retry must cap at {CONNECT_RETRY_WIDE_SEC}s, got {t_g1}s"
+            );
+            // Wide survival G0 and narrow N1 cap at 3.0 s.
+            let t_g0 = st.compute_retry_timeout_locked(false, false, true, GearId::G0);
+            assert!(
+                (t_g0 - CONNECT_RETRY_NARROW_OR_ROBUST_SEC).abs() < 1e-9,
+                "G0 CONNECT retry must cap at {CONNECT_RETRY_NARROW_OR_ROBUST_SEC}s, got {t_g0}s"
+            );
+            let t_n1 = st.compute_retry_timeout_locked(false, false, true, GearId::N1);
+            assert!(
+                (t_n1 - CONNECT_RETRY_NARROW_OR_ROBUST_SEC).abs() < 1e-9,
+                "N1 CONNECT retry must cap at {CONNECT_RETRY_NARROW_OR_ROBUST_SEC}s, got {t_n1}s"
+            );
+            // Fast test ack_timeout_sec (< cap) must be preserved, not inflated.
+            st.ack_timeout_sec = 0.05;
+            let t_fast = st.compute_retry_timeout_locked(false, false, true, GearId::G1);
+            assert!((t_fast - 0.05).abs() < 1e-9, "got {t_fast}");
+            // Connected DATA frames still use the full ack_timeout_sec.
+            st.ack_timeout_sec = 6.0;
+            st.link_state = LinkState::Connected;
+            st.connect_originator = "local".to_owned();
+            let t_data = st.compute_retry_timeout_locked(true, false, false, GearId::G2);
+            assert!((t_data - 6.0).abs() < 1e-9, "connected DATA must use full ack_timeout_sec, got {t_data}");
+        }
+
+        // Calling connect() initializes in_flight.retry_timeout_sec with the scanning cap too.
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Idle;
+            st.ack_timeout_sec = 6.0;
+        }
+        wide_eng.connect("HB9AK", None, None).unwrap();
+        let init_to = wide_eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .unwrap()
+            .retry_timeout_sec;
+        assert!((init_to - CONNECT_RETRY_WIDE_SEC).abs() < 1e-9, "got {init_to}");
+    }
+
+    #[test]
+    fn hdr_only_burst_sets_last_rx_was_hdr_only_and_clears_on_next_burst() {
+        use ohf_phy::HarqPhyModem;
+
+        let (eng, _rig) = make_engine("HB9AK", false);
+        assert!(!eng.last_rx_was_hdr_only());
+
+        // Encode a real G1 CONNECT burst from a caller, then corrupt only the payload tail so the
+        // L1 header CRC-16 passes while the outer L2 payload CRC-32 fails (HDR_ONLY).
+        let caller_addr = CallsignAddress::parse("W1AAA").unwrap();
+        let gw_addr = CallsignAddress::parse("HB9AK").unwrap();
+        let mut frm = L2Frame::new(FrameType::Connect, caller_addr, gw_addr);
+        frm.seq = 1;
+        frm.session_id = 0x4242;
+        let wire = pack_l2_frame(&frm).unwrap();
+
+        let phy = HarqPhyModem::new(8);
+        let mut iq = phy
+            .encode_harq_burst(&wire, GearId::G1, "W1AAA", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .baseband_iq;
+        let tail_start = (iq.len() * 65) / 100;
+        for (i, s) in iq[tail_start..].iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            *s = num_complex::Complex64::new(sign * 25.0, -sign * 25.0);
+        }
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            eng.last_rx_was_hdr_only(),
+            "corrupted-payload burst with valid remote L1 header must flag last_rx_was_hdr_only"
+        );
+
+        // Next burst with failed preamble/header (noise) resets the flag to false.
+        let noise = vec![num_complex::Complex64::new(0.0, 0.0); 4000];
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            noise,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            !eng.last_rx_was_hdr_only(),
+            "subsequent non-HDR_ONLY burst must clear last_rx_was_hdr_only"
+        );
+
+        // A self-callsign HDR_ONLY echo must never flag last_rx_was_hdr_only.
+        let mut self_iq = phy
+            .encode_harq_burst(&wire, GearId::G1, "HB9AK", 2, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .baseband_iq;
+        let tail_self = (self_iq.len() * 65) / 100;
+        for (i, s) in self_iq[tail_self..].iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            *s = num_complex::Complex64::new(sign * 25.0, -sign * 25.0);
+        }
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            self_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            !eng.last_rx_was_hdr_only(),
+            "self-callsign HDR_ONLY echo must not trigger scanning-gateway hold"
+        );
     }
 }

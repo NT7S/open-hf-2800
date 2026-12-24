@@ -125,6 +125,9 @@ pub enum OhfdTxPowerMode {
 #[serde(default)]
 pub struct ClientConfig {
     pub first_run_complete: bool,
+    /// Auto-start / connect the modem on GUI launch once `first_run_complete` is true (default `true`).
+    #[serde(default = "default_true")]
+    pub auto_start_modem: bool,
     pub daemon_mode: DaemonMode,
     /// Optional explicit daemon binary path (auto-discovers `ohf-modemd` / `ohf-daemon` if empty).
     pub daemon_cmd: String,
@@ -344,6 +347,7 @@ impl Default for ClientConfig {
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
             first_run_complete: false,
+            auto_start_modem: true,
             daemon_mode: DaemonMode::ManagedLocal,
             daemon_cmd: String::new(),
             remote_host: "127.0.0.1".into(),
@@ -1100,6 +1104,17 @@ impl ClientConfig {
         } else {
             DEFAULT_PSKREPORTER_PORT
         }
+    }
+
+    /// Whether `ohf-gui` should automatically start/connect the modem on launch.
+    pub fn should_auto_start_modem(&self) -> bool {
+        self.first_run_complete && self.auto_start_modem
+    }
+
+    /// True when the configured callsign is non-empty and not the placeholder `N0CALL`.
+    pub fn has_configured_callsign(&self) -> bool {
+        let c = self.callsign.trim();
+        !c.is_empty() && !c.eq_ignore_ascii_case("N0CALL")
     }
 
     /// Effective OHFD Skimmer Directory base URL (defaults to `https://ohfd.org`).
@@ -2021,5 +2036,30 @@ mod tests {
         assert_eq!(normalize_profile_opt(Some("  Flex-1 ")).as_deref(), Some("Flex-1"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_start_modem_defaults_true_and_gates_with_first_run_complete() {
+        let mut cfg = ClientConfig::default();
+        assert!(cfg.auto_start_modem, "auto_start_modem must default to true");
+        assert!(!cfg.first_run_complete);
+        assert!(!cfg.should_auto_start_modem(), "first run must not auto-start before setup");
+        assert!(!cfg.has_configured_callsign(), "N0CALL placeholder is not a configured callsign");
+
+        cfg.callsign = "  ".into();
+        assert!(!cfg.has_configured_callsign());
+        cfg.callsign = "HB9AK".into();
+        assert!(cfg.has_configured_callsign());
+
+        cfg.first_run_complete = true;
+        assert!(cfg.should_auto_start_modem());
+
+        cfg.auto_start_modem = false;
+        assert!(!cfg.should_auto_start_modem(), "explicit auto_start_modem=false must suppress launch");
+
+        // Legacy client.toml without `auto_start_modem` key must deserialize with `true`.
+        let legacy: ClientConfig = toml::from_str("first_run_complete = true\ncallsign = \"HB9AK\"\n").unwrap();
+        assert!(legacy.auto_start_modem);
+        assert!(legacy.should_auto_start_modem());
     }
 }

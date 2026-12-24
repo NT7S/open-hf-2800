@@ -174,6 +174,7 @@ impl OhfGuiApp {
         let is_capture = capture_dir.is_some();
         let (
             first_run,
+            should_auto_start,
             freq_mhz,
             acq_iv,
             acq_to,
@@ -193,6 +194,7 @@ impl OhfGuiApp {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
+                st.config.should_auto_start_modem(),
                 format!("{:.3}", st.config.manual_freq_hz / 1e6),
                 st.config.auto_cq_interval_sec,
                 st.config.auto_cq_timeout_min,
@@ -333,7 +335,7 @@ impl OhfGuiApp {
             if auto_check_updates {
                 app.ctrl.check_for_updates(false);
             }
-            if !first_run {
+            if should_auto_start {
                 let c = Arc::clone(&app.ctrl);
                 std::thread::spawn(move || c.start_or_connect());
             }
@@ -446,6 +448,18 @@ impl OhfGuiApp {
                             .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
                             .clicked()
                         {
+                            let mark_done = {
+                                let mut st = self.ctrl.state.lock().unwrap();
+                                if !st.config.first_run_complete {
+                                    st.config.first_run_complete = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if mark_done {
+                                self.ctrl.save_config();
+                            }
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -463,6 +477,18 @@ impl OhfGuiApp {
                             .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
                             .clicked()
                         {
+                            let mark_done = {
+                                let mut st = self.ctrl.state.lock().unwrap();
+                                if !st.config.first_run_complete {
+                                    st.config.first_run_complete = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if mark_done {
+                                self.ctrl.save_config();
+                            }
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -4740,7 +4766,29 @@ impl OhfGuiApp {
                     .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        if !st.config.first_run_complete && st.config.has_configured_callsign() {
+                            st.config.first_run_complete = true;
+                        }
+                    }
                     self.ctrl.save_config();
+                }
+                {
+                    let mut auto_start = self.ctrl.state.lock().unwrap().config.auto_start_modem;
+                    if ui
+                        .checkbox(&mut auto_start, "Auto-start modem on launch")
+                        .on_hover_text(
+                            "Automatically start and connect the modem whenever open-hf-2800 opens (once initial setup is saved).",
+                        )
+                        .changed()
+                    {
+                        {
+                            let mut st = self.ctrl.state.lock().unwrap();
+                            st.config.auto_start_modem = auto_start;
+                        }
+                        self.ctrl.save_config();
+                    }
                 }
                 match &conn_state {
                     ConnectionState::Connected { .. } => {

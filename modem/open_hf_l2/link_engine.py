@@ -99,6 +99,11 @@ def build_calibration_waveform(
     return wav.astype(np.float32, copy=False), cal_gear
 
 
+#: Cap CONNECT retry listen gaps for Winlink / BPQ32 scanning gateways (3-4 s dwell per frequency, Issue #111).
+CONNECT_RETRY_WIDE_SEC = 2.5
+CONNECT_RETRY_NARROW_OR_ROBUST_SEC = 3.0
+
+
 class LinkBusyError(RuntimeError):
     """Raised by ``connect()`` while a session is CONNECTING/CONNECTED (Rust ``EngineError::Busy``)."""
 
@@ -544,6 +549,7 @@ class OpenHFLinkEngine:
         self._busy_hold_logged = 0.0
         self._busy_hold_items: list[str] = []
         self._last_rx_burst_mono = 0.0
+        self._last_rx_was_hdr_only = False
         self._sack_yield_until = 0.0
         # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
         self.tx_hold = False
@@ -658,6 +664,20 @@ class OpenHFLinkEngine:
         if dst.callsign == self.local_addr.callsign and dst.ssid == self.local_addr.ssid:
             return True
         return any(dst.callsign == a.callsign and dst.ssid == a.ssid for a in self.local_aliases)
+
+    def _is_local_l1_call(self, hdr_call: str) -> bool:
+        """True if an L1 header source callsign matches our own station or any registered MYCALL alias."""
+        if not hdr_call:
+            return False
+        up = hdr_call.upper()
+        if up == self.local_addr.format().upper():
+            return True
+        return any(up == a.format().upper() for a in self.local_aliases)
+
+    def last_rx_was_hdr_only(self) -> bool:
+        """True if the most recently decoded RX burst was a non-beacon, non-self HDR_ONLY burst."""
+        with self._lock:
+            return bool(self._last_rx_was_hdr_only)
 
     def _session_local_addr(self) -> CallsignAddress:
         """Local address active for the current session (preserves dialed MYCALL alias SSID)."""
@@ -2855,6 +2875,14 @@ class OpenHFLinkEngine:
             total_raw = raw_payload_len
             raw_d = raw_data
             fin_f = was_fin
+        init_retry_timeout = self.ack_timeout_sec
+        if frame.ftype == FrameType.CONNECT and self.state == "CONNECTING":
+            cap = (
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+                if (is_narrow_gear(gear_id) or gear_id == "G0")
+                else CONNECT_RETRY_WIDE_SEC
+            )
+            init_retry_timeout = min(self.ack_timeout_sec, cap)
         self._in_flight = InFlightFrame(
             seq=frame.seq,
             frame=frame,
@@ -2868,7 +2896,7 @@ class OpenHFLinkEngine:
             was_fin=fin_f,
             subframes=subs,
             created_time=now,
-            retry_timeout_sec=self.ack_timeout_sec,
+            retry_timeout_sec=init_retry_timeout,
         )
 
     def _rec_gear_for_peer(self, rec: str, use_narrow: bool, allow_narrow_v2: bool | None = None) -> str:
@@ -2882,14 +2910,28 @@ class OpenHFLinkEngine:
                 return legacy_map[rec]
         return rec
 
-    def _compute_retry_timeout_locked(self, is_data_like: bool, is_probe: bool) -> float:
+    def _compute_retry_timeout_locked(
+        self,
+        is_data_like: bool,
+        is_probe: bool,
+        is_connect: bool = False,
+        tx_gear: str = "",
+    ) -> float:
         """Compute ACK-timeout wait before retrying a frame (matches Rust `compute_retry_timeout_locked`).
 
-        Uses caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST
-        frames so two stations that collide once in half-duplex never stay locked in repeated
+        Uses a shorter scanning-gateway cadence on outbound CONNECT frames (Issue #111), and
+        caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST frames
+        so two stations that collide once in half-duplex never stay locked in repeated
         synchronized collisions.
         """
         base = self.ack_timeout_sec
+        if is_connect and self.state == "CONNECTING":
+            cap = (
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+                if (is_narrow_gear(tx_gear) or tx_gear == "G0")
+                else CONNECT_RETRY_WIDE_SEC
+            )
+            return min(base, cap)
         if (not is_data_like) or is_probe or self.state != "CONNECTED":
             return base
         if self.connect_originator == "local":
@@ -4147,7 +4189,12 @@ class OpenHFLinkEngine:
                             inf.rv = 0
                         inf.attempts += 1
                         inf.last_tx_time = now
-                        inf.retry_timeout_sec = self._compute_retry_timeout_locked(is_data_like, inf.is_probe)
+                        inf.retry_timeout_sec = self._compute_retry_timeout_locked(
+                            is_data_like,
+                            inf.is_probe,
+                            inf.frame.ftype == FrameType.CONNECT,
+                            inf.gear_id,
+                        )
                         is_id = inf.frame.ftype in (FrameType.CONNECT, FrameType.DISCONNECT, FrameType.ID_FRAME)
                         to_tx = (
                             inf.wire_bytes,
@@ -5004,6 +5051,7 @@ class OpenHFLinkEngine:
     def _handle_rx_packet_inner(self, pkt: RxBurstPacket) -> None:
         with self._lock:
             self._last_rx_burst_mono = float(pkt.timestamp) if (pkt.timestamp and pkt.timestamp > 0.0) else time.monotonic()
+            self._last_rx_was_hdr_only = False
         if pkt.is_baseband:
             rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint, carrier_hz=pkt.carrier_hz)
             rx.carrier_hz = float(pkt.carrier_hz)
@@ -5326,6 +5374,10 @@ class OpenHFLinkEngine:
                             self.on_status_update(self.get_status())
                         return
 
+            with self._lock:
+                self._last_rx_was_hdr_only = bool(
+                    rx.header.callsign and not self._is_local_l1_call(rx.header.callsign)
+                )
             self._record_heard_and_spot(
                 src_call=rx.header.callsign,
                 rx=rx,

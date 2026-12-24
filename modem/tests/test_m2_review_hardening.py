@@ -1182,6 +1182,61 @@ def test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136() -> Non
     print("[PASS] PR #136 P1 #2, P2 #5, P2 #6, P2 #8: submission-keyed completion, partial-SACK/abort safety & atomic client")
 
 
+def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
+    """Issue #111: CONNECT retries cap at 2.5s (G1) / 3.0s (G0/N1) and HDR_ONLY holds PENDING briefly."""
+    from open_hf_l2.link_engine import (
+        CONNECT_RETRY_NARROW_OR_ROBUST_SEC,
+        CONNECT_RETRY_WIDE_SEC,
+    )
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.winlink_shim import (
+        RX_PENDING_HDR_ONLY_HOLD_SEC,
+        RX_PENDING_MAX_HOLD_SEC,
+        RX_PENDING_ORPHAN_GRACE_SEC,
+        WinlinkTncShim,
+    )
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=111)
+    eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), ack_timeout_sec=6.0)
+    with eng._lock:
+        eng.state = "CONNECTING"
+        assert abs(eng._compute_retry_timeout_locked(False, False, True, "G1") - CONNECT_RETRY_WIDE_SEC) < 1e-9
+        assert abs(eng._compute_retry_timeout_locked(False, False, True, "G0") - CONNECT_RETRY_NARROW_OR_ROBUST_SEC) < 1e-9
+        assert abs(eng._compute_retry_timeout_locked(False, False, True, "N1") - CONNECT_RETRY_NARROW_OR_ROBUST_SEC) < 1e-9
+        eng.ack_timeout_sec = 0.05
+        assert abs(eng._compute_retry_timeout_locked(False, False, True, "G1") - 0.05) < 1e-9
+        eng.ack_timeout_sec = 6.0
+        eng.state = "CONNECTED"
+        eng.connect_originator = "local"
+        assert abs(eng._compute_retry_timeout_locked(True, False, False, "G2") - 6.0) < 1e-9
+
+    # Calling connect() initializes in_flight.retry_timeout_sec to the wide scanning cap.
+    with eng._lock:
+        eng.state = "IDLE"
+        eng.ack_timeout_sec = 6.0
+    eng.connect("HB9AK")
+    with eng._lock:
+        assert eng._in_flight is not None
+        assert abs(eng._in_flight.retry_timeout_sec - CONNECT_RETRY_WIDE_SEC) < 1e-9
+
+    # Winlink shim HDR_ONLY hold: holds PENDING past 1.5s orphan grace until 4.0s, still capped at 15s.
+    gw = OpenHFLinkEngine("HB9AK", hub.register("HB9AK"), ack_timeout_sec=6.0)
+    shim = WinlinkTncShim(gw, host="127.0.0.1", ctrl_port=0, data_port=0)
+    t0 = 100.0
+    assert shim._poll_rx_pending_locked(True, False, t0) == "PENDING"
+    t_done = t0 + 0.8
+    shim._rx_pending_hdr_only_until = t_done + RX_PENDING_HDR_ONLY_HOLD_SEC
+    shim._rx_burst_cleared_at = None
+    assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_ORPHAN_GRACE_SEC + 0.5) is None
+    assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_HDR_ONLY_HOLD_SEC) == "CANCELPENDING"
+
+    t1 = t_done + RX_PENDING_HDR_ONLY_HOLD_SEC + 1.0
+    assert shim._poll_rx_pending_locked(True, False, t1) == "PENDING"
+    shim._rx_pending_hdr_only_until = t1 + RX_PENDING_MAX_HOLD_SEC + 2.0
+    assert shim._poll_rx_pending_locked(False, False, t1 + RX_PENDING_MAX_HOLD_SEC) == "CANCELPENDING"
+    print("[PASS] Issue #111: scanning-gateway CONNECT retry cadence and HDR_ONLY PENDING hold")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -1198,4 +1253,5 @@ if __name__ == "__main__":
     test_resume_preserves_pending_transfers_and_open_options_issue_136()
     test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136()
     test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136()
+    test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111()
     print("[PASS] All M2 review hardening tests passed!")
