@@ -1075,6 +1075,52 @@ addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
 daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm-mode`, and
 `--busy-ml-mode` flags so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
 
+## [PR #138](https://github.com/NT7S/open-hf-2800/pull/138) review — scanning gateways and auto-start (2026-12-24)
+
+**Request changes** at `2920f06`. Line numbers refer to that revision. Keep the Rust and
+Python fixes in sync for items 1–3.
+
+1. **P1 — `CANCELPENDING` can interrupt a valid narrow retry.**
+   `native/crates/ohf-modemd/src/winlink.rs:690–706` and `modem/open_hf_l2/winlink_shim.py:279–290`
+   enforce the 15 s limit from the first preamble, even during a second capture. I replayed
+   a real `W1AAA` → `HB9AK` N1 CONNECT with the final 35% corrupted, then a clean copy
+   after 3 s of retry delay and 0.73 s of radio overhead. The Python streaming detector and
+   shim reported `PENDING` at 0.90 s, header-only decode at 6.90 s, retry lock at 11.80 s,
+   `CANCELPENDING` at 15.90 s and `CONNECTED` at 17.35 s. A scanner could retune before
+   the last 1.45 s arrived. Allow one bounded retry to finish while retaining a hard limit
+   for a stuck detector. Test full-length N1 and G0 captures, including the stuck case.
+
+2. **P1 — The pre-TX sequence check misses queued acknowledgments.**
+   `native/crates/ohf-l2/src/engine.rs:7808–7818,8895–8898` and
+   `modem/open_hf_l2/link_engine.py:3637–3644,4210–4217` process RX and TX on one worker.
+   I queued a peer-generated `CONN_ACK` during the turnaround guard. The caller transmitted
+   CONNECT attempt 2 with the ACK still queued, then became `CONNECTED` on the next tick.
+   The Rust gate test clears `in_flight` by hand, bypassing precisely this ordering. Recheck
+   receive activity before keying and defer the retry to process queued RX, without treating
+   deferral as a regulatory failure. Test via the backend queue and assert no second TX.
+
+3. **P2 — The retry timeout is not the preamble-to-preamble interval.**
+   `native/crates/ohf-l2/src/engine.rs:87–92,1924–1930` claims a ~3.4 s G1 cycle and
+   first-pass acquisition for a 3–4 s dwell. Both engines produced 1.73 s G1 and 6.74 s N1
+   bursts for a normal CONNECT with capabilities. The timer starts *after* TX, giving
+   1.73 + 2.50 = 4.23 s and 6.74 + 3.00 = 9.74 s respectively, before radio overhead.
+   Test multiple scanner arrival offsets against complete encoded bursts. Adjust the cadence
+   where feasible and document the remaining missed-dwell cases instead of promising acquisition.
+
+4. **P2 — HUD Start / Connect and Retry bypass Setup validation.**
+   `native/crates/ohf-gui/src/ui.rs:450–496` marks first run complete and saves the entire
+   live config based only on callsign or remote mode. On first run, enter a real callsign
+   and an invalid telemetry endpoint such as `http://example.com`. Setup disables its save
+   buttons (`ui.rs:4737–4771`), but the HUD still persists the invalid endpoint. Use the
+   same validation for both HUD paths and test that invalid input leaves the saved profile
+   and completion flag unchanged.
+
+**Verification:** 71 Python tests and six focused Rust library tests passed. The full daemon
+build lacked ALSA and libudev development files. Two of three standalone Rust Winlink tests
+passed; `inbound_burst_emits_pending_and_cancelpending_or_connected_for_bpq_scanners`
+also failed with the `main` shim linked against the same libraries. That assertion alone
+does not establish a regression; the narrow audio replay in item 1 is a separate reproduction.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
