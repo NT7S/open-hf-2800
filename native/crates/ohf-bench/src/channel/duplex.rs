@@ -559,6 +559,14 @@ impl DuplexHfLink {
             LinkDirection::BToA => g.b_rx.pop_front(),
         }
     }
+
+    fn has_pending_rx_for(&self, dir: LinkDirection) -> bool {
+        let g = self.inner.lock().unwrap();
+        match dir {
+            LinkDirection::AToB => !g.a_rx.is_empty(),
+            LinkDirection::BToA => !g.b_rx.is_empty(),
+        }
+    }
 }
 
 /// One station's `L2RigBackend` attached to a `DuplexHfLink`.
@@ -626,6 +634,10 @@ impl L2RigBackend for DuplexStationBackend {
     fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
         // Virtual-time harness drives ticks synchronously; never block on real wall time.
         self.link.receive_burst(self.dir)
+    }
+
+    fn has_pending_rx(&self) -> bool {
+        self.link.has_pending_rx_for(self.dir)
     }
 
     fn is_channel_busy(&self) -> bool {

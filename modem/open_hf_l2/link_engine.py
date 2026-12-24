@@ -99,8 +99,10 @@ def build_calibration_waveform(
     return wav.astype(np.float32, copy=False), cal_gear
 
 
-#: Cap CONNECT retry listen gaps for Winlink / BPQ32 scanning gateways (3-4 s dwell per frequency, Issue #111).
-CONNECT_RETRY_WIDE_SEC = 2.5
+#: Cap post-TX CONNECT retry listen gaps for Winlink / BPQ32 scanning gateways (3-4 s dwell, Issue #111).
+#: Measured full CONNECT bursts (~1.73-2.05 s G1, ~6.74-7.5 s N1) give ~3.73-4.05 s G1 (~4.2-4.6 s w/ radio tails)
+#: and ~9.74-10.5 s N1 preamble-to-preamble cycles; mid-burst / 3 s dwell / long-N1 arrivals catch a subsequent pass.
+CONNECT_RETRY_WIDE_SEC = 2.0
 CONNECT_RETRY_NARROW_OR_ROBUST_SEC = 3.0
 
 
@@ -4209,17 +4211,27 @@ class OpenHFLinkEngine:
 
             if to_tx is not None:
                 tx_seq = to_tx[2]
+                deferred_for_rx = False
 
                 def _inflight_gate() -> bool:
+                    nonlocal deferred_for_rx
                     with self._lock:
-                        return self._in_flight is not None and self._in_flight.seq == tx_seq
+                        if self._in_flight is None or self._in_flight.seq != tx_seq:
+                            return False
+                    # RX and TX share one worker thread: if an ACK/SACK is already queued in the
+                    # backend (or a session burst started) during the turnaround guard, defer TX
+                    # so the next tick decodes it before retrying.
+                    if self.backend.has_pending_rx() or self._session_burst_active():
+                        deferred_for_rx = True
+                        return False
+                    return True
 
                 sent = self._transmit_wire(*to_tx, pre_tx_gate=_inflight_gate)
                 # Stamp post-TX time so ack_timeout measures pure peer turnaround (not our own TX duration!)
                 with self._lock:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         inf = self._in_flight
-                        if self.tx_hold or self._stopping:
+                        if deferred_for_rx or self.tx_hold or self._stopping:
                             inf.attempts = max(0, inf.attempts - 1)
                         elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE

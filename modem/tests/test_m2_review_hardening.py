@@ -481,7 +481,7 @@ def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -
 def test_second_file_queued_before_first_acked_delivers_both_issue_133() -> None:
     """Issue #133: queueing file 2 while file 1 is buffered or un-ACKed must deliver both intact."""
     from open_hf_l2.link_engine import OpenHFLinkEngine
-    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
 
     def wait(pred, timeout: float = 25.0) -> bool:
         end = time.monotonic() + timeout
@@ -522,7 +522,7 @@ def test_second_file_queued_before_first_acked_delivers_both_issue_133() -> None
 def test_lost_conn_ack_bandwidth_and_short_sack_recovery_issue_134() -> None:
     """Issue #134: lost CONN_ACK must not misread tx_epoch as narrow, and must recover 500 Hz via CONN_ACK/Short-SACK."""
     from open_hf_l2.link_engine import OpenHFLinkEngine
-    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
 
     def wait(pred, timeout: float = 25.0) -> bool:
         end = time.monotonic() + timeout
@@ -618,7 +618,7 @@ def test_wide_sack_rec_n1_does_not_downgrade_and_zero_byte_fin_no_double_flip() 
     """PR #136 review regressions: wide-session SACK recommending N1 keeps wide mode; 0-byte fin=True does not double-flip."""
     from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, pack_l2_frame, unpack_l2_frame
     from open_hf_l2.link_engine import OpenHFLinkEngine
-    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
 
     hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0), seed=11)
     eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), narrow_only=False)
@@ -1002,7 +1002,7 @@ def test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136() -> No
     """PR #136 P1 #4: wide->narrow switch on SHORT_SACK(ok=False, next_rv=1) re-chunks wide DATA to narrow RV0."""
     from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, make_flags
     from open_hf_l2.link_engine import OpenHFLinkEngine, is_narrow_gear
-    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
 
     hub = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=34)
     eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), narrow_only=False)
@@ -1188,7 +1188,7 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         CONNECT_RETRY_NARROW_OR_ROBUST_SEC,
         CONNECT_RETRY_WIDE_SEC,
     )
-    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
     from open_hf_l2.winlink_shim import (
         RX_PENDING_HDR_ONLY_HOLD_SEC,
         RX_PENDING_MAX_HOLD_SEC,
@@ -1271,15 +1271,82 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
     assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_ORPHAN_GRACE_SEC + 0.5) is None
     assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_HDR_ONLY_HOLD_SEC) == "CANCELPENDING"
 
-    t1 = t_done + RX_PENDING_HDR_ONLY_HOLD_SEC + 1.0
-    assert shim._poll_rx_pending_locked(True, False, t1) == "PENDING"
-    shim._rx_pending_hdr_only_until = t1 + RX_PENDING_MAX_HOLD_SEC + 2.0
-    assert shim._poll_rx_pending_locked(False, False, t1 + RX_PENDING_MAX_HOLD_SEC) == "CANCELPENDING"
+    # Full-length N1 retry timeline (Grok PR #138 finding #1):
+    # PENDING @ 0.90s -> HDR_ONLY @ 6.90s -> retry lock @ 11.80s -> stays PENDING past 15.90s
+    # through 17.35s completion, while a stuck retry still cancels at 25s (RX_PENDING_RETRY_MAX_HOLD_SEC).
+    from open_hf_l2.winlink_shim import RX_PENDING_RETRY_MAX_HOLD_SEC
+    t_n1 = 200.0
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 0.90) == "PENDING"
+    shim._rx_pending_hdr_only_until = t_n1 + 6.90 + RX_PENDING_HDR_ONLY_HOLD_SEC
+    shim._rx_burst_cleared_at = None
+    assert shim._poll_rx_pending_locked(False, False, t_n1 + 10.50) is None
+    # Retry preamble locks at 11.80s -> activates single bounded retry extension (25s cap).
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 11.80) is None
+    assert shim._rx_pending_retry_used is True
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 15.90) is None, "must not CANCELPENDING mid-N1 retry"
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 17.35) is None, "must stay PENDING through N1 decode"
+    # Stuck detector during retry still hits hard 25s cap from initial PENDING (0.90 + 25.0 = 25.90).
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 0.90 + RX_PENDING_RETRY_MAX_HOLD_SEC) == "CANCELPENDING"
+    assert shim._poll_rx_pending_locked(False, False, t_n1 + 26.50) is None  # clear suppression
 
     # Next noise burst clears last_rx_was_hdr_only.
     gw._handle_rx_packet(RxBurstPacket(samples=np.zeros(4000, dtype=np.complex64), fs_hz=48000.0, timestamp=0.0, carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
     assert gw.last_rx_was_hdr_only() is False
-    print("[PASS] Issue #111: scanning-gateway CONNECT retry cadence and HDR_ONLY PENDING hold")
+
+    # Queued CONN_ACK during turnaround guard prevents second CONNECT TX on single worker (Grok #2).
+    class _QueuedAckRig(SimRigBackend):
+        def __init__(self, hub_i, cs):
+            super().__init__(hub_i, cs)
+            self.tx_count = 0
+            self.deferred_ack = None
+
+        def transmit(self, baseband_iq, usb_audio):
+            self.tx_count += 1
+
+        def rx_turnaround_guard_sec(self) -> float:
+            if self.tx_count >= 1 and self.deferred_ack is not None:
+                pkt = self.deferred_ack
+                self.deferred_ack = None
+                self._rx_q.put(pkt)
+            return 0.05
+
+    hub_q = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=138)
+    rig_q = _QueuedAckRig(hub_q, "W1AAA")
+    caller_q = OpenHFLinkEngine("W1AAA", rig_q, ack_timeout_sec=0.15)
+    caller_q.connect("HB9AK")
+    with caller_q._lock:
+        sid_q = caller_q.session_id
+        cseq_q = caller_q._in_flight.seq
+    caller_q.start()
+    try:
+        # Wait for CONNECT attempt #1 to transmit.
+        t_wait = time.monotonic() + 3.0
+        while rig_q.tx_count < 1 and time.monotonic() < t_wait:
+            time.sleep(0.01)
+        assert rig_q.tx_count == 1
+        # Stage a real peer CONN_ACK to land in rig_q._rx_q during attempt #2's turnaround guard.
+        ack_f = L2Frame(
+            ftype=FrameType.CONN_ACK,
+            src=CallsignAddress.parse("HB9AK"),
+            dst=CallsignAddress.parse("W1AAA"),
+            seq=1,
+            session_id=sid_q,
+            meta={"ack_seq": cseq_q, "gear": "G2", "proto": "ohf2800-l2-v3.2", "snr": 15.0, "evm": -18.0},
+        )
+        ack_tx = phy.encode_harq_burst(pack_l2_frame(ack_f), gear_id="G1", callsign="HB9AK", seq_num=1, rv=0)
+        rig_q.deferred_ack = RxBurstPacket(samples=ack_tx.baseband_iq, fs_hz=48000.0, timestamp=time.monotonic(), carrier_hz=1500.0, is_baseband=True, mode_hint="wide")
+        with caller_q._lock:
+            caller_q._last_rx_burst_mono = time.monotonic()
+        # Wait for caller to become CONNECTED and verify zero second CONNECT TX occurred!
+        t_conn = time.monotonic() + 3.0
+        while caller_q.state != "CONNECTED" and time.monotonic() < t_conn:
+            time.sleep(0.01)
+        assert caller_q.state == "CONNECTED", f"expected CONNECTED, got {caller_q.state}"
+        assert rig_q.tx_count == 1, f"queued CONN_ACK must suppress duplicate CONNECT TX, got tx_count={rig_q.tx_count}"
+    finally:
+        caller_q.stop()
+
+    print("[PASS] Issue #111: scanning-gateway CONNECT retry cadence, N1 retry hold, and queued-ACK pre-TX gate")
 
 
 if __name__ == "__main__":

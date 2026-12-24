@@ -427,6 +427,11 @@ class BaseRigBackend:
         """True if an incoming RF burst OR non-protocol HF channel activity is detected (LBT & BUSY)."""
         return self.is_channel_busy()
 
+    def has_pending_rx(self) -> bool:
+        """Non-destructive check for already-queued RX bursts waiting to be decoded on the engine loop."""
+        q = getattr(self, "_rx_q", None)
+        return bool(q is not None and not q.empty())
+
     def is_burst_active(self) -> bool:
         """True only while a burst of this protocol is arriving (still honored when the operator overrides BUSY)."""
         return False

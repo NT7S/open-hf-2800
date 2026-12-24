@@ -84,11 +84,15 @@ pub const FLAG_WIDE_N1_BRIDGE: u8 = crate::frames::FLAG_FIN;
 
 pub const PEER_SILENT_PROBE_SEC: f64 = 30.0;
 pub const PEER_PROBE_ATTEMPTS: u32 = 3;
-/// Cap `CONNECT` retry listen gaps for Winlink / BPQ32 scanning gateways (typically 3–4 s dwell
-/// per frequency, Issue #111). Capping silent wait after TX at 2.5 s (wide `G1`, ~3.4 s cycle) or
-/// 3.0 s (narrow `N1`/`N0` or wide `G0`) ensures a 3–4 s scanner catches a preamble on its first
-/// pass while leaving full margin for `CONN_ACK` to start arriving and defer retries via LBT.
-pub const CONNECT_RETRY_WIDE_SEC: f64 = 2.5;
+/// Cap post-TX `CONNECT` retry listen gaps for Winlink / BPQ32 scanning gateways (typically 3–4 s
+/// dwell per frequency, Issue #111). Because the retry timer starts *after* TX ends, a full
+/// capability-bearing `CONNECT` burst (~1.73–2.05 s on `G1`, ~6.74–7.5 s on `N1`) yields a
+/// preamble-to-preamble cycle of ~3.73–4.05 s on `G1` (~4.2–4.6 s with radio tails) and
+/// ~9.74–10.5 s on `N1`. Scanners arriving mid-burst past the preamble, using 3 s dwells, or
+/// landing during a long narrow burst can still miss that dwell pass and catch a subsequent pass
+/// over the 15-attempt connect window. The 2.0 s / 3.0 s listen gaps preserve turnaround margin
+/// for `CONN_ACK` while LBT + the pre-TX RX-queue gate defer retries.
+pub const CONNECT_RETRY_WIDE_SEC: f64 = 2.0;
 pub const CONNECT_RETRY_NARROW_OR_ROBUST_SEC: f64 = 3.0;
 /// Cap HARQ retries on consecutive zero-response timeout cycles (no NACK / no RV0 heard)
 /// to RV0 + RV3 (2 bursts) so a vanished/aborted narrow peer drops in ~60-90 s while live weak
@@ -8882,6 +8886,7 @@ impl EngineCore {
 
         if let Some(tx) = to_tx {
             let tx_seq = tx.seq;
+            let deferred_for_rx = AtomicBool::new(false);
             let sent = self.transmit_wire(
                 &tx.wire_bytes,
                 tx.gear_id,
@@ -8893,8 +8898,20 @@ impl EngineCore {
                 None,
                 false,
                 Some(|| {
-                    let st = self.state.lock().unwrap();
-                    st.in_flight.as_ref().is_some_and(|i| i.seq == tx_seq)
+                    {
+                        let st = self.state.lock().unwrap();
+                        if !st.in_flight.as_ref().is_some_and(|i| i.seq == tx_seq) {
+                            return false;
+                        }
+                    }
+                    // RX and TX run on one worker loop: if an ACK/SACK arrived in the backend RX
+                    // queue (or a session burst started) while sleeping in wait_rx_turnaround_guard,
+                    // defer keying so the next loop tick decodes it before retrying.
+                    if self.backend.has_pending_rx() || self.session_burst_active() {
+                        deferred_for_rx.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    true
                 }),
             );
             let mut reg_abort_trace: Option<String> = None;
@@ -8910,7 +8927,7 @@ impl EngineCore {
                     let is_same = st.in_flight.as_ref().is_some_and(|inf| inf.seq == tx.seq);
                     if is_same {
                         let ftype = st.in_flight.as_ref().unwrap().frame.ftype;
-                        if tx_hold || stopping {
+                        if deferred_for_rx.load(Ordering::SeqCst) || tx_hold || stopping {
                             let inf = st.in_flight.as_mut().unwrap();
                             inf.attempts = inf.attempts.saturating_sub(1);
                         } else if ftype == FrameType::Connect {
@@ -18620,5 +18637,213 @@ mod tests {
         );
         assert!(!sent, "pre_tx_gate must abort stale CONNECT once CONN_ACK cleared in_flight");
         assert_eq!(rig.tx_burst_count(), tx_before, "rig must never key PTT for stale CONNECT");
+    }
+
+    #[test]
+    fn queued_conn_ack_during_turnaround_guard_prevents_second_connect_tx_issue_138() {
+        use crate::clock::SimClock;
+        use std::collections::VecDeque;
+
+        // Real single-worker reproduction (PR #138 Grok finding #2):
+        // Peer CONN_ACK arrives into the backend RX queue while the caller's single worker loop
+        // is inside wait_rx_turnaround_guard() right before CONNECT attempt #2.
+        // The pre-TX RX-queue gate must defer TX without regulatory abort so the next tick decodes
+        // CONN_ACK and transitions to CONNECTED with ZERO second CONNECT TX.
+        struct QueuedAckRig {
+            guard: Duration,
+            tx_count: AtomicU64,
+            rx_q: Mutex<VecDeque<RxBurstPacket>>,
+            deferred_ack: Mutex<Option<RxBurstPacket>>,
+        }
+
+        impl L2RigBackend for QueuedAckRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {
+                self.tx_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                self.rx_q.lock().unwrap().pop_front()
+            }
+            fn has_pending_rx(&self) -> bool {
+                !self.rx_q.lock().unwrap().is_empty()
+            }
+            fn rx_turnaround_guard(&self) -> Duration {
+                // On attempt #2, simulate CONN_ACK arriving into the backend RX queue during the
+                // turnaround guard wait (before pre_tx_gate runs!).
+                if self.tx_count.load(Ordering::SeqCst) >= 1 {
+                    if let Some(pkt) = self.deferred_ack.lock().unwrap().take() {
+                        self.rx_q.lock().unwrap().push_back(pkt);
+                    }
+                }
+                self.guard
+            }
+            fn is_channel_busy(&self) -> bool {
+                false
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_105_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let rig = Arc::new(QueuedAckRig {
+            guard: Duration::from_millis(680),
+            tx_count: AtomicU64::new(0),
+            rx_q: Mutex::new(VecDeque::new()),
+            deferred_ack: Mutex::new(None),
+        });
+        let mut cfg = EngineConfig::new("W1AAA");
+        cfg.ack_timeout_sec = 6.0;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(
+            cfg,
+            rig.clone(),
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        eng.connect("HB9AK", None, None).unwrap();
+        let (sess_id, conn_seq) = {
+            let st = eng.core.state.lock().unwrap();
+            (st.session_id, st.in_flight.as_ref().unwrap().seq)
+        };
+
+        // Tick 1: transmits CONNECT attempt #1.
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1, "attempt #1 must transmit");
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+
+        // Prepare a real peer-generated CONN_ACK burst to arrive during attempt #2's turnaround guard.
+        let mut ack = L2Frame::new(
+            FrameType::ConnAck,
+            CallsignAddress::parse("HB9AK").unwrap(),
+            CallsignAddress::parse("W1AAA").unwrap(),
+        );
+        ack.session_id = sess_id;
+        ack.seq = 1;
+        ack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((conn_seq as i64).into())),
+            cbor_kv("gear", CborValue::Text("G2".to_owned())),
+            cbor_kv("proto", CborValue::Text("ohf2800-l2-v3.2".to_owned())),
+            cbor_kv("snr", CborValue::Float(15.0)),
+            cbor_kv("evm", CborValue::Float(-18.0)),
+        ];
+        let ack_wire = pack_l2_frame(&ack).unwrap();
+        let phy = ohf_phy::HarqPhyModem::new(8);
+        let ack_iq = phy
+            .encode_harq_burst(&ack_wire, GearId::G1, "HB9AK", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .baseband_iq;
+        *rig.deferred_ack.lock().unwrap() = Some(RxBurstPacket::from_baseband(
+            ack_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+
+        // Simulate recent RX burst so wait_rx_turnaround_guard() is active, then advance past 2.0 s retry timeout.
+        clock.advance_secs_f64(CONNECT_RETRY_WIDE_SEC + 0.1);
+        eng.core.state.lock().unwrap().last_rx_burst_mono = Some(clock.now());
+
+        // Tick 2: retry timer fires -> enters wait_rx_turnaround_guard() -> CONN_ACK lands in rx_q ->
+        // pre_tx_gate sees has_pending_rx() -> defers TX without transmitting or aborting CONNECT!
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_count.load(Ordering::SeqCst),
+            1,
+            "pre-TX RX-queue gate must suppress duplicate CONNECT attempt #2"
+        );
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Connecting,
+            "RX deferral must NOT trigger CONNECT regulatory abort to IDLE"
+        );
+
+        // Tick 3: worker drains queued CONN_ACK -> CONNECTED cleanly with only 1 CONNECT TX total!
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        assert_eq!(
+            rig.tx_count.load(Ordering::SeqCst),
+            1,
+            "must reach CONNECTED with zero duplicate CONNECT transmission"
+        );
+    }
+
+    #[test]
+    fn scanner_arrival_offsets_against_complete_encoded_g1_and_n1_connect_bursts() {
+        let phy = ohf_phy::HarqPhyModem::new(8);
+        let (wide_eng, _) = make_engine("W1AAA", false);
+        wide_eng.add_capability("winlink");
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            st.ack_timeout_sec = 6.0;
+        }
+        wide_eng.connect("HB9AK", None, None).unwrap();
+        let (g1_wire, g1_gap) = {
+            let st = wide_eng.core.state.lock().unwrap();
+            let inf = st.in_flight.as_ref().unwrap();
+            (inf.wire_bytes.clone(), inf.retry_timeout_sec)
+        };
+        let g1_air = phy
+            .encode_harq_burst(&g1_wire, GearId::G1, "W1AAA", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .duration_sec;
+        let g1_cycle = g1_air + g1_gap;
+        let g1_legacy_cycle = g1_air + 6.0;
+        assert!(
+            g1_cycle <= 4.5,
+            "G1 full Winlink CONNECT ({g1_air:.2}s) + gap ({g1_gap:.2}s) = {g1_cycle:.2}s"
+        );
+        // Sweep 40 scanner arrival offsets over [0, cycle) with a 4.0 s dwell window:
+        // new 2.0 s gap catches >=90% of arrival offsets (vs ~50% with legacy 6.0 s gap).
+        let dwell_4s = 4.0_f64;
+        let count_hits = |cycle: f64| -> usize {
+            (0..40)
+                .filter(|&step| {
+                    let arrival = (step as f64 / 40.0) * cycle;
+                    let next_preamble = if arrival == 0.0 { 0.0 } else { cycle };
+                    next_preamble - arrival <= dwell_4s
+                })
+                .count()
+        };
+        let g1_hits = count_hits(g1_cycle);
+        let g1_legacy_hits = count_hits(g1_legacy_cycle);
+        assert!(
+            g1_hits >= 36 && g1_hits > g1_legacy_hits + 10,
+            "4.0 s dwell G1 hits={g1_hits}/40 (cycle={g1_cycle:.2}s) vs legacy={g1_legacy_hits}/40 (cycle={g1_legacy_cycle:.2}s)"
+        );
+
+        // Narrow N1 full CONNECT (~6.74-7.5 s + 3.0 s gap): verify real air time and honest hit fraction.
+        let (narrow_eng, _) = make_engine("W1AAA", false);
+        narrow_eng.add_capability("winlink");
+        narrow_eng.set_narrow_only(true);
+        {
+            let mut st = narrow_eng.core.state.lock().unwrap();
+            st.ack_timeout_sec = 6.0;
+        }
+        narrow_eng.connect("HB9AK", None, None).unwrap();
+        let (n1_wire, n1_gap) = {
+            let st = narrow_eng.core.state.lock().unwrap();
+            let inf = st.in_flight.as_ref().unwrap();
+            (inf.wire_bytes.clone(), inf.retry_timeout_sec)
+        };
+        let n1_air = phy
+            .encode_harq_burst(&n1_wire, GearId::N1, "W1AAA", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .duration_sec;
+        let n1_cycle = n1_air + n1_gap;
+        let n1_legacy_cycle = n1_air + 6.0;
+        assert!(n1_air > 5.0, "sanity: full N1 CONNECT air time is >5s, got {n1_air:.2}s");
+        assert!((n1_gap - CONNECT_RETRY_NARROW_OR_ROBUST_SEC).abs() < 1e-9);
+        let n1_hits = count_hits(n1_cycle);
+        let n1_legacy_hits = count_hits(n1_legacy_cycle);
+        // Improved hit fraction vs legacy 6.0 s gap, while honestly < 100% since n1_air > 4.0 s.
+        assert!(
+            (12..40).contains(&n1_hits) && n1_hits > n1_legacy_hits,
+            "N1 4s dwell hits={n1_hits}/40 (cycle={n1_cycle:.2}s) vs legacy={n1_legacy_hits}/40 (cycle={n1_legacy_cycle:.2}s)"
+        );
     }
 }
