@@ -3,9 +3,13 @@
 //! beacon/short-text TX controls, and scrollable OHFD heard/decodes table.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
-use ohf_app::{colormap_rgb, AppController, ColormapKind, OhfdRxRecord, OhfdTxPowerMode};
+use ohf_app::{
+    colormap_rgb, ohfd_tier_max_offset_hz, AppController, ColormapKind, OhfdOffsetPlan,
+    OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord, OhfdTierPlan, OhfdTxPowerMode,
+};
 use ohf_proto::{
     dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
     quantize_ohfd_power_dbm, u8_to_dbfs, OHFD_MAX_TX_BACKOFF_DB, OHFD_POWER_TABLE_DBM,
@@ -17,12 +21,33 @@ pub enum OhfdTxSchema {
     ShortText,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatPlanChoice {
+    Single,
+    CycleAll,
+    Cycle60_120,
+    Cycle30_60,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatOffsetChoice {
+    Random,
+    Spread,
+    Fixed,
+}
+
 pub struct DeepSnrTabState {
     pub tx_tier: String,
     pub tx_schema: OhfdTxSchema,
     pub tx_text: String,
     pub tx_offset_input: String,
     pub tx_offset_err: Option<String>,
+    pub rep_plan: RepeatPlanChoice,
+    pub rep_gap_sec: u32,
+    pub rep_jitter_sec: u32,
+    pub rep_offset: RepeatOffsetChoice,
+    pub rep_power_step: OhfdPowerStep,
+    pub rep_max_tx: Option<u32>,
     pub wf_tex: Option<TextureHandle>,
     last_uploaded_seq: u64,
     last_colormap: Option<ColormapKind>,
@@ -42,6 +67,12 @@ impl Default for DeepSnrTabState {
             tx_text: String::new(),
             tx_offset_input: String::new(),
             tx_offset_err: None,
+            rep_plan: RepeatPlanChoice::Single,
+            rep_gap_sec: 120,
+            rep_jitter_sec: 15,
+            rep_offset: RepeatOffsetChoice::Random,
+            rep_power_step: OhfdPowerStep::Constant,
+            rep_max_tx: Some(10),
             wf_tex: None,
             last_uploaded_seq: u64::MAX,
             last_colormap: None,
@@ -65,6 +96,8 @@ pub fn show_deep_snr_tab(
 ) {
     let mut deferred_cfg: Option<(Option<bool>, Option<f32>)> = None;
     let mut deferred_tx: Option<(String, bool, String, Option<f32>)> = None;
+    let mut deferred_repeat_start: Option<OhfdRepeatConfig> = None;
+    let mut stop_repeat_clicked = false;
     let mut abort_tx_clicked = false;
     let mut deferred_backoff: Option<(f32, bool)> = None;
     let mut deferred_pwr_setting: Option<(OhfdTxPowerMode, Option<i8>)> = None;
@@ -105,6 +138,7 @@ pub fn show_deep_snr_tab(
         cfg_fixed_pwr_dbm,
         auto_pwr_dbm,
         est_tx_watts,
+        repeat_snap,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -156,8 +190,18 @@ pub fn show_deep_snr_tab(
             quantize_ohfd_power_dbm(st.config.ohfd_tx_power_dbm.clamp(-30, 60)),
             st.config.auto_ohfd_tx_power_dbm(),
             st.config.estimated_ohfd_tx_watts(),
+            st.ohfd_repeat.clone(),
         )
     };
+    let repeat_active = repeat_snap.active;
+    let repeat_in_tx = repeat_active
+        && matches!(
+            repeat_snap.phase,
+            OhfdRepeatPhase::Launching { .. } | OhfdRepeatPhase::Transmitting { .. }
+        );
+    if repeat_active {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
 
     // 1. Top Status & Sub-band Controls Strip
     ui.horizontal_wrapped(|ui| {
@@ -496,40 +540,36 @@ pub fn show_deep_snr_tab(
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("TX:").strong());
-            egui::ComboBox::from_id_salt("ohfd_tx_tier")
-                .width(160.0)
-                .selected_text(match tab.tx_tier.as_str() {
-                    "OHFD60" => "OHFD60 (55s · 25Hz)",
-                    "OHFD120" => "OHFD120 (110s · 12.5Hz)",
-                    _ => "OHFD30 (27.5s · 50Hz)",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tab.tx_tier, "OHFD30".into(), "OHFD30 (27.5s · 50Hz)");
-                    ui.selectable_value(&mut tab.tx_tier, "OHFD60".into(), "OHFD60 (55s · 25Hz)");
-                    ui.selectable_value(&mut tab.tx_tier, "OHFD120".into(), "OHFD120 (110s · 12.5Hz)");
-                });
+            let max_off = ohfd_tier_max_offset_hz(&tab.tx_tier);
+            ui.add_enabled_ui(!repeat_active, |ui| {
+                egui::ComboBox::from_id_salt("ohfd_tx_tier")
+                    .width(160.0)
+                    .selected_text(match tab.tx_tier.as_str() {
+                        "OHFD60" => "OHFD60 (55s · 25Hz)",
+                        "OHFD120" => "OHFD120 (110s · 12.5Hz)",
+                        _ => "OHFD30 (27.5s · 50Hz)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut tab.tx_tier, "OHFD30".into(), "OHFD30 (27.5s · 50Hz)");
+                        ui.selectable_value(&mut tab.tx_tier, "OHFD60".into(), "OHFD60 (55s · 25Hz)");
+                        ui.selectable_value(&mut tab.tx_tier, "OHFD120".into(), "OHFD120 (110s · 12.5Hz)");
+                    });
 
-            ui.selectable_value(&mut tab.tx_schema, OhfdTxSchema::Beacon, "Beacon");
-            ui.selectable_value(&mut tab.tx_schema, OhfdTxSchema::ShortText, "Short Text");
+                ui.selectable_value(&mut tab.tx_schema, OhfdTxSchema::Beacon, "Beacon");
+                ui.selectable_value(&mut tab.tx_schema, OhfdTxSchema::ShortText, "Short Text");
 
-            let hint = match tab.tx_schema {
-                OhfdTxSchema::Beacon => "tag (opt, max 5 chars)",
-                OhfdTxSchema::ShortText => "short text (max 6 chars)",
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut tab.tx_text)
-                    .desired_width(160.0)
-                    .hint_text(hint),
-            );
+                let hint = match tab.tx_schema {
+                    OhfdTxSchema::Beacon => "tag (opt, max 5 chars)",
+                    OhfdTxSchema::ShortText => "short text (max 6 chars)",
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut tab.tx_text)
+                        .desired_width(160.0)
+                        .hint_text(hint),
+                );
 
-            ui.label("Offset Hz:");
-            let max_off = match tab.tx_tier.as_str() {
-                "OHFD60" => 65.0_f32,
-                "OHFD120" => 77.5_f32,
-                _ => 40.0_f32,
-            };
-            let off_resp = ui
-                .add(
+                ui.label("Offset Hz:");
+                ui.add(
                     egui::TextEdit::singleline(&mut tab.tx_offset_input)
                         .desired_width(58.0)
                         .hint_text("auto"),
@@ -538,7 +578,11 @@ pub fn show_deep_snr_tab(
                     "Optional tone-0 offset from center (-90..+{max_off:.1} Hz for {}). Leave blank for random ±80 Hz spread.",
                     tab.tx_tier
                 ));
-            if off_resp.changed() {
+            });
+
+            // Re-validate offset every frame so switching tx_tier updates bounds immediately.
+            let max_off = ohfd_tier_max_offset_hz(&tab.tx_tier);
+            {
                 let s = tab.tx_offset_input.trim();
                 if s.is_empty() {
                     tab.tx_offset_err = None;
@@ -557,7 +601,7 @@ pub fn show_deep_snr_tab(
                 ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 130, 120)));
             }
 
-            let can_tx = is_connected && !tx_active && tab.tx_offset_err.is_none();
+            let can_tx = is_connected && !tx_active && !repeat_active && tab.tx_offset_err.is_none();
             if ui
                 .add_enabled(can_tx, egui::Button::new("Transmit"))
                 .on_hover_text("Transmit a single asynchronous Deep-SNR frame on the configured sub-band")
@@ -575,14 +619,14 @@ pub fn show_deep_snr_tab(
                 deferred_tx = Some((tab.tx_tier.clone(), is_short_text, tab.tx_text.clone(), off));
             }
 
-            if tx_active {
+            if tx_active || repeat_in_tx {
                 let stop_btn = egui::Button::new(
                     RichText::new("Stop TX").strong().color(Color32::WHITE),
                 )
                 .fill(Color32::from_rgb(185, 45, 45));
                 if ui
                     .add(stop_btn)
-                    .on_hover_text("Immediately abort the active OHFD transmission and unkey PTT (without latching TX Hold)")
+                    .on_hover_text("Immediately abort the active OHFD transmission, stop any active repeat sequence, and unkey PTT (without latching TX Hold)")
                     .clicked()
                 {
                     abort_tx_clicked = true;
@@ -678,6 +722,222 @@ pub fn show_deep_snr_tab(
                     }
                 });
         });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Repeat:").strong()).on_hover_text(
+                "Attended repeating OHFD TX sequencer. Pause is measured end-of-TX to start-of-next-TX for PA cool-down, and stops automatically on disconnect, TX Hold, link activity, or Stop TX.",
+            );
+
+            ui.add_enabled_ui(!repeat_active, |ui| {
+                let plan_lbl = match tab.rep_plan {
+                    RepeatPlanChoice::Single => format!("Single ({})", tab.tx_tier),
+                    RepeatPlanChoice::CycleAll => "Cycle 30→60→120".to_owned(),
+                    RepeatPlanChoice::Cycle60_120 => "Cycle 60→120".to_owned(),
+                    RepeatPlanChoice::Cycle30_60 => "Cycle 30→60".to_owned(),
+                };
+                egui::ComboBox::from_id_salt("ohfd_rep_plan")
+                    .width(128.0)
+                    .selected_text(plan_lbl)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut tab.rep_plan,
+                            RepeatPlanChoice::Single,
+                            format!("Single ({})", tab.tx_tier),
+                        );
+                        ui.selectable_value(
+                            &mut tab.rep_plan,
+                            RepeatPlanChoice::CycleAll,
+                            "Cycle 30→60→120",
+                        );
+                        ui.selectable_value(
+                            &mut tab.rep_plan,
+                            RepeatPlanChoice::Cycle60_120,
+                            "Cycle 60→120",
+                        );
+                        ui.selectable_value(
+                            &mut tab.rep_plan,
+                            RepeatPlanChoice::Cycle30_60,
+                            "Cycle 30→60",
+                        );
+                    });
+
+                ui.label("Pause:");
+                let gap_lbl = |s: u32| -> String {
+                    if s < 60 {
+                        format!("{s}s")
+                    } else {
+                        format!("{}m", s / 60)
+                    }
+                };
+                egui::ComboBox::from_id_salt("ohfd_rep_gap")
+                    .width(56.0)
+                    .selected_text(gap_lbl(tab.rep_gap_sec))
+                    .show_ui(ui, |ui| {
+                        for s in [30u32, 60, 120, 180, 300, 600, 900] {
+                            ui.selectable_value(&mut tab.rep_gap_sec, s, gap_lbl(s));
+                        }
+                    });
+
+                ui.label("Jitter:");
+                let jit_lbl = |s: u32| -> String {
+                    if s == 0 {
+                        "0s".to_owned()
+                    } else {
+                        format!("+0..{s}s")
+                    }
+                };
+                egui::ComboBox::from_id_salt("ohfd_rep_jitter")
+                    .width(68.0)
+                    .selected_text(jit_lbl(tab.rep_jitter_sec))
+                    .show_ui(ui, |ui| {
+                        for s in [0u32, 15, 30, 60] {
+                            ui.selectable_value(&mut tab.rep_jitter_sec, s, jit_lbl(s));
+                        }
+                    });
+
+                ui.label("Freq:");
+                let off_lbl = match tab.rep_offset {
+                    RepeatOffsetChoice::Random => "Random",
+                    RepeatOffsetChoice::Spread => "Spread",
+                    RepeatOffsetChoice::Fixed => "Fixed",
+                };
+                egui::ComboBox::from_id_salt("ohfd_rep_offset")
+                    .width(74.0)
+                    .selected_text(off_lbl)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut tab.rep_offset, RepeatOffsetChoice::Random, "Random");
+                        ui.selectable_value(&mut tab.rep_offset, RepeatOffsetChoice::Spread, "Spread");
+                        ui.selectable_value(&mut tab.rep_offset, RepeatOffsetChoice::Fixed, "Fixed");
+                    });
+
+                ui.label("Step:");
+                egui::ComboBox::from_id_salt("ohfd_rep_pwr_step")
+                    .width(104.0)
+                    .selected_text(tab.rep_power_step.label())
+                    .show_ui(ui, |ui| {
+                        for stp in [
+                            OhfdPowerStep::Constant,
+                            OhfdPowerStep::StepDown3dB,
+                            OhfdPowerStep::StepDown6dB,
+                        ] {
+                            ui.selectable_value(&mut tab.rep_power_step, stp, stp.label());
+                        }
+                    });
+
+                let max_lbl = |m: Option<u32>| -> String {
+                    match m {
+                        Some(n) => format!("{n} TX"),
+                        None => "∞".to_owned(),
+                    }
+                };
+                egui::ComboBox::from_id_salt("ohfd_rep_max")
+                    .width(66.0)
+                    .selected_text(max_lbl(tab.rep_max_tx))
+                    .show_ui(ui, |ui| {
+                        for m in [Some(3), Some(5), Some(10), Some(20), Some(50), None] {
+                            ui.selectable_value(&mut tab.rep_max_tx, m, max_lbl(m));
+                        }
+                    });
+            });
+
+            let tier_plan = match tab.rep_plan {
+                RepeatPlanChoice::Single => OhfdTierPlan::Single(tab.tx_tier.clone()),
+                RepeatPlanChoice::CycleAll => OhfdTierPlan::CycleAll,
+                RepeatPlanChoice::Cycle60_120 => OhfdTierPlan::Cycle60_120,
+                RepeatPlanChoice::Cycle30_60 => OhfdTierPlan::Cycle30_60,
+            };
+            let duty_pct = tier_plan.estimated_duty_cycle_pct(tab.rep_gap_sec, tab.rep_jitter_sec);
+
+            if repeat_active {
+                let stop_rep_btn = egui::Button::new(
+                    RichText::new("Stop Repeat").strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(185, 110, 35));
+                if ui
+                    .add(stop_rep_btn)
+                    .on_hover_text("Stop further repeats (use Stop TX to immediately abort an on-air burst)")
+                    .clicked()
+                {
+                    stop_repeat_clicked = true;
+                }
+                let summary = repeat_snap.summary_line(Instant::now());
+                let status_col = if tx_active || repeat_in_tx {
+                    Color32::from_rgb(255, 130, 120)
+                } else {
+                    Color32::from_rgb(130, 225, 165)
+                };
+                ui.label(RichText::new(summary).monospace().strong().color(status_col));
+            } else {
+                let rep_max_off = tier_plan.max_offset_hz();
+                let fixed_offset_parsed = if tab.rep_offset == RepeatOffsetChoice::Fixed {
+                    let s = tab.tx_offset_input.trim();
+                    if s.is_empty() {
+                        Err("Enter Offset Hz for Fixed mode".to_owned())
+                    } else {
+                        match s.parse::<f32>() {
+                            Ok(v) if v.is_finite() && (-90.0..=rep_max_off).contains(&v) => Ok(Some(v)),
+                            _ => Err(format!("Fixed offset must be -90..+{rep_max_off:.1} Hz for {}", tier_plan.label())),
+                        }
+                    }
+                } else {
+                    Ok(None)
+                };
+                let can_start_rep = is_connected && !tx_active && fixed_offset_parsed.is_ok();
+                let start_hover = match &fixed_offset_parsed {
+                    Err(msg) => msg.clone(),
+                    Ok(_) => format!(
+                        "Start attended repeating OHFD transmissions (~{duty_pct:.0}% avg TX duty cycle). First frame transmits immediately; subsequent frames wait Pause + Jitter after each TX completes."
+                    ),
+                };
+                if ui
+                    .add_enabled(can_start_rep, egui::Button::new("Start Repeat"))
+                    .on_hover_text(start_hover)
+                    .clicked()
+                {
+                    let offset_plan = match tab.rep_offset {
+                        RepeatOffsetChoice::Random => OhfdOffsetPlan::Random,
+                        RepeatOffsetChoice::Spread => OhfdOffsetPlan::Spread,
+                        RepeatOffsetChoice::Fixed => OhfdOffsetPlan::Fixed(
+                            fixed_offset_parsed
+                                .as_ref()
+                                .ok()
+                                .copied()
+                                .flatten()
+                                .unwrap_or(0.0),
+                        ),
+                    };
+                    deferred_repeat_start = Some(OhfdRepeatConfig {
+                        tier_plan,
+                        is_short_text: tab.tx_schema == OhfdTxSchema::ShortText,
+                        text: tab.tx_text.clone(),
+                        gap_sec: tab.rep_gap_sec,
+                        jitter_max_sec: tab.rep_jitter_sec,
+                        offset_plan,
+                        power_step: tab.rep_power_step,
+                        max_tx: tab.rep_max_tx,
+                    });
+                }
+                if let Err(msg) = &fixed_offset_parsed {
+                    ui.label(
+                        RichText::new(msg)
+                            .small()
+                            .color(Color32::from_rgb(255, 130, 120)),
+                    );
+                } else {
+                    let duty_col = if duty_pct >= 50.0 {
+                        Color32::from_rgb(245, 175, 85)
+                    } else {
+                        Color32::from_rgb(145, 165, 185)
+                    };
+                    ui.label(
+                        RichText::new(format!("(~{duty_pct:.0}% duty)"))
+                            .small()
+                            .color(duty_col),
+                    );
+                }
+            }
+        });
     });
 
     ui.add_space(4.0);
@@ -761,6 +1021,12 @@ pub fn show_deep_snr_tab(
     }
     if let Some((tier, is_short_text, text, off)) = deferred_tx {
         ctrl.send_ohfd_beacon_or_text(&tier, is_short_text, &text, off);
+    }
+    if let Some(cfg) = deferred_repeat_start {
+        ctrl.start_ohfd_repeat(cfg);
+    }
+    if stop_repeat_clicked {
+        ctrl.stop_ohfd_repeat("Stopped by operator", false);
     }
     if abort_tx_clicked {
         ctrl.abort_ohfd_tx();

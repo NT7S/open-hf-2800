@@ -1423,10 +1423,11 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     };
 
     let wf_rows_h = (area.height / 3).clamp(5, 10);
+    let ctrl_box_h = if st.ohfd_repeat.active { 6 } else { 5 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(ctrl_box_h),
             Constraint::Length(wf_rows_h + 3),
             Constraint::Min(5),
         ])
@@ -1473,11 +1474,34 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         ))
     } else {
         Line::from(Span::styled(
-            "[b]x2 TX  [x] Stop TX  [-/+] Drive  [t] Tier  [e] RX  [v] Scroll  [d] Dump  [c] Clear  |  /ohfd backoff|pwr|abort",
+            "[b]x2 TX [r]x2 Rep [x] Stop TX [-/+] Drv [t] Tier [e] RX | /ohfd repeat",
             Style::default().fg(Color::DarkGray),
         ))
     };
-    let ctrl_box = Paragraph::new(vec![ctrl_line, drive_line, help_line]).block(
+    let mut box_lines = vec![ctrl_line, drive_line];
+    if st.ohfd_repeat.active {
+        let rep_in_tx = tx_active
+            || matches!(
+                st.ohfd_repeat.phase,
+                ohf_app::OhfdRepeatPhase::Launching { .. }
+                    | ohf_app::OhfdRepeatPhase::Transmitting { .. }
+            );
+        box_lines.push(Line::from(Span::styled(
+            format!(
+                "REPEAT: {}",
+                st.ohfd_repeat.summary_line(std::time::Instant::now())
+            ),
+            Style::default()
+                .fg(if rep_in_tx {
+                    Color::LightRed
+                } else {
+                    Color::LightGreen
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    box_lines.push(help_line);
+    let ctrl_box = Paragraph::new(box_lines).block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Deep-SNR Asynchronous Sub-Band (OHFD30/60/120) "),
@@ -1983,6 +2007,25 @@ mod tests {
         assert!(out_help.contains("Drive: -10 dB (~10 W)"), "missing Drive line:\n{out_help}");
         assert!(out_help.contains("Payload Pwr: 40 dBm (10 W)"), "missing Payload Pwr:\n{out_help}");
         assert!(out_help.contains("[x] Stop TX"), "help_line was clipped:\n{out_help}");
+
+        // Active REPEAT status must render unclipped on its own line even at 80x24.
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.ohfd_repeat.active = true;
+            st.ohfd_repeat.sent_count = 2;
+            st.ohfd_repeat.phase = ohf_app::OhfdRepeatPhase::Waiting {
+                wait_until: std::time::Instant::now() + std::time::Duration::from_secs(95),
+                total_wait_sec: 120,
+                next_tier: "OHFD120".into(),
+                deferred_busy: false,
+            };
+        }
+        let out_rep = render_to_string(&app, 80, 24);
+        assert!(
+            out_rep.contains("REPEAT: Sent 2/10") && out_rep.contains("Next: OHFD120"),
+            "REPEAT line was clipped at 80x24:\n{out_rep}"
+        );
+        app.ctrl.state.lock().unwrap().ohfd_repeat.active = false;
 
         // Error line must also render cleanly inside the 5-row header box.
         {

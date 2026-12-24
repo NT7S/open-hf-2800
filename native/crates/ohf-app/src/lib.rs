@@ -9,6 +9,7 @@ pub mod testkit;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod ohfd_seq;
 pub mod parity;
 pub mod profiles_sync;
 pub mod qsl;
@@ -51,6 +52,12 @@ pub use diagnostics::{
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
     reports_dir, write_diagnostics_bundle, DiagnosticReportInput, DiagnosticsSnapshot,
     ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
+};
+pub use ohfd_seq::{
+    compute_step_drive_and_power, next_jitter_sec, ohfd_tier_duration_sec,
+    ohfd_tier_max_offset_hz, seed_jitter_rng, OhfdOffsetPlan, OhfdPowerStep, OhfdRepeatConfig,
+    OhfdRepeatPhase, OhfdRepeatStatus, OhfdTierPlan, OHFD_REPEAT_BUSY_RETRY_SEC,
+    OHFD_REPEAT_MAX_GAP_SEC, OHFD_REPEAT_MAX_JITTER_SEC, OHFD_REPEAT_MIN_GAP_SEC,
 };
 pub use qsl::{
     build_qsl_context, ensure_qsl_templates_seeded, import_qsl_template, list_qsl_templates,
@@ -2661,6 +2668,339 @@ winlink_enabled = true
                 .is_some_and(|n| n.contains("Cannot start modem") && n.contains("KISS")),
             "expected port-conflict refusal notice, got {:?}",
             st.last_notice
+        );
+    }
+
+    #[test]
+    fn ohfd_repeat_enforces_safety_gates_and_stops_on_link_tx_hold_or_disconnect() {
+        let cfg = ClientConfig {
+            callsign: "N0CALL".into(),
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+
+        // 1. Refuses N0CALL
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig::default());
+        assert!(!ctrl.state.lock().unwrap().ohfd_repeat.active);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("callsign")));
+
+        // 2. Refuses offline modem even with valid callsign
+        ctrl.state.lock().unwrap().config.callsign = "NT7S".into();
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig::default());
+        assert!(!ctrl.state.lock().unwrap().ohfd_repeat.active);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("offline")));
+
+        // 3. Active repeat stops immediately when a link connects, TX Hold latches, or modem disconnects.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_repeat.active = true;
+            st.ohfd_repeat.sent_count = 2;
+            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                wait_until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                total_wait_sec: 60,
+                next_tier: "OHFD120".into(),
+                deferred_busy: false,
+            };
+            st.apply_event(ohf_proto::ServerEvent::State {
+                state: "CONNECTED".into(),
+                peer: Some("OK1HRA".into()),
+            });
+            assert!(!st.ohfd_repeat.active, "link activation must stop OHFD repeat");
+            assert!(st
+                .ohfd_repeat
+                .last_stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CONNECTED")));
+
+            // Re-arm and verify set_tx_hold(true) stops repeat
+            st.ohfd_repeat.active = true;
+            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                wait_until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                total_wait_sec: 60,
+                next_tier: "OHFD60".into(),
+                deferred_busy: false,
+            };
+        }
+        ctrl.set_tx_hold(true);
+        assert!(!ctrl.state.lock().unwrap().ohfd_repeat.active, "TX Hold must stop OHFD repeat");
+
+        // Re-arm and verify abort_ohfd_tx stops repeat
+        ctrl.state.lock().unwrap().ohfd_repeat.active = true;
+        ctrl.abort_ohfd_tx();
+        assert!(!ctrl.state.lock().unwrap().ohfd_repeat.active, "abort_ohfd_tx must stop OHFD repeat");
+
+        // Re-arm and verify on_modem_disconnected stops repeat
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_repeat.active = true;
+            st.on_modem_disconnected("modem stopped", true);
+            assert!(!st.ohfd_repeat.active, "disconnect must stop OHFD repeat");
+        }
+    }
+
+    #[test]
+    fn ohfd_repeat_cycles_tiers_offsets_and_power_steps_then_stops_at_max_tx() {
+        use crate::testkit::FakeDaemon;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cfg = ClientConfig {
+            callsign: "NT7S-7".into(),
+            grid: "CN85kc".into(),
+            pwr_dbm: 50, // 100 W rig
+            ohfd_tx_backoff_db: 6.0,
+            ohfd_tx_power_mode: OhfdTxPowerMode::Auto,
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_c = std::sync::Arc::clone(&calls);
+        let (conn, log) = FakeDaemon::spawn(move |cmd| {
+            if cmd["cmd"] == "OHFD_TX" {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First attempt sees a transient busy refusal -> sequencer must defer, not fail or advance step!
+                    return serde_json::json!({"ok": false, "error": "OHFD_TX refused: channel is busy"});
+                }
+            }
+            serde_json::json!({"ok": true})
+        });
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+
+        // Older daemon without backoff support must refuse start when power stepping or backoff > 0.
+        let mut ls = blank_link_status();
+        ls.ohfd_tx_backoff_supported = false;
+        ctrl.state.lock().unwrap().link_status = Some(ls.clone());
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig {
+            tier_plan: OhfdTierPlan::Cycle60_120,
+            offset_plan: OhfdOffsetPlan::Spread,
+            power_step: OhfdPowerStep::StepDown3dB,
+            gap_sec: 15,
+            jitter_max_sec: 0,
+            max_tx: Some(2),
+            ..Default::default()
+        });
+        assert!(
+            !ctrl.state.lock().unwrap().ohfd_repeat.active,
+            "must refuse start on daemon without backoff support"
+        );
+
+        // Enable backoff support and start the 2-TX sequence.
+        ls.ohfd_tx_backoff_supported = true;
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig {
+            tier_plan: OhfdTierPlan::Cycle60_120,
+            is_short_text: false,
+            text: "TEST".into(),
+            offset_plan: OhfdOffsetPlan::Spread,
+            power_step: OhfdPowerStep::StepDown3dB,
+            gap_sec: 15,
+            jitter_max_sec: 0,
+            max_tx: Some(2),
+        });
+        assert!(ctrl.state.lock().unwrap().ohfd_repeat.active);
+
+        // Wait for first attempt (which gets busy refusal -> Waiting with deferred_busy=true, sent_count=0).
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let st = ctrl.state.lock().unwrap();
+            if matches!(
+                st.ohfd_repeat.phase,
+                OhfdRepeatPhase::Waiting {
+                    deferred_busy: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            assert_eq!(st.ohfd_repeat.sent_count, 0, "busy deferral must not consume a TX slot");
+            // Fast-forward retry wait so the test completes rapidly.
+            if let OhfdRepeatPhase::Waiting {
+                ref mut wait_until, ..
+            } = st.ohfd_repeat.phase
+            {
+                *wait_until = std::time::Instant::now();
+            }
+        }
+
+        // Wait for accepted TX #1 (log len == 2: busy refusal + accepted OHFD60).
+        let start = std::time::Instant::now();
+        while log.lock().unwrap().len() < 2 && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(log.lock().unwrap().len() >= 2, "expected accepted TX #1");
+
+        // Simulate daemon reporting TX #1 active then complete (ohfd_tx_count -> 1).
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let ls = st.link_status.as_mut().unwrap();
+            ls.ohfd_tx_active = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let ls = st.link_status.as_mut().unwrap();
+            ls.ohfd_tx_active = false;
+            ls.ohfd_tx_count = 1;
+        }
+
+        // Wait for sequencer to enter cool-down Waiting for OHFD120, then fast-forward cool-down.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let mut st = ctrl.state.lock().unwrap();
+            if let OhfdRepeatPhase::Waiting {
+                ref mut wait_until,
+                ref next_tier,
+                deferred_busy: false,
+                ..
+            } = st.ohfd_repeat.phase
+            {
+                assert_eq!(next_tier, "OHFD120");
+                *wait_until = std::time::Instant::now();
+                break;
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Wait for TX #2 (OHFD120, log len == 3).
+        let start = std::time::Instant::now();
+        while log.lock().unwrap().len() < 3 && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(log.lock().unwrap().len(), 3, "expected TX #2");
+
+        // Simulate TX #2 completion -> sequencer must auto-stop at max_tx=2.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let ls = st.link_status.as_mut().unwrap();
+            ls.ohfd_tx_active = false;
+            ls.ohfd_tx_count = 2;
+        }
+        let start = std::time::Instant::now();
+        while ctrl.state.lock().unwrap().ohfd_repeat.active
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(!st.ohfd_repeat.active, "sequencer must stop after max_tx");
+            assert_eq!(st.ohfd_repeat.sent_count, 2);
+            assert!(st
+                .ohfd_repeat
+                .last_stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Completed (2 TX sent)")));
+        }
+
+        // Verify the two accepted commands cycled tier, spread offset, split SSID, and stepped power cleanly.
+        let cmds = log.lock().unwrap();
+        let tx1 = &cmds[1];
+        let tx2 = &cmds[2];
+        assert_eq!(tx1["tier"], "OHFD60");
+        assert_eq!(tx1["callsign"], "NT7S");
+        assert_eq!(tx1["ssid"], 7);
+        assert_eq!(tx1["tx_backoff_db"], 6.0);
+        assert_eq!(tx1["power_dbm"], 43); // 50 - 6 = 44 -> quantized 43 dBm
+        assert_eq!(tx1["offset_hz"], -74.5);
+
+        assert_eq!(tx2["tier"], "OHFD120");
+        assert_eq!(tx2["tx_backoff_db"], 9.0);
+        assert_eq!(tx2["power_dbm"], 40); // 50 - 9 = 41 -> quantized 40 dBm
+        assert_eq!(tx2["offset_hz"], -28.0);
+    }
+
+    #[test]
+    fn ohfd_repeat_fails_closed_without_status_blocks_single_shot_and_aborts_inflight_tx() {
+        use crate::testkit::FakeDaemon;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            ohfd_tx_backoff_db: 0.0,
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let tx_entered = std::sync::Arc::new(AtomicBool::new(false));
+        let tx_entered_c = std::sync::Arc::clone(&tx_entered);
+        let (conn, log) = FakeDaemon::spawn(move |cmd| {
+            if cmd["cmd"] == "OHFD_TX" {
+                tx_entered_c.store(true, Ordering::SeqCst);
+                // Hold the RPC open long enough for stop_ohfd_repeat to race with in-flight OHFD_TX.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            serde_json::json!({"ok": true})
+        });
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+
+        // 1. Must refuse start before first LINK_STATUS arrives (fail closed).
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig::default());
+        assert!(!ctrl.state.lock().unwrap().ohfd_repeat.active);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("daemon status")));
+
+        // 2. Single-shot send_ohfd_payload must refuse while repeat is active.
+        let mut ls = blank_link_status();
+        ls.ohfd_tx_backoff_supported = true;
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+        ctrl.state.lock().unwrap().ohfd_repeat.active = true;
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Stop the active OHFD repeat")));
+        ctrl.state.lock().unwrap().ohfd_repeat.active = false;
+
+        // 3. Stopping while OHFD_TX is in flight must immediately send OHFD_ABORT once OHFD_TX returns ok.
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig::default());
+        let start = std::time::Instant::now();
+        while !tx_entered.load(Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(tx_entered.load(Ordering::SeqCst), "expected OHFD_TX to enter daemon");
+        ctrl.stop_ohfd_repeat("Stopped mid-dispatch", false);
+
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").is_some(),
+            "cancelling while OHFD_TX is in flight must send OHFD_ABORT; got {:?}",
+            *log.lock().unwrap()
         );
     }
 }
