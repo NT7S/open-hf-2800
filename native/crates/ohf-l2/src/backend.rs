@@ -171,6 +171,12 @@ pub trait L2RigBackend: Send + Sync {
     /// Block up to `timeout` waiting for the next received RF burst packet.
     fn receive(&self, timeout: Duration) -> Option<RxBurstPacket>;
 
+    /// Non-destructive check for already-queued RX burst packets waiting to be decoded on the
+    /// engine worker loop (prevents keying a retry TX while an ACK is already queued in RX).
+    fn has_pending_rx(&self) -> bool {
+        false
+    }
+
     /// True if channel busy detector reports activity (energy or active RX burst).
     fn is_channel_busy(&self) -> bool {
         false
@@ -433,6 +439,10 @@ impl SimEndpoint {
         }
         let (mut q, _) = self.cv.wait_timeout(q, timeout).unwrap();
         q.pop_front()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.lock().unwrap().is_empty()
     }
 }
 
@@ -824,6 +834,10 @@ impl L2RigBackend for SimRigBackend {
 
     fn receive(&self, timeout: Duration) -> Option<RxBurstPacket> {
         self.endpoint.pop_timeout(timeout)
+    }
+
+    fn has_pending_rx(&self) -> bool {
+        self.endpoint.has_pending()
     }
 
     fn is_channel_busy(&self) -> bool {

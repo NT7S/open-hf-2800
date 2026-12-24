@@ -99,6 +99,15 @@ def build_calibration_waveform(
     return wav.astype(np.float32, copy=False), cal_gear
 
 
+#: Cap post-TX CONNECT retry listen gaps for Winlink / BPQ32 scanning gateways (3-4 s dwell, Issue #111).
+#: Measured full CONNECT bursts (~1.73-2.05 s G1, ~6.74-7.5 s N1) give ~3.73-4.05 s G1 (~4.2-4.6 s w/ radio tails)
+#: and ~9.74-10.5 s N1 preamble-to-preamble cycles; mid-burst / 3 s dwell / long-N1 arrivals catch a subsequent pass.
+CONNECT_RETRY_WIDE_SEC = 2.0
+CONNECT_RETRY_NARROW_OR_ROBUST_SEC = 3.0
+#: Maximum queued RX bursts drained per engine tick before committing timeouts/TX (matches Rust).
+MAX_RX_DRAIN_PER_TICK = 8
+
+
 class LinkBusyError(RuntimeError):
     """Raised by ``connect()`` while a session is CONNECTING/CONNECTED (Rust ``EngineError::Busy``)."""
 
@@ -472,6 +481,7 @@ class OpenHFLinkEngine:
         self._last_interrogation_mono: float = -1e9
         self._last_peer_rx_mono: float = 0.0
         self._busy_tx_wait_since: float = 0.0
+        self._rx_defer_wait_since: float = 0.0
         self._id_retry_after: float = 0.0
         self._busy_ctx: tuple[float | None, bool] | None = None
         self._init_initial_gear: str = initial_gear
@@ -544,6 +554,8 @@ class OpenHFLinkEngine:
         self._busy_hold_logged = 0.0
         self._busy_hold_items: list[str] = []
         self._last_rx_burst_mono = 0.0
+        self._rx_timeout_defers = 0
+        self._last_rx_was_hdr_only = False
         self._sack_yield_until = 0.0
         # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
         self.tx_hold = False
@@ -659,6 +671,20 @@ class OpenHFLinkEngine:
             return True
         return any(dst.callsign == a.callsign and dst.ssid == a.ssid for a in self.local_aliases)
 
+    def _is_local_l1_call(self, hdr_call: str) -> bool:
+        """True if an L1 header source callsign matches our own station or any registered MYCALL alias."""
+        if not hdr_call:
+            return False
+        up = hdr_call.upper()
+        if up == self.local_addr.format().upper():
+            return True
+        return any(up == a.format().upper() for a in self.local_aliases)
+
+    def last_rx_was_hdr_only(self) -> bool:
+        """True if the most recently decoded RX burst was a non-beacon, non-self HDR_ONLY burst."""
+        with self._lock:
+            return bool(self._last_rx_was_hdr_only)
+
     def _session_local_addr(self) -> CallsignAddress:
         """Local address active for the current session (preserves dialed MYCALL alias SSID)."""
         return self.active_called_addr or self.local_addr
@@ -731,6 +757,7 @@ class OpenHFLinkEngine:
         self._rx_delivered_seqs.clear()
         self._consecutive_link_timeouts = 0
         self._busy_tx_wait_since = 0.0
+        self._rx_defer_wait_since = 0.0
         self._session_had_tx = False
         self.session_id = 0
         self.peer_capabilities = []
@@ -753,6 +780,8 @@ class OpenHFLinkEngine:
         self._sack_upgrade_blocked_mono = None
         self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
+        self._last_rx_was_hdr_only = False
+        self._rx_timeout_defers = 0
         self._unacked_aborts.clear()
         self._peer_abort_seqs.clear()
         if old_peer is not None:
@@ -2855,6 +2884,14 @@ class OpenHFLinkEngine:
             total_raw = raw_payload_len
             raw_d = raw_data
             fin_f = was_fin
+        init_retry_timeout = self.ack_timeout_sec
+        if frame.ftype == FrameType.CONNECT and self.state == "CONNECTING":
+            cap = (
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+                if (is_narrow_gear(gear_id) or gear_id == "G0")
+                else CONNECT_RETRY_WIDE_SEC
+            )
+            init_retry_timeout = min(self.ack_timeout_sec, cap)
         self._in_flight = InFlightFrame(
             seq=frame.seq,
             frame=frame,
@@ -2868,7 +2905,7 @@ class OpenHFLinkEngine:
             was_fin=fin_f,
             subframes=subs,
             created_time=now,
-            retry_timeout_sec=self.ack_timeout_sec,
+            retry_timeout_sec=init_retry_timeout,
         )
 
     def _rec_gear_for_peer(self, rec: str, use_narrow: bool, allow_narrow_v2: bool | None = None) -> str:
@@ -2882,14 +2919,28 @@ class OpenHFLinkEngine:
                 return legacy_map[rec]
         return rec
 
-    def _compute_retry_timeout_locked(self, is_data_like: bool, is_probe: bool) -> float:
+    def _compute_retry_timeout_locked(
+        self,
+        is_data_like: bool,
+        is_probe: bool,
+        is_connect: bool = False,
+        tx_gear: str = "",
+    ) -> float:
         """Compute ACK-timeout wait before retrying a frame (matches Rust `compute_retry_timeout_locked`).
 
-        Uses caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST
-        frames so two stations that collide once in half-duplex never stay locked in repeated
+        Uses a shorter scanning-gateway cadence on outbound CONNECT frames (Issue #111), and
+        caller-vs-responder separation + small random jitter on connected DATA/DATA_BURST frames
+        so two stations that collide once in half-duplex never stay locked in repeated
         synchronized collisions.
         """
         base = self.ack_timeout_sec
+        if is_connect and self.state == "CONNECTING":
+            cap = (
+                CONNECT_RETRY_NARROW_OR_ROBUST_SEC
+                if (is_narrow_gear(tx_gear) or tx_gear == "G0")
+                else CONNECT_RETRY_WIDE_SEC
+            )
+            return min(base, cap)
         if (not is_data_like) or is_probe or self.state != "CONNECTED":
             return base
         if self.connect_originator == "local":
@@ -3595,10 +3646,18 @@ class OpenHFLinkEngine:
             self._check_busy_context()
             self._track_busy_hold(time.monotonic(), self.is_tx_held())
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
-            # 1. Process any incoming RF bursts first (half-duplex courtesy + fast SACK handling)
+            # 1. Process any incoming RF bursts first (drain a bounded batch of already-queued bursts
+            #    so a valid CONN_ACK/SACK sitting behind noise is decoded before any timeout commits).
             pkt = self.backend.receive(timeout_sec=0.05)
             if pkt is not None:
                 self._handle_rx_packet(pkt)
+                for _ in range(MAX_RX_DRAIN_PER_TICK - 1):
+                    if self._stopping or not self.backend.has_pending_rx():
+                        break
+                    next_pkt = self.backend.receive(timeout_sec=0.0)
+                    if next_pkt is None:
+                        break
+                    self._handle_rx_packet(next_pkt)
 
             # Re-service queue after receive/decode so items that expired or became stale during RX never key.
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
@@ -4077,7 +4136,14 @@ class OpenHFLinkEngine:
                             )
                             else self.max_harq_attempts
                         )
+                        prev_state_for_defer: tuple[int, int, str, bool, float, float] | None = None
                         if probe_failed or inf.attempts >= attempt_limit:
+                            # Before committing a timeout or replacing the in-flight seq, yield once
+                            # (bounded by MAX_RX_DRAIN_PER_TICK) if another RX burst arrived mid-tick.
+                            if self.backend.has_pending_rx() and self._rx_timeout_defers < MAX_RX_DRAIN_PER_TICK:
+                                self._rx_timeout_defers += 1
+                                return
+                            self._rx_timeout_defers = 0
                             self._consecutive_link_timeouts += 1
                             min_gear_id = self.acm.ladder[self.acm.min_idx].gear_id
                             # DATA only gives up after a cycle at the survival floor (#4); the final cycle
@@ -4132,22 +4198,64 @@ class OpenHFLinkEngine:
                                 inf.seq = inf.frame.seq
                                 inf.wire_bytes = pack_l2_frame(inf.frame)
                         elif inf.nack_ready:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                             # Explicit HARQ NACK already set exact requested inf.rv (0..3, honoring next_rv=0 per #1)!
                             inf.nack_ready = False
                         elif inf.attempts > 0 and is_data_like:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                             # Timeout without SACK (#1): if peer has not confirmed RV0 via NACK, send self-decodable
                             # RV3/RV0 instead of parity-only RV1 (fixes both lost RV0 and lost SACK in 1 retry!).
                             if not inf.peer_has_rv0:
                                 inf.rv = 3 if inf.rv == 0 else 0
                             else:
                                 inf.rv = 3 if inf.rv >= 2 else (inf.rv + 1)
+                        else:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
+                        if prev_state_for_defer is None:
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                         if inf.is_probe and inf.attempts == probe_limit - 1:
                             # Last probe goes out at the most robust gear, so a faded peer is not mistaken for a dead one
                             inf.gear_id = self.acm.ladder[self.acm.min_idx].gear_id
                             inf.rv = 0
                         inf.attempts += 1
                         inf.last_tx_time = now
-                        inf.retry_timeout_sec = self._compute_retry_timeout_locked(is_data_like, inf.is_probe)
+                        inf.retry_timeout_sec = self._compute_retry_timeout_locked(
+                            is_data_like,
+                            inf.is_probe,
+                            inf.frame.ftype == FrameType.CONNECT,
+                            inf.gear_id,
+                        )
                         is_id = inf.frame.ftype in (FrameType.CONNECT, FrameType.DISCONNECT, FrameType.ID_FRAME)
                         to_tx = (
                             inf.wire_bytes,
@@ -4160,13 +4268,56 @@ class OpenHFLinkEngine:
                         )
 
             if to_tx is not None:
-                sent = self._transmit_wire(*to_tx)
+                tx_seq = to_tx[2]
+                deferred_for_rx = False
+
+                def _inflight_gate() -> bool:
+                    nonlocal deferred_for_rx
+                    with self._lock:
+                        if self._in_flight is None or self._in_flight.seq != tx_seq:
+                            return False
+                    # RX and TX share one worker thread: if an ACK/SACK is already queued in the
+                    # backend (or a session burst started) during the turnaround guard, defer TX
+                    # so the next tick decodes it before retrying.
+                    if self.backend.has_pending_rx() or self._session_burst_active():
+                        deferred_for_rx = True
+                        return False
+                    return True
+
+                sent = self._transmit_wire(*to_tx, pre_tx_gate=_inflight_gate)
                 # Stamp post-TX time so ack_timeout measures pure peer turnaround (not our own TX duration!)
                 with self._lock:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         inf = self._in_flight
+                        p_att, p_rv, p_gear, p_nack, p_last_tx, p_retry_to = prev_state_for_defer
                         if self.tx_hold or self._stopping:
-                            inf.attempts = max(0, inf.attempts - 1)
+                            inf.attempts = p_att
+                            inf.rv = p_rv
+                            inf.gear_id = p_gear
+                            inf.nack_ready = p_nack
+                            inf.last_tx_time = p_last_tx
+                            inf.retry_timeout_sec = p_retry_to
+                        elif deferred_for_rx:
+                            now_d = time.monotonic()
+                            max_defer_sec = max(self.max_link_timeouts * self.ack_timeout_sec * 2.0, self.ack_timeout_sec * 3.0)
+                            if self._rx_defer_wait_since <= 0.0:
+                                self._rx_defer_wait_since = now_d
+                            elapsed_d = now_d - self._rx_defer_wait_since
+                            if elapsed_d >= max_defer_sec:
+                                peer_s = self.peer_addr.format() if self.peer_addr else "peer"
+                                self._trace(
+                                    f"[WATCHDOG] Peer {peer_s} unreachable while RX backlog persisted for {elapsed_d:.1f}s — auto-disconnecting to IDLE"
+                                )
+                                self._finish_disconnect_to_idle_locked()
+                                self.last_disconnect_reason = "timeout"
+                                self._emit_state()
+                            else:
+                                inf.attempts = p_att
+                                inf.rv = p_rv
+                                inf.gear_id = p_gear
+                                inf.nack_ready = p_nack
+                                inf.last_tx_time = p_last_tx
+                                inf.retry_timeout_sec = p_retry_to
                         elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE
                             self._finish_disconnect_to_idle_locked()
@@ -4174,7 +4325,12 @@ class OpenHFLinkEngine:
                         else:
                             # DATA blocked (e.g., temporary CAT dropout): KEEP queued and retry without losing bytes!
                             now_b = time.monotonic()
-                            inf.attempts = max(0, inf.attempts - 1)
+                            inf.attempts = p_att
+                            inf.rv = p_rv
+                            inf.gear_id = p_gear
+                            inf.nack_ready = p_nack
+                            inf.last_tx_time = p_last_tx
+                            inf.retry_timeout_sec = p_retry_to
                             if inf.blocked_since <= 0.0:
                                 inf.blocked_since = now_b
                             inf.blocked_until = now_b + 0.5
@@ -4191,6 +4347,7 @@ class OpenHFLinkEngine:
                         self._in_flight.blocked_until = 0.0
                         self._in_flight.blocked_since = 0.0
                         self._in_flight.last_tx_time = time.monotonic()
+                        self._rx_defer_wait_since = 0.0
 
     def _step_down_dup_conn_ack_gear(self, computed: str) -> str:
         """Step CONN_ACK down on duplicate CONNECTs over asymmetric paths (matches Rust)."""
@@ -5004,6 +5161,7 @@ class OpenHFLinkEngine:
     def _handle_rx_packet_inner(self, pkt: RxBurstPacket) -> None:
         with self._lock:
             self._last_rx_burst_mono = float(pkt.timestamp) if (pkt.timestamp and pkt.timestamp > 0.0) else time.monotonic()
+            self._last_rx_was_hdr_only = False
         if pkt.is_baseband:
             rx = self.phy.decode_harq_baseband(pkt.samples, mode=pkt.mode_hint, carrier_hz=pkt.carrier_hz)
             rx.carrier_hz = float(pkt.carrier_hz)
@@ -5055,7 +5213,10 @@ class OpenHFLinkEngine:
                         self.peer_narrow_v2 = True
                         self.acm.set_extended_narrow(True)
                     self.frames_rx += 1
+                    self._consecutive_link_timeouts = 0
                     self._last_peer_rx_mono = time.monotonic()
+                    self._busy_tx_wait_since = 0.0
+                    self._rx_defer_wait_since = 0.0
                     smeta: dict[str, Any] = {
                         "ack_seq": int(ss.ack_seq),
                         "ok": bool(ss.ok),
@@ -5250,6 +5411,7 @@ class OpenHFLinkEngine:
                             self._consecutive_link_timeouts = 0
                             self._last_peer_rx_mono = time.monotonic()
                             self._busy_tx_wait_since = 0.0
+                            self._rx_defer_wait_since = 0.0
                             reply_slot_p = self.session_carrier_hz
                             sess_id_p = self.session_id
                             for sub_i, sf in p_valid:
@@ -5326,6 +5488,13 @@ class OpenHFLinkEngine:
                             self.on_status_update(self.get_status())
                         return
 
+            with self._lock:
+                connect_capable = rx.rv == 0 and rx.header.gear_id in ("G0", "G1", "N0", "N1")
+                self._last_rx_was_hdr_only = bool(
+                    connect_capable
+                    and rx.header.callsign
+                    and not self._is_local_l1_call(rx.header.callsign)
+                )
             self._record_heard_and_spot(
                 src_call=rx.header.callsign,
                 rx=rx,
@@ -5554,6 +5723,7 @@ class OpenHFLinkEngine:
                 self._consecutive_link_timeouts = 0
                 self._last_peer_rx_mono = time.monotonic()
                 self._busy_tx_wait_since = 0.0
+                self._rx_defer_wait_since = 0.0
         if is_from_peer:
             # Skip busy hang timer when the signal just heard was our own session peer (#5)
             self.backend.notify_peer_frame_decoded()

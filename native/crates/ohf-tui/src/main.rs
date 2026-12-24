@@ -74,12 +74,20 @@ fn main() -> io::Result<()> {
     // only, and Setup save must not write them into the profile `ohf-gui` shares.
     let saved_conn = ConnSettings::from_config(&cfg);
     cli.apply_to_config(&mut cfg);
+    let should_auto_start =
+        cfg.daemon_mode == DaemonMode::Remote || cfg.auto_start_modem;
     let attach_banner = match cfg.daemon_mode {
         DaemonMode::Remote => format!(
             "Attaching to daemon at {}:{} (pass --local to supervise ohf-modemd).",
             cfg.remote_host, cfg.remote_api_port
         ),
-        DaemonMode::ManagedLocal => "Launching supervised local ohf-modemd...".into(),
+        DaemonMode::ManagedLocal if should_auto_start => {
+            "Launching supervised local ohf-modemd...".into()
+        }
+        DaemonMode::ManagedLocal => {
+            "Auto-start modem is disabled in config — open Setup (Tab 5) to start ohf-modemd."
+                .into()
+        }
     };
 
     // A panic on the UI (main) thread ends the TUI, so restore the operator's terminal before
@@ -123,7 +131,9 @@ fn main() -> io::Result<()> {
 
     // Connect / launch daemon before entering alternate screen? Enter TUI first so errors display cleanly.
     let mut guard = TerminalGuard::enter()?;
-    ctrl.start_or_connect();
+    if should_auto_start {
+        ctrl.start_or_connect();
+    }
     ctrl.check_for_updates(false);
 
     let mut last_draw = Instant::now() - min_frame_interval;

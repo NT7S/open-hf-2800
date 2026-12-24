@@ -614,6 +614,10 @@ impl RxBurstQueue {
         let (mut q, _) = self.cv.wait_timeout(q, timeout).unwrap();
         q.pop_front()
     }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.lock().unwrap().is_empty()
+    }
 }
 
 struct RxHealthState {
@@ -3207,6 +3211,10 @@ impl L2RigBackend for SoundcardRigBackend {
 
     fn receive(&self, timeout: Duration) -> Option<RxBurstPacket> {
         self.rx_q.pop_timeout(timeout)
+    }
+
+    fn has_pending_rx(&self) -> bool {
+        self.rx_q.has_pending()
     }
 
     fn is_channel_busy(&self) -> bool {

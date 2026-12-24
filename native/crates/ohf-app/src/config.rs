@@ -125,6 +125,9 @@ pub enum OhfdTxPowerMode {
 #[serde(default)]
 pub struct ClientConfig {
     pub first_run_complete: bool,
+    /// Auto-start / connect the modem on GUI launch once `first_run_complete` is true (default `true`).
+    #[serde(default = "default_true")]
+    pub auto_start_modem: bool,
     pub daemon_mode: DaemonMode,
     /// Optional explicit daemon binary path (auto-discovers `ohf-modemd` / `ohf-daemon` if empty).
     pub daemon_cmd: String,
@@ -344,6 +347,7 @@ impl Default for ClientConfig {
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
             first_run_complete: false,
+            auto_start_modem: true,
             daemon_mode: DaemonMode::ManagedLocal,
             daemon_cmd: String::new(),
             remote_host: "127.0.0.1".into(),
@@ -1100,6 +1104,26 @@ impl ClientConfig {
         } else {
             DEFAULT_PSKREPORTER_PORT
         }
+    }
+
+    /// Whether `ohf-gui` should automatically start/connect the modem on launch.
+    ///
+    /// True whenever `auto_start_modem` is enabled and either first-run setup completed OR a real
+    /// non-placeholder callsign was explicitly configured (e.g. a hand-authored portable `client.toml`).
+    pub fn should_auto_start_modem(&self) -> bool {
+        self.auto_start_modem && (self.first_run_complete || self.has_configured_callsign())
+    }
+
+    /// True when the station config is sufficiently configured to mark first-run setup complete
+    /// (remote attach mode, where the remote daemon owns the callsign, or a non-placeholder callsign).
+    pub fn is_ready_to_mark_setup_complete(&self) -> bool {
+        self.daemon_mode == DaemonMode::Remote || self.has_configured_callsign()
+    }
+
+    /// True when the configured callsign is non-empty and not the placeholder `N0CALL`.
+    pub fn has_configured_callsign(&self) -> bool {
+        let c = self.callsign.trim();
+        !c.is_empty() && !c.eq_ignore_ascii_case("N0CALL")
     }
 
     /// Effective OHFD Skimmer Directory base URL (defaults to `https://ohfd.org`).
@@ -2021,5 +2045,50 @@ mod tests {
         assert_eq!(normalize_profile_opt(Some("  Flex-1 ")).as_deref(), Some("Flex-1"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_start_modem_defaults_true_and_gates_with_first_run_complete() {
+        let mut cfg = ClientConfig::default();
+        assert!(cfg.auto_start_modem, "auto_start_modem must default to true");
+        assert!(!cfg.first_run_complete);
+        assert!(!cfg.should_auto_start_modem(), "first run must not auto-start before setup");
+        assert!(!cfg.has_configured_callsign(), "N0CALL placeholder is not a configured callsign");
+
+        cfg.callsign = "  ".into();
+        assert!(!cfg.has_configured_callsign());
+        assert!(!cfg.should_auto_start_modem());
+        assert!(!cfg.is_ready_to_mark_setup_complete());
+
+        // Remote mode is ready to complete setup even with default N0CALL (remote daemon owns callsign).
+        cfg.daemon_mode = DaemonMode::Remote;
+        assert!(cfg.is_ready_to_mark_setup_complete());
+        cfg.daemon_mode = DaemonMode::ManagedLocal;
+
+        // Hand-authored portable client.toml with a real callsign auto-starts even if first_run_complete was omitted.
+        cfg.callsign = "HB9AK".into();
+        assert!(cfg.has_configured_callsign());
+        assert!(cfg.is_ready_to_mark_setup_complete());
+        assert!(
+            cfg.should_auto_start_modem(),
+            "configured callsign with auto_start_modem=true must auto-start even without first_run_complete"
+        );
+
+        cfg.first_run_complete = true;
+        assert!(cfg.should_auto_start_modem());
+
+        cfg.auto_start_modem = false;
+        assert!(!cfg.should_auto_start_modem(), "explicit auto_start_modem=false must suppress launch");
+
+        // Legacy client.toml without `auto_start_modem` key must deserialize with `true`.
+        let legacy: ClientConfig = toml::from_str("first_run_complete = true\ncallsign = \"HB9AK\"\n").unwrap();
+        assert!(legacy.auto_start_modem);
+        assert!(legacy.should_auto_start_modem());
+
+        // Minimal hand-authored portable client.toml without `first_run_complete` also auto-starts.
+        let portable_min: ClientConfig = toml::from_str("callsign = \"HB9AK\"\nwinlink_ctrl_port = 8300\n").unwrap();
+        assert!(!portable_min.first_run_complete);
+        assert!(portable_min.auto_start_modem);
+        assert!(portable_min.should_auto_start_modem());
     }
 }

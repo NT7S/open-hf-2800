@@ -1416,6 +1416,10 @@ impl L2RigBackend for FfiRigBackend {
         q2.pop_front()
     }
 
+    fn has_pending_rx(&self) -> bool {
+        !self.rx_queue.lock().unwrap().is_empty()
+    }
+
     fn is_channel_busy(&self) -> bool {
         self.detector.lock().unwrap().is_channel_busy()
     }

@@ -174,6 +174,7 @@ impl OhfGuiApp {
         let is_capture = capture_dir.is_some();
         let (
             first_run,
+            should_auto_start,
             freq_mhz,
             acq_iv,
             acq_to,
@@ -193,6 +194,7 @@ impl OhfGuiApp {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
+                st.config.should_auto_start_modem(),
                 format!("{:.3}", st.config.manual_freq_hz / 1e6),
                 st.config.auto_cq_interval_sec,
                 st.config.auto_cq_timeout_min,
@@ -333,12 +335,55 @@ impl OhfGuiApp {
             if auto_check_updates {
                 app.ctrl.check_for_updates(false);
             }
-            if !first_run {
+            if should_auto_start {
                 let c = Arc::clone(&app.ctrl);
                 std::thread::spawn(move || c.start_or_connect());
             }
         }
         app
+    }
+
+    /// True when all Setup tab inputs pass validation (shared between Setup Save buttons and
+    /// top-HUD Start/Retry so invalid Setup drafts are never persisted to `client.toml`).
+    fn is_setup_valid(&self) -> bool {
+        let (ml_telem_url_ok, ohfd_dir_web_url_ok) = {
+            let st = self.ctrl.state.lock().unwrap();
+            let cfg = &st.config;
+            (
+                cfg.ml_telemetry_url.trim().is_empty()
+                    || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url),
+                !cfg.ohfd_directory_enabled
+                    || cfg.ohfd_directory_web_url.trim().is_empty()
+                    || ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url),
+            )
+        };
+        self.tx_expire_err.is_none()
+            && self.default_talkgroups_err.is_none()
+            && self.qsy_auto_bands_err.is_none()
+            && self.aprs_port_err.is_none()
+            && ml_telem_url_ok
+            && ohfd_dir_web_url_ok
+    }
+
+    /// Persist `first_run_complete = true` from a HUD Start/Retry click only when Setup inputs
+    /// pass validation and the station is ready (configured callsign or remote attach mode).
+    fn maybe_mark_first_run_complete_and_save(&self) -> bool {
+        if !self.is_setup_valid() {
+            return false;
+        }
+        let mark_done = {
+            let mut st = self.ctrl.state.lock().unwrap();
+            if !st.config.first_run_complete && st.config.is_ready_to_mark_setup_complete() {
+                st.config.first_run_complete = true;
+                true
+            } else {
+                false
+            }
+        };
+        if mark_done {
+            self.ctrl.save_config();
+        }
+        mark_done
     }
 
     fn show_top_hud(&mut self, ui: &mut egui::Ui) {
@@ -446,6 +491,7 @@ impl OhfGuiApp {
                             .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
                             .clicked()
                         {
+                            self.maybe_mark_first_run_complete_and_save();
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -463,6 +509,7 @@ impl OhfGuiApp {
                             .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
                             .clicked()
                         {
+                            self.maybe_mark_first_run_complete_and_save();
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -4584,11 +4631,6 @@ impl OhfGuiApp {
             });
 
             let busy_fields = (cfg.busy_sensitivity.clone(), cfg.busy_threshold_offset_db);
-            let ml_telem_url_ok = cfg.ml_telemetry_url.trim().is_empty()
-                || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url);
-            let ohfd_dir_web_url_ok = !cfg.ohfd_directory_enabled
-                || cfg.ohfd_directory_web_url.trim().is_empty()
-                || ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url);
             drop(st);
             if let Some((g, force)) = live_gain_update.take() {
                 self.push_live_tx_gain(g, is_connected, force);
@@ -4704,12 +4746,7 @@ impl OhfGuiApp {
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
                 let lifecycle_busy = self.ctrl.is_lifecycle_busy();
-                let setup_valid = self.tx_expire_err.is_none()
-                    && self.default_talkgroups_err.is_none()
-                    && self.qsy_auto_bands_err.is_none()
-                    && self.aprs_port_err.is_none()
-                    && ml_telem_url_ok
-                    && ohfd_dir_web_url_ok;
+                let setup_valid = self.is_setup_valid();
                 let start_label = if lifecycle_busy {
                     "Starting / Stopping Modem..."
                 } else {
@@ -4740,7 +4777,33 @@ impl OhfGuiApp {
                     .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
+                    {
+                        let mut st = self.ctrl.state.lock().unwrap();
+                        if !st.config.first_run_complete
+                            && st.config.is_ready_to_mark_setup_complete()
+                        {
+                            st.config.first_run_complete = true;
+                        }
+                    }
                     self.ctrl.save_config();
+                }
+                {
+                    let mut auto_start = self.ctrl.state.lock().unwrap().config.auto_start_modem;
+                    if ui
+                        .checkbox(&mut auto_start, "Auto-start modem on launch")
+                        .on_hover_text(
+                            "Automatically start and connect the modem whenever open-hf-2800 opens (once a callsign or remote daemon is configured).",
+                        )
+                        .changed()
+                    {
+                        {
+                            let mut st = self.ctrl.state.lock().unwrap();
+                            st.config.auto_start_modem = auto_start;
+                        }
+                        if setup_valid {
+                            self.ctrl.save_config();
+                        }
+                    }
                 }
                 match &conn_state {
                     ConnectionState::Connected { .. } => {
@@ -7102,6 +7165,62 @@ mod cat_ui_tests {
         assert_eq!(supported, UiFeature::ALL.len());
         assert_eq!(adapted, 0);
         assert_eq!(gui_only, 0);
+    }
+
+    #[test]
+    fn hud_start_and_retry_do_not_save_invalid_setup_or_mark_first_run_complete() {
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_gui_hud_valid_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("client.toml");
+
+        let cfg = ohf_app::ClientConfig {
+            callsign: "HB9AK".into(),
+            first_run_complete: false,
+            ml_telemetry_url: "http://example.com".into(), // invalid (non-HTTPS, non-loopback)
+            ..Default::default()
+        };
+
+        let ctrl = Arc::new(AppController::with_config_location(
+            cfg,
+            None,
+            Some(dir.clone()),
+            Arc::new(|| {}),
+        ));
+        let app = OhfGuiApp::new(Arc::clone(&ctrl), Some(dir.clone()));
+
+        assert!(
+            !app.is_setup_valid(),
+            "invalid non-HTTPS telemetry URL must fail shared Setup validation"
+        );
+        assert!(
+            !app.maybe_mark_first_run_complete_and_save(),
+            "HUD Start/Retry must NOT mark first_run_complete or save invalid Setup"
+        );
+        assert!(
+            !ctrl.state.lock().unwrap().config.first_run_complete,
+            "first_run_complete must remain false when Setup is invalid"
+        );
+        assert!(
+            !cfg_path.exists(),
+            "client.toml must not be written with an invalid telemetry URL"
+        );
+
+        // Once the invalid URL is cleared, HUD Start/Retry marks setup complete and saves cleanly.
+        ctrl.state.lock().unwrap().config.ml_telemetry_url.clear();
+        assert!(app.is_setup_valid());
+        assert!(app.maybe_mark_first_run_complete_and_save());
+        assert!(ctrl.state.lock().unwrap().config.first_run_complete);
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(saved.contains("first_run_complete = true"), "{saved}");
+        assert!(!saved.contains("http://example.com"), "{saved}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
