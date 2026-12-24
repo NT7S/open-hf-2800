@@ -1075,7 +1075,72 @@ addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
 daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm-mode`, and
 `--busy-ml-mode` flags so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
 
-## [PR #136](https://github.com/NT7S/open-hf-2800/pull/136) — review (2026-12-24)
+## [PR #136](https://github.com/NT7S/open-hf-2800/pull/136) — second review (2026-12-24)
+
+**Request changes at `5d7e634`.** Reviewed the follow-up to `c83da1b`. The original cases
+1, 2, 4, 5, 6 and 7 are fixed. The normal single-client resume and unequal-size examples in
+3 and 8 now pass, but the following cases still allow incorrect delivery or completion.
+Line numbers here refer to `5d7e634`.
+
+1. **P1 — A canceled file can still be sent, even to the next peer.**
+   `native/crates/ohf-app/src/state.rs:848–923,1651–1675,2053–2065`. The FIFO worker checks
+   `conn_epoch`, which changes on a modem socket disconnect, not a radio disconnect or stream
+   abort. Both events retire the cards but leave their jobs runnable. In an isolated Rust test
+   I held a file job, then applied either a TX abort or a disconnect and reconnect to a different
+   peer without changing the socket epoch. In both cases the card showed failure
+   but `execute_stream2_job_with` still called `StreamData`. Invalidate queued jobs and callbacks
+   with a Stream #2 generation on abort/session end. Check it before each RPC, including between
+   resume's open and data calls. Test that neither sequence submits old bytes or debits a new file.
+
+2. **P1 — `ohf-file send` returns success for incomplete or aborted transfers.**
+   `modem/open_hf_l2/cli.py:1214–1227,1465–1498`. `stream_tx_acked` is the highest ACKed end
+   offset, not a contiguous byte count (`link_engine.py:4761–4774`). For a simulated 306-byte G2
+   burst I acknowledged only the final 50-byte subframe (`ack_bitmap=0b10`). The engine reported
+   `(acked=306, unacked=256)`, yet the tracker returned `(306, True)`. Aborting before any ACK
+   also returned `(306, True)`: `(0, 0)` passes the rollover heuristic and the loop ignores
+   `STREAM_ABORT`. A resume can likewise reduce the counters. Require positive confirmation of
+   this transfer's completion, e.g. a daemon completion event keyed to the submission. Handle
+   abort and failed RPC responses explicitly. Test both cases alongside the skipped-epoch test.
+
+3. **P1 — Multiple clients can resubmit different files for the same resume.**
+   `state.rs:1991–2019`, `cli.py:1131–1143,1277–1289`. The daemon broadcasts a stream ID and
+   offset to every client (`api_server.py:413–416`, `ohf-modemd/src/api_srv.rs:1844–1852`).
+   Each client assumes its own first unfinished file is active. With two trackers sharing one
+   Python engine, A=`abcdef` followed by B=`next`, both answered a resume at 2. The next payload
+   was `cdefxt` instead of `cdef`, with B still queued in full. Bind resume to the active
+   submission and its owner, or keep the payload and perform the resume once in the daemon.
+   Test two clients and assert that only A's suffix is sent before B starts at offset zero.
+
+4. **P1 — A failed resume strands the rest of the FIFO.** `state.rs:919–931,2021–2030` and
+   `cli.py:1141–1150` fail or remove only A. Both engines have already cleared A's buffer and
+   set `tx_closed=false`, but promotion requires `tx_closed=true` (`engine.rs:1269–1278,11762–11779`;
+   `link_engine.py:1046–1054,5846–5860`). With `abcdef` and `next` queued, a resume at 8 left
+   four pending bytes and no schedulable frame. Python also silently removed A. On an invalid
+   offset or rejected resubmission, explicitly abort and fail the affected queue, or restore a
+   valid epoch before advancing. Test that every remaining file either transmits or reports failure.
+
+5. **P2 — Chat can process a stale status as proof of delivery.** `cli.py:1277–1289,1315–1317`.
+   The only event consumer blocks on both resume RPCs, then clears `resume_in_flight` before
+   reading statuses queued during those calls. I replayed a mid-resume snapshot with only B's
+   four bytes outstanding after `finish_resume(True)`. It printed `Sent a (100% ACKed)` and
+   discarded A; the subsequent eight-byte status could not undo it. Order status processing
+   against the RPC response, e.g. with a sequence watermark from the socket reader. Test this
+   event order, not just a direct tracker call while the guard is set.
+
+6. **P2 — Chat's new resume handler races the input thread on the same API client.**
+   `cli.py:1283–1286,1350–1358` and `api_server.py:838–841`. `send_cmd` writes to one socket
+   and takes the next response from a shared queue without correlation. A concurrent `/sendfile`
+   can interleave its open/data pair with the resume pair, and either caller can consume the
+   other's reply. Serialize commands through one dispatcher, keep each open/data pair together,
+   and check `ok` before recording success. Test a second send while the resume open is blocked.
+
+**Verification:** 173 `ohf-app` and 91 `ohf-l2` unit tests passed with
+`cargo +stable test --locked -p ohf-l2 -p ohf-app --lib`; 23 Python tests passed across `test_m2_review_hardening.py`
+and `test_qso_beacon_aprs.py`. Replaying PHY-encoded G2 DATA and DATA_BURST delivered each
+payload once and queued a replacement `CONN_ACK`. A matching Short-SACK NACK now scheduled
+N1 RV0 with a fresh sequence. Findings 1–5 used separate probes; finding 6 is from code inspection.
+
+## [PR #136](https://github.com/NT7S/open-hf-2800/pull/136) — first review (2026-12-24)
 
 **Request changes.** Reviewed `7842d53..c83da1b`. The line numbers below refer to the PR head.
 
