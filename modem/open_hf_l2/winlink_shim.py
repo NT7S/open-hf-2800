@@ -111,10 +111,11 @@ def parse_cqframe_payload(payload: bytes) -> tuple[str, int] | None:
     return parse_cqframe_args(parts, 500)
 
 #: Inbound scan-hold PENDING/CANCELPENDING timing constants (shared with Rust winlink.rs).
+#: RX_PENDING_MAX_HOLD_SEC (18 s) budgets a single capture (covers ~15.14 s G0 fallback CONNECT).
+#: One HDR_ONLY grace window (6 s) may reset the capture budget once when the retry preamble locks.
 RX_PENDING_ORPHAN_GRACE_SEC = 1.5
 RX_PENDING_HDR_ONLY_HOLD_SEC = 6.0
-RX_PENDING_MAX_HOLD_SEC = 15.0
-RX_PENDING_RETRY_MAX_HOLD_SEC = 25.0
+RX_PENDING_MAX_HOLD_SEC = 18.0
 WATCH_POLL_INTERVAL_SEC = 0.025
 
 
@@ -282,13 +283,23 @@ class WinlinkTncShim:
             self._rx_pending_retry_used = False
             return "CANCELPENDING"
         if burst_active and self._rx_pending_hdr_only_until is not None:
-            # A retry preamble locked during the HDR_ONLY grace window: allow this single retry
-            # burst to complete under the bounded RX_PENDING_RETRY_MAX_HOLD_SEC (25 s) cap.
+            # A retry preamble locked during the HDR_ONLY grace window: start one fresh
+            # RX_PENDING_MAX_HOLD_SEC (18 s) capture budget from retry lock so full N1 (~6.74 s)
+            # and G0 (~15.14 s) retries complete cleanly while a stuck retry still cancels.
             self._rx_pending_retry_used = True
+            self._rx_pending_since = now
             self._rx_pending_hdr_only_until = None
             self._rx_burst_cleared_at = None
-        max_hold = RX_PENDING_RETRY_MAX_HOLD_SEC if self._rx_pending_retry_used else RX_PENDING_MAX_HOLD_SEC
-        if self._rx_pending_since is not None and (now - self._rx_pending_since) >= max_hold:
+        if not burst_active and self._rx_pending_hdr_only_until is not None:
+            if now >= self._rx_pending_hdr_only_until:
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_burst_cleared_at = None
+                self._rx_pending_hdr_only_until = None
+                self._rx_pending_retry_used = False
+                return "CANCELPENDING"
+            return None
+        if self._rx_pending_since is not None and (now - self._rx_pending_since) >= RX_PENDING_MAX_HOLD_SEC:
             self._rx_pending = False
             self._rx_pending_since = None
             self._rx_burst_cleared_at = None
@@ -299,15 +310,6 @@ class WinlinkTncShim:
             return "CANCELPENDING"
         if burst_active:
             self._rx_burst_cleared_at = None
-            return None
-        if self._rx_pending_hdr_only_until is not None:
-            if now >= self._rx_pending_hdr_only_until:
-                self._rx_pending = False
-                self._rx_pending_since = None
-                self._rx_burst_cleared_at = None
-                self._rx_pending_hdr_only_until = None
-                self._rx_pending_retry_used = False
-                return "CANCELPENDING"
             return None
         if self._rx_burst_cleared_at is None:
             self._rx_burst_cleared_at = now
@@ -400,6 +402,7 @@ class WinlinkTncShim:
             if self._rx_pending and self._last_state == "IDLE" and not burst_now:
                 if hdr_only and self.listen_enabled and not self._rx_pending_retry_used:
                     self._rx_pending_hdr_only_until = time.monotonic() + RX_PENDING_HDR_ONLY_HOLD_SEC
+                    self._rx_pending_retry_used = True
                     self._rx_burst_cleared_at = None
                 else:
                     self._rx_pending = False

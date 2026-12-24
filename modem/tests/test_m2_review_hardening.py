@@ -1271,23 +1271,34 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
     assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_ORPHAN_GRACE_SEC + 0.5) is None
     assert shim._poll_rx_pending_locked(False, False, t_done + RX_PENDING_HDR_ONLY_HOLD_SEC) == "CANCELPENDING"
 
-    # Full-length N1 retry timeline (Grok PR #138 finding #1):
-    # PENDING @ 0.90s -> HDR_ONLY @ 6.90s -> retry lock @ 11.80s -> stays PENDING past 15.90s
-    # through 17.35s completion, while a stuck retry still cancels at 25s (RX_PENDING_RETRY_MAX_HOLD_SEC).
-    from open_hf_l2.winlink_shim import RX_PENDING_RETRY_MAX_HOLD_SEC
+    # Full-length N1 (~6.74 s) and G0 (~15.14 s) retry timelines (Grok PR #138 #1 + re-review #1):
     t_n1 = 200.0
     assert shim._poll_rx_pending_locked(True, False, t_n1 + 0.90) == "PENDING"
     shim._rx_pending_hdr_only_until = t_n1 + 6.90 + RX_PENDING_HDR_ONLY_HOLD_SEC
+    shim._rx_pending_retry_used = True
     shim._rx_burst_cleared_at = None
     assert shim._poll_rx_pending_locked(False, False, t_n1 + 10.50) is None
-    # Retry preamble locks at 11.80s -> activates single bounded retry extension (25s cap).
     assert shim._poll_rx_pending_locked(True, False, t_n1 + 11.80) is None
-    assert shim._rx_pending_retry_used is True
     assert shim._poll_rx_pending_locked(True, False, t_n1 + 15.90) is None, "must not CANCELPENDING mid-N1 retry"
     assert shim._poll_rx_pending_locked(True, False, t_n1 + 17.35) is None, "must stay PENDING through N1 decode"
-    # Stuck detector during retry still hits hard 25s cap from initial PENDING (0.90 + 25.0 = 25.90).
-    assert shim._poll_rx_pending_locked(True, False, t_n1 + 0.90 + RX_PENDING_RETRY_MAX_HOLD_SEC) == "CANCELPENDING"
-    assert shim._poll_rx_pending_locked(False, False, t_n1 + 26.50) is None  # clear suppression
+    # Stuck detector during N1 retry still cancels at retry_lock + RX_PENDING_MAX_HOLD_SEC (18 s).
+    assert shim._poll_rx_pending_locked(True, False, t_n1 + 11.80 + RX_PENDING_MAX_HOLD_SEC) == "CANCELPENDING"
+    assert shim._poll_rx_pending_locked(False, False, t_n1 + 11.80 + RX_PENDING_MAX_HOLD_SEC + 0.5) is None
+
+    # G0 (~15.14 s) fallback retry: PENDING @ 0.90s -> HDR_ONLY @ 15.30s -> stays PENDING past
+    # 15.90s and 20.00s -> retry lock @ 20.20s -> stays PENDING through 34.15s -> stuck cancels @ 38.20s.
+    t_g0 = 300.0
+    assert shim._poll_rx_pending_locked(True, False, t_g0 + 0.90) == "PENDING"
+    assert shim._poll_rx_pending_locked(True, False, t_g0 + 15.30) is None
+    shim._rx_pending_hdr_only_until = t_g0 + 15.30 + RX_PENDING_HDR_ONLY_HOLD_SEC
+    shim._rx_pending_retry_used = True
+    shim._rx_burst_cleared_at = None
+    assert shim._poll_rx_pending_locked(False, False, t_g0 + 15.90) is None, "G0 grace must not cancel at 15.90s"
+    assert shim._poll_rx_pending_locked(False, False, t_g0 + 20.00) is None
+    assert shim._poll_rx_pending_locked(True, False, t_g0 + 20.20) is None
+    assert shim._poll_rx_pending_locked(True, False, t_g0 + 34.15) is None, "G0 retry must stay PENDING through 34.15s"
+    assert shim._poll_rx_pending_locked(True, False, t_g0 + 20.20 + RX_PENDING_MAX_HOLD_SEC) == "CANCELPENDING"
+    assert shim._poll_rx_pending_locked(False, False, t_g0 + 39.00) is None
 
     # Next noise burst clears last_rx_was_hdr_only.
     gw._handle_rx_packet(RxBurstPacket(samples=np.zeros(4000, dtype=np.complex64), fs_hz=48000.0, timestamp=0.0, carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
@@ -1298,10 +1309,13 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         def __init__(self, hub_i, cs):
             super().__init__(hub_i, cs)
             self.tx_count = 0
+            self.tx_rvs: list[int] = []
             self.deferred_ack = None
 
         def transmit(self, baseband_iq, usb_audio):
             self.tx_count += 1
+            dec = HARQPhyModem().decode_harq_baseband(baseband_iq, mode="wide", carrier_hz=1500.0)
+            self.tx_rvs.append(int(dec.rv))
 
         def rx_turnaround_guard_sec(self) -> float:
             if self.tx_count >= 1 and self.deferred_ack is not None:
@@ -1319,12 +1333,10 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         cseq_q = caller_q._in_flight.seq
     caller_q.start()
     try:
-        # Wait for CONNECT attempt #1 to transmit.
         t_wait = time.monotonic() + 3.0
         while rig_q.tx_count < 1 and time.monotonic() < t_wait:
             time.sleep(0.01)
         assert rig_q.tx_count == 1
-        # Stage a real peer CONN_ACK to land in rig_q._rx_q during attempt #2's turnaround guard.
         ack_f = L2Frame(
             ftype=FrameType.CONN_ACK,
             src=CallsignAddress.parse("HB9AK"),
@@ -1337,7 +1349,6 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         rig_q.deferred_ack = RxBurstPacket(samples=ack_tx.baseband_iq, fs_hz=48000.0, timestamp=time.monotonic(), carrier_hz=1500.0, is_baseband=True, mode_hint="wide")
         with caller_q._lock:
             caller_q._last_rx_burst_mono = time.monotonic()
-        # Wait for caller to become CONNECTED and verify zero second CONNECT TX occurred!
         t_conn = time.monotonic() + 3.0
         while caller_q.state != "CONNECTED" and time.monotonic() < t_conn:
             time.sleep(0.01)
@@ -1346,7 +1357,87 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
     finally:
         caller_q.stop()
 
-    print("[PASS] Issue #111: scanning-gateway CONNECT retry cadence, N1 retry hold, and queued-ACK pre-TX gate")
+    # Grok re-review #2 (Python): deferred DATA HARQ RV1 repair sends RV1 immediately after noise without 6s stall.
+    rig_d = _QueuedAckRig(hub_q, "W1AAA-D")
+    eng_d = OpenHFLinkEngine("W1AAA", rig_d, ack_timeout_sec=6.0)
+    with eng_d._lock:
+        eng_d.state = "CONNECTED"
+        eng_d.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_d.session_id = 0x7777
+        eng_d.connect_originator = "local"
+    eng_d.send_stream_data(1, b"Python RV1 defer payload", fin=True, compressible=False)
+    eng_d._run_tick()
+    assert rig_d.tx_rvs == [0]
+    dseq = eng_d._in_flight.seq
+    nack_f = L2Frame(
+        ftype=FrameType.SACK,
+        src=CallsignAddress.parse("HB9AK"),
+        dst=CallsignAddress.parse("W1AAA"),
+        seq=1,
+        session_id=0x7777,
+        meta={"ack_seq": dseq, "ok": False, "next_rv": 1, "sub_count": 1, "snr": 10.0, "evm": -14.0},
+    )
+    eng_d._handle_sack_frame(nack_f)
+    rig_d.deferred_ack = RxBurstPacket(samples=np.zeros(2000, dtype=np.complex64), fs_hz=48000.0, timestamp=time.monotonic(), carrier_hz=1500.0, is_baseband=True, mode_hint="wide")
+    with eng_d._lock:
+        eng_d._last_rx_burst_mono = time.monotonic()
+    t_before = time.monotonic()
+    eng_d._run_tick()  # deferred by noise burst during turnaround guard
+    assert rig_d.tx_rvs == [0]
+    assert eng_d._in_flight.nack_ready is True and eng_d._in_flight.rv == 1
+    eng_d._run_tick()  # drains noise and IMMEDIATELY sends RV1 (well under 6s!)
+    assert rig_d.tx_rvs == [0, 1], f"expected immediate RV1 after noise drain, got {rig_d.tx_rvs}"
+    assert (time.monotonic() - t_before) < 2.0, "RV1 repair must not stall for 6s timeout"
+
+    # Grok re-review #3 (Python): [noise, CONN_ACK] queued on final timeout reaches CONNECTED.
+    rig_t = _QueuedAckRig(hub_q, "W1AAA-T")
+    eng_t = OpenHFLinkEngine("W1AAA", rig_t, ack_timeout_sec=0.05, max_harq_attempts=1, max_link_timeouts=1)
+    eng_t.connect("HB9AK")
+    sid_t = eng_t.session_id
+    cseq_t = eng_t._in_flight.seq
+    eng_t._run_tick()  # transmits final CONNECT attempt
+    assert rig_t.tx_count == 1
+    ack_t = L2Frame(
+        ftype=FrameType.CONN_ACK,
+        src=CallsignAddress.parse("HB9AK"),
+        dst=CallsignAddress.parse("W1AAA"),
+        seq=1,
+        session_id=sid_t,
+        meta={"ack_seq": cseq_t, "gear": "G2", "proto": "ohf2800-l2-v3.2", "snr": 15.0, "evm": -18.0},
+    )
+    ack_t_tx = phy.encode_harq_burst(pack_l2_frame(ack_t), gear_id="G1", callsign="HB9AK", seq_num=1, rv=0)
+    rig_t._rx_q.put(RxBurstPacket(samples=np.zeros(2000, dtype=np.complex64), fs_hz=48000.0, timestamp=time.monotonic(), carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
+    rig_t._rx_q.put(RxBurstPacket(samples=ack_t_tx.baseband_iq, fs_hz=48000.0, timestamp=time.monotonic(), carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
+    time.sleep(0.08)
+    eng_t._run_tick()
+    assert eng_t.state == "CONNECTED", f"queued CONN_ACK behind noise on final timeout must reach CONNECTED, got {eng_t.state}"
+
+    # Grok re-review #4: actual streaming detector lock rate across 4.0s windows of a full Winlink G1 CONNECT + 2s gap.
+    from open_hf_l2.rig_io import AUDIO_FS_HZ, MultiSlotBurstDetector
+    g1_eng = OpenHFLinkEngine("W1AAA", hub_q.register("W1AAA-S"), ack_timeout_sec=6.0)
+    g1_eng.capabilities.append("winlink")
+    g1_eng.connect("HB9AK")
+    g1_tx = phy.encode_harq_burst(g1_eng._in_flight.wire_bytes, gear_id="G1", callsign="W1AAA", seq_num=1, rv=0)
+    gap_n = int(round(CONNECT_RETRY_WIDE_SEC * AUDIO_FS_HZ))
+    cycle_audio = np.concatenate([g1_tx.usb_audio, np.zeros(gap_n, dtype=np.float32)])
+    loop_audio = np.concatenate([cycle_audio, cycle_audio, cycle_audio])
+    dwell_n = int(round(4.0 * AUDIO_FS_HZ))
+    blk_n = int(round(0.05 * AUDIO_FS_HZ))
+    locks = 0
+    for step in range(20):
+        off = int(round((step / 20.0) * len(cycle_audio)))
+        win = loop_audio[off : off + dwell_n]
+        det = MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=[], scan_interval_sec=0.25)
+        locked = False
+        for i in range(0, len(win), blk_n):
+            det.push(win[i : i + blk_n])
+            if det._active:
+                locked = True
+                break
+        if locked:
+            locks += 1
+    assert locks >= 16, f"expected >=16/20 streaming detector locks on 4.0s G1 dwell (2.0s gap), got {locks}/20"
+    print(f"[PASS] Issue #111: G0/N1 3-phase PENDING hold, RV1 defer, queued-ACK timeout, & G1 detector lock ({locks}/20)")
 
 
 if __name__ == "__main__":

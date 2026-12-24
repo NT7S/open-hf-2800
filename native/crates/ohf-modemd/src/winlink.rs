@@ -53,15 +53,13 @@ const RX_PENDING_ORPHAN_GRACE: Duration = Duration::from_millis(1500);
 /// Always bounded by `RX_PENDING_MAX_HOLD` so repeated distant `HDR_ONLY` bursts can never freeze a scanner.
 const RX_PENDING_HDR_ONLY_HOLD: Duration = Duration::from_secs(6);
 
-/// Hard upper bound for a single inbound `PENDING` scan hold so a stuck detector can never freeze
-/// an external scanner (e.g. BPQ `RIGCONTROL`) indefinitely.
-const RX_PENDING_MAX_HOLD: Duration = Duration::from_secs(15);
-
-/// Hard upper bound when ONE `HDR_ONLY` retry burst locks during `RX_PENDING_HDR_ONLY_HOLD`:
-/// allows two full narrow `N1` (~6.74 s) or wide `G0` captures plus a 3 s retry gap and radio
-/// overhead (~18–19 s total) to complete without premature `CANCELPENDING`, while retaining an
-/// absolute upper limit so a stuck detector during the retry can never freeze a scanner.
-const RX_PENDING_RETRY_MAX_HOLD: Duration = Duration::from_secs(25);
+/// Hard upper bound for a single inbound capture in `PENDING` so a stuck detector can never freeze
+/// an external scanner (e.g. BPQ `RIGCONTROL`) indefinitely. Sized to cover a full ~15.14 s `G0`
+/// fallback `CONNECT` burst plus preamble/decode tail with margin. When a first `HDR_ONLY` burst
+/// finishes, `on_rx_burst_done` grants one bounded `RX_PENDING_HDR_ONLY_HOLD` (6 s) grace window;
+/// if the retry preamble locks during that window, `rx_pending_since` resets for one final
+/// `RX_PENDING_MAX_HOLD` (18 s) capture budget from retry lock (no second extension is granted).
+const RX_PENDING_MAX_HOLD: Duration = Duration::from_secs(18);
 
 /// Watcher poll period for `BUSY ON/OFF` and inbound burst `PENDING` detection.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -470,6 +468,7 @@ impl WinlinkTncShim {
                             if hdr_only && st.listen_enabled && !st.rx_pending_retry_used {
                                 st.rx_pending_hdr_only_until =
                                     Some(Instant::now() + RX_PENDING_HDR_ONLY_HOLD);
+                                st.rx_pending_retry_used = true;
                                 st.rx_burst_cleared_at = None;
                                 false
                             } else {
@@ -703,20 +702,30 @@ impl WinlinkTncShim {
             return Some("CANCELPENDING");
         }
         if burst_active && st.rx_pending_hdr_only_until.is_some() {
-            // A retry preamble locked during the HDR_ONLY grace window: allow this single retry
-            // burst to complete under the bounded RX_PENDING_RETRY_MAX_HOLD (25 s) cap.
+            // A retry preamble locked during the HDR_ONLY grace window: start one fresh
+            // RX_PENDING_MAX_HOLD (18 s) capture budget from retry lock so full N1 (~6.74 s)
+            // and G0 (~15.14 s) retries complete cleanly while a stuck retry still cancels.
             st.rx_pending_retry_used = true;
+            st.rx_pending_since = Some(now);
             st.rx_pending_hdr_only_until = None;
             st.rx_burst_cleared_at = None;
         }
-        let max_hold = if st.rx_pending_retry_used {
-            RX_PENDING_RETRY_MAX_HOLD
-        } else {
-            RX_PENDING_MAX_HOLD
-        };
+        if !burst_active {
+            if let Some(until) = st.rx_pending_hdr_only_until {
+                if now >= until {
+                    st.rx_pending = false;
+                    st.rx_pending_since = None;
+                    st.rx_burst_cleared_at = None;
+                    st.rx_pending_hdr_only_until = None;
+                    st.rx_pending_retry_used = false;
+                    return Some("CANCELPENDING");
+                }
+                return None;
+            }
+        }
         if st
             .rx_pending_since
-            .is_some_and(|t| now.saturating_duration_since(t) >= max_hold)
+            .is_some_and(|t| now.saturating_duration_since(t) >= RX_PENDING_MAX_HOLD)
         {
             st.rx_pending = false;
             st.rx_pending_since = None;
@@ -730,17 +739,6 @@ impl WinlinkTncShim {
         }
         if burst_active {
             st.rx_burst_cleared_at = None;
-            return None;
-        }
-        if let Some(until) = st.rx_pending_hdr_only_until {
-            if now >= until {
-                st.rx_pending = false;
-                st.rx_pending_since = None;
-                st.rx_burst_cleared_at = None;
-                st.rx_pending_hdr_only_until = None;
-                st.rx_pending_retry_used = false;
-                return Some("CANCELPENDING");
-            }
             return None;
         }
         let cleared = *st.rx_burst_cleared_at.get_or_insert(now);
@@ -1380,36 +1378,34 @@ mod tests {
             "HDR_ONLY hold must emit CANCELPENDING once its 6s retry grace expires"
         );
 
-        // Repeated HDR_ONLY holds are still strictly capped by RX_PENDING_MAX_HOLD (15s)
-        // so distant weak bursts can never wedge an external scanner indefinitely.
+        // Single-phase HDR_ONLY grace hold expires at RX_PENDING_HDR_ONLY_HOLD (6 s) even if
+        // RX_PENDING_MAX_HOLD elapsed during the initial capture (G0 15.14 s case below).
         let t3 = t2_done + RX_PENDING_HDR_ONLY_HOLD + Duration::from_secs(1);
         assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t3), Some("PENDING"));
-        g.rx_pending_hdr_only_until = Some(t3 + RX_PENDING_MAX_HOLD + Duration::from_secs(2));
+        g.rx_pending_hdr_only_until = Some(t3 + RX_PENDING_HDR_ONLY_HOLD);
+        g.rx_pending_retry_used = true;
         assert_eq!(
-            WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t3 + RX_PENDING_MAX_HOLD),
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t3 + RX_PENDING_HDR_ONLY_HOLD),
             Some("CANCELPENDING"),
-            "RX_PENDING_MAX_HOLD must cap HDR_ONLY holds too"
+            "HDR_ONLY grace must cancel cleanly at RX_PENDING_HDR_ONLY_HOLD"
         );
 
-        // Full-length N1 (~6.74 s) / G0 retry timeline (PR #138 Grok #1):
-        // PENDING @ +0.90s -> HDR_ONLY @ +6.90s -> retry lock @ +11.80s -> must NOT emit
-        // CANCELPENDING at +15.90s or +17.35s while the single retry finishes, yet a stuck
-        // detector during the retry MUST still cancel at RX_PENDING_RETRY_MAX_HOLD (25 s).
-        let t_n1 = t3 + RX_PENDING_MAX_HOLD + Duration::from_secs(2);
-        let t_p = t_n1 + Duration::from_millis(900);
-        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_p), Some("PENDING"));
+        // Full-length N1 (~6.74 s) retry timeline (PR #138 Grok #1):
+        // PENDING @ +0.90s -> HDR_ONLY @ +6.90s -> retry lock @ +11.80s -> stays PENDING through
+        // +15.90s and +17.35s completion, while a stuck retry cancels at retry_lock + 18 s.
+        let t_n1 = t3 + RX_PENDING_HDR_ONLY_HOLD + Duration::from_secs(2);
+        let t_n1_p = t_n1 + Duration::from_millis(900);
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_n1_p), Some("PENDING"));
         g.rx_pending_hdr_only_until = Some(t_n1 + Duration::from_millis(6900) + RX_PENDING_HDR_ONLY_HOLD);
+        g.rx_pending_retry_used = true;
         g.rx_burst_cleared_at = None;
         assert_eq!(
             WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t_n1 + Duration::from_millis(10500)),
             None
         );
-        // Retry preamble locks at +11.80s -> arms single bounded retry extension (25s cap).
-        assert_eq!(
-            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_n1 + Duration::from_millis(11800)),
-            None
-        );
-        assert!(g.rx_pending_retry_used, "locking during HDR_ONLY grace must mark retry extension used");
+        let t_n1_retry = t_n1 + Duration::from_millis(11800);
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_n1_retry), None);
+        assert!(g.rx_pending_retry_used);
         assert_eq!(
             WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_n1 + Duration::from_millis(15900)),
             None,
@@ -1420,28 +1416,69 @@ mod tests {
             None,
             "must stay PENDING through full N1 retry completion (+17.35s)"
         );
-        // Stuck detector during retry hits hard RX_PENDING_RETRY_MAX_HOLD (25s) and suppresses re-trigger.
         assert_eq!(
-            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_p + RX_PENDING_RETRY_MAX_HOLD),
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_n1_retry + RX_PENDING_MAX_HOLD),
             Some("CANCELPENDING"),
-            "stuck detector during retry must still cancel at RX_PENDING_RETRY_MAX_HOLD (25s)"
+            "stuck detector during N1 retry must cancel at retry_lock + RX_PENDING_MAX_HOLD (18s)"
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t_n1_retry + RX_PENDING_MAX_HOLD + Duration::from_millis(100)),
+            None
+        );
+
+        // Full-length G0 (~15.14 s) fallback retry timeline (PR #138 Grok re-review #1):
+        // PENDING @ +0.90s -> HDR_ONLY @ +15.30s -> must NOT cancel at +15.90s during the 6 s
+        // grace -> retry lock @ +20.20s -> stays PENDING through +34.15s completion -> stuck
+        // detector during G0 retry still cancels at retry_lock + 18 s (+38.20s) and suppresses.
+        let t_g0 = t_n1_retry + RX_PENDING_MAX_HOLD + Duration::from_secs(2);
+        let t_g0_p = t_g0 + Duration::from_millis(900);
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_g0_p), Some("PENDING"));
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_g0 + Duration::from_millis(15300)),
+            None,
+            "full 15.14s G0 burst #1 must stay PENDING through HDR_ONLY decode at +15.30s"
+        );
+        g.rx_pending_hdr_only_until = Some(t_g0 + Duration::from_millis(15300) + RX_PENDING_HDR_ONLY_HOLD);
+        g.rx_pending_retry_used = true;
+        g.rx_burst_cleared_at = None;
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t_g0 + Duration::from_millis(15900)),
+            None,
+            "G0 HDR_ONLY grace must NOT cancel at +15.90s (before retry locks at +20.20s)"
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t_g0 + Duration::from_millis(20000)),
+            None,
+            "G0 HDR_ONLY grace must stay active through +20.00s"
+        );
+        let t_g0_retry = t_g0 + Duration::from_millis(20200);
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_g0_retry), None);
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_g0 + Duration::from_millis(34150)),
+            None,
+            "G0 retry must stay PENDING through full capture & connect (+34.15s)"
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t_g0_retry + RX_PENDING_MAX_HOLD),
+            Some("CANCELPENDING"),
+            "stuck detector during G0 retry must still cancel at retry_lock + 18 s (+38.20s)"
         );
         assert_eq!(
             WinlinkTncShim::poll_rx_pending_locked(
                 &mut g,
                 true,
                 false,
-                t_p + RX_PENDING_RETRY_MAX_HOLD + Duration::from_millis(100)
+                t_g0_retry + RX_PENDING_MAX_HOLD + Duration::from_millis(100)
             ),
             None,
-            "stuck retry must stay suppressed until burst clears"
+            "stuck G0 retry must stay suppressed until burst clears"
         );
         assert_eq!(
             WinlinkTncShim::poll_rx_pending_locked(
                 &mut g,
                 false,
                 false,
-                t_p + RX_PENDING_RETRY_MAX_HOLD + Duration::from_millis(200)
+                t_g0_retry + RX_PENDING_MAX_HOLD + Duration::from_millis(200)
             ),
             None
         );

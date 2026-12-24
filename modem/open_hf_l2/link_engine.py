@@ -104,6 +104,8 @@ def build_calibration_waveform(
 #: and ~9.74-10.5 s N1 preamble-to-preamble cycles; mid-burst / 3 s dwell / long-N1 arrivals catch a subsequent pass.
 CONNECT_RETRY_WIDE_SEC = 2.0
 CONNECT_RETRY_NARROW_OR_ROBUST_SEC = 3.0
+#: Maximum queued RX bursts drained per engine tick before committing timeouts/TX (matches Rust).
+MAX_RX_DRAIN_PER_TICK = 8
 
 
 class LinkBusyError(RuntimeError):
@@ -551,6 +553,7 @@ class OpenHFLinkEngine:
         self._busy_hold_logged = 0.0
         self._busy_hold_items: list[str] = []
         self._last_rx_burst_mono = 0.0
+        self._rx_timeout_defers = 0
         self._last_rx_was_hdr_only = False
         self._sack_yield_until = 0.0
         # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
@@ -776,6 +779,7 @@ class OpenHFLinkEngine:
         self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
         self._last_rx_was_hdr_only = False
+        self._rx_timeout_defers = 0
         self._unacked_aborts.clear()
         self._peer_abort_seqs.clear()
         if old_peer is not None:
@@ -3640,10 +3644,18 @@ class OpenHFLinkEngine:
             self._check_busy_context()
             self._track_busy_hold(time.monotonic(), self.is_tx_held())
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
-            # 1. Process any incoming RF bursts first (half-duplex courtesy + fast SACK handling)
+            # 1. Process any incoming RF bursts first (drain a bounded batch of already-queued bursts
+            #    so a valid CONN_ACK/SACK sitting behind noise is decoded before any timeout commits).
             pkt = self.backend.receive(timeout_sec=0.05)
             if pkt is not None:
                 self._handle_rx_packet(pkt)
+                for _ in range(MAX_RX_DRAIN_PER_TICK - 1):
+                    if self._stopping or not self.backend.has_pending_rx():
+                        break
+                    next_pkt = self.backend.receive(timeout_sec=0.0)
+                    if next_pkt is None:
+                        break
+                    self._handle_rx_packet(next_pkt)
 
             # Re-service queue after receive/decode so items that expired or became stale during RX never key.
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
@@ -4122,7 +4134,14 @@ class OpenHFLinkEngine:
                             )
                             else self.max_harq_attempts
                         )
+                        prev_state_for_defer: tuple[int, int, str, bool, float, float] | None = None
                         if probe_failed or inf.attempts >= attempt_limit:
+                            # Before committing a timeout or replacing the in-flight seq, yield once
+                            # (bounded by MAX_RX_DRAIN_PER_TICK) if another RX burst arrived mid-tick.
+                            if self.backend.has_pending_rx() and self._rx_timeout_defers < MAX_RX_DRAIN_PER_TICK:
+                                self._rx_timeout_defers += 1
+                                return
+                            self._rx_timeout_defers = 0
                             self._consecutive_link_timeouts += 1
                             min_gear_id = self.acm.ladder[self.acm.min_idx].gear_id
                             # DATA only gives up after a cycle at the survival floor (#4); the final cycle
@@ -4177,15 +4196,52 @@ class OpenHFLinkEngine:
                                 inf.seq = inf.frame.seq
                                 inf.wire_bytes = pack_l2_frame(inf.frame)
                         elif inf.nack_ready:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                             # Explicit HARQ NACK already set exact requested inf.rv (0..3, honoring next_rv=0 per #1)!
                             inf.nack_ready = False
                         elif inf.attempts > 0 and is_data_like:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                             # Timeout without SACK (#1): if peer has not confirmed RV0 via NACK, send self-decodable
                             # RV3/RV0 instead of parity-only RV1 (fixes both lost RV0 and lost SACK in 1 retry!).
                             if not inf.peer_has_rv0:
                                 inf.rv = 3 if inf.rv == 0 else 0
                             else:
                                 inf.rv = 3 if inf.rv >= 2 else (inf.rv + 1)
+                        else:
+                            self._rx_timeout_defers = 0
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
+                        if prev_state_for_defer is None:
+                            prev_state_for_defer = (
+                                inf.attempts,
+                                inf.rv,
+                                inf.gear_id,
+                                inf.nack_ready,
+                                inf.last_tx_time,
+                                inf.retry_timeout_sec,
+                            )
                         if inf.is_probe and inf.attempts == probe_limit - 1:
                             # Last probe goes out at the most robust gear, so a faded peer is not mistaken for a dead one
                             inf.gear_id = self.acm.ladder[self.acm.min_idx].gear_id
@@ -4231,8 +4287,14 @@ class OpenHFLinkEngine:
                 with self._lock:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         inf = self._in_flight
+                        p_att, p_rv, p_gear, p_nack, p_last_tx, p_retry_to = prev_state_for_defer
                         if deferred_for_rx or self.tx_hold or self._stopping:
-                            inf.attempts = max(0, inf.attempts - 1)
+                            inf.attempts = p_att
+                            inf.rv = p_rv
+                            inf.gear_id = p_gear
+                            inf.nack_ready = p_nack
+                            inf.last_tx_time = p_last_tx
+                            inf.retry_timeout_sec = p_retry_to
                         elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE
                             self._finish_disconnect_to_idle_locked()
@@ -4240,7 +4302,12 @@ class OpenHFLinkEngine:
                         else:
                             # DATA blocked (e.g., temporary CAT dropout): KEEP queued and retry without losing bytes!
                             now_b = time.monotonic()
-                            inf.attempts = max(0, inf.attempts - 1)
+                            inf.attempts = p_att
+                            inf.rv = p_rv
+                            inf.gear_id = p_gear
+                            inf.nack_ready = p_nack
+                            inf.last_tx_time = p_last_tx
+                            inf.retry_timeout_sec = p_retry_to
                             if inf.blocked_since <= 0.0:
                                 inf.blocked_since = now_b
                             inf.blocked_until = now_b + 0.5
