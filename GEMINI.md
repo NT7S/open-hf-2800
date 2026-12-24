@@ -1075,6 +1075,77 @@ addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
 daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm-mode`, and
 `--busy-ml-mode` flags so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
 
+## [PR #136](https://github.com/NT7S/open-hf-2800/pull/136) — review (2026-12-24)
+
+**Request changes.** Reviewed `7842d53..c83da1b`. The line numbers below refer to the PR head.
+
+1. **P1 — Python can ACK a wide frame without delivering it.** `modem/open_hf_l2/link_engine.py:4580–4585`
+   passes `reply_narrow` and `allow_fast_sack` to `_reply_and_rec_gear`, whose parameters are
+   `use_narrow` and `wide_reply` (4080–4086). I fed a connected narrow responder matching G2
+   `DATA` and `DATA_BURST` frames separately. Both left `SACK(ok=True)` queued but delivered
+   nothing: the re-ACK helper raised `TypeError` between `_send_sack` and delivery (5932, 6058).
+   On an incoming wide SACK it instead skips `_handle_sack_frame` (5833–5834). The loop catches
+   the exception and the cooldown is already set, so later traffic can mask the failure. Pass
+   `use_narrow=True, wide_reply="N1"` as in Rust. Test each first wide frame on a fresh responder,
+   asserting one replacement `CONN_ACK` **and** normal delivery or ACK processing.
+
+2. **P1 — Resuming file A silently discards queued file B.** `native/crates/ohf-l2/src/engine.rs:1188–1194`
+   and `modem/open_hf_l2/link_engine.py:1135–1141` clear `pending_transfers` on a positive-offset
+   `STREAM_OPEN`. This is exactly what `modem/open_hf_l2/cli.py:1304–1310` sends after a non-abort
+   `STREAM_RESUME_REQ`. With `abcdef` then `next` queued, a resume at 2 preserved `next` until
+   reopening; after resubmission Python sent only `cdef`. Preserve the FIFO across a resume.
+   Extend the Rust test at `engine.rs:17545–17554` past the reopen and verify B follows A's ACK
+   at offset zero on the flipped epoch in both engines.
+
+3. **P1 — The app treats bytes removed for resume as delivered.** `native/crates/ohf-app/src/state.rs:1227–1253`
+   marks A complete whenever only B's byte count remains. A non-abort resume clears A's buffer
+   and retries without ACKing them (`engine.rs:11701–11716`). With no frame in flight, the next
+   connected status therefore reports exactly B's size, or zero for A alone. `StreamResumeReq`
+   (1775–1782) only prints a notice; B also cannot promote while `tx_closed` is false. Track a
+   pending resume, resubmit the requested suffix or report an explicit failure, and test a status
+   arriving between the request and resubmission. Neither card should show success at that point.
+
+4. **P1 — Switching to 500 Hz leaves a wide retry scheduled.** `link_engine.py:4899–4904,4739–4743`
+   and `engine.rs:8779–8788,11964–11971` change the ACM ladder but retain the in-flight gear
+   on a full NACK. I injected a matching robust Short-SACK with `ok=false, next_rv=1` for G2
+   DATA. Python reported `narrow_only=True` and N1, then `_run_tick` passed G2 RV1 to `_transmit_wire`. Rust
+   likewise schedules `inf.gear_id` (8560). When switching width, process the ACK bitmap first,
+   then re-chunk any outstanding wide data at a narrow gear with a fresh sequence and RV0.
+   Assert the next on-air gear, not just the session flags, in the lost-`CONN_ACK` regression.
+
+5. **P2 — File cards and daemon submissions can be in different orders.** `state.rs:3308–3348`
+   appends cards in order but spawns independent RPC threads. `ohf-app/src/client.rs:197–202`
+   serializes each payload before taking the command lock, so B can reach the daemon before A.
+   For two equal-sized files, B's final ACK then marks A complete before A has sent a byte.
+   Serialize submissions in card order or correlate progress with
+   transfer IDs. Test by delaying A's submission until B is ready.
+
+6. **P2 — A modem disconnect bypasses file cleanup.** `state.rs:1432–1447` handles link state
+   events, but a dropped control socket calls `on_modem_disconnected` (2660–2664, 1110–1169)
+   without an `IDLE` event. An accepted, unfinished transfer survives and can be marked successful
+   by another session's empty Stream #2 status. Retire those cards on modem loss, reset the
+   submission count, and guard late RPC callbacks (3357–3366) with `conn_epoch`. Test a socket
+   drop followed by reconnecting to a different peer.
+
+7. **P2 — Queued `STREAM_OPEN` options are ignored.** `engine.rs:1195–1209` and
+   `link_engine.py:1142–1152` skip the new options while A is closed but draining. The Python
+   API client sends them only on `STREAM_OPEN` (`api_server.py:852–879`). I opened B with
+   `compressible=False, urgent=True` behind a compressible, non-urgent A; B's 120 repeated
+   bytes became a compressed 12-byte, non-urgent payload. Save the next open's defaults with
+   the pending transfer and test that neither transfer inherits the other's settings.
+
+8. **P2 — Python file senders still mix per-file and queue-wide counters.** With A (150 B)
+   followed by B (100 B), I observed `(acked, queued)` go from `(150, 100)` to `(100, 0)`.
+   `modem/open_hf_l2/cli.py:1206,1155–1167` replaces `active_send` with B and can announce B
+   as 100% ACKed at the first snapshot. Conversely, `_file_send` (1312–1335) waiting for A
+   never sees both an empty queue and `acked >= 150` if B was queued by another client.
+   Track completion per transfer or explicitly prevent overlapping sends for clients without
+   that information. Cover unequal file sizes and a status update that skips the epoch boundary.
+
+**Checks at `c83da1b`:** 19 tests passed across `test_m2_review_hardening.py` and
+`test_qso_beacon_aprs.py`; 24 passed with `cargo +stable test --locked -p ohf-l2 -p ohf-app --lib issue_`.
+The focused Python reproductions above exercised cases outside those assertions.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
