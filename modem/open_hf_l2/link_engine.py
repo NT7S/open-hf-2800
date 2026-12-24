@@ -481,6 +481,7 @@ class OpenHFLinkEngine:
         self._last_interrogation_mono: float = -1e9
         self._last_peer_rx_mono: float = 0.0
         self._busy_tx_wait_since: float = 0.0
+        self._rx_defer_wait_since: float = 0.0
         self._id_retry_after: float = 0.0
         self._busy_ctx: tuple[float | None, bool] | None = None
         self._init_initial_gear: str = initial_gear
@@ -756,6 +757,7 @@ class OpenHFLinkEngine:
         self._rx_delivered_seqs.clear()
         self._consecutive_link_timeouts = 0
         self._busy_tx_wait_since = 0.0
+        self._rx_defer_wait_since = 0.0
         self._session_had_tx = False
         self.session_id = 0
         self.peer_capabilities = []
@@ -4288,13 +4290,34 @@ class OpenHFLinkEngine:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         inf = self._in_flight
                         p_att, p_rv, p_gear, p_nack, p_last_tx, p_retry_to = prev_state_for_defer
-                        if deferred_for_rx or self.tx_hold or self._stopping:
+                        if self.tx_hold or self._stopping:
                             inf.attempts = p_att
                             inf.rv = p_rv
                             inf.gear_id = p_gear
                             inf.nack_ready = p_nack
                             inf.last_tx_time = p_last_tx
                             inf.retry_timeout_sec = p_retry_to
+                        elif deferred_for_rx:
+                            now_d = time.monotonic()
+                            max_defer_sec = max(self.max_link_timeouts * self.ack_timeout_sec * 2.0, self.ack_timeout_sec * 3.0)
+                            if self._rx_defer_wait_since <= 0.0:
+                                self._rx_defer_wait_since = now_d
+                            elapsed_d = now_d - self._rx_defer_wait_since
+                            if elapsed_d >= max_defer_sec:
+                                peer_s = self.peer_addr.format() if self.peer_addr else "peer"
+                                self._trace(
+                                    f"[WATCHDOG] Peer {peer_s} unreachable while RX backlog persisted for {elapsed_d:.1f}s — auto-disconnecting to IDLE"
+                                )
+                                self._finish_disconnect_to_idle_locked()
+                                self.last_disconnect_reason = "timeout"
+                                self._emit_state()
+                            else:
+                                inf.attempts = p_att
+                                inf.rv = p_rv
+                                inf.gear_id = p_gear
+                                inf.nack_ready = p_nack
+                                inf.last_tx_time = p_last_tx
+                                inf.retry_timeout_sec = p_retry_to
                         elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE
                             self._finish_disconnect_to_idle_locked()
@@ -4324,6 +4347,7 @@ class OpenHFLinkEngine:
                         self._in_flight.blocked_until = 0.0
                         self._in_flight.blocked_since = 0.0
                         self._in_flight.last_tx_time = time.monotonic()
+                        self._rx_defer_wait_since = 0.0
 
     def _step_down_dup_conn_ack_gear(self, computed: str) -> str:
         """Step CONN_ACK down on duplicate CONNECTs over asymmetric paths (matches Rust)."""
@@ -5384,6 +5408,7 @@ class OpenHFLinkEngine:
                             self._consecutive_link_timeouts = 0
                             self._last_peer_rx_mono = time.monotonic()
                             self._busy_tx_wait_since = 0.0
+                            self._rx_defer_wait_since = 0.0
                             reply_slot_p = self.session_carrier_hz
                             sess_id_p = self.session_id
                             for sub_i, sf in p_valid:
@@ -5695,6 +5720,7 @@ class OpenHFLinkEngine:
                 self._consecutive_link_timeouts = 0
                 self._last_peer_rx_mono = time.monotonic()
                 self._busy_tx_wait_since = 0.0
+                self._rx_defer_wait_since = 0.0
         if is_from_peer:
             # Skip busy hang timer when the signal just heard was our own session peer (#5)
             self.backend.notify_peer_frame_decoded()

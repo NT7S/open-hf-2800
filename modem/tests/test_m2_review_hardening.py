@@ -1437,7 +1437,61 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         if locked:
             locks += 1
     assert locks >= 16, f"expected >=16/20 streaming detector locks on 4.0s G1 dwell (2.0s gap), got {locks}/20"
-    print(f"[PASS] Issue #111: G0/N1 3-phase PENDING hold, RV1 defer, queued-ACK timeout, & G1 detector lock ({locks}/20)")
+
+    # Grok PR #138 re-review at 08c08bc (Python): sustained RX backlog with default retry budget
+    # must expire to IDLE without keying over pending RX, while clearing backlog resumes retry.
+    from open_hf_l2 import link_engine as le_mod
+    from open_hf_l2.link_engine import MAX_RX_DRAIN_PER_TICK
+
+    fake_now = [1000.0]
+    orig_mono = le_mod.time.monotonic
+    le_mod.time.monotonic = lambda: fake_now[0]
+    try:
+        rig_b = _QueuedAckRig(hub_q, "W1AAA-BL")
+        rig_b.rx_turnaround_guard_sec = lambda: 0.0  # type: ignore[method-assign]
+        eng_b = OpenHFLinkEngine("W1AAA", rig_b, ack_timeout_sec=6.0, max_link_timeouts=3, max_harq_attempts=5)
+        eng_b.connect("HB9AK")
+        eng_b._run_tick()
+        assert rig_b.tx_count == 1
+
+        noise_pkt = lambda: RxBurstPacket(samples=np.zeros(1000, dtype=np.complex64), fs_hz=48000.0, timestamp=fake_now[0], carrier_hz=1500.0, is_baseband=True, mode_hint="wide")
+        for _ in range(9):
+            rig_b._rx_q.put(noise_pkt())
+        for _ in range(24):
+            fake_now[0] += 5.0
+            eng_b._run_tick()
+            if eng_b.state == "IDLE":
+                break
+            for _ in range(MAX_RX_DRAIN_PER_TICK):
+                rig_b._rx_q.put(noise_pkt())
+        assert eng_b.state == "IDLE", f"sustained RX backlog must expire CONNECTING to IDLE, got {eng_b.state}"
+        assert rig_b.tx_count == 1, f"must not key over pending RX, got tx_count={rig_b.tx_count}"
+        assert eng_b.last_disconnect_reason == "timeout"
+
+        # Temporary backlog that clears resumes ordinary CONNECT retry cleanly.
+        while not rig_b._rx_q.empty():
+            rig_b._rx_q.get_nowait()
+        rig_b.tx_count = 0
+        eng_b.connect("HB9AK")
+        eng_b._run_tick()
+        assert rig_b.tx_count == 1
+        for _ in range(9):
+            rig_b._rx_q.put(noise_pkt())
+        for _ in range(2):
+            fake_now[0] += 5.0
+            eng_b._run_tick()
+            for _ in range(MAX_RX_DRAIN_PER_TICK):
+                rig_b._rx_q.put(noise_pkt())
+        assert eng_b.state == "CONNECTING" and rig_b.tx_count == 1
+        fake_now[0] += 5.0
+        eng_b._run_tick()
+        fake_now[0] += 5.0
+        eng_b._run_tick()
+        assert eng_b.state == "CONNECTING" and rig_b.tx_count == 2
+    finally:
+        le_mod.time.monotonic = orig_mono
+
+    print(f"[PASS] Issue #111: G0/N1 3-phase PENDING hold, RV1 defer, queued-ACK timeout, RX-backlog watchdog, & G1 detector lock ({locks}/20)")
 
 
 if __name__ == "__main__":

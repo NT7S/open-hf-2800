@@ -922,6 +922,9 @@ struct EngineState {
     last_interrogation_mono: Option<MonoTime>,
     last_peer_rx_mono: Option<MonoTime>,
     busy_tx_wait_since: Option<MonoTime>,
+    /// Start of uninterrupted pre-TX RX-backlog deferral with no TX or peer progress; prevents
+    /// sustained unrelated RX traffic from starving retries forever without keying over RX.
+    rx_defer_wait_since: Option<MonoTime>,
     id_retry_after: Option<MonoTime>,
     busy_ctx: Option<(Option<f64>, bool)>,
 
@@ -1418,6 +1421,7 @@ impl EngineState {
         self.rx_delivered_seqs.clear();
         self.consecutive_link_timeouts = 0;
         self.busy_tx_wait_since = None;
+        self.rx_defer_wait_since = None;
         self.session_had_tx = false;
         self.session_id = 0;
         self.peer_capabilities.clear();
@@ -3038,6 +3042,7 @@ impl OpenHFLinkEngine {
             last_interrogation_mono: None,
             last_peer_rx_mono: None,
             busy_tx_wait_since: None,
+            rx_defer_wait_since: None,
             id_retry_after: None,
             busy_ctx: None,
 
@@ -8993,7 +8998,7 @@ impl EngineCore {
                     let is_same = st.in_flight.as_ref().is_some_and(|inf| inf.seq == tx.seq);
                     if is_same {
                         let ftype = st.in_flight.as_ref().unwrap().frame.ftype;
-                        if deferred_for_rx.load(Ordering::SeqCst) || tx_hold || stopping {
+                        if tx_hold || stopping {
                             let inf = st.in_flight.as_mut().unwrap();
                             inf.attempts = tx.prev_attempts;
                             inf.rv = tx.prev_rv;
@@ -9001,6 +9006,34 @@ impl EngineCore {
                             inf.nack_ready = tx.prev_nack_ready;
                             inf.last_tx_time = tx.prev_last_tx_time;
                             inf.retry_timeout_sec = tx.prev_retry_timeout_sec;
+                        } else if deferred_for_rx.load(Ordering::SeqCst) {
+                            let now_d = self.clock.now();
+                            let max_defer_sec =
+                                (st.max_link_timeouts as f64 * st.ack_timeout_sec * 2.0)
+                                    .max(st.ack_timeout_sec * 3.0);
+                            let since = *st.rx_defer_wait_since.get_or_insert(now_d);
+                            let elapsed_d = now_d.saturating_duration_since(since).as_secs_f64();
+                            if elapsed_d >= max_defer_sec {
+                                let peer_s = st
+                                    .peer_addr
+                                    .as_ref()
+                                    .map(CallsignAddress::format_call)
+                                    .unwrap_or_else(|| "peer".to_owned());
+                                reg_abort_trace = Some(format!(
+                                    "[WATCHDOG] Peer {peer_s} unreachable while RX backlog persisted for {elapsed_d:.1}s — auto-disconnecting to IDLE"
+                                ));
+                                old_p = st.finish_disconnect_to_idle_locked();
+                                st.last_disconnect_reason = "timeout".to_owned();
+                                emit_s = true;
+                            } else {
+                                let inf = st.in_flight.as_mut().unwrap();
+                                inf.attempts = tx.prev_attempts;
+                                inf.rv = tx.prev_rv;
+                                inf.gear_id = tx.prev_gear_id;
+                                inf.nack_ready = tx.prev_nack_ready;
+                                inf.last_tx_time = tx.prev_last_tx_time;
+                                inf.retry_timeout_sec = tx.prev_retry_timeout_sec;
+                            }
                         } else if ftype == FrameType::Connect {
                             old_p = st.finish_disconnect_to_idle_locked();
                             emit_s = true;
@@ -9038,6 +9071,7 @@ impl EngineCore {
                         inf.blocked_until = None;
                         inf.blocked_since = None;
                         inf.last_tx_time = Some(self.clock.now());
+                        st.rx_defer_wait_since = None;
                     }
                 }
             }
@@ -9388,6 +9422,7 @@ impl EngineCore {
                                 st.consecutive_link_timeouts = 0;
                                 st.last_peer_rx_mono = Some(self.clock.now());
                                 st.busy_tx_wait_since = None;
+                                st.rx_defer_wait_since = None;
                                 reply_slot_p = st.session_carrier_hz;
                                 sess_id_p = st.session_id;
                                 for (sub_i, sf) in &p_valid {
@@ -9986,6 +10021,7 @@ impl EngineCore {
                 st.consecutive_link_timeouts = 0;
                 st.last_peer_rx_mono = Some(self.clock.now());
                 st.busy_tx_wait_since = None;
+                st.rx_defer_wait_since = None;
             }
             from_peer
         };
@@ -19188,5 +19224,167 @@ mod tests {
             LinkState::Idle,
             "continuous unrelated noise must not indefinitely stall the final timeout watchdog"
         );
+    }
+
+    #[test]
+    fn sustained_rx_backlog_expires_default_connect_without_keying_and_clearing_backlog_recovers() {
+        use crate::clock::SimClock;
+        use std::collections::VecDeque;
+
+        // Grok PR #138 re-review at 08c08bc:
+        // 1. Default retry budget (max_link_timeouts=3, max_harq_attempts=5, ack_timeout=6s):
+        //    send CONNECT once, queue 9 noise packets and replenish 8 per tick (1 always remains
+        //    after each MAX_RX_DRAIN_PER_TICK=8 drain), advancing 5s per tick with channel clear.
+        //    Must expire to IDLE without keying a second TX over pending RX!
+        struct BacklogRig {
+            tx_count: AtomicU64,
+            rx_q: Mutex<VecDeque<RxBurstPacket>>,
+        }
+        impl L2RigBackend for BacklogRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {
+                self.tx_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                self.rx_q.lock().unwrap().pop_front()
+            }
+            fn has_pending_rx(&self) -> bool {
+                !self.rx_q.lock().unwrap().is_empty()
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_105_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let make_noise = || {
+            RxBurstPacket::from_baseband(
+                vec![num_complex::Complex64::new(0.0, 0.0); 1000],
+                USB_CARRIER_HZ as f64,
+                ohf_phy::DecodeMode::Wide,
+            )
+        };
+
+        let clock = Arc::new(SimClock::new());
+        let rig = Arc::new(BacklogRig {
+            tx_count: AtomicU64::new(0),
+            rx_q: Mutex::new(VecDeque::new()),
+        });
+        let mut cfg = EngineConfig::new("W1AAA");
+        cfg.ack_timeout_sec = 6.0;
+        cfg.max_link_timeouts = 3;
+        cfg.max_harq_attempts = 5;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(
+            cfg,
+            rig.clone(),
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        eng.connect("HB9AK", None, None).unwrap();
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+
+        // Queue 9 noise packets initially, then replenish 8 per tick (1 always remains).
+        for _ in 0..9 {
+            rig.rx_q.lock().unwrap().push_back(make_noise());
+        }
+        for _ in 0..24 {
+            clock.advance_secs_f64(5.0);
+            eng.run_tick(Duration::ZERO);
+            if eng.link_state() == LinkState::Idle {
+                break;
+            }
+            for _ in 0..MAX_RX_DRAIN_PER_TICK {
+                rig.rx_q.lock().unwrap().push_back(make_noise());
+            }
+        }
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Idle,
+            "sustained RX backlog must expire CONNECTING to IDLE well before 120 s"
+        );
+        assert_eq!(
+            rig.tx_count.load(Ordering::SeqCst),
+            1,
+            "stalled session must end without keying over pending RX"
+        );
+        assert_eq!(eng.core.state.lock().unwrap().last_disconnect_reason, "timeout");
+
+        // 2. Temporary backlog that clears after 2 ticks (10 s < 36 s) sends CONNECT attempt #2 cleanly.
+        rig.rx_q.lock().unwrap().clear();
+        rig.tx_count.store(0, Ordering::SeqCst);
+        eng.connect("HB9AK", None, None).unwrap();
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+        for _ in 0..9 {
+            rig.rx_q.lock().unwrap().push_back(make_noise());
+        }
+        for _ in 0..2 {
+            clock.advance_secs_f64(5.0);
+            eng.run_tick(Duration::ZERO);
+            for _ in 0..MAX_RX_DRAIN_PER_TICK {
+                rig.rx_q.lock().unwrap().push_back(make_noise());
+            }
+        }
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+        // Stop replenishing: next two ticks drain remaining noise and transmit CONNECT attempt #2.
+        clock.advance_secs_f64(5.0);
+        eng.run_tick(Duration::ZERO);
+        clock.advance_secs_f64(5.0);
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+        assert_eq!(
+            rig.tx_count.load(Ordering::SeqCst),
+            2,
+            "clearing temporary RX backlog must resume ordinary CONNECT retry"
+        );
+
+        // 3. Temporary backlog that delivers a valid CONN_ACK reaches CONNECTED without extra TX.
+        let (sess_id, conn_seq) = {
+            let st = eng.core.state.lock().unwrap();
+            (st.session_id, st.in_flight.as_ref().unwrap().seq)
+        };
+        let mut ack = L2Frame::new(
+            FrameType::ConnAck,
+            CallsignAddress::parse("HB9AK").unwrap(),
+            CallsignAddress::parse("W1AAA").unwrap(),
+        );
+        ack.session_id = sess_id;
+        ack.seq = 1;
+        ack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((conn_seq as i64).into())),
+            cbor_kv("gear", CborValue::Text("G2".to_owned())),
+            cbor_kv("proto", CborValue::Text("ohf2800-l2-v3.2".to_owned())),
+            cbor_kv("snr", CborValue::Float(15.0)),
+            cbor_kv("evm", CborValue::Float(-18.0)),
+        ];
+        let phy = ohf_phy::HarqPhyModem::new(8);
+        let ack_iq = phy
+            .encode_harq_burst(&pack_l2_frame(&ack).unwrap(), GearId::G1, "HB9AK", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+            .unwrap()
+            .baseband_iq;
+        {
+            let mut q = rig.rx_q.lock().unwrap();
+            for _ in 0..9 {
+                q.push_back(make_noise());
+            }
+            q.push_back(RxBurstPacket::from_baseband(
+                ack_iq,
+                USB_CARRIER_HZ as f64,
+                ohf_phy::DecodeMode::Wide,
+            ));
+        }
+        clock.advance_secs_f64(5.0);
+        eng.run_tick(Duration::ZERO); // drains 8 noise, defers TX (2 left)
+        clock.advance_secs_f64(5.0);
+        eng.run_tick(Duration::ZERO); // drains 1 noise + CONN_ACK -> CONNECTED!
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 2, "must reach CONNECTED without a 3rd CONNECT TX");
     }
 }
