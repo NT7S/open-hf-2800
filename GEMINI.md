@@ -1077,7 +1077,45 @@ daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm
 
 ## [PR #138](https://github.com/NT7S/open-hf-2800/pull/138) review — scanning gateways and auto-start (2026-12-24)
 
-### Re-review at `8375a31` — request changes
+### Re-review at `08c08bc` — one remaining watchdog issue
+
+**P2 — Sustained RX backlog can still leave an ordinary CONNECT retry stuck.**
+In `native/crates/ohf-l2/src/engine.rs:8755–8764,8845,8976–9003` and
+`modem/open_hf_l2/link_engine.py:4137–4145,4227,4280–4297`, the bounded deferral
+counter applies only after the attempt limit is reached. Before that limit, the TX gate
+sees pending RX and restores the old attempt count and deadline on every tick. Queued
+packets alone do not set channel BUSY, so the separate busy watchdog also stays inactive.
+
+Reproduced in both engines with the default retry budget: send CONNECT once, queue nine
+noise packets, then replenish eight per tick so one remains after each drain. Advance a
+simulated clock by 5 s per tick with the channel clear. After 24 ticks (120 s) both were
+still `CONNECTING`, with one TX and zero timeout deferrals. Stop replenishing and the
+next tick sends attempt 2. With a one-attempt, one-cycle limit, the same backlog correctly
+times out on tick 9. The new Rust test adds just one packet per tick after the initial
+batch, so its queue empties on tick 2.
+
+Track elapsed time without TX or peer progress across ordinary RX deferrals too. On expiry,
+end the stalled session without keying over pending RX. Test sustained replenishment with
+the default budget, plus a temporary backlog that clears or delivers a valid ACK.
+
+**Verified from the previous review:**
+
+- Replayed corrupted then clean N1 and G0 audio with 0.73 s of radio overhead. Each produced
+  one `PENDING` and no `CANCELPENDING`, reaching `CONNECTED` at 17.35 s and 34.15 s respectively.
+- Three consecutive RX deferrals preserved the NACK, prior TX timestamp and attempt count;
+  the first clear tick sent RV1. A final-attempt `CONN_ACK` behind noise now connects, including
+  on the default fifteenth attempt. ACKs behind 8 and 31 packets survived multiple drains.
+- The Rust sweep now labels preamble starts as an upper bound. The Python test checks actual
+  detector lock in clean 4 s windows without radio overhead. The implementation PR description
+  still cites the old 15/25 s caps and ~97.5% hit rate; the code now uses an 18 s capture
+  budget, 6 s grace and one fresh 18 s retry budget. The arithmetic rate is not a radio measurement.
+
+**Checks at `08c08bc`:** 71 Python tests, 11 focused Rust library/GUI tests and all eight
+standalone release-mode Winlink tests passed. The same early-cancellation assertion from
+the original review still failed in the standalone debug build. Local stable Rust lacked
+Clippy; workspace CI was still running at review time.
+
+### Re-review at `8375a31` (historical)
 
 [PR #139](https://github.com/NT7S/open-hf-2800/pull/139) contains the notes; the code is in
 [PR #138](https://github.com/NT7S/open-hf-2800/pull/138). The original N1 replay now goes
