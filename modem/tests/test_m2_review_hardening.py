@@ -1210,7 +1210,7 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         eng.connect_originator = "local"
         assert abs(eng._compute_retry_timeout_locked(True, False, False, "G2") - 6.0) < 1e-9
 
-    # Calling connect() initializes in_flight.retry_timeout_sec to the wide scanning cap.
+    # Calling connect() initializes in_flight.retry_timeout_sec to the wide scanning cap (and narrow to 3.0s).
     with eng._lock:
         eng.state = "IDLE"
         eng.ack_timeout_sec = 6.0
@@ -1219,11 +1219,52 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         assert eng._in_flight is not None
         assert abs(eng._in_flight.retry_timeout_sec - CONNECT_RETRY_WIDE_SEC) < 1e-9
 
-    # Winlink shim HDR_ONLY hold: holds PENDING past 1.5s orphan grace until 4.0s, still capped at 15s.
+    narrow_eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA-N"), ack_timeout_sec=6.0, narrow_only=True)
+    narrow_eng.connect("HB9AK")
+    with narrow_eng._lock:
+        assert narrow_eng._in_flight is not None
+        assert abs(narrow_eng._in_flight.retry_timeout_sec - CONNECT_RETRY_NARROW_OR_ROBUST_SEC) < 1e-9
+
+    # Real _handle_rx_packet -> last_rx_was_hdr_only + WinlinkTncShim._on_rx_burst_done end-to-end.
+    import numpy as np
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
     gw = OpenHFLinkEngine("HB9AK", hub.register("HB9AK"), ack_timeout_sec=6.0)
+    gw.set_registered_callsigns(["HB9AK", "HB9AK-10"])
     shim = WinlinkTncShim(gw, host="127.0.0.1", ctrl_port=0, data_port=0)
+
+    frm = L2Frame(ftype=FrameType.CONNECT, src=CallsignAddress.parse("W1AAA"), dst=CallsignAddress.parse("HB9AK"), seq=1, session_id=0x5151)
+    wire = pack_l2_frame(frm)
+    phy = HARQPhyModem()
+
+    def _corrupt_tail(iq):
+        arr = iq.copy()
+        s0 = (len(arr) * 65) // 100
+        pat = np.where((np.arange(len(arr) - s0) % 2) == 0, 25.0 - 25.0j, -25.0 + 25.0j)
+        arr[s0:] = pat
+        return arr
+
+    # G2 (data gear), rv=1, and self/alias HDR_ONLY must NOT set last_rx_was_hdr_only.
+    for gear, call, seq, rv in [("G2", "W1AAA", 10, 0), ("G1", "W1AAA", 11, 1), ("G1", "HB9AK", 12, 0), ("G1", "HB9AK-10", 13, 0)]:
+        tx = phy.encode_harq_burst(wire, gear_id=gear, callsign=call, seq_num=seq, rv=rv)
+        gw._handle_rx_packet(RxBurstPacket(samples=_corrupt_tail(tx.baseband_iq), fs_hz=48000.0, timestamp=0.0, carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
+        assert gw.last_rx_was_hdr_only() is False, f"unexpected HDR_ONLY hold for {gear} {call} rv={rv}"
+
+    # Remote G1 rv=0 HDR_ONLY sets last_rx_was_hdr_only=True and _on_rx_burst_done arms the 6.0s hold (no CANCELPENDING).
+    sent_lines: list[str] = []
+    shim._send_ctrl_line = lambda line: sent_lines.append(line)  # type: ignore[method-assign]
     t0 = 100.0
     assert shim._poll_rx_pending_locked(True, False, t0) == "PENDING"
+    tx_g1 = phy.encode_harq_burst(wire, gear_id="G1", callsign="W1AAA", seq_num=14, rv=0)
+    gw._handle_rx_packet(RxBurstPacket(samples=_corrupt_tail(tx_g1.baseband_iq), fs_hz=48000.0, timestamp=0.0, carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
+    assert gw.last_rx_was_hdr_only() is True
+    assert "CANCELPENDING" not in sent_lines
+    assert shim._rx_pending_hdr_only_until is not None
+
+    # Hold survives past 1.5s orphan grace and expires at 6.0s; still capped by 15s RX_PENDING_MAX_HOLD_SEC.
     t_done = t0 + 0.8
     shim._rx_pending_hdr_only_until = t_done + RX_PENDING_HDR_ONLY_HOLD_SEC
     shim._rx_burst_cleared_at = None
@@ -1234,6 +1275,10 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
     assert shim._poll_rx_pending_locked(True, False, t1) == "PENDING"
     shim._rx_pending_hdr_only_until = t1 + RX_PENDING_MAX_HOLD_SEC + 2.0
     assert shim._poll_rx_pending_locked(False, False, t1 + RX_PENDING_MAX_HOLD_SEC) == "CANCELPENDING"
+
+    # Next noise burst clears last_rx_was_hdr_only.
+    gw._handle_rx_packet(RxBurstPacket(samples=np.zeros(4000, dtype=np.complex64), fs_hz=48000.0, timestamp=0.0, carrier_hz=1500.0, is_baseband=True, mode_hint="wide"))
+    assert gw.last_rx_was_hdr_only() is False
     print("[PASS] Issue #111: scanning-gateway CONNECT retry cadence and HDR_ONLY PENDING hold")
 
 

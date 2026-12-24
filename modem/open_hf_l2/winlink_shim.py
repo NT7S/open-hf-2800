@@ -112,7 +112,7 @@ def parse_cqframe_payload(payload: bytes) -> tuple[str, int] | None:
 
 #: Inbound scan-hold PENDING/CANCELPENDING timing constants (shared with Rust winlink.rs).
 RX_PENDING_ORPHAN_GRACE_SEC = 1.5
-RX_PENDING_HDR_ONLY_HOLD_SEC = 4.0
+RX_PENDING_HDR_ONLY_HOLD_SEC = 6.0
 RX_PENDING_MAX_HOLD_SEC = 15.0
 WATCH_POLL_INTERVAL_SEC = 0.025
 

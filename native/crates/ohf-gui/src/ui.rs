@@ -450,7 +450,9 @@ impl OhfGuiApp {
                         {
                             let mark_done = {
                                 let mut st = self.ctrl.state.lock().unwrap();
-                                if !st.config.first_run_complete {
+                                if !st.config.first_run_complete
+                                    && st.config.is_ready_to_mark_setup_complete()
+                                {
                                     st.config.first_run_complete = true;
                                     true
                                 } else {
@@ -479,7 +481,9 @@ impl OhfGuiApp {
                         {
                             let mark_done = {
                                 let mut st = self.ctrl.state.lock().unwrap();
-                                if !st.config.first_run_complete {
+                                if !st.config.first_run_complete
+                                    && st.config.is_ready_to_mark_setup_complete()
+                                {
                                     st.config.first_run_complete = true;
                                     true
                                 } else {
@@ -4768,7 +4772,9 @@ impl OhfGuiApp {
                 {
                     {
                         let mut st = self.ctrl.state.lock().unwrap();
-                        if !st.config.first_run_complete && st.config.has_configured_callsign() {
+                        if !st.config.first_run_complete
+                            && st.config.is_ready_to_mark_setup_complete()
+                        {
                             st.config.first_run_complete = true;
                         }
                     }
@@ -4779,7 +4785,7 @@ impl OhfGuiApp {
                     if ui
                         .checkbox(&mut auto_start, "Auto-start modem on launch")
                         .on_hover_text(
-                            "Automatically start and connect the modem whenever open-hf-2800 opens (once initial setup is saved).",
+                            "Automatically start and connect the modem whenever open-hf-2800 opens (once a callsign or remote daemon is configured).",
                         )
                         .changed()
                     {
@@ -4787,7 +4793,9 @@ impl OhfGuiApp {
                             let mut st = self.ctrl.state.lock().unwrap();
                             st.config.auto_start_modem = auto_start;
                         }
-                        self.ctrl.save_config();
+                        if setup_valid {
+                            self.ctrl.save_config();
+                        }
                     }
                 }
                 match &conn_state {

@@ -773,6 +773,7 @@ class OpenHFLinkEngine:
         self._sack_upgrade_blocked_mono = None
         self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
+        self._last_rx_was_hdr_only = False
         self._unacked_aborts.clear()
         self._peer_abort_seqs.clear()
         if old_peer is not None:
@@ -4207,7 +4208,13 @@ class OpenHFLinkEngine:
                         )
 
             if to_tx is not None:
-                sent = self._transmit_wire(*to_tx)
+                tx_seq = to_tx[2]
+
+                def _inflight_gate() -> bool:
+                    with self._lock:
+                        return self._in_flight is not None and self._in_flight.seq == tx_seq
+
+                sent = self._transmit_wire(*to_tx, pre_tx_gate=_inflight_gate)
                 # Stamp post-TX time so ack_timeout measures pure peer turnaround (not our own TX duration!)
                 with self._lock:
                     if not sent and self._in_flight is not None and self._in_flight.seq == to_tx[2]:
@@ -5375,8 +5382,11 @@ class OpenHFLinkEngine:
                         return
 
             with self._lock:
+                connect_capable = rx.rv == 0 and rx.header.gear_id in ("G0", "G1", "N0", "N1")
                 self._last_rx_was_hdr_only = bool(
-                    rx.header.callsign and not self._is_local_l1_call(rx.header.callsign)
+                    connect_capable
+                    and rx.header.callsign
+                    and not self._is_local_l1_call(rx.header.callsign)
                 )
             self._record_heard_and_spot(
                 src_call=rx.header.callsign,

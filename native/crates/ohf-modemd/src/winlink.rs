@@ -45,11 +45,12 @@ struct WinlinkState {
 /// to `on_rx_burst_done`. Must exceed worst-case burst decode latency.
 const RX_PENDING_ORPHAN_GRACE: Duration = Duration::from_millis(1500);
 
-/// Grace hold after an `HDR_ONLY` burst (valid Open-HF L1 header CRC, failed payload CRC) while
-/// `IDLE` + `LISTEN ON`, so a scanning gateway stays parked long enough to catch and HARQ-combine
-/// the caller's next `CONNECT` retry (`2.5–3.0 s` listen gap + preamble). Always bounded by
-/// `RX_PENDING_MAX_HOLD` so repeated distant `HDR_ONLY` bursts can never freeze a scanner.
-const RX_PENDING_HDR_ONLY_HOLD: Duration = Duration::from_secs(4);
+/// Grace hold after an `HDR_ONLY` burst (valid Open-HF L1 header CRC on a CONNECT-capable gear,
+/// failed payload CRC) while `IDLE` + `LISTEN ON`, so a scanning gateway stays parked long enough
+/// to catch and HARQ-combine the caller's next `CONNECT` retry across real-radio TX/PTT tails,
+/// `2.5–3.0 s` listen gaps, and narrow 256-symbol preamble acquisition (~4.5–4.9 s worst case).
+/// Always bounded by `RX_PENDING_MAX_HOLD` so repeated distant `HDR_ONLY` bursts can never freeze a scanner.
+const RX_PENDING_HDR_ONLY_HOLD: Duration = Duration::from_secs(6);
 
 /// Hard upper bound for an inbound `PENDING` scan hold so a stuck detector can never freeze
 /// an external scanner (e.g. BPQ `RIGCONTROL`) indefinitely.
@@ -1331,7 +1332,7 @@ mod tests {
         );
 
         // HDR_ONLY hold (Issue #111): keeps PENDING past the 1.5s orphan grace until
-        // RX_PENDING_HDR_ONLY_HOLD (4.0s), then cancels cleanly if no retry arrives.
+        // RX_PENDING_HDR_ONLY_HOLD (6.0s), then cancels cleanly if no retry arrives.
         let t2 = t_clear + RX_PENDING_ORPHAN_GRACE + Duration::from_secs(1);
         assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t2), Some("PENDING"));
         let t2_done = t2 + Duration::from_millis(800);
@@ -1345,7 +1346,7 @@ mod tests {
         assert_eq!(
             WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t2_done + RX_PENDING_HDR_ONLY_HOLD),
             Some("CANCELPENDING"),
-            "HDR_ONLY hold must emit CANCELPENDING once its 4s retry grace expires"
+            "HDR_ONLY hold must emit CANCELPENDING once its 6s retry grace expires"
         );
 
         // Repeated HDR_ONLY holds are still strictly capped by RX_PENDING_MAX_HOLD (15s)
@@ -1556,20 +1557,27 @@ mod tests {
             ohf_phy::DecodeMode::Wide,
         ));
 
-        // Scanner must stay held in PENDING (no immediate CANCELPENDING) while waiting for caller retry.
-        let ev_hold = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
-            l.iter().any(|x| x == "CANCELPENDING")
-        });
+        // Wait for the RX worker to finish decoding the HDR_ONLY burst first (no race under CI load).
+        let hdr_deadline = Instant::now() + Duration::from_secs(3);
+        while !eng_b.last_rx_was_hdr_only() && Instant::now() < hdr_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(eng_b.last_rx_was_hdr_only(), "expected gateway to record HDR_ONLY burst");
+
+        // Scanner must stay held in PENDING PAST RX_PENDING_ORPHAN_GRACE (1.5 s) while waiting for retry.
+        let ev_hold = read_ctrl_lines_until(
+            &mut ctrl,
+            &mut buf,
+            RX_PENDING_ORPHAN_GRACE + Duration::from_millis(300),
+            |l| l.iter().any(|x| x == "CANCELPENDING"),
+        );
         assert!(
             !ev_hold.iter().any(|x| x == "CANCELPENDING"),
-            "HDR_ONLY burst must hold PENDING instead of cancelling immediately: {ev_hold:?}"
+            "HDR_ONLY burst must hold PENDING past RX_PENDING_ORPHAN_GRACE (1.5s): {ev_hold:?}"
         );
-        assert!(eng_b.last_rx_was_hdr_only());
 
         // Caller's retry arrives and completes CONNECT -> CONNECTED with zero CANCELPENDING in between!
-        rig_b.set_burst_active(true);
         eng_a.connect("HB9AK", None, None).unwrap();
-        rig_b.set_burst_active(false);
         let ev_conn = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(5), |l| {
             l.iter().any(|x| x.starts_with("CONNECTED "))
         });

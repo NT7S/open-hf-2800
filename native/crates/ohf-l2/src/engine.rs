@@ -1428,6 +1428,7 @@ impl EngineState {
         self.last_conn_ack_reemit_at = None;
         self.last_sent_sack = None;
         self.outbound_report_at = None;
+        self.last_rx_was_hdr_only = false;
         self.sack_upgrade_blocked_at = None;
         self.last_data_ack_seq = None;
         self.sack_yield_until = None;
@@ -8880,7 +8881,8 @@ impl EngineCore {
         }
 
         if let Some(tx) = to_tx {
-            let sent = self.transmit_wire::<fn() -> bool>(
+            let tx_seq = tx.seq;
+            let sent = self.transmit_wire(
                 &tx.wire_bytes,
                 tx.gear_id,
                 tx.seq,
@@ -8890,7 +8892,10 @@ impl EngineCore {
                 tx.carrier_hz,
                 None,
                 false,
-                None,
+                Some(|| {
+                    let st = self.state.lock().unwrap();
+                    st.in_flight.as_ref().is_some_and(|i| i.seq == tx_seq)
+                }),
             );
             let mut reg_abort_trace: Option<String> = None;
             let mut emit_s = false;
@@ -9397,8 +9402,14 @@ impl EngineCore {
             {
                 let now_nav = self.clock.now();
                 let mut st = self.state.lock().unwrap();
-                st.last_rx_was_hdr_only =
-                    !hdr.callsign.is_empty() && !st.is_local_l1_call(&hdr.callsign);
+                let connect_capable = rx.rv == 0
+                    && matches!(
+                        hdr.gear_id,
+                        GearId::G0 | GearId::G1 | GearId::N0 | GearId::N1
+                    );
+                st.last_rx_was_hdr_only = connect_capable
+                    && !hdr.callsign.is_empty()
+                    && !st.is_local_l1_call(&hdr.callsign);
                 let from_our_peer = st.is_peer_l1_call(&hdr.callsign);
                 if let Some((dur, src_lbl)) =
                     nav_reservation_for_overheard(None, &hdr, false, false, from_our_peer)
@@ -18420,6 +18431,40 @@ mod tests {
             .unwrap()
             .retry_timeout_sec;
         assert!((init_to - CONNECT_RETRY_WIDE_SEC).abs() < 1e-9, "got {init_to}");
+
+        // Narrow connect() initializes to CONNECT_RETRY_NARROW_OR_ROBUST_SEC (3.0 s).
+        let (narrow_eng, _rig_n) = make_engine("W1AAA", false);
+        narrow_eng.set_narrow_only(true);
+        {
+            let mut st = narrow_eng.core.state.lock().unwrap();
+            st.ack_timeout_sec = 6.0;
+        }
+        narrow_eng.connect("HB9AK", None, None).unwrap();
+        let narrow_init_to = narrow_eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .unwrap()
+            .retry_timeout_sec;
+        assert!(
+            (narrow_init_to - CONNECT_RETRY_NARROW_OR_ROBUST_SEC).abs() < 1e-9,
+            "narrow connect must initialize to {CONNECT_RETRY_NARROW_OR_ROBUST_SEC}s, got {narrow_init_to}s"
+        );
+
+        // Final-cycle CONNECT downgrade (G1 -> G0) steps retry_timeout_sec from 2.5 s -> 3.0 s.
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            let inf = st.in_flight.as_mut().unwrap();
+            inf.gear_id = GearId::G0;
+            let t_down = st.compute_retry_timeout_locked(false, false, true, GearId::G0);
+            assert!(
+                (t_down - CONNECT_RETRY_NARROW_OR_ROBUST_SEC).abs() < 1e-9,
+                "G1 -> G0 downgrade must step CONNECT retry to {CONNECT_RETRY_NARROW_OR_ROBUST_SEC}s, got {t_down}s"
+            );
+        }
     }
 
     #[test]
@@ -18427,6 +18472,7 @@ mod tests {
         use ohf_phy::HarqPhyModem;
 
         let (eng, _rig) = make_engine("HB9AK", false);
+        eng.set_registered_callsigns(&["HB9AK", "HB9AK-10"]);
         assert!(!eng.last_rx_was_hdr_only());
 
         // Encode a real G1 CONNECT burst from a caller, then corrupt only the payload tail so the
@@ -18438,16 +18484,21 @@ mod tests {
         frm.session_id = 0x4242;
         let wire = pack_l2_frame(&frm).unwrap();
 
+        let corrupt_tail = |mut iq: Vec<num_complex::Complex64>| -> Vec<num_complex::Complex64> {
+            let tail_start = (iq.len() * 65) / 100;
+            for (i, s) in iq[tail_start..].iter_mut().enumerate() {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                *s = num_complex::Complex64::new(sign * 25.0, -sign * 25.0);
+            }
+            iq
+        };
+
         let phy = HarqPhyModem::new(8);
-        let mut iq = phy
-            .encode_harq_burst(&wire, GearId::G1, "W1AAA", 1, 0, USB_CARRIER_HZ as f64, 0.0)
-            .unwrap()
-            .baseband_iq;
-        let tail_start = (iq.len() * 65) / 100;
-        for (i, s) in iq[tail_start..].iter_mut().enumerate() {
-            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            *s = num_complex::Complex64::new(sign * 25.0, -sign * 25.0);
-        }
+        let iq = corrupt_tail(
+            phy.encode_harq_burst(&wire, GearId::G1, "W1AAA", 1, 0, USB_CARRIER_HZ as f64, 0.0)
+                .unwrap()
+                .baseband_iq,
+        );
         eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
             iq,
             USB_CARRIER_HZ as f64,
@@ -18455,10 +18506,75 @@ mod tests {
         ));
         assert!(
             eng.last_rx_was_hdr_only(),
-            "corrupted-payload burst with valid remote L1 header must flag last_rx_was_hdr_only"
+            "corrupted-payload G1 rv=0 burst with valid remote L1 header must flag last_rx_was_hdr_only"
         );
 
-        // Next burst with failed preamble/header (noise) resets the flag to false.
+        // Session reset clears last_rx_was_hdr_only so it cannot stay stale after disconnect.
+        eng.core.state.lock().unwrap().reset_session_state_locked(false);
+        assert!(!eng.last_rx_was_hdr_only());
+
+        // High-speed data gear (G2) or HARQ retry (rv=1) HDR_ONLY must NOT hold scanning gateways.
+        let g2_iq = corrupt_tail(
+            phy.encode_harq_burst(&wire, GearId::G2, "W1AAA", 3, 0, USB_CARRIER_HZ as f64, 0.0)
+                .unwrap()
+                .baseband_iq,
+        );
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            g2_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            !eng.last_rx_was_hdr_only(),
+            "non-CONNECT gear G2 HDR_ONLY must not trigger scanning-gateway hold"
+        );
+
+        let rv1_iq = corrupt_tail(
+            phy.encode_harq_burst(&wire, GearId::G1, "W1AAA", 4, 1, USB_CARRIER_HZ as f64, 0.0)
+                .unwrap()
+                .baseband_iq,
+        );
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            rv1_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            !eng.last_rx_was_hdr_only(),
+            "rv > 0 HARQ retry HDR_ONLY must not trigger scanning-gateway hold"
+        );
+
+        // Self-callsign and registered MYCALL alias HDR_ONLY echoes must never flag hold.
+        for self_call in ["HB9AK", "HB9AK-10"] {
+            let self_iq = corrupt_tail(
+                phy.encode_harq_burst(&wire, GearId::G1, self_call, 5, 0, USB_CARRIER_HZ as f64, 0.0)
+                    .unwrap()
+                    .baseband_iq,
+            );
+            eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+                self_iq,
+                USB_CARRIER_HZ as f64,
+                ohf_phy::DecodeMode::Wide,
+            ));
+            assert!(
+                !eng.last_rx_was_hdr_only(),
+                "self/alias {self_call} HDR_ONLY echo must not trigger scanning-gateway hold"
+            );
+        }
+
+        // Valid G1 rv=0 remote HDR_ONLY followed by noise clears the flag back to false.
+        let iq2 = corrupt_tail(
+            phy.encode_harq_burst(&wire, GearId::G1, "W1AAA", 6, 0, USB_CARRIER_HZ as f64, 0.0)
+                .unwrap()
+                .baseband_iq,
+        );
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            iq2,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(eng.last_rx_was_hdr_only());
+
         let noise = vec![num_complex::Complex64::new(0.0, 0.0); 4000];
         eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
             noise,
@@ -18469,25 +18585,40 @@ mod tests {
             !eng.last_rx_was_hdr_only(),
             "subsequent non-HDR_ONLY burst must clear last_rx_was_hdr_only"
         );
+    }
 
-        // A self-callsign HDR_ONLY echo must never flag last_rx_was_hdr_only.
-        let mut self_iq = phy
-            .encode_harq_burst(&wire, GearId::G1, "HB9AK", 2, 0, USB_CARRIER_HZ as f64, 0.0)
-            .unwrap()
-            .baseband_iq;
-        let tail_self = (self_iq.len() * 65) / 100;
-        for (i, s) in self_iq[tail_self..].iter_mut().enumerate() {
-            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            *s = num_complex::Complex64::new(sign * 25.0, -sign * 25.0);
+    #[test]
+    fn step5_pre_tx_gate_cancels_stale_connect_if_in_flight_cleared() {
+        let (eng, rig) = make_engine("W1AAA", false);
+        eng.connect("HB9AK", None, None).unwrap();
+        let (wire, seq) = {
+            let st = eng.core.state.lock().unwrap();
+            let inf = st.in_flight.as_ref().unwrap();
+            (inf.wire_bytes.clone(), inf.seq)
+        };
+        // Simulate CONN_ACK arriving during turnaround guard and clearing in_flight.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.in_flight = None;
         }
-        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
-            self_iq,
+        let tx_before = rig.tx_burst_count();
+        let sent = eng.core.transmit_wire(
+            &wire,
+            GearId::G1,
+            seq,
+            0,
+            true,
+            "CONNECT",
             USB_CARRIER_HZ as f64,
-            ohf_phy::DecodeMode::Wide,
-        ));
-        assert!(
-            !eng.last_rx_was_hdr_only(),
-            "self-callsign HDR_ONLY echo must not trigger scanning-gateway hold"
+            None,
+            false,
+            Some(|| {
+                let st = eng.core.state.lock().unwrap();
+                st.in_flight.as_ref().is_some_and(|i| i.seq == seq)
+            }),
         );
+        assert!(!sent, "pre_tx_gate must abort stale CONNECT once CONN_ACK cleared in_flight");
+        assert_eq!(rig.tx_burst_count(), tx_before, "rig must never key PTT for stale CONNECT");
     }
 }
