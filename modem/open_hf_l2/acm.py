@@ -195,7 +195,14 @@ class ACMController:
         eff_snr = _effective_acm_snr(snr_db, evm_db, delay_spread_ms)
         best = self.min_idx
         for idx in range(self.min_idx, self.max_idx + 1):
-            if eff_snr >= self.ladder[idx].upshift_snr_db:
+            gp = self.ladder[idx]
+            if eff_snr >= gp.upshift_snr_db:
+                # High-order 32/64-APSK (G6/G7) are sensitive to TX PA/ALC peak compression even
+                # when filter group delay exceeds 0.15 ms (which unlocks the +7.5 dB multipath
+                # margin on G0..G5): cap G6/G7 EVM allowance to +1.5 dB (requiring -evm >=
+                # gp.min_snr_db, i.e. <= -21.5 dB for G6 and <= -24.0 dB for G7, #135).
+                if gp.gear_id in ("G6", "G7") and evm_db is not None and float(evm_db) < -1.0 and -float(evm_db) < gp.min_snr_db:
+                    continue
                 best = idx
         if not self.narrow_only and float(snr_db) >= 8.0 and float(doppler_coherence) > 0.0:
             coh = float(doppler_coherence)

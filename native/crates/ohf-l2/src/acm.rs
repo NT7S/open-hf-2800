@@ -335,6 +335,15 @@ impl AcmController {
             .skip(self.min_idx)
         {
             if eff_snr >= gp.upshift_snr_db {
+                // High-order 32/64-APSK (G6/G7) are sensitive to TX PA/ALC peak compression even
+                // when filter group delay exceeds 0.15 ms (which unlocks the +7.5 dB multipath
+                // margin on G0..G5): cap G6/G7 EVM allowance to +1.5 dB (requiring -evm >=
+                // gp.min_snr_db, i.e. <= -21.5 dB for G6 and <= -24.0 dB for G7, #135).
+                if matches!(gp.gear_id, GearId::G6 | GearId::G7)
+                    && evm_db.is_some_and(|e| e < -1.0 && -e < gp.min_snr_db)
+                {
+                    continue;
+                }
                 best = idx;
             }
         }
@@ -986,5 +995,24 @@ mod tests {
             ml_pb.update_from_feedback(Some(15.5), Some(-18.5), Some(GearId::N2H), true, 0),
             GearId::N4
         );
+    }
+
+    #[test]
+    fn high_order_g6_g7_evm_guard_prevents_pa_compression_recommendations_issue_135() {
+        let acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
+
+        // Issue #135 table: PA soft-limiter compression (flat or with 0.25 ms filter/echo spread)
+        // must NOT recommend G6 at -20 dB EVM or G7 at -23.3..-23.6 dB EVM.
+        assert_eq!(acm.recommend_gear_for_channel(26.4, Some(-20.1), 0.00, 1.0), GearId::G5);
+        assert_eq!(acm.recommend_gear_for_channel(25.8, Some(-19.9), 0.25, 1.0), GearId::G5);
+        assert_eq!(acm.recommend_gear_for_channel(30.4, Some(-23.6), 0.00, 1.0), GearId::G6);
+        assert_eq!(acm.recommend_gear_for_channel(29.2, Some(-23.3), 0.26, 1.0), GearId::G6);
+
+        // Clean echo path with no PA clipping (-24.2 dB EVM) still unlocks G7 cleanly.
+        assert_eq!(acm.recommend_gear_for_channel(26.9, Some(-24.2), 0.26, 1.0), GearId::G7);
+
+        // Lower gears (G0..G5) retain the full +7.5 dB multipath EVM allowance.
+        assert_eq!(acm.recommend_gear_for_channel(21.5, Some(-15.0), 0.60, 1.0), GearId::G5);
+        assert_eq!(acm.recommend_gear_for_channel(18.0, Some(-11.5), 0.60, 1.0), GearId::G4);
     }
 }

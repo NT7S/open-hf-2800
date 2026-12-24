@@ -446,6 +446,80 @@ def test_ohf_qso_defaults_to_rugged_n1() -> None:
     print("  [PASS] ohf-qso defaults to N1")
 
 
+def test_text_rapid_qso_adif_parses_rst_rcvd_and_sig_info_issue_135() -> None:
+    """Issue #135: plain-text Rapid QSO replies parse leading RST_RCVD and POTA/SOTA SIG_INFO."""
+    import base64
+
+    with tempfile.TemporaryDirectory() as td:
+        adif_path = Path(td) / "text_qso.adi"
+        sess = QsoSessionState(my_call="NT7S", profile="pota", my_ref="US-9999", adif_path=adif_path)
+        sess.ingest_dgram_event(
+            {
+                "src": "OK1HRA",
+                "dst": "NT7S",
+                "addressed_to_us": True,
+                "stream_id": int(StreamID.RAW_CQ),
+                "snr_db": 9.5,
+                "carrier_hz": 1500.0,
+                "gear": "N1",
+                "data_b64": base64.b64encode(b"559 OR US-1234").decode("ascii"),
+            }
+        )
+        sess.ingest_dgram_event(
+            {
+                "src": "W7AW",
+                "dst": "NT7S",
+                "addressed_to_us": True,
+                "stream_id": int(StreamID.RAW_CQ),
+                "snr_db": 12.0,
+                "carrier_hz": 1500.0,
+                "gear": "N1",
+                "data_b64": base64.b64encode(b"NT7S 579 W7O/WV-001").decode("ascii"),
+            }
+        )
+        assert len(sess.callers) == 2
+        sess.log_qso_adif(sess.callers[0])
+        sess.log_qso_adif(sess.callers[1])
+        text = adif_path.read_text(encoding="utf-8")
+        assert "<CALL:6>OK1HRA" in text
+        assert "<RST_RCVD:3>559" in text
+        assert "<SIG:4>POTA" in text and "<SIG_INFO:7>US-1234" in text
+        assert "<CALL:4>W7AW" in text
+        assert "<RST_RCVD:3>579" in text
+        assert "<SIG:4>SOTA" in text and "<SIG_INFO:10>W7O/WV-001" in text
+
+        # SOTA profile working a POTA park must log SIG=POTA (not SIG=SOTA), and handle
+        # punctuated / prefixed exchanges ("R 559, US-4321", "TU K7ABC 569", base-call SSID).
+        adif_sota = Path(td) / "sota_qso.adi"
+        sota_sess = QsoSessionState(my_call="NT7S-1", profile="sota", my_ref="W7O/WV-001", adif_path=adif_sota)
+        for src, msg in [
+            ("K7ABC", b"R 559, OR US-4321"),
+            ("K7DEF", b"TU K7XYZ 569"),
+            ("K7GHI", b"NT7S, 549"),
+        ]:
+            sota_sess.ingest_dgram_event(
+                {
+                    "src": src,
+                    "dst": "NT7S-1",
+                    "addressed_to_us": True,
+                    "stream_id": int(StreamID.RAW_CQ),
+                    "snr_db": 10.0,
+                    "carrier_hz": 1500.0,
+                    "gear": "N1",
+                    "data_b64": base64.b64encode(msg).decode("ascii"),
+                }
+            )
+        for c in sota_sess.callers:
+            sota_sess.log_qso_adif(c)
+        sota_txt = adif_sota.read_text(encoding="utf-8")
+        assert "<CALL:5>K7ABC" in sota_txt and "<RST_RCVD:3>559" in sota_txt
+        assert "<SIG:4>POTA" in sota_txt and "<SIG_INFO:7>US-4321" in sota_txt
+        assert "<SIG:4>SOTA<SIG_INFO:7>US-4321" not in sota_txt
+        assert "<CALL:5>K7DEF" in sota_txt and "<RST_RCVD:3>569" in sota_txt
+        assert "<CALL:5>K7GHI" in sota_txt and "<RST_RCVD:3>549" in sota_txt
+    print("  [PASS] Issue #135: text Rapid QSO ADIF logs RST_RCVD and POTA/SOTA SIG_INFO")
+
+
 def main() -> None:
     print("=== Running open-hf-2800 QSO / N1-N3 / Micro-Beacon / APRS / UTF-8 Test Suite ===")
     test_n1_n2_n3_narrow_gears_and_narrow_acm()
@@ -455,6 +529,7 @@ def main() -> None:
     test_monitor_lbt_cancel_anycast_ack_dedup_and_api()
     test_qso_codec_session_adif_and_split_utf8()
     test_ohf_qso_defaults_to_rugged_n1()
+    test_text_rapid_qso_adif_parses_rst_rcvd_and_sig_info_issue_135()
     print("=== ALL NEW FEATURE TESTS PASSED ===")
 
 

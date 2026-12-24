@@ -93,6 +93,23 @@ pub const ID_DROP_RETRY_SEC: f64 = 15.0;
 /// Maximum time an active session teardown (`DISCONNECT` or EOT `ID_FRAME` / CW ID) may stay held
 /// (e.g. under `tx_hold`, continuous incoming burst, or `Connecting` busy channel) before closing locally.
 pub const DISCONNECT_MAX_HOLD_SEC: f64 = 5.0;
+
+/// Gears that occur exclusively in 500 Hz narrow sessions (excludes `G0` and `N1`, which also
+/// appear on the wide ladder's weak-signal survival fallback).
+fn is_narrow_only_gear(g: GearId) -> bool {
+    matches!(
+        g,
+        GearId::N0 | GearId::N1H | GearId::N2 | GearId::N2H | GearId::N3 | GearId::N4 | GearId::N5
+    )
+}
+
+/// Gears that occur exclusively in OHF500 Phase B (`FLAG_NARROW_V2`) narrow sessions.
+fn is_narrow_v2_only_gear(g: GearId) -> bool {
+    matches!(
+        g,
+        GearId::N0 | GearId::N1H | GearId::N2H | GearId::N4 | GearId::N5
+    )
+}
 /// Maximum busy-hold window for a connectionless stale-`DISCONNECT` interrogation reply sent while `IDLE`.
 pub const STALE_DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
 pub const BUSY_RELEARN_QSY_HZ: f64 = 100.0;
@@ -420,6 +437,7 @@ pub type StreamDataCb = Arc<dyn Fn(u8, u64, Vec<u8>, bool) + Send + Sync>;
 pub type DgramRxCb = Arc<dyn Fn(CallsignAddress, u8, Vec<u8>, f64) + Send + Sync>;
 pub type StateChangeCb = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 pub type StreamAbortCb = Arc<dyn Fn(u8, String, String) + Send + Sync>;
+pub type StreamTxDoneCb = Arc<dyn Fn(u8, u64, u64) + Send + Sync>;
 
 /// Upper-layer event callbacks registered on `OpenHFLinkEngine`.
 #[derive(Default, Clone)]
@@ -437,6 +455,8 @@ pub struct EngineCallbacks {
     pub on_state_change: Option<StateChangeCb>,
     pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
     pub on_stream_resume_req: Option<Arc<dyn Fn(u8, u64) + Send + Sync>>,
+    /// Fired when a FIN-terminated outgoing stream transfer has been 100% ACKed: `(stream_id, transfer_id, bytes)`.
+    pub on_stream_tx_done: Option<StreamTxDoneCb>,
     /// Fired when a stream transfer is aborted locally or by peer: `(stream_id, side: "tx"|"rx", by: "local"|"peer")`.
     pub on_stream_abort: Option<StreamAbortCb>,
     pub on_ptt_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -651,6 +671,17 @@ struct InFlightFrame {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingStreamTransfer {
+    pub data: Vec<u8>,
+    pub fin: bool,
+    pub compressible: Option<bool>,
+    pub urgent: Option<bool>,
+    pub transfer_id: Option<u64>,
+}
+
+const MAX_STREAM_TX_HISTORY_BYTES: usize = ohf_proto::MAX_FILE_SIZE_BYTES + 4096;
+
+#[derive(Debug, Clone)]
 pub struct StreamState {
     pub stream_id: u8,
     pub name: String,
@@ -669,6 +700,19 @@ pub struct StreamState {
     pub tx_closed: bool,
     pub tx_epoch: u8,
     pub tx_buf: Vec<u8>,
+    /// Full payload of the active transfer on this stream (starting at `tx_history_base`),
+    /// retained until completion/promotion/abort/disconnect so the daemon can satisfy mid-transfer
+    /// `STREAM_RESUME` requests atomically without client races (#136).
+    pub tx_active_history: Vec<u8>,
+    pub tx_history_base: u64,
+    pub tx_active_transfer_id: Option<u64>,
+    /// Queued follow-up transfers submitted after `tx_closed` was set while the active transfer is
+    /// still draining or awaiting final SACK (#133). Promoted one at a time onto a flipped
+    /// `tx_epoch` once the active transfer has 0 un-ACKed bytes.
+    pub pending_transfers: std::collections::VecDeque<PendingStreamTransfer>,
+    /// Options (`compressible`, `urgent`) from a `STREAM_OPEN` received while the current
+    /// FIN-terminated transfer was still draining, waiting for the upcoming `STREAM_DATA` (#136).
+    pub pending_open_opts: Option<(bool, bool)>,
     pub rx_ooo: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -695,8 +739,28 @@ impl StreamState {
             tx_closed: false,
             tx_epoch: 0,
             tx_buf: Vec::new(),
+            tx_active_history: Vec::new(),
+            tx_history_base: resume_offset,
+            tx_active_transfer_id: None,
+            pending_transfers: std::collections::VecDeque::new(),
+            pending_open_opts: None,
             rx_ooo: BTreeMap::new(),
         }
+    }
+
+    pub fn pending_tx_bytes(&self) -> u64 {
+        self.pending_transfers
+            .iter()
+            .map(|t| t.data.len() as u64)
+            .sum()
+    }
+
+    pub fn total_queued_tx_bytes(&self) -> u64 {
+        self.tx_buf.len() as u64 + self.pending_tx_bytes()
+    }
+
+    pub fn has_tx_data(&self) -> bool {
+        !self.tx_buf.is_empty() || self.pending_transfers.iter().any(|t| !t.data.is_empty())
     }
 }
 
@@ -884,6 +948,7 @@ struct EngineState {
     connect_originator: String,
     session_carrier_hz: f64,
     last_connect_seq: Option<u16>,
+    last_conn_ack_reemit_at: Option<MonoTime>,
     last_sent_sack: Option<LastSentSack>,
     /// When the peer last reported SNR on one of our bursts (feeds `acm.snr_ewma_db`).
     outbound_report_at: Option<MonoTime>,
@@ -898,6 +963,7 @@ struct EngineState {
     rng: FastRng,
     next_seq: u16,
     next_item_id: u64,
+    next_tx_transfer_id: u64,
     beacon_seq: u16,
     in_flight: Option<InFlightFrame>,
     retry_subframes: Vec<SubframeState>,
@@ -1134,27 +1200,52 @@ impl EngineState {
                 resume_offset,
             ));
         } else {
+            let active_unacked = self.active_stream_tx_unacked_bytes_locked(stream_id);
             let st = self.streams.get_mut(&stream_id).unwrap();
             if !name.is_empty() {
                 st.name = name.to_owned();
             }
-            st.compressible = compressible;
-            st.urgent = urgent;
             if resume_offset > 0 {
+                st.compressible = compressible;
+                st.urgent = urgent;
                 st.tx_offset = resume_offset;
                 st.tx_acked_offset = resume_offset;
                 st.tx_closed = false;
-            } else if st.tx_closed && st.tx_buf.is_empty() {
+                st.tx_active_history.clear();
+                st.tx_history_base = resume_offset;
+                // Preserve any queued follow-up transfers (`pending_transfers`) so resuming file A
+                // does not silently discard file B queued behind it (#136).
+            } else if st.tx_closed
+                && st.tx_buf.is_empty()
+                && active_unacked == 0
+                && st.pending_transfers.is_empty()
+            {
+                st.compressible = compressible;
+                st.urgent = urgent;
                 st.tx_offset = 0;
                 st.tx_acked_offset = 0;
                 st.tx_closed = false;
                 st.tx_epoch ^= 1;
+                st.tx_active_history.clear();
+                st.tx_history_base = 0;
+                st.tx_active_transfer_id = None;
+                st.pending_open_opts = None;
+            } else if !st.tx_closed {
+                st.compressible = compressible;
+                st.urgent = urgent;
+                st.pending_open_opts = None;
+            } else {
+                // Active FIN-terminated transfer is still draining/un-ACKed: preserve its options
+                // and remember the next transfer's `STREAM_OPEN` options until its data arrives (#136).
+                st.pending_open_opts = Some((compressible, urgent));
             }
         }
         self.streams.get_mut(&stream_id).unwrap()
     }
 
-    fn stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
+    /// Active-epoch un-ACKed bytes on `stream_id` (excluding queued follow-up transfers in
+    /// `pending_transfers`).
+    fn active_stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
         let queued = self
             .streams
             .get(&stream_id)
@@ -1183,6 +1274,94 @@ impl EngineState {
             None => 0,
         };
         queued + retry_b + inflight
+    }
+
+    fn stream_tx_unacked_bytes_locked(&self, stream_id: u8) -> u64 {
+        let pending = self
+            .streams
+            .get(&stream_id)
+            .map(StreamState::pending_tx_bytes)
+            .unwrap_or(0);
+        self.active_stream_tx_unacked_bytes_locked(stream_id) + pending
+    }
+
+    fn alloc_tx_transfer_id(&mut self) -> u64 {
+        let id = self.next_tx_transfer_id;
+        self.next_tx_transfer_id = self.next_tx_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Collect and finalize any FIN-terminated active stream transfers whose unacked bytes just
+    /// reached 0 via ACKs (#136). Clears `tx_active_history` so subsequent `STREAM_RESUME` is
+    /// treated as cross-session / post-completion rather than mid-transfer.
+    fn collect_completed_tx_transfers_locked(&mut self) -> Vec<(u8, u64, u64)> {
+        let ready_sids: Vec<u8> = self
+            .streams
+            .iter()
+            .filter(|(&sid, s)| {
+                s.tx_closed
+                    && s.tx_buf.is_empty()
+                    && (s.tx_active_transfer_id.is_some() || !s.tx_active_history.is_empty())
+                    && self.active_stream_tx_unacked_bytes_locked(sid) == 0
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+        let mut done = Vec::new();
+        for sid in ready_sids {
+            if let Some(s) = self.streams.get_mut(&sid) {
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                if let Some(tid) = s.tx_active_transfer_id.take() {
+                    done.push((sid, tid, s.tx_acked_offset));
+                }
+            }
+        }
+        done
+    }
+
+    /// Promote the next queued follow-up transfer onto a flipped `tx_epoch` for any stream whose
+    /// previous FIN-terminated transfer has been completely ACKed (#133).
+    fn promote_pending_transfers_locked(&mut self) {
+        let ready_sids: Vec<u8> = self
+            .streams
+            .iter()
+            .filter(|(&sid, s)| {
+                s.tx_closed
+                    && s.tx_buf.is_empty()
+                    && !s.pending_transfers.is_empty()
+                    && self.active_stream_tx_unacked_bytes_locked(sid) == 0
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in ready_sids {
+            if let Some(s) = self.streams.get_mut(&sid) {
+                // Skip any empty queued entries that would flip tx_epoch without emitting a frame.
+                while let Some(next) = s.pending_transfers.pop_front() {
+                    if next.data.is_empty() {
+                        continue;
+                    }
+                    s.tx_offset = 0;
+                    s.tx_acked_offset = 0;
+                    s.tx_closed = next.fin;
+                    s.tx_epoch ^= 1;
+                    s.tx_history_base = 0;
+                    s.tx_active_history = if next.data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        next.data.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    s.tx_active_transfer_id = next.transfer_id;
+                    if let Some(c) = next.compressible {
+                        s.compressible = c;
+                    }
+                    if let Some(u) = next.urgent {
+                        s.urgent = u;
+                    }
+                    s.tx_buf.extend_from_slice(&next.data);
+                    break;
+                }
+            }
+        }
     }
 
     fn remember_peer_abort_locked(&mut self, stream_id: u8, seq: u16) {
@@ -1226,6 +1405,7 @@ impl EngineState {
         self.peer_supports_zstd = false;
         self.conn_ack_received = false;
         self.last_connect_seq = None;
+        self.last_conn_ack_reemit_at = None;
         self.last_sent_sack = None;
         self.outbound_report_at = None;
         self.sack_upgrade_blocked_at = None;
@@ -1252,8 +1432,31 @@ impl EngineState {
             st.rx_ooo.clear();
             if !keep_queued {
                 st.tx_buf.clear();
+                st.tx_active_history.clear();
+                st.tx_history_base = 0;
+                st.tx_active_transfer_id = None;
+                st.pending_transfers.clear();
+                st.pending_open_opts = None;
+            } else if st.tx_buf.is_empty() {
+                if let Some(next) = st.pending_transfers.pop_front() {
+                    st.tx_closed = next.fin;
+                    st.tx_history_base = 0;
+                    st.tx_active_history = if next.data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        next.data.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    st.tx_active_transfer_id = next.transfer_id;
+                    if let Some(c) = next.compressible {
+                        st.compressible = c;
+                    }
+                    if let Some(u) = next.urgent {
+                        st.urgent = u;
+                    }
+                    st.tx_buf.extend_from_slice(&next.data);
+                }
             }
-            if st.tx_buf.is_empty() {
+            if st.tx_buf.is_empty() && st.pending_transfers.is_empty() {
                 st.tx_closed = false;
             }
         }
@@ -1719,6 +1922,7 @@ impl EngineState {
         if self.link_state != LinkState::Connected {
             return None;
         }
+        self.promote_pending_transfers_locked();
         let peer = self.peer_addr.clone()?;
         let gear = self.acm.current_gear();
         let max_raw = gear.max_chunk_bytes;
@@ -1911,6 +2115,13 @@ impl EngineState {
         frame.seq = seq;
         frame.stream_id = chosen[0].stream_id;
         frame.session_id = self.session_id;
+        // Top-level DATA_BURST flags do not carry tx_epoch (each SubFrame carries its own), so
+        // bit 0x80 safely advertises 500 Hz narrow mode for #110/#134 implicit CONNECT promotion.
+        frame.flags = FrameFlags {
+            narrow: self.narrow_only,
+            ..Default::default()
+        }
+        .to_u8();
         frame.subframes = wire_subs;
         Some((frame, gear.gear_id, chosen))
     }
@@ -1946,6 +2157,46 @@ impl EngineState {
             removed = true;
         }
         removed
+    }
+
+    /// If the session is now 500 Hz narrow (`narrow_only == true`) while a wide-gear DATA /
+    /// DATA_BURST is still in flight, abandon that wide HARQ frame (moving its unacked subframes
+    /// back into `retry_subframes` and recording its seq for late-ACK recovery) so the next TX
+    /// re-chunks at the active narrow gear with a fresh `seq` and RV0 (#136).
+    fn requeue_wide_in_flight_for_narrow_locked(&mut self) -> bool {
+        if !self.narrow_only {
+            return false;
+        }
+        let Some(inf) = self.in_flight.as_ref() else {
+            return false;
+        };
+        if !inf.gear_id.is_wide() {
+            return false;
+        }
+        let inf = inf.clone();
+        let mut subs = inf.subframes;
+        if subs.is_empty() && !inf.raw_data.is_empty() && inf.frame.ftype == FrameType::Data {
+            subs.push(SubframeState {
+                stream_id: inf.frame.stream_id,
+                stream_offset: inf.frame.stream_offset as u64,
+                raw_data: inf.raw_data,
+                was_fin: inf.was_fin,
+                urgent: inf.frame.is_urgent(),
+                epoch: inf.frame.tx_epoch(),
+            });
+        }
+        if subs.is_empty() {
+            return false;
+        }
+        if self.recent_rechunked_seqs.len() >= 4 {
+            self.recent_rechunked_seqs.pop_front();
+        }
+        self.recent_rechunked_seqs
+            .push_back((inf.seq, inf.gear_id, subs.clone()));
+        subs.append(&mut self.retry_subframes);
+        self.retry_subframes = subs;
+        self.in_flight = None;
+        true
     }
 
     fn rechunk_in_flight_for_current_gear_locked(&mut self) -> bool {
@@ -2092,7 +2343,9 @@ impl EngineState {
         if silent_sec < PEER_SILENT_PROBE_SEC {
             return (false, None);
         }
-        if !self.retry_subframes.is_empty() || self.streams.values().any(|s| !s.tx_buf.is_empty()) {
+        if !self.retry_subframes.is_empty()
+            || self.streams.values().any(StreamState::has_tx_data)
+        {
             return (false, None);
         }
         let seq = self.alloc_seq();
@@ -2478,7 +2731,7 @@ impl EngineState {
             || (self.link_state == LinkState::Connected && !self.session_is_narrow_locked()))
             && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                 || !self.retry_subframes.is_empty()
-                || self.streams.values().any(|s| !s.tx_buf.is_empty()))
+                || self.streams.values().any(StreamState::has_tx_data))
         {
             let what = self
                 .in_flight
@@ -2760,6 +3013,7 @@ impl OpenHFLinkEngine {
             connect_originator: String::new(),
             session_carrier_hz: USB_CARRIER_HZ as f64,
             last_connect_seq: None,
+            last_conn_ack_reemit_at: None,
             last_sent_sack: None,
             outbound_report_at: None,
             sack_upgrade_blocked_at: None,
@@ -2771,6 +3025,7 @@ impl OpenHFLinkEngine {
             rng,
             next_seq,
             next_item_id: 0,
+            next_tx_transfer_id: 1,
             beacon_seq: 0,
             in_flight: None,
             retry_subframes: Vec::new(),
@@ -3582,6 +3837,18 @@ impl OpenHFLinkEngine {
         urgent: Option<bool>,
         compressible: Option<bool>,
     ) -> Result<usize, EngineError> {
+        self.send_stream_data_with_transfer_id(stream_id, data, fin, urgent, compressible)
+            .map(|(queued, _)| queued)
+    }
+
+    pub fn send_stream_data_with_transfer_id(
+        &self,
+        stream_id: u8,
+        data: &[u8],
+        fin: bool,
+        urgent: Option<bool>,
+        compressible: Option<bool>,
+    ) -> Result<(usize, Option<u64>), EngineError> {
         let dial_hz = self.core.backend.get_dial_freq_hz();
         let has_live_cat = self.core.backend.has_live_cat_freq();
         let mut reg_trace: Option<String> = None;
@@ -3615,28 +3882,139 @@ impl OpenHFLinkEngine {
                         urgent.unwrap_or(false),
                         0,
                     );
-                } else {
-                    let unacked = st.stream_tx_unacked_bytes_locked(stream_id);
+                    let tid = if fin && !data.is_empty() {
+                        Some(st.alloc_tx_transfer_id())
+                    } else {
+                        None
+                    };
                     let s = st.streams.get_mut(&stream_id).unwrap();
-                    if s.tx_closed && s.tx_buf.is_empty() && unacked == 0 {
-                        s.tx_offset = 0;
-                        s.tx_acked_offset = 0;
-                        s.tx_closed = false;
-                        s.tx_epoch ^= 1;
+                    s.tx_history_base = s.tx_offset;
+                    if data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        s.tx_active_history.extend_from_slice(data);
+                    }
+                    s.tx_buf.extend_from_slice(data);
+                    if fin {
+                        s.tx_closed = true;
+                        s.tx_active_transfer_id = tid;
+                    }
+                    Ok((s.total_queued_tx_bytes() as usize, tid))
+                } else {
+                    let active_unacked = st.active_stream_tx_unacked_bytes_locked(stream_id);
+                    let queue_followup = {
+                        let s = &st.streams[&stream_id];
+                        s.tx_closed && (active_unacked > 0 || !s.pending_transfers.is_empty())
+                    };
+                    if queue_followup {
+                        let append_open = st.streams[&stream_id]
+                            .pending_transfers
+                            .back()
+                            .is_some_and(|b| !b.fin);
+                        if append_open {
+                            let need_tid = fin
+                                && st.streams[&stream_id]
+                                    .pending_transfers
+                                    .back()
+                                    .is_some_and(|b| b.transfer_id.is_none());
+                            let new_tid = if need_tid {
+                                Some(st.alloc_tx_transfer_id())
+                            } else {
+                                None
+                            };
+                            let s = st.streams.get_mut(&stream_id).unwrap();
+                            let back = s.pending_transfers.back_mut().unwrap();
+                            back.data.extend_from_slice(data);
+                            back.fin = fin;
+                            if compressible.is_some() {
+                                back.compressible = compressible;
+                            }
+                            if urgent.is_some() {
+                                back.urgent = urgent;
+                            }
+                            if new_tid.is_some() {
+                                back.transfer_id = new_tid;
+                            }
+                            let tid = back.transfer_id;
+                            Ok((s.total_queued_tx_bytes() as usize, tid))
+                        } else if !data.is_empty() {
+                            let new_tid = if fin {
+                                Some(st.alloc_tx_transfer_id())
+                            } else {
+                                None
+                            };
+                            let s = st.streams.get_mut(&stream_id).unwrap();
+                            let open_opts = s.pending_open_opts.take();
+                            s.pending_transfers.push_back(PendingStreamTransfer {
+                                data: data.to_vec(),
+                                fin,
+                                compressible: compressible.or_else(|| open_opts.map(|o| o.0)),
+                                urgent: urgent.or_else(|| open_opts.map(|o| o.1)),
+                                transfer_id: new_tid,
+                            });
+                            Ok((s.total_queued_tx_bytes() as usize, new_tid))
+                        } else {
+                            let s = &st.streams[&stream_id];
+                            Ok((s.total_queued_tx_bytes() as usize, None))
+                        }
+                    } else if st.streams[&stream_id].tx_closed && data.is_empty() {
+                        Ok((st.streams[&stream_id].total_queued_tx_bytes() as usize, None))
+                    } else {
+                        let need_tid = {
+                            let s = &st.streams[&stream_id];
+                            let starting_fresh =
+                                s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0;
+                            fin && (starting_fresh || s.tx_active_transfer_id.is_none())
+                        };
+                        let new_tid = if need_tid {
+                            Some(st.alloc_tx_transfer_id())
+                        } else {
+                            None
+                        };
+                        let s = st.streams.get_mut(&stream_id).unwrap();
+                        if s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0 {
+                            s.tx_offset = 0;
+                            s.tx_acked_offset = 0;
+                            s.tx_closed = false;
+                            s.tx_epoch ^= 1;
+                            s.tx_active_history.clear();
+                            s.tx_history_base = 0;
+                            s.tx_active_transfer_id = None;
+                            if let Some((c, u)) = s.pending_open_opts.take() {
+                                s.compressible = c;
+                                s.urgent = u;
+                            }
+                        } else {
+                            s.pending_open_opts = None;
+                        }
+                        if s.tx_active_history.is_empty()
+                            && s.tx_buf.is_empty()
+                            && active_unacked == 0
+                        {
+                            s.tx_history_base = s.tx_offset;
+                        }
+                        if let Some(u) = urgent {
+                            s.urgent = u;
+                        }
+                        if let Some(c) = compressible {
+                            s.compressible = c;
+                        }
+                        if s.tx_active_history.len().saturating_add(data.len())
+                            <= MAX_STREAM_TX_HISTORY_BYTES
+                        {
+                            s.tx_active_history.extend_from_slice(data);
+                        } else {
+                            s.tx_active_history.clear();
+                        }
+                        s.tx_buf.extend_from_slice(data);
+                        if fin {
+                            s.tx_closed = true;
+                            if s.tx_active_transfer_id.is_none() {
+                                s.tx_active_transfer_id = new_tid;
+                            }
+                        }
+                        let tid = s.tx_active_transfer_id;
+                        Ok((s.total_queued_tx_bytes() as usize, tid))
                     }
                 }
-                let s = st.streams.get_mut(&stream_id).unwrap();
-                if let Some(u) = urgent {
-                    s.urgent = u;
-                }
-                if let Some(c) = compressible {
-                    s.compressible = c;
-                }
-                s.tx_buf.extend_from_slice(data);
-                if fin {
-                    s.tx_closed = true;
-                }
-                Ok(s.tx_buf.len())
             }
         };
         if let Some(m) = reg_trace {
@@ -3699,10 +4077,20 @@ impl OpenHFLinkEngine {
             let mut active = false;
             let next_epoch = if side_norm == "tx" {
                 let s = st.get_or_create_stream_locked(stream_id);
-                if !s.tx_buf.is_empty() || s.tx_closed || s.tx_offset > 0 || s.tx_acked_offset > 0 {
+                if !s.tx_buf.is_empty()
+                    || !s.pending_transfers.is_empty()
+                    || s.tx_closed
+                    || s.tx_offset > 0
+                    || s.tx_acked_offset > 0
+                {
                     active = true;
                 }
                 s.tx_buf.clear();
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                s.tx_active_transfer_id = None;
+                s.pending_transfers.clear();
+                s.pending_open_opts = None;
                 s.tx_offset = 0;
                 s.tx_acked_offset = 0;
                 s.tx_closed = false;
@@ -5250,7 +5638,7 @@ impl OpenHFLinkEngine {
             && st.pending_control_tx.is_empty()
             && st.pending_dgrams_tx.is_empty()
             && st.pending_beacons_tx.is_empty()
-            && st.streams.values().all(|s| s.tx_buf.is_empty())
+            && st.streams.values().all(|s| !s.has_tx_data())
     }
 
     pub fn set_acm_mode(&self, mode: AcmMode) {
@@ -5667,7 +6055,11 @@ impl EngineCore {
         let tx_check = self.tx_quality.status();
 
         let st = self.state.lock().unwrap();
-        let tx_q_bytes: u64 = st.streams.values().map(|s| s.tx_buf.len() as u64).sum::<u64>()
+        let tx_q_bytes: u64 = st
+            .streams
+            .values()
+            .map(StreamState::total_queued_tx_bytes)
+            .sum::<u64>()
             + st.retry_subframes.iter().map(|sf| sf.raw_data.len() as u64).sum::<u64>();
         let g = st.acm.current_gear();
 
@@ -5702,7 +6094,7 @@ impl EngineCore {
         let stream_tx_queued: BTreeMap<String, u64> = st
             .streams
             .iter()
-            .map(|(sid, s)| (sid.to_string(), s.tx_buf.len() as u64))
+            .map(|(sid, s)| (sid.to_string(), s.total_queued_tx_bytes()))
             .collect();
         let stream_tx_unacked: BTreeMap<String, u64> = st
             .streams
@@ -7656,7 +8048,7 @@ impl EngineCore {
                 let wants_tx = matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
                     && (st.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                         || !st.retry_subframes.is_empty()
-                        || st.streams.values().any(|s| !s.tx_buf.is_empty()));
+                        || st.streams.values().any(StreamState::has_tx_data));
                 // VARA HF / PACTOR LBT semantics: Connecting defers to full passband BUSY, while an
                 // already-Connected narrow link only defers to a burst on its own slot (#62).
                 let data_held_now = if st.link_state == LinkState::Connected {
@@ -8592,20 +8984,30 @@ impl EngineCore {
 
         // Case -1: Compact Narrow Short-SACK (OHF500 Phase B, 1.48 s QPSK / 1.88 s pi/2-BPSK)
         if let Some(ss) = rx.short_sack {
+            let mut switched_narrow_trace: Option<String> = None;
             let synth_opt: Option<L2Frame> = {
                 let mut st = self.state.lock().unwrap();
                 let slot_match = (pkt.carrier_hz - st.session_carrier_hz).abs() <= 150.0;
-                // We always advertise FLAG_NARROW_V2 and only a v2 peer can emit a Short-SACK, so a
-                // session-bound one is accepted even if CONN_ACK was missed (#110 implicit promotion
-                // never learned peer_narrow_v2); its arrival proves the peer is v2.
+                // Only a 500 Hz v2 peer can emit a session-bound Short-SACK matching our active
+                // session_id and carrier slot. Accept it even if we promoted as wide after a lost
+                // CONN_ACK (#110/#134): its arrival proves the session is 500 Hz narrow v2.
                 if st.link_state == LinkState::Connected
-                    && st.narrow_only
                     && st.session_id != 0
                     && st.session_id == ss.session_id
                     && slot_match
                 {
                     if let Some(peer) = st.peer_addr.clone() {
-                        if !st.peer_narrow_v2 {
+                        if !st.narrow_only {
+                            st.session_forced_narrow = true;
+                            st.narrow_only = true;
+                            st.peer_narrow_v2 = true;
+                            st.acm = st.new_narrow_acm_locked(true);
+                            st.control_gear = GearId::N1;
+                            switched_narrow_trace = Some(format!(
+                                "[L2] Switched session to 500 Hz narrow v2 on matching-session SHORT_SACK (sid=0x{:04x})",
+                                st.session_id
+                            ));
+                        } else if !st.peer_narrow_v2 {
                             st.peer_narrow_v2 = true;
                             st.acm.set_extended_narrow(true);
                         }
@@ -8657,6 +9059,9 @@ impl EngineCore {
                     None
                 }
             };
+            if let Some(m) = switched_narrow_trace {
+                self.trace(&m);
+            }
             if let Some(synth_sack) = synth_opt {
                 self.backend.notify_peer_frame_decoded();
                 self.trace(&format!(
@@ -9449,6 +9854,7 @@ impl EngineCore {
                 if !addressed_to_us {
                     return;
                 }
+                self.maybe_reemit_narrow_conn_ack_on_wide_rx(&frame, &rx);
                 self.handle_sack(&frame);
             }
             FrameType::Data => {
@@ -11253,6 +11659,7 @@ impl EngineCore {
                     st.narrow_only = true;
                     st.acm = st.new_narrow_acm_locked(false);
                     st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
                 }
                 st.peer_supports_zstd = meta_string_list(frame, "comp")
                     .iter()
@@ -11424,6 +11831,10 @@ impl EngineCore {
             .meta_get("epoch")
             .and_then(cbor_as_i64)
             .map(|e| (e & 1) as u8);
+        let mut completed_tx_transfers: Vec<(u8, u64, u64)> = Vec::new();
+        let mut handled_in_daemon = false;
+        let mut invalid_resume_trace: Option<String> = None;
+        let mut abort_by: &'static str = "peer";
         let (ok, reply_slot, sess_id, abort_local_side) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
@@ -11433,16 +11844,11 @@ impl EngineCore {
             {
                 (false, USB_CARRIER_HZ as f64, 0, None)
             } else if is_abort && st.peer_abort_seqs.contains(&(frame.stream_id, frame.seq)) {
-                // A re-send of an abort we already applied (our SACK was lost): SACK it again, but
-                // never re-apply it to whatever transfer has started since.
                 (true, st.session_carrier_hz, st.session_id, Some(DUPLICATE_ABORT))
             } else if is_abort
                 && peer_side == "tx"
                 && peer_epoch.is_some_and(|next| {
                     st.streams.get(&frame.stream_id).is_some_and(|s| {
-                        // Already receiving the peer's next transfer on `next`: ignore completely
-                        // (including suppressing `on_stream_abort`, which would otherwise tell
-                        // `AutoFileReceiver` to wipe the active next file's `.part` buffer).
                         !s.rx_closed
                             && s.rx_epoch == next
                             && (s.rx_offset > 0 || !s.rx_ooo.is_empty())
@@ -11455,9 +11861,6 @@ impl EngineCore {
                 && peer_side == "tx"
                 && peer_epoch.is_some_and(|next| {
                     st.streams.get(&frame.stream_id).is_some_and(|s| {
-                        // Nothing to reset: closed on `next ^ 1` (completed or already aborted;
-                        // re-marking a completed file as aborted would answer its retransmits with
-                        // aborts), or open on `next` with no bytes received yet.
                         (s.rx_closed && s.rx_epoch == next ^ 1) || (!s.rx_closed && s.rx_epoch == next)
                     })
                 })
@@ -11471,8 +11874,6 @@ impl EngineCore {
                         && u.frame.meta_get("side").and_then(cbor_as_str) == Some("tx")
                 })
             {
-                // The peer has not seen our own (newer) TX abort yet, so its RX abort is based on a
-                // stale epoch. Re-send our abort now instead of wiping whatever we queued since.
                 let pending = st
                     .unacked_aborts
                     .iter()
@@ -11494,9 +11895,6 @@ impl EngineCore {
                 (true, st.session_carrier_hz, st.session_id, Some(DUPLICATE_ABORT))
             } else if is_abort && peer_side == "tx" {
                 st.remember_peer_abort_locked(frame.stream_id, frame.seq);
-                // Peer aborted its outgoing transfer -> reset our RX stream and accept only the
-                // peer's next epoch, so late bursts of the aborted file are dropped and the next
-                // file is never mistaken for one (whatever our `rx_epoch` happened to be).
                 let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.rx_offset = 0;
                 s.rx_fin_offset = None;
@@ -11508,36 +11906,156 @@ impl EngineCore {
                     None => s.rx_epoch,
                 };
                 (true, st.session_carrier_hz, st.session_id, Some("rx"))
-            } else {
-                if is_abort {
-                    st.remember_peer_abort_locked(frame.stream_id, frame.seq);
-                }
+            } else if is_abort {
+                st.remember_peer_abort_locked(frame.stream_id, frame.seq);
                 let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.tx_offset = rx_off;
                 s.tx_acked_offset = rx_off;
                 s.tx_buf.clear();
-                if is_abort {
-                    // Peer aborted its incoming transfer: restart on the epoch it now accepts.
-                    s.tx_closed = false;
-                    s.tx_epoch = match peer_epoch {
-                        Some(next) => next,
-                        None => (s.tx_epoch & 1) ^ 1,
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                s.tx_active_transfer_id = None;
+                s.tx_closed = false;
+                s.pending_transfers.clear();
+                s.pending_open_opts = None;
+                s.tx_epoch = match peer_epoch {
+                    Some(next) => next,
+                    None => (s.tx_epoch & 1) ^ 1,
+                };
+                st.purge_stream_tx_locked(frame.stream_id);
+                (true, st.session_carrier_hz, st.session_id, Some("tx"))
+            } else {
+                // Non-abort STREAM_RESUME:
+                // 1) If an active transfer is buffered in `tx_active_history`, rewind atomically
+                //    inside the daemon so multiple attached clients never collide (#136).
+                // 2) If `rx_off` is out of range for the active transfer (or pending transfers
+                //    would be stranded), abort the out-of-sync TX queue explicitly (#136).
+                // 3) Otherwise (no active transfer / cross-session disk resume), fire
+                //    `on_stream_resume_req` for upper-layer callers.
+                let has_active_hist = st
+                    .streams
+                    .get(&frame.stream_id)
+                    .is_some_and(|s| !s.tx_active_history.is_empty());
+                let has_pending_only = !has_active_hist
+                    && st
+                        .streams
+                        .get(&frame.stream_id)
+                        .is_some_and(|s| !s.pending_transfers.is_empty());
+                if has_active_hist {
+                    let (base, hist_len) = {
+                        let s = &st.streams[&frame.stream_id];
+                        (s.tx_history_base, s.tx_active_history.len() as u64)
                     };
+                    if rx_off >= base && rx_off <= base.saturating_add(hist_len) {
+                        let rel = (rx_off - base) as usize;
+                        st.purge_stream_tx_locked(frame.stream_id);
+                        {
+                            let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                            s.tx_offset = rx_off;
+                            s.tx_acked_offset = rx_off;
+                            s.tx_buf = s.tx_active_history[rel..].to_vec();
+                        }
+                        completed_tx_transfers = st.collect_completed_tx_transfers_locked();
+                        handled_in_daemon = true;
+                        (true, st.session_carrier_hz, st.session_id, None)
+                    } else {
+                        invalid_resume_trace = Some(format!(
+                            "[L2] Out-of-range STREAM_RESUME rx_offset={rx_off} on stream #{} (active range {base}..={}); aborting TX queue to avoid stranding queued transfers",
+                            frame.stream_id,
+                            base.saturating_add(hist_len)
+                        ));
+                        let next_epoch = {
+                            let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                            s.tx_buf.clear();
+                            s.tx_active_history.clear();
+                            s.tx_history_base = 0;
+                            s.tx_active_transfer_id = None;
+                            s.pending_transfers.clear();
+                            s.pending_open_opts = None;
+                            s.tx_offset = 0;
+                            s.tx_acked_offset = 0;
+                            s.tx_closed = false;
+                            s.tx_epoch = (s.tx_epoch & 1) ^ 1;
+                            s.tx_epoch & 1
+                        };
+                        st.purge_stream_tx_locked(frame.stream_id);
+                        if st
+                            .peer_capabilities
+                            .iter()
+                            .any(|c| c == CAP_STREAM_ABORT)
+                        {
+                            if let Some(peer) = st.peer_addr.clone() {
+                                let seq = st.alloc_seq();
+                                let mut abort_f = L2Frame::new(
+                                    FrameType::StreamResume,
+                                    st.session_local_addr(),
+                                    peer,
+                                );
+                                abort_f.seq = seq;
+                                abort_f.stream_id = frame.stream_id;
+                                abort_f.session_id = st.session_id;
+                                abort_f.meta = vec![
+                                    cbor_kv("rx_offset", CborValue::Integer(0.into())),
+                                    cbor_kv("abort", CborValue::Bool(true)),
+                                    cbor_kv("side", CborValue::Text("tx".to_owned())),
+                                    cbor_kv("epoch", CborValue::Integer((next_epoch as i64).into())),
+                                ];
+                                let g = st.control_gear;
+                                let slot = st.session_carrier_hz;
+                                st.queue_control_tx_locked(
+                                    abort_f.clone(),
+                                    g,
+                                    slot,
+                                    true,
+                                    dial_hz,
+                                );
+                                st.unacked_aborts.retain(|u| {
+                                    !(u.frame.stream_id == frame.stream_id
+                                        && u.frame.meta_get("side").and_then(cbor_as_str)
+                                            == Some("tx"))
+                                });
+                                st.unacked_aborts.push(UnackedAbort {
+                                    seq,
+                                    frame: abort_f,
+                                    sent_at: None,
+                                    retries: 0,
+                                });
+                            }
+                        }
+                        abort_by = "local";
+                        (true, st.session_carrier_hz, st.session_id, Some("tx"))
+                    }
+                } else if has_pending_only {
+                    let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                    s.tx_buf.clear();
+                    s.pending_transfers.clear();
+                    s.pending_open_opts = None;
+                    s.tx_offset = 0;
+                    s.tx_acked_offset = 0;
+                    s.tx_closed = false;
+                    s.tx_epoch = (s.tx_epoch & 1) ^ 1;
                     st.purge_stream_tx_locked(frame.stream_id);
+                    abort_by = "local";
+                    (true, st.session_carrier_hz, st.session_id, Some("tx"))
                 } else {
+                    let s = st.get_or_create_stream_locked(frame.stream_id);
+                    s.tx_offset = rx_off;
+                    s.tx_acked_offset = rx_off;
+                    s.tx_buf.clear();
+                    s.tx_active_history.clear();
+                    s.tx_history_base = rx_off;
+                    s.tx_closed = false;
                     st.retry_subframes
                         .retain(|sf| sf.stream_id != frame.stream_id);
+                    (true, st.session_carrier_hz, st.session_id, None)
                 }
-                (
-                    true,
-                    st.session_carrier_hz,
-                    st.session_id,
-                    if is_abort { Some("tx") } else { None },
-                )
             }
         };
         if !ok {
             return;
+        }
+        if let Some(msg) = invalid_resume_trace {
+            self.trace(&msg);
         }
         if abort_local_side == Some(DUPLICATE_ABORT) {
             self.trace(&format!(
@@ -11548,14 +12066,23 @@ impl EngineCore {
         } else if let Some(local_side) = abort_local_side {
             let dir_lbl = if local_side == "tx" { "outgoing" } else { "incoming" };
             self.trace(&format!(
-                "[L2] Peer {} aborted {dir_lbl} stream #{} ({})",
-                frame.src.format_call(),
+                "[L2] Aborted {dir_lbl} stream #{} ({}, by={abort_by})",
                 frame.stream_id,
                 port_name(frame.stream_id)
             ));
             let cb = self.callbacks.lock().unwrap().on_stream_abort.clone();
             if let Some(f) = cb {
-                f(frame.stream_id, local_side.to_owned(), "peer".to_owned());
+                f(frame.stream_id, local_side.to_owned(), abort_by.to_owned());
+            }
+            self.emit_status();
+        } else if handled_in_daemon {
+            if !completed_tx_transfers.is_empty() {
+                let cb = self.callbacks.lock().unwrap().on_stream_tx_done.clone();
+                if let Some(f) = cb {
+                    for (sid, tid, bytes) in completed_tx_transfers {
+                        f(sid, tid, bytes);
+                    }
+                }
             }
             self.emit_status();
         } else {
@@ -11613,12 +12140,49 @@ impl EngineCore {
         let mut dgram_ack_evt: Option<DgramAckInfo> = None;
         let mut tx_check_gear: Option<GearId> = None;
         let mut partial_trace: Option<String> = None;
+        let mut narrow_switch_trace: Option<String> = None;
+        let completed_tx_transfers: Vec<(u8, u64, u64)>;
 
         {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if sess_ok && st.peer_addr.as_ref() == Some(&frame.src) {
                 st.unacked_aborts.retain(|u| i64::from(u.seq) != ack_seq);
+                // Compact binary SACK forces FLAG_NARROW=1 whenever rec_gear starts with 'N'
+                // (including "N1" on a wide session's FLAG_WIDE_N1_BRIDGE dip!). Only treat a
+                // SACK as proof of a 500 Hz narrow session when rec_gear is narrow-only
+                // (N0, N1H, N2..N5) or when FLAG_NARROW=1 with rec_gear == G0 (#134).
+                let sack_proves_narrow = rec_gear.is_some_and(is_narrow_only_gear)
+                    || (frame.is_narrow() && rec_gear == Some(GearId::G0));
+                let sack_proves_nv2 = rec_gear.is_some_and(is_narrow_v2_only_gear);
+                if st.link_state == LinkState::Connected
+                    && st.session_id != 0
+                    && frame.session_id == st.session_id
+                    && sack_proves_narrow
+                    && !st.narrow_only
+                {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    if sack_proves_nv2 {
+                        st.peer_narrow_v2 = true;
+                    }
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                    narrow_switch_trace = Some(format!(
+                        "[L2] Switched session to 500 Hz narrow on matching-session SACK (sid=0x{:04x})",
+                        st.session_id
+                    ));
+                } else if st.link_state == LinkState::Connected
+                    && st.session_id != 0
+                    && frame.session_id == st.session_id
+                    && st.narrow_only
+                    && sack_proves_nv2
+                    && !st.peer_narrow_v2
+                {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
+                }
             }
             let matches_inf = st.in_flight.as_ref().is_some_and(|inf| {
                 inf.seq as i64 == ack_seq
@@ -11627,12 +12191,19 @@ impl EngineCore {
             });
             if matches_inf {
                 let inf = st.in_flight.clone().unwrap();
-                // Normalize narrow 400-Hz peer SNR/EVM onto the wide 2500-Hz ACM scale when
-                // operating on the wide ladder (`G0`/`N1` fallback inside a wide session).
+                // Normalize peer SNR/EVM across 400 Hz <-> 2500 Hz noise bandwidths whenever the
+                // transmitted burst's bandwidth differs from the active ACM ladder (e.g. G0/N1
+                // bridge inside a wide session, or a wide burst ACKed by a SHORT_SACK that just
+                // switched this session into 500 Hz narrow mode, #134).
                 let (acm_snr, acm_evm) = if !st.narrow_only && inf.gear_id.is_narrow() {
                     (
                         peer_snr.map(|s| s - NARROW_SNR_OFFSET_DB),
                         peer_evm.map(|e| e + NARROW_SNR_OFFSET_DB),
+                    )
+                } else if st.narrow_only && inf.gear_id.is_wide() {
+                    (
+                        peer_snr.map(|s| s + NARROW_SNR_OFFSET_DB),
+                        peer_evm.map(|e| e - NARROW_SNR_OFFSET_DB),
                     )
                 } else {
                     (peer_snr, peer_evm)
@@ -11906,8 +12477,23 @@ impl EngineCore {
                     }
                 }
             }
+            // After applying ACK / partial-ACK / NACK accounting above, never leave a wide
+            // frame scheduled for HARQ retry once the session has switched to 500 Hz narrow.
+            st.requeue_wide_in_flight_for_narrow_locked();
+            completed_tx_transfers = st.collect_completed_tx_transfers_locked();
         }
 
+        if !completed_tx_transfers.is_empty() {
+            let cb = self.callbacks.lock().unwrap().on_stream_tx_done.clone();
+            if let Some(f) = cb {
+                for (sid, tid, bytes) in completed_tx_transfers {
+                    f(sid, tid, bytes);
+                }
+            }
+        }
+        if let Some(m) = narrow_switch_trace {
+            self.trace(&m);
+        }
         if let Some(m) = partial_trace {
             self.trace(&m);
         }
@@ -11928,6 +12514,89 @@ impl EngineCore {
             }
         }
         self.emit_status();
+    }
+
+    /// If a 500 Hz narrow responder receives a wide-only (`G1`–`G7`) frame from its connected
+    /// caller, the caller missed our `CONN_ACK` and promoted implicitly on an ambiguous `N1` frame
+    /// (#134). Re-emit `CONN_ACK` (rate-limited) so the caller hydrates narrow mode + capabilities.
+    fn maybe_reemit_narrow_conn_ack_on_wide_rx(&self, frame: &L2Frame, rx: &HarqRxResult) {
+        let Some(rx_gear) = rx.header.as_ref().map(|h| h.gear_id) else {
+            return;
+        };
+        if !rx_gear.is_wide() {
+            return;
+        }
+        let cached_dial = self.backend.cached_dial_freq_hz();
+        let now = self.clock.now();
+        let trace_msg: Option<String> = {
+            let mut st = self.state.lock().unwrap();
+            let sess_ok = st.session_id != 0 && frame.session_id == st.session_id;
+            let cooled_down = st
+                .last_conn_ack_reemit_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= 10.0);
+            let already_queued = st
+                .pending_control_tx
+                .iter()
+                .any(|c| c.frame.ftype == FrameType::ConnAck);
+            if st.link_state == LinkState::Connected
+                && st.narrow_only
+                && st.connect_originator == "remote"
+                && st.peer_addr.as_ref() == Some(&frame.src)
+                && sess_ok
+                && cooled_down
+                && !already_queued
+            {
+                st.last_conn_ack_reemit_at = Some(now);
+                let (reply_gear, rec_gear) =
+                    st.reply_and_rec_gear_ext_locked(rx, true, GearId::N1, st.peer_narrow_v2);
+                let peer_rec = st.rec_gear_for_peer_locked(rec_gear, true, st.peer_narrow_v2);
+                let comp_vals: Vec<CborValue> = supported_comp_names()
+                    .into_iter()
+                    .map(|s| CborValue::Text(s.to_owned()))
+                    .collect();
+                let cap_vals: Vec<CborValue> = st
+                    .capabilities
+                    .iter()
+                    .map(|s| CborValue::Text(s.clone()))
+                    .collect();
+                let seq = st.alloc_seq();
+                let ack_seq = st.last_connect_seq.unwrap_or(0);
+                let mut reply =
+                    L2Frame::new(FrameType::ConnAck, st.session_local_addr(), frame.src.clone());
+                reply.seq = seq;
+                reply.session_id = st.session_id;
+                reply.flags = FrameFlags {
+                    eot_id: true,
+                    narrow: true,
+                    ..Default::default()
+                }
+                .to_u8()
+                    | FLAG_WIDE_N1_BRIDGE
+                    | FLAG_STREAM_ABORT_CAP
+                    | FLAG_NARROW_V2;
+                reply.meta = vec![
+                    cbor_kv("ack_seq", CborValue::Integer((ack_seq as i64).into())),
+                    cbor_kv("snr", CborValue::Integer((rx.est_snr_db.round() as i64).into())),
+                    cbor_kv("evm", CborValue::Integer((rx.evm_db.round() as i64).into())),
+                    cbor_kv("rec_gear", CborValue::Text(peer_rec.as_str().to_owned())),
+                    cbor_kv("comp", CborValue::Array(comp_vals)),
+                    cbor_kv("caps", CborValue::Array(cap_vals)),
+                ];
+                let sess_c = st.session_carrier_hz;
+                st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
+                Some(format!(
+                    "[L2] Heard wide {} from {} in 500 Hz session — re-sending CONN_ACK (sid=0x{:04x})",
+                    rx_gear.as_str(),
+                    frame.src.format_call(),
+                    st.session_id
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(m) = trace_msg {
+            self.trace(&m);
+        }
     }
 
     fn handle_data(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
@@ -11951,22 +12620,36 @@ impl EngineCore {
                 (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false)
             } else {
                 let mut promo_trace = None;
+                // On DATA, flag bit 0x80 is FLAG_TX_EPOCH, NOT FLAG_NARROW (#134). Infer
+                // 500 Hz mode strictly from narrow-only L1 header gears (N0, N1H, N2..N5)
+                // both on implicit promotion and if already CONNECTED after an ambiguous N1 DATA.
+                let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    if frame.is_narrow() && !st.narrow_only {
-                        st.session_forced_narrow = true;
-                        st.narrow_only = true;
-                        st.acm = st.new_narrow_acm_locked(false);
-                        st.control_gear = GearId::N1;
-                    } else if st.narrow_only && !st.peer_narrow_v2 {
-                        st.acm.set_extended_narrow(false);
-                    }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA (sid=0x{:04x}); CONN_ACK was missed",
                         frame.src.format_call(),
                         st.session_id
                     ));
+                }
+                if narrow_from_gear && !st.narrow_only {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    if nv2_from_gear {
+                        st.peer_narrow_v2 = true;
+                    }
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
+                } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
+                } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
+                    st.acm.set_extended_narrow(false);
                 }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
@@ -12026,6 +12709,7 @@ impl EngineCore {
             force_robust,
             expect_followup,
         );
+        self.maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx);
         let delivered = {
             let mut st = self.state.lock().unwrap();
             st.deliver_stream_subframe_locked(
@@ -12068,22 +12752,35 @@ impl EngineCore {
                 (false, USB_CARRIER_HZ as f64, 0, tr, false, false, false, false)
             } else {
                 let mut promo_trace = None;
+                // On DATA_BURST, top-level flags carry FLAG_NARROW (tx_epoch lives per
+                // subframe), and narrow-only L1 gears (N0, N1H, N2..N5) also prove 500 Hz mode (#134).
+                let rx_gear = rx.header.as_ref().map(|h| h.gear_id);
+                let narrow_from_gear = rx_gear.is_some_and(is_narrow_only_gear);
+                let nv2_from_gear = rx_gear.is_some_and(is_narrow_v2_only_gear);
                 if can_promote {
                     st.in_flight = None;
                     st.link_state = LinkState::Connected;
-                    if frame.is_narrow() && !st.narrow_only {
-                        st.session_forced_narrow = true;
-                        st.narrow_only = true;
-                        st.acm = st.new_narrow_acm_locked(false);
-                        st.control_gear = GearId::N1;
-                    } else if st.narrow_only && !st.peer_narrow_v2 {
-                        st.acm.set_extended_narrow(false);
-                    }
                     promo_trace = Some(format!(
                         "[L2] Implicitly completed CONNECT with {} on matching-session DATA_BURST (sid=0x{:04x}); CONN_ACK was missed",
                         frame.src.format_call(),
                         st.session_id
                     ));
+                }
+                if (frame.is_narrow() || narrow_from_gear) && !st.narrow_only {
+                    st.session_forced_narrow = true;
+                    st.narrow_only = true;
+                    if nv2_from_gear {
+                        st.peer_narrow_v2 = true;
+                    }
+                    let nv2 = st.peer_narrow_v2;
+                    st.acm = st.new_narrow_acm_locked(nv2);
+                    st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
+                } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
+                    st.peer_narrow_v2 = true;
+                    st.acm.set_extended_narrow(true);
+                } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
+                    st.acm.set_extended_narrow(false);
                 }
                 let mut aborted_streams: Vec<(u8, u8)> = Vec::new();
                 let mut non_aborted_count = 0usize;
@@ -12163,6 +12860,7 @@ impl EngineCore {
             force_robust,
             !any_fin && !has_aborted_sub,
         );
+        self.maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx);
         if any_fin || has_aborted_sub {
             self.state.lock().unwrap().sack_yield_until = None;
         }
@@ -16695,5 +17393,901 @@ mod tests {
             let _ = st.reset_session_state_locked(false);
             assert_eq!(st.acm.current_gear().gear_id, GearId::G2);
         }
+    }
+
+    #[test]
+    fn queued_second_file_while_first_buffered_or_unacked_delivers_both_with_flipped_epoch_issue_133() {
+        // Reproduces issue #133 for both cases:
+        //  (a) file 2 queued while file 1 is still in tx_buf
+        //  (b) file 2 queued while file 1's FIN is in_flight (un-ACKed)
+        for queue_while_inflight in [false, true] {
+            let (tx_eng, _rig_a) = make_engine("W1AAA", false);
+            let (rx_eng, _rig_b) = make_engine("W2BBB", false);
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.link_state = LinkState::Connected;
+                a.peer_addr = Some(CallsignAddress::parse("W2BBB").unwrap());
+                a.session_id = 0x4242;
+                let mut b = rx_eng.core.state.lock().unwrap();
+                b.link_state = LinkState::Connected;
+                b.peer_addr = Some(CallsignAddress::parse("W1AAA").unwrap());
+                b.session_id = 0x4242;
+            }
+
+            let file1 = vec![b'1'; 150];
+            let file2 = vec![b'2'; 150];
+            tx_eng
+                .send_stream_data(2, &file1, true, Some(false), Some(false))
+                .unwrap();
+
+            if !queue_while_inflight {
+                // Case (a): queue file 2 immediately while file 1 is still in tx_buf.
+                tx_eng
+                    .send_stream_data(2, &file2, true, Some(false), Some(false))
+                    .unwrap();
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 300);
+            }
+
+            // Pop and deliver file 1 (epoch 0, fin=true).
+            let (f1, g1, subs1) = tx_eng
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .pick_next_data_frame_locked()
+                .expect("file 1 frame");
+            assert_eq!(f1.ftype, FrameType::Data);
+            assert!(f1.is_fin(), "file 1 must carry its own FIN");
+            assert_eq!(f1.tx_epoch() & 1, 0);
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.set_in_flight_locked(f1.clone(), g1, 0, Vec::new(), false, Some(subs1));
+            }
+
+            if queue_while_inflight {
+                // Case (b): file 1's tx_buf is drained into in_flight (FIN un-ACKed); queue file 2 now.
+                assert!(tx_eng.core.state.lock().unwrap().streams[&2].tx_buf.is_empty());
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 150);
+                tx_eng
+                    .send_stream_data(2, &file2, true, Some(false), Some(false))
+                    .unwrap();
+                assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 300);
+            }
+
+            // Receiver processes file 1.
+            let mut got_files: Vec<(Vec<u8>, bool)> = Vec::new();
+            {
+                let mut b = rx_eng.core.state.lock().unwrap();
+                let del = b.deliver_stream_subframe_locked(
+                    f1.seq,
+                    -1,
+                    f1.stream_id,
+                    f1.stream_offset as u64,
+                    &f1.payload,
+                    f1.comp_alg(),
+                    f1.is_fin(),
+                    f1.is_urgent(),
+                    f1.tx_epoch(),
+                );
+                for (_, _, chunk, fin) in del {
+                    got_files.push((chunk, fin));
+                }
+            }
+
+            // Sender receives SACK for file 1.
+            let mut sack1 = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("W2BBB").unwrap(),
+                CallsignAddress::parse("W1AAA").unwrap(),
+            );
+            sack1.session_id = 0x4242;
+            sack1.seq = 1;
+            sack1.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer((f1.seq as i64).into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+            ];
+            tx_eng.core.handle_sack(&sack1);
+            assert_eq!(
+                tx_eng.stream_tx_unacked_bytes(2),
+                150,
+                "file 2 must still be reported unacked after file 1 is SACKed"
+            );
+            assert!(!tx_eng.is_tx_idle(), "sender must not report idle while file 2 is pending");
+
+            // Pop and deliver file 2: must promote onto offset 0 with flipped tx_epoch = 1!
+            let (f2, g2, subs2) = tx_eng
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .pick_next_data_frame_locked()
+                .expect("file 2 frame");
+            assert_eq!(f2.ftype, FrameType::Data);
+            assert_eq!(f2.stream_offset, 0, "file 2 must restart at offset 0");
+            assert!(f2.is_fin(), "file 2 must carry its own FIN");
+            assert_eq!(f2.tx_epoch() & 1, 1, "file 2 must flip tx_epoch to 1");
+            {
+                let mut a = tx_eng.core.state.lock().unwrap();
+                a.set_in_flight_locked(f2.clone(), g2, 0, Vec::new(), false, Some(subs2));
+            }
+            {
+                let mut b = rx_eng.core.state.lock().unwrap();
+                let del = b.deliver_stream_subframe_locked(
+                    f2.seq,
+                    -1,
+                    f2.stream_id,
+                    f2.stream_offset as u64,
+                    &f2.payload,
+                    f2.comp_alg(),
+                    f2.is_fin(),
+                    f2.is_urgent(),
+                    f2.tx_epoch(),
+                );
+                for (_, _, chunk, fin) in del {
+                    got_files.push((chunk, fin));
+                }
+            }
+            let mut sack2 = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("W2BBB").unwrap(),
+                CallsignAddress::parse("W1AAA").unwrap(),
+            );
+            sack2.session_id = 0x4242;
+            sack2.seq = 2;
+            sack2.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer((f2.seq as i64).into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+            ];
+            tx_eng.core.handle_sack(&sack2);
+
+            assert_eq!(tx_eng.stream_tx_unacked_bytes(2), 0);
+            assert!(tx_eng.is_tx_idle());
+            assert_eq!(got_files.len(), 2, "receiver must receive both files with 2 separate FINs");
+            assert_eq!(got_files[0], (file1, true));
+            assert_eq!(got_files[1], (file2, true));
+        }
+    }
+
+    #[test]
+    fn lost_conn_ack_implicit_promotion_does_not_misread_tx_epoch_and_recovers_narrow_on_short_sack_issue_134() {
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let pkt = RxBurstPacket::from_baseband(Vec::new(), USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+
+        // 1. Wide responder DATA with tx_epoch=1 (bit 0x80 set!) after lost CONN_ACK must NOT
+        //    misinterpret 0x80 as FLAG_NARROW and switch the wide caller into 500 Hz mode.
+        let (caller, _rig) = make_engine("W1AAA", false);
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5c;
+            st.link_state = LinkState::Connecting;
+        }
+        let mut wide_ep1 = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        wide_ep1.session_id = 0x3a5c;
+        wide_ep1.seq = 100;
+        wide_ep1.stream_id = 2;
+        wide_ep1.flags = FrameFlags {
+            tx_epoch: 1,
+            fin: true,
+            ..Default::default()
+        }
+        .to_u8();
+        wide_ep1.payload = b"wide epoch 1".to_vec();
+        let rx_g2 = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(ohf_phy::BurstHeader {
+                callsign: "W2BBB".to_owned(),
+                gear_id: GearId::G2,
+                narrow_mode: false,
+                n_payload_blocks: 1,
+                seq_num: 100,
+                version: 2,
+                rv: 0,
+                payload_len: 40,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 20.0,
+            evm_db: -22.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.2,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        caller.core.handle_data(&wide_ep1, &rx_g2, &pkt);
+        assert_eq!(caller.link_state(), LinkState::Connected);
+        assert!(
+            !caller.is_narrow_only(),
+            "wide DATA with tx_epoch=1 (0x80) must NOT switch caller to narrow"
+        );
+
+        // 2. Narrow-only L1 gear (N1H) on DATA after lost CONN_ACK switches caller immediately
+        //    to 500 Hz narrow v2.
+        caller.abort();
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5d;
+            st.link_state = LinkState::Connecting;
+            st.narrow_only = false;
+        }
+        let mut n1h_data = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        n1h_data.session_id = 0x3a5d;
+        n1h_data.seq = 101;
+        n1h_data.stream_id = 5;
+        n1h_data.flags = 0; // tx_epoch = 0
+        n1h_data.payload = b"hello narrow".to_vec();
+        let mut rx_n1h = rx_g2.clone();
+        rx_n1h.header.as_mut().unwrap().gear_id = GearId::N1H;
+        rx_n1h.header.as_mut().unwrap().narrow_mode = true;
+        caller.core.handle_data(&n1h_data, &rx_n1h, &pkt);
+        assert_eq!(caller.link_state(), LinkState::Connected);
+        assert!(caller.is_narrow_only(), "N1H DATA must switch caller to 500 Hz narrow");
+        assert!(
+            caller.core.state.lock().unwrap().peer_narrow_v2,
+            "N1H L1 gear proves Phase B narrow_v2"
+        );
+
+        // 3. Wide caller that promoted on ambiguous N1 DATA (stayed wide) receives a matching-
+        //    session SHORT_SACK -> MUST switch to 500 Hz narrow v2, accept the SACK, ACK in_flight,
+        //    and NOT set third-party NAV.
+        caller.abort();
+        caller.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_id = 0x3a5e;
+            st.link_state = LinkState::Connected;
+            st.narrow_only = false;
+            st.peer_narrow_v2 = false;
+            let mut tx_f = L2Frame::new(FrameType::Data, me.clone(), peer.clone());
+            tx_f.seq = 62621;
+            tx_f.stream_id = 2;
+            tx_f.session_id = 0x3a5e;
+            let s = st.open_stream_locked(2, "", false, false, 0);
+            s.tx_offset = 110;
+            st.set_in_flight_locked(
+                tx_f,
+                GearId::G2,
+                0,
+                Vec::new(),
+                false,
+                Some(vec![SubframeState {
+                    stream_id: 2,
+                    stream_offset: 0,
+                    raw_data: vec![0x42; 110],
+                    was_fin: true,
+                    urgent: false,
+                    epoch: 0,
+                }]),
+            );
+        }
+        let ss = ShortSack {
+            session_id: 0x3a5e,
+            ack_seq: 62621,
+            ok: true,
+            robust_bpsk: false,
+            next_rv: 0,
+            sub_count: 1,
+            rec_gear: GearId::N5,
+            ack_bitmap: 0x01,
+            snr_db: Some(22.0),
+            evm_db: Some(-24.0),
+        };
+        let phy = HarqPhyModem::default();
+        let ss_tx = phy.encode_narrow_short_sack(&ss, 1500.0, -3.0);
+        caller.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            ss_tx.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Auto,
+        ));
+        {
+            let st = caller.core.state.lock().unwrap();
+            assert!(st.narrow_only, "matching-session SHORT_SACK must switch caller to narrow");
+            assert!(st.peer_narrow_v2, "SHORT_SACK proves peer_narrow_v2");
+            assert!(st.in_flight.is_none(), "SHORT_SACK must ACK the in-flight burst");
+            assert_eq!(st.streams[&2].tx_acked_offset, 110);
+            assert_eq!(
+                st.mac.nav_remaining_sec(caller.core.clock.now()),
+                0.0,
+                "own session SHORT_SACK must NOT set third-party NAV"
+            );
+        }
+
+        // 4. Narrow responder hearing wide G1 SACK from its connected caller re-emits CONN_ACK.
+        let (resp, _rig_r) = make_engine("W2BBB", false);
+        {
+            let mut st = resp.core.state.lock().unwrap();
+            st.narrow_only = true;
+            st.link_state = LinkState::Connected;
+            st.connect_originator = "remote".to_owned();
+            st.peer_addr = Some(me.clone());
+            st.session_id = 0x3a5f;
+            st.last_connect_seq = Some(77);
+        }
+        let mut wide_sack = L2Frame::new(FrameType::Sack, me.clone(), peer.clone());
+        wide_sack.session_id = 0x3a5f;
+        wide_sack.seq = 62620;
+        let mut rx_g1 = rx_g2.clone();
+        rx_g1.header.as_mut().unwrap().gear_id = GearId::G1;
+        resp.core.maybe_reemit_narrow_conn_ack_on_wide_rx(&wide_sack, &rx_g1);
+        {
+            let st = resp.core.state.lock().unwrap();
+            let ca = st
+                .pending_control_tx
+                .iter()
+                .find(|c| c.frame.ftype == FrameType::ConnAck)
+                .expect("narrow responder must re-emit CONN_ACK on wide-only SACK");
+            assert!(ca.frame.is_narrow());
+            assert_eq!(ca.frame.session_id, 0x3a5f);
+        }
+
+        // 5. Critical PR #136 regression: compact binary SACK for a WIDE session recommending "N1"
+        //    sets FLAG_NARROW=1 on the wire (`pack_l2_frame` -> `unpack_l2_frame`), and MUST NOT
+        //    downgrade the wide session to 500 Hz narrow_only!
+        let (wide_eng, _rig_w) = make_engine("W1AAA", false);
+        wide_eng.connect("W2BBB", None, None).unwrap();
+        {
+            let mut st = wide_eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.session_id = 0x5151;
+            st.narrow_only = false;
+            st.peer_wide_n1_bridge = true;
+        }
+        let mut wide_n1_sack = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        wide_n1_sack.session_id = 0x5151;
+        wide_n1_sack.seq = 10;
+        wide_n1_sack.flags = 0; // wide session SACK
+        wide_n1_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(1.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Float(1.0)),
+            cbor_kv("evm", CborValue::Float(-2.0)),
+            cbor_kv("rec_gear", CborValue::Text("N1".to_owned())),
+        ];
+        let wire_n1 = pack_l2_frame(&wide_n1_sack).unwrap();
+        let unpacked_n1 = unpack_l2_frame(&wire_n1).unwrap();
+        assert!(
+            unpacked_n1.is_narrow(),
+            "wire format sets FLAG_NARROW=1 for N1 rec_gear qualifier"
+        );
+        wide_eng.core.handle_sack(&unpacked_n1);
+        assert!(
+            !wide_eng.is_narrow_only(),
+            "wide-session SACK recommending N1 MUST NOT downgrade a wide session to 500 Hz"
+        );
+
+        // Whereas a matching-session SACK with narrow-only rec_gear="N4" DOES switch to 500 Hz v2,
+        // and a wide-burst in_flight ACKed by SHORT_SACK shifts SNR +7.8 dB onto the 400 Hz scale.
+        let mut n4_sack = wide_n1_sack.clone();
+        n4_sack.seq = 11;
+        n4_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(2.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Float(12.0)),
+            cbor_kv("evm", CborValue::Float(-14.0)),
+            cbor_kv("rec_gear", CborValue::Text("N4".to_owned())),
+        ];
+        let unpacked_n4 = unpack_l2_frame(&pack_l2_frame(&n4_sack).unwrap()).unwrap();
+        wide_eng.core.handle_sack(&unpacked_n4);
+        assert!(wide_eng.is_narrow_only(), "SACK rec_gear=N4 must switch to 500 Hz narrow");
+        assert!(wide_eng.core.state.lock().unwrap().peer_narrow_v2);
+
+        // 6. Symmetric SNR/EVM scale shift: wide G2 in_flight ACKed by SHORT_SACK (+12 dB wide)
+        //    seeds narrow ACM EWMA at ~+19.8 dB (12.0 + 7.8 dB), not raw +12.0 dB.
+        {
+            let st = caller.core.state.lock().unwrap();
+            let ewma = st.acm.snr_ewma_db.expect("SHORT_SACK must seed narrow ACM SNR EWMA");
+            assert!(
+                (ewma - (22.0 + NARROW_SNR_OFFSET_DB)).abs() < 0.25,
+                "wide burst ACKed by SHORT_SACK must shift SNR +7.8 dB onto 400 Hz scale, got {ewma}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_abort_stream_resume_and_zero_byte_fin_preserve_epoch_and_pending_queue_issue_133() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x7777;
+        }
+
+        // 1. 0-byte fin=true on an already-closed drained stream must NOT double-flip tx_epoch!
+        eng.send_stream_data(2, b"file1", true, Some(false), Some(false))
+            .unwrap();
+        let (f1, _, _) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert_eq!(f1.tx_epoch() & 1, 0);
+        // Drain complete (no in_flight); send an empty fin=true, then real file 2.
+        eng.send_stream_data(2, b"", true, Some(false), Some(false))
+            .unwrap();
+        eng.send_stream_data(2, b"file2", true, Some(false), Some(false))
+            .unwrap();
+        let (f2, g2, subs2) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert_eq!(
+            f2.tx_epoch() & 1,
+            1,
+            "0-byte fin=true must not double-flip tx_epoch back to 0"
+        );
+
+        // 2. Non-abort STREAM_RESUME clears tx_closed so pending_transfers does NOT clobber resume.
+        // Put f2 in flight so file3 queues into `pending_transfers`, then clear in_flight and send
+        // non-abort STREAM_RESUME before resumed bytes arrive.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(f2, g2, 0, Vec::new(), false, Some(subs2));
+        }
+        let resume_cb_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let abort_events: Arc<Mutex<Vec<(u8, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let tx_done_events: Arc<Mutex<Vec<(u8, u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let rc = Arc::clone(&resume_cb_count);
+            let ae = Arc::clone(&abort_events);
+            let td = Arc::clone(&tx_done_events);
+            eng.set_callbacks(EngineCallbacks {
+                on_stream_resume_req: Some(Arc::new(move |_sid, _off| {
+                    rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+                on_stream_abort: Some(Arc::new(move |sid, side, by| {
+                    ae.lock().unwrap().push((sid, side, by));
+                })),
+                on_stream_tx_done: Some(Arc::new(move |sid, tid, bytes| {
+                    td.lock().unwrap().push((sid, tid, bytes));
+                })),
+                ..Default::default()
+            });
+        }
+        let (_, tid3) = eng
+            .send_stream_data_with_transfer_id(2, b"file3_queued", true, Some(false), Some(false))
+            .unwrap();
+        assert!(tid3.is_some());
+        let tid2 = eng.core.state.lock().unwrap().streams[&2]
+            .tx_active_transfer_id
+            .expect("active file2 must have a transfer_id");
+        let mut resume_f = L2Frame::new(FrameType::StreamResume, peer.clone(), me.clone());
+        resume_f.session_id = 0x7777;
+        resume_f.stream_id = 2;
+        resume_f.seq = 99;
+        resume_f.meta = vec![cbor_kv("rx_offset", CborValue::Integer(2.into()))];
+        let rx_ok = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 18.0,
+            evm_db: -20.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.1,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        // 2. Mid-transfer non-abort STREAM_RESUME is handled atomically inside the daemon (#136):
+        //    rewinds file2 to offset 2 (`b"le2"`), keeps `tx_closed = true`, preserves `file3_queued`,
+        //    and does NOT fire `on_stream_resume_req` so multiple attached clients can never collide!
+        eng.core.handle_stream_resume(&resume_f, &rx_ok);
+        assert_eq!(
+            resume_cb_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "active mid-transfer resume must be handled once in daemon without broadcasting client resubmit"
+        );
+        let (f2_resumed, g_res, subs_res) = {
+            let mut st = eng.core.state.lock().unwrap();
+            assert!(st.streams[&2].tx_closed, "daemon-side resume must preserve tx_closed");
+            assert_eq!(st.streams[&2].tx_offset, 2);
+            assert_eq!(st.streams[&2].pending_transfers.len(), 1);
+            st.pick_next_data_frame_locked()
+                .expect("daemon-rewound file2 suffix must be immediately schedulable")
+        };
+        assert_eq!(f2_resumed.stream_offset, 2);
+        assert_eq!(f2_resumed.payload, b"le2");
+        assert_eq!(f2_resumed.tx_epoch() & 1, 1);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(f2_resumed.clone(), g_res, 0, Vec::new(), false, Some(subs_res));
+        }
+        // ACK resumed file2 suffix -> emits on_stream_tx_done(2, tid2, 5) AND promotes file3_queued!
+        let mut ack2 = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        ack2.session_id = 0x7777;
+        ack2.seq = 100;
+        ack2.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((f2_resumed.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&ack2);
+        assert_eq!(
+            *tx_done_events.lock().unwrap(),
+            vec![(2, tid2, 5)],
+            "completing file2 must emit STREAM_TX_DONE keyed to tid2"
+        );
+        let (f3, g3, subs3) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .expect("file3 must promote after resumed file2 is ACKed");
+        assert_eq!(f3.stream_offset, 0);
+        assert_eq!(f3.payload, b"file3_queued");
+        assert_eq!(
+            f3.tx_epoch() & 1,
+            0,
+            "file3 must flip tx_epoch from file2's epoch 1 to 0"
+        );
+
+        // 3. Out-of-range STREAM_RESUME (rx_offset=99 > len("file3_queued")) while file4 is queued
+        //    behind file3 must explicitly abort the TX queue instead of stranding file4 (#136 P1 #4).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(f3, g3, 0, Vec::new(), false, Some(subs3));
+        }
+        eng.send_stream_data(2, b"file4_behind", true, Some(false), Some(false))
+            .unwrap();
+        let mut bad_resume = L2Frame::new(FrameType::StreamResume, peer.clone(), me.clone());
+        bad_resume.session_id = 0x7777;
+        bad_resume.stream_id = 2;
+        bad_resume.seq = 101;
+        bad_resume.meta = vec![cbor_kv("rx_offset", CborValue::Integer(99.into()))];
+        eng.core.handle_stream_resume(&bad_resume, &rx_ok);
+        assert_eq!(
+            *abort_events.lock().unwrap(),
+            vec![(2, "tx".to_owned(), "local".to_owned())],
+            "invalid-offset resume must explicitly abort TX stream queue"
+        );
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.streams[&2].pending_transfers.is_empty(), "file4 must not be stranded");
+            assert_eq!(st.stream_tx_unacked_bytes_locked(2), 0);
+        }
+        // Still only tid2 completed (file3/file4 were aborted, NEVER emitted STREAM_TX_DONE).
+        assert_eq!(tx_done_events.lock().unwrap().len(), 1);
+
+        // 4. Partial SACK (ack_bitmap=0b10 ACKing only final 50 B subframe of a 306 B DATA_BURST)
+        //    must NOT fire STREAM_TX_DONE until the missing 256 B subframe is also ACKed (#136 P1 #2).
+        let (_, tid_p) = eng
+            .send_stream_data_with_transfer_id(2, &[b'P'; 306], true, Some(false), Some(false))
+            .unwrap();
+        let tid_p = tid_p.expect("306 B FIN transfer must receive transfer_id");
+        let (burst_f, burst_g, burst_subs) = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm = crate::acm::AcmController::new(
+                GearId::G2,
+                GearId::G0,
+                GearId::G7,
+                false,
+                true,
+                0.25,
+            );
+            // Force a 2-subframe burst (256 B + 50 B) matching Grok's reproduction.
+            let s = st.streams.get_mut(&2).unwrap();
+            s.tx_buf.clear();
+            let sf0 = SubframeState {
+                stream_id: 2,
+                stream_offset: 0,
+                raw_data: vec![b'P'; 256],
+                was_fin: false,
+                urgent: false,
+                epoch: s.tx_epoch,
+            };
+            let sf1 = SubframeState {
+                stream_id: 2,
+                stream_offset: 256,
+                raw_data: vec![b'P'; 50],
+                was_fin: true,
+                urgent: false,
+                epoch: s.tx_epoch,
+            };
+            let mut bf = L2Frame::new(FrameType::DataBurst, me.clone(), peer.clone());
+            bf.seq = st.alloc_seq();
+            bf.session_id = 0x7777;
+            (bf, GearId::G2, vec![sf0, sf1])
+        };
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(burst_f.clone(), burst_g, 0, Vec::new(), false, Some(burst_subs));
+        }
+        let mut partial_sack = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        partial_sack.session_id = 0x7777;
+        partial_sack.seq = 102;
+        partial_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((burst_f.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(2.into())),
+            cbor_kv("ack_bitmap", CborValue::Integer(0b10.into())),
+        ];
+        eng.core.handle_sack(&partial_sack);
+        assert_eq!(
+            eng.core.state.lock().unwrap().streams[&2].tx_acked_offset,
+            306,
+            "tx_acked_offset tracks highest ACKed end offset (306)"
+        );
+        assert_eq!(
+            eng.stream_tx_unacked_bytes(2),
+            256,
+            "256 B subframe must remain unacked"
+        );
+        assert!(
+            !tx_done_events.lock().unwrap().iter().any(|&(_, tid, _)| tid == tid_p),
+            "partial SACK MUST NOT emit STREAM_TX_DONE while 256 B remain unacked"
+        );
+        // Now send & ACK the missing 256 B retry subframe -> STREAM_TX_DONE fires!
+        let (retry_f, retry_g, retry_subs) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(retry_f.clone(), retry_g, 0, Vec::new(), false, Some(retry_subs));
+        }
+        let mut final_sack = L2Frame::new(FrameType::Sack, peer, me);
+        final_sack.session_id = 0x7777;
+        final_sack.seq = 103;
+        final_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((retry_f.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&final_sack);
+        assert!(
+            tx_done_events
+                .lock()
+                .unwrap()
+                .contains(&(2, tid_p, 306)),
+            "STREAM_TX_DONE must fire once final missing subframe is ACKed"
+        );
+    }
+
+    #[test]
+    fn wide_to_narrow_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_134() {
+        let (caller, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x6262;
+            st.session_carrier_hz = USB_CARRIER_HZ as f64;
+        }
+
+        // Send a wide G2 DATA frame (> N1's 200 B chunk cap so re-chunking splits it too).
+        let payload = vec![b'K'; 260];
+        caller
+            .send_stream_data(2, &payload, true, Some(false), Some(false))
+            .unwrap();
+        let (wide_frm, wide_gear, wide_subs) = caller
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(wide_gear.is_wide(), "initial frame must be wide, got {wide_gear:?}");
+        let old_seq = wide_frm.seq;
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.set_in_flight_locked(wide_frm, wide_gear, 0, Vec::new(), false, Some(wide_subs));
+        }
+
+        // Simulate matching-session SHORT_SACK NACK (ok=false, next_rv=1, rec_gear=N1) switching
+        // session to 500 Hz narrow v2, then feeding the synthesized SACK through handle_sack.
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_forced_narrow = true;
+            st.narrow_only = true;
+            st.peer_narrow_v2 = true;
+            st.acm = st.new_narrow_acm_locked(true);
+            st.control_gear = GearId::N1;
+        }
+        let mut synth = L2Frame::new(FrameType::Sack, peer, me);
+        synth.session_id = 0x6262;
+        synth.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        synth.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((old_seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(1.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("rec_gear", CborValue::Text("N1".to_owned())),
+            cbor_kv("snr", CborValue::Float(12.0)),
+            cbor_kv("evm", CborValue::Float(-14.0)),
+        ];
+        caller.core.handle_sack(&synth);
+
+        // Must NOT leave wide G2 frame in flight at RV1; next picked frame must be narrow RV0 with fresh seq!
+        let (narrow_only, in_flight_none, next_frm, next_gear, next_subs, max_chunk, max_subs) = {
+            let mut st = caller.core.state.lock().unwrap();
+            let (nf, ng, ns) = st
+                .pick_next_data_frame_locked()
+                .expect("re-queued wide data must be scheduled immediately at narrow gear");
+            (
+                st.narrow_only,
+                st.in_flight.is_none(),
+                nf,
+                ng,
+                ns,
+                st.acm.current_gear().max_chunk_bytes,
+                st.acm.current_gear().max_subframes,
+            )
+        };
+        assert!(narrow_only);
+        assert!(
+            in_flight_none,
+            "wide in_flight frame must be cleared on wide->narrow switch so G2 RV1 is never sent"
+        );
+        assert!(
+            next_gear.is_narrow(),
+            "next on-air gear after wide->narrow switch must be narrow, got {next_gear:?}"
+        );
+        assert_ne!(next_frm.seq, old_seq, "re-chunked narrow frame must allocate a fresh seq");
+        assert!(next_subs.len() <= max_subs);
+        assert!(
+            next_subs.iter().all(|s| s.raw_data.len() <= max_chunk),
+            "every re-chunked narrow subframe must fit narrow gear chunk cap ({max_chunk} B)"
+        );
+    }
+
+    #[test]
+    fn queued_stream_open_options_do_not_leak_between_transfers_issue_136() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x7373;
+        }
+
+        // Open A compressible=true, urgent=false and place it in flight.
+        eng.open_stream(2, "a.txt", true, false, 0);
+        eng.send_stream_data(2, &[b'A'; 120], true, None, None)
+            .unwrap();
+        let (fa, ga, subsa) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(!fa.is_urgent());
+        assert!(fa.payload.len() < 40, "A should be compressed, got {} B", fa.payload.len());
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(fa.clone(), ga, 0, Vec::new(), false, Some(subsa));
+        }
+
+        // While A is draining, open B with compressible=false, urgent=true and send with None overrides.
+        eng.open_stream(2, "b.bin", false, true, 0);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.streams[&2].compressible, "B's open must not mutate active A's compressible");
+            assert!(!st.streams[&2].urgent, "B's open must not mutate active A's urgent");
+        }
+        eng.send_stream_data(2, &[b'B'; 120], true, None, None)
+            .unwrap();
+
+        // ACK A -> B must promote with compressible=false (120 B raw) and urgent=true!
+        let mut sack_a = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        sack_a.session_id = 0x7373;
+        sack_a.seq = 1;
+        sack_a.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((fa.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&sack_a);
+        let (fb, gb, subsb) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(fb.is_urgent(), "B must inherit urgent=true from its queued STREAM_OPEN");
+        assert_eq!(
+            fb.comp_alg(),
+            COMP_NONE,
+            "B must remain uncompressed (compressible=false)"
+        );
+        assert_eq!(fb.payload.len(), 120);
+
+        // Put B in flight, queue C with compressible=true, urgent=false, ACK B -> C must revert!
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(fb.clone(), gb, 0, Vec::new(), false, Some(subsb));
+        }
+        eng.open_stream(2, "c.txt", true, false, 0);
+        eng.send_stream_data(2, &[b'C'; 120], true, None, None)
+            .unwrap();
+        let mut sack_b = L2Frame::new(FrameType::Sack, peer, me);
+        sack_b.session_id = 0x7373;
+        sack_b.seq = 2;
+        sack_b.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((fb.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&sack_b);
+        let (fc, _, _) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(!fc.is_urgent(), "C must not inherit urgent=true from B");
+        assert!(fc.payload.len() < 40, "C must be compressed, got {} B", fc.payload.len());
     }
 }
