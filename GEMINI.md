@@ -1077,6 +1077,60 @@ daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm
 
 ## [PR #138](https://github.com/NT7S/open-hf-2800/pull/138) review — scanning gateways and auto-start (2026-12-24)
 
+### Re-review at `8375a31` — request changes
+
+[PR #139](https://github.com/NT7S/open-hf-2800/pull/139) contains the notes; the code is in
+[PR #138](https://github.com/NT7S/open-hf-2800/pull/138). The original N1 replay now goes
+from `PENDING` at 0.90 s to `CONNECTED` at 17.35 s without cancellation. The queued
+`CONN_ACK` during turnaround no longer triggers a second CONNECT. The G1 gap is now 2 s,
+the unconditional first-pass claim is gone, and both HUD paths use Setup validation before
+marking completion and saving. The invalid-endpoint GUI regression passed.
+
+1. **P1 — G0 still releases the scanner before the retry.**
+   `native/crates/ohf-modemd/src/winlink.rs:705–729` and `modem/open_hf_l2/winlink_shim.py:284–299`
+   extend the 15 s cap only once the retry locks, and measure both caps from the first lock.
+   With `winlink` enabled, both engines produced **15.14 s** G0 fallback bursts for `W1AAA`
+   calling `HB9AK`. Replaying the first with its final 35% corrupted, then a clean retry
+   after 3.73 s, gave `PENDING` at 0.90 s, `HDR_ONLY` at 15.30 s and `CANCELPENDING` at
+   15.90 s. Only by staying tuned did the receiver lock again at 20.20 s and connect at
+   34.15 s. Even the 25 s cap would expire too early. Give the first valid header-only
+   result its full bounded grace, then budget one bounded capture from retry lock. Test
+   actual G0 timing separately from N1, including the stuck-detector limit.
+
+2. **P2 — A deferred DATA repair skips the requested redundancy version.**
+   `native/crates/ohf-l2/src/engine.rs:8811–8848,8930–8933` and
+   `modem/open_hf_l2/link_engine.py:4179–4195,4232–4235` consume `nack_ready`, advance
+   retry state and stamp the send time before the gate, but only undo the attempt count.
+   In Python, after DATA RV0 and a NACK requesting RV1, I queued a noise burst during
+   turnaround. No repair went out. After draining the noise the sender waited nearly 6 s,
+   then sent RV2 instead of RV1. Preserve the pending repair and previous TX timestamp
+   across RX deferral. Assert that the first clear tick sends RV1 without a timeout.
+
+3. **P2 — The final timeout can discard an ACK already in the RX queue.**
+   `engine.rs:7819–7822,8729–8749` and `link_engine.py:3643–3646,4125–4146` process one
+   packet, then can tear down the session before the new pre-TX gate runs. Queue noise
+   followed by a valid peer `CONN_ACK` on the last attempt and advance past the deadline.
+   Both engines timed out with the ACK still queued; removing only the noise produced
+   `CONNECTED`. Reproduced with one attempt in Rust and also all 15 default attempts in
+   Python. Check pending RX before committing a timeout or replacing the in-flight sequence,
+   with a bounded drain so continuous unrelated traffic cannot stall the watchdog.
+
+4. **P3 — The scanner sweep measures preamble starts, not detector locks.**
+   `engine.rs:18790–18816` counts a preamble starting at the dwell boundary as a hit.
+   For a 2.05 s Winlink G1 frame and 2 s gap, I replayed 40 evenly spaced 4 s windows
+   through Python's `MultiSlotBurstDetector` (50 ms blocks, 250 ms scan interval).
+   It locked on 38/40 clean windows without radio overhead and 32/40 with the default
+   0.73 s of lead, padding and tail. Treat the arithmetic sweep as an idealized estimate;
+   test actual lock before the deadline before quoting a scanner acquisition rate.
+
+**Checks at `8375a31`:** Nine focused Rust library/GUI tests passed. Two of three
+standalone Winlink tests passed; the same early-cancellation assertion noted below still
+failed in debug. Python: 70/71 passed together; `test_issue4_deep_fade_completes_both_ways`
+failed at −5 dB but passed on an isolated rerun. Neither test failure is attributed to
+this patch without further evidence.
+
+### Original review at `2920f06` (historical)
+
 **Request changes** at `2920f06`. Line numbers refer to that revision. Keep the Rust and
 Python fixes in sync for items 1–3.
 
