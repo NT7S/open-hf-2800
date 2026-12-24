@@ -9218,7 +9218,10 @@ impl EngineCore {
                             st.acm.set_extended_narrow(true);
                         }
                         st.frames_rx += 1;
+                        st.consecutive_link_timeouts = 0;
                         st.last_peer_rx_mono = Some(self.clock.now());
+                        st.busy_tx_wait_since = None;
+                        st.rx_defer_wait_since = None;
                         let mut meta = vec![
                             cbor_kv("ack_seq", CborValue::Integer((ss.ack_seq as i64).into())),
                             cbor_kv("ok", CborValue::Bool(ss.ok)),
@@ -19386,5 +19389,154 @@ mod tests {
         eng.run_tick(Duration::ZERO); // drains 1 noise + CONN_ACK -> CONNECTED!
         assert_eq!(eng.link_state(), LinkState::Connected);
         assert_eq!(rig.tx_count.load(Ordering::SeqCst), 2, "must reach CONNECTED without a 3rd CONNECT TX");
+    }
+
+    #[test]
+    fn matching_short_sack_clears_rx_defer_watchdog_for_later_backlog_issue_138() {
+        use crate::clock::SimClock;
+        use ohf_phy::ShortSack;
+        use std::collections::VecDeque;
+
+        // Grok PR #138 watchdog recheck at 305aed7:
+        // 1. 500 Hz v2 session sends DATA #1; 9 noise packets + peer Short-SACK arrive when retry
+        //    is due -> tick 1 defers retry (stamping rx_defer_wait_since), tick 2 drains noise +
+        //    Short-SACK (acking all DATA and clearing rx_defer_wait_since).
+        // 2. Advance 40 s (> 36 s watchdog interval) with no outstanding DATA.
+        // 3. Queue new DATA #2 and a fresh batch of 9 noise packets -> must NOT drop to IDLE;
+        //    second batch gets a fresh timeout budget and DATA #2 transmits once queue drains!
+        struct BacklogRig {
+            tx_count: AtomicU64,
+            rx_q: Mutex<VecDeque<RxBurstPacket>>,
+        }
+        impl L2RigBackend for BacklogRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {
+                self.tx_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                self.rx_q.lock().unwrap().pop_front()
+            }
+            fn has_pending_rx(&self) -> bool {
+                !self.rx_q.lock().unwrap().is_empty()
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_105_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let make_noise = || {
+            RxBurstPacket::from_baseband(
+                vec![num_complex::Complex64::new(0.0, 0.0); 1000],
+                USB_CARRIER_HZ as f64,
+                ohf_phy::DecodeMode::Narrow,
+            )
+        };
+
+        let clock = Arc::new(SimClock::new());
+        let rig = Arc::new(BacklogRig {
+            tx_count: AtomicU64::new(0),
+            rx_q: Mutex::new(VecDeque::new()),
+        });
+        let mut cfg = EngineConfig::new("W1AAA");
+        cfg.narrow_only = true;
+        cfg.ack_timeout_sec = 6.0;
+        cfg.max_link_timeouts = 3;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(
+            cfg,
+            rig.clone(),
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("HB9AK").unwrap());
+            st.session_id = 0x55AA;
+            st.connect_originator = "local".to_owned();
+            st.peer_narrow_v2 = true;
+            st.acm.set_extended_narrow(true);
+            st.last_peer_rx_mono = Some(clock.now());
+        }
+
+        // Send DATA #1.
+        eng.send_stream_data(1, b"first narrow payload", false, None, Some(false))
+            .unwrap();
+        eng.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+        let seq1 = eng.core.state.lock().unwrap().in_flight.as_ref().unwrap().seq;
+
+        // Queue 9 noise packets ahead of a real peer Short-SACK when DATA #1 retry is due.
+        let phy = ohf_phy::HarqPhyModem::new(8);
+        let ss = ShortSack {
+            session_id: 0x55AA,
+            ack_seq: seq1,
+            ok: true,
+            next_rv: 0,
+            sub_count: 1,
+            ack_bitmap: 0x01,
+            rec_gear: GearId::N2,
+            snr_db: Some(12.0),
+            evm_db: Some(-16.0),
+            robust_bpsk: false,
+        };
+        let ss_iq = phy
+            .encode_narrow_short_sack(&ss, USB_CARRIER_HZ as f64, 0.0)
+            .baseband_iq;
+        {
+            let mut q = rig.rx_q.lock().unwrap();
+            for _ in 0..9 {
+                q.push_back(make_noise());
+            }
+            q.push_back(RxBurstPacket::from_baseband(
+                ss_iq,
+                USB_CARRIER_HZ as f64,
+                ohf_phy::DecodeMode::Narrow,
+            ));
+        }
+
+        clock.advance_secs_f64(6.5);
+        eng.run_tick(Duration::ZERO); // drains 8 noise, defers retry (stamps rx_defer_wait_since)
+        assert!(eng.core.state.lock().unwrap().rx_defer_wait_since.is_some());
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+
+        eng.run_tick(Duration::ZERO); // drains 1 noise + Short-SACK -> ACKs DATA #1 & clears timer!
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        assert!(eng.core.state.lock().unwrap().in_flight.is_none());
+        assert!(
+            eng.core.state.lock().unwrap().rx_defer_wait_since.is_none(),
+            "matching peer Short-SACK must clear rx_defer_wait_since"
+        );
+
+        // Advance 40 s (> 36 s watchdog limit) with no outstanding DATA, then send DATA #2 behind 9 noise packets.
+        clock.advance_secs_f64(40.0);
+        eng.send_stream_data(1, b"second narrow payload after quiet", false, None, Some(false))
+            .unwrap();
+        {
+            let mut q = rig.rx_q.lock().unwrap();
+            for _ in 0..9 {
+                q.push_back(make_noise());
+            }
+        }
+        eng.run_tick(Duration::ZERO); // drains 8 noise, defers DATA #2 with a FRESH watchdog budget!
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Connected,
+            "second backlog after Short-SACK + 40 s quiet must NOT trip stale RX watchdog"
+        );
+        assert_eq!(rig.tx_count.load(Ordering::SeqCst), 1);
+
+        eng.run_tick(Duration::ZERO); // drains final noise packet and transmits DATA #2!
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        assert_eq!(
+            rig.tx_count.load(Ordering::SeqCst),
+            2,
+            "DATA #2 must transmit cleanly once second backlog drains"
+        );
     }
 }

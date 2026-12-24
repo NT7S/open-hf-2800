@@ -5213,7 +5213,10 @@ class OpenHFLinkEngine:
                         self.peer_narrow_v2 = True
                         self.acm.set_extended_narrow(True)
                     self.frames_rx += 1
+                    self._consecutive_link_timeouts = 0
                     self._last_peer_rx_mono = time.monotonic()
+                    self._busy_tx_wait_since = 0.0
+                    self._rx_defer_wait_since = 0.0
                     smeta: dict[str, Any] = {
                         "ack_seq": int(ss.ack_seq),
                         "ok": bool(ss.ok),

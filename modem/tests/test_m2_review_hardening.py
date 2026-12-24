@@ -1488,6 +1488,61 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
         fake_now[0] += 5.0
         eng_b._run_tick()
         assert eng_b.state == "CONNECTING" and rig_b.tx_count == 2
+
+        # Grok PR #138 watchdog recheck at 305aed7 (Python): matching narrow Short-SACK must clear
+        # _rx_defer_wait_since so a second backlog 40 s later gets a fresh budget and transmits DATA #2.
+        from open_hf_l2.phy_bridge import ShortSack
+
+        while not rig_b._rx_q.empty():
+            rig_b._rx_q.get_nowait()
+        rig_b.tx_count = 0
+        eng_ss = OpenHFLinkEngine("W1AAA", rig_b, ack_timeout_sec=6.0, max_link_timeouts=3, narrow_only=True)
+        with eng_ss._lock:
+            eng_ss.state = "CONNECTED"
+            eng_ss.peer_addr = CallsignAddress.parse("HB9AK")
+            eng_ss.session_id = 0x55AA
+            eng_ss.connect_originator = "local"
+            eng_ss.peer_narrow_v2 = True
+            eng_ss.acm.set_extended_narrow(True)
+            eng_ss._last_peer_rx_mono = fake_now[0]
+        eng_ss.send_stream_data(1, b"first narrow payload", fin=False, compressible=False)
+        eng_ss._run_tick()
+        assert rig_b.tx_count == 1
+        seq1 = eng_ss._in_flight.seq
+
+        ss_obj = ShortSack(
+            session_id=0x55AA,
+            ack_seq=seq1,
+            ok=True,
+            next_rv=0,
+            sub_count=1,
+            ack_bitmap=0x01,
+            rec_gear="N2",
+            snr_db=12.0,
+            evm_db=-16.0,
+            robust_bpsk=False,
+        )
+        ss_tx = phy.encode_narrow_short_sack(ss_obj, carrier_hz=1500.0)
+        narrow_noise = lambda: RxBurstPacket(samples=np.zeros(1000, dtype=np.complex64), fs_hz=48000.0, timestamp=fake_now[0], carrier_hz=1500.0, is_baseband=True, mode_hint="narrow")
+        for _ in range(9):
+            rig_b._rx_q.put(narrow_noise())
+        rig_b._rx_q.put(RxBurstPacket(samples=ss_tx.baseband_iq, fs_hz=48000.0, timestamp=fake_now[0], carrier_hz=1500.0, is_baseband=True, mode_hint="narrow"))
+
+        fake_now[0] += 6.5
+        eng_ss._run_tick()  # drains 8 noise, defers retry (stamps _rx_defer_wait_since)
+        assert eng_ss._rx_defer_wait_since > 0.0 and rig_b.tx_count == 1
+        eng_ss._run_tick()  # drains 1 noise + Short-SACK -> clears _rx_defer_wait_since!
+        assert eng_ss.state == "CONNECTED" and eng_ss._in_flight is None
+        assert eng_ss._rx_defer_wait_since == 0.0, "matching Short-SACK must clear _rx_defer_wait_since"
+
+        fake_now[0] += 40.0
+        eng_ss.send_stream_data(1, b"second narrow payload", fin=False, compressible=False)
+        for _ in range(9):
+            rig_b._rx_q.put(narrow_noise())
+        eng_ss._run_tick()  # drains 8 noise, defers DATA #2 with fresh watchdog budget
+        assert eng_ss.state == "CONNECTED" and rig_b.tx_count == 1
+        eng_ss._run_tick()  # drains last noise and transmits DATA #2
+        assert eng_ss.state == "CONNECTED" and rig_b.tx_count == 2
     finally:
         le_mod.time.monotonic = orig_mono
 
