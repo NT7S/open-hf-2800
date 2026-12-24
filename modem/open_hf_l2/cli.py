@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+from dataclasses import dataclass
 import math
 import json
 import os
@@ -1092,6 +1093,144 @@ def shutdown_summary(reason: str, status: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _TrackedFileTx:
+    name: str
+    total: int
+    payload: bytes
+    last_done: int = -1
+
+
+class _FifoFileTxTracker:
+    """FIFO outgoing Stream #2 progress tracker for interactive `ohf-chat` (`/sendfile`).
+
+    Uses daemon `stream_tx_unacked["2"]` (plus locally unsubmitted bytes) so back-to-back
+    unequal-sized files advance strictly in FIFO order, never misattribute file A's `acked`
+    count to file B, and handle status snapshots that skip an epoch boundary (#136).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.items: list[_TrackedFileTx] = []
+        self.unsubmitted_bytes: int = 0
+        self.resume_in_flight: bool = False
+
+    def begin_enqueue(self, name: str, payload: bytes) -> _TrackedFileTx:
+        item = _TrackedFileTx(name=name, total=len(payload), payload=payload)
+        with self._lock:
+            self.items.append(item)
+            self.unsubmitted_bytes += len(payload)
+        return item
+
+    def finish_enqueue(self, item: _TrackedFileTx, ok: bool) -> None:
+        with self._lock:
+            self.unsubmitted_bytes = max(0, self.unsubmitted_bytes - item.total)
+            if not ok and item in self.items:
+                self.items.remove(item)
+
+    def begin_resume(self, rx_offset: int) -> tuple[str, bytes] | None:
+        """Pause FIFO completion for a `STREAM_RESUME_REQ` and return `(name, suffix)` for the head file."""
+        with self._lock:
+            if not self.items:
+                return None
+            head = self.items[0]
+            if 0 <= rx_offset <= len(head.payload):
+                self.resume_in_flight = True
+                head.last_done = rx_offset
+                return head.name, head.payload[rx_offset:]
+            self.items.pop(0)
+            self.resume_in_flight = False
+            return None
+
+    def finish_resume(self, ok: bool) -> str | None:
+        with self._lock:
+            self.resume_in_flight = False
+            if not ok and self.items:
+                return self.items.pop(0).name
+            return None
+
+    def fail_all(self) -> list[str]:
+        with self._lock:
+            names = [it.name for it in self.items]
+            self.items.clear()
+            self.unsubmitted_bytes = 0
+            self.resume_in_flight = False
+            return names
+
+    def apply_link_status(self, ev: dict[str, Any]) -> list[str]:
+        """Process a `LINK_STATUS` snapshot and return formatted `[FILE TX]` status lines."""
+        lines: list[str] = []
+        with self._lock:
+            if not self.items or self.resume_in_flight:
+                return lines
+            if ev.get("state") != "CONNECTED":
+                return lines
+            unacked_map = ev.get("stream_tx_unacked")
+            if isinstance(unacked_map, dict) and str(FILE_STREAM_ID) in unacked_map:
+                daemon_unacked = int(unacked_map[str(FILE_STREAM_ID)])
+            else:
+                queued_map = ev.get("stream_tx_queued")
+                if not isinstance(queued_map, dict) or str(FILE_STREAM_ID) not in queued_map:
+                    return lines
+                daemon_unacked = int(queued_map[str(FILE_STREAM_ID)])
+            total_unacked = max(0, daemon_unacked) + self.unsubmitted_bytes
+            while self.items:
+                head = self.items[0]
+                remaining_after = sum(it.total for it in self.items[1:])
+                if total_unacked <= remaining_after:
+                    self.items.pop(0)
+                    lines.append(
+                        f"[FILE TX] Sent {head.name} (100% ACKed, Gear={ev.get('tx_gear')}, HARQ={ev.get('harq_repairs_tx')})"
+                    )
+                    continue
+                active_remaining = total_unacked - remaining_after
+                done = max(0, min(head.total, head.total - active_remaining))
+                if done != head.last_done and head.total > 0:
+                    head.last_done = done
+                    pct = min(100.0, 100.0 * done / float(head.total))
+                    lines.append(
+                        f"[FILE TX] {head.name} {done:,} / {head.total:,} B ({pct:.0f}%) | Gear={ev.get('tx_gear')}"
+                    )
+                break
+        return lines
+
+
+class _SingleFileSendTracker:
+    """Completion tracker for single-file `ohf-file send` (`_file_send`).
+
+    Completes cleanly even if another client queues a follow-up file behind ours on Stream #2
+    or a status poll skips the epoch rollover boundary (#136).
+    """
+
+    def __init__(self, total_stream: int, offset: int = 0) -> None:
+        self.total_stream = int(total_stream)
+        self.offset = int(offset)
+        self.last_acked = int(offset)
+
+    def on_resume(self, new_offset: int) -> None:
+        self.offset = int(new_offset)
+        self.last_acked = int(new_offset)
+
+    def update(self, st: dict[str, Any]) -> tuple[int, bool]:
+        """Update from a `get_status()` dict. Returns `(progress_acked_or_minus1, completed)`."""
+        acked = int(st.get("stream_tx_acked", {}).get(str(FILE_STREAM_ID), self.last_acked))
+        unacked_map = st.get("stream_tx_unacked")
+        if isinstance(unacked_map, dict) and str(FILE_STREAM_ID) in unacked_map:
+            unacked = int(unacked_map[str(FILE_STREAM_ID)])
+        else:
+            unacked = int(st.get("stream_tx_queued", {}).get(str(FILE_STREAM_ID), 0))
+        epoch_rolled = (acked < self.last_acked) or (acked + unacked < self.total_stream)
+        completed = (acked >= self.total_stream) or epoch_rolled
+        if completed:
+            shown = self.total_stream if self.last_acked < self.total_stream else -1
+            self.last_acked = self.total_stream
+            return shown, True
+        if acked > self.last_acked:
+            self.last_acked = acked
+            return acked, False
+        return -1, False
+
+
 def cli_chat(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="open-hf-2800 Profile 1 Interactive HF Chat")
     p.add_argument("--host", default="127.0.0.1")
@@ -1105,7 +1244,7 @@ def cli_chat(argv: list[str] | None = None) -> int:
         cli.connect_peer(args.peer)
 
     stop = threading.Event()
-    active_send: dict[str, Any] = {"name": None, "total": 0, "last_acked": -1}
+    file_tracker = _FifoFileTxTracker()
 
     def _event_printer() -> None:
         last_rx_pct = -20.0
@@ -1126,7 +1265,28 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 dst_s = f"->{ev.get('dst')}" if ev.get("dst") else ""
                 print(f"\r[DGRAM {ev.get('src')}{dst_s} | SNR {ev.get('snr_db')} dB] {txt}\n> ", end="", flush=True)
             elif et == "STATE":
-                print(f"\r[LINK] State={ev.get('state')} Peer={ev.get('peer')}\n> ", end="", flush=True)
+                st_name = ev.get("state")
+                print(f"\r[LINK] State={st_name} Peer={ev.get('peer')}\n> ", end="", flush=True)
+                if st_name not in ("CONNECTED", "CONNECTING"):
+                    for fname in file_tracker.fail_all():
+                        print(f"\r[FILE TX] Failed {fname} (link disconnected)\n> ", end="", flush=True)
+            elif et == "STREAM_ABORT" and int(ev.get("stream_id", -1)) == FILE_STREAM_ID:
+                if str(ev.get("side", "")).lower() == "tx":
+                    for fname in file_tracker.fail_all():
+                        print(f"\r[FILE TX] Aborted {fname}\n> ", end="", flush=True)
+            elif et == "STREAM_RESUME_REQ" and int(ev.get("stream_id", -1)) == FILE_STREAM_ID:
+                rx_off = int(ev.get("rx_offset", 0))
+                res = file_tracker.begin_resume(rx_off)
+                if res is not None:
+                    rname, suffix = res
+                    print(f"\r[FILE TX] Peer requested resume of {rname} at {rx_off:,} B\n> ", end="", flush=True)
+                    try:
+                        cli.open_stream(FILE_STREAM_ID, name=rname, compressible=True, urgent=False, resume_offset=rx_off)
+                        cli.send_stream_data(FILE_STREAM_ID, suffix, fin=True)
+                        file_tracker.finish_resume(True)
+                    except Exception as exc:
+                        failed = file_tracker.finish_resume(False)
+                        print(f"\r[FILE TX] Resume failed for {failed or rname}: {exc}\n> ", end="", flush=True)
             elif et == "FILE_RX":
                 phase = ev.get("phase")
                 if phase == "start":
@@ -1152,25 +1312,9 @@ def cli_chat(argv: list[str] | None = None) -> int:
                         end="",
                         flush=True,
                     )
-            elif et == "LINK_STATUS" and active_send["name"] is not None:
-                acked = int(ev.get("stream_tx_acked", {}).get(str(FILE_STREAM_ID), 0))
-                total = int(active_send["total"])
-                if acked != active_send["last_acked"] and total > 0:
-                    active_send["last_acked"] = acked
-                    pct = min(100.0, 100.0 * acked / float(total))
-                    if acked >= total:
-                        print(
-                            f"\r[FILE TX] Sent {active_send['name']} (100% ACKed, Gear={ev.get('tx_gear')}, HARQ={ev.get('harq_repairs_tx')})\n> ",
-                            end="",
-                            flush=True,
-                        )
-                        active_send["name"] = None
-                    else:
-                        print(
-                            f"\r[FILE TX] {active_send['name']} {acked:,} / {total:,} B ({pct:.0f}%) | Gear={ev.get('tx_gear')}\n> ",
-                            end="",
-                            flush=True,
-                        )
+            elif et == "LINK_STATUS":
+                for msg in file_tracker.apply_link_status(ev):
+                    print(f"\r{msg}\n> ", end="", flush=True)
 
     threading.Thread(target=_event_printer, daemon=True).start()
     print(
@@ -1203,9 +1347,15 @@ def cli_chat(argv: list[str] | None = None) -> int:
                 except FileTooLargeError as exc:
                     print(f"[FILE TX] Cannot send {fpath.name}: {exc}")
                     continue
-                active_send.update({"name": fpath.name, "total": len(stream_bytes), "last_acked": -1})
-                cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=True, urgent=False, resume_offset=0)
-                cli.send_stream_data(FILE_STREAM_ID, stream_bytes, fin=True)
+                tracked = file_tracker.begin_enqueue(fpath.name, stream_bytes)
+                try:
+                    cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=True, urgent=False, resume_offset=0)
+                    cli.send_stream_data(FILE_STREAM_ID, stream_bytes, fin=True)
+                except Exception as exc:
+                    file_tracker.finish_enqueue(tracked, ok=False)
+                    print(f"[FILE TX] Failed to queue {fpath.name}: {exc}")
+                    continue
+                file_tracker.finish_enqueue(tracked, ok=True)
                 print(
                     f"[FILE TX] Queued {fpath.name} ({fpath.stat().st_size:,} B, sha256={digest[:12]}...) "
                     f"on background Stream #2 — keep typing chat anytime!"
@@ -1286,6 +1436,19 @@ def _file_send(args: argparse.Namespace) -> int:
             else:
                 raise SystemExit("Timed out waiting for peer CONNECT")
 
+        st = cli.get_status()
+        active_unacked = int(
+            st.get("stream_tx_unacked", {}).get(
+                str(FILE_STREAM_ID),
+                st.get("stream_tx_queued", {}).get(str(FILE_STREAM_ID), 0),
+            )
+        )
+        if active_unacked > 0:
+            raise SystemExit(
+                f"Stream #{FILE_STREAM_ID} already has {active_unacked:,} B active/queued; "
+                "wait for the current transfer to finish before starting ohf-file send."
+            )
+
         offset = int(args.resume_offset)
         cli.open_stream(
             FILE_STREAM_ID,
@@ -1298,35 +1461,35 @@ def _file_send(args: argparse.Namespace) -> int:
         print(f"[SEND] {fpath.name} ({fpath.stat().st_size:,} B file, {total_stream:,} B stream, sha256={digest[:12]}...) from offset {offset}")
         cli.send_stream_data(FILE_STREAM_ID, stream_bytes[offset:], fin=True)
 
-        last_acked = offset
+        tracker = _SingleFileSendTracker(total_stream=total_stream, offset=offset)
         while True:
             ev = cli.next_event(timeout=0.25)
             if ev and ev.get("event") == "STREAM_RESUME_REQ" and ev.get("stream_id") == FILE_STREAM_ID:
                 new_off = int(ev["rx_offset"])
                 print(f"[SEND] Peer requested STREAM_RESUME at byte {new_off:,}")
                 offset = new_off
-                last_acked = new_off
+                tracker.on_resume(new_off)
                 cli.open_stream(FILE_STREAM_ID, name=fpath.name, compressible=not args.no_compress, resume_offset=new_off)
                 cli.send_stream_data(FILE_STREAM_ID, stream_bytes[new_off:], fin=True)
 
             st = cli.get_status()
-            acked = int(st.get("stream_tx_acked", {}).get(str(FILE_STREAM_ID), last_acked))
-            queued = int(st.get("stream_tx_queued", {}).get(str(FILE_STREAM_ID), 0))
-            if acked > last_acked:
-                last_acked = acked
+            if st.get("state") not in ("CONNECTED", "CONNECTING"):
+                raise SystemExit(f"Link disconnected ({st.get('state')}) before {fpath.name} completed.")
+            shown_acked, completed = tracker.update(st)
+            if shown_acked >= 0:
                 elapsed = max(time.monotonic() - t_start, 0.05)
-                pct = min(100.0, 100.0 * acked / float(max(total_stream, 1)))
-                eff_bps = 8.0 * max(0, acked - offset) / elapsed
+                pct = min(100.0, 100.0 * shown_acked / float(max(total_stream, 1)))
+                eff_bps = 8.0 * max(0, shown_acked - offset) / elapsed
                 snr = st.get("rx_snr_db")
                 snr_s = f" | SNR={snr:+.1f} dB" if snr is not None else ""
                 print(
-                    f"[SEND] {fpath.name}  {acked:,} / {total_stream:,} B ({pct:5.1f}%) | "
+                    f"[SEND] {fpath.name}  {shown_acked:,} / {total_stream:,} B ({pct:5.1f}%) | "
                     f"Gear={st.get('tx_gear')} ({st.get('tx_bps')} bps){snr_s} | "
                     f"HARQ={st.get('harq_repairs_tx')} | {eff_bps/1000.0:.2f} kbps eff",
                     flush=True,
                 )
 
-            if queued == 0 and st.get("in_flight_seq") is None and acked >= total_stream:
+            if completed:
                 elapsed = max(time.monotonic() - t_start, 0.05)
                 print(
                     f"[SEND] Transfer complete in {elapsed:.1f}s! Gear={st.get('tx_gear')} "

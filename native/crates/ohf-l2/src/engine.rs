@@ -698,6 +698,9 @@ pub struct StreamState {
     /// still draining or awaiting final SACK (#133). Promoted one at a time onto a flipped
     /// `tx_epoch` once the active transfer has 0 un-ACKed bytes.
     pub pending_transfers: std::collections::VecDeque<PendingStreamTransfer>,
+    /// Options (`compressible`, `urgent`) from a `STREAM_OPEN` received while the current
+    /// FIN-terminated transfer was still draining, waiting for the upcoming `STREAM_DATA` (#136).
+    pub pending_open_opts: Option<(bool, bool)>,
     pub rx_ooo: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -725,6 +728,7 @@ impl StreamState {
             tx_epoch: 0,
             tx_buf: Vec::new(),
             pending_transfers: std::collections::VecDeque::new(),
+            pending_open_opts: None,
             rx_ooo: BTreeMap::new(),
         }
     }
@@ -1191,7 +1195,8 @@ impl EngineState {
                 st.tx_offset = resume_offset;
                 st.tx_acked_offset = resume_offset;
                 st.tx_closed = false;
-                st.pending_transfers.clear();
+                // Preserve any queued follow-up transfers (`pending_transfers`) so resuming file A
+                // does not silently discard file B queued behind it (#136).
             } else if st.tx_closed
                 && st.tx_buf.is_empty()
                 && active_unacked == 0
@@ -1203,9 +1208,15 @@ impl EngineState {
                 st.tx_acked_offset = 0;
                 st.tx_closed = false;
                 st.tx_epoch ^= 1;
+                st.pending_open_opts = None;
             } else if !st.tx_closed {
                 st.compressible = compressible;
                 st.urgent = urgent;
+                st.pending_open_opts = None;
+            } else {
+                // Active FIN-terminated transfer is still draining/un-ACKed: preserve its options
+                // and remember the next transfer's `STREAM_OPEN` options until its data arrives (#136).
+                st.pending_open_opts = Some((compressible, urgent));
             }
         }
         self.streams.get_mut(&stream_id).unwrap()
@@ -1360,6 +1371,7 @@ impl EngineState {
             if !keep_queued {
                 st.tx_buf.clear();
                 st.pending_transfers.clear();
+                st.pending_open_opts = None;
             } else if st.tx_buf.is_empty() {
                 if let Some(next) = st.pending_transfers.pop_front() {
                     st.tx_closed = next.fin;
@@ -2073,6 +2085,46 @@ impl EngineState {
             removed = true;
         }
         removed
+    }
+
+    /// If the session is now 500 Hz narrow (`narrow_only == true`) while a wide-gear DATA /
+    /// DATA_BURST is still in flight, abandon that wide HARQ frame (moving its unacked subframes
+    /// back into `retry_subframes` and recording its seq for late-ACK recovery) so the next TX
+    /// re-chunks at the active narrow gear with a fresh `seq` and RV0 (#136).
+    fn requeue_wide_in_flight_for_narrow_locked(&mut self) -> bool {
+        if !self.narrow_only {
+            return false;
+        }
+        let Some(inf) = self.in_flight.as_ref() else {
+            return false;
+        };
+        if !inf.gear_id.is_wide() {
+            return false;
+        }
+        let inf = inf.clone();
+        let mut subs = inf.subframes;
+        if subs.is_empty() && !inf.raw_data.is_empty() && inf.frame.ftype == FrameType::Data {
+            subs.push(SubframeState {
+                stream_id: inf.frame.stream_id,
+                stream_offset: inf.frame.stream_offset as u64,
+                raw_data: inf.raw_data,
+                was_fin: inf.was_fin,
+                urgent: inf.frame.is_urgent(),
+                epoch: inf.frame.tx_epoch(),
+            });
+        }
+        if subs.is_empty() {
+            return false;
+        }
+        if self.recent_rechunked_seqs.len() >= 4 {
+            self.recent_rechunked_seqs.pop_front();
+        }
+        self.recent_rechunked_seqs
+            .push_back((inf.seq, inf.gear_id, subs.clone()));
+        subs.append(&mut self.retry_subframes);
+        self.retry_subframes = subs;
+        self.in_flight = None;
+        true
     }
 
     fn rechunk_in_flight_for_current_gear_locked(&mut self) -> bool {
@@ -3768,11 +3820,12 @@ impl OpenHFLinkEngine {
                                 back.urgent = urgent;
                             }
                         } else if !data.is_empty() {
+                            let open_opts = s.pending_open_opts.take();
                             s.pending_transfers.push_back(PendingStreamTransfer {
                                 data: data.to_vec(),
                                 fin,
-                                compressible,
-                                urgent,
+                                compressible: compressible.or_else(|| open_opts.map(|o| o.0)),
+                                urgent: urgent.or_else(|| open_opts.map(|o| o.1)),
                             });
                         }
                         Ok(s.total_queued_tx_bytes() as usize)
@@ -3785,6 +3838,12 @@ impl OpenHFLinkEngine {
                             s.tx_acked_offset = 0;
                             s.tx_closed = false;
                             s.tx_epoch ^= 1;
+                            if let Some((c, u)) = s.pending_open_opts.take() {
+                                s.compressible = c;
+                                s.urgent = u;
+                            }
+                        } else {
+                            s.pending_open_opts = None;
                         }
                         if let Some(u) = urgent {
                             s.urgent = u;
@@ -3871,6 +3930,7 @@ impl OpenHFLinkEngine {
                 }
                 s.tx_buf.clear();
                 s.pending_transfers.clear();
+                s.pending_open_opts = None;
                 s.tx_offset = 0;
                 s.tx_acked_offset = 0;
                 s.tx_closed = false;
@@ -11439,6 +11499,7 @@ impl EngineCore {
                     st.narrow_only = true;
                     st.acm = st.new_narrow_acm_locked(false);
                     st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
                 }
                 st.peer_supports_zstd = meta_string_list(frame, "comp")
                     .iter()
@@ -11706,6 +11767,7 @@ impl EngineCore {
                 if is_abort {
                     // Peer aborted its incoming transfer: restart on the epoch it now accepts.
                     s.pending_transfers.clear();
+                    s.pending_open_opts = None;
                     s.tx_epoch = match peer_epoch {
                         Some(next) => next,
                         None => (s.tx_epoch & 1) ^ 1,
@@ -12136,6 +12198,9 @@ impl EngineCore {
                     }
                 }
             }
+            // After applying ACK / partial-ACK / NACK accounting above, never leave a wide
+            // frame scheduled for HARQ retry once the session has switched to 500 Hz narrow.
+            st.requeue_wide_in_flight_for_narrow_locked();
         }
 
         if let Some(m) = narrow_switch_trace {
@@ -12291,6 +12356,7 @@ impl EngineCore {
                     let nv2 = st.peer_narrow_v2;
                     st.acm = st.new_narrow_acm_locked(nv2);
                     st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
                 } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
@@ -12421,6 +12487,7 @@ impl EngineCore {
                     let nv2 = st.peer_narrow_v2;
                     st.acm = st.new_narrow_acm_locked(nv2);
                     st.control_gear = GearId::N1;
+                    st.requeue_wide_in_flight_for_narrow_locked();
                 } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
@@ -17507,7 +17574,7 @@ mod tests {
         eng.send_stream_data(2, b"file3_queued", true, Some(false), Some(false))
             .unwrap();
         eng.core.state.lock().unwrap().in_flight = None;
-        let mut resume_f = L2Frame::new(FrameType::StreamResume, peer, me);
+        let mut resume_f = L2Frame::new(FrameType::StreamResume, peer.clone(), me.clone());
         resume_f.session_id = 0x7777;
         resume_f.stream_id = 2;
         resume_f.seq = 99;
@@ -17552,5 +17619,243 @@ mod tests {
             assert_eq!(st.streams[&2].tx_offset, 2);
             assert_eq!(st.streams[&2].pending_transfers.len(), 1);
         }
+
+        // 3. Reopening Stream #2 at positive resume_offset=2 and resubmitting file2's suffix MUST
+        //    preserve queued file3 so file3 follows file2's ACK at offset 0 on the flipped epoch (#136).
+        eng.open_stream(2, "file2", false, false, 2);
+        eng.send_stream_data(2, b"le2", true, Some(false), Some(false))
+            .unwrap();
+        let (f2_resumed, g_res, subs_res) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .expect("resumed file2 suffix must be scheduled");
+        assert_eq!(f2_resumed.stream_offset, 2);
+        assert_eq!(f2_resumed.payload, b"le2");
+        assert_eq!(f2_resumed.tx_epoch() & 1, 1);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(
+                st.streams[&2].pending_transfers.len(),
+                1,
+                "positive-offset STREAM_OPEN must preserve pending_transfers"
+            );
+            st.set_in_flight_locked(f2_resumed.clone(), g_res, 0, Vec::new(), false, Some(subs_res));
+        }
+        // ACK resumed file2 suffix -> file3_queued must promote at offset 0 on flipped tx_epoch=0!
+        let mut ack2 = L2Frame::new(FrameType::Sack, peer, me);
+        ack2.session_id = 0x7777;
+        ack2.seq = 100;
+        ack2.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((f2_resumed.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&ack2);
+        let (f3, _, _) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .expect("file3 must promote after resumed file2 is ACKed");
+        assert_eq!(f3.stream_offset, 0);
+        assert_eq!(f3.payload, b"file3_queued");
+        assert_eq!(
+            f3.tx_epoch() & 1,
+            0,
+            "file3 must flip tx_epoch from file2's epoch 1 to 0"
+        );
+    }
+
+    #[test]
+    fn wide_to_narrow_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_134() {
+        let (caller, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x6262;
+            st.session_carrier_hz = USB_CARRIER_HZ as f64;
+        }
+
+        // Send a wide G2 DATA frame (> N1's 200 B chunk cap so re-chunking splits it too).
+        let payload = vec![b'K'; 260];
+        caller
+            .send_stream_data(2, &payload, true, Some(false), Some(false))
+            .unwrap();
+        let (wide_frm, wide_gear, wide_subs) = caller
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(wide_gear.is_wide(), "initial frame must be wide, got {wide_gear:?}");
+        let old_seq = wide_frm.seq;
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.set_in_flight_locked(wide_frm, wide_gear, 0, Vec::new(), false, Some(wide_subs));
+        }
+
+        // Simulate matching-session SHORT_SACK NACK (ok=false, next_rv=1, rec_gear=N1) switching
+        // session to 500 Hz narrow v2, then feeding the synthesized SACK through handle_sack.
+        {
+            let mut st = caller.core.state.lock().unwrap();
+            st.session_forced_narrow = true;
+            st.narrow_only = true;
+            st.peer_narrow_v2 = true;
+            st.acm = st.new_narrow_acm_locked(true);
+            st.control_gear = GearId::N1;
+        }
+        let mut synth = L2Frame::new(FrameType::Sack, peer, me);
+        synth.session_id = 0x6262;
+        synth.flags = FrameFlags {
+            narrow: true,
+            ..Default::default()
+        }
+        .to_u8();
+        synth.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((old_seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(1.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("rec_gear", CborValue::Text("N1".to_owned())),
+            cbor_kv("snr", CborValue::Float(12.0)),
+            cbor_kv("evm", CborValue::Float(-14.0)),
+        ];
+        caller.core.handle_sack(&synth);
+
+        // Must NOT leave wide G2 frame in flight at RV1; next picked frame must be narrow RV0 with fresh seq!
+        let (narrow_only, in_flight_none, next_frm, next_gear, next_subs, max_chunk, max_subs) = {
+            let mut st = caller.core.state.lock().unwrap();
+            let (nf, ng, ns) = st
+                .pick_next_data_frame_locked()
+                .expect("re-queued wide data must be scheduled immediately at narrow gear");
+            (
+                st.narrow_only,
+                st.in_flight.is_none(),
+                nf,
+                ng,
+                ns,
+                st.acm.current_gear().max_chunk_bytes,
+                st.acm.current_gear().max_subframes,
+            )
+        };
+        assert!(narrow_only);
+        assert!(
+            in_flight_none,
+            "wide in_flight frame must be cleared on wide->narrow switch so G2 RV1 is never sent"
+        );
+        assert!(
+            next_gear.is_narrow(),
+            "next on-air gear after wide->narrow switch must be narrow, got {next_gear:?}"
+        );
+        assert_ne!(next_frm.seq, old_seq, "re-chunked narrow frame must allocate a fresh seq");
+        assert!(next_subs.len() <= max_subs);
+        assert!(
+            next_subs.iter().all(|s| s.raw_data.len() <= max_chunk),
+            "every re-chunked narrow subframe must fit narrow gear chunk cap ({max_chunk} B)"
+        );
+    }
+
+    #[test]
+    fn queued_stream_open_options_do_not_leak_between_transfers_issue_136() {
+        let (eng, _rig) = make_engine("W1AAA", false);
+        let peer = CallsignAddress::parse("W2BBB").unwrap();
+        let me = CallsignAddress::parse("W1AAA").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x7373;
+        }
+
+        // Open A compressible=true, urgent=false and place it in flight.
+        eng.open_stream(2, "a.txt", true, false, 0);
+        eng.send_stream_data(2, &[b'A'; 120], true, None, None)
+            .unwrap();
+        let (fa, ga, subsa) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(!fa.is_urgent());
+        assert!(fa.payload.len() < 40, "A should be compressed, got {} B", fa.payload.len());
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(fa.clone(), ga, 0, Vec::new(), false, Some(subsa));
+        }
+
+        // While A is draining, open B with compressible=false, urgent=true and send with None overrides.
+        eng.open_stream(2, "b.bin", false, true, 0);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.streams[&2].compressible, "B's open must not mutate active A's compressible");
+            assert!(!st.streams[&2].urgent, "B's open must not mutate active A's urgent");
+        }
+        eng.send_stream_data(2, &[b'B'; 120], true, None, None)
+            .unwrap();
+
+        // ACK A -> B must promote with compressible=false (120 B raw) and urgent=true!
+        let mut sack_a = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        sack_a.session_id = 0x7373;
+        sack_a.seq = 1;
+        sack_a.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((fa.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&sack_a);
+        let (fb, gb, subsb) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(fb.is_urgent(), "B must inherit urgent=true from its queued STREAM_OPEN");
+        assert_eq!(
+            fb.comp_alg(),
+            COMP_NONE,
+            "B must remain uncompressed (compressible=false)"
+        );
+        assert_eq!(fb.payload.len(), 120);
+
+        // Put B in flight, queue C with compressible=true, urgent=false, ACK B -> C must revert!
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(fb.clone(), gb, 0, Vec::new(), false, Some(subsb));
+        }
+        eng.open_stream(2, "c.txt", true, false, 0);
+        eng.send_stream_data(2, &[b'C'; 120], true, None, None)
+            .unwrap();
+        let mut sack_b = L2Frame::new(FrameType::Sack, peer, me);
+        sack_b.session_id = 0x7373;
+        sack_b.seq = 2;
+        sack_b.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((fb.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&sack_b);
+        let (fc, _, _) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        assert!(!fc.is_urgent(), "C must not inherit urgent=true from B");
+        assert!(fc.payload.len() < 40, "C must be compressed, got {} B", fc.payload.len());
     }
 }

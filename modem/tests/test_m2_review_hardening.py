@@ -657,6 +657,383 @@ def test_wide_sack_rec_n1_does_not_downgrade_and_zero_byte_fin_no_double_flip() 
     print("[PASS] PR #136 review regressions: wide N1 SACK keeps wide & 0-byte fin=True preserves epoch")
 
 
+def test_narrow_responder_reemits_conn_ack_and_delivers_first_wide_frames_issue_136() -> None:
+    """PR #136 P1 #1: Python narrow responder re-emits CONN_ACK without TypeError and still delivers DATA/DATA_BURST/SACK."""
+    from open_hf_l2.frames import (
+        CallsignAddress,
+        FrameType,
+        L2Frame,
+        SubFrame,
+        make_flags,
+        pack_l2_frame,
+    )
+    import numpy as np
+    from open_hf_bench.framing import BurstHeader
+    from open_hf_l2.link_engine import OpenHFLinkEngine, USB_CARRIER_HZ
+    from open_hf_l2.phy_bridge import HARQRxResult
+    from open_hf_l2.rig_io import HFChannelConditions, RxBurstPacket, SimHFChannelHub
+
+    peer = CallsignAddress.parse("W1AAA")
+    me = CallsignAddress.parse("W2BBB")
+
+    def _make_responder() -> tuple[OpenHFLinkEngine, list[tuple[int, int, bytes, bool]]]:
+        hub = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=31)
+        eng = OpenHFLinkEngine("W2BBB", hub.register("W2BBB"), narrow_only=True)
+        got: list[tuple[int, int, bytes, bool]] = []
+        eng.on_stream_data = lambda sid, off, data, fin: got.append((sid, off, bytes(data), bool(fin)))
+        with eng._lock:
+            eng.state = "CONNECTED"
+            eng.connect_originator = "remote"
+            eng.peer_addr = peer
+            eng.session_id = 0x4242
+            eng.peer_narrow_v2 = True
+        return eng, got
+
+    def _wide_rx(frame: L2Frame) -> HARQRxResult:
+        wire = pack_l2_frame(frame)
+        hdr = BurstHeader(
+            gear_id="G2",
+            narrow_mode=False,
+            n_payload_blocks=1,
+            payload_len=len(wire),
+            callsign="W1AAA",
+            seq_num=frame.seq,
+        )
+        return HARQRxResult(
+            detected=True,
+            header_ok=True,
+            payload_ok=True,
+            header=hdr,
+            payload=wire,
+            rv=0,
+            harq_combined=False,
+            harq_rv_count=1,
+            next_rv_needed=0,
+            total_cfo_hz=0.0,
+            sro_ppm=0.0,
+            est_snr_db=18.0,
+            evm_db=-20.0,
+        )
+
+    def _feed_rx(eng: OpenHFLinkEngine, rx_res: HARQRxResult) -> None:
+        orig_dec = eng.phy.decode_harq_baseband
+        eng.phy.decode_harq_baseband = lambda *a, **kw: rx_res  # type: ignore[method-assign]
+        try:
+            eng._handle_rx_packet(
+                RxBurstPacket(
+                    samples=np.zeros(16, dtype=np.complex64),
+                    fs_hz=48000,
+                    timestamp=time.monotonic(),
+                    is_baseband=True,
+                    carrier_hz=USB_CARRIER_HZ,
+                )
+            )
+        finally:
+            eng.phy.decode_harq_baseband = orig_dec  # type: ignore[method-assign]
+
+    # 1. First wide G2 DATA on fresh narrow responder -> 1 CONN_ACK re-emitted AND payload delivered.
+    eng1, got1 = _make_responder()
+    f_data = L2Frame(
+        ftype=FrameType.DATA,
+        src=peer,
+        dst=me,
+        seq=5,
+        stream_id=2,
+        session_id=0x4242,
+        flags=make_flags(fin=True),
+        stream_offset=0,
+        payload=b"hello-wide-data",
+    )
+    _feed_rx(eng1, _wide_rx(f_data))
+    conn_acks1 = [c for c in eng1._pending_control_tx if c.frame.ftype == FrameType.CONN_ACK]
+    assert len(conn_acks1) == 1, f"expected 1 re-emitted CONN_ACK on wide DATA, got {len(conn_acks1)}"
+    assert got1 == [(2, 0, b"hello-wide-data", True)], f"wide DATA was not delivered: {got1}"
+
+    # 2. First wide G2 DATA_BURST on fresh narrow responder -> 1 CONN_ACK re-emitted AND subframes delivered.
+    eng2, got2 = _make_responder()
+    f_burst = L2Frame(
+        ftype=FrameType.DATA_BURST,
+        src=peer,
+        dst=me,
+        seq=6,
+        stream_id=2,
+        session_id=0x4242,
+        flags=0,
+        subframes=[
+            SubFrame(stream_id=2, stream_offset=0, flags=make_flags(fin=True), payload=b"hello-wide-burst"),
+        ],
+    )
+    _feed_rx(eng2, _wide_rx(f_burst))
+    conn_acks2 = [c for c in eng2._pending_control_tx if c.frame.ftype == FrameType.CONN_ACK]
+    assert len(conn_acks2) == 1, f"expected 1 re-emitted CONN_ACK on wide DATA_BURST, got {len(conn_acks2)}"
+    assert got2 == [(2, 0, b"hello-wide-burst", True)], f"wide DATA_BURST was not delivered: {got2}"
+
+    # 3. First wide G2 SACK on fresh narrow responder -> 1 CONN_ACK re-emitted AND in_flight ACKed.
+    eng3, _ = _make_responder()
+    eng3.send_stream_data(2, b"tx-payload", fin=True, compressible=False)
+    with eng3._lock:
+        tx_f, tx_g, tx_subs = eng3._pick_next_data_frame()
+        eng3._set_in_flight(tx_f, gear_id=tx_g, subframes=tx_subs)
+        inf_seq = tx_f.seq
+    f_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=peer,
+        dst=me,
+        seq=7,
+        session_id=0x4242,
+        flags=0,
+        meta={"ack_seq": inf_seq, "ok": True, "next_rv": 0, "sub_count": 1, "snr": 18.0, "evm": -20.0, "rec_gear": "N1"},
+    )
+    _feed_rx(eng3, _wide_rx(f_sack))
+    conn_acks3 = [c for c in eng3._pending_control_tx if c.frame.ftype == FrameType.CONN_ACK]
+    assert len(conn_acks3) == 1, f"expected 1 re-emitted CONN_ACK on wide SACK, got {len(conn_acks3)}"
+    assert eng3._in_flight is None, "wide SACK must still ACK and clear in_flight"
+    print("[PASS] PR #136 P1 #1: Python narrow responder re-emits CONN_ACK and delivers wide DATA/DATA_BURST/SACK")
+
+
+def test_resume_preserves_pending_transfers_and_open_options_issue_136() -> None:
+    """PR #136 P1 #2 & P2 #7: positive-offset resume preserves queued B; queued STREAM_OPEN options apply cleanly."""
+    import numpy as np
+    from open_hf_bench.framing import BurstHeader
+    from open_hf_l2.frames import COMP_NONE, CallsignAddress, FrameType, L2Frame, pack_l2_frame
+    from open_hf_l2.link_engine import OpenHFLinkEngine, USB_CARRIER_HZ
+    from open_hf_l2.phy_bridge import HARQRxResult
+    from open_hf_l2.rig_io import HFChannelConditions, RxBurstPacket, SimHFChannelHub
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=32)
+    eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), narrow_only=False)
+    peer = CallsignAddress.parse("W2BBB")
+    me = CallsignAddress.parse("W1AAA")
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = peer
+        eng.session_id = 0x5252
+
+    # 1. Queue A (`abcdef`) and B (`next`), resume A at offset 2 -> reopen & resend `cdef` -> B must follow at offset 0!
+    eng.open_stream(2, name="a.txt", compressible=False, urgent=False, resume_offset=0)
+    eng.send_stream_data(2, b"abcdef", fin=True)
+    with eng._lock:
+        fa, ga, subsa = eng._pick_next_data_frame()
+        eng._set_in_flight(fa, gear_id=ga, subframes=subsa)
+    eng.open_stream(2, name="b.txt", compressible=False, urgent=False, resume_offset=0)
+    eng.send_stream_data(2, b"next", fin=True)
+    with eng._lock:
+        eng._in_flight = None
+    resume_f = L2Frame(
+        ftype=FrameType.STREAM_RESUME,
+        src=peer,
+        dst=me,
+        seq=50,
+        stream_id=2,
+        session_id=0x5252,
+        meta={"rx_offset": 2},
+    )
+    resume_wire = pack_l2_frame(resume_f)
+    resume_rx = HARQRxResult(
+        detected=True,
+        header_ok=True,
+        payload_ok=True,
+        header=BurstHeader(
+            gear_id="G1",
+            narrow_mode=False,
+            n_payload_blocks=1,
+            payload_len=len(resume_wire),
+            callsign="W2BBB",
+            seq_num=50,
+        ),
+        payload=resume_wire,
+        rv=0,
+        harq_combined=False,
+        harq_rv_count=1,
+        next_rv_needed=0,
+        total_cfo_hz=0.0,
+        sro_ppm=0.0,
+        est_snr_db=18.0,
+        evm_db=-20.0,
+    )
+    orig_dec = eng.phy.decode_harq_baseband
+    eng.phy.decode_harq_baseband = lambda *a, **kw: resume_rx  # type: ignore[method-assign]
+    try:
+        eng._handle_rx_packet(
+            RxBurstPacket(
+                samples=np.zeros(16, dtype=np.complex64),
+                fs_hz=48000,
+                timestamp=time.monotonic(),
+                is_baseband=True,
+                carrier_hz=USB_CARRIER_HZ,
+            )
+        )
+    finally:
+        eng.phy.decode_harq_baseband = orig_dec  # type: ignore[method-assign]
+    eng.open_stream(2, name="a.txt", compressible=False, urgent=False, resume_offset=2)
+    eng.send_stream_data(2, b"cdef", fin=True)
+    with eng._lock:
+        fa_res, ga_res, subsa_res = eng._pick_next_data_frame()
+        assert fa_res.stream_offset == 2 and fa_res.payload == b"cdef"
+        eng._set_in_flight(fa_res, gear_id=ga_res, subframes=subsa_res)
+    eng._handle_sack_frame(
+        L2Frame(
+            ftype=FrameType.SACK,
+            src=peer,
+            dst=me,
+            seq=51,
+            session_id=0x5252,
+            meta={"ack_seq": fa_res.seq, "ok": True, "next_rv": 0, "sub_count": 1},
+        )
+    )
+    with eng._lock:
+        fb, _, _ = eng._pick_next_data_frame()
+        assert fb.stream_offset == 0 and fb.payload == b"next"
+        assert (fb.tx_epoch & 1) == ((fa_res.tx_epoch & 1) ^ 1)
+
+    # 2. Queued STREAM_OPEN options: A compressible=True/urgent=False, B compressible=False/urgent=True, C back to True/False.
+    hub2 = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=33)
+    eng2 = OpenHFLinkEngine("W1AAA", hub2.register("W1AAA"), narrow_only=False)
+    with eng2._lock:
+        eng2.state = "CONNECTED"
+        eng2.peer_addr = peer
+        eng2.session_id = 0x5353
+    eng2.open_stream(2, name="a", compressible=True, urgent=False)
+    eng2.send_stream_data(2, b"A" * 120, fin=True)
+    with eng2._lock:
+        f_a, g_a, s_a = eng2._pick_next_data_frame()
+        assert not f_a.is_urgent and len(f_a.payload) < 40
+        eng2._set_in_flight(f_a, gear_id=g_a, subframes=s_a)
+    eng2.open_stream(2, name="b", compressible=False, urgent=True)
+    assert eng2._streams[2].compressible is True and eng2._streams[2].urgent is False
+    eng2.send_stream_data(2, b"B" * 120, fin=True)
+    eng2._handle_sack_frame(
+        L2Frame(
+            ftype=FrameType.SACK,
+            src=peer,
+            dst=me,
+            seq=1,
+            session_id=0x5353,
+            meta={"ack_seq": f_a.seq, "ok": True, "next_rv": 0, "sub_count": 1},
+        )
+    )
+    with eng2._lock:
+        f_b, g_b, s_b = eng2._pick_next_data_frame()
+        assert f_b.is_urgent is True, "B must use urgent=True from its queued STREAM_OPEN"
+        assert f_b.comp_alg == COMP_NONE and len(f_b.payload) == 120, "B must remain uncompressed"
+        eng2._set_in_flight(f_b, gear_id=g_b, subframes=s_b)
+    eng2.open_stream(2, name="c", compressible=True, urgent=False)
+    eng2.send_stream_data(2, b"C" * 120, fin=True)
+    eng2._handle_sack_frame(
+        L2Frame(
+            ftype=FrameType.SACK,
+            src=peer,
+            dst=me,
+            seq=2,
+            session_id=0x5353,
+            meta={"ack_seq": f_b.seq, "ok": True, "next_rv": 0, "sub_count": 1},
+        )
+    )
+    with eng2._lock:
+        f_c, _, _ = eng2._pick_next_data_frame()
+        assert f_c.is_urgent is False, "C must not inherit urgent=True from B"
+        assert len(f_c.payload) < 40, "C must be compressed"
+    print("[PASS] PR #136 P1 #2 & P2 #7: Python resume preserves queued B & STREAM_OPEN options do not leak")
+
+
+def test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136() -> None:
+    """PR #136 P1 #4: wide->narrow switch on SHORT_SACK(ok=False, next_rv=1) re-chunks wide DATA to narrow RV0."""
+    from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, make_flags
+    from open_hf_l2.link_engine import OpenHFLinkEngine, is_narrow_gear
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=34)
+    eng = OpenHFLinkEngine("W1AAA", hub.register("W1AAA"), narrow_only=False)
+    peer = CallsignAddress.parse("W2BBB")
+    me = CallsignAddress.parse("W1AAA")
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = peer
+        eng.session_id = 0x6464
+
+    eng.send_stream_data(2, b"W" * 260, fin=True, compressible=False)
+    with eng._lock:
+        wf, wg, ws = eng._pick_next_data_frame()
+        assert not is_narrow_gear(wg)
+        eng._set_in_flight(wf, gear_id=wg, subframes=ws)
+        old_seq = wf.seq
+
+    # Switch to narrow v2 (as SHORT_SACK handler does) and feed NACK(ok=False, next_rv=1).
+    with eng._lock:
+        eng._session_forced_narrow = True
+        eng.narrow_only = True
+        eng.peer_narrow_v2 = True
+        eng.acm = eng._new_narrow_acm(True)
+        eng.control_gear = "N1"
+    eng._handle_sack_frame(
+        L2Frame(
+            ftype=FrameType.SACK,
+            src=peer,
+            dst=me,
+            seq=0,
+            session_id=0x6464,
+            flags=make_flags(narrow=True),
+            meta={"ack_seq": old_seq, "ok": False, "next_rv": 1, "sub_count": 1, "rec_gear": "N1", "snr": 12.0, "evm": -14.0},
+        )
+    )
+    with eng._lock:
+        assert eng._in_flight is None, "wide in_flight must be cleared so G2 RV1 is never transmitted"
+        nf, ng, _ = eng._pick_next_data_frame()
+        assert is_narrow_gear(ng), f"next on-air gear must be narrow, got {ng}"
+        assert nf.seq != old_seq, "re-chunked narrow frame must use fresh seq"
+    print("[PASS] PR #136 P1 #4: Python wide->narrow SHORT_SACK NACK re-chunks to narrow RV0")
+
+
+def test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136() -> None:
+    """PR #136 P2 #8: Python CLI file trackers handle unequal sizes (150 B -> 100 B) and skipped epoch boundaries."""
+    from open_hf_l2.cli import _FifoFileTxTracker, _SingleFileSendTracker
+
+    # 1. Interactive `/sendfile` FIFO tracker with unequal files A (150 B) and B (100 B).
+    tr = _FifoFileTxTracker()
+    a_it = tr.begin_enqueue("a.bin", b"A" * 150)
+    tr.finish_enqueue(a_it, ok=True)
+    b_it = tr.begin_enqueue("b.bin", b"B" * 100)
+    tr.finish_enqueue(b_it, ok=True)
+
+    # First snapshot at epoch boundary (acked=150, unacked=100): A completes, B is at 0 / 100 (NOT 100%!).
+    lines1 = tr.apply_link_status(
+        {"state": "CONNECTED", "stream_tx_acked": {"2": 150}, "stream_tx_unacked": {"2": 100}, "tx_gear": "G4", "harq_repairs_tx": 0}
+    )
+    assert any("Sent a.bin (100% ACKed" in l for l in lines1), f"A should complete: {lines1}"
+    assert not any("Sent b.bin" in l for l in lines1), f"B must NOT complete at unacked=100: {lines1}"
+    assert len(tr.items) == 1 and tr.items[0].name == "b.bin"
+
+    # Second snapshot completes B.
+    lines2 = tr.apply_link_status(
+        {"state": "CONNECTED", "stream_tx_acked": {"2": 100}, "stream_tx_unacked": {"2": 0}, "tx_gear": "G4", "harq_repairs_tx": 0}
+    )
+    assert any("Sent b.bin (100% ACKed" in l for l in lines2), f"B should complete: {lines2}"
+    assert not tr.items
+
+    # Snapshot skipping the epoch boundary straight into mid-B (acked=40, unacked=60).
+    tr2 = _FifoFileTxTracker()
+    i1 = tr2.begin_enqueue("a.bin", b"A" * 150)
+    tr2.finish_enqueue(i1, ok=True)
+    i2 = tr2.begin_enqueue("b.bin", b"B" * 100)
+    tr2.finish_enqueue(i2, ok=True)
+    lines_skip = tr2.apply_link_status(
+        {"state": "CONNECTED", "stream_tx_acked": {"2": 40}, "stream_tx_unacked": {"2": 60}, "tx_gear": "G4", "harq_repairs_tx": 0}
+    )
+    assert any("Sent a.bin (100% ACKed" in l for l in lines_skip)
+    assert any("b.bin 40 / 100 B (40%)" in l for l in lines_skip), f"unexpected mid-B progress: {lines_skip}"
+
+    # 2. Single-file `ohf-file send` tracker when another client queues B (100 B) behind A (150 B).
+    s1 = _SingleFileSendTracker(total_stream=150)
+    shown, done = s1.update({"stream_tx_acked": {"2": 150}, "stream_tx_unacked": {"2": 100}})
+    assert done is True and shown == 150, "must complete A even while external B keeps unacked=100"
+
+    # Status poll skipping epoch boundary straight from 0 to B's (acked=100, unacked=0) or (40, 60).
+    s2 = _SingleFileSendTracker(total_stream=150)
+    shown2, done2 = s2.update({"stream_tx_acked": {"2": 40}, "stream_tx_unacked": {"2": 60}})
+    assert done2 is True and shown2 == 150, "skipped epoch boundary to smaller B must complete A"
+    print("[PASS] PR #136 P2 #8: Python CLI file trackers handle unequal sizes and skipped epoch boundaries")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -669,4 +1046,8 @@ if __name__ == "__main__":
     test_lost_conn_ack_bandwidth_and_short_sack_recovery_issue_134()
     test_acm_g6_g7_evm_guard_issue_135()
     test_wide_sack_rec_n1_does_not_downgrade_and_zero_byte_fin_no_double_flip()
+    test_narrow_responder_reemits_conn_ack_and_delivers_first_wide_frames_issue_136()
+    test_resume_preserves_pending_transfers_and_open_options_issue_136()
+    test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136()
+    test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136()
     print("[PASS] All M2 review hardening tests passed!")

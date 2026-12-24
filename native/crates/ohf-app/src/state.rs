@@ -741,6 +741,196 @@ pub struct AppState {
     /// Outgoing Stream #2 file bytes pushed into `self.transfers` whose `ControlCmd::StreamData`
     /// RPC has not yet been accepted by the daemon (#133).
     stream2_unsubmitted_bytes: u64,
+    /// Packed wire payloads of active outgoing Stream #2 transfers keyed by `FileTransferItem.id`,
+    /// retained until completion/failure/disconnect so `ServerEvent::StreamResumeReq` can resubmit
+    /// the requested suffix cleanly (#136).
+    stream2_payloads: BTreeMap<u64, Vec<u8>>,
+    /// Active `(transfer_id, rx_offset)` resume currently being resubmitted to the daemon (#136).
+    /// While `Some`, intermediate `LinkStatus` updates must not mark outgoing Stream #2 cards done.
+    stream2_resume_in_flight: Option<(u64, u64)>,
+    /// Deferred `STREAM_RESUME_REQ` resubmission action consumed by `AppController`'s event hook.
+    pending_stream2_resume: Option<PendingStream2Resume>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingStream2Resume {
+    conn_epoch: u64,
+    transfer_id: u64,
+    name: String,
+    rx_offset: u64,
+    suffix_bytes: Vec<u8>,
+}
+
+enum Stream2RpcJob {
+    SendFile {
+        conn_epoch: u64,
+        transfer_id: u64,
+        wire_len: u64,
+        stream_bytes: Vec<u8>,
+        conn: Option<Arc<OhfConnection>>,
+    },
+    Resume {
+        resume: PendingStream2Resume,
+        conn: Option<Arc<OhfConnection>>,
+    },
+}
+
+struct Stream2RpcQueue {
+    jobs: Mutex<VecDeque<Stream2RpcJob>>,
+    cvar: std::sync::Condvar,
+    worker_started: AtomicBool,
+}
+
+impl Stream2RpcQueue {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::new()),
+            cvar: std::sync::Condvar::new(),
+            worker_started: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, job: Stream2RpcJob, front: bool) {
+        let mut q = self.jobs.lock().unwrap();
+        if front {
+            q.push_front(job);
+        } else {
+            q.push_back(job);
+        }
+        self.cvar.notify_one();
+    }
+
+    fn ensure_worker_started(
+        self: &Arc<Self>,
+        state: &Arc<Mutex<AppState>>,
+        wake: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self.worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let q = Arc::clone(self);
+        let st = Arc::clone(state);
+        let wake_c = Arc::clone(wake);
+        let _ = thread::Builder::new()
+            .name("ohf-stream2-tx".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = q.jobs.lock().unwrap();
+                    while guard.is_empty() {
+                        guard = q.cvar.wait(guard).unwrap();
+                    }
+                    guard.pop_front().unwrap()
+                };
+                execute_stream2_job(&st, job);
+                wake_c();
+            });
+    }
+}
+
+fn execute_stream2_job(state: &Arc<Mutex<AppState>>, job: Stream2RpcJob) {
+    let conn = match &job {
+        Stream2RpcJob::SendFile { conn, .. } | Stream2RpcJob::Resume { conn, .. } => conn.clone(),
+    };
+    execute_stream2_job_with(state, job, |cmd| match &conn {
+        None => Err(
+            "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.".to_owned(),
+        ),
+        Some(c) => match c.send_cmd(cmd) {
+            Ok(resp) if resp.ok => Ok(()),
+            Ok(resp) => Err(resp
+                .error
+                .unwrap_or_else(|| "Daemon rejected file transfer".into())),
+            Err(e) => Err(e.to_string()),
+        },
+    });
+}
+
+fn execute_stream2_job_with<F>(state: &Arc<Mutex<AppState>>, job: Stream2RpcJob, mut send_rpc: F)
+where
+    F: FnMut(&ControlCmd) -> Result<(), String>,
+{
+    match job {
+        Stream2RpcJob::SendFile {
+            conn_epoch,
+            transfer_id,
+            wire_len,
+            stream_bytes,
+            ..
+        } => {
+            if let Ok(s) = state.lock() {
+                if s.conn_epoch != conn_epoch {
+                    return;
+                }
+            }
+            let cmd = ControlCmd::StreamData {
+                stream_id: StreamId::File as u8,
+                data_b64: B64.encode(&stream_bytes),
+                fin: true,
+                urgent: Some(false),
+                compressible: Some(true),
+            };
+            let err_msg = send_rpc(&cmd).err();
+            if let Ok(mut s) = state.lock() {
+                if s.conn_epoch != conn_epoch {
+                    return;
+                }
+                s.stream2_unsubmitted_bytes = s.stream2_unsubmitted_bytes.saturating_sub(wire_len);
+                if let Some(err) = err_msg {
+                    s.stream2_payloads.remove(&transfer_id);
+                    if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                        tx.done = true;
+                        tx.sha_ok = None;
+                        tx.error = Some(err.clone());
+                    }
+                    s.set_last_notice(err);
+                }
+            }
+        }
+        Stream2RpcJob::Resume { resume, .. } => {
+            if let Ok(s) = state.lock() {
+                if s.conn_epoch != resume.conn_epoch {
+                    return;
+                }
+            }
+            let open_cmd = ControlCmd::StreamOpen {
+                stream_id: StreamId::File as u8,
+                name: resume.name.clone(),
+                compressible: true,
+                urgent: false,
+                resume_offset: resume.rx_offset,
+            };
+            let err_msg = match send_rpc(&open_cmd) {
+                Ok(()) => {
+                    let data_cmd = ControlCmd::StreamData {
+                        stream_id: StreamId::File as u8,
+                        data_b64: B64.encode(&resume.suffix_bytes),
+                        fin: true,
+                        urgent: Some(false),
+                        compressible: Some(true),
+                    };
+                    send_rpc(&data_cmd).err()
+                }
+                Err(e) => Some(e),
+            };
+            if let Ok(mut s) = state.lock() {
+                if s.conn_epoch != resume.conn_epoch {
+                    return;
+                }
+                if s.stream2_resume_in_flight == Some((resume.transfer_id, resume.rx_offset)) {
+                    s.stream2_resume_in_flight = None;
+                }
+                if let Some(err) = err_msg {
+                    s.stream2_payloads.remove(&resume.transfer_id);
+                    if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == resume.transfer_id) {
+                        tx.done = true;
+                        tx.sha_ok = None;
+                        tx.error = Some(err.clone());
+                    }
+                    s.set_last_notice(err);
+                }
+            }
+        }
+    }
 }
 
 /// Rugged gear for rapid-QSO macros, CQ and Auto-CQ on a 500 Hz narrow session or slot (PR #79).
@@ -874,6 +1064,9 @@ impl AppState {
             next_chat_id: 1,
             stream1_queued_bytes: 0,
             stream2_unsubmitted_bytes: 0,
+            stream2_payloads: BTreeMap::new(),
+            stream2_resume_in_flight: None,
+            pending_stream2_resume: None,
         }
     }
 
@@ -1107,9 +1300,32 @@ impl AppState {
         }
     }
 
+    fn clear_stream2_tracking(&mut self) {
+        self.stream2_unsubmitted_bytes = 0;
+        self.stream2_resume_in_flight = None;
+        self.pending_stream2_resume = None;
+        self.stream2_payloads.clear();
+    }
+
+    fn retire_unfinished_transfers(&mut self, dir: Option<TransferDir>, reason: &str) {
+        for item in self.transfers.iter_mut() {
+            if dir.as_ref().is_some_and(|d| item.dir != *d) {
+                continue;
+            }
+            if !item.done && item.error.is_none() {
+                item.done = true;
+                item.sha_ok = None;
+                item.error = Some(reason.to_owned());
+                self.stream2_payloads.remove(&item.id);
+            }
+        }
+    }
+
     pub fn on_modem_disconnected(&mut self, reason: &str, clear_link_status: bool) {
         self.conn_epoch += 1;
         self.stream1_queued_bytes = 0;
+        self.clear_stream2_tracking();
+        self.retire_unfinished_transfers(None, reason);
         self.waterfall.state_flags = 0;
         self.pending_qsy = None;
         self.pending_qsy_confirm = None;
@@ -1224,7 +1440,10 @@ impl AppState {
                 // stale pre-RPC `acked`/`unacked` snapshots from prematurely completing newly
                 // queued files, and comparing `total_unacked <= remaining_after_first` handles
                 // 1-burst completions and back-to-back promotions without deadlocking.
-                if st.state == "CONNECTED" && st.stream_tx_unacked.contains_key("2") {
+                if st.state == "CONNECTED"
+                    && st.stream_tx_unacked.contains_key("2")
+                    && self.stream2_resume_in_flight.is_none()
+                {
                     let unacked = st.stream_tx_unacked.get("2").copied().unwrap_or(0);
                     let total_unacked = unacked.saturating_add(self.stream2_unsubmitted_bytes);
                     loop {
@@ -1244,8 +1463,10 @@ impl AppState {
                             break;
                         };
                         if total_unacked <= remaining_after_first {
+                            let done_id = self.transfers[idx].id;
                             self.transfers[idx].bytes_done = self.transfers[idx].size;
                             self.transfers[idx].done = true;
+                            self.stream2_payloads.remove(&done_id);
                             continue;
                         }
                         let tx = &mut self.transfers[idx];
@@ -1432,18 +1653,13 @@ impl AppState {
                 self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
                 if state != "CONNECTED" && state != "CONNECTING" {
                     self.stream1_queued_bytes = 0;
-                    self.stream2_unsubmitted_bytes = 0;
+                    self.clear_stream2_tracking();
                     self.pending_qsy = None;
                     self.pending_qsy_confirm = None;
-                    for item in self
-                        .transfers
-                        .iter_mut()
-                        .filter(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
-                    {
-                        item.done = true;
-                        item.sha_ok = None;
-                        item.error = Some("Link disconnected before delivery".into());
-                    }
+                    self.retire_unfinished_transfers(
+                        Some(TransferDir::Outgoing),
+                        "Link disconnected before delivery",
+                    );
                     for m in &mut self.chat {
                         if matches!(m.tx_status, Some(ChatTxStatus::Stream { .. })) {
                             m.tx_status = Some(ChatTxStatus::Terminal {
@@ -1455,7 +1671,7 @@ impl AppState {
                     }
                 } else if state == "CONNECTING" {
                     self.stream1_queued_bytes = 0;
-                    self.stream2_unsubmitted_bytes = 0;
+                    self.clear_stream2_tracking();
                 }
                 if self.auto_cq.active && state != "IDLE" {
                     let reason = format!("Link active: {state} ({p})");
@@ -1779,6 +1995,42 @@ impl AppState {
                     false,
                     true,
                 );
+                if stream_id == StreamId::File as u8 {
+                    if let Some(idx) = self
+                        .transfers
+                        .iter()
+                        .position(|t| t.dir == TransferDir::Outgoing && !t.done && t.error.is_none())
+                    {
+                        let id = self.transfers[idx].id;
+                        let name = self.transfers[idx].name.clone();
+                        let size = self.transfers[idx].size;
+                        let suffix = self.stream2_payloads.get(&id).and_then(|payload| {
+                            let off = usize::try_from(rx_offset).ok()?;
+                            (off <= payload.len()).then(|| payload[off..].to_vec())
+                        });
+                        if let Some(suffix_bytes) = suffix {
+                            self.transfers[idx].bytes_done = rx_offset.min(size);
+                            self.stream2_resume_in_flight = Some((id, rx_offset));
+                            self.pending_stream2_resume = Some(PendingStream2Resume {
+                                conn_epoch: self.conn_epoch,
+                                transfer_id: id,
+                                name,
+                                rx_offset,
+                                suffix_bytes,
+                            });
+                        } else {
+                            let msg = format!(
+                                "Cannot resume '{name}' at offset {rx_offset} B (payload unavailable)"
+                            );
+                            self.stream2_resume_in_flight = None;
+                            self.stream2_payloads.remove(&id);
+                            self.transfers[idx].done = true;
+                            self.transfers[idx].sha_ok = None;
+                            self.transfers[idx].error = Some(msg.clone());
+                            self.set_last_notice(msg);
+                        }
+                    }
+                }
             }
             ServerEvent::StreamAbort {
                 stream_id,
@@ -1801,7 +2053,7 @@ impl AppState {
                     // arrives first as `FILE_RX phase="aborted"`, leaving nothing to mark here.)
                     let mut names = Vec::new();
                     if target_dir == TransferDir::Outgoing {
-                        self.stream2_unsubmitted_bytes = 0;
+                        self.clear_stream2_tracking();
                     }
                     for item in self
                         .transfers
@@ -2448,6 +2700,8 @@ pub struct AppController {
     /// Monotonic generation bumped on every `set_freq_hz` / `select_calling_preset` call so
     /// superseded clicks skip queued RPCs cleanly.
     qsy_gen: Arc<AtomicU64>,
+    /// Serialized FIFO worker queue for outgoing Stream #2 file transfer and resume RPCs (#136).
+    stream2_queue: Arc<Stream2RpcQueue>,
     auto_cq_gen: Arc<AtomicU64>,
     ohfd_repeat_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -2489,6 +2743,7 @@ impl AppController {
             conn: Mutex::new(None),
             qsy_mu: Arc::new(Mutex::new(())),
             qsy_gen: Arc::new(AtomicU64::new(0)),
+            stream2_queue: Arc::new(Stream2RpcQueue::new()),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
             ohfd_repeat_gen: Arc::new(AtomicU64::new(0)),
             update_relaunch: AtomicBool::new(true),
@@ -2601,14 +2856,20 @@ impl AppController {
         let st_ev = Arc::clone(&self.state);
         let conn_slot: Arc<Mutex<Option<Arc<OhfConnection>>>> = Arc::new(Mutex::new(None));
         let conn_ev = Arc::clone(&conn_slot);
+        let stream2_q_ev = Arc::clone(&self.stream2_queue);
         let wake_ev = Arc::clone(&self.wake_ui);
         let on_event = Arc::new(move |ev: ServerEvent| {
-            let band_gain = if let Ok(mut s) = st_ev.lock() {
+            let (band_gain, resume_req) = if let Ok(mut s) = st_ev.lock() {
                 s.apply_event(ev);
-                s.pending_band_tx_gain.take()
+                (s.pending_band_tx_gain.take(), s.pending_stream2_resume.take())
             } else {
-                None
+                (None, None)
             };
+            if let Some(resume) = resume_req {
+                let conn = conn_ev.lock().unwrap().clone();
+                stream2_q_ev.push(Stream2RpcJob::Resume { resume, conn }, true);
+                stream2_q_ev.ensure_worker_started(&st_ev, &wake_ev);
+            }
             if let Some((band, gain)) = band_gain {
                 let conn_c = Arc::clone(&conn_ev);
                 let st_c = Arc::clone(&st_ev);
@@ -2683,6 +2944,7 @@ impl AppController {
                     let mut st = self.state.lock().unwrap();
                     st.conn_epoch += 1;
                     st.stream1_queued_bytes = 0;
+                    st.clear_stream2_tracking();
                     st.active_tnc_ports = active_tnc;
                     st.conn_state = ConnectionState::Connected {
                         host,
@@ -3296,10 +3558,12 @@ impl AppController {
         match pack_file_bytes_payload(name, raw) {
             Ok((stream_bytes, sha256, size)) => {
                 let wire_len = stream_bytes.len() as u64;
-                let id = {
+                let conn = self.conn.lock().unwrap().clone();
+                {
                     let mut st = self.state.lock().unwrap();
                     let id = st.next_transfer_id;
                     st.next_transfer_id += 1;
+                    let conn_epoch = st.conn_epoch;
                     let peer = st
                         .link_status
                         .as_ref()
@@ -3318,6 +3582,7 @@ impl AppController {
                         done: false,
                         error: None,
                     });
+                    st.stream2_payloads.insert(id, stream_bytes.clone());
                     st.stream2_unsubmitted_bytes =
                         st.stream2_unsubmitted_bytes.saturating_add(wire_len);
                     st.push_chat(
@@ -3326,48 +3591,22 @@ impl AppController {
                         true,
                         true,
                     );
-                    id
-                };
-                (self.wake_ui)();
-                let conn = self.conn.lock().unwrap().clone();
-                let st_c = Arc::clone(&self.state);
-                let wake = Arc::clone(&self.wake_ui);
-                let cmd = ControlCmd::StreamData {
-                    stream_id: StreamId::File as u8,
-                    data_b64: B64.encode(&stream_bytes),
-                    fin: true,
-                    urgent: Some(false),
-                    compressible: Some(true),
-                };
-                thread::spawn(move || {
-                    let err_msg: Option<String> = match conn {
-                        None => Some(
-                            "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
-                                .into(),
-                        ),
-                        Some(c) => match c.send_cmd(&cmd) {
-                            Ok(resp) if resp.ok => None,
-                            Ok(resp) => Some(
-                                resp.error
-                                    .unwrap_or_else(|| "Daemon rejected file transfer".into()),
-                            ),
-                            Err(e) => Some(e.to_string()),
+                    // Enqueue inside the `state` lock so daemon RPC order strictly matches card
+                    // order even under concurrent `send_file_bytes` calls (#136).
+                    self.stream2_queue.push(
+                        Stream2RpcJob::SendFile {
+                            conn_epoch,
+                            transfer_id: id,
+                            wire_len,
+                            stream_bytes,
+                            conn,
                         },
-                    };
-                    if let Ok(mut s) = st_c.lock() {
-                        s.stream2_unsubmitted_bytes =
-                            s.stream2_unsubmitted_bytes.saturating_sub(wire_len);
-                        if let Some(err) = err_msg {
-                            if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == id) {
-                                tx.done = true;
-                                tx.sha_ok = None;
-                                tx.error = Some(err.clone());
-                            }
-                            s.set_last_notice(err);
-                        }
-                    }
-                    wake();
-                });
+                        false,
+                    );
+                }
+                self.stream2_queue
+                    .ensure_worker_started(&self.state, &self.wake_ui);
+                (self.wake_ui)();
             }
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
@@ -7596,5 +7835,349 @@ mod lifecycle_tests {
         race_ls.stream_tx_unacked.insert("2".into(), 0);
         st3.apply_event(ServerEvent::LinkStatus(Box::new(race_ls)));
         assert!(st3.transfers[1].done && st3.transfers[1].bytes_done == 300);
+    }
+
+    #[test]
+    fn stream_resume_req_blocks_false_completion_and_resubmits_suffix_issue_136() {
+        let st = Arc::new(Mutex::new(AppState::new(ClientConfig::default(), None)));
+        let payload_a = vec![b'A'; 600];
+        let payload_b = vec![b'B'; 400];
+        {
+            let mut s = st.lock().unwrap();
+            s.transfers.push(FileTransferItem {
+                id: 1,
+                dir: TransferDir::Outgoing,
+                name: "a.bin".into(),
+                peer: "W2BBB".into(),
+                size: 600,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+            });
+            s.stream2_payloads.insert(1, payload_a.clone());
+            s.transfers.push(FileTransferItem {
+                id: 2,
+                dir: TransferDir::Outgoing,
+                name: "b.bin".into(),
+                peer: "W2BBB".into(),
+                size: 400,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+            });
+            s.stream2_payloads.insert(2, payload_b);
+        }
+
+        // Peer requests non-abort STREAM_RESUME at offset 200; daemon clears A's buffer so
+        // an intermediate LinkStatus reports only B's 400 B unacked BEFORE resubmission.
+        let resume_req = {
+            let mut s = st.lock().unwrap();
+            s.apply_event(ServerEvent::StreamResumeReq {
+                stream_id: 2,
+                rx_offset: 200,
+            });
+            let mut mid_ls = make_test_link_status(false, false);
+            mid_ls.state = "CONNECTED".into();
+            mid_ls.stream_tx_acked.insert("2".into(), 200);
+            mid_ls.stream_tx_unacked.insert("2".into(), 400);
+            s.apply_event(ServerEvent::LinkStatus(Box::new(mid_ls)));
+            assert!(
+                !s.transfers[0].done && s.transfers[0].error.is_none(),
+                "intermediate LinkStatus before resume resubmission must NOT mark A complete"
+            );
+            assert_eq!(s.transfers[0].bytes_done, 200);
+            assert!(
+                !s.transfers[1].done && s.transfers[1].error.is_none(),
+                "intermediate LinkStatus before resume resubmission must NOT mark B complete"
+            );
+            s.pending_stream2_resume
+                .take()
+                .expect("StreamResumeReq must queue a PendingStream2Resume")
+        };
+        assert_eq!(resume_req.rx_offset, 200);
+        assert_eq!(resume_req.suffix_bytes, payload_a[200..]);
+
+        // Execute the resume job and verify StreamOpen(resume_offset=200) + StreamData(suffix).
+        let mut sent_cmds: Vec<ControlCmd> = Vec::new();
+        execute_stream2_job_with(
+            &st,
+            Stream2RpcJob::Resume {
+                resume: resume_req,
+                conn: None,
+            },
+            |cmd| {
+                sent_cmds.push(cmd.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(sent_cmds.len(), 2);
+        match &sent_cmds[0] {
+            ControlCmd::StreamOpen {
+                stream_id,
+                resume_offset,
+                ..
+            } => {
+                assert_eq!(*stream_id, 2);
+                assert_eq!(*resume_offset, 200);
+            }
+            other => panic!("expected StreamOpen first, got {other:?}"),
+        }
+        match &sent_cmds[1] {
+            ControlCmd::StreamData {
+                stream_id,
+                data_b64,
+                fin,
+                ..
+            } => {
+                assert_eq!(*stream_id, 2);
+                assert!(*fin);
+                assert_eq!(B64.decode(data_b64).unwrap(), payload_a[200..]);
+            }
+            other => panic!("expected StreamData second, got {other:?}"),
+        }
+
+        // After resume succeeds, normal LinkStatus advances and completes A then B.
+        {
+            let mut s = st.lock().unwrap();
+            assert!(s.stream2_resume_in_flight.is_none());
+            let mut ls = make_test_link_status(false, false);
+            ls.state = "CONNECTED".into();
+            ls.stream_tx_unacked.insert("2".into(), 600); // 200 left on A + 400 on B
+            s.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+            assert_eq!(s.transfers[0].bytes_done, 400);
+            assert!(!s.transfers[0].done);
+            ls.stream_tx_unacked.insert("2".into(), 400); // A done, B still queued
+            s.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+            assert!(s.transfers[0].done && s.transfers[0].bytes_done == 600);
+            assert!(!s.transfers[1].done);
+            ls.stream_tx_unacked.insert("2".into(), 0);
+            s.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+            assert!(s.transfers[1].done && s.transfers[1].bytes_done == 400);
+        }
+
+        // Missing payload on StreamResumeReq must explicitly fail the card rather than mark success.
+        let mut st_missing = AppState::new(ClientConfig::default(), None);
+        st_missing.transfers.push(FileTransferItem {
+            id: 9,
+            dir: TransferDir::Outgoing,
+            name: "lost.bin".into(),
+            peer: "W2BBB".into(),
+            size: 500,
+            bytes_done: 100,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+        });
+        st_missing.apply_event(ServerEvent::StreamResumeReq {
+            stream_id: 2,
+            rx_offset: 100,
+        });
+        assert!(st_missing.transfers[0].done);
+        assert!(
+            st_missing.transfers[0].error.is_some(),
+            "unavailable resume payload must fail card explicitly"
+        );
+    }
+
+    #[test]
+    fn stream2_file_submissions_preserve_card_order_when_first_is_delayed_issue_136() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_c = Arc::clone(&received);
+        let first_seen = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let first_seen_s = Arc::clone(&first_seen);
+        let release_first = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_first_s = Arc::clone(&release_first);
+
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            for idx in 0..2 {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let raw = B64
+                    .decode(val["data_b64"].as_str().unwrap())
+                    .unwrap();
+                recv_c.lock().unwrap().push(raw);
+                if idx == 0 {
+                    // Signal that A reached the daemon, then hold A's response until B is queued!
+                    {
+                        let mut seen = first_seen_s.0.lock().unwrap();
+                        *seen = true;
+                        first_seen_s.1.notify_all();
+                    }
+                    let mut rel = release_first_s.0.lock().unwrap();
+                    while !*rel {
+                        rel = release_first_s.1.wait(rel).unwrap();
+                    }
+                }
+                writeln!(writer, r#"{{"ok":true,"cmd":"STREAM_DATA"}}"#).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = AppController::new(ClientConfig::default(), wake);
+        let conn = OhfConnection::connect(
+            "127.0.0.1",
+            port,
+            0,
+            10,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        *ctrl.conn.lock().unwrap() = Some(Arc::new(conn));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let mut ls = make_test_link_status(false, false);
+            ls.state = "CONNECTED".into();
+            ls.peer = Some("W2BBB".into());
+            st.link_status = Some(ls);
+        }
+
+        // Queue file A, wait until A is blocked mid-RPC on the server, then queue file B.
+        ctrl.send_file_bytes("first.bin", b"FIRST-PAYLOAD-AAA", None);
+        {
+            let mut seen = first_seen.0.lock().unwrap();
+            while !*seen {
+                seen = first_seen.1.wait(seen).unwrap();
+            }
+        }
+        ctrl.send_file_bytes("second.bin", b"SECOND-PAYLOAD-BB", None);
+        {
+            let mut rel = release_first.0.lock().unwrap();
+            *rel = true;
+            release_first.1.notify_all();
+        }
+        srv.join().unwrap();
+
+        // Wait briefly for worker post-RPC state updates to drain.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctrl.state.lock().unwrap().stream2_unsubmitted_bytes > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        let (a_wire, _, _) = pack_file_bytes_payload("first.bin", b"FIRST-PAYLOAD-AAA").unwrap();
+        let (b_wire, _, _) = pack_file_bytes_payload("second.bin", b"SECOND-PAYLOAD-BB").unwrap();
+        assert_eq!(got[0], a_wire, "file A must reach daemon strictly before file B");
+        assert_eq!(got[1], b_wire, "file B must follow file A");
+        assert_eq!(ctrl.state.lock().unwrap().stream2_unsubmitted_bytes, 0);
+    }
+
+    #[test]
+    fn modem_disconnect_retires_transfers_and_blocks_late_rpc_callback_issue_136() {
+        let st = Arc::new(Mutex::new(AppState::new(ClientConfig::default(), None)));
+        let old_epoch = {
+            let mut s = st.lock().unwrap();
+            let ep = s.conn_epoch;
+            s.transfers.push(FileTransferItem {
+                id: 1,
+                dir: TransferDir::Outgoing,
+                name: "old_out.bin".into(),
+                peer: "PEER1".into(),
+                size: 500,
+                bytes_done: 100,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+            });
+            s.stream2_payloads.insert(1, vec![b'X'; 500]);
+            s.stream2_unsubmitted_bytes = 500;
+            s.transfers.push(FileTransferItem {
+                id: 2,
+                dir: TransferDir::Incoming,
+                name: "old_in.bin".into(),
+                peer: "PEER1".into(),
+                size: 400,
+                bytes_done: 50,
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+            });
+            ep
+        };
+
+        // Control socket drops without an IDLE ServerEvent::State.
+        {
+            let mut s = st.lock().unwrap();
+            s.on_modem_disconnected("modem disconnected", false);
+            assert!(s.transfers[0].done && s.transfers[0].error.is_some());
+            assert!(s.transfers[1].done && s.transfers[1].error.is_some());
+            assert_eq!(s.stream2_unsubmitted_bytes, 0);
+            assert!(s.stream2_payloads.is_empty());
+            assert!(s.conn_epoch > old_epoch);
+
+            // Reconnect to a different peer with empty Stream #2 counters and a new unsubmitted file.
+            s.transfers.push(FileTransferItem {
+                id: 3,
+                dir: TransferDir::Outgoing,
+                name: "new_peer.bin".into(),
+                peer: "PEER2".into(),
+                size: 300,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+            });
+            s.stream2_unsubmitted_bytes = 300;
+            let mut ls = make_test_link_status(false, false);
+            ls.state = "CONNECTED".into();
+            ls.peer = Some("PEER2".into());
+            ls.stream_tx_acked.insert("2".into(), 0);
+            ls.stream_tx_unacked.insert("2".into(), 0);
+            s.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+            // Old file stays failed; new unsubmitted file stays pending!
+            assert!(s.transfers[0].error.is_some());
+            assert!(!s.transfers[2].done);
+        }
+
+        // Late RPC callback carrying old_epoch must be ignored (must not send or touch new session).
+        let mut rpc_called = false;
+        execute_stream2_job_with(
+            &st,
+            Stream2RpcJob::SendFile {
+                conn_epoch: old_epoch,
+                transfer_id: 1,
+                wire_len: 500,
+                stream_bytes: vec![b'X'; 500],
+                conn: None,
+            },
+            |_| {
+                rpc_called = true;
+                Ok(())
+            },
+        );
+        assert!(!rpc_called, "stale conn_epoch job must not invoke RPC");
+        assert_eq!(
+            st.lock().unwrap().stream2_unsubmitted_bytes,
+            300,
+            "stale conn_epoch callback must not decrement new session's unsubmitted bytes"
+        );
     }
 }

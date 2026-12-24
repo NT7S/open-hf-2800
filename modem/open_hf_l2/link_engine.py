@@ -398,6 +398,7 @@ class StreamState:
     tx_epoch: int = 0
     tx_buf: bytearray = field(default_factory=bytearray)
     pending_transfers: list[PendingStreamTransfer] = field(default_factory=list)
+    pending_open_opts: tuple[bool, bool] | None = None
     # Out-of-order RX buffer (offset -> raw_bytes)
     rx_ooo: dict[int, bytes] = field(default_factory=dict)
 
@@ -762,6 +763,7 @@ class OpenHFLinkEngine:
             if not keep_queued:
                 st.tx_buf.clear()
                 st.pending_transfers.clear()
+                st.pending_open_opts = None
             elif not st.tx_buf and st.pending_transfers:
                 nxt = st.pending_transfers.pop(0)
                 st.tx_closed = nxt.fin
@@ -1138,7 +1140,8 @@ class OpenHFLinkEngine:
                     st.tx_offset = resume_offset
                     st.tx_acked_offset = resume_offset
                     st.tx_closed = False
-                    st.pending_transfers.clear()
+                    # Preserve queued follow-up transfers (`pending_transfers`) so resuming file A
+                    # does not silently discard file B queued behind it (#136).
                 elif st.tx_closed and len(st.tx_buf) == 0 and active_unacked == 0 and not st.pending_transfers:
                     # Allow clean back-to-back transfers on the same stream_id (e.g. multiple files on Stream #2)
                     st.compressible = compressible
@@ -1147,9 +1150,15 @@ class OpenHFLinkEngine:
                     st.tx_acked_offset = 0
                     st.tx_closed = False
                     st.tx_epoch ^= 1
+                    st.pending_open_opts = None
                 elif not st.tx_closed:
                     st.compressible = compressible
                     st.urgent = urgent
+                    st.pending_open_opts = None
+                else:
+                    # Active FIN-terminated transfer is still draining/un-ACKed: preserve its options
+                    # and remember the next transfer's STREAM_OPEN options until its data arrives (#136).
+                    st.pending_open_opts = (bool(compressible), bool(urgent))
             return st
 
     def send_stream_data(
@@ -1201,12 +1210,14 @@ class OpenHFLinkEngine:
                     if urgent is not None:
                         back.urgent = urgent
                 elif len(data) > 0:
+                    open_opts = st.pending_open_opts
+                    st.pending_open_opts = None
                     st.pending_transfers.append(
                         PendingStreamTransfer(
                             data=bytearray(data),
                             fin=fin,
-                            compressible=compressible,
-                            urgent=urgent,
+                            compressible=compressible if compressible is not None else (open_opts[0] if open_opts is not None else None),
+                            urgent=urgent if urgent is not None else (open_opts[1] if open_opts is not None else None),
                         )
                     )
                 return st.total_queued_tx_bytes()
@@ -1219,6 +1230,11 @@ class OpenHFLinkEngine:
                 st.tx_acked_offset = 0
                 st.tx_closed = False
                 st.tx_epoch ^= 1
+                if st.pending_open_opts is not None:
+                    st.compressible, st.urgent = st.pending_open_opts
+                    st.pending_open_opts = None
+            else:
+                st.pending_open_opts = None
             if urgent is not None:
                 st.urgent = urgent
             if compressible is not None:
@@ -1390,6 +1406,7 @@ class OpenHFLinkEngine:
                     active = True
                 st.tx_buf.clear()
                 st.pending_transfers.clear()
+                st.pending_open_opts = None
                 st.tx_offset = 0
                 st.tx_acked_offset = 0
                 st.tx_closed = False
@@ -3306,6 +3323,38 @@ class OpenHFLinkEngine:
         )
         return frame, gear.gear_id, chosen
 
+    def _requeue_wide_in_flight_for_narrow_locked(self) -> bool:
+        """Abandon any in-flight wide-gear DATA/DATA_BURST once the session is 500 Hz narrow (#136).
+
+        Moves its unacked subframes back to `_retry_subframes` (and saves the old seq for late-ACK
+        recovery) so the next TX re-chunks at the active narrow gear with a fresh seq and RV0.
+        """
+        if not self.narrow_only or self._in_flight is None:
+            return False
+        inf = self._in_flight
+        if is_narrow_gear(inf.gear_id):
+            return False
+        subs = list(inf.subframes)
+        if not subs and inf.raw_data and inf.frame.ftype == FrameType.DATA:
+            subs = [
+                SubframeState(
+                    stream_id=inf.frame.stream_id,
+                    stream_offset=inf.frame.stream_offset,
+                    raw_data=inf.raw_data,
+                    was_fin=inf.was_fin,
+                    urgent=inf.frame.is_urgent,
+                    epoch=inf.frame.tx_epoch,
+                )
+            ]
+        if not subs:
+            return False
+        if len(self._recent_rechunked_seqs) >= 4:
+            self._recent_rechunked_seqs.pop(0)
+        self._recent_rechunked_seqs.append((inf.seq, inf.gear_id, list(subs)))
+        self._retry_subframes[0:0] = subs
+        self._in_flight = None
+        return True
+
     def _rechunk_in_flight_for_current_gear(self, inf: InFlightFrame) -> InFlightFrame | None:
         """Queue all unacked subframes for exact-offset re-chunking to fit the downshifted gear (#4, #11)."""
         subs = list(inf.subframes)
@@ -4579,8 +4628,8 @@ class OpenHFLinkEngine:
                 self._last_conn_ack_reemit_mono = now
                 reply_gear, rec_gear = self._reply_and_rec_gear(
                     rx,
-                    reply_narrow=True,
-                    allow_fast_sack=False,
+                    use_narrow=True,
+                    wide_reply="N1",
                     allow_narrow_v2=bool(self.peer_narrow_v2),
                 )
                 reply = L2Frame(
@@ -4835,6 +4884,9 @@ class OpenHFLinkEngine:
                         float(self._last_sent_sack["carrier_hz"]),
                         session_bound=bool(self._last_sent_sack["sess_bound"]),
                     )
+            # After applying ACK / partial-ACK / NACK accounting above, never leave a wide
+            # frame scheduled for HARQ retry once the session has switched to 500 Hz narrow.
+            self._requeue_wide_in_flight_for_narrow_locked()
         if tx_check_gear is not None:
             if peer_snr is not None or peer_evm is not None:
                 with self._lock:
@@ -5681,6 +5733,7 @@ class OpenHFLinkEngine:
                         self.narrow_only = True
                         self.acm = self._new_narrow_acm(False)
                         self.control_gear = "N1"
+                        self._requeue_wide_in_flight_for_narrow_locked()
                     peer_comp = frame.meta.get("comp", ["zlib"])
                     self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                     p_caps = frame.meta.get("caps", [])
@@ -5799,6 +5852,7 @@ class OpenHFLinkEngine:
                         # Peer aborted its incoming transfer: restart on the epoch it now accepts.
                         self._remember_peer_abort_locked(frame.stream_id, frame.seq)
                         st.pending_transfers.clear()
+                        st.pending_open_opts = None
                         st.tx_epoch = peer_epoch if peer_epoch is not None else ((st.tx_epoch & 1) ^ 1)
                         self._purge_stream_tx_locked(frame.stream_id)
                         abort_local_side = "tx"
@@ -5878,6 +5932,7 @@ class OpenHFLinkEngine:
                         self.peer_narrow_v2 = True
                     self.acm = self._new_narrow_acm(self.peer_narrow_v2)
                     self.control_gear = "N1"
+                    self._requeue_wide_in_flight_for_narrow_locked()
                 elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
                     self.peer_narrow_v2 = True
                     self.acm.set_extended_narrow(True)
@@ -5990,6 +6045,7 @@ class OpenHFLinkEngine:
                         self.peer_narrow_v2 = True
                     self.acm = self._new_narrow_acm(self.peer_narrow_v2)
                     self.control_gear = "N1"
+                    self._requeue_wide_in_flight_for_narrow_locked()
                 elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
                     self.peer_narrow_v2 = True
                     self.acm.set_extended_narrow(True)
