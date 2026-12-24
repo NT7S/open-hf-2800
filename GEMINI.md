@@ -1077,7 +1077,19 @@ daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm
 
 ## [PR #138](https://github.com/NT7S/open-hf-2800/pull/138) review — scanning gateways and auto-start (2026-12-24)
 
-### Watchdog recheck at `305aed7`
+### Short-SACK watchdog recheck at `b8b4630` — resolved
+
+Both engines now clear the RX deferral and busy timers and reset consecutive link
+timeouts when they accept a matching 500 Hz Short-SACK. The previous two-backlog
+reproduction passed with two simulated peers in Rust and Python. After 40 s of quiet
+with a 6 s ACK timeout, and after 25 s with the default 4 s timeout, each sender stayed
+`CONNECTED`, waited for the second backlog to drain, then sent the new DATA exactly
+once and received its ACK. The full-SACK control also passed.
+
+Seven focused Rust tests and three focused Python tests passed, including the new
+regression in each engine. No remaining issue found in this watchdog recheck.
+
+### Watchdog recheck at `305aed7` (historical)
 
 **Resolved — sustained RX backlog no longer stalls CONNECT.** With the default settings,
 nine noise packets initially and eight more per 5 s tick, both Rust and Python returned
