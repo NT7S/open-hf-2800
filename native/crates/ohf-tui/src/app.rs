@@ -951,9 +951,44 @@ impl TuiApp {
                 }
                 true
             }
+            KeyCode::Char('r') => {
+                let rep_active = self.ctrl.state.lock().unwrap().ohfd_repeat.active;
+                if rep_active {
+                    let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
+                    self.ctrl.stop_ohfd_repeat("Stopped by operator", false);
+                    self.set_command_notice(
+                        "Stopped OHFD repeat sequence.".to_owned(),
+                        false,
+                        seq_before,
+                    );
+                } else {
+                    let tier = TIERS[self.ohfd_tier_idx % TIERS.len()];
+                    if self.confirm_or_arm(
+                        'r',
+                        &format!("Press r again within 3 s to start repeating {tier} (2m pause, 10 TX)."),
+                    ) {
+                        let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
+                        self.ctrl.start_ohfd_repeat(ohf_app::OhfdRepeatConfig {
+                            tier_plan: ohf_app::OhfdTierPlan::Single(tier.to_owned()),
+                            ..Default::default()
+                        });
+                        self.set_command_notice(
+                            format!("Started repeating {tier} (2m pause, +0..15s jitter, 10 TX)."),
+                            false,
+                            seq_before,
+                        );
+                    }
+                }
+                true
+            }
             KeyCode::Char('x') => {
+                let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
                 self.ctrl.abort_ohfd_tx();
-                self.set_notice("Requested OHFD TX abort...", false);
+                self.set_command_notice(
+                    "Requested OHFD TX abort...".to_owned(),
+                    false,
+                    seq_before,
+                );
                 true
             }
             KeyCode::Char('-') | KeyCode::Char('+') | KeyCode::Char('=') => {

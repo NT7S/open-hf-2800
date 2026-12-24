@@ -461,6 +461,7 @@ fn defer_auto_cq_locked(st: &mut AppState, settle: Duration) {
             st.auto_cq.next_tx_at = Some(hold_until);
         }
     }
+    crate::ohfd_seq::defer_ohfd_repeat_for_qsy(&mut st.ohfd_repeat, settle);
 }
 
 /// Send `SET_FREQ` and apply the daemon's reply (dial, manual fallback, notice). Returns whether
@@ -709,6 +710,7 @@ pub struct AppState {
     /// the operator edits ports before restarting the modem (PR #107 review).
     pub active_tnc_ports: Option<ActiveTncPorts>,
     pub auto_cq: AutoCqStatus,
+    pub ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
     pub gpu_adapter_info: Option<String>,
@@ -844,6 +846,7 @@ impl AppState {
             winlink_buffer_bytes: 0,
             active_tnc_ports: None,
             auto_cq: AutoCqStatus::default(),
+            ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
             gpu_adapter_info: None,
@@ -1128,6 +1131,9 @@ impl AppState {
             if let Some(term) = next {
                 m.tx_status = Some(term);
             }
+        }
+        if self.ohfd_repeat.active {
+            self.ohfd_repeat.stop(reason);
         }
         self.active_tnc_ports = None;
         self.recent_daemon_audio_alerts.clear();
@@ -1420,6 +1426,11 @@ impl AppState {
                     self.auto_cq.stop(reason.clone());
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
+                }
+                if self.ohfd_repeat.active && state != "IDLE" {
+                    let reason = format!("Link active: {state} ({p})");
+                    self.ohfd_repeat.stop(reason.clone());
+                    self.set_last_notice(format!("OHFD repeat stopped: {reason}"));
                 }
                 if let Some(st) = &mut self.link_status {
                     st.state = state;
@@ -2399,6 +2410,7 @@ pub struct AppController {
     /// superseded clicks skip queued RPCs cleanly.
     qsy_gen: Arc<AtomicU64>,
     auto_cq_gen: Arc<AtomicU64>,
+    ohfd_repeat_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
     /// Whether an applied update restarts this program automatically (true for `ohf-gui`).
     /// Terminal frontends turn it off: a detached helper can't hand the user's terminal back.
@@ -2439,6 +2451,7 @@ impl AppController {
             qsy_mu: Arc::new(Mutex::new(())),
             qsy_gen: Arc::new(AtomicU64::new(0)),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
+            ohfd_repeat_gen: Arc::new(AtomicU64::new(0)),
             update_relaunch: AtomicBool::new(true),
             wake_ui,
         }
@@ -2743,6 +2756,7 @@ impl AppController {
 
     fn stop_or_disconnect_locked(&self) {
         self.stop_auto_cq("Modem disconnected");
+        self.stop_ohfd_repeat("Modem disconnected", false);
         let is_cal = self
             .state
             .lock()
@@ -2894,6 +2908,7 @@ impl AppController {
 
     pub fn connect_peer(&self, peer: String, gear: Option<String>, carrier_hz: Option<f32>) {
         self.stop_auto_cq("Connecting to peer");
+        self.stop_ohfd_repeat("Connecting to peer", false);
         self.send_cmd_async(ControlCmd::Connect {
             peer: peer.trim().to_ascii_uppercase(),
             gear,
@@ -2907,6 +2922,12 @@ impl AppController {
 
     pub fn abort_link(&self) {
         self.stop_auto_cq("Aborted by operator");
+        let send_ohfd_abort = {
+            let st = self.state.lock().unwrap();
+            st.ohfd_repeat.active
+                || st.link_status.as_ref().is_some_and(|l| l.ohfd_tx_active)
+        };
+        self.stop_ohfd_repeat("Aborted by operator", send_ohfd_abort);
         {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Aborted active session / TX queue.");
@@ -3431,6 +3452,9 @@ impl AppController {
     }
 
     pub fn set_tx_hold(&self, enabled: bool) {
+        if enabled {
+            self.stop_ohfd_repeat("TX Hold active", false);
+        }
         // Optimistic update, reverted (like Override BUSY) if the modem is offline, errors, or refuses,
         // so the top bar never claims a Hold state the modem isn't in.
         let prev = {
@@ -4717,15 +4741,24 @@ impl AppController {
         payload: serde_json::Value,
         offset_hz: Option<f32>,
     ) {
-        let (callsign, grid, pwr_dbm, backoff_db) = {
+        let (callsign, grid, pwr_dbm, backoff_db, repeat_active) = {
             let st = self.state.lock().unwrap();
             (
                 st.config.callsign.trim().to_ascii_uppercase(),
                 st.config.grid.trim().to_ascii_uppercase(),
                 st.config.effective_ohfd_tx_power_dbm(),
                 st.config.ohfd_tx_backoff_db_clamped(),
+                st.ohfd_repeat.active,
             )
         };
+        if repeat_active {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(
+                "Stop the active OHFD repeat sequence before sending a single-shot OHFD frame.",
+            );
+            (self.wake_ui)();
+            return;
+        }
         if callsign.is_empty() || callsign == "N0CALL" {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Set your callsign first before transmitting an OHFD beacon.");
@@ -4763,9 +4796,629 @@ impl AppController {
         });
     }
 
-    /// Immediately abort an active `OHFD` transmission without latching global TX Hold.
+    /// Immediately abort an active `OHFD` transmission (and stop any active OHFD repeat sequence)
+    /// without latching global TX Hold.
     pub fn abort_ohfd_tx(&self) {
+        self.stop_ohfd_repeat("Aborted by operator", false);
         self.send_cmd_async(ControlCmd::OhfdAbort);
+    }
+
+    /// Start an attended repeating OHFD TX sequence with tier cycling, cool-down pause,
+    /// additive timing jitter, offset mode, optional downward power stepping, and auto-stop cap.
+    pub fn start_ohfd_repeat(self: &Arc<Self>, raw_cfg: crate::ohfd_seq::OhfdRepeatConfig) {
+        use crate::ohfd_seq::{
+            compute_step_drive_and_power, next_jitter_sec, ohfd_tier_duration_sec,
+            seed_jitter_rng, OhfdPowerStep, OhfdRepeatPhase, OhfdRepeatStatus,
+            OHFD_REPEAT_BUSY_RETRY_SEC, OHFD_REPEAT_LAUNCH_TIMEOUT_SEC,
+        };
+
+        let cfg = raw_cfg.sanitized();
+        let is_connected = self.conn.lock().unwrap().is_some();
+
+        // Pre-flight validation under state lock (same safety gates as single-shot OHFD_TX).
+        {
+            let mut st = self.state.lock().unwrap();
+            let callsign = st.config.callsign.trim().to_ascii_uppercase();
+            if callsign.is_empty() || callsign == "N0CALL" {
+                st.set_last_notice(
+                    "Set your callsign first before starting repeating OHFD transmissions.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            if !is_connected || !matches!(st.conn_state, ConnectionState::Connected { .. }) {
+                st.set_last_notice(
+                    "Modem is offline — start or connect the modem before starting OHFD repeat.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            let Some(ls) = st.link_status.as_ref() else {
+                st.set_last_notice(
+                    "Waiting for daemon status before starting OHFD repeat — try again in a moment.",
+                );
+                (self.wake_ui)();
+                return;
+            };
+            if ls.unattended {
+                st.set_last_notice("OHFD repeat refused in unattended mode.");
+                (self.wake_ui)();
+                return;
+            }
+            if ls.tx_hold {
+                st.set_last_notice("Release TX Hold before starting OHFD repeat.");
+                (self.wake_ui)();
+                return;
+            }
+            if ls.state != "IDLE" {
+                let state_s = ls.state.clone();
+                st.set_last_notice(format!(
+                    "Cannot start OHFD repeat while link session is {state_s}."
+                ));
+                (self.wake_ui)();
+                return;
+            }
+            if ls.ohfd_tx_active
+                || (st.ohfd_repeat.active
+                    && matches!(
+                        st.ohfd_repeat.phase,
+                        OhfdRepeatPhase::Launching { .. } | OhfdRepeatPhase::Transmitting { .. }
+                    ))
+            {
+                st.set_last_notice("Wait for the active OHFD transmission to finish first.");
+                (self.wake_ui)();
+                return;
+            }
+            // Check backoff support whenever base backoff > 0 OR power stepping will apply backoff.
+            let base_bk = st.config.ohfd_tx_backoff_db_clamped();
+            if base_bk == 0.0
+                && cfg.power_step != OhfdPowerStep::Constant
+                && !ls.ohfd_tx_backoff_supported
+            {
+                st.set_last_notice(
+                    "Connected daemon does not support OHFD drive backoff required by Power Step — set Step to Constant or upgrade ohf-modemd.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            if let Some(msg) =
+                ohfd_backoff_unsupported_notice(st.link_status.as_ref(), is_connected, base_bk)
+            {
+                st.set_last_notice(msg);
+                (self.wake_ui)();
+                return;
+            }
+        }
+
+        // Prevent Auto-CQ and OHFD Repeat from contending for PTT.
+        self.stop_auto_cq("OHFD repeat started");
+
+        let now = Instant::now();
+        let first_tier = cfg.tier_plan.tier_for_step(0).to_owned();
+        // Bump generation BEFORE publishing the new repeat state so any prior worker thread
+        // immediately observes its generation is stale and exits without racing TX #1.
+        let my_gen = {
+            let mut st = self.state.lock().unwrap();
+            let gen_id = self.ohfd_repeat_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            st.ohfd_repeat = OhfdRepeatStatus {
+                active: true,
+                config: cfg.clone(),
+                phase: OhfdRepeatPhase::Waiting {
+                    wait_until: now,
+                    total_wait_sec: 0,
+                    next_tier: first_tier.clone(),
+                    deferred_busy: false,
+                },
+                sent_count: 0,
+                last_tier: None,
+                last_offset_hz: None,
+                last_backoff_db: None,
+                last_power_dbm: None,
+                last_stop_reason: None,
+            };
+            let max_lbl = cfg
+                .max_tx
+                .map(|m| format!("{m} TX"))
+                .unwrap_or_else(|| "until stopped".to_owned());
+            st.set_last_notice(format!(
+                "OHFD repeat started: {} · pause {}s{} · {} · {} · {max_lbl}.",
+                cfg.tier_plan.label(),
+                cfg.gap_sec,
+                if cfg.jitter_max_sec > 0 {
+                    format!(" +0..{}s", cfg.jitter_max_sec)
+                } else {
+                    String::new()
+                },
+                cfg.offset_plan.label(),
+                cfg.power_step.label(),
+            ));
+            gen_id
+        };
+        (self.wake_ui)();
+
+        let ctrl_c = Arc::clone(self);
+        let spawn_res = thread::Builder::new()
+            .name("ohf-ohfd-repeat".into())
+            .spawn(move || {
+                let mut rng = seed_jitter_rng(my_gen);
+                let mut last_ui_tick = Instant::now();
+
+                loop {
+                    if ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+
+                    struct PendingOhfdDispatch {
+                        cmd: ControlCmd,
+                        tier: String,
+                        offset_hz: Option<f32>,
+                        step_bk: f32,
+                        step_pwr: Option<i8>,
+                        prev_tx_count: u64,
+                    }
+                    let mut dispatch_cmd: Option<PendingOhfdDispatch> = None;
+                    let mut should_exit = false;
+                    let mut wake_now = false;
+
+                    {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if !st.ohfd_repeat.active {
+                            break;
+                        }
+                        let now = Instant::now();
+                        let conn_ok = matches!(st.conn_state, ConnectionState::Connected { .. });
+                        let ls_opt = st.link_status.clone();
+
+                        // Hard stop conditions (attended safety & link ownership).
+                        if !conn_ok {
+                            let n = st.ohfd_repeat.sent_count;
+                            st.ohfd_repeat.stop(format!("Modem disconnected ({n} TX sent)"));
+                            st.set_last_notice("OHFD repeat stopped: modem disconnected.");
+                            should_exit = true;
+                            wake_now = true;
+                        } else if ls_opt.as_ref().is_some_and(|l| l.unattended) {
+                            let n = st.ohfd_repeat.sent_count;
+                            st.ohfd_repeat.stop(format!("Unattended mode ({n} TX sent)"));
+                            st.set_last_notice("OHFD repeat stopped: unattended mode enabled.");
+                            should_exit = true;
+                            wake_now = true;
+                        } else if ls_opt.as_ref().is_some_and(|l| l.tx_hold) {
+                            let n = st.ohfd_repeat.sent_count;
+                            st.ohfd_repeat.stop(format!("TX Hold active ({n} TX sent)"));
+                            st.set_last_notice("OHFD repeat stopped: TX Hold active.");
+                            should_exit = true;
+                            wake_now = true;
+                        } else if ls_opt.as_ref().is_some_and(|l| l.state != "IDLE") {
+                            let state_s = ls_opt
+                                .as_ref()
+                                .map(|l| l.state.as_str())
+                                .unwrap_or("ACTIVE");
+                            let n = st.ohfd_repeat.sent_count;
+                            st.ohfd_repeat
+                                .stop(format!("Link session {state_s} ({n} TX sent)"));
+                            st.set_last_notice(format!(
+                                "OHFD repeat stopped: link session {state_s}."
+                            ));
+                            should_exit = true;
+                            wake_now = true;
+                        } else {
+                            let tx_active_now = ls_opt.as_ref().is_some_and(|l| l.ohfd_tx_active);
+                            let tx_count_now = ls_opt.as_ref().map(|l| l.ohfd_tx_count).unwrap_or(0);
+                            let phase = st.ohfd_repeat.phase.clone();
+
+                            match phase {
+                                OhfdRepeatPhase::Idle => {
+                                    st.ohfd_repeat.active = false;
+                                    should_exit = true;
+                                }
+                                OhfdRepeatPhase::Launching {
+                                    started_at,
+                                    tier,
+                                    expected_dur_sec,
+                                    prev_tx_count,
+                                } => {
+                                    if tx_active_now {
+                                        st.ohfd_repeat.phase = OhfdRepeatPhase::Transmitting {
+                                            started_at,
+                                            tier,
+                                            expected_dur_sec,
+                                            prev_tx_count,
+                                        };
+                                        wake_now = true;
+                                    } else if tx_count_now > prev_tx_count {
+                                        // Fast/mock TX finished before status poll saw active=true.
+                                        let done = st
+                                            .ohfd_repeat
+                                            .config
+                                            .max_tx
+                                            .is_some_and(|m| st.ohfd_repeat.sent_count >= m);
+                                        if done {
+                                            let n = st.ohfd_repeat.sent_count;
+                                            let msg = format!("Completed ({n} TX sent)");
+                                            st.ohfd_repeat.stop(msg.clone());
+                                            st.set_last_notice(format!("OHFD repeat finished: {msg}."));
+                                            should_exit = true;
+                                        } else {
+                                            let jitter = next_jitter_sec(
+                                                &mut rng,
+                                                st.ohfd_repeat.config.jitter_max_sec,
+                                            );
+                                            let wait_s = st.ohfd_repeat.config.gap_sec + jitter;
+                                            let next_tier = st
+                                                .ohfd_repeat
+                                                .config
+                                                .tier_plan
+                                                .tier_for_step(st.ohfd_repeat.sent_count)
+                                                .to_owned();
+                                            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                                wait_until: now + Duration::from_secs(wait_s as u64),
+                                                total_wait_sec: wait_s,
+                                                next_tier,
+                                                deferred_busy: false,
+                                            };
+                                        }
+                                        wake_now = true;
+                                    } else if now.duration_since(started_at)
+                                        >= Duration::from_secs_f64(OHFD_REPEAT_LAUNCH_TIMEOUT_SEC)
+                                    {
+                                        // Daemon accepted OHFD_TX but never confirmed TX active or
+                                        // incremented ohfd_tx_count (e.g. background TX failed/aborted).
+                                        let reason = ls_opt
+                                            .as_ref()
+                                            .and_then(|l| l.ohfd_last_error.clone())
+                                            .unwrap_or_else(|| {
+                                                "Daemon did not confirm OHFD TX start within 10s"
+                                                    .to_owned()
+                                            });
+                                        st.ohfd_repeat.stop(reason.clone());
+                                        st.set_last_notice(format!("OHFD repeat stopped: {reason}"));
+                                        should_exit = true;
+                                        wake_now = true;
+                                    }
+                                }
+                                OhfdRepeatPhase::Transmitting {
+                                    started_at,
+                                    expected_dur_sec,
+                                    prev_tx_count,
+                                    ..
+                                } => {
+                                    let finished = (!tx_active_now
+                                        && (tx_count_now > prev_tx_count
+                                            || now.duration_since(started_at)
+                                                >= Duration::from_secs(2)))
+                                        || now.duration_since(started_at)
+                                            >= Duration::from_secs_f64(expected_dur_sec + 30.0);
+                                    if finished {
+                                        let done = st
+                                            .ohfd_repeat
+                                            .config
+                                            .max_tx
+                                            .is_some_and(|m| st.ohfd_repeat.sent_count >= m);
+                                        if done {
+                                            let n = st.ohfd_repeat.sent_count;
+                                            let msg = format!("Completed ({n} TX sent)");
+                                            st.ohfd_repeat.stop(msg.clone());
+                                            st.set_last_notice(format!("OHFD repeat finished: {msg}."));
+                                            should_exit = true;
+                                        } else {
+                                            let jitter = next_jitter_sec(
+                                                &mut rng,
+                                                st.ohfd_repeat.config.jitter_max_sec,
+                                            );
+                                            let wait_s = st.ohfd_repeat.config.gap_sec + jitter;
+                                            let next_tier = st
+                                                .ohfd_repeat
+                                                .config
+                                                .tier_plan
+                                                .tier_for_step(st.ohfd_repeat.sent_count)
+                                                .to_owned();
+                                            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                                wait_until: now + Duration::from_secs(wait_s as u64),
+                                                total_wait_sec: wait_s,
+                                                next_tier,
+                                                deferred_busy: false,
+                                            };
+                                        }
+                                        wake_now = true;
+                                    }
+                                }
+                                OhfdRepeatPhase::Waiting {
+                                    wait_until,
+                                    next_tier,
+                                    ..
+                                } => {
+                                    // If another TX / PTT occurs while waiting, push wait_until out
+                                    // by a full cool-down gap so PA thermal cool-down is never violated.
+                                    let any_tx_now = tx_active_now
+                                        || ls_opt.as_ref().is_some_and(|l| l.calibrating_tx)
+                                        || (st.waterfall.state_flags & state_flags::PTT) != 0;
+                                    if any_tx_now {
+                                        let cooldown = st.ohfd_repeat.config.gap_sec;
+                                        let hold = now + Duration::from_secs(cooldown as u64);
+                                        if wait_until < hold {
+                                            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                                wait_until: hold,
+                                                total_wait_sec: cooldown,
+                                                next_tier,
+                                                deferred_busy: true,
+                                            };
+                                            wake_now = true;
+                                        }
+                                    } else if now >= wait_until {
+                                        let ignore_busy =
+                                            ls_opt.as_ref().is_some_and(|l| l.ignore_busy);
+                                        let wf_flags = st.waterfall.state_flags;
+                                        let wf_mask = if ignore_busy {
+                                            state_flags::PTT | state_flags::RX_SYNC
+                                        } else {
+                                            state_flags::PTT
+                                                | state_flags::BUSY
+                                                | state_flags::RX_SYNC
+                                        };
+                                        let wf_busy = (wf_flags & wf_mask) != 0;
+                                        let ls_busy = ls_opt.as_ref().is_some_and(|l| {
+                                            (l.channel_busy && !l.ignore_busy)
+                                                || !l.tx_pending.is_empty()
+                                                || l.pending_dgrams > 0
+                                                || l.tx_queue_bytes > 0
+                                        });
+                                        if wf_busy || ls_busy {
+                                            st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                                wait_until: now
+                                                    + Duration::from_secs(
+                                                        OHFD_REPEAT_BUSY_RETRY_SEC as u64,
+                                                    ),
+                                                total_wait_sec: OHFD_REPEAT_BUSY_RETRY_SEC,
+                                                next_tier,
+                                                deferred_busy: true,
+                                            };
+                                            wake_now = true;
+                                        } else {
+                                            // Prepare next step from live config (respecting any
+                                            // mid-run drive/power adjustments by the operator).
+                                            let step_idx = st.ohfd_repeat.sent_count;
+                                            let tier = st
+                                                .ohfd_repeat
+                                                .config
+                                                .tier_plan
+                                                .tier_for_step(step_idx)
+                                                .to_owned();
+                                            let offset_hz = st
+                                                .ohfd_repeat
+                                                .config
+                                                .offset_plan
+                                                .offset_for_step(step_idx, &tier);
+                                            let extra_bk = st
+                                                .ohfd_repeat
+                                                .config
+                                                .power_step
+                                                .extra_backoff_db(step_idx);
+                                            let base_bk = st.config.ohfd_tx_backoff_db_clamped();
+                                            let (step_bk, step_pwr) = compute_step_drive_and_power(
+                                                base_bk,
+                                                extra_bk,
+                                                st.config.pwr_dbm.min(60) as i8,
+                                                st.config.ohfd_tx_power_mode,
+                                                st.config.ohfd_tx_power_dbm.clamp(-30, 60),
+                                            );
+                                            if let Some(msg) = ohfd_backoff_unsupported_notice(
+                                                ls_opt.as_ref(),
+                                                true,
+                                                step_bk,
+                                            ) {
+                                                st.ohfd_repeat.stop("Backoff unsupported by daemon");
+                                                st.set_last_notice(msg);
+                                                should_exit = true;
+                                                wake_now = true;
+                                            } else {
+                                                let callsign =
+                                                    st.config.callsign.trim().to_ascii_uppercase();
+                                                if callsign.is_empty() || callsign == "N0CALL" {
+                                                    st.ohfd_repeat.stop("Callsign not set");
+                                                    st.set_last_notice(
+                                                        "OHFD repeat stopped: callsign not set.",
+                                                    );
+                                                    should_exit = true;
+                                                    wake_now = true;
+                                                } else {
+                                                    let (base_call, ssid) =
+                                                        split_callsign_ssid(&callsign);
+                                                    let grid =
+                                                        st.config.grid.trim().to_ascii_uppercase();
+                                                    let (schema, payload) =
+                                                        if st.ohfd_repeat.config.is_short_text {
+                                                            (
+                                                                4u8,
+                                                                serde_json::json!({
+                                                                    "kind": "short_text",
+                                                                    "category": 0,
+                                                                    "text": st.ohfd_repeat.config.text,
+                                                                }),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                0u8,
+                                                                serde_json::json!({
+                                                                    "kind": "beacon",
+                                                                    "caps": 0,
+                                                                    "tag": st.ohfd_repeat.config.text.to_ascii_uppercase(),
+                                                                }),
+                                                            )
+                                                        };
+                                                    let cmd = ControlCmd::OhfdTx {
+                                                        tier: tier.clone(),
+                                                        callsign: Some(base_call),
+                                                        ssid,
+                                                        grid: if grid.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(grid)
+                                                        },
+                                                        power_dbm: step_pwr,
+                                                        seq: None,
+                                                        schema,
+                                                        payload,
+                                                        offset_hz,
+                                                        tx_backoff_db: Some(step_bk),
+                                                    };
+                                                    dispatch_cmd = Some(PendingOhfdDispatch {
+                                                        cmd,
+                                                        tier,
+                                                        offset_hz,
+                                                        step_bk,
+                                                        step_pwr,
+                                                        prev_tx_count: tx_count_now,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(PendingOhfdDispatch {
+                        cmd,
+                        tier,
+                        offset_hz,
+                        step_bk,
+                        step_pwr,
+                        prev_tx_count,
+                    }) = dispatch_cmd
+                    {
+                        // Re-check generation right before sending so a concurrent Stop/Abort
+                        // never races into a brand-new 27.5-110 s transmission.
+                        if ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        let conn = ctrl_c.conn.lock().unwrap().clone();
+                        let send_res = match conn.as_ref() {
+                            Some(c) => c.send_cmd(&cmd),
+                            None => Err(crate::client::ClientError::Disconnected),
+                        };
+                        // If Stop / Abort / TX Hold / Link Connect occurred while OHFD_TX was in
+                        // flight and the daemon accepted it, immediately send OHFD_ABORT so the
+                        // just-launched burst cannot stay on air un-aborted.
+                        let cancelled_in_flight =
+                            ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen
+                                || !ctrl_c.state.lock().unwrap().ohfd_repeat.active;
+                        if cancelled_in_flight {
+                            if matches!(&send_res, Ok(resp) if resp.ok) {
+                                if let Some(c) = conn.as_ref() {
+                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                }
+                            }
+                            break;
+                        }
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if !st.ohfd_repeat.active {
+                            drop(st);
+                            if matches!(&send_res, Ok(resp) if resp.ok) {
+                                if let Some(c) = conn.as_ref() {
+                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                }
+                            }
+                            break;
+                        }
+                        let now = Instant::now();
+                        match send_res {
+                            Ok(resp) if resp.ok => {
+                                st.ohfd_repeat.sent_count += 1;
+                                st.ohfd_repeat.last_tier = Some(tier.clone());
+                                st.ohfd_repeat.last_offset_hz = offset_hz;
+                                st.ohfd_repeat.last_backoff_db = Some(step_bk);
+                                st.ohfd_repeat.last_power_dbm = step_pwr;
+                                st.ohfd_repeat.phase = OhfdRepeatPhase::Launching {
+                                    started_at: now,
+                                    tier: tier.clone(),
+                                    expected_dur_sec: ohfd_tier_duration_sec(&tier),
+                                    prev_tx_count,
+                                };
+                                wake_now = true;
+                            }
+                            Ok(resp) => {
+                                let err = resp
+                                    .error
+                                    .unwrap_or_else(|| "Daemon rejected OHFD_TX".into());
+                                if err.to_ascii_lowercase().contains("busy") {
+                                    st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                        wait_until: now
+                                            + Duration::from_secs(
+                                                OHFD_REPEAT_BUSY_RETRY_SEC as u64,
+                                            ),
+                                        total_wait_sec: OHFD_REPEAT_BUSY_RETRY_SEC,
+                                        next_tier: tier,
+                                        deferred_busy: true,
+                                    };
+                                    st.set_last_notice(format!(
+                                        "OHFD repeat deferred ({err}) — retrying in {OHFD_REPEAT_BUSY_RETRY_SEC}s."
+                                    ));
+                                } else {
+                                    st.ohfd_repeat.stop(err.clone());
+                                    st.set_last_notice(format!("OHFD repeat stopped: {err}"));
+                                    should_exit = true;
+                                }
+                                wake_now = true;
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                st.ohfd_repeat.stop(msg.clone());
+                                st.set_last_notice(format!("OHFD repeat stopped: {msg}"));
+                                should_exit = true;
+                                wake_now = true;
+                            }
+                        }
+                    }
+
+                    if wake_now || last_ui_tick.elapsed() >= Duration::from_secs(1) {
+                        last_ui_tick = Instant::now();
+                        (ctrl_c.wake_ui)();
+                    }
+                    if should_exit {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+        if let Err(e) = spawn_res {
+            let mut st = self.state.lock().unwrap();
+            let reason = format!("Failed to start OHFD repeat thread: {e}");
+            st.ohfd_repeat.stop(reason.clone());
+            st.set_last_notice(reason);
+            drop(st);
+            (self.wake_ui)();
+        }
+    }
+
+    /// Stop an active repeating OHFD TX sequence cleanly. When `abort_active_tx` is true,
+    /// also sends `OHFD_ABORT` if a transmission is currently on the air.
+    pub fn stop_ohfd_repeat(&self, reason: &str, abort_active_tx: bool) {
+        self.ohfd_repeat_gen.fetch_add(1, Ordering::SeqCst);
+        let (was_active, in_tx) = {
+            let mut st = self.state.lock().unwrap();
+            let in_tx = st.link_status.as_ref().is_some_and(|l| l.ohfd_tx_active)
+                || matches!(
+                    st.ohfd_repeat.phase,
+                    crate::ohfd_seq::OhfdRepeatPhase::Launching { .. }
+                        | crate::ohfd_seq::OhfdRepeatPhase::Transmitting { .. }
+                );
+            let was = if st.ohfd_repeat.active {
+                let n = st.ohfd_repeat.sent_count;
+                st.ohfd_repeat.stop(format!("{reason} ({n} TX sent)"));
+                st.set_last_notice(format!("OHFD repeat stopped ({reason}; {n} TX sent)."));
+                true
+            } else {
+                false
+            };
+            (was, in_tx)
+        };
+        if abort_active_tx && in_tx {
+            self.send_cmd_async(ControlCmd::OhfdAbort);
+        }
+        if was_active {
+            (self.wake_ui)();
+        }
     }
 
     /// Update and optionally persist the OHFD-only TX audio drive backoff (`0..=30 dB`).
@@ -5569,6 +6222,8 @@ impl AppController {
         }
         (self.wake_ui)();
 
+        // Prevent Auto-CQ and OHFD Repeat from contending for PTT.
+        self.stop_ohfd_repeat("Auto-CQ started", false);
         let my_gen = self.auto_cq_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl_c = Arc::clone(self);
         thread::Builder::new()

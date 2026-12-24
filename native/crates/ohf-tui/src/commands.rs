@@ -539,6 +539,12 @@ pub fn execute_input_line(
                         if en { "ON" } else { "OFF" },
                         if tx_act { " [TX ACTIVE]" } else { "" }
                     );
+                    if st.ohfd_repeat.active {
+                        msg.push_str(&format!(
+                            " | REPEAT: {}",
+                            st.ohfd_repeat.summary_line(std::time::Instant::now())
+                        ));
+                    }
                     if !recent.is_empty() {
                         msg.push_str(" | ");
                         msg.push_str(&recent.join(" ; "));
@@ -645,9 +651,192 @@ pub fn execute_input_line(
                         }
                     }
                 }
+                "repeat" => {
+                    if rest
+                        .get(1)
+                        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "stop" | "off"))
+                    {
+                        ctrl.stop_ohfd_repeat("Stopped by operator", false);
+                        return CommandOutcome::Notice("Stopped OHFD repeat sequence.".into());
+                    }
+                    let mut cfg = ohf_app::OhfdRepeatConfig::default();
+                    let mut text_parts: Vec<&str> = Vec::new();
+                    let mut explicit_text = false;
+                    let mut explicit_tag = false;
+                    for tok in rest.iter().skip(1) {
+                        if explicit_text {
+                            text_parts.push(tok);
+                            continue;
+                        }
+                        let low = tok.to_ascii_lowercase();
+                        if let Some(v) = low.strip_prefix("gap=").or_else(|| low.strip_prefix("pause=")) {
+                            let secs = if let Some(m) = v.strip_suffix('m') {
+                                m.parse::<u32>().ok().map(|n| n.saturating_mul(60))
+                            } else {
+                                v.strip_suffix('s').unwrap_or(v).parse::<u32>().ok()
+                            };
+                            match secs {
+                                Some(s) if (ohf_app::OHFD_REPEAT_MIN_GAP_SEC..=ohf_app::OHFD_REPEAT_MAX_GAP_SEC).contains(&s) => {
+                                    cfg.gap_sec = s;
+                                }
+                                _ => {
+                                    return CommandOutcome::Error(format!(
+                                        "Invalid gap={v} (expected {}..={}s, e.g. gap=120 or gap=2m)",
+                                        ohf_app::OHFD_REPEAT_MIN_GAP_SEC,
+                                        ohf_app::OHFD_REPEAT_MAX_GAP_SEC
+                                    ));
+                                }
+                            }
+                        } else if let Some(v) = low.strip_prefix("jitter=") {
+                            match v.strip_suffix('s').unwrap_or(v).parse::<u32>() {
+                                Ok(s) if s <= ohf_app::OHFD_REPEAT_MAX_JITTER_SEC => {
+                                    cfg.jitter_max_sec = s;
+                                }
+                                _ => {
+                                    return CommandOutcome::Error(format!(
+                                        "Invalid jitter={v} (expected 0..={}s)",
+                                        ohf_app::OHFD_REPEAT_MAX_JITTER_SEC
+                                    ));
+                                }
+                            }
+                        } else if let Some(v) = low.strip_prefix("offset=").or_else(|| low.strip_prefix("freq=")) {
+                            match v {
+                                "random" | "rand" | "auto" => cfg.offset_plan = ohf_app::OhfdOffsetPlan::Random,
+                                "spread" | "sweep" => cfg.offset_plan = ohf_app::OhfdOffsetPlan::Spread,
+                                _ => match v.strip_suffix("hz").unwrap_or(v).parse::<f32>() {
+                                    Ok(hz) if hz.is_finite() && (-90.0..=77.5).contains(&hz) => {
+                                        cfg.offset_plan = ohf_app::OhfdOffsetPlan::Fixed(hz);
+                                    }
+                                    _ => {
+                                        return CommandOutcome::Error(
+                                            "Invalid offset= (expected random|spread|-90..+77.5)".into(),
+                                        );
+                                    }
+                                },
+                            }
+                        } else if let Some(v) = low.strip_prefix("step=") {
+                            let clean = v.strip_prefix('-').unwrap_or(v);
+                            let clean = clean.strip_suffix("db").unwrap_or(clean);
+                            match clean {
+                                "0" | "off" | "const" => cfg.power_step = ohf_app::OhfdPowerStep::Constant,
+                                "3" => cfg.power_step = ohf_app::OhfdPowerStep::StepDown3dB,
+                                "6" => cfg.power_step = ohf_app::OhfdPowerStep::StepDown6dB,
+                                _ => {
+                                    return CommandOutcome::Error(
+                                        "Invalid step= (expected 0, -3, or -6)".into(),
+                                    );
+                                }
+                            }
+                        } else if let Some(v) = low.strip_prefix("count=").or_else(|| low.strip_prefix("max=")) {
+                            match v {
+                                "inf" | "none" => cfg.max_tx = None,
+                                _ => match v.parse::<u32>() {
+                                    Ok(n) if (1..=999).contains(&n) => cfg.max_tx = Some(n),
+                                    _ => {
+                                        return CommandOutcome::Error(
+                                            "Invalid count= (expected 1..999 or inf)".into(),
+                                        );
+                                    }
+                                },
+                            }
+                        } else if low.starts_with("text=") {
+                            explicit_text = true;
+                            explicit_tag = false;
+                            cfg.is_short_text = true;
+                            let v = tok[5..].trim();
+                            if !v.is_empty() {
+                                text_parts.push(v);
+                            }
+                        } else if low.starts_with("tag=") {
+                            let v = tok[4..].trim();
+                            if v.is_empty() {
+                                return CommandOutcome::Error(
+                                    "Invalid tag= (expected 1..5 chars, e.g. tag=POTA)".into(),
+                                );
+                            }
+                            explicit_tag = true;
+                            cfg.is_short_text = false;
+                            cfg.text = v.to_owned();
+                        } else if tok.contains('=') {
+                            return CommandOutcome::Error(format!(
+                                "Unknown /ohfd repeat option '{tok}' (valid: gap=, jitter=, offset=, step=, count=, tag=, text=)"
+                            ));
+                        } else {
+                            match low.as_str() {
+                                "30" | "d30" | "ohfd30" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::Single("OHFD30".into());
+                                }
+                                "60" | "d60" | "ohfd60" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::Single("OHFD60".into());
+                                }
+                                "120" | "d120" | "ohfd120" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::Single("OHFD120".into());
+                                }
+                                "cycle" | "all" | "30-60-120" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::CycleAll;
+                                }
+                                "60-120" | "dx" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::Cycle60_120;
+                                }
+                                "30-60" => {
+                                    cfg.tier_plan = ohf_app::OhfdTierPlan::Cycle30_60;
+                                }
+                                "stop" | "off" => {
+                                    return CommandOutcome::Error(
+                                        "Use '/ohfd repeat stop' to stop repeating.".into(),
+                                    );
+                                }
+                                _ => {
+                                    if explicit_tag {
+                                        return CommandOutcome::Error(format!(
+                                            "Unexpected argument '{tok}' after tag="
+                                        ));
+                                    }
+                                    text_parts.push(tok);
+                                }
+                            }
+                        }
+                    }
+                    if explicit_text {
+                        let joined = text_parts.join(" ");
+                        if joined.trim().is_empty() {
+                            return CommandOutcome::Error(
+                                "Invalid text= (expected 1..6 chars, e.g. text=TEST)".into(),
+                            );
+                        }
+                        cfg.text = joined;
+                    } else if !text_parts.is_empty() && !explicit_tag {
+                        cfg.is_short_text = true;
+                        cfg.text = text_parts.join(" ");
+                    }
+                    // Validate fixed offset against the selected tier plan (not just OHFD120's max).
+                    if let ohf_app::OhfdOffsetPlan::Fixed(hz) = cfg.offset_plan {
+                        let max_off = cfg.tier_plan.max_offset_hz();
+                        if !(-90.0..=max_off).contains(&hz) {
+                            return CommandOutcome::Error(format!(
+                                "offset={hz} out of range for {} (-90..+{max_off:.1} Hz)",
+                                cfg.tier_plan.label()
+                            ));
+                        }
+                    }
+                    ctrl.start_ohfd_repeat(cfg);
+                    let (active, notice) = {
+                        let st = ctrl.state.lock().unwrap();
+                        (st.ohfd_repeat.active, st.last_notice.clone())
+                    };
+                    if active {
+                        CommandOutcome::Notice(
+                            notice.unwrap_or_else(|| "OHFD repeat started.".into()),
+                        )
+                    } else {
+                        CommandOutcome::Error(
+                            notice.unwrap_or_else(|| "Could not start OHFD repeat.".into()),
+                        )
+                    }
+                }
                 "abort" | "stop" => {
                     ctrl.abort_ohfd_tx();
-                    CommandOutcome::Notice("Requested OHFD TX abort...".into())
+                    CommandOutcome::Notice("Requested OHFD TX abort & stopped repeat...".into())
                 }
                 "tx" => {
                     let (tier, note_start) = match rest.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
@@ -669,7 +858,7 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested rolling 800 Hz OHFD IQ capture dump...".into())
                 }
                 _ => CommandOutcome::Error(
-                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|abort|dump]".into(),
+                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|repeat [30|60|120|cycle|60-120|30-60|stop] [gap=120] [jitter=15] [offset=random|spread|Hz] [step=0|-3|-6] [count=10|inf]|abort|dump]".into(),
                 ),
             }
         }
@@ -2111,6 +2300,62 @@ mod tests {
         }
         match execute_input_line("/ohfd abort", &ctrl, 1500.0) {
             CommandOutcome::Notice(n) => assert!(n.contains("abort"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // /ohfd repeat argument validation + offline safety refusal + stop
+        assert!(matches!(
+            execute_input_line("/ohfd repeat gap=5", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat jitter=999", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat step=-9", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat offset=95", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat 30 offset=70", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat 60 gaap=60", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat count=0", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat gap=120sss", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat step=---3", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd repeat 30 stop", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        match execute_input_line(
+            "/ohfd repeat 60-120 gap=2m jitter=15 offset=spread step=-3 count=6",
+            &ctrl,
+            1500.0,
+        ) {
+            CommandOutcome::Error(e) => {
+                assert!(e.contains("offline"), "expected offline refusal, got: {e}");
+            }
+            other => panic!("expected offline Error, got {other:?}"),
+        }
+        match execute_input_line("/ohfd repeat stop", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("Stopped"), "got: {n}"),
             other => panic!("expected Notice, got {other:?}"),
         }
 
