@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use ohf_app::{
-    colormap_rgb, ohfd_tier_max_offset_hz, AppController, ColormapKind, OhfdOffsetPlan,
-    OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord, OhfdTierPlan, OhfdTxPowerMode,
+    colormap_rgb, config::DEFAULT_OHFD_DIRECTORY_URL, ohfd_tier_max_offset_hz, AppController,
+    ColormapKind, OhfdOffsetPlan, OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord,
+    OhfdTierPlan, OhfdTxPowerMode,
 };
 use ohf_proto::{
     dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
@@ -84,6 +85,33 @@ impl Default for DeepSnrTabState {
             last_span_bits: 0,
         }
     }
+}
+
+/// Renders a visually distinct external-link pill button (rounded blue-outlined
+/// web badge with underlined link text and pointing-hand cursor) so operators can
+/// tell at a glance it opens `https://ohfd.org` in their default browser rather
+/// than triggering a radio/modem control.
+fn show_ohfd_directory_link_button(ui: &mut egui::Ui) -> egui::Response {
+    let label = RichText::new("ohfd.org ↗")
+        .strong()
+        .underline()
+        .size(11.5)
+        .color(Color32::from_rgb(138, 214, 255));
+    let btn = egui::Button::new(label)
+        .fill(Color32::from_rgb(14, 38, 60))
+        .stroke(Stroke::new(1.2, Color32::from_rgb(76, 172, 240)))
+        .corner_radius(12.0);
+    let resp = ui
+        .add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(
+            "External website — open https://ohfd.org (OHFD live map & directory) in your default web browser",
+        );
+    if resp.clicked() {
+        ui.ctx()
+            .open_url(egui::OpenUrl::new_tab(DEFAULT_OHFD_DIRECTORY_URL));
+    }
+    resp
 }
 
 pub fn show_deep_snr_tab(
@@ -203,91 +231,99 @@ pub fn show_deep_snr_tab(
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
-    // 1. Top Status & Sub-band Controls Strip
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .checkbox(&mut enabled, "RX Listening")
-            .on_hover_text("Enable or disable the parallel Deep-SNR OHFD30/60/120 background decoder")
-            .changed()
-        {
-            deferred_cfg = Some((Some(enabled), None));
-        }
-
-        ui.separator();
-        ui.label("Center (Hz):");
-        let hz_resp = ui
-            .add(
-                egui::TextEdit::singleline(center_input)
-                    .desired_width(60.0)
-                    .hint_text("2600"),
-            )
-            .on_hover_text("Sub-band center audio frequency (default 2600 Hz = 2500–2700 Hz, clear of S1–S4)");
-        if hz_resp.changed() {
-            match center_input.trim().parse::<f32>() {
-                Ok(v) if v.is_finite() && (400.0..=3_200.0).contains(&v) => {
-                    *center_err = None;
+    // 1. Top Status & Sub-band Controls Strip (external ohfd.org link pinned right)
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut enabled, "RX Listening")
+                    .on_hover_text("Enable or disable the parallel Deep-SNR OHFD30/60/120 background decoder")
+                    .changed()
+                {
+                    deferred_cfg = Some((Some(enabled), None));
                 }
-                _ => {
-                    *center_err = Some("400..3200 Hz".to_owned());
-                }
-            }
-        }
-        if ui
-            .small_button("Apply")
-            .on_hover_text("Apply center frequency live")
-            .clicked()
-        {
-            if let Ok(v) = center_input.trim().parse::<f32>() {
-                if v.is_finite() && (400.0..=3_200.0).contains(&v) {
-                    *center_err = None;
-                    deferred_cfg = Some((deferred_cfg.and_then(|(e, _)| e), Some(v)));
-                } else {
-                    *center_err = Some("400..3200 Hz".to_owned());
-                }
-            }
-        }
-        if let Some(err) = center_err.as_deref() {
-            ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 130, 120)));
-        }
 
-        ui.separator();
-        ui.label("Scroll:");
-        for &(fac, lbl) in &[(1usize, "1s/row (4m)"), (2usize, "2s/row (8m)")] {
-            if ui.selectable_label(wf_slow_factor == fac, lbl).clicked() && wf_slow_factor != fac {
-                set_slow_factor = Some(fac);
-            }
-        }
-        if ui.small_button("Clear WF").clicked() {
-            clear_wf_clicked = true;
-        }
-        if ui
-            .add_enabled(is_connected, egui::Button::new("Dump IQ").small())
-            .on_hover_text("Save the rolling 800 Hz OHFD IQ buffer into <log_dir>/ohfd_debug/")
-            .clicked()
-        {
-            dump_clicked = true;
-        }
+                ui.separator();
+                ui.label("Center (Hz):");
+                let hz_resp = ui
+                    .add(
+                        egui::TextEdit::singleline(center_input)
+                            .desired_width(60.0)
+                            .hint_text("2600"),
+                    )
+                    .on_hover_text("Sub-band center audio frequency (default 2600 Hz = 2500–2700 Hz, clear of S1–S4)");
+                if hz_resp.changed() {
+                    match center_input.trim().parse::<f32>() {
+                        Ok(v) if v.is_finite() && (400.0..=3_200.0).contains(&v) => {
+                            *center_err = None;
+                        }
+                        _ => {
+                            *center_err = Some("400..3200 Hz".to_owned());
+                        }
+                    }
+                }
+                if ui
+                    .small_button("Apply")
+                    .on_hover_text("Apply center frequency live")
+                    .clicked()
+                {
+                    if let Ok(v) = center_input.trim().parse::<f32>() {
+                        if v.is_finite() && (400.0..=3_200.0).contains(&v) {
+                            *center_err = None;
+                            deferred_cfg = Some((deferred_cfg.and_then(|(e, _)| e), Some(v)));
+                        } else {
+                            *center_err = Some("400..3200 Hz".to_owned());
+                        }
+                    }
+                }
+                if let Some(err) = center_err.as_deref() {
+                    ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 130, 120)));
+                }
 
-        ui.separator();
-        if tx_active {
-            ui.label(
-                RichText::new("● TX ACTIVE")
-                    .strong()
+                ui.separator();
+                ui.label("Scroll:");
+                for &(fac, lbl) in &[(1usize, "1s/row (4m)"), (2usize, "2s/row (8m)")] {
+                    if ui.selectable_label(wf_slow_factor == fac, lbl).clicked() && wf_slow_factor != fac {
+                        set_slow_factor = Some(fac);
+                    }
+                }
+                if ui.small_button("Clear WF").clicked() {
+                    clear_wf_clicked = true;
+                }
+                if ui
+                    .add_enabled(is_connected, egui::Button::new("Dump IQ").small())
+                    .on_hover_text("Save the rolling 800 Hz OHFD IQ buffer into <log_dir>/ohfd_debug/")
+                    .clicked()
+                {
+                    dump_clicked = true;
+                }
+
+                ui.separator();
+                if tx_active {
+                    ui.label(
+                        RichText::new("● TX ACTIVE")
+                            .strong()
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(255, 95, 85)),
+                    );
+                    ui.separator();
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Span {wf_span_hz:.0} Hz ({wf_hz_per_bin:.2} Hz/bin) · RX {rx_count} · TX {tx_count} · {cfg_center_hz:.0} Hz · scan {scan_ms:.0} ms"
+                    ))
                     .monospace()
                     .size(10.5)
-                    .color(Color32::from_rgb(255, 95, 85)),
-            );
-            ui.separator();
-        }
-        ui.label(
-            RichText::new(format!(
-                "Span {wf_span_hz:.0} Hz ({wf_hz_per_bin:.2} Hz/bin) · RX {rx_count} · TX {tx_count} · {cfg_center_hz:.0} Hz · scan {scan_ms:.0} ms"
-            ))
-            .monospace()
-            .size(10.5)
-            .color(Color32::from_rgb(175, 200, 220)),
-        );
-    });
+                    .color(Color32::from_rgb(175, 200, 220)),
+                );
+            });
+        },
+        |ui| {
+            show_ohfd_directory_link_button(ui);
+        },
+    );
 
     if let Some(err) = last_err {
         ui.label(
@@ -1039,5 +1075,141 @@ pub fn show_deep_snr_tab(
     }
     if dump_clicked {
         ctrl.dump_ohfd_capture();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ohfd_directory_link_button_opens_ohfd_org_on_click() {
+        let ctx = egui::Context::default();
+        let mut btn_rect = Rect::NOTHING;
+
+        // Frame 1: render button without clicking — no URL opened.
+        let out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                btn_rect = show_ohfd_directory_link_button(ui).rect;
+            });
+        });
+        assert!(btn_rect.width() > 40.0 && btn_rect.height() > 14.0);
+        assert!(
+            !out1
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))),
+            "must not open URL without click"
+        );
+
+        // Verify the external-link arrow glyph resolves to a real glyph (not a missing-glyph tofu box).
+        ctx.fonts_mut(|f| {
+            let font_id = egui::FontId::proportional(11.5);
+            let missing_g = f.layout_no_wrap("\u{E000}".to_owned(), font_id.clone(), Color32::WHITE);
+            let missing_uv = missing_g.rows[0].glyphs[0].uv_rect;
+            let galley = f.layout_no_wrap("ohfd.org ↗".to_owned(), font_id, Color32::WHITE);
+            let g = galley
+                .rows
+                .iter()
+                .flat_map(|r| r.glyphs.iter())
+                .find(|g| g.chr == '↗')
+                .expect("external-link arrow glyph not laid out");
+            assert_ne!(
+                g.uv_rect, missing_uv,
+                "default egui proportional font renders '↗' as a missing-glyph tofu box"
+            );
+        });
+
+        // Frame 2: press and release primary pointer on the button center.
+        let center = btn_rect.center();
+        let mut click_input = egui::RawInput::default();
+        click_input.events.push(egui::Event::PointerMoved(center));
+        click_input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run_ui(click_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_ohfd_directory_link_button(ui);
+            });
+        });
+
+        let mut release_input = egui::RawInput::default();
+        release_input.events.push(egui::Event::PointerMoved(center));
+        release_input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out_click = ctx.run_ui(release_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_ohfd_directory_link_button(ui);
+            });
+        });
+
+        let opened: Vec<&egui::OpenUrl> = out_click
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened.len(), 1, "expected exactly one OpenUrl command");
+        assert_eq!(opened[0].url, "https://ohfd.org");
+        assert!(opened[0].new_tab);
+    }
+
+    #[test]
+    fn deep_snr_tab_ohfd_link_fits_inside_window_at_min_and_default_widths() {
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            let mut tab = DeepSnrTabState::default();
+            let mut center_input = "2600".to_owned();
+            let mut center_err = None;
+            let ctx = egui::Context::default();
+            let mut max_right = 0.0_f32;
+            let mut panel_right = win_w;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let resp = egui::CentralPanel::default().show(ui, |ui| {
+                        let avail_right = ui.max_rect().right();
+                        show_deep_snr_tab(
+                            ui,
+                            &ctrl,
+                            &mut tab,
+                            &mut center_input,
+                            &mut center_err,
+                            true,
+                        );
+                        (ui.min_rect().right(), avail_right)
+                    });
+                    max_right = resp.inner.0;
+                    panel_right = resp.inner.1;
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                max_right <= panel_right + 0.5,
+                "win_w={win_w}: Deep-SNR tab content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
+            );
+        }
     }
 }
