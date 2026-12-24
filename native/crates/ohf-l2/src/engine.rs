@@ -437,6 +437,7 @@ pub type StreamDataCb = Arc<dyn Fn(u8, u64, Vec<u8>, bool) + Send + Sync>;
 pub type DgramRxCb = Arc<dyn Fn(CallsignAddress, u8, Vec<u8>, f64) + Send + Sync>;
 pub type StateChangeCb = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 pub type StreamAbortCb = Arc<dyn Fn(u8, String, String) + Send + Sync>;
+pub type StreamTxDoneCb = Arc<dyn Fn(u8, u64, u64) + Send + Sync>;
 
 /// Upper-layer event callbacks registered on `OpenHFLinkEngine`.
 #[derive(Default, Clone)]
@@ -454,6 +455,8 @@ pub struct EngineCallbacks {
     pub on_state_change: Option<StateChangeCb>,
     pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
     pub on_stream_resume_req: Option<Arc<dyn Fn(u8, u64) + Send + Sync>>,
+    /// Fired when a FIN-terminated outgoing stream transfer has been 100% ACKed: `(stream_id, transfer_id, bytes)`.
+    pub on_stream_tx_done: Option<StreamTxDoneCb>,
     /// Fired when a stream transfer is aborted locally or by peer: `(stream_id, side: "tx"|"rx", by: "local"|"peer")`.
     pub on_stream_abort: Option<StreamAbortCb>,
     pub on_ptt_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -673,7 +676,10 @@ pub struct PendingStreamTransfer {
     pub fin: bool,
     pub compressible: Option<bool>,
     pub urgent: Option<bool>,
+    pub transfer_id: Option<u64>,
 }
+
+const MAX_STREAM_TX_HISTORY_BYTES: usize = ohf_proto::MAX_FILE_SIZE_BYTES + 4096;
 
 #[derive(Debug, Clone)]
 pub struct StreamState {
@@ -694,6 +700,12 @@ pub struct StreamState {
     pub tx_closed: bool,
     pub tx_epoch: u8,
     pub tx_buf: Vec<u8>,
+    /// Full payload of the active transfer on this stream (starting at `tx_history_base`),
+    /// retained until completion/promotion/abort/disconnect so the daemon can satisfy mid-transfer
+    /// `STREAM_RESUME` requests atomically without client races (#136).
+    pub tx_active_history: Vec<u8>,
+    pub tx_history_base: u64,
+    pub tx_active_transfer_id: Option<u64>,
     /// Queued follow-up transfers submitted after `tx_closed` was set while the active transfer is
     /// still draining or awaiting final SACK (#133). Promoted one at a time onto a flipped
     /// `tx_epoch` once the active transfer has 0 un-ACKed bytes.
@@ -727,6 +739,9 @@ impl StreamState {
             tx_closed: false,
             tx_epoch: 0,
             tx_buf: Vec::new(),
+            tx_active_history: Vec::new(),
+            tx_history_base: resume_offset,
+            tx_active_transfer_id: None,
             pending_transfers: std::collections::VecDeque::new(),
             pending_open_opts: None,
             rx_ooo: BTreeMap::new(),
@@ -948,6 +963,7 @@ struct EngineState {
     rng: FastRng,
     next_seq: u16,
     next_item_id: u64,
+    next_tx_transfer_id: u64,
     beacon_seq: u16,
     in_flight: Option<InFlightFrame>,
     retry_subframes: Vec<SubframeState>,
@@ -1195,6 +1211,8 @@ impl EngineState {
                 st.tx_offset = resume_offset;
                 st.tx_acked_offset = resume_offset;
                 st.tx_closed = false;
+                st.tx_active_history.clear();
+                st.tx_history_base = resume_offset;
                 // Preserve any queued follow-up transfers (`pending_transfers`) so resuming file A
                 // does not silently discard file B queued behind it (#136).
             } else if st.tx_closed
@@ -1208,6 +1226,9 @@ impl EngineState {
                 st.tx_acked_offset = 0;
                 st.tx_closed = false;
                 st.tx_epoch ^= 1;
+                st.tx_active_history.clear();
+                st.tx_history_base = 0;
+                st.tx_active_transfer_id = None;
                 st.pending_open_opts = None;
             } else if !st.tx_closed {
                 st.compressible = compressible;
@@ -1264,6 +1285,40 @@ impl EngineState {
         self.active_stream_tx_unacked_bytes_locked(stream_id) + pending
     }
 
+    fn alloc_tx_transfer_id(&mut self) -> u64 {
+        let id = self.next_tx_transfer_id;
+        self.next_tx_transfer_id = self.next_tx_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Collect and finalize any FIN-terminated active stream transfers whose unacked bytes just
+    /// reached 0 via ACKs (#136). Clears `tx_active_history` so subsequent `STREAM_RESUME` is
+    /// treated as cross-session / post-completion rather than mid-transfer.
+    fn collect_completed_tx_transfers_locked(&mut self) -> Vec<(u8, u64, u64)> {
+        let ready_sids: Vec<u8> = self
+            .streams
+            .iter()
+            .filter(|(&sid, s)| {
+                s.tx_closed
+                    && s.tx_buf.is_empty()
+                    && (s.tx_active_transfer_id.is_some() || !s.tx_active_history.is_empty())
+                    && self.active_stream_tx_unacked_bytes_locked(sid) == 0
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+        let mut done = Vec::new();
+        for sid in ready_sids {
+            if let Some(s) = self.streams.get_mut(&sid) {
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                if let Some(tid) = s.tx_active_transfer_id.take() {
+                    done.push((sid, tid, s.tx_acked_offset));
+                }
+            }
+        }
+        done
+    }
+
     /// Promote the next queued follow-up transfer onto a flipped `tx_epoch` for any stream whose
     /// previous FIN-terminated transfer has been completely ACKed (#133).
     fn promote_pending_transfers_locked(&mut self) {
@@ -1289,6 +1344,13 @@ impl EngineState {
                     s.tx_acked_offset = 0;
                     s.tx_closed = next.fin;
                     s.tx_epoch ^= 1;
+                    s.tx_history_base = 0;
+                    s.tx_active_history = if next.data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        next.data.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    s.tx_active_transfer_id = next.transfer_id;
                     if let Some(c) = next.compressible {
                         s.compressible = c;
                     }
@@ -1370,11 +1432,21 @@ impl EngineState {
             st.rx_ooo.clear();
             if !keep_queued {
                 st.tx_buf.clear();
+                st.tx_active_history.clear();
+                st.tx_history_base = 0;
+                st.tx_active_transfer_id = None;
                 st.pending_transfers.clear();
                 st.pending_open_opts = None;
             } else if st.tx_buf.is_empty() {
                 if let Some(next) = st.pending_transfers.pop_front() {
                     st.tx_closed = next.fin;
+                    st.tx_history_base = 0;
+                    st.tx_active_history = if next.data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        next.data.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    st.tx_active_transfer_id = next.transfer_id;
                     if let Some(c) = next.compressible {
                         st.compressible = c;
                     }
@@ -2953,6 +3025,7 @@ impl OpenHFLinkEngine {
             rng,
             next_seq,
             next_item_id: 0,
+            next_tx_transfer_id: 1,
             beacon_seq: 0,
             in_flight: None,
             retry_subframes: Vec::new(),
@@ -3764,6 +3837,18 @@ impl OpenHFLinkEngine {
         urgent: Option<bool>,
         compressible: Option<bool>,
     ) -> Result<usize, EngineError> {
+        self.send_stream_data_with_transfer_id(stream_id, data, fin, urgent, compressible)
+            .map(|(queued, _)| queued)
+    }
+
+    pub fn send_stream_data_with_transfer_id(
+        &self,
+        stream_id: u8,
+        data: &[u8],
+        fin: bool,
+        urgent: Option<bool>,
+        compressible: Option<bool>,
+    ) -> Result<(usize, Option<u64>), EngineError> {
         let dial_hz = self.core.backend.get_dial_freq_hz();
         let has_live_cat = self.core.backend.has_live_cat_freq();
         let mut reg_trace: Option<String> = None;
@@ -3797,20 +3882,46 @@ impl OpenHFLinkEngine {
                         urgent.unwrap_or(false),
                         0,
                     );
+                    let tid = if fin && !data.is_empty() {
+                        Some(st.alloc_tx_transfer_id())
+                    } else {
+                        None
+                    };
                     let s = st.streams.get_mut(&stream_id).unwrap();
+                    s.tx_history_base = s.tx_offset;
+                    if data.len() <= MAX_STREAM_TX_HISTORY_BYTES {
+                        s.tx_active_history.extend_from_slice(data);
+                    }
                     s.tx_buf.extend_from_slice(data);
                     if fin {
                         s.tx_closed = true;
+                        s.tx_active_transfer_id = tid;
                     }
-                    Ok(s.total_queued_tx_bytes() as usize)
+                    Ok((s.total_queued_tx_bytes() as usize, tid))
                 } else {
                     let active_unacked = st.active_stream_tx_unacked_bytes_locked(stream_id);
-                    let s = st.streams.get_mut(&stream_id).unwrap();
-                    if s.tx_closed && (active_unacked > 0 || !s.pending_transfers.is_empty()) {
-                        // A previous FIN-terminated transfer on this stream is still draining or
-                        // awaiting SACK (#133): queue this follow-up transfer cleanly so it starts
-                        // at offset 0 on a flipped tx_epoch once the active transfer finishes.
-                        if let Some(back) = s.pending_transfers.back_mut().filter(|b| !b.fin) {
+                    let queue_followup = {
+                        let s = &st.streams[&stream_id];
+                        s.tx_closed && (active_unacked > 0 || !s.pending_transfers.is_empty())
+                    };
+                    if queue_followup {
+                        let append_open = st.streams[&stream_id]
+                            .pending_transfers
+                            .back()
+                            .is_some_and(|b| !b.fin);
+                        if append_open {
+                            let need_tid = fin
+                                && st.streams[&stream_id]
+                                    .pending_transfers
+                                    .back()
+                                    .is_some_and(|b| b.transfer_id.is_none());
+                            let new_tid = if need_tid {
+                                Some(st.alloc_tx_transfer_id())
+                            } else {
+                                None
+                            };
+                            let s = st.streams.get_mut(&stream_id).unwrap();
+                            let back = s.pending_transfers.back_mut().unwrap();
                             back.data.extend_from_slice(data);
                             back.fin = fin;
                             if compressible.is_some() {
@@ -3819,25 +3930,54 @@ impl OpenHFLinkEngine {
                             if urgent.is_some() {
                                 back.urgent = urgent;
                             }
+                            if new_tid.is_some() {
+                                back.transfer_id = new_tid;
+                            }
+                            let tid = back.transfer_id;
+                            Ok((s.total_queued_tx_bytes() as usize, tid))
                         } else if !data.is_empty() {
+                            let new_tid = if fin {
+                                Some(st.alloc_tx_transfer_id())
+                            } else {
+                                None
+                            };
+                            let s = st.streams.get_mut(&stream_id).unwrap();
                             let open_opts = s.pending_open_opts.take();
                             s.pending_transfers.push_back(PendingStreamTransfer {
                                 data: data.to_vec(),
                                 fin,
                                 compressible: compressible.or_else(|| open_opts.map(|o| o.0)),
                                 urgent: urgent.or_else(|| open_opts.map(|o| o.1)),
+                                transfer_id: new_tid,
                             });
+                            Ok((s.total_queued_tx_bytes() as usize, new_tid))
+                        } else {
+                            let s = &st.streams[&stream_id];
+                            Ok((s.total_queued_tx_bytes() as usize, None))
                         }
-                        Ok(s.total_queued_tx_bytes() as usize)
-                    } else if s.tx_closed && data.is_empty() {
-                        // Do not flip tx_epoch for a 0-byte transfer that emits no wire frame.
-                        Ok(s.total_queued_tx_bytes() as usize)
+                    } else if st.streams[&stream_id].tx_closed && data.is_empty() {
+                        Ok((st.streams[&stream_id].total_queued_tx_bytes() as usize, None))
                     } else {
+                        let need_tid = {
+                            let s = &st.streams[&stream_id];
+                            let starting_fresh =
+                                s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0;
+                            fin && (starting_fresh || s.tx_active_transfer_id.is_none())
+                        };
+                        let new_tid = if need_tid {
+                            Some(st.alloc_tx_transfer_id())
+                        } else {
+                            None
+                        };
+                        let s = st.streams.get_mut(&stream_id).unwrap();
                         if s.tx_closed && s.tx_buf.is_empty() && active_unacked == 0 {
                             s.tx_offset = 0;
                             s.tx_acked_offset = 0;
                             s.tx_closed = false;
                             s.tx_epoch ^= 1;
+                            s.tx_active_history.clear();
+                            s.tx_history_base = 0;
+                            s.tx_active_transfer_id = None;
                             if let Some((c, u)) = s.pending_open_opts.take() {
                                 s.compressible = c;
                                 s.urgent = u;
@@ -3845,17 +3985,34 @@ impl OpenHFLinkEngine {
                         } else {
                             s.pending_open_opts = None;
                         }
+                        if s.tx_active_history.is_empty()
+                            && s.tx_buf.is_empty()
+                            && active_unacked == 0
+                        {
+                            s.tx_history_base = s.tx_offset;
+                        }
                         if let Some(u) = urgent {
                             s.urgent = u;
                         }
                         if let Some(c) = compressible {
                             s.compressible = c;
                         }
+                        if s.tx_active_history.len().saturating_add(data.len())
+                            <= MAX_STREAM_TX_HISTORY_BYTES
+                        {
+                            s.tx_active_history.extend_from_slice(data);
+                        } else {
+                            s.tx_active_history.clear();
+                        }
                         s.tx_buf.extend_from_slice(data);
                         if fin {
                             s.tx_closed = true;
+                            if s.tx_active_transfer_id.is_none() {
+                                s.tx_active_transfer_id = new_tid;
+                            }
                         }
-                        Ok(s.total_queued_tx_bytes() as usize)
+                        let tid = s.tx_active_transfer_id;
+                        Ok((s.total_queued_tx_bytes() as usize, tid))
                     }
                 }
             }
@@ -3929,6 +4086,9 @@ impl OpenHFLinkEngine {
                     active = true;
                 }
                 s.tx_buf.clear();
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                s.tx_active_transfer_id = None;
                 s.pending_transfers.clear();
                 s.pending_open_opts = None;
                 s.tx_offset = 0;
@@ -11671,6 +11831,10 @@ impl EngineCore {
             .meta_get("epoch")
             .and_then(cbor_as_i64)
             .map(|e| (e & 1) as u8);
+        let mut completed_tx_transfers: Vec<(u8, u64, u64)> = Vec::new();
+        let mut handled_in_daemon = false;
+        let mut invalid_resume_trace: Option<String> = None;
+        let mut abort_by: &'static str = "peer";
         let (ok, reply_slot, sess_id, abort_local_side) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
@@ -11680,16 +11844,11 @@ impl EngineCore {
             {
                 (false, USB_CARRIER_HZ as f64, 0, None)
             } else if is_abort && st.peer_abort_seqs.contains(&(frame.stream_id, frame.seq)) {
-                // A re-send of an abort we already applied (our SACK was lost): SACK it again, but
-                // never re-apply it to whatever transfer has started since.
                 (true, st.session_carrier_hz, st.session_id, Some(DUPLICATE_ABORT))
             } else if is_abort
                 && peer_side == "tx"
                 && peer_epoch.is_some_and(|next| {
                     st.streams.get(&frame.stream_id).is_some_and(|s| {
-                        // Already receiving the peer's next transfer on `next`: ignore completely
-                        // (including suppressing `on_stream_abort`, which would otherwise tell
-                        // `AutoFileReceiver` to wipe the active next file's `.part` buffer).
                         !s.rx_closed
                             && s.rx_epoch == next
                             && (s.rx_offset > 0 || !s.rx_ooo.is_empty())
@@ -11702,9 +11861,6 @@ impl EngineCore {
                 && peer_side == "tx"
                 && peer_epoch.is_some_and(|next| {
                     st.streams.get(&frame.stream_id).is_some_and(|s| {
-                        // Nothing to reset: closed on `next ^ 1` (completed or already aborted;
-                        // re-marking a completed file as aborted would answer its retransmits with
-                        // aborts), or open on `next` with no bytes received yet.
                         (s.rx_closed && s.rx_epoch == next ^ 1) || (!s.rx_closed && s.rx_epoch == next)
                     })
                 })
@@ -11718,8 +11874,6 @@ impl EngineCore {
                         && u.frame.meta_get("side").and_then(cbor_as_str) == Some("tx")
                 })
             {
-                // The peer has not seen our own (newer) TX abort yet, so its RX abort is based on a
-                // stale epoch. Re-send our abort now instead of wiping whatever we queued since.
                 let pending = st
                     .unacked_aborts
                     .iter()
@@ -11741,9 +11895,6 @@ impl EngineCore {
                 (true, st.session_carrier_hz, st.session_id, Some(DUPLICATE_ABORT))
             } else if is_abort && peer_side == "tx" {
                 st.remember_peer_abort_locked(frame.stream_id, frame.seq);
-                // Peer aborted its outgoing transfer -> reset our RX stream and accept only the
-                // peer's next epoch, so late bursts of the aborted file are dropped and the next
-                // file is never mistaken for one (whatever our `rx_epoch` happened to be).
                 let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.rx_offset = 0;
                 s.rx_fin_offset = None;
@@ -11755,38 +11906,156 @@ impl EngineCore {
                     None => s.rx_epoch,
                 };
                 (true, st.session_carrier_hz, st.session_id, Some("rx"))
-            } else {
-                if is_abort {
-                    st.remember_peer_abort_locked(frame.stream_id, frame.seq);
-                }
+            } else if is_abort {
+                st.remember_peer_abort_locked(frame.stream_id, frame.seq);
                 let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.tx_offset = rx_off;
                 s.tx_acked_offset = rx_off;
                 s.tx_buf.clear();
+                s.tx_active_history.clear();
+                s.tx_history_base = 0;
+                s.tx_active_transfer_id = None;
                 s.tx_closed = false;
-                if is_abort {
-                    // Peer aborted its incoming transfer: restart on the epoch it now accepts.
+                s.pending_transfers.clear();
+                s.pending_open_opts = None;
+                s.tx_epoch = match peer_epoch {
+                    Some(next) => next,
+                    None => (s.tx_epoch & 1) ^ 1,
+                };
+                st.purge_stream_tx_locked(frame.stream_id);
+                (true, st.session_carrier_hz, st.session_id, Some("tx"))
+            } else {
+                // Non-abort STREAM_RESUME:
+                // 1) If an active transfer is buffered in `tx_active_history`, rewind atomically
+                //    inside the daemon so multiple attached clients never collide (#136).
+                // 2) If `rx_off` is out of range for the active transfer (or pending transfers
+                //    would be stranded), abort the out-of-sync TX queue explicitly (#136).
+                // 3) Otherwise (no active transfer / cross-session disk resume), fire
+                //    `on_stream_resume_req` for upper-layer callers.
+                let has_active_hist = st
+                    .streams
+                    .get(&frame.stream_id)
+                    .is_some_and(|s| !s.tx_active_history.is_empty());
+                let has_pending_only = !has_active_hist
+                    && st
+                        .streams
+                        .get(&frame.stream_id)
+                        .is_some_and(|s| !s.pending_transfers.is_empty());
+                if has_active_hist {
+                    let (base, hist_len) = {
+                        let s = &st.streams[&frame.stream_id];
+                        (s.tx_history_base, s.tx_active_history.len() as u64)
+                    };
+                    if rx_off >= base && rx_off <= base.saturating_add(hist_len) {
+                        let rel = (rx_off - base) as usize;
+                        st.purge_stream_tx_locked(frame.stream_id);
+                        {
+                            let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                            s.tx_offset = rx_off;
+                            s.tx_acked_offset = rx_off;
+                            s.tx_buf = s.tx_active_history[rel..].to_vec();
+                        }
+                        completed_tx_transfers = st.collect_completed_tx_transfers_locked();
+                        handled_in_daemon = true;
+                        (true, st.session_carrier_hz, st.session_id, None)
+                    } else {
+                        invalid_resume_trace = Some(format!(
+                            "[L2] Out-of-range STREAM_RESUME rx_offset={rx_off} on stream #{} (active range {base}..={}); aborting TX queue to avoid stranding queued transfers",
+                            frame.stream_id,
+                            base.saturating_add(hist_len)
+                        ));
+                        let next_epoch = {
+                            let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                            s.tx_buf.clear();
+                            s.tx_active_history.clear();
+                            s.tx_history_base = 0;
+                            s.tx_active_transfer_id = None;
+                            s.pending_transfers.clear();
+                            s.pending_open_opts = None;
+                            s.tx_offset = 0;
+                            s.tx_acked_offset = 0;
+                            s.tx_closed = false;
+                            s.tx_epoch = (s.tx_epoch & 1) ^ 1;
+                            s.tx_epoch & 1
+                        };
+                        st.purge_stream_tx_locked(frame.stream_id);
+                        if st
+                            .peer_capabilities
+                            .iter()
+                            .any(|c| c == CAP_STREAM_ABORT)
+                        {
+                            if let Some(peer) = st.peer_addr.clone() {
+                                let seq = st.alloc_seq();
+                                let mut abort_f = L2Frame::new(
+                                    FrameType::StreamResume,
+                                    st.session_local_addr(),
+                                    peer,
+                                );
+                                abort_f.seq = seq;
+                                abort_f.stream_id = frame.stream_id;
+                                abort_f.session_id = st.session_id;
+                                abort_f.meta = vec![
+                                    cbor_kv("rx_offset", CborValue::Integer(0.into())),
+                                    cbor_kv("abort", CborValue::Bool(true)),
+                                    cbor_kv("side", CborValue::Text("tx".to_owned())),
+                                    cbor_kv("epoch", CborValue::Integer((next_epoch as i64).into())),
+                                ];
+                                let g = st.control_gear;
+                                let slot = st.session_carrier_hz;
+                                st.queue_control_tx_locked(
+                                    abort_f.clone(),
+                                    g,
+                                    slot,
+                                    true,
+                                    dial_hz,
+                                );
+                                st.unacked_aborts.retain(|u| {
+                                    !(u.frame.stream_id == frame.stream_id
+                                        && u.frame.meta_get("side").and_then(cbor_as_str)
+                                            == Some("tx"))
+                                });
+                                st.unacked_aborts.push(UnackedAbort {
+                                    seq,
+                                    frame: abort_f,
+                                    sent_at: None,
+                                    retries: 0,
+                                });
+                            }
+                        }
+                        abort_by = "local";
+                        (true, st.session_carrier_hz, st.session_id, Some("tx"))
+                    }
+                } else if has_pending_only {
+                    let s = st.streams.get_mut(&frame.stream_id).unwrap();
+                    s.tx_buf.clear();
                     s.pending_transfers.clear();
                     s.pending_open_opts = None;
-                    s.tx_epoch = match peer_epoch {
-                        Some(next) => next,
-                        None => (s.tx_epoch & 1) ^ 1,
-                    };
+                    s.tx_offset = 0;
+                    s.tx_acked_offset = 0;
+                    s.tx_closed = false;
+                    s.tx_epoch = (s.tx_epoch & 1) ^ 1;
                     st.purge_stream_tx_locked(frame.stream_id);
+                    abort_by = "local";
+                    (true, st.session_carrier_hz, st.session_id, Some("tx"))
                 } else {
+                    let s = st.get_or_create_stream_locked(frame.stream_id);
+                    s.tx_offset = rx_off;
+                    s.tx_acked_offset = rx_off;
+                    s.tx_buf.clear();
+                    s.tx_active_history.clear();
+                    s.tx_history_base = rx_off;
+                    s.tx_closed = false;
                     st.retry_subframes
                         .retain(|sf| sf.stream_id != frame.stream_id);
+                    (true, st.session_carrier_hz, st.session_id, None)
                 }
-                (
-                    true,
-                    st.session_carrier_hz,
-                    st.session_id,
-                    if is_abort { Some("tx") } else { None },
-                )
             }
         };
         if !ok {
             return;
+        }
+        if let Some(msg) = invalid_resume_trace {
+            self.trace(&msg);
         }
         if abort_local_side == Some(DUPLICATE_ABORT) {
             self.trace(&format!(
@@ -11797,14 +12066,23 @@ impl EngineCore {
         } else if let Some(local_side) = abort_local_side {
             let dir_lbl = if local_side == "tx" { "outgoing" } else { "incoming" };
             self.trace(&format!(
-                "[L2] Peer {} aborted {dir_lbl} stream #{} ({})",
-                frame.src.format_call(),
+                "[L2] Aborted {dir_lbl} stream #{} ({}, by={abort_by})",
                 frame.stream_id,
                 port_name(frame.stream_id)
             ));
             let cb = self.callbacks.lock().unwrap().on_stream_abort.clone();
             if let Some(f) = cb {
-                f(frame.stream_id, local_side.to_owned(), "peer".to_owned());
+                f(frame.stream_id, local_side.to_owned(), abort_by.to_owned());
+            }
+            self.emit_status();
+        } else if handled_in_daemon {
+            if !completed_tx_transfers.is_empty() {
+                let cb = self.callbacks.lock().unwrap().on_stream_tx_done.clone();
+                if let Some(f) = cb {
+                    for (sid, tid, bytes) in completed_tx_transfers {
+                        f(sid, tid, bytes);
+                    }
+                }
             }
             self.emit_status();
         } else {
@@ -11863,6 +12141,7 @@ impl EngineCore {
         let mut tx_check_gear: Option<GearId> = None;
         let mut partial_trace: Option<String> = None;
         let mut narrow_switch_trace: Option<String> = None;
+        let completed_tx_transfers: Vec<(u8, u64, u64)>;
 
         {
             let mut st = self.state.lock().unwrap();
@@ -12201,8 +12480,17 @@ impl EngineCore {
             // After applying ACK / partial-ACK / NACK accounting above, never leave a wide
             // frame scheduled for HARQ retry once the session has switched to 500 Hz narrow.
             st.requeue_wide_in_flight_for_narrow_locked();
+            completed_tx_transfers = st.collect_completed_tx_transfers_locked();
         }
 
+        if !completed_tx_transfers.is_empty() {
+            let cb = self.callbacks.lock().unwrap().on_stream_tx_done.clone();
+            if let Some(f) = cb {
+                for (sid, tid, bytes) in completed_tx_transfers {
+                    f(sid, tid, bytes);
+                }
+            }
+        }
         if let Some(m) = narrow_switch_trace {
             self.trace(&m);
         }
@@ -17571,9 +17859,33 @@ mod tests {
             let mut st = eng.core.state.lock().unwrap();
             st.set_in_flight_locked(f2, g2, 0, Vec::new(), false, Some(subs2));
         }
-        eng.send_stream_data(2, b"file3_queued", true, Some(false), Some(false))
+        let resume_cb_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let abort_events: Arc<Mutex<Vec<(u8, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let tx_done_events: Arc<Mutex<Vec<(u8, u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let rc = Arc::clone(&resume_cb_count);
+            let ae = Arc::clone(&abort_events);
+            let td = Arc::clone(&tx_done_events);
+            eng.set_callbacks(EngineCallbacks {
+                on_stream_resume_req: Some(Arc::new(move |_sid, _off| {
+                    rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+                on_stream_abort: Some(Arc::new(move |sid, side, by| {
+                    ae.lock().unwrap().push((sid, side, by));
+                })),
+                on_stream_tx_done: Some(Arc::new(move |sid, tid, bytes| {
+                    td.lock().unwrap().push((sid, tid, bytes));
+                })),
+                ..Default::default()
+            });
+        }
+        let (_, tid3) = eng
+            .send_stream_data_with_transfer_id(2, b"file3_queued", true, Some(false), Some(false))
             .unwrap();
-        eng.core.state.lock().unwrap().in_flight = None;
+        assert!(tid3.is_some());
+        let tid2 = eng.core.state.lock().unwrap().streams[&2]
+            .tx_active_transfer_id
+            .expect("active file2 must have a transfer_id");
         let mut resume_f = L2Frame::new(FrameType::StreamResume, peer.clone(), me.clone());
         resume_f.session_id = 0x7777;
         resume_f.stream_id = 2;
@@ -17609,43 +17921,32 @@ mod tests {
             eq_symbols: Vec::new(),
             short_sack: None,
         };
+        // 2. Mid-transfer non-abort STREAM_RESUME is handled atomically inside the daemon (#136):
+        //    rewinds file2 to offset 2 (`b"le2"`), keeps `tx_closed = true`, preserves `file3_queued`,
+        //    and does NOT fire `on_stream_resume_req` so multiple attached clients can never collide!
         eng.core.handle_stream_resume(&resume_f, &rx_ok);
-        {
+        assert_eq!(
+            resume_cb_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "active mid-transfer resume must be handled once in daemon without broadcasting client resubmit"
+        );
+        let (f2_resumed, g_res, subs_res) = {
             let mut st = eng.core.state.lock().unwrap();
-            assert!(!st.streams[&2].tx_closed, "non-abort STREAM_RESUME must clear tx_closed");
-            assert_eq!(st.streams[&2].tx_offset, 2);
-            // Calling pick_next_data_frame_locked before resumed bytes arrive must NOT promote file3!
-            assert!(st.pick_next_data_frame_locked().is_none());
+            assert!(st.streams[&2].tx_closed, "daemon-side resume must preserve tx_closed");
             assert_eq!(st.streams[&2].tx_offset, 2);
             assert_eq!(st.streams[&2].pending_transfers.len(), 1);
-        }
-
-        // 3. Reopening Stream #2 at positive resume_offset=2 and resubmitting file2's suffix MUST
-        //    preserve queued file3 so file3 follows file2's ACK at offset 0 on the flipped epoch (#136).
-        eng.open_stream(2, "file2", false, false, 2);
-        eng.send_stream_data(2, b"le2", true, Some(false), Some(false))
-            .unwrap();
-        let (f2_resumed, g_res, subs_res) = eng
-            .core
-            .state
-            .lock()
-            .unwrap()
-            .pick_next_data_frame_locked()
-            .expect("resumed file2 suffix must be scheduled");
+            st.pick_next_data_frame_locked()
+                .expect("daemon-rewound file2 suffix must be immediately schedulable")
+        };
         assert_eq!(f2_resumed.stream_offset, 2);
         assert_eq!(f2_resumed.payload, b"le2");
         assert_eq!(f2_resumed.tx_epoch() & 1, 1);
         {
             let mut st = eng.core.state.lock().unwrap();
-            assert_eq!(
-                st.streams[&2].pending_transfers.len(),
-                1,
-                "positive-offset STREAM_OPEN must preserve pending_transfers"
-            );
             st.set_in_flight_locked(f2_resumed.clone(), g_res, 0, Vec::new(), false, Some(subs_res));
         }
-        // ACK resumed file2 suffix -> file3_queued must promote at offset 0 on flipped tx_epoch=0!
-        let mut ack2 = L2Frame::new(FrameType::Sack, peer, me);
+        // ACK resumed file2 suffix -> emits on_stream_tx_done(2, tid2, 5) AND promotes file3_queued!
+        let mut ack2 = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
         ack2.session_id = 0x7777;
         ack2.seq = 100;
         ack2.meta = vec![
@@ -17655,7 +17956,12 @@ mod tests {
             cbor_kv("sub_count", CborValue::Integer(1.into())),
         ];
         eng.core.handle_sack(&ack2);
-        let (f3, _, _) = eng
+        assert_eq!(
+            *tx_done_events.lock().unwrap(),
+            vec![(2, tid2, 5)],
+            "completing file2 must emit STREAM_TX_DONE keyed to tid2"
+        );
+        let (f3, g3, subs3) = eng
             .core
             .state
             .lock()
@@ -17668,6 +17974,132 @@ mod tests {
             f3.tx_epoch() & 1,
             0,
             "file3 must flip tx_epoch from file2's epoch 1 to 0"
+        );
+
+        // 3. Out-of-range STREAM_RESUME (rx_offset=99 > len("file3_queued")) while file4 is queued
+        //    behind file3 must explicitly abort the TX queue instead of stranding file4 (#136 P1 #4).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(f3, g3, 0, Vec::new(), false, Some(subs3));
+        }
+        eng.send_stream_data(2, b"file4_behind", true, Some(false), Some(false))
+            .unwrap();
+        let mut bad_resume = L2Frame::new(FrameType::StreamResume, peer.clone(), me.clone());
+        bad_resume.session_id = 0x7777;
+        bad_resume.stream_id = 2;
+        bad_resume.seq = 101;
+        bad_resume.meta = vec![cbor_kv("rx_offset", CborValue::Integer(99.into()))];
+        eng.core.handle_stream_resume(&bad_resume, &rx_ok);
+        assert_eq!(
+            *abort_events.lock().unwrap(),
+            vec![(2, "tx".to_owned(), "local".to_owned())],
+            "invalid-offset resume must explicitly abort TX stream queue"
+        );
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.streams[&2].pending_transfers.is_empty(), "file4 must not be stranded");
+            assert_eq!(st.stream_tx_unacked_bytes_locked(2), 0);
+        }
+        // Still only tid2 completed (file3/file4 were aborted, NEVER emitted STREAM_TX_DONE).
+        assert_eq!(tx_done_events.lock().unwrap().len(), 1);
+
+        // 4. Partial SACK (ack_bitmap=0b10 ACKing only final 50 B subframe of a 306 B DATA_BURST)
+        //    must NOT fire STREAM_TX_DONE until the missing 256 B subframe is also ACKed (#136 P1 #2).
+        let (_, tid_p) = eng
+            .send_stream_data_with_transfer_id(2, &[b'P'; 306], true, Some(false), Some(false))
+            .unwrap();
+        let tid_p = tid_p.expect("306 B FIN transfer must receive transfer_id");
+        let (burst_f, burst_g, burst_subs) = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm = crate::acm::AcmController::new(
+                GearId::G2,
+                GearId::G0,
+                GearId::G7,
+                false,
+                true,
+                0.25,
+            );
+            // Force a 2-subframe burst (256 B + 50 B) matching Grok's reproduction.
+            let s = st.streams.get_mut(&2).unwrap();
+            s.tx_buf.clear();
+            let sf0 = SubframeState {
+                stream_id: 2,
+                stream_offset: 0,
+                raw_data: vec![b'P'; 256],
+                was_fin: false,
+                urgent: false,
+                epoch: s.tx_epoch,
+            };
+            let sf1 = SubframeState {
+                stream_id: 2,
+                stream_offset: 256,
+                raw_data: vec![b'P'; 50],
+                was_fin: true,
+                urgent: false,
+                epoch: s.tx_epoch,
+            };
+            let mut bf = L2Frame::new(FrameType::DataBurst, me.clone(), peer.clone());
+            bf.seq = st.alloc_seq();
+            bf.session_id = 0x7777;
+            (bf, GearId::G2, vec![sf0, sf1])
+        };
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(burst_f.clone(), burst_g, 0, Vec::new(), false, Some(burst_subs));
+        }
+        let mut partial_sack = L2Frame::new(FrameType::Sack, peer.clone(), me.clone());
+        partial_sack.session_id = 0x7777;
+        partial_sack.seq = 102;
+        partial_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((burst_f.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(2.into())),
+            cbor_kv("ack_bitmap", CborValue::Integer(0b10.into())),
+        ];
+        eng.core.handle_sack(&partial_sack);
+        assert_eq!(
+            eng.core.state.lock().unwrap().streams[&2].tx_acked_offset,
+            306,
+            "tx_acked_offset tracks highest ACKed end offset (306)"
+        );
+        assert_eq!(
+            eng.stream_tx_unacked_bytes(2),
+            256,
+            "256 B subframe must remain unacked"
+        );
+        assert!(
+            !tx_done_events.lock().unwrap().iter().any(|&(_, tid, _)| tid == tid_p),
+            "partial SACK MUST NOT emit STREAM_TX_DONE while 256 B remain unacked"
+        );
+        // Now send & ACK the missing 256 B retry subframe -> STREAM_TX_DONE fires!
+        let (retry_f, retry_g, retry_subs) = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pick_next_data_frame_locked()
+            .unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.set_in_flight_locked(retry_f.clone(), retry_g, 0, Vec::new(), false, Some(retry_subs));
+        }
+        let mut final_sack = L2Frame::new(FrameType::Sack, peer, me);
+        final_sack.session_id = 0x7777;
+        final_sack.seq = 103;
+        final_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((retry_f.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+        ];
+        eng.core.handle_sack(&final_sack);
+        assert!(
+            tx_done_events
+                .lock()
+                .unwrap()
+                .contains(&(2, tid_p, 306)),
+            "STREAM_TX_DONE must fire once final missing subframe is ACKed"
         );
     }
 

@@ -849,6 +849,12 @@ pub enum ServerEvent {
         stream_id: u8,
         rx_offset: u64,
     },
+    StreamTxDone {
+        stream_id: u8,
+        transfer_id: u64,
+        #[serde(default)]
+        bytes: u64,
+    },
     StreamAbort {
         stream_id: u8,
         #[serde(default)]

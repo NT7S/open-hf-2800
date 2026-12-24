@@ -809,16 +809,25 @@ def test_resume_preserves_pending_transfers_and_open_options_issue_136() -> None
         eng.peer_addr = peer
         eng.session_id = 0x5252
 
-    # 1. Queue A (`abcdef`) and B (`next`), resume A at offset 2 -> reopen & resend `cdef` -> B must follow at offset 0!
+    # 1. Two clients sharing one engine queue A (`abcdef`) then B (`next`), resume A at offset 2:
+    #    daemon handles active resume once (no client STREAM_RESUME_REQ collision -> `cdef`, not `cdefxt`),
+    #    emits STREAM_TX_DONE for A, and promotes B at offset 0 on flipped epoch!
+    resume_cb_calls: list[tuple[int, int]] = []
+    tx_done_events: list[tuple[int, int, int]] = []
+    abort_events: list[tuple[int, str, str]] = []
+    eng.on_stream_resume_req = lambda sid, off: resume_cb_calls.append((sid, off))
+    eng.on_stream_tx_done = lambda sid, tid, nb: tx_done_events.append((sid, tid, nb))
+    eng.on_stream_abort = lambda sid, side, by: abort_events.append((sid, side, by))
+
     eng.open_stream(2, name="a.txt", compressible=False, urgent=False, resume_offset=0)
-    eng.send_stream_data(2, b"abcdef", fin=True)
+    _, tid_a = eng.send_stream_data_with_transfer_id(2, b"abcdef", fin=True)
+    assert tid_a is not None
     with eng._lock:
         fa, ga, subsa = eng._pick_next_data_frame()
         eng._set_in_flight(fa, gear_id=ga, subframes=subsa)
     eng.open_stream(2, name="b.txt", compressible=False, urgent=False, resume_offset=0)
-    eng.send_stream_data(2, b"next", fin=True)
-    with eng._lock:
-        eng._in_flight = None
+    _, tid_b = eng.send_stream_data_with_transfer_id(2, b"next", fin=True)
+    assert tid_b is not None and tid_b != tid_a
     resume_f = L2Frame(
         ftype=FrameType.STREAM_RESUME,
         src=peer,
@@ -865,11 +874,11 @@ def test_resume_preserves_pending_transfers_and_open_options_issue_136() -> None
         )
     finally:
         eng.phy.decode_harq_baseband = orig_dec  # type: ignore[method-assign]
-    eng.open_stream(2, name="a.txt", compressible=False, urgent=False, resume_offset=2)
-    eng.send_stream_data(2, b"cdef", fin=True)
+    # Daemon handled active resume atomically: clients were NOT asked to resubmit (no multi-client race!).
+    assert resume_cb_calls == [], f"active resume must not ask clients to resubmit: {resume_cb_calls}"
     with eng._lock:
         fa_res, ga_res, subsa_res = eng._pick_next_data_frame()
-        assert fa_res.stream_offset == 2 and fa_res.payload == b"cdef"
+        assert fa_res.stream_offset == 2 and fa_res.payload == b"cdef", f"got {fa_res.payload!r}"
         eng._set_in_flight(fa_res, gear_id=ga_res, subframes=subsa_res)
     eng._handle_sack_frame(
         L2Frame(
@@ -881,10 +890,63 @@ def test_resume_preserves_pending_transfers_and_open_options_issue_136() -> None
             meta={"ack_seq": fa_res.seq, "ok": True, "next_rv": 0, "sub_count": 1},
         )
     )
+    assert tx_done_events == [(2, tid_a, 6)], f"expected STREAM_TX_DONE for A, got {tx_done_events}"
     with eng._lock:
-        fb, _, _ = eng._pick_next_data_frame()
+        fb, gb, subsb = eng._pick_next_data_frame()
         assert fb.stream_offset == 0 and fb.payload == b"next"
         assert (fb.tx_epoch & 1) == ((fa_res.tx_epoch & 1) ^ 1)
+        eng._set_in_flight(fb, gear_id=gb, subframes=subsb)
+
+    # 1b. Invalid-offset resume (rx_offset=8 for 4-byte `next` while `queued_c` is behind it)
+    #     must explicitly abort the TX queue instead of stranding `queued_c` (#136 P1 #4).
+    eng.send_stream_data(2, b"queued_c", fin=True, compressible=False)
+    bad_res = L2Frame(
+        ftype=FrameType.STREAM_RESUME,
+        src=peer,
+        dst=me,
+        seq=52,
+        stream_id=2,
+        session_id=0x5252,
+        meta={"rx_offset": 8},
+    )
+    bad_wire = pack_l2_frame(bad_res)
+    bad_rx = HARQRxResult(
+        detected=True,
+        header_ok=True,
+        payload_ok=True,
+        header=BurstHeader(
+            gear_id="G1",
+            narrow_mode=False,
+            n_payload_blocks=1,
+            payload_len=len(bad_wire),
+            callsign="W2BBB",
+            seq_num=52,
+        ),
+        payload=bad_wire,
+        rv=0,
+        harq_combined=False,
+        harq_rv_count=1,
+        next_rv_needed=0,
+        total_cfo_hz=0.0,
+        sro_ppm=0.0,
+        est_snr_db=18.0,
+        evm_db=-20.0,
+    )
+    eng.phy.decode_harq_baseband = lambda *a, **kw: bad_rx  # type: ignore[method-assign]
+    try:
+        eng._handle_rx_packet(
+            RxBurstPacket(
+                samples=np.zeros(16, dtype=np.complex64),
+                fs_hz=48000,
+                timestamp=time.monotonic(),
+                is_baseband=True,
+                carrier_hz=USB_CARRIER_HZ,
+            )
+        )
+    finally:
+        eng.phy.decode_harq_baseband = orig_dec  # type: ignore[method-assign]
+    assert abort_events == [(2, "tx", "local")], f"invalid-offset resume must emit TX abort: {abort_events}"
+    assert eng.stream_tx_unacked_bytes(2) == 0 and not eng._streams[2].pending_transfers
 
     # 2. Queued STREAM_OPEN options: A compressible=True/urgent=False, B compressible=False/urgent=True, C back to True/False.
     hub2 = SimHFChannelHub(HFChannelConditions(snr_db=22.0), seed=33)
@@ -985,53 +1047,139 @@ def test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136() -> No
 
 
 def test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136() -> None:
-    """PR #136 P2 #8: Python CLI file trackers handle unequal sizes (150 B -> 100 B) and skipped epoch boundaries."""
+    """PR #136 P1 #2, P2 #5, P2 #6, P2 #8: submission-keyed completion, partial-SACK/abort safety, and serialized L2ApiClient."""
+    import json
+    import socket
+    import threading
+    from open_hf_l2.api_server import L2ApiClient
     from open_hf_l2.cli import _FifoFileTxTracker, _SingleFileSendTracker
 
-    # 1. Interactive `/sendfile` FIFO tracker with unequal files A (150 B) and B (100 B).
+    # 1. Interactive `/sendfile` FIFO tracker with daemon transfer_ids (A=150 B tid=1, B=100 B tid=2):
+    #    stale mid-resume or boundary LINK_STATUS snapshots MUST NOT falsely mark A 100% ACKed!
     tr = _FifoFileTxTracker()
-    a_it = tr.begin_enqueue("a.bin", b"A" * 150)
-    tr.finish_enqueue(a_it, ok=True)
-    b_it = tr.begin_enqueue("b.bin", b"B" * 100)
-    tr.finish_enqueue(b_it, ok=True)
+    a_it = tr.begin_enqueue("a.bin", 150)
+    tr.finish_enqueue(a_it, ok=True, transfer_id=1)
+    b_it = tr.begin_enqueue("b.bin", 100)
+    tr.finish_enqueue(b_it, ok=True, transfer_id=2)
 
-    # First snapshot at epoch boundary (acked=150, unacked=100): A completes, B is at 0 / 100 (NOT 100%!).
-    lines1 = tr.apply_link_status(
-        {"state": "CONNECTED", "stream_tx_acked": {"2": 150}, "stream_tx_unacked": {"2": 100}, "tx_gear": "G4", "harq_repairs_tx": 0}
+    stale_mid = tr.apply_link_status(
+        {"state": "CONNECTED", "stream_tx_acked": {"2": 0}, "stream_tx_unacked": {"2": 100}, "tx_gear": "G4", "harq_repairs_tx": 0}
     )
-    assert any("Sent a.bin (100% ACKed" in l for l in lines1), f"A should complete: {lines1}"
-    assert not any("Sent b.bin" in l for l in lines1), f"B must NOT complete at unacked=100: {lines1}"
+    assert not any("Sent a.bin" in l for l in stale_mid), f"stale status must NOT mark A complete: {stale_mid}"
+    assert len(tr.items) == 2
+
+    # Authoritative STREAM_TX_DONE(tid=1) completes A; B remains pending until STREAM_TX_DONE(tid=2).
+    done_a = tr.apply_stream_tx_done({"event": "STREAM_TX_DONE", "stream_id": 2, "transfer_id": 1, "bytes": 150})
+    assert any("Sent a.bin (100% ACKed" in l for l in done_a)
     assert len(tr.items) == 1 and tr.items[0].name == "b.bin"
-
-    # Second snapshot completes B.
-    lines2 = tr.apply_link_status(
-        {"state": "CONNECTED", "stream_tx_acked": {"2": 100}, "stream_tx_unacked": {"2": 0}, "tx_gear": "G4", "harq_repairs_tx": 0}
-    )
-    assert any("Sent b.bin (100% ACKed" in l for l in lines2), f"B should complete: {lines2}"
+    done_b = tr.apply_stream_tx_done({"event": "STREAM_TX_DONE", "stream_id": 2, "transfer_id": 2, "bytes": 100})
+    assert any("Sent b.bin (100% ACKed" in l for l in done_b)
     assert not tr.items
 
-    # Snapshot skipping the epoch boundary straight into mid-B (acked=40, unacked=60).
-    tr2 = _FifoFileTxTracker()
-    i1 = tr2.begin_enqueue("a.bin", b"A" * 150)
-    tr2.finish_enqueue(i1, ok=True)
-    i2 = tr2.begin_enqueue("b.bin", b"B" * 100)
-    tr2.finish_enqueue(i2, ok=True)
-    lines_skip = tr2.apply_link_status(
+    # Legacy daemon fallback (transfer_id=None) still handles skipped epoch boundaries cleanly.
+    tr_leg = _FifoFileTxTracker()
+    i1 = tr_leg.begin_enqueue("a.bin", 150)
+    tr_leg.finish_enqueue(i1, ok=True, transfer_id=None)
+    i2 = tr_leg.begin_enqueue("b.bin", 100)
+    tr_leg.finish_enqueue(i2, ok=True, transfer_id=None)
+    lines_skip = tr_leg.apply_link_status(
         {"state": "CONNECTED", "stream_tx_acked": {"2": 40}, "stream_tx_unacked": {"2": 60}, "tx_gear": "G4", "harq_repairs_tx": 0}
     )
     assert any("Sent a.bin (100% ACKed" in l for l in lines_skip)
-    assert any("b.bin 40 / 100 B (40%)" in l for l in lines_skip), f"unexpected mid-B progress: {lines_skip}"
+    assert any("b.bin 40 / 100 B (40%)" in l for l in lines_skip)
 
-    # 2. Single-file `ohf-file send` tracker when another client queues B (100 B) behind A (150 B).
-    s1 = _SingleFileSendTracker(total_stream=150)
-    shown, done = s1.update({"stream_tx_acked": {"2": 150}, "stream_tx_unacked": {"2": 100}})
-    assert done is True and shown == 150, "must complete A even while external B keeps unacked=100"
+    # 2. Single-file `ohf-file send` tracker (#2):
+    #    - Partial SACK (ack_bitmap=0b10 -> acked=306, unacked=256 on 306 B) MUST NOT return completed!
+    s_part = _SingleFileSendTracker(total_stream=306, transfer_id=7)
+    _, done_p = s_part.update({"stream_tx_acked": {"2": 306}, "stream_tx_unacked": {"2": 256}})
+    assert done_p is False, "partial SACK (306, 256) must NEVER report completion"
+    # Even legacy (transfer_id=None) must NOT report completion on (306, 256) or abort (0, 0).
+    s_leg = _SingleFileSendTracker(total_stream=306, transfer_id=None)
+    assert s_leg.update({"stream_tx_acked": {"2": 306}, "stream_tx_unacked": {"2": 256}})[1] is False
+    assert s_leg.update({"stream_tx_acked": {"2": 0}, "stream_tx_unacked": {"2": 0}})[1] is False
 
-    # Status poll skipping epoch boundary straight from 0 to B's (acked=100, unacked=0) or (40, 60).
-    s2 = _SingleFileSendTracker(total_stream=150)
-    shown2, done2 = s2.update({"stream_tx_acked": {"2": 40}, "stream_tx_unacked": {"2": 60}})
-    assert done2 is True and shown2 == 150, "skipped epoch boundary to smaller B must complete A"
-    print("[PASS] PR #136 P2 #8: Python CLI file trackers handle unequal sizes and skipped epoch boundaries")
+    #    - Abort event fails immediately; (0, 0) status never reports success.
+    err_ab, done_ab = s_part.apply_event({"event": "STREAM_ABORT", "stream_id": 2, "side": "tx", "by": "peer"})
+    assert err_ab is not None and done_ab is False
+
+    #    - Positive STREAM_TX_DONE(tid=7) completes cleanly even if B is queued behind A or epoch skipped!
+    s_ok = _SingleFileSendTracker(total_stream=150, transfer_id=7)
+    assert s_ok.update({"stream_tx_acked": {"2": 40}, "stream_tx_unacked": {"2": 60}})[1] is False
+    err_ok, done_ok = s_ok.apply_event({"event": "STREAM_TX_DONE", "stream_id": 2, "transfer_id": 7, "bytes": 150})
+    assert err_ok is None and done_ok is True
+
+    # 3. `L2ApiClient.open_and_send_stream_data` serializes concurrent open/data pairs & checks `ok` (#6).
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    port = srv_sock.getsockname()[1]
+    seen_cmds: list[tuple[str, str]] = []
+    first_open_seen = threading.Event()
+    release_first_open = threading.Event()
+
+    def _mock_srv() -> None:
+        conn, _ = srv_sock.accept()
+        buf = b""
+        try:
+            while len(seen_cmds) < 5:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    req = json.loads(raw_line.decode("utf-8"))
+                    cmd = req["cmd"]
+                    tag = req.get("name", "") if cmd == "STREAM_OPEN" else req.get("data_b64", "")
+                    seen_cmds.append((cmd, tag))
+                    if len(seen_cmds) == 1:
+                        first_open_seen.set()
+                        release_first_open.wait(timeout=3.0)
+                    if req.get("name") == "reject_me":
+                        reply = {"ok": False, "cmd": cmd, "error": "rejected"}
+                    else:
+                        reply = {"ok": True, "cmd": cmd, "transfer_id": len(seen_cmds)}
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        finally:
+            conn.close()
+            srv_sock.close()
+
+    t_srv = threading.Thread(target=_mock_srv, daemon=True)
+    t_srv.start()
+    client = L2ApiClient("127.0.0.1", port)
+    try:
+        res1: list[dict] = []
+        res2: list[dict] = []
+        t1 = threading.Thread(
+            target=lambda: res1.append(client.open_and_send_stream_data(2, b"AAA", name="f1", fin=True))
+        )
+        t2 = threading.Thread(
+            target=lambda: res2.append(client.open_and_send_stream_data(2, b"BBB", name="f2", fin=True))
+        )
+        t1.start()
+        assert first_open_seen.wait(timeout=3.0)
+        t2.start()
+        time.sleep(0.05)  # Give t2 time to block on _cmd_lock while t1's STREAM_OPEN is stalled
+        release_first_open.set()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        assert res1 and res1[0]["ok"] is True
+        assert res2 and res2[0]["ok"] is True
+        assert [c for c, _ in seen_cmds[:4]] == [
+            "STREAM_OPEN",
+            "STREAM_DATA",
+            "STREAM_OPEN",
+            "STREAM_DATA",
+        ], f"concurrent open/data pairs interleaved: {seen_cmds}"
+        assert seen_cmds[0][1] == "f1" and seen_cmds[2][1] == "f2"
+        # Rejected STREAM_OPEN must return ok=False without sending STREAM_DATA.
+        rej = client.open_and_send_stream_data(2, b"CCC", name="reject_me", fin=True)
+        assert rej["ok"] is False and len(seen_cmds) == 5
+    finally:
+        client.close()
+        t_srv.join(timeout=3.0)
+    print("[PASS] PR #136 P1 #2, P2 #5, P2 #6, P2 #8: submission-keyed completion, partial-SACK/abort safety & atomic client")
 
 
 if __name__ == "__main__":

@@ -512,9 +512,12 @@ impl ApiInner {
                 let compressible = req_opt_bool!("compressible");
                 match self
                     .engine
-                    .send_stream_data(stream_id, &raw, fin, urgent, compressible)
+                    .send_stream_data_with_transfer_id(stream_id, &raw, fin, urgent, compressible)
                 {
-                    Ok(q_len) => json!({"ok": true, "cmd": cmd, "tx_buf_bytes": q_len}),
+                    Ok((q_len, Some(tid))) => {
+                        json!({"ok": true, "cmd": cmd, "tx_buf_bytes": q_len, "transfer_id": tid})
+                    }
+                    Ok((q_len, None)) => json!({"ok": true, "cmd": cmd, "tx_buf_bytes": q_len}),
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
                 }
             }
@@ -1701,6 +1704,7 @@ impl L2ApiServer {
             let i_state = Arc::clone(&inner);
             let i_status = Arc::clone(&inner);
             let i_resume = Arc::clone(&inner);
+            let i_tx_done = Arc::clone(&inner);
             let i_abort = Arc::clone(&inner);
             let i_tg = Arc::clone(&inner);
             let i_bul = Arc::clone(&inner);
@@ -1850,6 +1854,19 @@ impl L2ApiServer {
                     }));
                     if let Some(ref p) = prev_resume {
                         p(stream_id, rx_offset);
+                    }
+                }));
+
+                let prev_tx_done = cbs.on_stream_tx_done.take();
+                cbs.on_stream_tx_done = Some(Arc::new(move |stream_id, transfer_id, bytes| {
+                    i_tx_done.broadcast(&json!({
+                        "event": "STREAM_TX_DONE",
+                        "stream_id": stream_id,
+                        "transfer_id": transfer_id,
+                        "bytes": bytes,
+                    }));
+                    if let Some(ref p) = prev_tx_done {
+                        p(stream_id, transfer_id, bytes);
                     }
                 }));
 

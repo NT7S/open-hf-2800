@@ -139,6 +139,7 @@ class L2ApiServer:
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_resume_req = engine.on_stream_resume_req
+        self._prev_on_stream_tx_done = engine.on_stream_tx_done
         self._prev_on_stream_abort = engine.on_stream_abort
 
         engine.on_stream_data = self._on_stream_data
@@ -149,6 +150,7 @@ class L2ApiServer:
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_stream_resume_req = self._on_resume_req
+        engine.on_stream_tx_done = self._on_stream_tx_done
         engine.on_stream_abort = self._on_stream_abort
 
     @property
@@ -415,6 +417,18 @@ class L2ApiServer:
         if self._prev_on_resume_req is not None:
             self._prev_on_resume_req(stream_id, rx_offset)
 
+    def _on_stream_tx_done(self, stream_id: int, transfer_id: int, total_bytes: int) -> None:
+        self._broadcast(
+            {
+                "event": "STREAM_TX_DONE",
+                "stream_id": int(stream_id),
+                "transfer_id": int(transfer_id),
+                "bytes": int(total_bytes),
+            }
+        )
+        if self._prev_on_stream_tx_done is not None:
+            self._prev_on_stream_tx_done(stream_id, transfer_id, total_bytes)
+
     def _on_stream_abort(self, stream_id: int, side: str, by: str) -> None:
         if stream_id == FILE_STREAM_ID and side == "rx" and self.file_receiver is not None:
             reason = "Aborted by peer" if by == "peer" else "Aborted by operator"
@@ -530,14 +544,17 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd}
             if cmd == "STREAM_DATA":
                 raw = base64.b64decode(req["data_b64"])
-                q_len = self.engine.send_stream_data(
+                q_len, tid = self.engine.send_stream_data_with_transfer_id(
                     stream_id=_req_uint(req, "stream_id", 1, _U8_MAX),
                     data=raw,
                     fin=_req_bool(req, "fin", False),
                     urgent=_req_bool(req, "urgent", None),
                     compressible=_req_bool(req, "compressible", None),
                 )
-                return {"ok": True, "cmd": cmd, "tx_buf_bytes": q_len}
+                resp: dict[str, Any] = {"ok": True, "cmd": cmd, "tx_buf_bytes": q_len}
+                if tid is not None:
+                    resp["transfer_id"] = int(tid)
+                return resp
             if cmd == "STREAM_RESUME":
                 self.engine.request_stream_resume(
                     _req_uint(req, "stream_id", 1, _U8_MAX), _req_uint(req, "rx_offset", 0)
@@ -804,6 +821,7 @@ class L2ApiClient:
         self._sock.settimeout(0.25)
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._resp_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._cmd_lock = threading.Lock()
         self._closed = False
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._rx_thread.start()
@@ -835,10 +853,64 @@ class L2ApiClient:
                 else:
                     self.events.put(obj)
 
-    def send_cmd(self, payload: dict[str, Any], timeout: float = 3.0) -> dict[str, Any]:
+    def _send_cmd_locked(self, payload: dict[str, Any], timeout: float = 3.0) -> dict[str, Any]:
+        # Drain any stale reply left behind by a previously timed-out request.
+        while True:
+            try:
+                self._resp_q.get_nowait()
+            except queue.Empty:
+                break
         raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         self._sock.sendall(raw)
-        return self._resp_q.get(timeout=timeout)
+        expected_cmd = payload.get("cmd")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            rem = max(0.01, deadline - time.monotonic())
+            resp = self._resp_q.get(timeout=rem)
+            rcmd = resp.get("cmd")
+            if expected_cmd is None or rcmd is None or rcmd == expected_cmd:
+                return resp
+
+    def send_cmd(self, payload: dict[str, Any], timeout: float = 3.0) -> dict[str, Any]:
+        with self._cmd_lock:
+            return self._send_cmd_locked(payload, timeout=timeout)
+
+    def open_and_send_stream_data(
+        self,
+        stream_id: int,
+        data: bytes,
+        *,
+        name: str = "",
+        compressible: bool = True,
+        urgent: bool = False,
+        resume_offset: int = 0,
+        fin: bool = True,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """Atomically execute `STREAM_OPEN` + `STREAM_DATA` under `_cmd_lock` so concurrent callers cannot interleave."""
+        with self._cmd_lock:
+            open_resp = self._send_cmd_locked(
+                {
+                    "cmd": "STREAM_OPEN",
+                    "stream_id": stream_id,
+                    "name": name,
+                    "compressible": compressible,
+                    "urgent": urgent,
+                    "resume_offset": resume_offset,
+                },
+                timeout=timeout,
+            )
+            if not open_resp.get("ok"):
+                return open_resp
+            return self._send_cmd_locked(
+                {
+                    "cmd": "STREAM_DATA",
+                    "stream_id": stream_id,
+                    "data_b64": base64.b64encode(data).decode("ascii"),
+                    "fin": fin,
+                },
+                timeout=timeout,
+            )
 
     def connect_peer(self, peer: str, gear: str | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"cmd": "CONNECT", "peer": peer}
