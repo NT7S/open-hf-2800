@@ -385,10 +385,15 @@ fn main() -> eframe::Result<()> {
         wgpu::Backends::from_env(),
         wgpu_setup.instance_descriptor.backends,
     );
+    let init_size = if cli.capture_docs.is_some() {
+        [1250.0, 1520.0]
+    } else {
+        [1240.0, 820.0]
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_app_id("open-hf-2800")
-        .with_inner_size([1240.0, 820.0])
+        .with_inner_size(init_size)
         .with_min_inner_size([920.0, 620.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

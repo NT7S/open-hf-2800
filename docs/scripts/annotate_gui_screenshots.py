@@ -46,9 +46,8 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return ImageFont.load_default()
 
 
-def draw_badge(draw: ImageDraw.ImageDraw, cx: int, cy: int, num: int, r: int = 16) -> None:
-    font = load_font(18, bold=True)
-    # Subtle outer halo
+def draw_badge(draw: ImageDraw.ImageDraw, cx: int, cy: int, num: int, r: int = 15) -> None:
+    font = load_font(17 if r >= 14 else 14, bold=True)
     draw.ellipse((cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3), fill=BADGE_RING)
     draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=BADGE_FILL, outline=(255, 232, 165), width=2)
     label = str(num)
@@ -63,14 +62,24 @@ def annotate_image(
     crop_h: int,
     title: str,
     callouts: list[dict],
+    splice_out: tuple[int, int] | None = None,
 ) -> None:
     """Annotate one screenshot with translucent region highlights, numbered badges, and a legend panel."""
-    base = Image.open(SRC_DIR / src_name).convert("RGBA")
-    w, h = base.size
-    crop_h = min(h, crop_h)
-    base = base.crop((0, 0, w, crop_h))
+    raw = Image.open(SRC_DIR / src_name).convert("RGBA")
+    w, h = raw.size
+    if splice_out is not None:
+        y0, y1 = splice_out
+        top = raw.crop((0, 0, w, y0))
+        bot = raw.crop((0, y1, w, h))
+        base = Image.new("RGBA", (w, y0 + (h - y1)))
+        base.paste(top, (0, 0))
+        base.paste(bot, (0, y0))
+        crop_h = min(base.size[1], crop_h)
+        base = base.crop((0, 0, w, crop_h))
+    else:
+        crop_h = min(h, crop_h)
+        base = raw.crop((0, 0, w, crop_h))
 
-    # Overlay translucent highlight boxes onto the screenshot
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     for c in callouts:
@@ -87,35 +96,33 @@ def annotate_image(
             cdraw.line((bx, by, tx, ty), fill=(16, 21, 30), width=6)
             cdraw.line((bx, by, tx, ty), fill=BADGE_FILL, width=3)
             cdraw.ellipse((tx - 4, ty - 4, tx + 4, ty + 4), fill=BADGE_FILL, outline=(16, 21, 30), width=1)
-        draw_badge(cdraw, bx, by, idx, r=16)
+        draw_badge(cdraw, bx, by, idx, r=15)
 
-    # Build clean 1-column full-width legend panel underneath (zero column collision or clipping!)
-    f_title = load_font(19, bold=True)
-    f_lbl = load_font(15, bold=True)
-    f_desc = load_font(15, bold=False)
+    f_title = load_font(18, bold=True)
+    f_lbl = load_font(14, bold=True)
+    f_desc = load_font(14, bold=False)
 
-    row_h = 38
-    pad_top = 48
-    pad_bot = 16
+    row_h = 34
+    pad_top = 44
+    pad_bot = 14
     legend_h = pad_top + len(callouts) * row_h + pad_bot
 
     final = Image.new("RGB", (w, crop_h + legend_h), BG_LEGEND)
     final.paste(composed, (0, 0))
     fdraw = ImageDraw.Draw(final)
 
-    # Divider line + legend title
     fdraw.line((0, crop_h, w, crop_h), fill=BORDER_COL, width=2)
-    fdraw.text((22, crop_h + 13), title, font=f_title, fill=(105, 220, 245))
+    fdraw.text((22, crop_h + 12), title, font=f_title, fill=(105, 220, 245))
 
     for idx, c in enumerate(callouts, 1):
         x = 24
         y = crop_h + pad_top + (idx - 1) * row_h
-        draw_badge(fdraw, x + 13, y + 14, idx, r=12)
+        draw_badge(fdraw, x + 13, y + 13, idx, r=11)
         head_txt = c["heading"] + " — "
-        fdraw.text((x + 34, y + 5), head_txt, font=f_lbl, fill=TEXT_TITLE)
+        fdraw.text((x + 34, y + 4), head_txt, font=f_lbl, fill=TEXT_TITLE)
         hb = fdraw.textbbox((0, 0), head_txt, font=f_lbl)
         hw = hb[2] - hb[0]
-        fdraw.text((x + 34 + hw, y + 5), c["desc"], font=f_desc, fill=TEXT_BODY)
+        fdraw.text((x + 34 + hw, y + 4), c["desc"], font=f_desc, fill=TEXT_BODY)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUT_DIR / out_name
@@ -124,47 +131,49 @@ def annotate_image(
 
 
 def main() -> None:
-    # 1. Overview + Chat & Files (1250x1520)
+    # 1. Overview + Chat & Files (collapse dead vertical empty padding inside chat scroll area)
     annotate_image(
         "01_chat_files.png",
         "gui_01_overview_chat_files.png",
-        crop_h=1520,
-        title="open-hf-2800 v0.5.2 Main Window — Top HUD, GPU RF Deck, Coord QSY, QSL Studio & Chat/Files",
+        crop_h=850,
+        splice_out=(765, 1435),
+        title="open-hf-2800 v0.6.1 Main Window — Top HUD, GPU RF Deck, Coord QSY, QSL Studio & Chat/Files",
         callouts=[
             {
-                "box": (6, 4, 1244, 150),
-                "badge": (1176, 62),
+                "box": (6, 4, 1244, 96),
+                "badge": (1060, 44),
                 "heading": "Top RF & Link HUD + Session Banner",
                 "desc": "Callsign, daemon status, live CAT MHz, profile-aware QSY picker, TX Hold, Abort, TX CLEAN & Report.",
             },
             {
-                "box": (8, 166, 892, 636),
-                "badge": (780, 206),
+                "box": (6, 102, 946, 396),
+                "badge": (890, 140),
                 "heading": "Spectrum Scope, GPU Waterfall & Channel Health",
-                "desc": "0-3.6 kHz passband, S1-S4 slots, floating callsign tags, FPS/Ref/Span & Doppler/Delay/QRN coaching.",
+                "desc": "0-3.6 kHz passband, S1-S4 + OHFD (D) sub-band, floating tags, 120 Hz FPS & Doppler/Delay/QRN coaching.",
             },
             {
-                "box": (900, 166, 1244, 576),
-                "badge": (1216, 202),
+                "box": (950, 102, 1244, 360),
+                "badge": (1216, 132),
                 "heading": "Constellation, H(f) Sparkline & Audio Meters",
-                "desc": "Post-EQ symbol cloud (SNR/EVM), 16-bin passband H(f) sparkline & live RX/TX RMS/peak dBFS bars.",
+                "desc": "Post-EQ 16-APSK symbol cloud (SNR/EVM), 16-bin passband H(f) sparkline & live RX/TX RMS/peak bars.",
             },
             {
-                "box": (8, 698, 1185, 818),
-                "badge": (1216, 758),
-                "target": (1185, 758),
+                "box": (6, 434, 892, 488),
+                "badge": (940, 461),
+                "target": (892, 461),
                 "heading": "Session, Auto-CQ & Fail-Safe Coordinated CAT QSY",
                 "desc": "Peer/Gear/Disconnect/Abort, timed Auto-CQ, and Coord QSY (-5/+5/target/500 Hz) with atomic rollback.",
             },
             {
-                "box": (8, 829, 812, 1456),
-                "badge": (782, 864),
+                "box": (6, 492, 853, 816),
+                "badge": (822, 526),
                 "heading": "Preemptive UTF-8 Chat (URGENT Stream #1)",
                 "desc": "Interactive messages jump ahead of active file transfers; press Enter to send.",
             },
             {
-                "box": (822, 829, 1244, 1178),
-                "badge": (1214, 1148),
+                "box": (858, 492, 1244, 720),
+                "badge": (1214, 750),
+                "target": (1214, 720),
                 "heading": "Resumable Files, QSL Studio & Inbox",
                 "desc": "Choose & Send File, Send QSL... card studio, SHA-256 check & one-click Open Inbox.",
             },
@@ -175,32 +184,32 @@ def main() -> None:
     annotate_image(
         "02_rapid_qso.png",
         "gui_02_rapid_qso.png",
-        crop_h=1140,
+        crop_h=696,
         title="Rapid QSO (4-Slot) — Simultaneous 500 Hz POTA / SOTA / Contest & Micro-Beacons",
         callouts=[
             {
-                "box": (8, 698, 1150, 742),
-                "badge": (1192, 720),
-                "target": (1150, 720),
+                "box": (6, 436, 722, 466),
+                "badge": (770, 451),
+                "target": (722, 451),
                 "heading": "Active Slot & Micro-Beacon Controls",
-                "desc": "Pick S1-S4 (500 Hz) or Wide (1500 Hz), or send a 0.45 s Wide / 3.14 s Narrow beacon.",
+                "desc": "Pick S1-S4 (500 Hz) or Wide (1500 Hz), or send a 0.45 s Wide / 3.14 s Narrow micro-beacon.",
             },
             {
-                "box": (8, 752, 1088, 834),
-                "badge": (1132, 793),
-                "target": (1088, 793),
+                "box": (6, 470, 845, 524),
+                "badge": (894, 497),
+                "target": (845, 497),
                 "heading": "QSO Exchange Macros & ADIF 3.1.4 Logger",
                 "desc": "Work callsign, Grid, S/R reports, CQ / Reply / RRR 73 macros, custom burst & Log ADIF.",
             },
             {
-                "box": (8, 846, 632, 1098),
-                "badge": (600, 1068),
+                "box": (6, 530, 398, 676),
+                "badge": (368, 646),
                 "heading": "Heard Stations (Double-Click to Work)",
                 "desc": "Double-click any row to fill Work, Grid, SNR, active slot & Peer in Chat/Files.",
             },
             {
-                "box": (642, 846, 1244, 1118),
-                "badge": (1214, 1088),
+                "box": (402, 530, 1242, 676),
+                "badge": (1210, 646),
                 "heading": "Live 4-Slot Activity Feed",
                 "desc": "Real-time overheard CQs, QSOs & beacons across all slots; double-click callsigns here too.",
             },
@@ -211,25 +220,25 @@ def main() -> None:
     annotate_image(
         "03_winlink.png",
         "gui_03_winlink.png",
-        crop_h=1300,
+        crop_h=826,
         title="TNC Bridges — VARA-HF Compatible Winlink / Pat (:8300/:8301) & KISS-over-TCP (:8100)",
         callouts=[
             {
-                "box": (8, 753, 1218, 926),
-                "badge": (1188, 790),
+                "box": (6, 472, 1228, 595),
+                "badge": (1196, 504),
                 "heading": "VARA-HF Compatible TCP TNC (:8300/:8301)",
-                "desc": "Enable TNC shim and monitor live Pat/Winlink client state and in-flight B2F bytes.",
+                "desc": "Enable TNC shim and monitor live Pat/Winlink client state, portable/multi-TRX isolation & B2F bytes.",
             },
             {
-                "box": (20, 932, 608, 1116),
-                "badge": (658, 1024),
-                "target": (608, 1024),
+                "box": (14, 599, 386, 722),
+                "badge": (438, 660),
+                "target": (386, 660),
                 "heading": "Ready-to-Copy Pat Configuration",
                 "desc": "Add this varahf block in `pat configure` (2750 Wide or 500 Narrow; keep ptt_ctrl: false).",
             },
             {
-                "box": (8, 1142, 1244, 1276),
-                "badge": (1214, 1176),
+                "box": (6, 730, 1228, 804),
+                "badge": (1196, 754),
                 "heading": "Optional KISS-over-TCP TNC (:8100)",
                 "desc": "Bridge APRSISCE/32, PinPoint, YAAC, or BPQ32 KISS frames onto FEC-only Stream #12.",
             },
@@ -240,35 +249,33 @@ def main() -> None:
     annotate_image(
         "04_setup.png",
         "gui_04_setup.png",
-        crop_h=1520,
-        title="Setup & Calibration — Identity, Auto-Join Talkgroups, Coord QSY, Bandplan Profile & Audio",
+        crop_h=1454,
+        title="Setup & Calibration — Identity, PSKReporter, OHFD / iGate, ML Opt-In, Bandplan & Audio",
         callouts=[
             {
-                "box": (14, 704, 1126, 986),
-                "badge": (1176, 845),
-                "target": (1126, 845),
+                "box": (10, 444, 1220, 642),
+                "badge": (1186, 480),
                 "heading": "1a. Station Identity, Daemon Mode & Mode Options",
-                "desc": "Callsign (+SSID), Grid, Managed Local vs. Remote (LAN/Pi), Narrow/4-Slot RX & CW ID.",
+                "desc": "Callsign (+SSID), Grid, Rig Power, Managed Local vs. Remote (LAN/Pi), 4-Slot RX & CW ID.",
             },
             {
-                "box": (14, 990, 1126, 1106),
-                "badge": (1176, 1048),
-                "target": (1126, 1048),
-                "heading": "1b. Auto-Join Talkgroups & Coordinated CAT QSY",
-                "desc": "Default #GROUP subscriptions, same-band auto-accept (<= 25 kHz) & cross-band auto_bands.",
+                "box": (10, 646, 1220, 920),
+                "badge": (1186, 780),
+                "heading": "1b. PSKReporter, Deep-SNR (OHFD) & iGate / ohfd.org Directory",
+                "desc": "Opt-in PSKReporter spotting, parallel OHFD30/60/120 RX, APRS-IS / SondeHub iGate & ohfd.org directory.",
             },
             {
-                "box": (14, 1110, 1126, 1258),
-                "badge": (1176, 1184),
-                "target": (1126, 1184),
-                "heading": "1c. Country & Regional Bandplan Profile",
-                "desc": "Select us-fcc / uk-rsgb / iaru-r1..r3, sync verified GitHub profiles, import or customize.",
+                "box": (10, 924, 1220, 1218),
+                "badge": (1186, 1074),
+                "heading": "1c. ML Telemetry, ACM/BUSY Policy, Talkgroups, QSY & Bandplan",
+                "desc": "Opt-in ML data, Classic/ML policy selectors, #GROUP auto-join, Coord QSY & verified country bandplans.",
             },
             {
-                "box": (14, 1276, 1242, 1514),
-                "badge": (1212, 1310),
-                "heading": "2. USB-DATA Audio, BUSY & CAT/PTT (scroll for Steps 3–4)",
-                "desc": "Name-based RX/TX audio pickers, BUSY Normal/Low + offset; scroll down for CAT/PTT & Calibration.",
+                "box": (10, 1236, 1012, 1446),
+                "badge": (1062, 1342),
+                "target": (1012, 1342),
+                "heading": "2. USB-DATA Audio, BUSY & CAT/PTT (scroll for Steps 3-4)",
+                "desc": "Name-based RX/TX audio pickers, BUSY Normal/Low + offset & per-band TX gain; scroll for CAT/PTT.",
             },
         ],
     )
@@ -277,33 +284,93 @@ def main() -> None:
     annotate_image(
         "05_roundtable.png",
         "gui_05_roundtable.png",
-        crop_h=1445,
+        crop_h=916,
         title="Roundtable — Shared-Channel MAC, #TALKGROUP Nets, 1-Hop Relay & FLAMP Multicast Bulletins",
         callouts=[
             {
-                "box": (8, 696, 1054, 742),
-                "badge": (1096, 719),
-                "target": (1054, 719),
+                "box": (6, 434, 656, 466),
+                "badge": (706, 450),
+                "target": (656, 450),
                 "heading": "Shared-Channel MAC (NAV / CSMA) & 1-Hop Relay",
                 "desc": "Live Virtual Carrier Sense (NAV) status, attended 1-Hop Auto-Relay toggle & Relay Last button.",
             },
             {
-                "box": (8, 752, 614, 1206),
-                "badge": (582, 786),
+                "box": (6, 474, 618, 728),
+                "badge": (588, 506),
                 "heading": "#TALKGROUP Roundtable Chat & Skip-Zone Relay",
                 "desc": "Join/leave #GROUP pills and chat on a shared channel; relayed messages show (via <CALL>) badges.",
             },
             {
-                "box": (624, 752, 1244, 1022),
-                "badge": (1212, 786),
+                "box": (626, 474, 1242, 636),
+                "badge": (1210, 506),
                 "heading": "FLAMP-Style Multicast Bulletin Composer (<= 64 KiB)",
                 "desc": "Send zstd-compressed text or file bulletins to #GROUP or QST in numbered blocks (attended-only).",
             },
             {
-                "box": (624, 1028, 1244, 1422),
-                "badge": (1212, 1062),
+                "box": (626, 640, 1242, 896),
+                "badge": (1210, 686),
                 "heading": "Active & Received Bulletins + Missing-Block Fills",
                 "desc": "Live [have/total] progress, Request Fills / Send Fills repair, SHA OK check & Rebroadcast All.",
+            },
+        ],
+    )
+
+    # 6. Deep-SNR (OHFD30 / OHFD60 / OHFD120)
+    annotate_image(
+        "06_deep_snr.png",
+        "gui_06_deep_snr.png",
+        crop_h=1050,
+        title="Deep-SNR (OHFD) — Asynchronous -28 dB Beacons & Telemetry with Zero Clock Sync",
+        callouts=[
+            {
+                "box": (6, 436, 1126, 484),
+                "badge": (1176, 460),
+                "target": (1126, 460),
+                "heading": "OHFD Sub-Band & iGate Status Strip",
+                "desc": "Toggle parallel OHFD30/60/120 RX, 2600 Hz center, 1s/2s scroll, Dump IQ & live APRS/SondeHub/PSK counts.",
+            },
+            {
+                "box": (6, 488, 1244, 804),
+                "badge": (1212, 526),
+                "heading": "Zoomed 200 Hz Slow Waterfall (0.78 Hz/bin)",
+                "desc": "Resolves ultra-faint 4-FSK/8-FSK tracks down to -28 dB SNR with floating callsign/SNR markers.",
+            },
+            {
+                "box": (6, 812, 742, 876),
+                "badge": (792, 844),
+                "target": (742, 844),
+                "heading": "OHFD TX Composer & Independent Drive Backoff",
+                "desc": "Send OHFD30/60/120 Beacon or Short Text with dedicated -dB TX backoff and auto-calculated payload dBm.",
+            },
+            {
+                "box": (6, 882, 1244, 1028),
+                "badge": (1212, 954),
+                "heading": "Live OHFD Decodes Table & JSONL Log",
+                "desc": "Decodes Beacons, Balloon (SondeHub), Weather & Short Text with UTC, Grid, SNR, Drift & Decoder Stage.",
+            },
+        ],
+    )
+
+    # 7. Band Advisor (Best-Band & Propagation Advisor)
+    annotate_image(
+        "07_band_advisor.png",
+        "gui_07_band_advisor.png",
+        crop_h=894,
+        title="Band Advisor — Physics + ML Propagation Forecast, NOAA Solar Indices & One-Click QSY",
+        callouts=[
+            {
+                "box": (6, 436, 742, 520),
+                "badge": (792, 478),
+                "target": (742, 478),
+                "heading": "Target Query & NOAA SWPC Solar Indices",
+                "desc": "Enter any callsign, Maidenhead grid, or Local/Regional/DX preset; refresh live NOAA SFI/Kp or override.",
+            },
+            {
+                "box": (6, 528, 810, 868),
+                "badge": (860, 698),
+                "target": (810, 698),
+                "heading": "Ranked HF Band Forecast with Live Spot Fusion & One-Click Tune",
+                "desc": "Combines great-circle physics, GBDT ML & live overheard spots into Open %, Expected SNR, Gear & CAT Tune.",
             },
         ],
     )

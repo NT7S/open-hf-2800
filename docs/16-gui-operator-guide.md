@@ -269,11 +269,20 @@ Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared 
 
 ### Tab 4 — `Deep-SNR (OHFD)` (Asynchronous `OHFD30/60/120` Beacons & Telemetry, `v0.6.0+`)
 
+![Deep-SNR OHFD tab with zoomed 200 Hz slow waterfall, TX drive backoff, and live OHFD30/60/120 decodes](images/gui_06_deep_snr.png)
+
 - **Zoomed Slow Waterfall & Fine Spectrum (`200 Hz` span):** Monitors `ohfd_center_hz ± 100 Hz` (default `2500–2700 Hz`, shaded with a `D` band on the main RF Deck) at `0.78125 Hz/bin` with toggleable **`1s/row (4m)`** / **`2s/row (8m)`** scroll, **`RX Listening`** toggle, **`Center (Hz)`** tuning, and **`Dump IQ`** rolling 800 Hz capture export.
 - **OHFD TX Composer:** Select **`OHFD30`** (27.5 s / 50 Hz), **`OHFD60`** (55 s / 25 Hz), or **`OHFD120`** (110 s / 12.5 Hz), choose **Beacon** (Schema 0, optional 5-char tag) or **Short Text** (Schema 4, up to 6 chars), leave **Offset Hz** blank for automatic random spread, and click **`Transmit`** (requires an idle link and clear channel).
 - **Decodes Table & Opt-In `ohf-igate`:** Displays live decodes (`UTC`, `Tier`, `Callsign`, `Grid`, `Pwr`, `SNR`, `Drift`, `Stage`, `Audio Hz`, `Payload`) logged to `ohfd_decodes_YYYY-MM-DD.jsonl`, plus a status banner when opt-in **APRS-IS**, **SondeHub Amateur**, or **PSKReporter OHFD** fan-out is enabled in **Setup & Calibration**. See **[docs/21-ohfd-deep-snr-and-igate-guide.md](21-ohfd-deep-snr-and-igate-guide.md)** for the full waveform, 8-schema, and iGate specification.
 
-### Tab 5 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
+### Tab 5 — `Band Advisor` (Physics + ML Propagation Forecast & One-Click QSY, `v0.6.1+`)
+
+![Band Advisor tab with NOAA SWPC solar indices, ranked HF band predictions, live spot fusion, and one-click Tune](images/gui_07_band_advisor.png)
+
+- **Offline-First Physics + ML Propagation Model:** Enter a target callsign, Maidenhead grid, or distance preset (`Local / NVIS`, `Regional`, `DX`) to rank every HF band in your active regional bandplan profile by predicted opening probability, expected SNR, and recommended mode/gear.
+- **NOAA SWPC Solar Indices & Live Spot Fusion:** Refresh live SFI/Kp/A indices from NOAA SWPC (or override manually), fuse recently heard direct/corridor spots into the ranking, and click **`Tune`** on any open band to QSY your rig immediately (strictly advisory; never auto-keys).
+
+### Tab 6 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
 
 ![Winlink, Pat, and KISS TNC Bridges tab annotated walkthrough](images/gui_03_winlink.png)
 
@@ -399,6 +408,12 @@ Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
 - **Talkgroups & Relay:** `/join #OREGON`, `/say #OREGON Good evening net`, `/leave #OREGON`, `/relay on|off`, `/relay last`.
 - **Multicast Bulletins:** `/bulletin list`, `/bulletin send #OREGON Net Check | 0200Z net open`, `/bulletin file #OREGON form.txt`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`.
 - **Coordinated CAT QSY (when `CONNECTED` with live CAT):** `/qsy-peer +5` (or `/qsy-peer 40m --confirm` for cross-band / bandplan-advisory confirmation). When a peer proposes a QSY that requires approval, the header bar highlights the pending request — respond with `/qsy-accept` or `/qsy-decline`, or abort an active move with `/qsy-cancel`.
+
+### Deep-SNR (`OHFD30/60/120`) in `ohf-tui` (Tab `7`)
+
+![ohf-tui Deep-SNR OHFD Tab 7 with zoomed Unicode slow waterfall, TX drive backoff, and live OHFD decodes](images/tui_04_deep_snr.png)
+
+Press **`7`** in `[NORMAL]` mode to open **`7:OHFD`** over plain SSH or local terminal: monitor the zoomed `200 Hz` slow waterfall, toggle RX (`e`), switch tiers (`t`), adjust independent TX drive backoff (`-`/`+`), transmit a beacon (`b` twice), dump IQ (`d`), or inspect live decoded OHFD beacons, balloon/weather telemetry, and short-text frames.
 
 ### Global Safety Hotkeys, Slash Commands & Setup Tab
 - **Always-Active Global Safety Hotkeys:**

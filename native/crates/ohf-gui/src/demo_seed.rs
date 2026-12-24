@@ -1,13 +1,15 @@
 //! Realistic HF demo state seeder for `--capture-docs` documentation screenshots.
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, TimeZone, Utc};
 use ohf_app::{
-    AppState, BulletinItem, ConnectionState, FileTransferItem, HeardEntry, PttKind, QsoFeedItem,
-    QsoLogEntry, TalkgroupMessage, TransferDir,
+    advise_bands, resolve_target, AppState, BulletinItem, ConnectionState, FileTransferItem,
+    HeardEntry, OhfdRxRecord, PttKind, QsoFeedItem, QsoLogEntry, SolarIndices, SolarSource,
+    SpotObservation, TalkgroupMessage, TransferDir, OHFD_WF_BINS,
 };
 use ohf_proto::{
-    dbfs_to_u8, f32_to_q12, tag_flags, AudioDeviceInfo, ConstellationFrame, FftRow, GearId,
-    LinkStatus, SerialPortInfo, TxCheckStatus, WaterfallTag, AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ,
+    builtin_profile, dbfs_to_u8, f32_to_q12, tag_flags, AudioDeviceInfo, ConstellationFrame,
+    FftRow, GearId, LinkStatus, SerialPortInfo, TxCheckStatus, WaterfallTag, AUDIO_FS_HZ,
+    DEFAULT_NARROW_SLOTS_HZ, OHFD_DEFAULT_CENTER_HZ, OHFD_SUBBAND_BW_HZ,
 };
 use std::collections::BTreeMap;
 
@@ -26,6 +28,13 @@ pub fn seed_demo_state(st: &mut AppState) {
     st.config.ref_level_db = -10.0;
     st.config.dyn_range_db = 90.0;
     st.config.winlink_enabled = true;
+    st.config.narrow_slots_enabled = true;
+    st.config.pskreporter_enabled = true;
+    st.config.ohfd_enabled = true;
+    st.config.aprs_igate_enabled = true;
+    st.config.sondehub_enabled = true;
+    st.config.pskreporter_ohfd_enabled = true;
+    st.config.ohfd_directory_enabled = true;
     st.config.default_talkgroups = vec!["#PNWNET".into(), "#ARES".into()];
     st.config.qsy_auto_same_band = true;
     st.config.qsy_auto_bands = vec!["40m".into(), "20m".into()];
@@ -93,7 +102,7 @@ pub fn seed_demo_state(st: &mut AppState) {
             best_evm_db: Some(-27.2),
             best_peer: Some("W7AW".into()),
             best_gear: Some("G4".into()),
-            best_utc: Some("2026-12-07T06:40:00Z".into()),
+            best_utc: Some("2026-12-23T19:40:00Z".into()),
             poor_suspected: false,
             hint: None,
         },
@@ -173,19 +182,19 @@ pub fn seed_demo_state(st: &mut AppState) {
         pskreporter_active: Some(true),
         ohfd_enabled: Some(true),
         ohfd_center_hz: Some(2600.0),
-        ohfd_rx_count: 0,
-        ohfd_tx_count: 0,
+        ohfd_rx_count: 4,
+        ohfd_tx_count: 1,
         ohfd_tx_active: false,
-        ohfd_tx_backoff_supported: false,
-        ohfd_last_scan_ms: Some(12.0),
+        ohfd_tx_backoff_supported: true,
+        ohfd_last_scan_ms: Some(11.4),
         ohfd_last_error: None,
-        ohfd_log_path: None,
-        igate_active: Some(false),
-        igate_aprs_sent: 0,
-        igate_sondehub_sent: 0,
-        igate_psk_forwarded: 0,
+        ohfd_log_path: Some("/home/jason/.local/share/open-hf-2800/ohfd_spots.jsonl".into()),
+        igate_active: Some(true),
+        igate_aprs_sent: 3,
+        igate_sondehub_sent: 1,
+        igate_psk_forwarded: 4,
         igate_last_error: None,
-        igate_aprs_passcode_set: None,
+        igate_aprs_passcode_set: Some(true),
         ml_telemetry_enabled: None,
         ml_telemetry_include_audio: false,
         ml_telemetry_uploaded: 0,
@@ -543,4 +552,195 @@ pub fn seed_demo_state(st: &mut AppState) {
         error: None,
         updated_at: now - Duration::seconds(14),
     });
+
+    // Seed Deep-SNR (OHFD30/60/120) zoomed slow waterfall + decoded packets
+    let ohfd_min_hz = OHFD_DEFAULT_CENTER_HZ - 0.5 * OHFD_SUBBAND_BW_HZ;
+    let ohfd_hz_per_bin = OHFD_SUBBAND_BW_HZ / (OHFD_WF_BINS as f32);
+    for r in 0..96u64 {
+        let mut bins = vec![0u8; OHFD_WF_BINS];
+        for (i, b) in bins.iter_mut().enumerate() {
+            let hz = ohfd_min_hz + (i as f32) * ohfd_hz_per_bin;
+            let mut db = -74.0 + (next_u() - 0.5) * 6.5;
+            // Track 1: VE7DX OHFD30 short-text near 2542.4 Hz (rows 55..85)
+            if (55..=85).contains(&r) {
+                let hop = ((r * 7 + 3) % 4) as f32 * 4.0 - 6.0;
+                let d = (hz - (2542.4 + hop)).abs();
+                if d < 3.5 {
+                    db = db.max(-44.0 - d * 4.5 + (next_u() - 0.5) * 3.0);
+                }
+            }
+            // Track 2: K7POTA OHFD60 weather near 2578.6 Hz (rows 20..80)
+            if (20..=80).contains(&r) {
+                let hop = ((r * 5 + 1) % 4) as f32 * 2.5 - 3.75;
+                let d = (hz - (2578.6 + hop)).abs();
+                if d < 2.8 {
+                    db = db.max(-52.0 - d * 5.0 + (next_u() - 0.5) * 3.0);
+                }
+            }
+            // Track 3: OK1HRA OHFD120 DX beacon near 2621.2 Hz (rows 6..94)
+            if (6..=94).contains(&r) {
+                let hop = ((r * 3 + 2) % 4) as f32 * 1.6 - 2.4;
+                let d = (hz - (2621.2 + hop)).abs();
+                if d < 2.4 {
+                    db = db.max(-56.5 - d * 5.5 + (next_u() - 0.5) * 2.5);
+                }
+            }
+            // Track 4: W7AW-11 OHFD30 balloon telemetry near 2658.0 Hz (rows 62..92)
+            if (62..=92).contains(&r) {
+                let hop = ((r * 11) % 4) as f32 * 4.0 - 6.0;
+                let d = (hz - (2658.0 + hop)).abs();
+                if d < 3.5 {
+                    db = db.max(-47.0 - d * 4.5 + (next_u() - 0.5) * 3.0);
+                }
+            }
+            *b = dbfs_to_u8(db);
+        }
+        st.ohfd_waterfall
+            .push_row(OHFD_DEFAULT_CENTER_HZ, OHFD_SUBBAND_BW_HZ, 1.0, &bins);
+        if r == 78 {
+            st.ohfd_waterfall
+                .push_tag(2578.6, 12.0, "K7POTA -22.7dB".into());
+        }
+        if r == 84 {
+            st.ohfd_waterfall
+                .push_tag(2542.4, 16.0, "VE7DX -15.2dB".into());
+        }
+        if r == 90 {
+            st.ohfd_waterfall
+                .push_tag(2658.0, 16.0, "W7AW-11 -18.4dB".into());
+        }
+        if r == 93 {
+            st.ohfd_waterfall
+                .push_tag(2621.2, 8.0, "OK1HRA -26.1dB".into());
+        }
+    }
+
+    for (age_s, tier, call, grid, pwr, seq, schema, payload, hz, snr, drift, stage) in [
+        (
+            240,
+            "OHFD30",
+            "VE7DX",
+            Some("CN89"),
+            Some(20),
+            12,
+            1,
+            ohf_app::serde_json::from_str(r#"{"kind": "short_text", "text": "QRP 100MW DIPOLE"}"#).unwrap(),
+            2542.4,
+            -15.2,
+            0.04,
+            "S1",
+        ),
+        (
+            165,
+            "OHFD60",
+            "K7POTA",
+            Some("CN85"),
+            Some(23),
+            7,
+            3,
+            ohf_app::serde_json::from_str(r#"{"kind": "weather", "temp_c": 9, "pressure_hpa": 1016, "humidity_pct": 74}"#).unwrap(),
+            2578.6,
+            -22.7,
+            -0.06,
+            "S2",
+        ),
+        (
+            75,
+            "OHFD30",
+            "W7AW-11",
+            Some("CN87"),
+            Some(10),
+            19,
+            2,
+            ohf_app::serde_json::from_str(r#"{"kind": "balloon", "altitude_m": 12400, "temp_c": -42, "voltage_mv": 4120}"#).unwrap(),
+            2658.0,
+            -18.4,
+            0.12,
+            "S1",
+        ),
+        (
+            22,
+            "OHFD120",
+            "OK1HRA",
+            Some("JO70"),
+            Some(30),
+            4,
+            0,
+            ohf_app::serde_json::from_str(r#"{"kind": "beacon", "tag": "IONOSPOTTER"}"#).unwrap(),
+            2621.2,
+            -26.1,
+            -0.02,
+            "S3",
+        ),
+    ] {
+        st.ohfd_rx_log.push_back(OhfdRxRecord {
+            ts_utc: (now - Duration::seconds(age_s))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+            tier: tier.into(),
+            full_callsign: call.into(),
+            grid: grid.map(String::from),
+            power_dbm: pwr,
+            seq,
+            schema,
+            payload,
+            carrier_hz: hz,
+            rf_freq_hz: Some(14_117_000.0 + hz as f64),
+            snr_2500_db: snr,
+            drift_hz_per_min: drift,
+            decoder_stage: stage.into(),
+            raw_hex: "a4f1092c88e0b317".into(),
+        });
+    }
+
+    // Seed Band Advisor with live NOAA-style solar indices and a genuine CN85kc -> EM12 report
+    let advisor_utc = Utc.with_ymd_and_hms(2026, 12, 23, 19, 30, 0).unwrap();
+    let solar = SolarIndices {
+        sfi: 158.0,
+        kp: 2.0,
+        a_index: 8,
+        source: SolarSource::NoaaLive,
+        updated_utc: Some(advisor_utc),
+    };
+    st.solar_indices = solar.clone();
+    if let Some(profile) = builtin_profile("us-fcc") {
+        if let Ok(target) = resolve_target("EM12", &st.config.grid, &st.heard, &st.ohfd_rx_log) {
+            let live_spots = vec![
+                SpotObservation {
+                    band: "20m".into(),
+                    callsign: "W5KUB".into(),
+                    grid: Some("EM12".into()),
+                    snr_2500_db: 14.2,
+                    age_min: 4.0,
+                    is_ohfd: false,
+                },
+                SpotObservation {
+                    band: "17m".into(),
+                    callsign: "N5TX".into(),
+                    grid: Some("EM13".into()),
+                    snr_2500_db: 9.8,
+                    age_min: 7.0,
+                    is_ohfd: false,
+                },
+                SpotObservation {
+                    band: "40m".into(),
+                    callsign: "K5PO".into(),
+                    grid: Some("EM12".into()),
+                    snr_2500_db: -4.5,
+                    age_min: 11.0,
+                    is_ohfd: true,
+                },
+            ];
+            st.band_advisor_report = Some(advise_bands(
+                &profile,
+                &st.config.grid,
+                target,
+                advisor_utc,
+                &solar,
+                50.0,
+                false,
+                &live_spots,
+            ));
+        }
+    }
 }

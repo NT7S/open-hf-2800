@@ -17,6 +17,8 @@ pub mod supervisor;
 pub mod updater;
 pub mod waterfall;
 
+pub use serde_json;
+
 pub use adif::{
     calling_preset_mode_badge, calling_preset_short_label, freq_to_band,
     parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS,

@@ -4,11 +4,11 @@
 
 > **Try it in your browser first:** Watch and listen to `UW-SC-FDE` vs. `W-OFDM` through a 100 W Class AB amplifier, HF multipath fading, and lightning QRN in the live **[Interactive DSP Sandbox](https://nt7s.github.io/open-hf-2800/)**.
 >
-> **Looking for on-air beta testers (`v0.5.x` — Native Rust Core, GUI + TUI):**
+> **Looking for on-air beta testers (`v0.6.x` — Native Rust Core, GUI + TUI + OHFD Deep-SNR):**
 > - **Recommended — Native install packages (Windows x64, Debian/Ubuntu `.deb`/`.AppImage`/`.tar.gz`, Arch/Omarchy `.pkg.tar.zst`, Raspberry Pi ARM64 `.deb`, macOS Apple Silicon `.dmg`):** Download directly from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)** — zero Python, NumPy, PortAudio, or Rust toolchain needed! Includes one-click SHA-256 verified in-app updates across Windows, Linux, and macOS. Jump to **[Install & Quick Start](#install--quick-start-native-packages)** or the **[GUI & TUI Operator Guide](docs/16-gui-operator-guide.md)**.
 > - **Windows users:** See **[WINDOWS.md](WINDOWS.md)** for the per-user installer, audio/Zero-ALC walkthrough, bundled Hamlib `rigctld`, and `ohf-tui.exe`.
 
-![open-hf-2800 v0.5.2 native desktop GUI with GPU waterfall, 16-APSK constellation, H(f) coaching, Coord QSY, Auto-CQ, QSL Studio, and Chat & Files](docs/images/gui_01_overview_chat_files.png)
+![open-hf-2800 v0.6.1 native desktop GUI with GPU waterfall, 16-APSK constellation, H(f) coaching, Deep-SNR OHFD, Band Advisor, Coord QSY, QSL Studio, and Chat & Files](docs/images/gui_01_overview_chat_files.png)
 
 ---
 
@@ -185,7 +185,7 @@ open-hf-2800/
 │   ├── 20-c-abi-embedding.md            # C99/C++11 embedding guide for `libohf` + `ohf.h` (`ohf-ffi` SDK)
 │   ├── 21-ohfd-deep-snr-and-igate-guide.md # OHFD30/60/120 waveform, 8 telemetry schemas, `ohf-igate` & Si5351 beacons
 │   ├── benchmark-scenarios.md           # `ohf-scorecard` benchmark catalog & live telemetry coaching reference
-│   ├── images/                          # Annotated v0.5 `ohf-gui` operator screenshots
+│   ├── images/                          # Annotated v0.6.1 `ohf-gui` & `ohf-tui` operator screenshots
 │   └── scripts/                         # Reproducible screenshot annotation script
 ├── native/                              # Native Rust workspace (v0.5 core, GUI, TUI, daemon & benchmark)
 │   ├── Cargo.toml                       # Rust workspace manifest

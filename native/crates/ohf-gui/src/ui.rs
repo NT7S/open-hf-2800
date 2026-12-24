@@ -188,6 +188,7 @@ impl OhfGuiApp {
             aprs_port_text,
             narrow_only_init,
             cq_text_init,
+            app_solar_sync,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -211,6 +212,7 @@ impl OhfGuiApp {
                     &st.config.callsign,
                     &st.config.grid,
                 ),
+                st.solar_indices.updated_utc,
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -304,11 +306,15 @@ impl OhfGuiApp {
             ohfd_center_err: None,
             pending_ohfd_cfg_push: None,
             deep_snr_tab: DeepSnrTabState::default(),
-            advisor_query: String::new(),
-            advisor_sfi_input: "145".into(),
+            advisor_query: if is_capture { "EM12".into() } else { String::new() },
+            advisor_sfi_input: if is_capture { "158".into() } else { "145".into() },
             advisor_kp_input: "2.0".into(),
             advisor_solar_err: None,
-            advisor_last_solar_sync: None,
+            advisor_last_solar_sync: if is_capture {
+                app_solar_sync
+            } else {
+                None
+            },
             aprs_port_input: aprs_port_text,
             aprs_port_err: None,
             cal_mode: CalibrateMode::BurstG4,
@@ -5172,12 +5178,19 @@ impl eframe::App for OhfGuiApp {
         }
         // Automated docs screenshot capture state machine (`--capture-docs <dir>`)
         if let Some(dir) = self.capture_dir.clone() {
-            const STEPS: [(ActiveTab, &str); 5] = [
+            let nat = ctx.native_pixels_per_point().unwrap_or(1.0);
+            if nat > 0.0 && (ctx.pixels_per_point() - 1.0).abs() > 0.01 {
+                ctx.set_zoom_factor(1.0 / nat);
+                self.capture_wait_frames = self.capture_wait_frames.max(3);
+            }
+            const STEPS: [(ActiveTab, &str); 7] = [
                 (ActiveTab::ChatFiles, "01_chat_files"),
                 (ActiveTab::RapidQso, "02_rapid_qso"),
                 (ActiveTab::Winlink, "03_winlink"),
                 (ActiveTab::Setup, "04_setup"),
                 (ActiveTab::Roundtable, "05_roundtable"),
+                (ActiveTab::DeepSnr, "06_deep_snr"),
+                (ActiveTab::BandAdvisor, "07_band_advisor"),
             ];
             let shot = self.capture_shot.lock().unwrap().take();
             if let Some(img) = shot {

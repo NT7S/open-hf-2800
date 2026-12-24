@@ -2199,7 +2199,11 @@ mod tests {
     #[ignore]
     fn capture_tui_doc_buffers() {
         use chrono::Duration as ChronoDuration;
-        use ohf_app::{BulletinItem, FileTransferItem, QsoFeedItem, TalkgroupMessage, TransferDir};
+        use ohf_app::{
+            BulletinItem, FileTransferItem, OhfdRxRecord, QsoFeedItem, TalkgroupMessage,
+            TransferDir, OHFD_WF_BINS,
+        };
+        use ohf_proto::{OHFD_DEFAULT_CENTER_HZ, OHFD_SUBBAND_BW_HZ};
 
         let cfg = ClientConfig {
             callsign: "NT7S-1".into(),
@@ -2276,7 +2280,17 @@ mod tests {
                         "relay_enabled": true,
                         "relay_tx_count": 2,
                         "qsy_auto_same_band": true,
-                        "qsy_auto_bands": ["40m", "20m"]
+                        "qsy_auto_bands": ["40m", "20m"],
+                        "ohfd_enabled": true,
+                        "ohfd_center_hz": 2600.0,
+                        "ohfd_rx_count": 4,
+                        "ohfd_tx_count": 1,
+                        "ohfd_tx_backoff_supported": true,
+                        "ohfd_last_scan_ms": 11.4,
+                        "igate_active": true,
+                        "igate_aprs_sent": 3,
+                        "igate_sondehub_sent": 1,
+                        "igate_psk_forwarded": 4
                     }"##,
                 )
                 .unwrap(),
@@ -2462,6 +2476,111 @@ mod tests {
                 error: None,
                 updated_at: now - ChronoDuration::seconds(14),
             });
+
+            // Seed OHFD zoomed slow waterfall + 4 realistic decodes for Tab 7 (Deep-SNR)
+            let ohfd_min_hz = OHFD_DEFAULT_CENTER_HZ - 0.5 * OHFD_SUBBAND_BW_HZ;
+            let ohfd_hz_per_bin = OHFD_SUBBAND_BW_HZ / (OHFD_WF_BINS as f32);
+            for r in 0..32u64 {
+                let mut row_bins = vec![0u8; OHFD_WF_BINS];
+                for (i, b) in row_bins.iter_mut().enumerate() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = ((rng >> 40) as f32) / (1u64 << 24) as f32;
+                    let hz = ohfd_min_hz + (i as f32) * ohfd_hz_per_bin;
+                    let mut db = -78.0 + (u - 0.5) * 6.0;
+                    for &(base_hz, pk_db, step) in &[
+                        (2542.4_f32, -38.0_f32, 4.0_f32),
+                        (2578.6, -46.0, 2.5),
+                        (2621.2, -52.0, 1.6),
+                        (2658.0, -42.0, 4.0),
+                    ] {
+                        let hop = ((r * 5 + 1) % 4) as f32 * step - 1.5 * step;
+                        let d = (hz - (base_hz + hop)).abs();
+                        if d < 3.2 {
+                            db = db.max(pk_db - d * 4.5 + (u - 0.5) * 3.0);
+                        }
+                    }
+                    *b = dbfs_to_u8(db);
+                }
+                st.ohfd_waterfall
+                    .push_row(OHFD_DEFAULT_CENTER_HZ, OHFD_SUBBAND_BW_HZ, 1.0, &row_bins);
+            }
+            for (age_s, tier, call, grid, pwr, seq, schema, payload, hz, snr, drift, stage) in [
+                (
+                    240,
+                    "OHFD30",
+                    "VE7DX",
+                    Some("CN89"),
+                    Some(20),
+                    12,
+                    1,
+                    serde_json::json!({"kind": "short_text", "text": "QRP 100MW DIPOLE"}),
+                    2542.4,
+                    -15.2,
+                    0.04,
+                    "S1",
+                ),
+                (
+                    165,
+                    "OHFD60",
+                    "K7POTA",
+                    Some("CN85"),
+                    Some(23),
+                    7,
+                    3,
+                    serde_json::json!({"kind": "weather", "temp_c": 9, "pressure_hpa": 1016, "humidity_pct": 74}),
+                    2578.6,
+                    -22.7,
+                    -0.06,
+                    "S2",
+                ),
+                (
+                    75,
+                    "OHFD30",
+                    "W7AW-11",
+                    Some("CN87"),
+                    Some(10),
+                    19,
+                    2,
+                    serde_json::json!({"kind": "balloon", "altitude_m": 12400, "temp_c": -42, "voltage_mv": 4120}),
+                    2658.0,
+                    -18.4,
+                    0.12,
+                    "S1",
+                ),
+                (
+                    22,
+                    "OHFD120",
+                    "OK1HRA",
+                    Some("JO70"),
+                    Some(30),
+                    4,
+                    0,
+                    serde_json::json!({"kind": "beacon", "tag": "IONOSPOTTER"}),
+                    2621.2,
+                    -26.1,
+                    -0.02,
+                    "S3",
+                ),
+            ] {
+                st.ohfd_rx_log.push_back(OhfdRxRecord {
+                    ts_utc: (now - ChronoDuration::seconds(age_s))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                    tier: tier.into(),
+                    full_callsign: call.into(),
+                    grid: grid.map(String::from),
+                    power_dbm: pwr,
+                    seq,
+                    schema,
+                    payload,
+                    carrier_hz: hz,
+                    rf_freq_hz: Some(14_117_000.0 + hz as f64),
+                    snr_2500_db: snr,
+                    drift_hz_per_min: drift,
+                    decoder_stage: stage.into(),
+                    raw_hex: "a4f1092c88e0b317".into(),
+                });
+            }
         }
 
         let out_dir = std::path::Path::new("/tmp/ohf_tui_doc_shots");
@@ -2485,6 +2604,13 @@ mod tests {
         app.input = "/bulletin req K7ARES 2".into();
         app.input_cursor = app.input.len();
         dump_buffer_json(&app, 140, 26, &out_dir.join("03_tui_roundtable.json"));
+
+        app.active_tab = TuiTab::DeepSnr;
+        app.ohfd_selected = 0; // OK1HRA -26.1 dB newest decode
+        app.input_mode = InputMode::Normal;
+        app.input.clear();
+        app.input_cursor = 0;
+        dump_buffer_json(&app, 140, 26, &out_dir.join("04_tui_deep_snr.json"));
     }
 
     /// PR #107 review: editing Winlink/KISS ports before restarting a running managed daemon must

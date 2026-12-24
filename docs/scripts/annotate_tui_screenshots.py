@@ -302,8 +302,8 @@ def main() -> None:
             {
                 "box": cell_box(0, 0, 139, 1, pad=2),
                 "badge": cell_pt(136, 1.0),
-                "heading": "Top Status Bar & Tabs (1–6)",
-                "desc": "Callsign, REMOTE/LOCAL mode, CAT MHz, active gear/SNR/EVM, ID timer & 1–6 tab switcher.",
+                "heading": "Top Status Bar & Tabs (1–7)",
+                "desc": "Callsign, REMOTE/LOCAL mode, CAT MHz, active gear/SNR/EVM, ID timer & 1–7 tab switcher (incl. 7:OHFD).",
             },
             {
                 "box": cell_box(0, 2, 139, 6, pad=2),
@@ -402,6 +402,34 @@ def main() -> None:
                 "badge": cell_pt(136, 24.0),
                 "heading": "Roundtable, Bulletin & Coordinated QSY Commands",
                 "desc": "Run /join, /say, /relay, /bulletin req|fill|send|file (shown active) or /qsy-peer +5.",
+            },
+        ],
+    )
+
+    # 4. TUI Deep-SNR (OHFD30/60/120) Workflow (Tab 7, 140x26)
+    annotate_tui(
+        "04_tui_deep_snr.json",
+        "tui_04_deep_snr.png",
+        win_title="ssh pi@shack-pi — ohf-tui (140×26)",
+        title="ohf-tui Tab 7: Deep-SNR (OHFD) — Asynchronous -28 dB Beacons, Slow Waterfall & Telemetry",
+        callouts=[
+            {
+                "box": cell_box(0, 7, 139, 11, pad=2),
+                "badge": cell_pt(136, 9.0),
+                "heading": "OHFD Sub-Band Controls & Independent Drive Backoff",
+                "desc": "Press t for OHFD30/60/120, -/+ for drive backoff, b twice to TX beacon, v for 1s/2s scroll & d to Dump IQ.",
+            },
+            {
+                "box": cell_box(0, 12, 139, 17, pad=2),
+                "badge": cell_pt(136, 14.5),
+                "heading": "Zoomed 200 Hz Slow Waterfall (0.78 Hz/bin)",
+                "desc": "Unicode intensity waterfall across the 2500–2700 Hz OHFD sub-band over plain SSH with zero GUI required.",
+            },
+            {
+                "box": cell_box(0, 18, 139, 22, pad=2),
+                "badge": cell_pt(136, 20.5),
+                "heading": "OHFD Heard / Decodes Table",
+                "desc": "Live decoded Beacons, Balloon/WX telemetry & Short Text with Grid, Pwr, SNR (-26.1 dB!), Drift & Stage.",
             },
         ],
     )
