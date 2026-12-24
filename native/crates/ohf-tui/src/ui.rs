@@ -2653,6 +2653,34 @@ mod tests {
         app.input_mode = InputMode::Normal;
         app.input.clear();
         app.input_cursor = 0;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.ohfd_repeat = ohf_app::OhfdRepeatStatus {
+                active: true,
+                config: ohf_app::OhfdRepeatConfig {
+                    tier_plan: ohf_app::OhfdTierPlan::Cycle60_120,
+                    is_short_text: false,
+                    text: String::new(),
+                    gap_sec: 120,
+                    jitter_max_sec: 15,
+                    offset_plan: ohf_app::OhfdOffsetPlan::Spread,
+                    power_step: ohf_app::OhfdPowerStep::StepDown3dB,
+                    max_tx: Some(10),
+                },
+                phase: ohf_app::OhfdRepeatPhase::Waiting {
+                    wait_until: std::time::Instant::now() + std::time::Duration::from_secs(103),
+                    total_wait_sec: 128,
+                    next_tier: "OHFD120".into(),
+                    deferred_busy: false,
+                },
+                sent_count: 2,
+                last_tier: Some("OHFD60".into()),
+                last_offset_hz: Some(-32.5),
+                last_backoff_db: Some(9.0),
+                last_power_dbm: Some(33),
+                last_stop_reason: None,
+            };
+        }
         dump_buffer_json(&app, 140, 26, &out_dir.join("04_tui_deep_snr.json"));
     }
 

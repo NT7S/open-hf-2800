@@ -319,8 +319,8 @@ def main() -> None:
     annotate_image(
         "06_deep_snr.png",
         "gui_06_deep_snr.png",
-        crop_h=1050,
-        title="Deep-SNR (OHFD) — Asynchronous -28 dB Beacons & Telemetry with Zero Clock Sync",
+        crop_h=1072,
+        title="Deep-SNR (OHFD) — Asynchronous -28 dB Beacons, Repeating TX Sequencer & Telemetry",
         callouts=[
             {
                 "box": (6, 436, 1126, 484),
@@ -336,15 +336,15 @@ def main() -> None:
                 "desc": "Resolves ultra-faint 4-FSK/8-FSK tracks down to -28 dB SNR with floating callsign/SNR markers.",
             },
             {
-                "box": (6, 812, 742, 876),
-                "badge": (792, 844),
-                "target": (742, 844),
-                "heading": "OHFD TX Composer & Independent Drive Backoff",
-                "desc": "Send OHFD30/60/120 Beacon or Short Text with dedicated -dB TX backoff and auto-calculated payload dBm.",
+                "box": (6, 810, 1164, 904),
+                "badge": (1212, 856),
+                "target": (1164, 856),
+                "heading": "OHFD TX Composer, Drive & Repeat Sequencer",
+                "desc": "Single-shot or repeating TX: tier cycle (30/60/120), PA cool-down, jitter, spread offset & power step.",
             },
             {
-                "box": (6, 882, 1244, 1028),
-                "badge": (1212, 954),
+                "box": (6, 910, 1244, 1054),
+                "badge": (1212, 982),
                 "heading": "Live OHFD Decodes Table & JSONL Log",
                 "desc": "Decodes Beacons, Balloon (SondeHub), Weather & Short Text with UTC, Grid, SNR, Drift & Decoder Stage.",
             },

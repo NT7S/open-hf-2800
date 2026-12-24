@@ -5219,6 +5219,11 @@ impl eframe::App for OhfGuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 self.tab = STEPS[self.capture_step].0;
+                if self.tab == ActiveTab::DeepSnr {
+                    self.deep_snr_tab.rep_plan = crate::deep_snr_tab::RepeatPlanChoice::Cycle60_120;
+                    self.deep_snr_tab.rep_offset = crate::deep_snr_tab::RepeatOffsetChoice::Spread;
+                    self.deep_snr_tab.rep_power_step = ohf_app::OhfdPowerStep::StepDown3dB;
+                }
                 if self.capture_wait_frames > 0 {
                     self.capture_wait_frames -= 1;
                 } else if !self.capture_requested {
