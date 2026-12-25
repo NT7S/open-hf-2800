@@ -1422,15 +1422,22 @@ class ChannelBusyDetector:
         self.last_total_db = raw_total_db
         sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
 
-        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio (`raw_total_db < -58 dBFS`
-        #    and fewer than 5 subbands above `-110 dBFS`, meaning the passband noise floor has
-        #    collapsed to 16-bit digital silence despite a tiny codec/USB hum spur): NEVER drag
-        #    the noise floor down, poison `_blk_hist`, or trip tonal/peak BUSY on squelched codec
-        #    hum (#140). Real weak carriers on a live quiet receiver (e.g. -70 to -85 dBFS floor)
-        #    keep `sub5_db > -110 dBFS` and still trip BUSY normally.
+        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio after an established
+        #    RF noise floor (`raw_total_db < -58 dBFS`, `>= 24 dB` below `noise_floor_db`, and fewer
+        #    than 5 subbands above `-110 dBFS` — i.e., passband noise has collapsed to 16-bit
+        #    digital silence despite a tiny codec/USB hum spur): NEVER drag the noise floor down,
+        #    poison `_blk_hist`, or trip tonal/peak BUSY on squelched codec hum (#140). Requiring
+        #    an established floor (`>= 24 dB` drop) keeps uninitialized ultra-quiet receivers able
+        #    to detect narrow carriers, while `sub5_db < -110` keeps real weak carriers on live
+        #    `-70..-85 dBFS` receiver noise unmuted even after a loud floor.
         sorted_sub_db = np.sort(10.0 * np.log10(sub_pwr + 1e-18))
         sub5_db = float(sorted_sub_db[max(0, len(sorted_sub_db) - 5)])
-        squelched_codec_hum = raw_total_db < -58.0 and sub5_db < -110.0
+        squelched_codec_hum = (
+            raw_total_db < -58.0
+            and sub5_db < -110.0
+            and self.noise_floor_db is not None
+            and raw_total_db < self.noise_floor_db - 24.0
+        )
         if raw_total_db < self.min_signal_db or squelched_codec_hum:
             was_busy = self._busy
             self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)

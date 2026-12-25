@@ -1148,7 +1148,7 @@ def test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92() -> None:
 
 
 def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() -> None:
-    """Issue #140: squelched/muted RX audio (<-58 dBFS and >=24 dB below floor) with codec hum must not trip BUSY."""
+    """Issue #140: squelched RX (<-58 dBFS, >=24 dB below established floor, sub5_db <-110 dBFS) never trips BUSY."""
     import numpy as np
     from open_hf_l2.rig_io import ChannelBusyDetector
 
@@ -1219,7 +1219,16 @@ def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() ->
         qdet.push(rng.normal(0.0, sigma_quiet, size=fs))
     quiet_cw = rng.normal(0.0, sigma_quiet, size=2 * fs) + 1.5e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)
     assert qdet.push(quiet_cw), "steady -70 dBFS receiver after brief startup burst must still detect carriers"
-    print("[PASS] Issue #140: squelched RX below floor never trips BUSY; crest, release, gain-drop & startup burst clean")
+
+    # 7. Grok PR #141 #8 Case 2: Uninitialized ultra-quiet receiver (-90 dBFS, floor=None) receiving
+    #    a narrow -62.5 dBFS carrier with sub5 < -110 dBFS must STILL trip BUSY.
+    sdet = ChannelBusyDetector(fs_audio=fs)
+    sigma_90 = 10.0 ** (-90.0 / 20.0)
+    sdet.push(rng.normal(0.0, sigma_90, size=2 * fs))
+    assert sdet.noise_floor_db is None
+    narrow_car = rng.normal(0.0, sigma_90, size=2 * fs) + 1.0e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)
+    assert sdet.push(narrow_car), "narrow carrier on uninitialized ultra-quiet receiver must still trip BUSY"
+    print("[PASS] Issue #140: squelched RX below floor never trips BUSY; crest, release, weak-carrier & unset-floor clean")
 
 
 if __name__ == "__main__":

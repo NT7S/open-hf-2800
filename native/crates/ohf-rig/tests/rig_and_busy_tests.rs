@@ -502,6 +502,23 @@ fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
         quiet_det.is_busy(),
         "steady quiet -70 dBFS receiver after brief startup burst must still detect real carriers"
     );
+
+    // 7. Grok PR #141 #8 Case 2: On an ultra-quiet receiver whose floor never learned (< -95 dBFS),
+    //    a narrow -62.5 dBFS carrier with sub5 < -110 dBFS must STILL trip BUSY (squelch gate
+    //    only suppresses codec hum after an established RF floor drops >= 24 dB).
+    let mut silent_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    feed_detector(&mut silent_det, &synth_floor(&mut rng, 2.0, -100.0));
+    assert!(silent_det.noise_floor_db().is_none());
+    let narrow_car: Vec<f64> = synth_floor(&mut rng, 2.0, -100.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 1.0e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut silent_det, &narrow_car);
+    assert!(
+        silent_det.is_busy(),
+        "narrow carrier on uninitialized ultra-quiet receiver must still trip BUSY"
+    );
 }
 
 #[test]

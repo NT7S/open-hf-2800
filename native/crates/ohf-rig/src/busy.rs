@@ -1671,19 +1671,25 @@ impl ChannelBusyDetector {
         let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
         self.last_total_db = raw_total_db;
 
-        // 1. Digital silence, post-TX codec mute, or squelched RX audio (`raw_total_db < -58 dBFS`
-        //    and fewer than 5 subbands above `-110 dBFS`, meaning the passband noise floor has
-        //    collapsed to 16-bit digital silence despite a tiny codec/USB hum spur): never drag
-        //    the noise floor down, poison `blk_hist`, or trip tonal/peak BUSY on squelched codec
-        //    hum (#140). Real weak carriers on a live quiet receiver (e.g. -70 to -85 dBFS floor)
-        //    keep `sub5_db > -110 dBFS` and still trip BUSY normally.
+        // 1. Digital silence, post-TX codec mute, or squelched RX audio after an established RF
+        //    noise floor (`raw_total_db < -58 dBFS`, `>= 24 dB` below `noise_floor_db`, and fewer
+        //    than 5 subbands above `-110 dBFS` — i.e., passband noise has collapsed to 16-bit
+        //    digital silence despite a tiny codec/USB hum spur): never drag the noise floor down,
+        //    poison `blk_hist`, or trip tonal/peak BUSY on squelched codec hum (#140). Requiring
+        //    an established floor (`>= 24 dB` drop) keeps uninitialized ultra-quiet receivers
+        //    able to detect narrow carriers, while `sub5_db < -110` keeps real weak carriers on
+        //    live `-70..-85 dBFS` receiver noise unmuted even after a loud floor.
         let mut sorted_sub_db: Vec<f64> = sub_pwr
             .iter()
             .map(|&p| 10.0 * (p + 1e-18).log10())
             .collect();
         sorted_sub_db.sort_by(|a, b| a.total_cmp(b));
         let sub5_db = sorted_sub_db[sorted_sub_db.len().saturating_sub(5)];
-        let squelched_codec_hum = raw_total_db < -58.0 && sub5_db < -110.0;
+        let squelched_codec_hum = raw_total_db < -58.0
+            && sub5_db < -110.0
+            && self
+                .noise_floor_db
+                .is_some_and(|flr| raw_total_db < flr - 24.0);
         if raw_total_db < self.min_signal_db || squelched_codec_hum {
             let was_busy = self.busy;
             self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
