@@ -1099,6 +1099,10 @@ Two commits, 23 files, +3734/−642. Wave A (`ohf-phy`, `sim/`, `bench/`), Wave 
    - `native/crates/ohf-bench/tests/capacity_math_tests.rs` **37–58** asserts only wide AWGN `genie_l2 ≤ genie_phy ≤ shannon` at `{0,6,12,18,24}` dB. It does **not** assert `ppv ≥ genie_phy`, and it does **not** sweep narrow.
    - Independent sweep on this head (`SNR −18..+35`, wide and narrow, AWGN and fading) found `l2 ≤ phy ≤ ppv` on that grid, so the inequality is not currently inverted in `evaluate_genie_ceilings`. The Must-Fix is the false “strictly tightening / verified” claim plus remaining `η_G-L2 > 100%` with no regression guard on those two scenarios (`qso_efficiency_tests.rs` **233–237** / **263–267** cap only QSB/NVIS at `1.02`).
 
+2. **On-air scorecard Genie inputs diverged from the sim harness.** Upcoming IC-7300 ↔ IC-705 grading uses the on-air path.
+   - `native/crates/ohf-bench/src/harness/runner.rs` **401–410**, **446–449**: narrow reverse gear `G0` if `mean_rev_snr+7.8 < 6.5`; genie SNR `+7.8`.
+   - `native/crates/ohf-bench/src/scorecard/bundle.rs` **1774–1775**, **1805–1806**: narrow reverse always `N1`; genie SNR is raw `r.snr_db` (no `+7.8`). `bundle.rs` is the on-air QSO grader (`grade_on_air_sessions`). A 7.8 dB narrow SNR miss understates Genie-L2 and inflates η. `bundle.rs` is unchanged on this PR; `runner.rs` moved.
+
 ### Should-Fix
 
 1. **DATA / DATA_BURST bits 5..6 are overloaded without a spec update, and `v0.6.2-beta.1` already advertises `FLAG_FAST_TURN`.**
@@ -1113,35 +1117,33 @@ Two commits, 23 files, +3734/−642. Wave A (`ohf-phy`, `sim/`, `bench/`), Wave 
    - HARQ RV retries reuse frozen `inf.wire_bytes` while PHY `inf.rv` advances (`engine.rs` **9059–9063**, **9115–9118**; `link_engine.py` **4316–4318**). A pre-fade hint `2/3` stays on the wire through RV1–RV3.
    - Receiver stores `peer_sack_hint = frame.rv()` (`engine.rs` **13113**, **13270**; `link_engine.py` **6483**, **6612**) and never clears it on timeout. The next SACK can still follow a stale hint.
 
-3. **On-air scorecard Genie inputs diverged from the sim harness.**
-   - `native/crates/ohf-bench/src/harness/runner.rs` **401–410**, **446–449**: narrow reverse gear `G0` if `mean_rev_snr+7.8 < 6.5`; genie SNR `+7.8`.
-   - `native/crates/ohf-bench/src/scorecard/bundle.rs` **1774–1775**, **1805–1806**: narrow reverse always `N1`; genie SNR is raw `r.snr_db` (no `+7.8`). On-air narrow Genie-L2 / η can disagree with the 27-scenario harness. `bundle.rs` is unchanged on this PR; `runner.rs` moved.
-
-4. **`BenchModem.decode_baseband` is not at parity with Rust / `phy_bridge` (Wave C2 gap).** L2 uses `phy_bridge.py`, which matches Rust more closely. Bench CLI / WAV decode still diverges:
+3. **`BenchModem.decode_baseband` is not at parity with Rust / `phy_bridge` (Wave C2 gap).** L2 uses `phy_bridge.py`, which matches Rust more closely. Bench CLI / IQ decode still diverges (`bench/ohf_bench.py` **80** calls `decode_baseband` for `--iq`):
    - Pre-acq QRN retry missing: `bench/open_hf_bench/modem.py` **16** imports `apply_pre_acq_qrn_blanker` but **1715–1733** returns on `not sync.detected`. Rust `modem.rs` **712–720**; `phy_bridge.py` **491–496**.
    - Split-geometry N0/N1H/N2H/N4/N5: bench **1874–1885** sets `pay_origin = hdr_start_bb` and skips payload `refine_earliest_path_from_uws`. Rust `modem.rs` **1057–1093**; `phy_bridge.py` **655–678**. Clean 22 dB N4 still decoded in a probe; the timing path is still different.
    - SRO gate: bench **1908** uses `> 5.0` ppm; Rust `modem.rs` **1116** and `phy_bridge.py` **691** use `> 2.0`.
    - CW-notcher fallback missing on `decode_baseband` **1948–1986**. Rust **1149–1187** and `phy_bridge.py` **719–741** retry the un-notched stream. Low-entropy G3/G4/N4 payloads decoded on the HARQ path in probes.
 
-5. **Gate 3 steady-passband check tightened; real IC-7300 ↔ IC-705 IF risk.**
+4. **Gate 3 steady-passband check tightened; real IC-7300 ↔ IC-705 IF risk.**
    - `engine.rs` **2805–2813** and `link_engine.py` **4462–4466**: profile length `≥ 14`, bins `[2..14]`, span `> 3.0` dB, `delay_spread ≥ 0.30` ms.
    - `main` used length `≥ 12`, bins `[4..12]`, span `> 3.5` dB, tau `≥ 0.55` ms. A 2.4 kHz SSB roofing filter that previously counted as “steady” may now be denied long bursts. Not measured on hardware here.
 
-6. **ACM is more aggressive than `main` (real-rig climb risk).**
+5. **ACM is more aggressive than `main` (real-rig climb risk).**
    - Wide `N1` `96×1` → `128×2`: `acm.rs` **26**; `acm.py` **74**. Comment at `acm.rs` **24** still says `96 B N1`.
    - `G4` min/upshift `14.5/16.5` → `13.2/14.6`; `G5` `18.5/20.5` → `17.2/18.8` (`acm.rs` **30–31**).
    - Narrow `N1H` `6.8/7.6` dB (`acm.rs` **55**). `G0 → G1` skip-N1 (`acm.rs` **934–988**).
 
-7. **Part 97 § 97.119 periodic / EOT CW ID deferral can drop or cut into a live burst.**
+6. **Part 97 § 97.119 periodic / EOT CW ID deferral can drop or cut into a live burst.**
    - Queue TTL 30 s: `engine.rs` **8053**, **1654–1673**.
    - Drain: `engine.rs` **8262–8276**; `link_engine.py` **3842–3851**. Periodic ID waits while `session_burst_active()`, then may TX in the last 2 s of the TTL (can overlap an incoming burst). If still active at expiry, pending ID is dropped (`**8263–8270**`). `id_due_periodic` stays true, so it re-queues, but the 10-minute ID can slip by a burst plus retry. EOT `peer_disconnect` also waits on `burst_cw` with no 2 s escape.
 
-8. **`modem/tests/test_v062_efficiency_parity.py` is not in CI** (`.github/workflows/ci.yml` Python job lists `test_skywave_acm_fixes.py` at **116**, not the new parity file). Hint stamp/apply coverage can rot.
+7. **`modem/tests/test_v062_efficiency_parity.py` is not in CI** (`.github/workflows/ci.yml` Python job lists `test_skywave_acm_fixes.py` at **116**, not the new parity file). Hint stamp/apply coverage can rot.
 
-9. **NaN / empty numeric edges (no panic in probes; silent non-finite outputs).**
+8. **NaN / empty numeric edges (no panic in probes; silent non-finite outputs).**
    - InterpBlank of an all-NaN buffer returns NaN samples (`blanker.rs` has no `is_finite` guard; Python `blanker.py` same).
    - `demap_llr_max_log_apriori` on a NaN 16-APSK symbol produced NaN LLRs (`constellations.py` probe).
    - Python `robust_rms_estimate([])` → NaN (`blanker.py` **16–18**); Rust returns `1e-12` (`blanker.rs` **41–43**).
+
+9. **PR scorecard table shows goodput regressions under an “efficiency overhaul”.** From the PR body (27-scenario re-run not independently repeated here): `awgn_high_28db` **6937 → 6690** bps; `puresignal_dpd_24db` **2980 → 2436** bps; `periodic_qsb_20s` **1069 → 1032** bps. `awgn_high` calibrated η improved **105.0% → 91.3%** while actual goodput fell.
 
 ### Nits
 
@@ -1150,8 +1152,11 @@ Two commits, 23 files, +3734/−642. Wave A (`ohf-phy`, `sim/`, `bench/`), Wave 
 - `demap_llr_max_log_apriori` ignores `start_index` for `m ≥ 3` (`constellations.rs` **374–442**; Python falls back for `m ≤ 2`). Turbo currently calls it with `start_index = 0` (`equalizer.rs` **1490**, **1570**).
 - Wiener Cholesky uses `s.max(1e-12).sqrt()` with no PD check (`equalizer.rs` **121–122**).
 - `estimate_uw_cirs` still indexes `rx_syms[off..off+n_obs]` with no length guard (`equalizer.rs` **541–569**). Beacon caller is `modem.rs` **986**. Pre-existing shape; still a panic footgun on a short header slice.
+- New `sparse_uw_toeplitz` indexes `uw[(row_sym - lag) as usize]` with no bounds check (`equalizer.rs` **196–199**). Current callers keep lags in `{-2..3} ∪ {12..16}` with `n_uw = 32`.
+- `InterpBlank` hits `unreachable!()` on the non-interp blanker arm (`blanker.rs` **182**). Safe if InterpBlank always returns earlier (**168**); still a release panic if that split regresses.
 - Version not bumped: `native/Cargo.toml` **19** and `modem/open_hf_l2/version.py` **8** still `0.6.2-beta.1`; `pyproject.toml` **7** still `0.6.2b1`.
 - `docs/07-roadmap.md` post-v0.6.2 checklist is fine; it does not repair the Wave C1 claim.
+- Declined sibling claims: hint `3` apply without local `delay_spread_ms` (`engine.rs` **7697–7698**) is intentional — the hint encodes the sender’s reverse-path measurement, and local tau is the forward path. Python ACM has no `AcmMode::Ml` branch; that is a documented native-only difference on `main`, not a PR #145 regression. `map_bits` `assert_eq!` (`constellations.rs` **283–284**) is pre-existing on `main`.
 
 ### What was verified
 
