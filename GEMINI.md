@@ -1178,3 +1178,88 @@ Two commits, 23 files, +3734/−642. Wave A (`ohf-phy`, `sim/`, `bench/`), Wave 
 - `test_wave4_l2_v2.py` Issue #11 deep-fade burst split **failed on this VM for both `main` and the PR head** (`state=IDLE`, partial RX) even with numpy 2.5.5. GitHub Python CI on the PR head passed. Treated as an environment/timing flake here, not a PR-only regression.
 - First-pass `test_wave1` turnaround `0.370 s` failed under compile load and passed on isolated rerun (`0.240 s`).
 
+## PR #145 recheck (`feat/v0.6.2-all-modes-efficiency` @ `6bbc14d`)
+
+Rechecked 2026-12-25. Live head `6bbc14d28acf000e1ce81d93b5737545ed29f6c6` (follow-up `ecf539d..6bbc14d`, commit “Address Grok PR #145 review findings across scorecard, L2, PHY, and CI”). Base `main` still `d7ea141`. Review only: the feature branch and `main` were not edited. This is not approval to merge.
+
+Follow-up diff: 19 files, +682/−121. `native/crates/ohf-bench/src/capacity/genie.rs` and `native/crates/ohf-bench/src/harness/runner.rs` are unchanged from `ecf539d`.
+
+Independent scorecard on a rebuilt `ohf-scorecard` (binary mtime 2026-12-25 22:46 UTC, head `6bbc14d`):
+
+| Scenario | Actual bps | Genie-L2 bps | η_G-L2 |
+|---|---:|---:|---:|
+| `overdriven_alc_pa_28db` | 6751.1 | 7311.7 | **92.3%** |
+| `severe_storm_80m_qrn` | 4486.0 | 6668.5 | **67.3%** |
+| `awgn_high_28db` | 6689.9 | — | 91.2% |
+| `puresignal_dpd_24db` | 2435.5 | — | 50.4% |
+| `periodic_qsb_20s` | 1025.5 | — | 54.3% |
+| `narrow_if_filter_2200hz` | 3042.3 | — | 88.2% |
+
+Jason’s claimed 92.3% and 67.3% match these two runs (`completed` and `sha256_ok`). The author’s “27/27 ≤ 100%, max 95.3%” was not re-run in full.
+
+### Must-Fix
+
+1. **Partial.** The two `η_G-L2 > 100%` scorecard failures are gone, and the new guards match the follow-up claim. The Wave C1 honesty claim is still false.
+   - **Fixed:** `native/crates/ohf-bench/src/channel/duplex.rs` **246–263** calls `ohf_phy::blanker::apply_qrn_blanker` and sets gain from `raw_noise_var / MSE(cleaned, impaired)`, clamped `0..15` dB. Used at **497–506** when QRN or an empirical trace is present.
+   - **Fixed:** `native/crates/ohf-bench/src/channel/pa.rs` **227–283** masks `|f| <= occ_bw/2`. `duplex.rs` **515–529** stores that as `BurstChannelTruth.pa_evm_db`.
+   - **Fixed:** `native/crates/ohf-bench/tests/capacity_math_tests.rs` **67–111** sweeps wide and narrow, AWGN and fading `(tau, doppler)` pairs, SNR `−18..+35` step 2, asserting `genie_l2 ≤ genie_phy ≤ ppv ≤ shannon`. Local `cargo test -p ohf-bench --release --locked --test capacity_math_tests`: **4 passed**.
+   - **Fixed:** `native/crates/ohf-bench/tests/qso_efficiency_tests.rs` **224–239** asserts `eta_genie_l2 <= 1.02` on `overdriven_alc_pa_28db` and `severe_storm_80m_qrn`. Local `qso_efficiency_tests`: **21 passed**.
+   - **Still present:** `genie.rs` **106–114** fade penalties remain `1.2/1.1/0.7` (main `2.0/1.8/1.0`). Cliffs at **123–141** remain loosened vs main (`N1` wide `−5.6`, `G4` `12.0`, `G5` `15.0`, `G6` `17.8`, `G7` `21.2`). Fading burst extras at **248–258** are unchanged. The PR body still says Wave C1 is “strictly tightening” and still publishes `112.7%` / `108.8%`. The follow-up comment admits the ceiling was raised. Raising Genie inputs until η falls under 100% is a different fix from tightening `genie.rs`.
+   - Residual on the new blanker gain: MSE is blanked RX versus pre-noise `impaired` (`duplex.rs` **448–457**, **499–501**), so leftover thermal noise sits in the error term. Not independently shown to match decoder post-blanker SNR.
+
+2. **Fixed.** On-air narrow grading now matches the live Short-SACK rule and does not double-apply `+7.8` dB.
+   - `bundle.rs` **1773–1786**: narrow-only `rev_ctrl` is `G0` when `mean_eval_snr < 6.5`, else `N1`.
+   - `bundle.rs` **1811–1815**: genie SNR is raw `r.snr_db`. On-air `rx` logs store `rx.est_snr_db` (`engine.rs` **7978**, **9520**). Narrow Short-SACK uses `est_snr_db < 6.5` on that scale (`engine.rs` **7749**). `runner.rs` **401–410** / **446–449** still adds `+7.8` because sim `post_blanker_snr_db` is 2500 Hz referenced. That split is correct.
+   - `qso_efficiency_tests.rs` **934–972** `on_air_weak_narrow_uses_robust_bpsk_short_sack_without_double_bw_shift`: **ok**.
+
+No remaining Must-Fix on the two named scorecard inversions or the on-air narrow scale. A Must-Fix honesty blocker remains: `genie.rs` is still looser than `main`, and the PR body still claims strict tightening and the old `> 100%` table.
+
+### Should-Fix
+
+1. **Fixed (docs).** `spec/OHF-003-l2-link-protocol.md` **74–82**, `frames.rs` **27–37**, `frames.py` **117–120** now document `FLAG_FAST_TURN` and the DATA/DATA_BURST bits 5..6 hint. Mixed `v0.6.2-beta.1` sessions were not re-run on air. Beta.1 still ignores the hint; this PR may still stamp `1/2/3` toward it.
+
+2. **Partial.** Receiver clears `peer_sack_hint` on `rx.rv > 0` (`engine.rs` **13120–13122**, **13281**; `link_engine.py` **6489–6491**, **6622**) and on link timeout (`engine.rs` **8970**; `link_engine.py` **4206**). HARQ retries still retransmit frozen `wire_bytes` (`engine.rs` **9122**; `link_engine.py` **4322**), so stale hint bits can remain on the air. Receivers now ignore them. Regression tests exist in `engine.rs` **20168–20189** and `test_v062_efficiency_parity.py` **259–295**.
+
+3. **Fixed (code + local parity tests).** `bench/open_hf_bench/modem.py`: pre-acq retry **1713–1719**; split-geometry refine **1881–1886**; SRO gate `> 2.0` **1918**; un-notched fallback **2001–2047**. `test_v062_efficiency_parity.py` including `test_nan_guards_and_bench_decode_baseband_parity`: **pass**. Full gear matrix was not re-probed on this head. An earlier N4 probe reported SRO about `−36.6` ppm with `payload_ok` true; that estimate was not re-checked.
+
+4. **Partial.** Gate 3 is now length `≥ 13`, bins `[3..13]`, span `> 3.2` dB, tau `≥ 0.45` ms (`engine.rs` **2803–2814**; `link_engine.py` **4467–4472**). `narrow_if_filter_2200hz` measured **3042.3 bps / 88.2%**. Real 2.4 kHz SSB on IC-7300 ↔ IC-705 was not measured. This is looser than the `ecf539d` Gate 3 and still different from `main` (`[4..12]`, `3.5` dB, `0.55` ms).
+
+5. **Still present.** ACM thresholds unchanged: `G4` `13.2/14.6`, `G5` `17.2/18.8`, wide `N1` `128×2`, `N1H` `6.8/7.6` (`acm.rs` **26**, **30–31**, **55**). The `acm.rs` **24** comment now says `128x2`. Real-rig climb risk was not re-measured.
+
+6. **Partial, with a new overlap risk.** `peer_disconnect` now has a 2 s escape (`engine.rs` **8276–8278**; `link_engine.py` **3853**). A due periodic ID is no longer dropped at TTL expiry (`engine.rs` **8267–8269**; `link_engine.py` **3844–3846**). That path transmits even if `burst_cw` is still true, so the ID can key into a live burst. The last-2 s overlap window remains (**8279–8281**).
+
+7. **Fixed.** `.github/workflows/ci.yml` **117** runs `modem/tests/test_v062_efficiency_parity.py`. Local run of that file: **pass**. GitHub Python L2 job on `6bbc14d`: **success**.
+
+8. **Fixed (guards).** `blanker.rs` **41–50**, **147–148**, **202–204**; `unreachable!()` removed. `blanker.py` **16–24** empty/non-finite → `1e-12`. `constellations.rs` **401–409** honors `pi2` `start_index` and skips non-finite symbols. `constellations.py` **364–373**, **389–391** writes `0.0` LLRs for bad symbols. Wiener PD fallback `equalizer.rs` **115–138**. `sparse_uw_toeplitz` bounds **209–211**. `measure_uw_channel_metrics` length guard **373–374**. `estimate_uw_cirs` short-slice guard **593–602**. `test_v062` NaN cases passed. Exhaustive NaN probes were not repeated beyond that suite.
+
+9. **Still present.** Independent goodput on this head is unchanged from the `ecf539d` review: `awgn_high_28db` **6689.9** (PR main column 6937), `puresignal_dpd_24db` **2435.5** (2980), `periodic_qsb_20s` **1025.5** (1069). `awgn_high` η is **91.2%** while actual goodput is still below the PR’s main column.
+
+### Nits
+
+- Narrow-bridge comments: **fixed** (`engine.rs` **2730–2734**; `link_engine.py` **4509–4513** now say `7.8` dB / `3.25` ms).
+- Short-SACK duration comments: **partial**. Send path updated to `1.54/1.94` (`engine.rs` **7733**; `link_engine.py` **4709**). Still `1.48/1.88` at `engine.rs` **606**, **637**, **868–869**, **9394**, **17402–17405** and `link_engine.py` **268**. OHF-001 uses `1.48/1.88` for symbol air time and `1.54/1.94` with RRC tails, so some of those comments may be intentional; the engine comments that previously meant on-air duration were the finding.
+- `start_index` for `m ≥ 3`: **fixed** (`constellations.rs` **405–409**; `constellations.py` **364–366**).
+- Wiener PD: **fixed** (`equalizer.rs` **115–138**).
+- `estimate_uw_cirs` length guard: **fixed** (`equalizer.rs` **593–602**).
+- `sparse_uw_toeplitz` bounds: **fixed** (`equalizer.rs` **209–211**).
+- `InterpBlank` `unreachable!()`: **fixed** (no remaining `unreachable!()` in `blanker.rs`).
+- Version not bumped: **still present** (`native/Cargo.toml` **19**, `modem/open_hf_l2/version.py` **8** `0.6.2-beta.1`; `pyproject.toml` **7** `0.6.2b1`).
+- Declined sibling claims remain declined.
+
+### New notes
+
+- Periodic CW ID at TTL expiry can now transmit during an active burst (`engine.rs` **8267–8269**).
+- PR body scorecard and “strictly tightening” sentence were not updated after `6bbc14d`. Follow-up comment reports digital twin **4229 bps / 92.6%**; PR body still says **4289 / 94.3%**. Twin was not re-run here.
+- At recheck time GitHub CI on `6bbc14d` was incomplete: Python, ARM NEON, and the Linux/ARM/macOS/Arch smoke jobs had succeeded; Windows smoke and Linux native tests/clippy/interop were still `in_progress`.
+
+### What was not verified
+
+- Full 27-scenario suite and the claimed max η `95.3%`.
+- HB9AUR ↔ HB9AK-1 digital twin.
+- Live mixed-version on-air sessions.
+- Real IC-7300 ↔ IC-705 hardware.
+- Local full `cargo test --workspace`, clippy, and `test_rust_python_interop.py` on this head.
+- Whether blanker-MSE Genie SNR matches the live decoder’s post-blanker SNR.
+- On-air capture of stale hint bits on a HARQ retry.
+- CW ID overlap on a real burst.
+
