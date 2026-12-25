@@ -848,6 +848,7 @@ class ChannelBusyDetector:
         self._last_busy_sec: float = -1e9
         self._busy: bool = False
         self.last_total_db: float = -120.0
+        self._muted_flat_hops: int = 0
         self.last_branch: str = ""
         self.last_branch_margins: dict[str, float] = {}
         self.last_tonal_db: float = 0.0
@@ -899,6 +900,7 @@ class ChannelBusyDetector:
         self._last_busy_sec = -1e9
         self._hot_run = 0
         self._prev_raw_total_db = None
+        self._muted_flat_hops = 0
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
     def reset(self) -> None:
@@ -1050,6 +1052,7 @@ class ChannelBusyDetector:
         self._noise_floor_db = None
         self._active_mask = np.ones(self._n_subbands, dtype=bool)
         self._recent_pwr.clear()
+        self._muted_flat_hops = 0
 
     def _restore_band(self, key: str | None) -> bool:
         mem = self._band_memory.get(key) if key is not None else None
@@ -1414,10 +1417,69 @@ class ChannelBusyDetector:
             self._reset_adaptive_now()
         if self._pending_sensitivity is not None:
             self._apply_sensitivity_now()
+        spec = np.fft.rfft(frame * self._window)
+        pwr = (spec.real ** 2 + spec.imag ** 2) / max(self._win_norm, 1e-18)
+        band_pwr = pwr[self._band_idxs]
+        raw_total_pwr = float(np.sum(band_pwr))
+        raw_total_db = 10.0 * math.log10(raw_total_pwr + 1e-18)
+        self.last_total_db = raw_total_db
+        sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
+
+        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio far below an
+        #    established RF noise floor (<-58 dBFS, >=24 dB below floor, and >=96 floor hops /
+        #    ~2 s learned): NEVER drag the noise floor down, poison `_blk_hist`, or trip
+        #    tonal/peak BUSY on tiny codec/USB hum spurs (#140). If broadband flat noise persists
+        #    above `min_signal_db` for >=4 s (real attenuator/RF-gain/manual band drop), re-seed
+        #    the floor so BUSY cannot lock out permanently.
+        muted_below_floor = (
+            raw_total_db < -58.0
+            and self._hist_len >= 96
+            and self.noise_floor_db is not None
+            and raw_total_db < self.noise_floor_db - 24.0
+        )
+        if muted_below_floor and raw_total_db >= self.min_signal_db:
+            sorted_sub = np.sort(10.0 * np.log10(sub_pwr + 1e-18))
+            ref_i = max(0, len(sorted_sub) - 5)
+            span_db = float(sorted_sub[-1] - sorted_sub[ref_i])
+            if span_db < self.tonal_base_db:
+                self._muted_flat_hops += 1
+                recover_hops = max(1, int(round(4.0 / self.hop_sec)))
+                if self._muted_flat_hops >= recover_hops:
+                    self._restart_floor()
+                    muted_below_floor = False
+            else:
+                self._muted_flat_hops = 0
+        else:
+            self._muted_flat_hops = 0
+        if raw_total_db < self.min_signal_db or muted_below_floor:
+            was_busy = self._busy
+            self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
+            self._prev_raw_total_db = None
+            self._slow_prev_frame = None
+            self.slow_contrast_db = 0.0
+            self.slow_confirm_contrast_db = 0.0
+            self._slow_run = max(0.0, self._slow_run - self.hop_sec)
+            self.last_slow_busy = False
+            self._last_wide_busy = False
+            self._last_tonal_busy = False
+            self.last_branch = ""
+            self.last_branch_margins = {}
+            self.last_inputs = {}
+            self._votes.append(False)
+            if len(self._votes) > self.votes_window:
+                self._votes.pop(0)
+            self._hot_run = max(0, self._hot_run - 1)
+            self._frame_strong = False
+            if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
+                self._busy = False
+            if was_busy and not self._busy:
+                self._note_decision(was_busy, False, now_s)
+            return
+
         if self.static_crest_db > 0.0:
-            # fix11 (80 m static): 5 ms block energies of the newest hop, kept for ~0.5 s. Their spread
-            # (95th minus 20th percentile, dB) is the crest: ~4-5 dB for receiver noise, FT8, OFDM or a steady
-            # carrier; 10-14 dB for impulsive static (fast-attack crashes on 80 m at night).
+            # fix11 (80 m static): 5 ms block energies of the newest hop, kept for ~0.5 s. Runs
+            # after the silence/squelch gate so muted non-zero codec leakage (e.g. -75 dBFS) never
+            # pins p20 and spikes `last_crest_db` when live audio resumes (#140).
             new = np.nan_to_num(np.asarray(frame[-self.hop :], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
             blk = max(16, int(round(0.005 * self.fs_audio)))
             nb = len(new) // blk
@@ -1432,51 +1494,13 @@ class ChannelBusyDetector:
                 if len(self._blk_hist) >= keep // 2:
                     hi_e, lo_e = np.percentile(self._blk_hist, [95.0, 20.0])
                     long_crest = float(10.0 * math.log10((hi_e + 1e-20) / (lo_e + 1e-20)))
-                    # A signal that just switched on also shows a big crest until it fills ~80% of the 0.5 s
-                    # window, so a wideband-only onset is gated for up to ~0.4 s (tonal signals are not gated).
                     self.last_crest_db = long_crest
-                    # A sustained signal (an SSB syllable, a data burst, the first 0.4 s of any signal) holds
-                    # every 5 ms block of the last `static_sustain_sec` >= 6 dB over the window's 20th
-                    # percentile; a crash spikes and decays. Such a hop is never treated as impulsive static.
                     ns = max(2, int(round(self.static_sustain_sec / 0.005)))
                     tail = self._blk_hist[-ns:]
                     self.last_sustained = len(tail) >= ns and (
                         float(np.mean(np.asarray(tail) >= lo_e * 10.0 ** (self.static_sustain_db / 10.0)))
                         >= self.static_sustain_frac
                     )
-        spec = np.fft.rfft(frame * self._window)
-        pwr = (spec.real ** 2 + spec.imag ** 2) / max(self._win_norm, 1e-18)
-        band_pwr = pwr[self._band_idxs]
-        raw_total_pwr = float(np.sum(band_pwr))
-        raw_total_db = 10.0 * math.log10(raw_total_pwr + 1e-18)
-        self.last_total_db = raw_total_db
-
-        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio far below the
-        #    established RF noise floor (<-58 dBFS and >=24 dB below floor): NEVER drag the
-        #    noise floor down or trip tonal/peak BUSY on tiny codec/USB hum spurs (#140)!
-        muted_below_floor = (
-            raw_total_db < -58.0
-            and self.noise_floor_db is not None
-            and raw_total_db < self.noise_floor_db - 24.0
-        )
-        if raw_total_db < self.min_signal_db or muted_below_floor:
-            self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
-            self._prev_raw_total_db = None
-            self._slow_prev_frame = None
-            self._slow_run = max(0.0, self._slow_run - self.hop_sec)
-            self.last_slow_busy = False
-            self._last_wide_busy = False
-            self._last_tonal_busy = False
-            self.last_branch = ""
-            self.last_branch_margins = {}
-            self._votes.append(False)
-            if len(self._votes) > self.votes_window:
-                self._votes.pop(0)
-            self._hot_run = max(0, self._hot_run - 1)
-            self._frame_strong = False
-            if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
-                self._busy = False
-            return
 
         # Falling-edge burst detector: a sudden >6 dB drop signals the end of a strong signal
         # whose slow AGC (1–2 s release) will temporarily duck band noise — freeze floor updates!
@@ -1485,7 +1509,6 @@ class ChannelBusyDetector:
         self._prev_raw_total_db = raw_total_db
 
         # 2. Sub-band spectrum (~70 Hz resolution) & stationary narrow-spur (birdie) tracking
-        sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
         sub_db = 10.0 * np.log10(sub_pwr + 1e-18)
         if self.slow_contrast:
             # Frames overlap by n_fft - hop. The previous frame's first hop plus this frame is a contiguous

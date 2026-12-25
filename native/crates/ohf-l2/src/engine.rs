@@ -8184,8 +8184,9 @@ impl EngineCore {
         }
 
         // Listen-Before-Talk (LBT) + CSMA/CA deferral tracking for connectionless traffic (auto-relays,
-        // datagrams, beacons) and outbound CONNECT setup. Connected narrow-session DATA below bypasses passive
-        // passband BUSY (VARA HF / PACTOR semantics) and defers only to a burst on its own slot (#62).
+        // datagrams, beacons) and outbound CONNECT setup. Connected ARQ session DATA (Wide or Narrow)
+        // below bypasses passive passband BUSY (VARA HF / PACTOR semantics) and defers only to an
+        // incoming Open-HF burst overlapping its session band (#62, #140).
         let lbt_held = self.is_tx_held();
         if lbt_held {
             let mut st = self.state.lock().unwrap();
@@ -15880,6 +15881,14 @@ mod tests {
         assert!(
             eng.core.state.lock().unwrap().busy_tx_wait_since.is_none(),
             "passive passband BUSY must not arm dead_peer_busy_timeout on a Wide Connected link"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().queued_tx_items_locked().is_empty(),
+            "Wide Connected DATA must not report as held by passive BUSY"
+        );
+        assert!(
+            !eng.get_status().tx_waiting_busy,
+            "tx_waiting_busy must stay false for Wide Connected DATA under passive BUSY"
         );
         // Any narrow burst inside the Wide session's 2.8 kHz passband still holds DATA.
         {

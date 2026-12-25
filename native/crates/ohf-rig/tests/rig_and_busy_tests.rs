@@ -419,17 +419,67 @@ fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
         det.noise_floor_db().unwrap()
     );
 
-    // 3. Once squelch reopens to live audio, a real carrier still trips BUSY immediately.
-    let live_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -28.0)
+    // 3. Squelch reopen: `blk_hist` must NOT be poisoned by -75 dBFS squelch (no +50 dB crest
+    //    spike!), and a short 0.35 s wideband burst right after reopen must still trip BUSY.
+    let brief_live = synth_floor(&mut rng, 0.10, -28.0);
+    feed_detector(&mut det, &brief_live);
+    assert!(
+        det.last_crest_db < 20.0,
+        "squelched RX poisoned blk_hist crest_db on reopen: {:.1} dB",
+        det.last_crest_db
+    );
+    let short_wb = synth_floor(&mut rng, 0.35, -16.0);
+    feed_detector(&mut det, &short_wb);
+    assert!(
+        det.is_busy(),
+        "short wideband burst right after squelch reopen must still trip BUSY"
+    );
+
+    // 4. Active BUSY -> squelch closes for > hang_sec (2 s): BUSY must release cleanly, clear
+    //    stale branch/inputs, and record the release flip in period stats.
+    let _ = det.take_period_stats();
+    let live_cw: Vec<f64> = synth_floor(&mut rng, 1.0, -28.0)
         .into_iter()
         .enumerate()
         .map(|(i, s)| s + 0.08 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
         .collect();
     feed_detector(&mut det, &live_cw);
-    assert!(det.is_busy(), "real carrier after squelch reopens must still trip BUSY");
+    assert!(det.is_busy(), "real carrier must trip BUSY");
+    let squelch_2s: Vec<f64> = (0..(2 * FS))
+        .map(|i| {
+            1e-6 * rng.normal()
+                + 2e-4 * (std::f64::consts::TAU * 1000.0 * (i as f64) / (FS as f64)).sin()
+        })
+        .collect();
+    feed_detector(&mut det, &squelch_2s);
+    assert!(!det.is_busy(), "BUSY must clear cleanly after hang_sec under squelched RX");
+    assert!(det.last_branch.is_empty(), "stale last_branch after mute: {}", det.last_branch);
+    assert!(det.last_inputs.is_empty(), "stale last_inputs after mute: {:?}", det.last_inputs);
+    let stats = det.take_period_stats();
+    assert!(
+        stats["flips"].as_u64().unwrap_or(0) >= 1,
+        "BUSY release under mute must record flip in period stats: {stats}"
+    );
 
-    // 4. A genuinely quiet receiver whose steady floor is -70 dBFS still detects signals normally.
+    // 5. Real sustained RX gain/attenuator drop (-28 dBFS -> -68 dBFS flat broadband noise for 5 s)
+    //    must recover floor cleanly instead of locking out BUSY permanently.
+    let quiet_flat_5s = synth_floor(&mut rng, 5.0, -68.0);
+    feed_detector(&mut det, &quiet_flat_5s);
+    let quiet_drop_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -68.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 2.0e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut det, &quiet_drop_cw);
+    assert!(
+        det.is_busy(),
+        "sustained flat RX gain drop to -68 dBFS must recover floor and still detect signals"
+    );
+
+    // 6. Quiet -70 dBFS receiver with a brief 0.2 s -30 dBFS startup burst must NOT lock out!
     let mut quiet_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    let startup_burst = synth_floor(&mut rng, 0.20, -30.0);
+    feed_detector(&mut quiet_det, &startup_burst);
     let quiet_floor = synth_floor(&mut rng, 4.0, -70.0);
     feed_detector(&mut quiet_det, &quiet_floor);
     let quiet_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -70.0)
@@ -440,7 +490,7 @@ fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
     feed_detector(&mut quiet_det, &quiet_cw);
     assert!(
         quiet_det.is_busy(),
-        "steady quiet -70 dBFS receiver must still detect real narrowband carriers"
+        "steady quiet -70 dBFS receiver after brief startup burst must still detect real carriers"
     );
 }
 

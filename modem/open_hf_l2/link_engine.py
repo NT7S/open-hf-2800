@@ -3820,7 +3820,7 @@ class OpenHFLinkEngine:
 
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
             # starting ONLY when we actually have data waiting to transmit (never dropping healthy idle sessions!).
-            # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an already-CONNECTED
+            # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an
             # already-CONNECTED ARQ link (Wide or Narrow) defers only to an incoming burst
             # overlapping its session band (#62, #140).
             now = time.monotonic()
@@ -3866,7 +3866,7 @@ class OpenHFLinkEngine:
                     self._busy_tx_wait_since = 0.0
 
             # Listen-Before-Talk (LBT): hold off connectionless datagrams and beacons while channel is busy.
-            # Connected narrow-session DATA below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62).
+            # Connected ARQ session DATA (Wide or Narrow) below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62, #140).
             lbt_held = self.is_tx_held()
 
             # 4. Drain connectionless FEC-only datagrams (with LBT + optional contention backoff + Chase RV)

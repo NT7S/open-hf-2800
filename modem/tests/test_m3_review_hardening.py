@@ -1171,19 +1171,44 @@ def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() ->
     assert busy_hits == 0, f"squelched RX codec hum falsely tripped BUSY on {busy_hits} chunks"
     assert abs(det.noise_floor_db - base_floor) < 0.5, f"squelch dragged floor {base_floor:.2f} -> {det.noise_floor_db:.2f}"
 
-    # When squelch reopens, a real carrier still trips BUSY.
-    t2 = np.arange(2 * fs) / float(fs)
-    live_cw = rng.normal(0.0, sigma_live, size=2 * fs) + 0.08 * np.sin(2.0 * np.pi * 1200.0 * t2)
-    assert det.push(live_cw), "real carrier after squelch reopen must still trip BUSY"
+    # 3. Squelch reopen: `_blk_hist` must NOT be poisoned by -75 dBFS squelch (no +50 dB crest spike)
+    #    and a short 0.35 s wideband burst right after reopen must still trip BUSY.
+    det.push(rng.normal(0.0, sigma_live, size=int(0.10 * fs)))
+    assert det.last_crest_db < 20.0, f"squelched RX poisoned crest_db on reopen: {det.last_crest_db:.1f} dB"
+    sigma_wb = 10.0 ** (-16.0 / 20.0)
+    assert det.push(rng.normal(0.0, sigma_wb, size=int(0.35 * fs))), "short wideband burst after squelch reopen must trip BUSY"
 
-    # A genuinely quiet -70 dBFS receiver still detects real tones normally.
+    # 4. Active BUSY -> squelch closes for > hang_sec (2 s): BUSY clears cleanly, stale branch/inputs cleared, flip counted.
+    det.take_period_stats()
+    t1 = np.arange(fs) / float(fs)
+    live_cw = rng.normal(0.0, sigma_live, size=fs) + 0.08 * np.sin(2.0 * np.pi * 1200.0 * t1)
+    assert det.push(live_cw), "real carrier must trip BUSY"
+    t2s = np.arange(2 * fs) / float(fs)
+    squelch_2s = rng.normal(0.0, 1e-6, size=2 * fs) + 2e-4 * np.sin(2.0 * np.pi * 1000.0 * t2s)
+    for i in range(0, len(squelch_2s), 2048):
+        det.push(squelch_2s[i : i + 2048])
+    assert not det.is_busy, "BUSY must clear cleanly after hang_sec under squelched RX"
+    assert det.last_branch == "" and det.last_inputs == {}, f"stale mute state: {det.last_branch!r} {det.last_inputs!r}"
+    assert det.take_period_stats()["flips"] >= 1, "BUSY release under mute must record flip in period stats"
+
+    # 5. Sustained flat RX gain/attenuator drop (-28 dBFS -> -68 dBFS for 5 s) recovers floor cleanly.
+    sigma_68 = 10.0 ** (-68.0 / 20.0)
+    for _ in range(5):
+        det.push(rng.normal(0.0, sigma_68, size=fs))
+    t2 = np.arange(2 * fs) / float(fs)
+    assert det.push(rng.normal(0.0, sigma_68, size=2 * fs) + 2.0e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)), (
+        "sustained flat RX gain drop to -68 dBFS must recover floor and detect signals"
+    )
+
+    # 6. Quiet -70 dBFS receiver after brief 0.2 s -30 dBFS startup burst must NOT lock out.
     qdet = ChannelBusyDetector(fs_audio=fs)
+    qdet.push(rng.normal(0.0, 10.0 ** (-30.0 / 20.0), size=int(0.20 * fs)))
     sigma_quiet = 10.0 ** (-70.0 / 20.0)
     for _ in range(4):
         qdet.push(rng.normal(0.0, sigma_quiet, size=fs))
     quiet_cw = rng.normal(0.0, sigma_quiet, size=2 * fs) + 1.5e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)
-    assert qdet.push(quiet_cw), "steady -70 dBFS receiver must still detect real narrowband carriers"
-    print("[PASS] Issue #140: squelched RX below floor never trips BUSY; live and -70 dBFS quiet RX unaffected")
+    assert qdet.push(quiet_cw), "steady -70 dBFS receiver after brief startup burst must still detect carriers"
+    print("[PASS] Issue #140: squelched RX below floor never trips BUSY; crest, release, gain-drop & startup burst clean")
 
 
 if __name__ == "__main__":
