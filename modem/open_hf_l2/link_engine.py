@@ -228,8 +228,8 @@ class HeardStation:
 # A 500 Hz burst measures ~7.8 dB more SNR than a wide one at the same signal level (400 vs 2400 baud), so
 # narrow readings must not be compared with wide thresholds. Measured on the simulator's AWGN channel:
 NARROW_SNR_OFFSET_DB = 7.8
-NARROW_EST_SNR_FOR_G1_DB = 10.0  # below this reading on a narrow burst, the peer cannot reliably decode G1
-NARROW_EST_SNR_FOR_N1_DB = 6.0  # below this reading on a narrow burst, the peer cannot reliably decode N1
+NARROW_EST_SNR_FOR_G1_DB = 7.8  # below this reading on a narrow burst, the peer cannot reliably decode G1
+NARROW_EST_SNR_FOR_N1_DB = 5.0  # below this reading on a narrow burst, the peer cannot reliably decode N1
 # Our outbound-path SNR (peer reports on our bursts) is trusted for the asymmetric SACK gear upgrade only
 # if the latest report is at most this old (matches Rust SACK_UPGRADE_MAX_REPORT_AGE_SEC).
 SACK_UPGRADE_MAX_REPORT_AGE_SEC = 120.0
@@ -535,6 +535,10 @@ class OpenHFLinkEngine:
         # (no SACK upgrade until a newer outbound report arrives).
         self._outbound_report_mono: float | None = None
         self._sack_upgrade_blocked_mono: float | None = None
+        self._last_peer_rx_wide_snr_db: float | None = None
+        self._last_peer_rx_coh: float = 1.0
+        self._last_peer_rx_tau_ms: float = 0.0
+        self._peer_sack_hint: int = 0
         self._last_data_ack_seq: int | None = None
         # Rolling receiver-side channel observation window (last 6 wide bursts from active peer)
         # used by `_is_wide_channel_steady` (mirrors Rust `RxChannelTracker`).
@@ -789,6 +793,10 @@ class OpenHFLinkEngine:
         self._last_sent_sack = None
         self._outbound_report_mono = None
         self._sack_upgrade_blocked_mono = None
+        self._last_peer_rx_wide_snr_db = None
+        self._last_peer_rx_coh = 1.0
+        self._last_peer_rx_tau_ms = 0.0
+        self._peer_sack_hint = 0
         self._last_data_ack_seq = None
         self._rx_recent_snrs.clear()
         self._rx_recent_fails.clear()
@@ -3307,6 +3315,24 @@ class OpenHFLinkEngine:
         max_subs = max(1, min(MAX_BURST_SUBFRAMES, self.acm.effective_max_subframes(bool(self._retry_subframes))))
         if not peer_fast and not self.narrow_only:
             max_subs = min(max_subs, gear.max_subframes + 2)
+        # Zero-byte 2-bit reverse-SACK gear hint stamped into unused DATA/DATA_BURST `flags`
+        # bits 5..6 (`rv` field) for v0.6.2+ (`FLAG_FAST_TURN`) wide peers (matches Rust engine.rs).
+        # Never stamp a stale pre-fade hint while experiencing link timeouts.
+        if (
+            peer_fast
+            and not self.narrow_only
+            and self._consecutive_link_timeouts == 0
+            and self._last_peer_rx_wide_snr_db is not None
+        ):
+            w_snr = self._last_peer_rx_wide_snr_db
+            if self._last_peer_rx_tau_ms >= 3.25 or w_snr < 0.0:
+                reverse_sack_hint = 1
+            elif w_snr >= 8.5 and self._last_peer_rx_coh >= 0.50:
+                reverse_sack_hint = 3
+            else:
+                reverse_sack_hint = 2
+        else:
+            reverse_sack_hint = 0
 
         # 1. Strict preemption: URGENT selective-retry subframe first
         for idx, sf in enumerate(self._retry_subframes):
@@ -3339,7 +3365,7 @@ class OpenHFLinkEngine:
                     seq=self._alloc_seq(),
                     stream_id=sf.stream_id,
                     session_id=self.session_id,
-                    flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=True, tx_epoch=sf.epoch),
+                    flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=True, rv=reverse_sack_hint, tx_epoch=sf.epoch),
                     stream_offset=sf.stream_offset,
                     payload=comp_bytes,
                 )
@@ -3374,7 +3400,7 @@ class OpenHFLinkEngine:
                 seq=self._alloc_seq(),
                 stream_id=sf.stream_id,
                 session_id=self.session_id,
-                flags=make_flags(comp_alg=alg, fin=fin, urgent=True, tx_epoch=sf.epoch),
+                flags=make_flags(comp_alg=alg, fin=fin, urgent=True, rv=reverse_sack_hint, tx_epoch=sf.epoch),
                 stream_offset=offset,
                 payload=comp_bytes,
             )
@@ -3451,7 +3477,7 @@ class OpenHFLinkEngine:
                 seq=self._alloc_seq(),
                 stream_id=sf.stream_id,
                 session_id=self.session_id,
-                flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=sf.urgent, tx_epoch=sf.epoch),
+                flags=make_flags(comp_alg=alg, fin=sf.was_fin, urgent=sf.urgent, rv=reverse_sack_hint, tx_epoch=sf.epoch),
                 stream_offset=sf.stream_offset,
                 payload=comp_bytes,
             )
@@ -3477,7 +3503,7 @@ class OpenHFLinkEngine:
             session_id=self.session_id,
             # Top-level DATA_BURST flags do not carry tx_epoch (each SubFrame has its own), so
             # bit 0x80 safely advertises 500 Hz narrow mode for #110/#134 implicit promotion.
-            flags=make_flags(narrow=self.narrow_only),
+            flags=make_flags(rv=reverse_sack_hint, narrow=self.narrow_only),
             subframes=wire_subs,
         )
         return frame, gear.gear_id, chosen
@@ -3819,7 +3845,10 @@ class OpenHFLinkEngine:
                             self._finish_disconnect_to_idle_locked()
                             cw_expired_emit = True
                     elif now_cw >= cw_not_before:
-                        if cw_reason != "peer_disconnect" or not self._session_burst_active():
+                        burst_cw = self._session_burst_active()
+                        if (cw_reason != "peer_disconnect" or not burst_cw) and (
+                            cw_reason != "periodic" or not burst_cw or (cw_expires - now_cw) <= 2.0
+                        ):
                             cw_job = self._pending_cw_id
                             self._pending_cw_id = None
             if cw_expired_emit:
@@ -4146,12 +4175,15 @@ class OpenHFLinkEngine:
                         probe_limit = min(PEER_PROBE_ATTEMPTS, self.max_harq_attempts)
                         probe_failed = inf.is_probe and inf.attempts >= probe_limit
                         is_data_like = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
+                        g1_i = self.acm.index_map.get("G1")
+                        inf_i = self.acm.index_map.get(inf.gear_id)
+                        above_g1 = g1_i is not None and inf_i is not None and inf_i > g1_i
                         attempt_limit = (
                             min(self.max_harq_attempts, SILENT_CYCLE_HARQ_ATTEMPTS)
                             if (
                                 is_data_like
                                 and not inf.is_probe
-                                and self._consecutive_link_timeouts > 0
+                                and (self._consecutive_link_timeouts > 0 or above_g1)
                                 and not inf.had_harq_nack
                                 and not inf.peer_has_rv0
                             )
@@ -4205,6 +4237,8 @@ class OpenHFLinkEngine:
                                     inf.peer_has_rv0 = False
                                     inf.had_harq_nack = False
                                     inf.frame.seq = self._alloc_seq()
+                                    # Clear any stale pre-fade reverse-SACK hint bits (5..6) on fallback re-pack.
+                                    inf.frame.flags &= ~(0x03 << 5)
                                     inf.seq = inf.frame.seq
                                     inf.wire_bytes = pack_l2_frame(inf.frame)
                             else:
@@ -4425,11 +4459,11 @@ class OpenHFLinkEngine:
         if not math.isfinite(snr) or not math.isfinite(evm) or evm >= -1.0 or (snr + evm) > 2.2:
             return False
         prof = getattr(rx_res, "ch_h_profile_db", None)
-        if prof is None or len(prof) < 12:
+        if prof is None or len(prof) < 14:
             return False
-        mid = prof[4:12]
+        mid = prof[2:14]
         center_span_db = float(max(mid) - min(mid))
-        if center_span_db > 3.5 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.55:
+        if center_span_db > 3.0 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.30:
             return False
         if float(getattr(rx_res, "blanked_fraction", 0.0)) >= 0.005 or int(getattr(rx_res, "cw_notched_bins", 0)) > 0:
             return False
@@ -4471,14 +4505,14 @@ class OpenHFLinkEngine:
             #   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
             #   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
             # - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
-            if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 2.25:
+            if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 3.25:
                 n1_idx = self.acm.index_map.get("N1")
                 n1_allowed = n1_idx is not None and self.acm.min_idx <= n1_idx <= self.acm.max_idx
                 if n1_allowed:
                     heard_n1 = bool(rx_res.header is not None and rx_res.header.gear_id == "N1")
-                    n_rec = recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms)
-                    if (est >= NARROW_EST_SNR_FOR_N1_DB and n_rec != "G0") or (
-                        heard_n1 and bool(rx_res.payload_ok) and est >= 5.0
+                    n_rec = recommend_narrow_gear_for_snr(est, evm, delay_spread_ms=tau_ms, extended_narrow=True)
+                    if (est >= NARROW_EST_SNR_FOR_N1_DB and n_rec not in ("G0", "N0")) or (
+                        heard_n1 and bool(rx_res.payload_ok) and est >= 4.0
                     ):
                         return "N1", "N1"
                 return "G0", "G0"
@@ -4596,12 +4630,19 @@ class OpenHFLinkEngine:
                     and self.acm.current_idx >= n2_idx
                 ):
                     ack_gear = "N2"
-        elif sess_bound and ok and not force_robust and not use_narrow and fresh_outbound:
+        elif (
+            sess_bound
+            and ok
+            and not force_robust
+            and not use_narrow
+            and fresh_outbound
+            and not (CAP_FAST_TURN in self.peer_capabilities and self._peer_sack_hint == 1)
+        ):
             out_snr = self.acm.snr_ewma_db
             if out_snr is not None and ack_gear in ("G0", "N1"):
                 out_gear = self.acm.current_gear.gear_id
                 out_is_wide = not is_narrow_gear(out_gear)
-                if rx_res.delay_spread_ms < 2.25 and out_is_wide and out_snr >= 3.0:
+                if rx_res.delay_spread_ms < 3.25 and out_is_wide and out_snr >= 3.0:
                     ack_gear = self.control_gear
                 elif ack_gear == "G0" and out_gear == "N1" and out_snr >= -1.5:
                     ack_gear = "N1"
@@ -4617,6 +4658,24 @@ class OpenHFLinkEngine:
                 ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
             elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
                 ack_gear = "G0"
+        # Apply zero-byte 2-bit reverse-SACK gear hint from FLAG_FAST_TURN peer on wide positive SACKs (matches Rust).
+        if (
+            sess_bound
+            and ok
+            and not force_robust
+            and not use_narrow
+            and self._peer_sack_hint != 0
+            and CAP_FAST_TURN in self.peer_capabilities
+        ):
+            if self._peer_sack_hint == 1 and ack_gear == "G2":
+                ack_gear = self.control_gear
+            elif self._peer_sack_hint == 2:
+                if ack_gear == "G2" or rx_res.delay_spread_ms < 3.25:
+                    ack_gear = self.control_gear
+            elif self._peer_sack_hint == 3 and not heard_narrow and g2_idx is not None and self.acm.max_idx >= g2_idx:
+                ack_gear = "G2"
+            elif self._peer_sack_hint == 3 and heard_narrow and rx_res.delay_spread_ms < 3.25:
+                ack_gear = self.control_gear
         meta: dict[str, Any] = {
             "ack_seq": int(ack_seq),
             "ok": bool(ok),
@@ -5819,6 +5878,13 @@ class OpenHFLinkEngine:
                 self._last_peer_rx_mono = time.monotonic()
                 self._busy_tx_wait_since = 0.0
                 self._rx_defer_wait_since = 0.0
+                if math.isfinite(rx.est_snr_db):
+                    heard_n = bool(rx.header is not None and rx.header.narrow_mode)
+                    self._last_peer_rx_wide_snr_db = (
+                        rx.est_snr_db - NARROW_SNR_OFFSET_DB if heard_n else rx.est_snr_db
+                    )
+                    self._last_peer_rx_coh = float(rx.doppler_coherence)
+                    self._last_peer_rx_tau_ms = float(rx.delay_spread_ms)
         if is_from_peer:
             # Skip busy hang timer when the signal just heard was our own session peer (#5)
             self.backend.notify_peer_frame_decoded()
@@ -6414,6 +6480,7 @@ class OpenHFLinkEngine:
                     aborted_early = True
                 else:
                     self._last_data_ack_seq = frame.seq
+                    self._peer_sack_hint = frame.rv
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:
@@ -6542,6 +6609,7 @@ class OpenHFLinkEngine:
                     for sid, next_ep in aborted_streams:
                         self._queue_rx_abort_reply_locked(sid, next_ep)
                     self._last_data_ack_seq = frame.seq
+                    self._peer_sack_hint = frame.rv
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:

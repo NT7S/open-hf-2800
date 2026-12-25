@@ -60,18 +60,279 @@ pub fn doppler_hz_from_coherence(coh: f64, block_dur_sec: f64) -> f64 {
     ((-2.0 * c.ln()).max(0.0).sqrt()) / (PI * block_dur_sec)
 }
 
-use crate::constellations::{demap_hard, demap_llr_max_log, get_constellation, map_bits, soft_symbols_from_llrs};
+use crate::constellations::{
+    demap_hard, demap_llr_max_log, demap_llr_max_log_apriori, get_constellation, map_bits,
+    soft_symbols_from_llrs,
+};
 use crate::filters::{fft_c64, ifft_c64};
 use crate::ldpc::get_ldpc_code;
 use crate::linalg::{
     invert_hpd, mat_conj_t, matmul, matvec, median_f64, solve_hpd_multi, uw_toeplitz_matrix,
 };
-use crate::tables::{closed_form_interleaver, zadoff_chu_sequence, CodeRate, ConstellationId, ZC_ROOT};
+use crate::tables::{
+    closed_form_interleaver, lfsr_filler_bits, zadoff_chu_sequence, CodeRate, ConstellationId,
+    ZC_ROOT,
+};
+
+/// Real symmetric positive-definite Cholesky solve for small (`<= 6x6`) Wiener temporal filters.
+/// Returns `(weights, norm_pred_err_var)` for interpolating the CIR at block-time `t_query`
+/// from UW pilots at integer block times `u_indices` under ITU-R F.1487 Gaussian Doppler
+/// `R(dt) = coh^(dt^2)` and normalized per-UW CIR noise variance `noise_ratio`.
+fn wiener_temporal_weights(
+    u_indices: &[usize],
+    t_query: f64,
+    coh: f64,
+    noise_ratio: f64,
+) -> (Vec<f64>, f64) {
+    let m = u_indices.len();
+    if m == 0 {
+        return (Vec::new(), 1.0);
+    }
+    if m == 1 {
+        return (vec![1.0], 1.0);
+    }
+    let rho = coh.clamp(0.05, 0.9999);
+    let nr = noise_ratio.clamp(1e-5, 2.0);
+
+    let mut a = [[0.0f64; 6]; 6];
+    let mut r = [0.0f64; 6];
+    debug_assert!(m <= 6);
+    for i in 0..m {
+        let dt_q = t_query - (u_indices[i] as f64);
+        r[i] = rho.powf(dt_q * dt_q);
+        for j in 0..m {
+            let dt = (u_indices[i] as f64) - (u_indices[j] as f64);
+            let mut val = rho.powf(dt * dt);
+            if i == j {
+                val += nr;
+            }
+            a[i][j] = val;
+        }
+    }
+
+    // Cholesky factorization A = L L^T
+    let mut l = [[0.0f64; 6]; 6];
+    for i in 0..m {
+        for j in 0..=i {
+            let mut s = a[i][j];
+            for (k, l_ik) in l[i].iter().enumerate().take(j) {
+                s -= l_ik * l[j][k];
+            }
+            if i == j {
+                l[i][j] = s.max(1e-12).sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    // Forward solve L z = r
+    let mut z = [0.0f64; 6];
+    for i in 0..m {
+        let mut s = r[i];
+        for k in 0..i {
+            s -= l[i][k] * z[k];
+        }
+        z[i] = s / l[i][i];
+    }
+    // Back solve L^T w = z
+    let mut w = vec![0.0f64; m];
+    for i in (0..m).rev() {
+        let mut s = z[i];
+        for k in (i + 1)..m {
+            s -= l[k][i] * w[k];
+        }
+        w[i] = s / l[i][i];
+    }
+
+    let mut r_dot_w = 0.0f64;
+    let mut w_sum = 0.0f64;
+    for i in 0..m {
+        r_dot_w += r[i] * w[i];
+        w_sum += w[i];
+    }
+    let pred_var = (1.0 - r_dot_w).clamp(1e-6, 1.0);
+
+    // On quasi-static/slow channels (`coh >= 0.985`), enforce exact unity DC gain (`sum w == 1`)
+    // so APSK constellation ring radii suffer zero amplitude shrinkage bias at low/moderate SNR.
+    if coh >= 0.985 && w_sum.abs() > 0.25 {
+        let inv = 1.0 / w_sum;
+        for wi in &mut w {
+            *wi *= inv;
+        }
+    }
+    (w, pred_var)
+}
+
+/// Select `m` unique contiguous UW indices in `0..=n_blocks` centered on block `k` (`k..k+1`).
+fn wiener_uw_window(k: usize, n_blocks: usize, max_taps: usize) -> Vec<usize> {
+    let n_uws = n_blocks + 1;
+    let m = max_taps.clamp(1, 6).min(n_uws);
+    let half = m / 2;
+    let lo = if k + 1 < half {
+        0
+    } else if k + 1 - half + m > n_uws {
+        n_uws - m
+    } else {
+        k + 1 - half
+    };
+    (lo..lo + m).collect()
+}
+
+/// Build a sparse UW Toeplitz matrix for a selected subset of integer symbol lags `lags`
+/// over the strictly ISI-free rows `[l_post .. n_uw - l_pre)`.
+fn sparse_uw_toeplitz(
+    n_uw: usize,
+    l_pre: usize,
+    l_post: usize,
+    lags: &[isize],
+    zc_root: usize,
+) -> (Vec<Complex64>, usize, usize) {
+    let uw = zadoff_chu_sequence(n_uw, zc_root);
+    let n_start = l_post;
+    let n_obs = n_uw.saturating_sub(l_pre + l_post);
+    let n_cols = lags.len();
+    let mut u = vec![Complex64::new(0.0, 0.0); n_obs * n_cols];
+    for r in 0..n_obs {
+        let row_sym = (n_start + r) as isize;
+        for (c, &lag) in lags.iter().enumerate() {
+            let src = (row_sym - lag) as usize;
+            u[r * n_cols + c] = uw[src];
+        }
+    }
+    (u, n_obs, n_start)
+}
+
+/// Detect unmodeled wide-mode causal long-path echoes (`+12..+16` symbols = `5.0..6.67 ms`)
+/// from the 15-tap UW LS residual. Returns `Some((l_pre_ext, l_post_ext, sparse_lags))` only
+/// when a strong late echo is present AND the sparse extended model reduces UW residual power
+/// by at least 35% on the strictly ISI-free interior rows.
+#[allow(clippy::too_many_arguments)]
+fn detect_wide_extended_echo(
+    rx_syms: &[Complex64],
+    n_blocks: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre: usize,
+    l_post: usize,
+    h_ls_all: &[Complex64],
+    pdp: &[f64],
+) -> Option<(usize, usize, Vec<isize>)> {
+    if n_data <= 48 || n_uw != 32 || l_post != 11 || n_blocks == 0 {
+        return None;
+    }
+    let n_block = n_data + n_uw;
+    let n_taps = l_pre + l_post + 1;
+    let p_main = pdp.iter().copied().fold(0.0f64, f64::max);
+    if p_main <= 1e-12 {
+        return None;
+    }
+    let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+    let n_uws = n_blocks + 1;
+
+    // Scan causal lags 12..=16 against the 15-tap UW residual on ISI-free rows `[lag..30)`.
+    let mut best_lag = 0usize;
+    let mut best_pwr = 0.0f64;
+    for lag in 12usize..=16 {
+        let row_hi = n_uw - 2; // l_pre_ext = 2
+        if row_hi <= lag + 4 {
+            continue;
+        }
+        let len = (row_hi - lag) as f64;
+        let mut pwr_acc = 0.0f64;
+        for k in 0..n_uws {
+            let base = k * n_block;
+            let hk = &h_ls_all[k * n_taps..(k + 1) * n_taps];
+            let mut dot = Complex64::new(0.0, 0.0);
+            for row in lag..row_hi {
+                let mut pred = Complex64::new(0.0, 0.0);
+                for (t, &ht) in hk.iter().enumerate() {
+                    let t_lag = (t as isize) - (l_pre as isize);
+                    let src = (row as isize) - t_lag;
+                    if src >= 0 && (src as usize) < n_uw {
+                        pred += ht * uw[src as usize];
+                    }
+                }
+                let res = rx_syms[base + row] - pred;
+                dot += uw[row - lag].conj() * res;
+            }
+            pwr_acc += (dot / len).norm_sqr();
+        }
+        let mean_p = pwr_acc / (n_uws as f64);
+        if mean_p > best_pwr {
+            best_pwr = mean_p;
+            best_lag = lag;
+        }
+    }
+
+    if best_lag == 0 || best_pwr < 0.08 * p_main {
+        return None;
+    }
+
+    let l_pre_ext = 2usize;
+    let l_post_ext = (best_lag + 1).min(16);
+    let mut lags: Vec<isize> = (-2isize..=3).collect();
+    let late_lo = (best_lag as isize - 2).max(4);
+    let late_hi = (best_lag as isize + 1).min(l_post_ext as isize);
+    for l in late_lo..=late_hi {
+        lags.push(l);
+    }
+
+    let (u_sp, n_obs_ext, n_start_ext) =
+        sparse_uw_toeplitz(n_uw, l_pre_ext, l_post_ext, &lags, ZC_ROOT);
+    let n_cols = lags.len();
+    if n_obs_ext <= n_cols + 1 {
+        return None;
+    }
+    let uh_sp = mat_conj_t(&u_sp, n_obs_ext, n_cols);
+    let mut g_sp = matmul(&uh_sp, &u_sp, n_cols, n_obs_ext, n_cols);
+    for i in 0..n_cols {
+        g_sp[i * n_cols + i].re += 1e-4;
+    }
+    let pinv_sp = solve_hpd_multi(&g_sp, n_cols, &uh_sp, n_obs_ext);
+
+    // Compare total UW residual energy on the exact same rows `[n_start_ext..n_start_ext+n_obs_ext)`.
+    let mut res_old = 0.0f64;
+    let mut res_new = 0.0f64;
+    for k in 0..n_uws {
+        let base = k * n_block;
+        let y_obs = &rx_syms[base + n_start_ext..base + n_start_ext + n_obs_ext];
+        let hk_old = &h_ls_all[k * n_taps..(k + 1) * n_taps];
+        for (r, &y_r) in y_obs.iter().enumerate().take(n_obs_ext) {
+            let row = n_start_ext + r;
+            let mut pred_old = Complex64::new(0.0, 0.0);
+            for (t, &ht) in hk_old.iter().enumerate() {
+                let t_lag = (t as isize) - (l_pre as isize);
+                let src = (row as isize) - t_lag;
+                if src >= 0 && (src as usize) < n_uw {
+                    pred_old += ht * uw[src as usize];
+                }
+            }
+            res_old += (y_r - pred_old).norm_sqr();
+        }
+        let hk_sp = matvec(&pinv_sp, y_obs, n_cols, n_obs_ext);
+        let pred_sp = matvec(&u_sp, &hk_sp, n_obs_ext, n_cols);
+        for r in 0..n_obs_ext {
+            res_new += (y_obs[r] - pred_sp[r]).norm_sqr();
+        }
+    }
+
+    if res_new < 0.65 * res_old {
+        Some((l_pre_ext, l_post_ext, lags))
+    } else {
+        None
+    }
+}
 
 pub struct UwCirEstimate {
     /// Flat `(n_blocks + 1) x n_taps` CIR tap estimates at each UW.
     pub h_uws: Vec<Complex64>,
     pub n_taps: usize,
+    pub l_pre: usize,
+    pub l_post: usize,
+    /// Per-tap debiased PDP (`len = n_taps`) for MAP DD-CIR prior variance.
+    pub tap_pdp: Vec<f64>,
+    /// Normalized per-UW CIR estimation noise variance (`noise_var * total_noise_gain / sig_pwr`).
+    pub uw_noise_ratio: f64,
     /// Flat `n_blocks x n_block` frequency-domain channel estimates `H(f)`.
     pub h_blocks: Vec<Complex64>,
     /// Un-shrunk 16-bin passband amplitude response `|H(f)|` in dB (computed from time-averaged
@@ -123,7 +384,7 @@ pub fn measure_uw_channel_metrics(
         h_arr[k * n_taps..(k + 1) * n_taps].copy_from_slice(&hk);
     }
 
-    let est_noise_var = median_f64(&resid_pwrs).max(1e-8);
+    let mut est_noise_var = median_f64(&resid_pwrs).max(1e-8);
 
     let mut pdp = vec![0.0f64; n_taps];
     for k in 0..=n_blocks {
@@ -132,25 +393,86 @@ pub fn measure_uw_channel_metrics(
         }
     }
     let inv_k = 1.0 / ((n_blocks + 1) as f64);
+    for v in &mut pdp {
+        *v *= inv_k;
+    }
+
+    // If a wide-mode long-path echo (`+12..+16` sym = `5.0..6.67 ms`) is present beyond `l_post=11`,
+    // measure RMS delay spread and Doppler coherence on the sparse extended CIR so telemetry and
+    // ACM see the true echo delay instead of clipping at 4.58 ms.
+    let (eff_l_pre, eff_n_taps, eff_n_obs, eff_h_arr, eff_pdp, eff_tr_gains) =
+        if let Some((lp_e, lpo_e, sp_lags)) =
+            detect_wide_extended_echo(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, &h_arr, &pdp)
+        {
+            let (u_sp, n_obs_e, n_start_e) =
+                sparse_uw_toeplitz(n_uw, lp_e, lpo_e, &sp_lags, ZC_ROOT);
+            let n_cols = sp_lags.len();
+            let uh_sp = mat_conj_t(&u_sp, n_obs_e, n_cols);
+            let mut g_sp = matmul(&uh_sp, &u_sp, n_cols, n_obs_e, n_cols);
+            for i in 0..n_cols {
+                g_sp[i * n_cols + i].re += 1e-4;
+            }
+            let pinv_sp = solve_hpd_multi(&g_sp, n_cols, &uh_sp, n_obs_e);
+            let nt_e = lp_e + lpo_e + 1;
+            let mut h_e = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * nt_e];
+            let mut res_e = Vec::with_capacity(n_blocks + 1);
+            let dof_e = n_obs_e.saturating_sub(n_cols).max(1) as f64;
+            let mut pdp_e = vec![0.0f64; nt_e];
+            for k in 0..=n_blocks {
+                let off = k * n_block + n_start_e;
+                let y_obs = &rx_syms[off..off + n_obs_e];
+                let hk = matvec(&pinv_sp, y_obs, n_cols, n_obs_e);
+                let pred = matvec(&u_sp, &hk, n_obs_e, n_cols);
+                let mut r2 = 0.0f64;
+                for i in 0..n_obs_e {
+                    r2 += (y_obs[i] - pred[i]).norm_sqr();
+                }
+                res_e.push(r2 / dof_e);
+                for (c, &lag) in sp_lags.iter().enumerate() {
+                    let t = (lag + (lp_e as isize)) as usize;
+                    h_e[k * nt_e + t] = hk[c];
+                    pdp_e[t] += hk[c].norm_sqr() * inv_k;
+                }
+            }
+            est_noise_var = median_f64(&res_e).max(1e-8);
+            let mut tg_e = vec![0.0f64; nt_e];
+            for (c, &lag) in sp_lags.iter().enumerate() {
+                let t = (lag + (lp_e as isize)) as usize;
+                tg_e[t] = pinv_sp[c * n_obs_e..(c + 1) * n_obs_e]
+                    .iter()
+                    .map(|v| v.norm_sqr())
+                    .sum();
+            }
+            (lp_e, nt_e, n_obs_e, h_e, pdp_e, tg_e)
+        } else {
+            let mut tg = vec![0.0f64; n_taps];
+            for t in 0..n_taps {
+                tg[t] = pinv_ls[t * n_obs..(t + 1) * n_obs]
+                    .iter()
+                    .map(|v| v.norm_sqr())
+                    .sum();
+            }
+            (l_pre, n_taps, n_obs, h_arr, pdp, tg)
+        };
+
     let mut p_max = 0.0f64;
     let mut argmax_t = 0usize;
-    for (t, v) in pdp.iter_mut().enumerate() {
-        *v *= inv_k;
-        if *v > p_max {
-            p_max = *v;
+    for (t, &v) in eff_pdp.iter().enumerate() {
+        if v > p_max {
+            p_max = v;
             argmax_t = t;
         }
     }
-    let thresh = (0.05 * p_max).max(3.0 * est_noise_var / (n_obs.max(1) as f64));
-    let mut active = vec![false; n_taps];
+    let thresh = (0.05 * p_max).max(3.0 * est_noise_var / (eff_n_obs.max(1) as f64));
+    let mut active = vec![false; eff_n_taps];
     let mut any_active = false;
-    for t in 0..n_taps {
-        if pdp[t] >= thresh {
+    for t in 0..eff_n_taps {
+        if eff_pdp[t] >= thresh {
             active[t] = true;
             any_active = true;
         }
     }
-    if !any_active && n_taps > 0 {
+    if !any_active && eff_n_taps > 0 {
         active[argmax_t] = true;
     }
 
@@ -164,12 +486,12 @@ pub fn measure_uw_channel_metrics(
         let mut num_c = Complex64::new(0.0, 0.0);
         let mut p_tot_sum = 0.0f64;
         for k in 0..n_blocks {
-            for t in 0..n_taps {
+            for t in 0..eff_n_taps {
                 if !active[t] {
                     continue;
                 }
-                let a = h_arr[k * n_taps + t];
-                let b = h_arr[(k + 1) * n_taps + t];
+                let a = eff_h_arr[k * eff_n_taps + t];
+                let b = eff_h_arr[(k + 1) * eff_n_taps + t];
                 num_c += a.conj() * b;
                 p_tot_sum += 0.5 * (a.norm_sqr() + b.norm_sqr());
             }
@@ -179,11 +501,8 @@ pub fn measure_uw_channel_metrics(
         let p_tot = p_tot_sum * inv_nb;
         let mut tr_active = 0.0f64;
         for (t, &is_act) in active.iter().enumerate() {
-            if !is_act {
-                continue;
-            }
-            for j in 0..n_obs {
-                tr_active += pinv_ls[t * n_obs + j].norm_sqr();
+            if is_act {
+                tr_active += eff_tr_gains[t];
             }
         }
         let den_deb = (p_tot - est_noise_var * tr_active)
@@ -196,9 +515,9 @@ pub fn measure_uw_channel_metrics(
 
     let mut p_sum = 0.0f64;
     let mut tau_mean_num = 0.0f64;
-    for (t, &p_val) in pdp.iter().enumerate().take(n_taps) {
+    for (t, &p_val) in eff_pdp.iter().enumerate().take(eff_n_taps) {
         if p_val >= thresh {
-            let lag_ms = (((t as isize) - (l_pre as isize)) as f64 / baud) * 1000.0;
+            let lag_ms = (((t as isize) - (eff_l_pre as isize)) as f64 / baud) * 1000.0;
             p_sum += p_val;
             tau_mean_num += p_val * lag_ms;
         }
@@ -208,9 +527,9 @@ pub fn measure_uw_channel_metrics(
     }
     let tau_mean = tau_mean_num / p_sum;
     let mut tau_var_num = 0.0f64;
-    for (t, &p_val) in pdp.iter().enumerate().take(n_taps) {
+    for (t, &p_val) in eff_pdp.iter().enumerate().take(eff_n_taps) {
         if p_val >= thresh {
-            let lag_ms = (((t as isize) - (l_pre as isize)) as f64 / baud) * 1000.0;
+            let lag_ms = (((t as isize) - (eff_l_pre as isize)) as f64 / baud) * 1000.0;
             let d = lag_ms - tau_mean;
             tau_var_num += p_val * d * d;
         }
@@ -273,64 +592,216 @@ pub fn estimate_uw_cirs(
         *v *= inv_k;
     }
 
-    let est_sig_raw = median_f64(&sig_pwrs).max(1e-18);
-    let est_noise_var = median_f64(&resid_pwrs)
-        .max(est_sig_raw * 1e-6)
-        .max(1e-18);
-
-    // Compute per-tap LS noise projection gain for both Narrow and Wide so we can:
-    //  1. apply an Empirical-Bayes sparse per-tap PDP prior (eliminating empty-tap CIR noise),
-    //  2. compute active-tap LS-noise-debiased temporal coherence `coh` (eliminating false
-    //     TV-MMSE triggers on non-fading AWGN bursts at 6-12 dB).
-    let mut tap_noise_gain = vec![0.0f64; n_taps];
-    let mut total_noise_gain = 0.0f64;
-    for t in 0..n_taps {
-        let g: f64 = pinv_ls[t * n_obs..(t + 1) * n_obs]
-            .iter()
-            .map(|v| v.norm_sqr())
-            .sum();
-        tap_noise_gain[t] = g;
-        total_noise_gain += g;
-    }
-    let est_sig_pwr = (est_sig_raw - est_noise_var * total_noise_gain)
-        .max(0.05 * est_sig_raw)
-        .max(1e-18);
-    // Narrow mode subtracts LS noise projection from est_snr_db (calibrated to NARROW_GEAR_LADDER);
-    // Wide mode preserves the calibrated `est_sig_raw / est_noise_var` SNR scale so sub-0 dB G1/G0
-    // fallback and fading hysteresis floors stay anchored to GEAR_LADDER.
-    let est_snr_db = if n_data <= 48 {
-        10.0 * (est_sig_pwr / est_noise_var).log10()
-    } else {
-        10.0 * (est_sig_raw / est_noise_var).log10()
-    };
-
-    let mut gram_lmmse = gram0;
-    let (tap_floor_scale, reg_max) = if n_data <= 48 {
-        (1e-3, 1e3)
-    } else {
-        // Wide mode (15 taps, 18 obs): a 1e-5 floor with reg up to 1e4 shrinks empty noise taps
-        // by ~27 dB at high SNR while leaving real multipath/IF-filter taps > -30 dB untouched.
-        (1e-5, 1e4)
-    };
-    let tap_floor = (est_sig_pwr * tap_floor_scale).max(1e-18);
-    let main_floor = (est_sig_pwr / (n_taps as f64)).max(1e-18);
-    for t in 0..n_taps {
-        let mut prior = (pdp[t] - est_noise_var * tap_noise_gain[t]).max(tap_floor);
-        if t == l_pre {
-            prior = prior.max(main_floor);
+    // Residual-detected sparse extended-lag CIR for wide-mode long-path echoes (`+12..+16` sym =
+    // `5.0..6.67 ms`): solves the sparse active cluster `{-2..3} U {L_pk-2..L_pk+1}` per UW so
+    // independently fading long-path echoes are tracked and equalized with full TV-MMSE.
+    let (
+        eff_l_pre,
+        eff_l_post,
+        eff_n_taps,
+        eff_n_start,
+        eff_n_obs,
+        h_ls_all,
+        h_ls_mean,
+        pdp,
+        h_uws,
+        tap_noise_gain,
+        total_noise_gain,
+        est_sig_raw,
+        est_noise_var,
+        est_sig_pwr,
+        est_snr_db,
+        tap_pdp,
+    ) = if let Some((lp_e, lpo_e, sp_lags)) =
+        detect_wide_extended_echo(rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, &h_ls_all, &pdp)
+    {
+        let (u_sp, n_obs_e, n_start_e) =
+            sparse_uw_toeplitz(n_uw, lp_e, lpo_e, &sp_lags, ZC_ROOT);
+        let n_cols = sp_lags.len();
+        let uh_sp = mat_conj_t(&u_sp, n_obs_e, n_cols);
+        let gram0_sp = matmul(&uh_sp, &u_sp, n_cols, n_obs_e, n_cols);
+        let mut gram_ls_sp = gram0_sp.clone();
+        for i in 0..n_cols {
+            gram_ls_sp[i * n_cols + i].re += 1e-4;
         }
-        let reg = (est_noise_var / prior).clamp(1e-6, reg_max);
-        gram_lmmse[t * n_taps + t].re += reg;
-    }
-    let pinv_lmmse = solve_hpd_multi(&gram_lmmse, n_taps, &uh, n_obs);
+        let pinv_ls_sp = solve_hpd_multi(&gram_ls_sp, n_cols, &uh_sp, n_obs_e);
 
-    let mut h_uws = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_taps];
-    for k in 0..=n_blocks {
-        let off = k * n_block + n_start;
-        let y_obs = &rx_syms[off..off + n_obs];
-        let hk = matvec(&pinv_lmmse, y_obs, n_taps, n_obs);
-        h_uws[k * n_taps..(k + 1) * n_taps].copy_from_slice(&hk);
-    }
+        let nt_e = lp_e + lpo_e + 1;
+        let mut h_ls_e = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * nt_e];
+        let mut h_ls_mean_e = vec![Complex64::new(0.0, 0.0); nt_e];
+        let mut pdp_sp = vec![0.0f64; n_cols];
+        let mut pdp_e = vec![0.0f64; nt_e];
+        let mut res_e = Vec::with_capacity(n_blocks + 1);
+        let mut sig_e = Vec::with_capacity(n_blocks + 1);
+        let dof_e = n_obs_e.saturating_sub(n_cols).max(1) as f64;
+
+        for k in 0..=n_blocks {
+            let off = k * n_block + n_start_e;
+            let y_obs = &rx_syms[off..off + n_obs_e];
+            let hk = matvec(&pinv_ls_sp, y_obs, n_cols, n_obs_e);
+            let pred = matvec(&u_sp, &hk, n_obs_e, n_cols);
+            let mut r2 = 0.0f64;
+            for i in 0..n_obs_e {
+                r2 += (y_obs[i] - pred[i]).norm_sqr();
+            }
+            let mut sp_p = 0.0f64;
+            for (c, &lag) in sp_lags.iter().enumerate() {
+                let p = hk[c].norm_sqr();
+                sp_p += p;
+                pdp_sp[c] += p * inv_k;
+                let t = (lag + (lp_e as isize)) as usize;
+                h_ls_e[k * nt_e + t] = hk[c];
+                h_ls_mean_e[t] += hk[c] * inv_k;
+                pdp_e[t] += p * inv_k;
+            }
+            res_e.push(r2 / dof_e);
+            sig_e.push(sp_p);
+        }
+        let sig_raw_e = median_f64(&sig_e).max(1e-18);
+        let nv_e = median_f64(&res_e).max(sig_raw_e * 1e-6).max(1e-18);
+
+        let mut tg_sp = vec![0.0f64; n_cols];
+        let mut tg_e = vec![0.0f64; nt_e];
+        let mut tot_ng_e = 0.0f64;
+        for (c, &lag) in sp_lags.iter().enumerate() {
+            let g: f64 = pinv_ls_sp[c * n_obs_e..(c + 1) * n_obs_e]
+                .iter()
+                .map(|v| v.norm_sqr())
+                .sum();
+            tg_sp[c] = g;
+            tot_ng_e += g;
+            let t = (lag + (lp_e as isize)) as usize;
+            tg_e[t] = g;
+        }
+        let sig_pwr_e = (sig_raw_e - nv_e * tot_ng_e)
+            .max(0.05 * sig_raw_e)
+            .max(1e-18);
+        let snr_db_e = 10.0 * (sig_raw_e / nv_e).log10();
+
+        let mut gram_eb_sp = gram0_sp;
+        let tap_fl_e = (sig_pwr_e * 1e-4).max(1e-18);
+        let main_fl_e = (sig_pwr_e / (n_cols as f64)).max(1e-18);
+        let mut tap_pdp_e = vec![0.0f64; nt_e];
+        for (c, &lag) in sp_lags.iter().enumerate() {
+            let mut prior = (pdp_sp[c] - nv_e * tg_sp[c]).max(tap_fl_e);
+            if lag == 0 {
+                prior = prior.max(main_fl_e);
+            }
+            let reg = (nv_e / prior).clamp(1e-6, 1e4);
+            gram_eb_sp[c * n_cols + c].re += reg;
+            let t = (lag + (lp_e as isize)) as usize;
+            tap_pdp_e[t] = prior;
+        }
+        let pinv_eb_sp = solve_hpd_multi(&gram_eb_sp, n_cols, &uh_sp, n_obs_e);
+        let mut h_uws_e = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * nt_e];
+        for k in 0..=n_blocks {
+            let off = k * n_block + n_start_e;
+            let y_obs = &rx_syms[off..off + n_obs_e];
+            let hk = matvec(&pinv_eb_sp, y_obs, n_cols, n_obs_e);
+            for (c, &lag) in sp_lags.iter().enumerate() {
+                let t = (lag + (lp_e as isize)) as usize;
+                h_uws_e[k * nt_e + t] = hk[c];
+            }
+        }
+        (
+            lp_e,
+            lpo_e,
+            nt_e,
+            n_start_e,
+            n_obs_e,
+            h_ls_e,
+            h_ls_mean_e,
+            pdp_e,
+            h_uws_e,
+            tg_e,
+            tot_ng_e,
+            sig_raw_e,
+            nv_e,
+            sig_pwr_e,
+            snr_db_e,
+            tap_pdp_e,
+        )
+    } else {
+        let est_sig_raw = median_f64(&sig_pwrs).max(1e-18);
+        let est_noise_var = median_f64(&resid_pwrs)
+            .max(est_sig_raw * 1e-6)
+            .max(1e-18);
+
+        // Compute per-tap LS noise projection gain for both Narrow and Wide so we can:
+        //  1. apply an Empirical-Bayes sparse per-tap PDP prior (eliminating empty-tap CIR noise),
+        //  2. compute active-tap LS-noise-debiased temporal coherence `coh` (eliminating false
+        //     TV-MMSE triggers on non-fading AWGN bursts at 6-12 dB).
+        let mut tap_noise_gain = vec![0.0f64; n_taps];
+        let mut total_noise_gain = 0.0f64;
+        for t in 0..n_taps {
+            let g: f64 = pinv_ls[t * n_obs..(t + 1) * n_obs]
+                .iter()
+                .map(|v| v.norm_sqr())
+                .sum();
+            tap_noise_gain[t] = g;
+            total_noise_gain += g;
+        }
+        let est_sig_pwr = (est_sig_raw - est_noise_var * total_noise_gain)
+            .max(0.05 * est_sig_raw)
+            .max(1e-18);
+        // Narrow mode subtracts LS noise projection from est_snr_db (calibrated to NARROW_GEAR_LADDER);
+        // Wide mode preserves the calibrated `est_sig_raw / est_noise_var` SNR scale so sub-0 dB G1/G0
+        // fallback and fading hysteresis floors stay anchored to GEAR_LADDER.
+        let est_snr_db = if n_data <= 48 {
+            10.0 * (est_sig_pwr / est_noise_var).log10()
+        } else {
+            10.0 * (est_sig_raw / est_noise_var).log10()
+        };
+
+        let mut gram_lmmse = gram0;
+        let (tap_floor_scale, reg_max) = if n_data <= 48 {
+            (1e-3, 1e3)
+        } else {
+            // Wide mode (15 taps, 18 obs): a 1e-5 floor with reg up to 1e4 shrinks empty noise taps
+            // by ~27 dB at high SNR while leaving real multipath/IF-filter taps > -30 dB untouched.
+            (1e-5, 1e4)
+        };
+        let tap_floor = (est_sig_pwr * tap_floor_scale).max(1e-18);
+        let main_floor = (est_sig_pwr / (n_taps as f64)).max(1e-18);
+        let mut tap_pdp = vec![0.0f64; n_taps];
+        for t in 0..n_taps {
+            let mut prior = (pdp[t] - est_noise_var * tap_noise_gain[t]).max(tap_floor);
+            if t == l_pre {
+                prior = prior.max(main_floor);
+            }
+            let reg = (est_noise_var / prior).clamp(1e-6, reg_max);
+            gram_lmmse[t * n_taps + t].re += reg;
+            tap_pdp[t] = prior;
+        }
+        let pinv_lmmse = solve_hpd_multi(&gram_lmmse, n_taps, &uh, n_obs);
+
+        let mut h_uws = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_taps];
+        for k in 0..=n_blocks {
+            let off = k * n_block + n_start;
+            let y_obs = &rx_syms[off..off + n_obs];
+            let hk = matvec(&pinv_lmmse, y_obs, n_taps, n_obs);
+            h_uws[k * n_taps..(k + 1) * n_taps].copy_from_slice(&hk);
+        }
+        (
+            l_pre,
+            l_post,
+            n_taps,
+            n_start,
+            n_obs,
+            h_ls_all,
+            h_ls_mean,
+            pdp,
+            h_uws,
+            tap_noise_gain,
+            total_noise_gain,
+            est_sig_raw,
+            est_noise_var,
+            est_sig_pwr,
+            est_snr_db,
+            tap_pdp,
+        )
+    };
+    let _ = est_sig_raw;
 
     // Active-tap LS-noise-debiased adjacent-UW coherence (matches `measure_uw_channel_metrics`).
     let mut p_max = 0.0f64;
@@ -341,28 +812,28 @@ pub fn estimate_uw_cirs(
             argmax_t = t;
         }
     }
-    let act_thresh = (0.05 * p_max).max(3.0 * est_noise_var / (n_obs.max(1) as f64));
-    let mut active = vec![false; n_taps];
+    let act_thresh = (0.05 * p_max).max(3.0 * est_noise_var / (eff_n_obs.max(1) as f64));
+    let mut active = vec![false; eff_n_taps];
     let mut any_active = false;
-    for t in 0..n_taps {
+    for t in 0..eff_n_taps {
         if pdp[t] >= act_thresh {
             active[t] = true;
             any_active = true;
         }
     }
-    if !any_active && n_taps > 0 {
+    if !any_active && eff_n_taps > 0 {
         active[argmax_t] = true;
     }
     let coh = if n_blocks >= 2 {
         let mut num_c = Complex64::new(0.0, 0.0);
         let mut p_tot_sum = 0.0f64;
         for k in 0..n_blocks {
-            for t in 0..n_taps {
+            for t in 0..eff_n_taps {
                 if !active[t] {
                     continue;
                 }
-                let a = h_ls_all[k * n_taps + t];
-                let b = h_ls_all[(k + 1) * n_taps + t];
+                let a = h_ls_all[k * eff_n_taps + t];
+                let b = h_ls_all[(k + 1) * eff_n_taps + t];
                 num_c += a.conj() * b;
                 p_tot_sum += 0.5 * (a.norm_sqr() + b.norm_sqr());
             }
@@ -390,8 +861,8 @@ pub fn estimate_uw_cirs(
     // never cancels the signal or injects bogus notches.
     let ch_h_profile_db = if coh > 0.96 {
         let mut h_circ_ls = vec![Complex64::new(0.0, 0.0); n_block];
-        for (t, &hm) in h_ls_mean.iter().enumerate().take(n_taps) {
-            let lag = (t as isize) - (l_pre as isize);
+        for (t, &hm) in h_ls_mean.iter().enumerate().take(eff_n_taps) {
+            let lag = (t as isize) - (eff_l_pre as isize);
             let idx = lag.rem_euclid(n_block as isize) as usize;
             h_circ_ls[idx] = hm;
         }
@@ -403,10 +874,10 @@ pub fn estimate_uw_cirs(
         let mut h_circ_ls = vec![Complex64::new(0.0, 0.0); n_block];
         for k in 0..n_uw_cnt {
             h_circ_ls.fill(Complex64::new(0.0, 0.0));
-            for t in 0..n_taps {
-                let lag = (t as isize) - (l_pre as isize);
+            for t in 0..eff_n_taps {
+                let lag = (t as isize) - (eff_l_pre as isize);
                 let idx = lag.rem_euclid(n_block as isize) as usize;
-                h_circ_ls[idx] = h_ls_all[k * n_taps + t];
+                h_circ_ls[idx] = h_ls_all[k * eff_n_taps + t];
             }
             let hf_k = fft_c64(&h_circ_ls, n_block);
             hf_all[k * n_block..(k + 1) * n_block].copy_from_slice(&hf_k);
@@ -414,27 +885,35 @@ pub fn estimate_uw_cirs(
         summarize_h_profile_db(&hf_all, n_uw_cnt, n_block, H_PROFILE_BINS)
     };
 
+    // Normalized per-UW CIR noise variance (using active-tap noise gain so sparse EB shrinkage
+    // matches the true residual CIR variance on both AWGN and fading bursts).
+    let active_ng: f64 = active
+        .iter()
+        .enumerate()
+        .filter(|(_, &is_act)| is_act)
+        .map(|(t, _)| tap_noise_gain[t])
+        .sum::<f64>()
+        .max(total_noise_gain / (eff_n_taps.max(1) as f64));
+    let uw_noise_ratio = (est_noise_var * active_ng / est_sig_pwr.max(1e-18)).clamp(1e-5, 2.0);
+
+    // ITU-R F.1487 Gaussian-Doppler Wiener temporal FIR smoother for per-block FFT-FDE `h_blocks`:
+    // seamlessly spans 6-UW averaging on static AWGN (`coh >= 0.998`) to sharp 4-tap Doppler
+    // interpolation on fading channels with zero binary boxcar lag cliff.
     let mut h_blocks = vec![Complex64::new(0.0, 0.0); n_blocks * n_block];
-    let wide_6uw_thresh = if n_data <= 48 { 0.96 } else { 0.990 };
+    let wiener_taps = if coh >= 0.998 { 6usize } else { 4usize };
     for k in 0..n_blocks {
-        let mut h_mid = vec![Complex64::new(0.0, 0.0); n_taps];
-        if coh > wide_6uw_thresh {
-            let lo = k.saturating_sub(2);
-            let hi = (k + 4).min(n_blocks + 1);
-            let inv_cnt = 1.0 / ((hi - lo) as f64);
-            for j in lo..hi {
-                for t in 0..n_taps {
-                    h_mid[t] += h_uws[j * n_taps + t] * inv_cnt;
-                }
-            }
-        } else {
-            for t in 0..n_taps {
-                h_mid[t] = (h_uws[k * n_taps + t] + h_uws[(k + 1) * n_taps + t]) * 0.5;
+        let u_win = wiener_uw_window(k, n_blocks, wiener_taps);
+        let (w_mid, _) = wiener_temporal_weights(&u_win, (k as f64) + 0.5, coh, uw_noise_ratio);
+        let mut h_mid = vec![Complex64::new(0.0, 0.0); eff_n_taps];
+        for (idx_u, &u_k) in u_win.iter().enumerate() {
+            let wk = w_mid[idx_u];
+            for t in 0..eff_n_taps {
+                h_mid[t] += h_uws[u_k * eff_n_taps + t] * wk;
             }
         }
         let mut h_circ = vec![Complex64::new(0.0, 0.0); n_block];
-        for (t, &hm) in h_mid.iter().enumerate().take(n_taps) {
-            let lag = (t as isize) - (l_pre as isize);
+        for (t, &hm) in h_mid.iter().enumerate().take(eff_n_taps) {
+            let lag = (t as isize) - (eff_l_pre as isize);
             let idx = lag.rem_euclid(n_block as isize) as usize;
             h_circ[idx] = hm;
         }
@@ -444,18 +923,64 @@ pub fn estimate_uw_cirs(
 
     UwCirEstimate {
         h_uws,
-        n_taps,
+        n_taps: eff_n_taps,
+        l_pre: eff_l_pre,
+        l_post: eff_l_post,
+        tap_pdp,
+        uw_noise_ratio,
         h_blocks,
         ch_h_profile_db,
         est_noise_var,
         est_snr_db,
         coh,
-        n_start,
-        n_obs,
+        n_start: eff_n_start,
+        n_obs: eff_n_obs,
     }
 }
 
-/// Build per-block time-varying banded channel matrices `H_tv` (`n_y x n_data`) and UW-subtracted `y_clean`.
+/// Assemble banded `H_tv` (`n_y x n_data`) and UW-subtracted `y_clean` for a single block `k`
+/// from a per-row CIR table `h_row` (`n_y x n_taps`).
+#[allow(clippy::too_many_arguments)]
+fn assemble_tv_block_from_h_row(
+    rx_syms: &[Complex64],
+    uw: &[Complex64],
+    h_row: &[Complex64],
+    k: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre: usize,
+    n_taps: usize,
+    y_rel_lo: usize,
+    n_y: usize,
+) -> (Vec<Complex64>, Vec<Complex64>) {
+    let n_block = n_data + n_uw;
+    let mut h_mat = vec![Complex64::new(0.0, 0.0); n_y * n_data];
+    let mut uw_contrib = vec![Complex64::new(0.0, 0.0); n_y];
+    for row_i in 0..n_y {
+        let r = (y_rel_lo + row_i) as isize;
+        for tap in 0..n_taps {
+            let lag = (tap as isize) - (l_pre as isize);
+            let src = r - lag;
+            let hv = h_row[row_i * n_taps + tap];
+            if src >= 0 && (src as usize) < n_uw {
+                uw_contrib[row_i] += hv * uw[src as usize];
+            } else if src >= (n_uw as isize) && (src as usize) < n_uw + n_data {
+                h_mat[row_i * n_data + ((src as usize) - n_uw)] += hv;
+            } else if src >= ((n_uw + n_data) as isize) && (src as usize) < n_uw + n_data + n_uw {
+                uw_contrib[row_i] += hv * uw[(src as usize) - (n_uw + n_data)];
+            }
+        }
+    }
+    let base_off = k * n_block;
+    let mut y_clean = Vec::with_capacity(n_y);
+    for row_i in 0..n_y {
+        y_clean.push(rx_syms[base_off + y_rel_lo + row_i] - uw_contrib[row_i]);
+    }
+    (h_mat, y_clean)
+}
+
+/// Build per-block time-varying banded channel matrices `H_tv` (`n_y x n_data`) and UW-subtracted
+/// `y_clean` using exact ITU-R F.1487 Gaussian-Doppler Wiener CIR interpolation across UW pilots.
 #[allow(clippy::too_many_arguments)]
 fn build_tv_mmse_blocks(
     rx_syms: &[Complex64],
@@ -463,10 +988,12 @@ fn build_tv_mmse_blocks(
     n_blocks: usize,
     n_data: usize,
     n_uw: usize,
-    l_pre: usize,
-    l_post: usize,
+    _l_pre: usize,
+    _l_post: usize,
 ) -> (Vec<Vec<Complex64>>, Vec<Vec<Complex64>>, usize) {
     let n_block = n_data + n_uw;
+    let l_pre = cir.l_pre;
+    let l_post = cir.l_post;
     let n_taps = cir.n_taps;
     let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
     let uw_center = (cir.n_start as f64) + 0.5 * ((cir.n_obs - 1) as f64);
@@ -478,83 +1005,173 @@ fn build_tv_mmse_blocks(
         .map(|row_i| (((y_rel_lo + row_i) as f64) - uw_center) / (n_block as f64))
         .collect();
 
+    let wiener_taps = if cir.coh >= 0.9985 { 6usize } else { 4usize };
     let mut h_list = Vec::with_capacity(n_blocks);
     let mut y_clean_list = Vec::with_capacity(n_blocks);
 
     for k in 0..n_blocks {
+        let u_win = wiener_uw_window(k, n_blocks, wiener_taps);
         let mut h_row = vec![Complex64::new(0.0, 0.0); n_y * n_taps];
-        if cir.coh > 0.996 && n_blocks >= 4 {
-            let lo = k.saturating_sub(2);
-            let hi = (k + 4).min(n_blocks + 1);
-            let inv_cnt = 1.0 / ((hi - lo) as f64);
-            let mut mean_h = vec![Complex64::new(0.0, 0.0); n_taps];
-            for j in lo..hi {
-                for (t, slot) in mean_h.iter_mut().enumerate().take(n_taps) {
-                    *slot += cir.h_uws[j * n_taps + t] * inv_cnt;
-                }
-            }
-            for row_i in 0..n_y {
-                h_row[row_i * n_taps..(row_i + 1) * n_taps].copy_from_slice(&mean_h);
-            }
-        } else if n_blocks >= 3 && cir.est_snr_db >= 14.0 {
-            let km1 = k.saturating_sub(1);
-            let kp2 = (k + 2).min(n_blocks);
-            let p0 = &cir.h_uws[km1 * n_taps..(km1 + 1) * n_taps];
-            let p1 = &cir.h_uws[k * n_taps..(k + 1) * n_taps];
-            let p2 = &cir.h_uws[(k + 1) * n_taps..(k + 2) * n_taps];
-            let p3 = &cir.h_uws[kp2 * n_taps..(kp2 + 1) * n_taps];
-            for row_i in 0..n_y {
-                let t = t_pos[row_i];
-                let t2 = t * t;
-                let t3 = t2 * t;
-                for tap in 0..n_taps {
-                    h_row[row_i * n_taps + tap] = ((p1[tap] * 2.0)
-                        + (-p0[tap] + p2[tap]) * t
-                        + (p0[tap] * 2.0 - p1[tap] * 5.0 + p2[tap] * 4.0 - p3[tap]) * t2
-                        + (-p0[tap] + p1[tap] * 3.0 - p2[tap] * 3.0 + p3[tap]) * t3)
-                        * 0.5;
-                }
-            }
-        } else {
-            let h0 = &cir.h_uws[k * n_taps..(k + 1) * n_taps];
-            let h1 = &cir.h_uws[(k + 1) * n_taps..(k + 2) * n_taps];
-            for row_i in 0..n_y {
-                let t = t_pos[row_i];
-                let omt = 1.0 - t;
-                for tap in 0..n_taps {
-                    h_row[row_i * n_taps + tap] = h0[tap] * omt + h1[tap] * t;
-                }
-            }
-        }
-
-        let mut h_mat = vec![Complex64::new(0.0, 0.0); n_y * n_data];
-        let mut uw_contrib = vec![Complex64::new(0.0, 0.0); n_y];
         for row_i in 0..n_y {
-            let r = (y_rel_lo + row_i) as isize;
-            for tap in 0..n_taps {
-                let lag = (tap as isize) - (l_pre as isize);
-                let src = r - lag;
-                let hv = h_row[row_i * n_taps + tap];
-                if src >= 0 && (src as usize) < n_uw {
-                    uw_contrib[row_i] += hv * uw[src as usize];
-                } else if src >= (n_uw as isize) && (src as usize) < n_uw + n_data {
-                    h_mat[row_i * n_data + ((src as usize) - n_uw)] += hv;
-                } else if src >= ((n_uw + n_data) as isize) && (src as usize) < n_uw + n_data + n_uw {
-                    uw_contrib[row_i] += hv * uw[(src as usize) - (n_uw + n_data)];
+            let t_q = (k as f64) + t_pos[row_i];
+            let (w, _) = wiener_temporal_weights(&u_win, t_q, cir.coh, cir.uw_noise_ratio);
+            for (idx_u, &u_k) in u_win.iter().enumerate() {
+                let wk = w[idx_u];
+                for tap in 0..n_taps {
+                    h_row[row_i * n_taps + tap] += cir.h_uws[u_k * n_taps + tap] * wk;
                 }
             }
         }
-
-        let base_off = k * n_block;
-        let mut y_clean = Vec::with_capacity(n_y);
-        for row_i in 0..n_y {
-            y_clean.push(rx_syms[base_off + y_rel_lo + row_i] - uw_contrib[row_i]);
-        }
+        let (h_mat, y_clean) = assemble_tv_block_from_h_row(
+            rx_syms, &uw, &h_row, k, n_data, n_uw, l_pre, n_taps, y_rel_lo, n_y,
+        );
         h_list.push(h_mat);
         y_clean_list.push(y_clean);
     }
 
     (h_list, y_clean_list, n_y)
+}
+
+/// MAP-anchored mid-block Decision-Directed CIR refinement for fast-Doppler turbo passes
+/// (`coh < 0.93`, e.g. 3-6 Hz NVIS/Auroral): estimates the CIR at the center of block `k` from
+/// soft LDPC symbols `sbar` (weighted by `1 / (noise + |h|^2 * v)`), anchored to the Wiener prior
+/// with its exact MMSE interpolation variance, then re-interpolates `H_tv[k]` quadratically
+/// through `{UW[k], MID_DD[k], UW[k+1]}` (halving pilot spacing `53.3 ms -> 26.7 ms`).
+#[allow(clippy::too_many_arguments)]
+fn refine_tv_block_dd_cir(
+    rx_syms: &[Complex64],
+    uw: &[Complex64],
+    cir: &UwCirEstimate,
+    k: usize,
+    n_blocks: usize,
+    n_data: usize,
+    n_uw: usize,
+    sbar: &[Complex64],
+    v_slice: &[f64],
+) -> Option<(Vec<Complex64>, Vec<Complex64>)> {
+    let v_mean = v_slice.iter().sum::<f64>() / (n_data.max(1) as f64);
+    if v_mean > 0.65 || cir.tap_pdp.len() != cir.n_taps {
+        return None;
+    }
+    let n_taps = cir.n_taps;
+    let l_pre = cir.l_pre;
+    let l_post = cir.l_post;
+    let n_block = n_data + n_uw;
+
+    let max_p = cir.tap_pdp.iter().copied().fold(0.0f64, f64::max);
+    if max_p <= 1e-12 {
+        return None;
+    }
+    let active_taps: Vec<usize> = (0..n_taps)
+        .filter(|&t| cir.tap_pdp[t] >= 0.03 * max_p)
+        .collect();
+    let n_act = active_taps.len();
+    if n_act == 0 || n_act > 12 {
+        return None;
+    }
+
+    let u_win = wiener_uw_window(k, n_blocks, 4);
+    let (w_mid, pred_var_norm) =
+        wiener_temporal_weights(&u_win, (k as f64) + 0.5, cir.coh, cir.uw_noise_ratio);
+    let mut h_prior = vec![Complex64::new(0.0, 0.0); n_taps];
+    for (idx_u, &u_k) in u_win.iter().enumerate() {
+        let wk = w_mid[idx_u];
+        for (t, slot) in h_prior.iter_mut().enumerate().take(n_taps) {
+            *slot += cir.h_uws[u_k * n_taps + t] * wk;
+        }
+    }
+
+    // Mid-block data window (`n_data/4 .. 3*n_data/4`, e.g. 48 symbols centered on block k).
+    let d_lo = n_data / 4;
+    let d_hi = (3 * n_data) / 4;
+    if d_hi <= d_lo + n_act + 2 {
+        return None;
+    }
+
+    let base_off = k * n_block;
+    let mut g_mat = vec![Complex64::new(0.0, 0.0); n_act * n_act];
+    let mut rhs = vec![Complex64::new(0.0, 0.0); n_act];
+    let mut a_row = vec![Complex64::new(0.0, 0.0); n_act];
+
+    for d in d_lo..d_hi {
+        let r_sym = (n_uw + d) as isize;
+        let y_obs = rx_syms[base_off + n_uw + d];
+        let mut pred_all = Complex64::new(0.0, 0.0);
+        let mut var_sym_noise = cir.est_noise_var;
+        for (t, &hp_t) in h_prior.iter().enumerate().take(n_taps) {
+            let lag = (t as isize) - (l_pre as isize);
+            let src = r_sym - lag;
+            let (xs, xv) = if src >= 0 && (src as usize) < n_uw {
+                (uw[src as usize], 0.0)
+            } else if src >= (n_uw as isize) && (src as usize) < n_uw + n_data {
+                let di = (src as usize) - n_uw;
+                (sbar[di], v_slice[di])
+            } else if src >= ((n_uw + n_data) as isize) && (src as usize) < n_uw + n_data + n_uw {
+                (uw[(src as usize) - (n_uw + n_data)], 0.0)
+            } else {
+                (Complex64::new(0.0, 0.0), 1.0)
+            };
+            pred_all += hp_t * xs;
+            var_sym_noise += cir.tap_pdp[t] * xv;
+        }
+        for (a_i, &t) in active_taps.iter().enumerate() {
+            let lag = (t as isize) - (l_pre as isize);
+            let src = r_sym - lag;
+            a_row[a_i] = if src >= 0 && (src as usize) < n_uw {
+                uw[src as usize]
+            } else if src >= (n_uw as isize) && (src as usize) < n_uw + n_data {
+                sbar[(src as usize) - n_uw]
+            } else if src >= ((n_uw + n_data) as isize) && (src as usize) < n_uw + n_data + n_uw {
+                uw[(src as usize) - (n_uw + n_data)]
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+        }
+        let resid = y_obs - pred_all;
+        let inv_v = 1.0 / var_sym_noise.max(1e-9);
+        for i in 0..n_act {
+            let ai_c = a_row[i].conj() * inv_v;
+            rhs[i] += ai_c * resid;
+            for j in 0..n_act {
+                g_mat[i * n_act + j] += ai_c * a_row[j];
+            }
+        }
+    }
+
+    // Anchor to Wiener midpoint prior with its exact MMSE interpolation variance
+    for (i, &t) in active_taps.iter().enumerate() {
+        let p_var = (pred_var_norm * cir.tap_pdp[t]).max(1e-9);
+        g_mat[i * n_act + i].re += 1.0 / p_var;
+    }
+    let delta_h = solve_hpd_multi(&g_mat, n_act, &rhs, 1);
+    let mut h_mid_dd = h_prior;
+    for (i, &t) in active_taps.iter().enumerate() {
+        if delta_h[i].re.is_finite() && delta_h[i].im.is_finite() {
+            h_mid_dd[t] += delta_h[i];
+        }
+    }
+
+    // Re-interpolate across block `k` via 3-point Lagrange quadratic through (0, h_uw[k]),
+    // (0.5, h_mid_dd), (1.0, h_uw[k+1]).
+    let uw_center = (cir.n_start as f64) + 0.5 * ((cir.n_obs - 1) as f64);
+    let y_rel_lo = n_uw - l_pre;
+    let y_rel_hi = n_uw + n_data + l_post;
+    let n_y = y_rel_hi - y_rel_lo;
+    let h0 = &cir.h_uws[k * n_taps..(k + 1) * n_taps];
+    let h1 = &cir.h_uws[(k + 1) * n_taps..(k + 2) * n_taps];
+    let mut h_row = vec![Complex64::new(0.0, 0.0); n_y * n_taps];
+    for row_i in 0..n_y {
+        let t = ((((y_rel_lo + row_i) as f64) - uw_center) / (n_block as f64)).clamp(0.0, 1.0);
+        let l0 = (1.0 - t) * (1.0 - 2.0 * t);
+        let lm = 4.0 * t * (1.0 - t);
+        let l1 = t * (2.0 * t - 1.0);
+        for tap in 0..n_taps {
+            h_row[row_i * n_taps + tap] = h0[tap] * l0 + h_mid_dd[tap] * lm + h1[tap] * l1;
+        }
+    }
+    Some(assemble_tv_block_from_h_row(
+        rx_syms, uw, &h_row, k, n_data, n_uw, l_pre, n_taps, y_rel_lo, n_y,
+    ))
 }
 
 fn compute_evm_db(eq_data: &[Complex64], const_id: ConstellationId) -> f64 {
@@ -612,7 +1229,7 @@ pub fn equalize_blocks_to_llrs_with_cir(
 ) -> EqualizeLlrsResult {
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
-    let use_tv = (n_data <= 48) || (cir.coh <= 0.975 && cir.est_snr_db >= 6.0);
+    let use_tv = (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0);
 
     let mut eq_data = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
     let mut eq_var = vec![1.0f64; n_blocks * n_data];
@@ -749,22 +1366,71 @@ pub fn equalize_and_decode_blocks_with_cir(
     let total_coded_bits = n_cw * ldpc.n_bits;
     let (perm, inv_perm) = closed_form_interleaver(total_coded_bits, interleaver_tag);
     let slot_bits = n_blocks * n_data * c.bits_per_symbol;
-    let use_tv = (n_data <= 48) || (cir.coh <= 0.975 && cir.est_snr_db >= 6.0);
+    let use_tv = (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0);
     let passes = turbo_passes.max(1);
-    let ldpc_iters = ldpc_max_iter.max(25);
+    let ldpc_iters = ldpc_max_iter.max(40);
+
+    // Known deterministic LFSR padding filler bits in the trailing unused slot positions.
+    let filler_bits = if slot_bits > total_coded_bits && (1..=4).contains(&interleaver_tag) {
+        lfsr_filler_bits(slot_bits - total_coded_bits, (interleaver_tag - 1) as u8)
+    } else {
+        Vec::new()
+    };
+
+    let build_feedback = |dec: &crate::ldpc::LdpcDecodeResult| -> (Vec<f64>, Vec<f64>) {
+        let mut ext_ic = vec![0.0f64; slot_bits];
+        let mut apriori = vec![0.0f64; slot_bits];
+        for i in 0..total_coded_bits {
+            let bit_idx = perm[i];
+            let cw_idx = bit_idx / ldpc.n_bits;
+            if dec.converged[cw_idx] {
+                let hard_llr = if dec.coded_hat[bit_idx] == 0 {
+                    20.0
+                } else {
+                    -20.0
+                };
+                ext_ic[i] = hard_llr;
+                apriori[i] = hard_llr.clamp(-12.0, 12.0);
+            } else {
+                let e = dec.ext_llrs[bit_idx];
+                ext_ic[i] = 0.85 * e;
+                apriori[i] = (0.75 * e).clamp(-12.0, 12.0);
+            }
+        }
+        for (j, &fb) in filler_bits.iter().enumerate() {
+            let hard_llr = if fb == 0 { 20.0 } else { -20.0 };
+            ext_ic[total_coded_bits + j] = hard_llr;
+            apriori[total_coded_bits + j] = hard_llr.clamp(-12.0, 12.0);
+        }
+        (ext_ic, apriori)
+    };
 
     let mut eq_data = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
     let mut eq_var = vec![1.0f64; n_blocks * n_data];
     let mut info_hat = vec![0u8; n_cw * ldpc.k_bits];
     let mut converged = vec![false; n_cw];
+    let mut apriori_llrs: Vec<f64> = Vec::new();
 
     if use_tv {
-        let (h_list, y_clean_list, n_y) =
+        let (mut h_list, mut y_clean_list, n_y) =
             build_tv_mmse_blocks(rx_syms, cir, n_blocks, n_data, n_uw, l_pre, l_post);
         let mut soft_mean_tv = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
         let mut soft_var_tv = vec![1.0f64; n_blocks * n_data];
+        let allow_dd_cir = cir.coh < 0.93 && n_data >= 48 && cir.est_snr_db >= 8.0;
 
         for p_idx in 0..passes {
+            if p_idx >= 1 && allow_dd_cir {
+                for k in 0..n_blocks {
+                    let sbar = &soft_mean_tv[k * n_data..(k + 1) * n_data];
+                    let v_slice = &soft_var_tv[k * n_data..(k + 1) * n_data];
+                    if let Some((h_new, y_new)) = refine_tv_block_dd_cir(
+                        rx_syms, &uw, cir, k, n_blocks, n_data, n_uw, sbar, v_slice,
+                    ) {
+                        h_list[k] = h_new;
+                        y_clean_list[k] = y_new;
+                    }
+                }
+            }
             for k in 0..n_blocks {
                 let h = &h_list[k];
                 let hh = mat_conj_t(h, n_y, n_data);
@@ -819,21 +1485,24 @@ pub fn equalize_and_decode_blocks_with_cir(
                 }
             }
 
-            let llrs_all = demap_llr_max_log(&eq_data, &eq_var, c, 0, llr_clip);
+            let llrs_all = if p_idx >= 1 && c.bits_per_symbol >= 3 && apriori_llrs.len() == slot_bits
+            {
+                demap_llr_max_log_apriori(&eq_data, &eq_var, &apriori_llrs, c, 0, llr_clip)
+            } else {
+                demap_llr_max_log(&eq_data, &eq_var, c, 0, llr_clip)
+            };
             let mut llrs_cw = vec![0.0f64; total_coded_bits];
             for i in 0..total_coded_bits {
                 llrs_cw[i] = llrs_all[inv_perm[i]];
             }
             let dec = ldpc.decode_batch(&llrs_cw, ldpc_iters, 0.75, llr_clip);
-            info_hat = dec.info_hat;
-            converged = dec.converged;
+            info_hat = dec.info_hat.clone();
+            converged = dec.converged.clone();
             if converged.iter().all(|&b| b) || p_idx + 1 == passes {
                 break;
             }
-            let mut ext_full = vec![0.0f64; slot_bits];
-            for i in 0..total_coded_bits {
-                ext_full[i] = 0.85 * dec.ext_llrs[perm[i]];
-            }
+            let (ext_full, ap_full) = build_feedback(&dec);
+            apriori_llrs = ap_full;
             let (sm, sv) = soft_symbols_from_llrs(&ext_full, c, 0);
             soft_mean_tv = sm;
             soft_var_tv = sv;
@@ -896,21 +1565,24 @@ pub fn equalize_and_decode_blocks_with_cir(
                 }
             }
 
-            let llrs_all = demap_llr_max_log(&eq_data, &eq_var, c, 0, llr_clip);
+            let llrs_all = if p_idx >= 1 && c.bits_per_symbol >= 3 && apriori_llrs.len() == slot_bits
+            {
+                demap_llr_max_log_apriori(&eq_data, &eq_var, &apriori_llrs, c, 0, llr_clip)
+            } else {
+                demap_llr_max_log(&eq_data, &eq_var, c, 0, llr_clip)
+            };
             let mut llrs_cw = vec![0.0f64; total_coded_bits];
             for i in 0..total_coded_bits {
                 llrs_cw[i] = llrs_all[inv_perm[i]];
             }
             let dec = ldpc.decode_batch(&llrs_cw, ldpc_iters, 0.75, llr_clip);
-            info_hat = dec.info_hat;
-            converged = dec.converged;
+            info_hat = dec.info_hat.clone();
+            converged = dec.converged.clone();
             if converged.iter().all(|&b| b) || p_idx + 1 == passes {
                 break;
             }
-            let mut ext_full = vec![0.0f64; slot_bits];
-            for i in 0..total_coded_bits {
-                ext_full[i] = 0.85 * dec.ext_llrs[perm[i]];
-            }
+            let (ext_full, ap_full) = build_feedback(&dec);
+            apriori_llrs = ap_full;
             let (sm, sv) = soft_symbols_from_llrs(&ext_full, c, 0);
             for k in 0..n_blocks {
                 soft_mean[k * n_block..k * n_block + n_data]
@@ -1264,11 +1936,15 @@ pub fn estimate_preamble_wide_cir(
     let n_uw_taps = l_pre_uw + l_post_uw + 1;
     Some(UwCirEstimate {
         h_uws: vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_uw_taps],
+        l_pre: l_pre_uw,
+        l_post: l_post_uw,
+        tap_pdp: Vec::new(),
+        uw_noise_ratio: 1e-4,
         h_blocks,
         ch_h_profile_db,
         est_noise_var: nv_uw,
         est_snr_db,
-        coh: 0.995,
+        coh: 0.999,
         n_start: l_post_uw,
         n_obs: n_uw.saturating_sub(l_pre_uw + l_post_uw),
         n_taps: n_uw_taps,
@@ -1525,5 +2201,62 @@ mod tests {
             coh_rot < 0.65,
             "residual +3 Hz rotation must drop reported ACM coherence well below 0.85, got {coh_rot:.4}"
         );
+    }
+
+    #[test]
+    fn sparse_extended_echo_and_wiener_weights_recover_5ms_longpath_burst() {
+        // 1. Wiener weights enforce unity DC gain on static channels and symmetry at block midpoint.
+        let u_win = wiener_uw_window(4, 10, 6);
+        let (w_stat, _) = wiener_temporal_weights(&u_win, 4.5, 0.999, 1e-3);
+        let sum_w: f64 = w_stat.iter().sum();
+        assert!((sum_w - 1.0).abs() < 1e-9, "static Wiener weights must sum to 1, got {sum_w}");
+
+        // 2. Encode a G3 burst and apply an equal-power 5.0 ms (+12 sym) long-path echo (beyond l_post=11).
+        let (n_data, n_uw, l_pre, l_post, baud) = (96usize, 32usize, 3usize, 11usize, 2400.0f64);
+        let n_block = n_data + n_uw;
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let ldpc = get_ldpc_code(CodeRate::R3_4);
+        let c = get_constellation(ConstellationId::Psk8);
+        let n_cw = 3usize;
+        let info_bits: Vec<u8> = (0..n_cw * ldpc.k_bits).map(|i| ((i * 7 + 3) & 1) as u8).collect();
+        let mut coded = Vec::with_capacity(n_cw * ldpc.n_bits);
+        for cw in 0..n_cw {
+            coded.extend_from_slice(&ldpc.encode_one(&info_bits[cw * ldpc.k_bits..(cw + 1) * ldpc.k_bits]));
+        }
+        let (perm, _) = closed_form_interleaver(coded.len(), 1);
+        let mut tx_bits = vec![0u8; 6 * n_data * c.bits_per_symbol];
+        for i in 0..coded.len() {
+            tx_bits[i] = coded[perm[i]];
+        }
+        let pay_syms = map_bits(&tx_bits, c, 0);
+        let n_blocks = 6usize;
+        let mut tx = Vec::with_capacity(n_uw + n_blocks * n_block);
+        tx.extend_from_slice(&uw);
+        for k in 0..n_blocks {
+            tx.extend_from_slice(&pay_syms[k * n_data..(k + 1) * n_data]);
+            tx.extend_from_slice(&uw);
+        }
+
+        // Apply 2-path channel: tap 0 = 1/sqrt(2), tap +12 (5.0 ms) = j/sqrt(2)
+        let g_path = std::f64::consts::FRAC_1_SQRT_2;
+        let mut rx = vec![Complex64::new(0.0, 0.0); tx.len()];
+        for i in 0..tx.len() {
+            rx[i] = tx[i] * g_path;
+            if i >= 12 {
+                rx[i] += tx[i - 12] * Complex64::new(0.0, g_path);
+            }
+        }
+        let (tau_ms, _) = measure_uw_channel_metrics(&rx, n_blocks, n_data, n_uw, l_pre, l_post, baud);
+        assert!(
+            tau_ms >= 2.0,
+            "sparse extended echo must measure ~2.5 ms RMS delay spread for 5 ms echo, got {tau_ms:.2} ms"
+        );
+        let cir = estimate_uw_cirs(&rx, n_blocks, n_data, n_uw, l_pre, l_post);
+        assert!(cir.l_post >= 12, "expected extended l_post >= 12, got {}", cir.l_post);
+        let dec = equalize_and_decode_blocks_with_cir(
+            &rx, n_blocks, n_data, n_uw, l_pre, l_post, ConstellationId::Psk8, CodeRate::R3_4, n_cw, 1, 3, 40, 20.0, &cir,
+        );
+        assert!(dec.converged.iter().all(|&ok| ok), "all G3 codewords must decode cleanly on 5 ms echo");
+        assert_eq!(dec.info_bits, info_bits);
     }
 }

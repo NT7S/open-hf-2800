@@ -20,10 +20,10 @@ pub mod simd;
 pub mod sync;
 pub mod tables;
 
-pub use blanker::{apply_qrn_blanker, BlankerConfig, BlankerMode};
+pub use blanker::{apply_pre_acq_qrn_blanker, apply_qrn_blanker, BlankerConfig, BlankerMode};
 pub use constellations::{
-    demap_hard, demap_llr_max_log, get_constellation, map_bits, soft_symbols_from_llrs,
-    Constellation,
+    demap_hard, demap_llr_max_log, demap_llr_max_log_apriori, get_constellation, map_bits,
+    soft_symbols_from_llrs, Constellation,
 };
 pub use equalizer::{
     doppler_hz_from_coherence, estimate_uw_cirs, measure_uw_channel_metrics,

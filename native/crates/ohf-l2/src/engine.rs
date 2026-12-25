@@ -71,8 +71,8 @@ use crate::telemetry::FieldTrialLogger;
 use crate::tx_quality::TxQualityMonitor;
 
 pub const NARROW_SNR_OFFSET_DB: f64 = 7.8;
-pub const NARROW_EST_SNR_FOR_G1_DB: f64 = 10.0;
-pub const NARROW_EST_SNR_FOR_N1_DB: f64 = 6.0;
+pub const NARROW_EST_SNR_FOR_G1_DB: f64 = 7.8;
+pub const NARROW_EST_SNR_FOR_N1_DB: f64 = 5.0;
 /// Our outbound-path SNR (peer reports on our bursts) is trusted for the asymmetric SACK gear
 /// upgrade only if the latest report is at most this old.
 pub const SACK_UPGRADE_MAX_REPORT_AGE_SEC: f64 = 120.0;
@@ -977,6 +977,13 @@ struct EngineState {
     /// A faster-than-reply SACK was lost (peer repeated the frame): no SACK upgrade until a
     /// newer outbound report than this arrives.
     sack_upgrade_blocked_at: Option<MonoTime>,
+    /// Latest incoming peer burst SNR normalized to 2500 Hz wide scale (used to stamp a zero-byte
+    /// 2-bit reverse-SACK gear hint into `DATA`/`DATA_BURST` `flags` bits 5..6 for `FLAG_FAST_TURN` peers).
+    last_peer_rx_wide_snr_db: Option<f64>,
+    last_peer_rx_coh: f64,
+    last_peer_rx_tau_ms: f64,
+    /// Latest 2-bit reverse-SACK gear hint (`0=none, 1=robust, 2=G1, 3=G2`) received from our peer.
+    peer_sack_hint: u8,
     last_data_ack_seq: Option<u16>,
     accept_inbound_connects: bool,
     peer_supports_zstd: bool,
@@ -1451,6 +1458,10 @@ impl EngineState {
         self.last_rx_was_hdr_only = false;
         self.rx_timeout_defers = 0;
         self.sack_upgrade_blocked_at = None;
+        self.last_peer_rx_wide_snr_db = None;
+        self.last_peer_rx_coh = 1.0;
+        self.last_peer_rx_tau_ms = 0.0;
+        self.peer_sack_hint = 0;
         self.last_data_ack_seq = None;
         self.sack_yield_until = None;
         if !self.qsy_state.is_idle() {
@@ -2011,6 +2022,29 @@ impl EngineState {
         if !peer_fast && !self.narrow_only {
             max_subs = max_subs.min(gear.max_subframes + 2);
         }
+        // Zero-byte 2-bit reverse-SACK gear hint stamped into unused DATA/DATA_BURST `flags`
+        // bits 5..6 (`rv` field) for v0.6.2+ (`FLAG_FAST_TURN`) wide peers so asymmetric paths
+        // know what SACK gear can reach us cleanly without guessing from their forward path SNR.
+        // Never stamp a stale pre-fade hint while experiencing link timeouts.
+        let reverse_sack_hint: u8 = if peer_fast
+            && !self.narrow_only
+            && self.consecutive_link_timeouts == 0
+        {
+            match self.last_peer_rx_wide_snr_db {
+                None => 0,
+                Some(w_snr) => {
+                    if self.last_peer_rx_tau_ms >= 3.25 || w_snr < 0.0 {
+                        1
+                    } else if w_snr >= 8.5 && self.last_peer_rx_coh >= 0.50 {
+                        3
+                    } else {
+                        2
+                    }
+                }
+            }
+        } else {
+            0
+        };
 
         // 1. Strict preemption: URGENT selective-retry subframe first
         if let Some(idx) = self.retry_subframes.iter().position(|sf| sf.urgent) {
@@ -2038,6 +2072,7 @@ impl EngineState {
                 comp_alg: alg,
                 fin: sf.was_fin,
                 urgent: true,
+                rv: reverse_sack_hint,
                 tx_epoch: sf.epoch,
                 ..Default::default()
             }
@@ -2083,6 +2118,7 @@ impl EngineState {
                 comp_alg: alg,
                 fin,
                 urgent: true,
+                rv: reverse_sack_hint,
                 tx_epoch: epoch,
                 ..Default::default()
             }
@@ -2166,6 +2202,7 @@ impl EngineState {
                 comp_alg: alg,
                 fin: sf.was_fin,
                 urgent: sf.urgent,
+                rv: reverse_sack_hint,
                 tx_epoch: sf.epoch,
                 ..Default::default()
             }
@@ -2202,6 +2239,7 @@ impl EngineState {
         // Top-level DATA_BURST flags do not carry tx_epoch (each SubFrame carries its own), so
         // bit 0x80 safely advertises 500 Hz narrow mode for #110/#134 implicit CONNECT promotion.
         frame.flags = FrameFlags {
+            rv: reverse_sack_hint,
             narrow: self.narrow_only,
             ..Default::default()
         }
@@ -2694,16 +2732,17 @@ impl EngineState {
             //   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
             //   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
             // - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
-            if est < NARROW_EST_SNR_FOR_G1_DB || rx.delay_spread_ms >= 2.25 {
+            if est < NARROW_EST_SNR_FOR_G1_DB || rx.delay_spread_ms >= 3.25 {
                 let n1_allowed = self
                     .acm
                     .index_of(GearId::N1)
                     .is_some_and(|i| i >= self.acm.min_idx && i <= self.acm.max_idx);
                 if n1_allowed {
                     let heard_n1 = rx.header.as_ref().is_some_and(|h| h.gear_id == GearId::N1);
-                    let n_rec = recommend_narrow_gear_for_channel(est, Some(evm), rx.delay_spread_ms);
-                    if (est >= NARROW_EST_SNR_FOR_N1_DB && n_rec != GearId::G0)
-                        || (heard_n1 && rx.payload_ok && est >= 5.0)
+                    let n_rec =
+                        recommend_narrow_gear_for_channel_ext(est, Some(evm), rx.delay_spread_ms, true);
+                    if (est >= NARROW_EST_SNR_FOR_N1_DB && !matches!(n_rec, GearId::G0 | GearId::N0))
+                        || (heard_n1 && rx.payload_ok && est >= 4.0)
                     {
                         return (GearId::N1, GearId::N1);
                     }
@@ -2763,14 +2802,14 @@ impl EngineState {
         }
         // Gate 3: Flat center passband (ignores SSB band-edge roll-off) & bounded delay spread.
         // Fail closed if the 16-bin passband profile is missing so narrow IF filters cannot slip through.
-        if rx.ch_h_profile_db.len() < 12 {
+        if rx.ch_h_profile_db.len() < 14 {
             return false;
         }
-        let mid = &rx.ch_h_profile_db[4..12];
+        let mid = &rx.ch_h_profile_db[2..14];
         let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
         let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let center_span_db = (hi - lo) as f64;
-        if center_span_db > 3.5 || rx.delay_spread_ms >= 0.55 {
+        if center_span_db > 3.0 || rx.delay_spread_ms >= 0.30 {
             return false;
         }
         // Gate 4: Zero active QRN/CW and low recent SNR volatility
@@ -3178,6 +3217,10 @@ impl OpenHFLinkEngine {
             last_sent_sack: None,
             outbound_report_at: None,
             sack_upgrade_blocked_at: None,
+            last_peer_rx_wide_snr_db: None,
+            last_peer_rx_coh: 1.0,
+            last_peer_rx_tau_ms: 0.0,
+            peer_sack_hint: 0,
             last_data_ack_seq: None,
             accept_inbound_connects: true,
             peer_supports_zstd: false,
@@ -7592,11 +7635,17 @@ impl EngineCore {
                     ack_gear = GearId::N2;
                 }
             }
-        } else if sess_bound && ok && !force_robust && !use_narrow && fresh_outbound {
+        } else if sess_bound
+            && ok
+            && !force_robust
+            && !use_narrow
+            && fresh_outbound
+            && !(st.peer_capabilities.iter().any(|c| c == CAP_FAST_TURN) && st.peer_sack_hint == 1)
+        {
             if let Some(out_snr) = st.acm.snr_ewma_db {
                 let out_gear = st.acm.current_gear().gear_id;
                 if matches!(ack_gear, GearId::G0 | GearId::N1) {
-                    if rx_res.delay_spread_ms < 2.25 && out_gear.is_wide() && out_snr >= 3.0 {
+                    if rx_res.delay_spread_ms < 3.25 && out_gear.is_wide() && out_snr >= 3.0 {
                         ack_gear = st.control_gear;
                     } else if ack_gear == GearId::G0 && out_gear == GearId::N1 && out_snr >= -1.5 {
                         ack_gear = GearId::N1;
@@ -7624,6 +7673,34 @@ impl EngineCore {
                 {
                     ack_gear = GearId::G0;
                 }
+            }
+        }
+
+        // Apply zero-byte 2-bit reverse-SACK gear hint from `FLAG_FAST_TURN` peer on wide
+        // positive session SACKs when `!force_robust`: avoids unproven G2 SACK suicide on
+        // asymmetric 100W-vs-QRP links and avoids 4.34 s N1 SACKs when the peer's beam hears us
+        // cleanly at G1+.
+        if sess_bound
+            && ok
+            && !force_robust
+            && !use_narrow
+            && st.peer_sack_hint != 0
+            && st.peer_capabilities.iter().any(|c| c == CAP_FAST_TURN)
+        {
+            match st.peer_sack_hint {
+                1 if ack_gear == GearId::G2 => {
+                    ack_gear = st.control_gear;
+                }
+                2 if ack_gear == GearId::G2 || rx_res.delay_spread_ms < 3.25 => {
+                    ack_gear = st.control_gear;
+                }
+                3 if !heard_narrow && g2_idx.is_some_and(|i| st.acm.max_idx >= i) => {
+                    ack_gear = GearId::G2;
+                }
+                3 if heard_narrow && rx_res.delay_spread_ms < 3.25 => {
+                    ack_gear = st.control_gear;
+                }
+                _ => {}
             }
         }
 
@@ -8191,7 +8268,12 @@ impl EngineCore {
                     } else {
                         (None, false, Vec::new())
                     }
-                } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !burst_cw) {
+                } else if now_cw >= cw.not_before
+                    && (cw.reason != "peer_disconnect" || !burst_cw)
+                    && (cw.reason != "periodic"
+                        || !burst_cw
+                        || cw.expires.saturating_duration_since(now_cw).as_secs_f64() <= 2.0)
+                {
                     st.pending_cw_id = None;
                     (Some(cw), false, Vec::new())
                 } else {
@@ -8854,9 +8936,14 @@ impl EngineCore {
                         inf_snapshot.frame.ftype,
                         FrameType::Data | FrameType::DataBurst
                     );
+                    let above_g1 = st
+                        .acm
+                        .index_of(GearId::G1)
+                        .and_then(|g1i| st.acm.index_of(inf_snapshot.gear_id).map(|ii| ii > g1i))
+                        .unwrap_or(false);
                     let attempt_limit = if is_data_like
                         && !inf_snapshot.is_probe
-                        && st.consecutive_link_timeouts > 0
+                        && (st.consecutive_link_timeouts > 0 || above_g1)
                         && !inf_snapshot.had_harq_nack
                         && !inf_snapshot.peer_has_rv0
                     {
@@ -8929,6 +9016,8 @@ impl EngineCore {
                                         inf.peer_has_rv0 = false;
                                         inf.had_harq_nack = false;
                                         inf.frame.seq = new_seq;
+                                        // Clear any stale pre-fade reverse-SACK hint bits (5..6) on fallback re-pack.
+                                        inf.frame.flags &= !(0x03u8 << 5);
                                         inf.seq = new_seq;
                                         inf.wire_bytes = pack_l2_frame(&inf.frame).unwrap_or_default();
                                     }
@@ -10137,6 +10226,17 @@ impl EngineCore {
                 st.last_peer_rx_mono = Some(self.clock.now());
                 st.busy_tx_wait_since = None;
                 st.rx_defer_wait_since = None;
+                if rx.est_snr_db.is_finite() {
+                    let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+                    let wide_snr = if heard_narrow {
+                        rx.est_snr_db - NARROW_SNR_OFFSET_DB
+                    } else {
+                        rx.est_snr_db
+                    };
+                    st.last_peer_rx_wide_snr_db = Some(wide_snr);
+                    st.last_peer_rx_coh = rx.doppler_coherence;
+                    st.last_peer_rx_tau_ms = rx.delay_spread_ms;
+                }
             }
             from_peer
         };
@@ -13010,6 +13110,7 @@ impl EngineCore {
                     (true, st.session_carrier_hz, st.session_id, promo_trace, false, can_promote, true)
                 } else {
                     st.last_data_ack_seq = Some(frame.seq);
+                    st.peer_sack_hint = frame.rv();
                     (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, can_promote, false)
                 }
             }
@@ -13166,6 +13267,7 @@ impl EngineCore {
                         st.acm.set_gear(cg);
                     }
                     st.last_data_ack_seq = Some(frame.seq);
+                    st.peer_sack_hint = frame.rv();
                     (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, had_aborted, can_promote, false)
                 }
             }
@@ -14706,9 +14808,9 @@ mod tests {
                 "+7.5 dB narrow SNR must bridge to N1 instead of trapping sender at G0"
             );
             assert_eq!(
-                st.reply_and_rec_gear_locked(&make_narrow_rx(12.0, -9.0, 2.5), false, GearId::G1),
+                st.reply_and_rec_gear_locked(&make_narrow_rx(12.0, -9.0, 3.5), false, GearId::G1),
                 (GearId::N1, GearId::N1),
-                "tau >= 2.25 ms with strong narrow SNR should use 400-Bd N1 instead of wide G1"
+                "tau >= 3.25 ms with strong narrow SNR should use 400-Bd N1 instead of wide G1"
             );
             let (_, rec_wide) =
                 st.reply_and_rec_gear_locked(&make_narrow_rx(11.0, -7.0, 0.2), false, GearId::G1);
@@ -14736,13 +14838,13 @@ mod tests {
             assert_eq!(item.gear_id, GearId::G1, "proven strong outbound must send G1 SACK instead of 7.94s G0");
             assert_eq!(item.frame.meta_get("rec_gear").and_then(cbor_as_str), Some("G0"));
         }
-        // Severe multipath (>= 2.25 ms) must NOT upgrade narrow SACK to wide G1
-        let longpath_rx = make_narrow_rx(16.0, -9.0, 2.5);
+        // Severe multipath (>= 3.25 ms) must NOT upgrade narrow SACK to wide G1
+        let longpath_rx = make_narrow_rx(16.0, -9.0, 3.5);
         eng.core.send_sack(peer_addr.clone(), 11, true, 0, &longpath_rx, None, 1500.0, 42, None, 0, false, false);
         {
             let mut st = eng.core.state.lock().unwrap();
             let item = st.pending_control_tx.pop().expect("longpath SACK queued");
-            assert_eq!(item.gear_id, GearId::N1, "severe multipath (>= 2.25 ms) must keep SACK in N1 instead of wide G1");
+            assert_eq!(item.gear_id, GearId::N1, "severe multipath (>= 3.25 ms) must keep SACK in N1 instead of wide G1");
         }
         // A peer that did not advertise the N1 bridge gets rec_gear G0 instead of N1; one that did gets N1.
         assert_eq!(longpath_item_rec(&eng, &peer_addr, &longpath_rx, 20), "G0");
@@ -14965,11 +15067,11 @@ mod tests {
             st.link_state = LinkState::Connected;
             st.peer_addr = Some(peer.clone());
             st.session_id = 0x414;
-            // Verify wide fallback ladder keeps nimble G0=48x1, N1=96x1 while legacy narrow uses 96x1, 128x3
+            // Verify wide fallback ladder uses G0=48x1, N1=128x2 while legacy narrow uses 96x1, 128x3
             // and Phase B narrow uses codeword-aligned 112x1, 136x3.
             assert_eq!(crate::acm::gear_profile_for_mode(GearId::G0, false).max_chunk_bytes, 48);
-            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_chunk_bytes, 96);
-            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_subframes, 1);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_chunk_bytes, 128);
+            assert_eq!(crate::acm::gear_profile_for_mode(GearId::N1, false).max_subframes, 2);
             assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[0].max_chunk_bytes, 96);
             assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[1].max_chunk_bytes, 128);
             assert_eq!(crate::acm::NARROW_GEAR_LADDER_LEGACY[1].max_subframes, 3);
@@ -16573,13 +16675,13 @@ mod tests {
             st.link_state = LinkState::Connected;
             st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
             st.session_id = 42;
-            let rx_n1 = make_rx(8.0, -7.5, GearId::N1, true);
+            let rx_n1 = make_rx(7.0, -6.5, GearId::N1, true);
             let (_, classic_rec) = st.reply_and_rec_gear_locked(&rx_n1, false, GearId::G2);
             let (_, ml_rec) =
                 st.reply_and_rec_gear_for_session_locked(5.0, &rx_n1, false, GearId::G2, true);
             assert!(
                 matches!(classic_rec, GearId::G0 | GearId::N1),
-                "Classic narrow bridge expects G0/N1 at 8 dB narrow SNR, got {classic_rec:?}"
+                "Classic narrow bridge expects G0/N1 at 7 dB narrow SNR, got {classic_rec:?}"
             );
             assert_eq!(
                 ml_rec, classic_rec,
@@ -19894,5 +19996,122 @@ mod tests {
             eng.core.state.lock().unwrap().sack_yield_until.is_none(),
             "partial tail DATA_BURST (< base max_subframes) must not arm post_sack_yield"
         );
+    }
+
+    #[test]
+    fn reverse_sack_hint_stamps_data_flags_and_guides_asymmetric_sack_gear() {
+        let (eng, _rig) = make_engine("NT7S", false);
+        let me = CallsignAddress::parse("NT7S").unwrap();
+        let peer = CallsignAddress::parse("W7AW").unwrap();
+
+        let make_wide_rx = |snr: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                callsign: "W7AW".to_owned(),
+                gear_id: GearId::G3,
+                narrow_mode: false,
+                n_payload_blocks: 8,
+                seq_num: 10,
+                version: 2,
+                rv: 0,
+                payload_len: 100,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: -snr + 1.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.2,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: vec![0.0; 16],
+            est_noise_var: 0.01,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+
+        // 1. Outbound DATA stamps rv=0 for legacy peer, and rv=1/2/3 for CAP_FAST_TURN wide peer.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x1234;
+            st.last_peer_rx_wide_snr_db = Some(14.0);
+            st.last_peer_rx_coh = 0.95;
+            st.last_peer_rx_tau_ms = 0.3;
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"legacy");
+            let (f_leg, _, _) = st.pick_next_data_frame_locked().expect("legacy DATA");
+            assert_eq!(f_leg.rv(), 0, "legacy peer without CAP_FAST_TURN must keep rv=0");
+
+            st.peer_capabilities.push(CAP_FAST_TURN.to_owned());
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"hi-snr");
+            let (f_hi, _, _) = st.pick_next_data_frame_locked().expect("hi-snr DATA");
+            assert_eq!(f_hi.rv(), 3, "wide SNR >= 8.5 & coh >= 0.50 must stamp hint=3 (G2)");
+
+            st.last_peer_rx_wide_snr_db = Some(4.0);
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"mid-snr");
+            let (f_mid, _, _) = st.pick_next_data_frame_locked().expect("mid-snr DATA");
+            assert_eq!(f_mid.rv(), 2, "wide SNR in [0, 8.5) must stamp hint=2 (G1)");
+
+            st.last_peer_rx_wide_snr_db = Some(-3.0);
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"low-snr");
+            let (f_low, _, _) = st.pick_next_data_frame_locked().expect("low-snr DATA");
+            assert_eq!(f_low.rv(), 1, "wide SNR < 0 must stamp hint=1 (robust)");
+
+            // Active link timeouts must suppress stale pre-fade hints (rv=0).
+            st.last_peer_rx_wide_snr_db = Some(25.0);
+            st.consecutive_link_timeouts = 1;
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"fade-retry");
+            let (f_fade, _, _) = st.pick_next_data_frame_locked().expect("fade-retry DATA");
+            assert_eq!(f_fade.rv(), 0, "link timeout must suppress stale pre-fade reverse_sack_hint");
+            st.consecutive_link_timeouts = 0;
+        }
+
+        // 2. Inbound peer_sack_hint guides SACK gear on positive wide SACKs, while force_robust overrides.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.set_gear(GearId::G3);
+            st.peer_sack_hint = 1; // Peer hears our QRP TX weakly -> must NOT send G2 SACK!
+        }
+        let strong_rx = make_wide_rx(18.0);
+        eng.core.send_sack(peer.clone(), 40, true, 0, &strong_rx, None, 1500.0, 0x1234, None, 0, false, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("hint=1 SACK");
+            assert_eq!(item.gear_id, GearId::G1, "hint=1 must prevent unproven G2 SACK on asymmetric path");
+            st.peer_sack_hint = 3; // Peer hears our TX strongly -> allow G2 SACK
+            st.acm.set_gear(GearId::G1);
+        }
+        let mid_rx = make_wide_rx(4.0);
+        eng.core.send_sack(peer.clone(), 41, true, 0, &mid_rx, None, 1500.0, 0x1234, None, 0, false, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("hint=3 SACK");
+            assert_eq!(item.gear_id, GearId::G2, "hint=3 must upgrade positive wide SACK to G2");
+        }
+        // force_robust=true ignores hint=3 and keeps rugged G1.
+        eng.core.send_sack(peer, 41, true, 0, &strong_rx, None, 1500.0, 0x1234, None, 0, true, false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let item = st.pending_control_tx.pop().expect("force_robust SACK");
+            assert_eq!(item.gear_id, GearId::G1, "force_robust must override peer_sack_hint");
+            let _ = me;
+        }
     }
 }

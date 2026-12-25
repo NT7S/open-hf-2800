@@ -399,8 +399,12 @@ pub fn run_qso_scenario(scenario: &QsoScenario) -> QsoRunResult {
         scenario.b_to_a.snr_pep_db - 6.5
     };
     let rev_control_gear = if scenario.narrow_only {
-        GearId::N1
-    } else if mean_rev_snr_db >= 7.0 {
+        if mean_rev_snr_db + 7.8 < 6.5 {
+            GearId::G0
+        } else {
+            GearId::N1
+        }
+    } else if mean_rev_snr_db >= 8.0 {
         GearId::G2
     } else {
         GearId::G1

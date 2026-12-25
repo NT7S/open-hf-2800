@@ -9,7 +9,7 @@ use num_complex::Complex64;
 use ohf_proto::{GearId, BASEBAND_FS_HZ, USB_CARRIER_HZ};
 use thiserror::Error;
 
-use crate::blanker::{apply_qrn_blanker, BlankerConfig};
+use crate::blanker::{apply_pre_acq_qrn_blanker, apply_qrn_blanker, BlankerConfig};
 use crate::constellations::{get_constellation, map_bits};
 use crate::equalizer::{
     doppler_hz_from_coherence, equalize_and_decode_blocks, equalize_and_decode_blocks_with_cir,
@@ -238,7 +238,7 @@ impl HarqPhyModem {
         Self {
             fs_bb: BASEBAND_FS_HZ as f64,
             max_harq_entries: max_harq_entries.max(1),
-            ldpc_max_iter: 25,
+            ldpc_max_iter: 40,
             soft_buf: HashMap::new(),
             soft_order: VecDeque::new(),
             hdr_soft_buf: HashMap::new(),
@@ -679,33 +679,46 @@ impl HarqPhyModem {
     ) -> HarqRxResult {
         let blk_cfg = blanker.unwrap_or_default();
 
-        // 1. Async LFSR preamble acquisition
-        let sync = match mode {
-            DecodeMode::Wide => acquire_preamble(rx_bb, self.fs_bb, false, max_cfo_hz, 19.5),
-            DecodeMode::Narrow => acquire_preamble(rx_bb, self.fs_bb, true, max_cfo_hz, 19.5),
-            DecodeMode::Auto => {
-                let sw = acquire_preamble(rx_bb, self.fs_bb, false, max_cfo_hz, 19.5);
-                let sn = acquire_preamble(rx_bb, self.fs_bb, true, max_cfo_hz, 19.5);
-                match (sw.detected, sn.detected) {
-                    (true, true) => {
-                        if sw.metric_z >= sn.metric_z {
-                            sw
-                        } else {
-                            sn
+        // 1. Async LFSR preamble acquisition (with local-block-kurtosis pre-blanking rescue ONLY
+        // when initial acquisition fails under severe impulsive QRN).
+        let run_acq = |buf: &[Complex64]| -> SyncAcquisition {
+            match mode {
+                DecodeMode::Wide => acquire_preamble(buf, self.fs_bb, false, max_cfo_hz, 19.5),
+                DecodeMode::Narrow => acquire_preamble(buf, self.fs_bb, true, max_cfo_hz, 19.5),
+                DecodeMode::Auto => {
+                    let sw = acquire_preamble(buf, self.fs_bb, false, max_cfo_hz, 19.5);
+                    let sn = acquire_preamble(buf, self.fs_bb, true, max_cfo_hz, 19.5);
+                    match (sw.detected, sn.detected) {
+                        (true, true) => {
+                            if sw.metric_z >= sn.metric_z {
+                                sw
+                            } else {
+                                sn
+                            }
                         }
-                    }
-                    (true, false) => sw,
-                    (false, true) => sn,
-                    (false, false) => {
-                        if sw.metric_z >= sn.metric_z {
-                            sw
-                        } else {
-                            sn
+                        (true, false) => sw,
+                        (false, true) => sn,
+                        (false, false) => {
+                            if sw.metric_z >= sn.metric_z {
+                                sw
+                            } else {
+                                sn
+                            }
                         }
                     }
                 }
             }
         };
+        let mut sync = run_acq(rx_bb);
+        if !sync.detected && blk_cfg.enabled {
+            let (pre_clean, fired) = apply_pre_acq_qrn_blanker(rx_bb, &blk_cfg);
+            if fired {
+                let retry_sync = run_acq(&pre_clean);
+                if retry_sync.detected {
+                    sync = retry_sync;
+                }
+            }
+        }
 
         if !sync.detected {
             return HarqRxResult::no_sync(sync, carrier_hz);
@@ -1264,7 +1277,10 @@ impl HarqPhyModem {
         let key: SoftBufKey = (hdr.callsign.clone(), hdr.seq_num, hdr.gear_id, hdr.payload_len);
         let has_existing = self.soft_buf.contains_key(&key);
 
-        // Fast path: fresh self-decodable RV0 or RV3 tries 3-pass Turbo TV-MMSE/FDE first
+        // Fast path: fresh self-decodable RV0 or RV3 tries 3-pass Turbo TV-MMSE/FDE first.
+        // Preserve the best 3-pass turbo `raw_decoded_bytes` on failure so partial-burst
+        // `DATA_BURST` salvage gets 3-pass BICM-ID/DD-CIR quality even when overall CRC fails.
+        let mut best_turbo_fail_raw: Option<(f64, Vec<u8>)> = None;
         if (rv == 0 || rv == 3) && !has_existing {
             for (prep_idx, prep) in preps.iter().enumerate() {
                 let fast = equalize_and_decode_blocks(
@@ -1283,7 +1299,7 @@ impl HarqPhyModem {
                     blk_cfg.llr_clip,
                 );
                 let mut fast = fast;
-                let raw_bytes = bits_to_bytes(&fast.info_bits);
+                let mut raw_bytes = bits_to_bytes(&fast.info_bits);
                 let (mut payload, mut pay_ok) =
                     unpack_payload_with_crc32(&raw_bytes, hdr.payload_len as usize);
                 let eff_coh = if prep_idx == 0 && !notch_omegas.is_empty() {
@@ -1331,6 +1347,7 @@ impl HarqPhyModem {
                                     && alt.evm_db < fast.evm_db - 0.25)
                             {
                                 fast = alt;
+                                raw_bytes = alt_raw;
                                 payload = alt_pay;
                                 pay_ok = true;
                             }
@@ -1369,6 +1386,14 @@ impl HarqPhyModem {
                         eq_symbols: fast.eq_data[..eq_cap].to_vec(),
                         short_sack: None,
                     };
+                }
+                let plen = hdr.payload_len as usize;
+                let cand_raw = raw_bytes[..plen.min(raw_bytes.len())].to_vec();
+                if best_turbo_fail_raw
+                    .as_ref()
+                    .is_none_or(|(best_evm, _)| fast.evm_db < *best_evm)
+                {
+                    best_turbo_fail_raw = Some((fast.evm_db, cand_raw));
                 }
             }
         }
@@ -1494,6 +1519,16 @@ impl HarqPhyModem {
             self.soft_buf.insert(key, entry);
         }
 
+        let final_raw_dec_bytes = if pay_ok {
+            Vec::new()
+        } else if rv_count == 1 {
+            best_turbo_fail_raw
+                .map(|(_, bytes)| bytes)
+                .unwrap_or(raw_dec_bytes)
+        } else {
+            raw_dec_bytes
+        };
+
         let eq_cap = eq.eq_data.len().min(512);
         HarqRxResult {
             detected: true,
@@ -1521,7 +1556,7 @@ impl HarqPhyModem {
             carrier_hz,
             sync: Some(sync),
             tracking: Some(trk_full),
-            raw_decoded_bytes: if pay_ok { Vec::new() } else { raw_dec_bytes },
+            raw_decoded_bytes: final_raw_dec_bytes,
             eq_symbols: eq.eq_data[..eq_cap].to_vec(),
             short_sack: None,
         }

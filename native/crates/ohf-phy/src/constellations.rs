@@ -365,6 +365,85 @@ pub fn demap_llr_max_log(
     llrs
 }
 
+/// Extrinsic max-log BICM-ID demapper using a-priori bit LLRs from the previous turbo pass.
+///
+/// For each symbol `s`, incorporates `sum_{j != b} +/- 0.5 * L_a(j)` into the symbol metric so
+/// known/confident sibling bits within the same `8-PSK`/`16..128-APSK` symbol sharpen the extrinsic
+/// LLR of bit `b`. Falls back to [`demap_llr_max_log`] for `m <= 2` (where Gray-coded BPSK/QPSK
+/// bits are orthogonal and have zero BICM-ID gain).
+pub fn demap_llr_max_log_apriori(
+    symbols: &[Complex64],
+    noise_var: &[f64],
+    apriori_llrs: &[f64],
+    c: &Constellation,
+    start_index: usize,
+    llr_clip: f64,
+) -> Vec<f64> {
+    let m = c.bits_per_symbol;
+    if m <= 2 {
+        return demap_llr_max_log(symbols, noise_var, c, start_index, llr_clip);
+    }
+    let n_sym = symbols.len();
+    assert_eq!(n_sym, noise_var.len());
+    assert_eq!(apriori_llrs.len(), n_sym * m);
+    let order = c.order();
+    assert!(m <= 7 && order == (1usize << m));
+
+    let mut llrs = vec![0.0f64; n_sym * m];
+    let mut la = [0.0f64; 8];
+    let mut ap_metric = [0.0f64; 128];
+
+    for s in 0..n_sym {
+        let base = s * m;
+        for b in 0..m {
+            la[b] = apriori_llrs[base + b].clamp(-12.0, 12.0);
+        }
+        // Build symbol a-priori log-probability `sum_j (+0.5*la[j] if bit_j==0 else -0.5*la[j])`
+        // in O(2^m) additions using MSB-first doubling.
+        ap_metric[0] = 0.0;
+        let mut cur_len = 1usize;
+        for &la_b in la.iter().take(m) {
+            let half = 0.5 * la_b;
+            for idx in (0..cur_len).rev() {
+                let v = ap_metric[idx];
+                ap_metric[2 * idx] = v + half;
+                ap_metric[2 * idx + 1] = v - half;
+            }
+            cur_len *= 2;
+        }
+
+        let inv_nv = 1.0 / noise_var[s].max(1e-9);
+        let yr = symbols[s].re;
+        let yi = symbols[s].im;
+        let mut max0 = [f64::NEG_INFINITY; 8];
+        let mut max1 = [f64::NEG_INFINITY; 8];
+
+        for (k, &ap_k) in ap_metric.iter().enumerate().take(order) {
+            let dr = yr - c.points_re[k];
+            let di = yi - c.points_im[k];
+            let tot = -((dr * dr + di * di) * inv_nv) + ap_k;
+            for b in 0..m {
+                if ((k >> (m - 1 - b)) & 1) == 0 {
+                    if tot > max0[b] {
+                        max0[b] = tot;
+                    }
+                } else if tot > max1[b] {
+                    max1[b] = tot;
+                }
+            }
+        }
+
+        for b in 0..m {
+            let mut ext = (max0[b] - max1[b]) - la[b];
+            if llr_clip > 0.0 {
+                ext = ext.clamp(-llr_clip, llr_clip);
+            }
+            llrs[base + b] = ext;
+        }
+    }
+    llrs
+}
+
 /// Compute soft symbol mean `E[x]` and variance `Var(x)` from bit LLRs for Iterative Turbo-FDE.
 pub fn soft_symbols_from_llrs(
     llrs: &[f64],
@@ -553,6 +632,39 @@ mod tests {
                     ev[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bicm_id_apriori_demapper_sharpens_extrinsic_llrs_for_m_ge_3() {
+        for &cid in &[ConstellationId::Psk8, ConstellationId::Apsk16] {
+            let c = get_constellation(cid);
+            let m = c.bits_per_symbol;
+            // Zero a-priori must match standard max-log bit-for-bit.
+            let syms = vec![c.points[0] + Complex64::new(0.08, -0.05), c.points[3] + Complex64::new(-0.07, 0.04)];
+            let nv = vec![0.15, 0.15];
+            let zeros = vec![0.0; syms.len() * m];
+            let base = demap_llr_max_log(&syms, &nv, c, 0, 20.0);
+            let ap0 = demap_llr_max_log_apriori(&syms, &nv, &zeros, c, 0, 20.0);
+            for (a, b) in base.iter().zip(ap0.iter()) {
+                assert!((a - b).abs() < 1e-12, "{cid:?}: zero apriori diverged ({a} vs {b})");
+            }
+            // Providing strong correct sibling-bit a-priori for all bits except bit 0 of symbol 0
+            // (placed halfway toward a neighbor with opposite bit 0) must keep sign accurate and
+            // yield non-trivial extrinsic refinement.
+            let mut ap = vec![0.0; m];
+            for (b, slot) in ap.iter_mut().enumerate().take(m).skip(1) {
+                *slot = if c.bit_labels[b] == 0 { 10.0 } else { -10.0 };
+            }
+            let y_noisy = vec![c.points[0] * 0.85 + Complex64::new(-0.05, 0.10)];
+            let l_base = demap_llr_max_log(&y_noisy, &[0.12], c, 0, 20.0);
+            let l_ext = demap_llr_max_log_apriori(&y_noisy, &[0.12], &ap, c, 0, 20.0);
+            assert!(
+                l_ext[0] > 0.0 && l_ext[0] >= l_base[0] - 1e-6,
+                "{cid:?}: expected correct extrinsic bit-0 sign/refinement (base={:.3}, ext={:.3})",
+                l_base[0],
+                l_ext[0]
+            );
         }
     }
 }

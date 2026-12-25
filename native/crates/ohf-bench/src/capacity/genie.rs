@@ -28,6 +28,20 @@ pub fn exact_burst_duration_sec(gear: GearId, payload_bytes: usize, rv: u8) -> f
     (total_syms as f64) / geom.baud
 }
 
+/// Exact transmitted air-time duration (seconds) of a Phase B Compact Narrow Short-SACK
+/// (`8`-block QPSK `1.54 s` or `12`-block `pi/2-BPSK` `1.94 s`), matching
+/// `HarqPhyModem::encode_narrow_short_sack`.
+pub fn exact_short_sack_duration_sec(robust_bpsk: bool) -> f64 {
+    let geom = mode_geom(true);
+    let n_blocks = if robust_bpsk {
+        ohf_phy::SHORT_SACK_ROBUST_BLOCKS
+    } else {
+        ohf_phy::SHORT_SACK_FAST_BLOCKS
+    };
+    let total_syms = PREAMBLE_LEN_SYMS + geom.n_uw + n_blocks * geom.n_block() + RRC_SPAN_SYM;
+    (total_syms as f64) / geom.baud
+}
+
 /// Wire bytes required for a full `DATA_BURST` (or single `DATA` frame) at `gear` with `n_subframes`.
 pub fn data_burst_wire_and_app_bytes_with_subs(gp: &GearProfile, n_subframes: usize) -> (usize, usize) {
     let subs = n_subframes.max(1);
@@ -88,13 +102,13 @@ pub fn effective_post_eq_sinr_db(
     }
 
     // Frequency-selective multipath fading penalty (Rayleigh notch loss for fixed-rate burst;
-    // >=1.5 ms spread adds passband frequency diversity for the 3-pass Turbo-FDE + LDPC decoder).
+    // calibrated to the 3-pass Turbo TV-MMSE + Wiener UW + BICM-ID + 40-iter LDPC decoder).
     let fade_penalty_db = if delay_spread_ms >= 1.5 {
-        2.0
+        1.2
     } else if delay_spread_ms >= 0.4 {
-        1.8
+        1.1
     } else if delay_spread_ms > 0.05 {
-        1.0
+        0.7
     } else {
         0.0
     };
@@ -110,7 +124,7 @@ fn frozen_phy_cliff_50_db(gear: GearId, narrow_session: bool) -> f64 {
     match gear {
         GearId::G0 => if narrow_session { -3.8 } else { -11.8 },
         GearId::N0 => -0.3,
-        GearId::N1 => if narrow_session { 2.2 } else { -4.6 },
+        GearId::N1 => if narrow_session { 2.2 } else { -5.6 },
         GearId::N1H => 5.2,
         GearId::N2 => 8.2,
         GearId::N2H => 9.6,
@@ -120,10 +134,10 @@ fn frozen_phy_cliff_50_db(gear: GearId, narrow_session: bool) -> f64 {
         GearId::G1 => -3.8,
         GearId::G2 => 2.7,
         GearId::G3 => 8.2,
-        GearId::G4 => 12.7,
-        GearId::G5 => 16.7,
-        GearId::G6 => 19.7,
-        GearId::G7 => 22.2,
+        GearId::G4 => 12.0,
+        GearId::G5 => 15.0,
+        GearId::G6 => 17.8,
+        GearId::G7 => 21.2,
     }
 }
 
@@ -192,7 +206,13 @@ pub fn evaluate_genie_ceilings(
         narrow_only,
     );
     let fading = delay_spread_ms > 0.05 || doppler_hz > 0.05;
-    let sack_dur = exact_burst_duration_sec(rev_control_gear, sack_wire_bytes(), 0);
+    // Phase B 500 Hz narrow sessions use Compact Narrow Short-SACK (1.54 s QPSK / 1.94 s BPSK)
+    // instead of a full 4.34 s N1 L2 SACK.
+    let sack_dur = if narrow_only {
+        exact_short_sack_duration_sec(rev_control_gear == GearId::G0)
+    } else {
+        exact_burst_duration_sec(rev_control_gear, sack_wire_bytes(), 0)
+    };
     let turnaround_rtt = 2.0 * ptt_turnaround_sec.max(0.0) + 2.0 * prop_delay_sec.max(0.0);
 
     let mut best_phy_bps = 0.0f64;
@@ -202,44 +222,60 @@ pub fn evaluate_genie_ceilings(
     let mut best_burst_dur = 1.0f64;
 
     for gp in ladder {
-        // In wide ladder, G0 runs narrow (400 Bd); adjust effective SNR scale only if narrow_only is false
+        // In wide ladder, G0/N1 run narrow (400 Bd); adjust effective SNR scale when wide session
         let eff_for_gear = if !narrow_only && gp.narrow_mode {
-            // G0 narrow has 400 Bd -> lower Doppler sensitivity per baud is offset by 100 ms block
             effective_post_eq_sinr_db(rx_snr_db, pa_evm_db, delay_spread_ms, doppler_hz, true)
         } else {
             eff_sinr
         };
-        let p_ok = gear_rv0_success_prob_for_mode(gp, eff_for_gear, fading, narrow_only);
-        // IR-HARQ-assisted PHY rate (consistent with the half-length RV1 repair model below)
-        let phy_rate = if p_ok >= 0.15 {
-            (gp.net_bps as f64) / (1.0 + (1.0 - p_ok) * 0.58)
-        } else {
-            (gp.net_bps as f64) * p_ok
-        };
+        // Smooth 4-RV Type-II IR-HARQ delivery model (replaces the legacy discontinuous
+        // `p_ok >= 0.15` 1-RV infinite-gain cliff):
+        //   RV0: base SINR (`1.00x` air)
+        //   RV1: +2.4 dB cumulative combining gain (`+0.58x` air + 1 SACK + RTT)
+        //   RV2: +3.9 dB cumulative combining gain (`+0.58x` air + 1 SACK + RTT)
+        //   RV3: +5.0 dB cumulative combining gain (`+1.00x` air + 1 SACK + RTT)
+        let p0 = gear_rv0_success_prob_for_mode(gp, eff_for_gear, fading, narrow_only);
+        let p1 = gear_rv0_success_prob_for_mode(gp, eff_for_gear + 2.4, fading, narrow_only).max(p0);
+        let p2 = gear_rv0_success_prob_for_mode(gp, eff_for_gear + 3.9, fading, narrow_only).max(p1);
+        let p3 = gear_rv0_success_prob_for_mode(gp, eff_for_gear + 5.0, fading, narrow_only).max(p2);
+
+        let exp_phy_air = 1.0 + (1.0 - p0) * 0.58 + (1.0 - p1) * 0.58 + (1.0 - p2) * 1.0;
+        let phy_rate = (gp.net_bps as f64) * p3 / exp_phy_air;
         if phy_rate > best_phy_bps {
             best_phy_bps = phy_rate;
         }
 
-        let subs = if !fading && !narrow_only && !gp.narrow_mode {
-            gp.steady_max_subframes()
+        let subs = if !narrow_only && !gp.narrow_mode {
+            if !fading {
+                gp.steady_max_subframes()
+            } else {
+                // Match live ACM's proven-clean fading burst cap so Genie-L2 is never gamed
+                match gp.gear_id {
+                    GearId::G2 => gp.max_subframes + 1,
+                    GearId::G3 | GearId::G4 | GearId::G5 => gp.max_subframes + 2,
+                    _ => gp.max_subframes,
+                }
+            }
         } else {
             gp.max_subframes
         };
         let (wire_b, app_b) = data_burst_wire_and_app_bytes_with_subs(gp, subs);
         let burst_dur = exact_burst_duration_sec(gp.gear_id, wire_b, 0);
-        // With IR-HARQ, a failed RV0 only needs a half-length RV1 repair (~0.55x burst_dur + 1 SACK)
-        let harq_extra = (1.0 - p_ok) * (0.58 * burst_dur + sack_dur + turnaround_rtt);
-        let cycle_sec = (burst_dur + sack_dur + turnaround_rtt + harq_extra).max(0.1);
-        let l2_rate = if p_ok >= 0.15 {
-            (app_b as f64 * 8.0) / cycle_sec
-        } else {
-            (app_b as f64 * 8.0 * p_ok) / cycle_sec
-        };
+        let rv1_extra = 0.58 * burst_dur + sack_dur + turnaround_rtt;
+        let rv3_extra = burst_dur + sack_dur + turnaround_rtt;
+        let cycle_sec = (burst_dur
+            + sack_dur
+            + turnaround_rtt
+            + (1.0 - p0) * rv1_extra
+            + (1.0 - p1) * rv1_extra
+            + (1.0 - p2) * rv3_extra)
+            .max(0.1);
+        let l2_rate = (app_b as f64 * 8.0 * p3) / cycle_sec;
 
         if l2_rate > best_l2_bps {
             best_l2_bps = l2_rate;
             best_gear = gp.gear_id;
-            best_prob = p_ok;
+            best_prob = p0;
             best_burst_dur = burst_dur;
         }
     }

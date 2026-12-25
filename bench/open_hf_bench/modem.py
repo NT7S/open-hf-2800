@@ -13,9 +13,16 @@ _SIM_DIR = _REPO_ROOT / "sim"
 if str(_SIM_DIR) not in sys.path:
     sys.path.insert(0, str(_SIM_DIR))
 
-from open_hf_sim.blanker import apply_qrn_blanker
+from open_hf_sim.blanker import apply_pre_acq_qrn_blanker, apply_qrn_blanker
 from open_hf_sim.config import BlankerConfig, GearSpec, SimConfig
-from open_hf_sim.constellations import demap_hard, demap_llr, get_constellation, map_bits, soft_symbols_from_llrs
+from open_hf_sim.constellations import (
+    demap_hard,
+    demap_llr,
+    demap_llr_max_log_apriori,
+    get_constellation,
+    map_bits,
+    soft_symbols_from_llrs,
+)
 from open_hf_sim.fec import get_ldpc_code
 from open_hf_sim.filters import SpectralMetrics, measure_spectrum_and_acpr, rrc_upsample_filter
 from open_hf_sim.l1_tables import IR_EXT_BITS, INTERLEAVER_TAG_HEADER, closed_form_interleaver, lfsr_filler_bits
@@ -51,6 +58,145 @@ from .sync import (
 )
 
 H_PROFILE_BINS = 16
+
+
+def _wiener_temporal_weights(
+    u_indices: list[int],
+    t_query: float,
+    coh: float,
+    noise_ratio: float,
+) -> tuple[np.ndarray, float]:
+    """Exact ITU-R F.1487 Gaussian-Doppler Wiener temporal filter (matches Rust equalizer.rs)."""
+    m = len(u_indices)
+    if m == 0:
+        return np.zeros(0, dtype=np.float64), 1.0
+    if m == 1:
+        return np.ones(1, dtype=np.float64), 1.0
+    rho = float(np.clip(coh, 0.05, 0.9999))
+    nr = float(np.clip(noise_ratio, 1e-5, 2.0))
+    u_arr = np.asarray(u_indices, dtype=np.float64)
+    dt_q = t_query - u_arr
+    r = np.power(rho, dt_q * dt_q)
+    dt = u_arr[:, None] - u_arr[None, :]
+    a = np.power(rho, dt * dt)
+    a[np.arange(m), np.arange(m)] += nr
+    w = np.linalg.solve(a, r)
+    pred_var = float(np.clip(1.0 - float(np.dot(r, w)), 1e-6, 1.0))
+    w_sum = float(np.sum(w))
+    if coh >= 0.985 and abs(w_sum) > 0.25:
+        w = w / w_sum
+    return w, pred_var
+
+
+def _wiener_uw_window(k: int, n_blocks: int, max_taps: int) -> list[int]:
+    """Select `m` contiguous UW indices in `0..=n_blocks` centered on block `k` (matches Rust)."""
+    n_uws = n_blocks + 1
+    m = min(max(1, min(6, max_taps)), n_uws)
+    half = m // 2
+    if k + 1 < half:
+        lo = 0
+    elif k + 1 - half + m > n_uws:
+        lo = n_uws - m
+    else:
+        lo = k + 1 - half
+    return list(range(lo, lo + m))
+
+
+def _sparse_uw_toeplitz(
+    n_uw: int,
+    l_pre: int,
+    l_post: int,
+    lags: list[int],
+    zc_root: int = 5,
+) -> tuple[np.ndarray, int]:
+    """Build sparse UW Toeplitz matrix for `lags` over strictly ISI-free rows `[l_post .. n_uw - l_pre)`."""
+    uw = zadoff_chu_sequence(n_uw, root=zc_root)
+    n_start = l_post
+    n_obs = max(0, n_uw - l_pre - l_post)
+    rows = n_start + np.arange(n_obs, dtype=np.int64)
+    u = np.column_stack([uw[rows - int(lag)] for lag in lags]).astype(np.complex128)
+    return u, n_start
+
+
+def _detect_wide_extended_echo(
+    rx_syms: np.ndarray,
+    n_blocks: int,
+    n_data: int,
+    n_uw: int,
+    l_pre: int,
+    l_post: int,
+    h_ls_all: np.ndarray,
+    pdp: np.ndarray,
+    zc_root: int = 5,
+) -> tuple[int, int, list[int]] | None:
+    """Detect unmodeled wide-mode causal long-path echoes (+12..+16 sym = 5.0..6.67 ms; matches Rust)."""
+    if n_data <= 48 or n_uw != 32 or l_post != 11 or n_blocks == 0:
+        return None
+    n_block = n_data + n_uw
+    n_taps = l_pre + l_post + 1
+    p_main = float(np.max(pdp)) if len(pdp) else 0.0
+    if p_main <= 1e-12:
+        return None
+    uw = zadoff_chu_sequence(n_uw, root=zc_root)
+    n_uws = n_blocks + 1
+    row_hi = n_uw - 2  # l_pre_ext = 2
+
+    # Precompute 15-tap UW convolution matrix on rows 0..row_hi
+    u_full = np.zeros((row_hi, n_taps), dtype=np.complex128)
+    for row in range(row_hi):
+        for t in range(n_taps):
+            src = row - (t - l_pre)
+            if 0 <= src < n_uw:
+                u_full[row, t] = uw[src]
+
+    # Collect per-UW residuals on rows 0..row_hi
+    res_all = np.empty((n_uws, row_hi), dtype=np.complex128)
+    for k in range(n_uws):
+        base = k * n_block
+        res_all[k] = rx_syms[base : base + row_hi] - u_full @ h_ls_all[k]
+
+    best_lag = 0
+    best_pwr = 0.0
+    for lag in range(12, 17):
+        if row_hi <= lag + 4:
+            continue
+        length = float(row_hi - lag)
+        u_seg = uw[0 : row_hi - lag]
+        dots = res_all[:, lag:row_hi] @ np.conj(u_seg)
+        mean_p = float(np.mean((dots.real ** 2 + dots.imag ** 2) / (length * length)))
+        if mean_p > best_pwr:
+            best_pwr = mean_p
+            best_lag = lag
+
+    if best_lag == 0 or best_pwr < 0.08 * p_main:
+        return None
+
+    l_pre_ext = 2
+    l_post_ext = min(best_lag + 1, 16)
+    lags = list(range(-2, 4))
+    late_lo = max(4, best_lag - 2)
+    late_hi = min(l_post_ext, best_lag + 1)
+    lags.extend(range(late_lo, late_hi + 1))
+
+    u_sp, n_start_ext = _sparse_uw_toeplitz(n_uw, l_pre_ext, l_post_ext, lags, zc_root=zc_root)
+    n_obs_ext, n_cols = u_sp.shape
+    if n_obs_ext <= n_cols + 1:
+        return None
+    uh_sp = u_sp.conj().T
+    pinv_sp = np.linalg.solve(uh_sp @ u_sp + 1e-4 * np.eye(n_cols, dtype=np.complex128), uh_sp)
+
+    res_old = float(np.sum(np.abs(res_all[:, n_start_ext : n_start_ext + n_obs_ext]) ** 2))
+    res_new = 0.0
+    for k in range(n_uws):
+        base = k * n_block
+        y_obs = rx_syms[base + n_start_ext : base + n_start_ext + n_obs_ext]
+        hk_sp = pinv_sp @ y_obs
+        r_sp = y_obs - u_sp @ hk_sp
+        res_new += float(np.sum(r_sp.real ** 2 + r_sp.imag ** 2))
+
+    if res_new < 0.65 * res_old:
+        return l_pre_ext, l_post_ext, lags
+    return None
 
 
 def summarize_h_profile_db(h_blocks: np.ndarray, bins: int = H_PROFILE_BINS) -> list[float]:
@@ -418,17 +564,53 @@ class BenchModem:
 
         # Average power delay profile (thresholded against noise floor so AWGN reports ~0.0 ms)
         pdp = np.mean(h_arr.real ** 2 + h_arr.imag ** 2, axis=0)
-        p_max = float(np.max(pdp))
-        thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(n_obs, 1)))
-        active = pdp >= thresh
-        if not np.any(active) and n_taps > 0:
-            active[int(np.argmax(pdp))] = True
+
+        # If a wide-mode long-path echo (+12..+16 sym = 5.0..6.67 ms) is present beyond l_post=11,
+        # measure RMS delay spread and Doppler coherence on the sparse extended CIR (matches Rust).
+        ext = _detect_wide_extended_echo(
+            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, h_arr, pdp, zc_root=self.ZC_ROOT
+        )
+        if ext is not None:
+            eff_l_pre, eff_l_post, sp_lags = ext
+            u_sp, n_start_e = _sparse_uw_toeplitz(n_uw, eff_l_pre, eff_l_post, sp_lags, zc_root=self.ZC_ROOT)
+            eff_n_obs, n_cols = u_sp.shape
+            uh_sp = u_sp.conj().T
+            pinv_sp = np.linalg.solve(uh_sp @ u_sp + 1e-4 * np.eye(n_cols, dtype=np.complex128), uh_sp)
+            eff_n_taps = eff_l_pre + eff_l_post + 1
+            eff_h_arr = np.zeros((n_blocks + 1, eff_n_taps), dtype=np.complex128)
+            eff_pdp = np.zeros(eff_n_taps, dtype=np.float64)
+            res_e: list[float] = []
+            dof_e = max(eff_n_obs - n_cols, 1)
+            inv_k = 1.0 / float(n_blocks + 1)
+            for k in range(n_blocks + 1):
+                off = k * n_block + n_start_e
+                y_obs = rx_syms[off : off + eff_n_obs]
+                hk = pinv_sp @ y_obs
+                r_sp = y_obs - u_sp @ hk
+                res_e.append(float(np.sum(r_sp.real ** 2 + r_sp.imag ** 2)) / float(dof_e))
+                for c, lag in enumerate(sp_lags):
+                    t = lag + eff_l_pre
+                    eff_h_arr[k, t] = hk[c]
+                    eff_pdp[t] += float(hk[c].real ** 2 + hk[c].imag ** 2) * inv_k
+            est_noise_var = max(float(np.median(res_e)), 1e-8)
+            eff_tr_gains = np.zeros(eff_n_taps, dtype=np.float64)
+            for c, lag in enumerate(sp_lags):
+                t = lag + eff_l_pre
+                eff_tr_gains[t] = float(np.sum(pinv_sp[c].real ** 2 + pinv_sp[c].imag ** 2))
+        else:
+            eff_l_pre, eff_l_post, eff_n_taps, eff_n_obs = l_pre, l_post, n_taps, n_obs
+            eff_h_arr, eff_pdp = h_arr, pdp
+            eff_tr_gains = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
+
+        p_max = float(np.max(eff_pdp))
+        thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(eff_n_obs, 1)))
+        active = eff_pdp >= thresh
+        if not np.any(active) and eff_n_taps > 0:
+            active[int(np.argmax(eff_pdp))] = True
 
         # Active-tap LS-noise-debiased adjacent-UW temporal coherence (matches ohf-phy::equalizer).
-        # Uses Re(sum) (post-CFO-removal) so an uncompensated residual phase rotation or mid-burst
-        # CFO step drops the coherence reported to ACM instead of masquerading as static ~1.0.
         if n_blocks >= 2:
-            h_act = h_arr[:, active]
+            h_act = eff_h_arr[:, active]
             num_mean = max(0.0, float(np.real(np.sum(np.conj(h_act[:-1]) * h_act[1:])))) / float(n_blocks)
             p_tot = 0.5 * float(
                 np.mean(
@@ -436,18 +618,17 @@ class BenchModem:
                     + np.sum(h_act[1:].real ** 2 + h_act[1:].imag ** 2, axis=1)
                 )
             )
-            p_sub = pinv_ls[active, :]
-            tr_active = float(np.sum(p_sub.real ** 2 + p_sub.imag ** 2))
+            tr_active = float(np.sum(eff_tr_gains[active]))
             den_deb = max(p_tot - est_noise_var * tr_active, 0.15 * p_tot, 1e-12)
             coh = float(np.clip(num_mean / den_deb, 0.0, 1.0))
         else:
             coh = 1.0
 
-        p_clean = np.where(pdp >= thresh, pdp, 0.0)
+        p_clean = np.where(eff_pdp >= thresh, eff_pdp, 0.0)
         p_sum = float(np.sum(p_clean))
         if p_sum <= 1e-12:
             return 0.0, coh
-        lags_ms = (np.arange(-l_pre, l_post + 1, dtype=np.float64) / float(baud)) * 1000.0
+        lags_ms = (np.arange(-eff_l_pre, eff_l_post + 1, dtype=np.float64) / float(baud)) * 1000.0
         tau_mean = float(np.sum(p_clean * lags_ms)) / p_sum
         tau_var = float(np.sum(p_clean * ((lags_ms - tau_mean) ** 2))) / p_sum
         return float(math.sqrt(max(tau_var, 0.0))), coh
@@ -495,10 +676,22 @@ class BenchModem:
         if coh < 0.94:
             return rx_syms, 0.0, 0.0
 
+        n_uws = n_blocks + 1
         y_all = np.concatenate(obs_list)
         t_all = np.concatenate(t_list)
-        h_mean = np.mean(h_arr, axis=0)
-        yhat_all = np.tile(U @ h_mean, n_blocks + 1)
+        use_local_cir = coh < 0.998 and n_uws >= 6
+
+        def _build_yhat(h_per_uw: np.ndarray) -> np.ndarray:
+            if use_local_cir:
+                parts = []
+                for k in range(n_uws):
+                    lo = max(0, k - 2)
+                    hi = min(n_uws, k + 3)
+                    parts.append(U @ np.mean(h_per_uw[lo:hi], axis=0))
+                return np.concatenate(parts)
+            return np.tile(U @ np.mean(h_per_uw, axis=0), n_uws)
+
+        yhat_all = _build_yhat(h_arr)
         resid0 = y_all - yhat_all
         y_norm = max(float(np.vdot(yhat_all, yhat_all).real), 1e-12)
 
@@ -524,13 +717,17 @@ class BenchModem:
         if n_h == 0 or len(y_all) < 4 * (n_taps + n_h):
             return rx_syms, 0.0, 0.0
 
-        # Alternating LS jointly refines static CIR and multiplicative hum harmonics on UW samples only
+        # Alternating LS jointly refines CIR (static or 5-UW moving average) and multiplicative hum harmonics
         g_uw = np.ones_like(y_all)
         c_hum = np.zeros(n_h, dtype=np.complex128)
         for _ in range(3):
-            y_corr = (y_all / g_uw).reshape(n_blocks + 1, n_obs)
-            h_mean = pinv_ls @ np.mean(y_corr, axis=0)
-            yhat_all = np.tile(U @ h_mean, n_blocks + 1)
+            y_corr = (y_all / g_uw).reshape(n_uws, n_obs)
+            if use_local_cir:
+                h_corr = (pinv_ls @ y_corr.T).T
+                yhat_all = _build_yhat(h_corr)
+            else:
+                h_mean = pinv_ls @ np.mean(y_corr, axis=0)
+                yhat_all = np.tile(U @ h_mean, n_uws)
             r_now = y_all - yhat_all
             B = np.column_stack([yhat_all * np.exp(2j * np.pi * fh * t_all) for fh in harm_freqs])
             c_hum, _, _, _ = np.linalg.lstsq(B, r_now, rcond=None)
@@ -539,12 +736,14 @@ class BenchModem:
         p_before = float(np.sum(resid0.real ** 2 + resid0.imag ** 2))
         r_after = y_all - g_uw * yhat_all
         p_after = float(np.sum(r_after.real ** 2 + r_after.imag ** 2))
-        dof_den = max(len(y_all) - n_taps - n_h, 1)
+        eff_cir_params = min(n_taps * ((n_uws + 4) // 5), len(y_all) // 2) if use_local_cir else n_taps
+        dof_den = max(len(y_all) - eff_cir_params - n_h, 1)
         f_stat = ((p_before - p_after) / float(n_h)) / max(p_after / float(dof_den), 1e-12)
         gain_db = 10.0 * math.log10(max(p_before, 1e-12) / max(p_after, 1e-12))
 
-        max_mod = float(np.max(np.abs(g_uw - 1.0)))
-        if f_stat < 8.0 or gain_db < 0.8 or max_mod > 0.35:
+        g_finite = bool(np.all(np.isfinite(g_uw)) and np.all(np.abs(g_uw) >= 0.25))
+        max_mod = float(np.max(np.abs(g_uw - 1.0))) if g_finite else float("inf")
+        if not (g_finite and f_stat >= 8.0 and gain_db >= 0.8 and max_mod <= 0.35):
             return rx_syms, 0.0, 0.0
 
         t_full = np.arange(len(rx_syms), dtype=np.float64) / baud
@@ -553,26 +752,78 @@ class BenchModem:
             g_full += ch * np.exp(2j * np.pi * fh * t_full)
         return rx_syms / g_full, best_f0, gain_db
 
+    def _subtract_single_cw_tone(
+        self,
+        rx_syms: np.ndarray,
+        omega_init: float,
+    ) -> tuple[np.ndarray, float]:
+        """Coherent frequency-refined additive CW/carrier subtraction (zero ISI, matches Rust hum.rs)."""
+        cur = np.asarray(rx_syms, dtype=np.complex128)
+        n = len(cur)
+        if n < 32:
+            return cur.copy(), float(omega_init)
+
+        span = (2.0 * math.pi) / 128.0
+        seg_len = min(64, n)
+        n_segs = max(1, n // seg_len)
+        seg_mat = cur[: n_segs * seg_len].reshape(n_segs, seg_len)
+        idx_s = np.arange(seg_len, dtype=np.float64)
+
+        best_omega = float(omega_init)
+        best_score = -1.0
+        for step in range(17):
+            cand = float(omega_init) + (float(step) - 8.0) * (span / 8.0)
+            osc = np.exp(-1j * cand * idx_s)
+            acc = seg_mat @ osc
+            score = float(np.sum(acc.real ** 2 + acc.imag ** 2))
+            if score > best_score:
+                best_score = score
+                best_omega = cand
+
+        idx_n = np.arange(n, dtype=np.float64)
+        mix_down = np.exp(-1j * best_omega * idx_n)
+        z = cur * mix_down
+        mean_z = complex(np.mean(z))
+        tot_pwr = float(np.mean(z.real ** 2 + z.imag ** 2))
+
+        z_segs = z[: n_segs * seg_len].reshape(n_segs, seg_len)
+        bmeans = np.mean(z_segs, axis=1)
+        blk_pwr = float(np.mean(bmeans.real ** 2 + bmeans.imag ** 2))
+
+        out = cur.copy()
+        if abs(mean_z) ** 2 >= 0.75 * max(blk_pwr, 1e-18):
+            out -= mean_z * np.conj(mix_down)
+            return out, best_omega
+
+        half_w = min(32, (n - 1) // 2)
+        win_len = 2 * half_w + 1
+        m_arr = np.arange(win_len, dtype=np.float64)
+        win = 0.5 * (1.0 - np.cos(2.0 * math.pi * (m_arr + 1.0) / float(win_len + 1)))
+        win_sum = max(float(np.sum(win)), 1e-12)
+        win_sq_sum = float(np.sum(win * win))
+        win /= win_sum
+        enbw_ratio = win_sq_sum / max(win_sum * win_sum, 1e-18)
+
+        # Zero-phase Hann lowpass envelope with exact edge-weight normalization (matches Rust)
+        num_env = np.convolve(z, win, mode="same")
+        den_env = np.maximum(np.convolve(np.ones(n, dtype=np.float64), win, mode="same"), 1e-12)
+        env = num_env / den_env
+        env_pwr = float(np.mean(env.real ** 2 + env.imag ** 2))
+        p_bg = max(tot_pwr - env_pwr, 0.05 * tot_pwr, 1e-18) * enbw_ratio
+        p_i = env.real ** 2 + env.imag ** 2
+        gain = np.where(p_i > 1e-18, np.clip((p_i - 2.0 * p_bg) / np.maximum(p_i, 1e-18), 0.0, 1.0), 0.0)
+        out -= (env * gain) * np.conj(mix_down)
+        return out, best_omega
+
     def _apply_narrowband_notches(
         self,
         rx_syms: np.ndarray,
         omegas: list[float],
     ) -> np.ndarray:
-        """Apply causal 1st-order IIR CW notches at `omegas` (rad/sym), matching Rust `apply_narrowband_notches`."""
-        pole_r = 0.86
-        gain = 0.5 * (1.0 + pole_r)
+        """Remove CW/carrier tones at `omegas` (rad/sym) via coherent additive subtraction (matches Rust)."""
         cur = np.array(rx_syms, dtype=np.complex128, copy=True)
         for omega0 in omegas:
-            z0 = complex(math.cos(omega0), math.sin(omega0))
-            p0 = z0 * pole_r
-            x_prev = 0j
-            y_prev = 0j
-            for i in range(len(cur)):
-                x_cur = complex(cur[i])
-                y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev
-                x_prev = x_cur
-                y_prev = y_cur
-                cur[i] = y_cur
+            cur, _ = self._subtract_single_cw_tone(cur, omega0)
         return cur
 
     def _suppress_narrowband_qrm_with_omegas(
@@ -626,8 +877,8 @@ class BenchModem:
             denom = ym - 2.0 * y0 + yp
             delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / denom)) if abs(denom) > 1e-12 else 0.0
             omega0 = 2.0 * math.pi * ((best_bin + delta) / float(n_fft))
-            cur = self._apply_narrowband_notches(cur, [omega0])
-            omegas.append(omega0)
+            cur, omega_ref = self._subtract_single_cw_tone(cur, omega0)
+            omegas.append(omega_ref)
 
         return cur, omegas
 
@@ -678,38 +929,102 @@ class BenchModem:
             pdp += hk_p
         pdp /= float(n_blocks + 1)
 
-        est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
-        est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
-        tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
-        est_sig_pwr = max(
-            est_sig_raw - est_noise_var * float(np.sum(tap_noise_gain)),
-            0.05 * est_sig_raw,
-            1e-18,
+        # Residual-detected sparse extended-lag CIR for wide-mode long-path echoes (+12..+16 sym = 5.0..6.67 ms)
+        ext = _detect_wide_extended_echo(
+            rx_syms, n_blocks, n_data, n_uw, l_pre, l_post, h_ls_all, pdp, zc_root=self.ZC_ROOT
         )
-        if n_data <= 48:
-            est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
-            tap_floor = max(est_sig_pwr * 1e-3, 1e-18)
-            reg_max = 1e3
-        else:
-            est_snr_db = 10.0 * math.log10(est_sig_raw / est_noise_var)
-            tap_floor = max(est_sig_pwr * 1e-5, 1e-18)
-            reg_max = 1e4
-        tap_prior = np.maximum(pdp - est_noise_var * tap_noise_gain, tap_floor)
-        tap_prior[l_pre] = max(float(tap_prior[l_pre]), max(est_sig_pwr / float(n_taps), 1e-18))
-        regs = np.clip(est_noise_var / tap_prior, 1e-6, reg_max)
-        pinv_lmmse = np.linalg.solve(Uh @ U + np.diag(regs.astype(np.complex128)), Uh)
+        if ext is not None:
+            eff_l_pre, eff_l_post, sp_lags = ext
+            u_sp, eff_n_start = _sparse_uw_toeplitz(n_uw, eff_l_pre, eff_l_post, sp_lags, zc_root=self.ZC_ROOT)
+            eff_n_obs, n_cols = u_sp.shape
+            uh_sp = u_sp.conj().T
+            gram0_sp = uh_sp @ u_sp
+            pinv_ls_sp = np.linalg.solve(gram0_sp + 1e-4 * np.eye(n_cols, dtype=np.complex128), uh_sp)
+            eff_n_taps = eff_l_pre + eff_l_post + 1
+            h_ls_all = np.zeros((n_blocks + 1, eff_n_taps), dtype=np.complex128)
+            pdp_sp = np.zeros(n_cols, dtype=np.float64)
+            pdp = np.zeros(eff_n_taps, dtype=np.float64)
+            resid_pwrs = []
+            sig_pwrs = []
+            dof_e = max(eff_n_obs - n_cols, 1)
+            inv_k = 1.0 / float(n_blocks + 1)
+            for k in range(n_blocks + 1):
+                off = k * n_block + eff_n_start
+                y_obs = rx_syms[off : off + eff_n_obs]
+                hk = pinv_ls_sp @ y_obs
+                res = y_obs - u_sp @ hk
+                resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof_e))
+                hk_p = hk.real ** 2 + hk.imag ** 2
+                sig_pwrs.append(float(np.sum(hk_p)))
+                pdp_sp += hk_p * inv_k
+                for c, lag in enumerate(sp_lags):
+                    t = lag + eff_l_pre
+                    h_ls_all[k, t] = hk[c]
+                    pdp[t] += float(hk_p[c]) * inv_k
 
-        h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
-        for k in range(n_blocks + 1):
-            off = k * n_block
-            y_obs = rx_syms[off + n_start : off + n_start + n_obs]
-            h_uws[k] = pinv_lmmse @ y_obs
+            est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
+            est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
+            tg_sp = np.sum(pinv_ls_sp.real ** 2 + pinv_ls_sp.imag ** 2, axis=1)
+            tap_noise_gain = np.zeros(eff_n_taps, dtype=np.float64)
+            for c, lag in enumerate(sp_lags):
+                tap_noise_gain[lag + eff_l_pre] = float(tg_sp[c])
+            total_noise_gain = float(np.sum(tg_sp))
+            est_sig_pwr = max(est_sig_raw - est_noise_var * total_noise_gain, 0.05 * est_sig_raw, 1e-18)
+            est_snr_db = 10.0 * math.log10(est_sig_raw / est_noise_var)
+
+            tap_fl_e = max(est_sig_pwr * 1e-4, 1e-18)
+            main_fl_e = max(est_sig_pwr / float(n_cols), 1e-18)
+            tap_pdp = np.zeros(eff_n_taps, dtype=np.float64)
+            regs_sp = np.empty(n_cols, dtype=np.float64)
+            for c, lag in enumerate(sp_lags):
+                prior = max(float(pdp_sp[c]) - est_noise_var * float(tg_sp[c]), tap_fl_e)
+                if lag == 0:
+                    prior = max(prior, main_fl_e)
+                regs_sp[c] = float(np.clip(est_noise_var / prior, 1e-6, 1e4))
+                tap_pdp[lag + eff_l_pre] = prior
+            pinv_eb_sp = np.linalg.solve(gram0_sp + np.diag(regs_sp.astype(np.complex128)), uh_sp)
+            h_uws = np.zeros((n_blocks + 1, eff_n_taps), dtype=np.complex128)
+            for k in range(n_blocks + 1):
+                off = k * n_block + eff_n_start
+                y_obs = rx_syms[off : off + eff_n_obs]
+                hk = pinv_eb_sp @ y_obs
+                for c, lag in enumerate(sp_lags):
+                    h_uws[k, lag + eff_l_pre] = hk[c]
+        else:
+            eff_l_pre, eff_l_post, eff_n_taps, eff_n_start, eff_n_obs = l_pre, l_post, n_taps, n_start, n_obs
+            est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
+            est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
+            tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
+            total_noise_gain = float(np.sum(tap_noise_gain))
+            est_sig_pwr = max(
+                est_sig_raw - est_noise_var * total_noise_gain,
+                0.05 * est_sig_raw,
+                1e-18,
+            )
+            if n_data <= 48:
+                est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
+                tap_floor = max(est_sig_pwr * 1e-3, 1e-18)
+                reg_max = 1e3
+            else:
+                est_snr_db = 10.0 * math.log10(est_sig_raw / est_noise_var)
+                tap_floor = max(est_sig_pwr * 1e-5, 1e-18)
+                reg_max = 1e4
+            tap_pdp = np.maximum(pdp - est_noise_var * tap_noise_gain, tap_floor)
+            tap_pdp[l_pre] = max(float(tap_pdp[l_pre]), max(est_sig_pwr / float(n_taps), 1e-18))
+            regs = np.clip(est_noise_var / tap_pdp, 1e-6, reg_max)
+            pinv_lmmse = np.linalg.solve(Uh @ U + np.diag(regs.astype(np.complex128)), Uh)
+
+            h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
+            for k in range(n_blocks + 1):
+                off = k * n_block
+                y_obs = rx_syms[off + n_start : off + n_start + n_obs]
+                h_uws[k] = pinv_lmmse @ y_obs
 
         # Active-tap LS-noise-debiased adjacent-UW coherence (matches Rust `estimate_uw_cirs`).
-        p_max = float(np.max(pdp)) if n_taps > 0 else 0.0
-        act_thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(n_obs, 1)))
+        p_max = float(np.max(pdp)) if eff_n_taps > 0 else 0.0
+        act_thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(eff_n_obs, 1)))
         active = pdp >= act_thresh
-        if n_taps > 0 and not np.any(active):
+        if eff_n_taps > 0 and not np.any(active):
             active[int(np.argmax(pdp))] = True
         if n_blocks >= 2:
             a = h_ls_all[:-1, active]
@@ -722,10 +1037,8 @@ class BenchModem:
         else:
             coh = 0.0
 
-        # Un-shrunk passband profile from LS CIR (matches Rust `UwCirEstimate::ch_h_profile_db`):
-        # use coherent mean on stationary channels (coh > 0.96), otherwise non-coherent power mean
-        # across UWs so Rayleigh fading / Doppler phase rotation never cancels the passband.
-        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        # Un-shrunk passband profile from LS CIR (matches Rust `UwCirEstimate::ch_h_profile_db`).
+        lags = np.arange(-eff_l_pre, eff_l_post + 1, dtype=np.int32)
         if coh > 0.96:
             h_ls_mean = np.mean(h_ls_all, axis=0)
             h_circ_ls = np.zeros(n_block, dtype=np.complex128)
@@ -741,21 +1054,59 @@ class BenchModem:
                 hf_ls_all[k] = np.fft.fft(h_circ_ls)
             self._last_ls_h_profile_db = summarize_h_profile_db(hf_ls_all)
 
+        active_ng = max(float(np.sum(tap_noise_gain[active])), total_noise_gain / float(max(eff_n_taps, 1)))
+        uw_noise_ratio = float(np.clip(est_noise_var * active_ng / max(est_sig_pwr, 1e-18), 1e-5, 2.0))
+        self._last_cir_meta = {
+            "l_pre": eff_l_pre,
+            "l_post": eff_l_post,
+            "tap_pdp": tap_pdp,
+            "uw_noise_ratio": uw_noise_ratio,
+        }
+
+        # ITU-R F.1487 Gaussian-Doppler Wiener temporal FIR smoother for per-block FFT-FDE H_blocks
         H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
-        wide_6uw_thresh = 0.96 if n_data <= 48 else 0.990
+        wiener_taps = 6 if coh >= 0.998 else 4
         for k in range(n_blocks):
-            if coh > wide_6uw_thresh:
-                lo = max(0, k - 2)
-                hi = min(n_blocks + 1, k + 4)
-                h_mid = np.mean(h_uws[lo:hi], axis=0)
-            else:
-                h_mid = 0.5 * (h_uws[k] + h_uws[k + 1])
+            u_win = _wiener_uw_window(k, n_blocks, wiener_taps)
+            w_mid, _ = _wiener_temporal_weights(u_win, float(k) + 0.5, coh, uw_noise_ratio)
+            h_mid = w_mid @ h_uws[u_win]
             h_circ = np.zeros(n_block, dtype=np.complex128)
             for i_t, lag in enumerate(lags):
                 h_circ[lag % n_block] = h_mid[i_t]
             H_blocks[k] = np.fft.fft(h_circ)
 
-        return h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs
+        return h_uws, H_blocks, est_noise_var, est_snr_db, coh, eff_n_start, eff_n_obs
+
+    def _assemble_tv_block_from_h_row(
+        self,
+        rx_syms: np.ndarray,
+        uw: np.ndarray,
+        h_row: np.ndarray,
+        k: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        y_rel_lo: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_block = n_data + n_uw
+        n_y, n_taps = h_row.shape
+        lags = np.arange(-l_pre, n_taps - l_pre, dtype=np.int32)
+        H_mat = np.zeros((n_y, n_data), dtype=np.complex128)
+        uw_contrib = np.zeros(n_y, dtype=np.complex128)
+        for row_i in range(n_y):
+            r = y_rel_lo + row_i
+            for i_t, lag in enumerate(lags):
+                src = r - int(lag)
+                hv = h_row[row_i, i_t]
+                if 0 <= src < n_uw:
+                    uw_contrib[row_i] += hv * uw[src]
+                elif n_uw <= src < n_uw + n_data:
+                    H_mat[row_i, src - n_uw] += hv
+                elif n_uw + n_data <= src < n_uw + n_data + n_uw:
+                    uw_contrib[row_i] += hv * uw[src - (n_uw + n_data)]
+        base_off = k * n_block
+        y_clean = rx_syms[base_off + y_rel_lo : base_off + y_rel_lo + n_y] - uw_contrib
+        return H_mat, y_clean
 
     def _build_tv_mmse_blocks(
         self,
@@ -770,8 +1121,9 @@ class BenchModem:
         n_start: int,
         n_obs: int,
         est_snr_db: float = 20.0,
+        uw_noise_ratio: float = 1e-3,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Build per-block time-varying banded channel matrices H_tv and UW-subtracted observations (#10)."""
+        """Build per-block time-varying banded channel matrices H_tv using Gaussian-Doppler Wiener interpolation."""
         n_block = n_data + n_uw
         n_taps = h_uws.shape[1]
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
@@ -779,50 +1131,123 @@ class BenchModem:
         y_rel_lo = n_uw - l_pre
         y_rel_hi = n_uw + n_data + l_post
         n_y = y_rel_hi - y_rel_lo
-        lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
         t_pos = (y_rel_lo + np.arange(n_y, dtype=np.float64) - uw_center) / float(n_block)
+        wiener_taps = 6 if coh >= 0.9985 else 4
 
         H_list = np.empty((n_blocks, n_y, n_data), dtype=np.complex128)
         y_clean_list = np.empty((n_blocks, n_y), dtype=np.complex128)
         for k in range(n_blocks):
-            if coh > 0.996 and n_blocks >= 4:
-                lo = max(0, k - 2)
-                hi = min(n_blocks + 1, k + 4)
-                h_row = np.broadcast_to(np.mean(h_uws[lo:hi], axis=0)[None, :], (n_y, n_taps))
-            elif n_blocks >= 3 and est_snr_db >= 14.0:
-                km1 = max(0, k - 1)
-                kp2 = min(n_blocks, k + 2)
-                p0, p1, p2, p3 = h_uws[km1], h_uws[k], h_uws[k + 1], h_uws[kp2]
-                t = t_pos[:, None]
-                t2 = t * t
-                t3 = t2 * t
-                h_row = 0.5 * (
-                    (2.0 * p1[None, :])
-                    + (-p0 + p2)[None, :] * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3)[None, :] * t2
-                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3)[None, :] * t3
-                )
-            else:
-                t = t_pos[:, None]
-                h_row = (1.0 - t) * h_uws[k][None, :] + t * h_uws[k + 1][None, :]
-
-            H_mat = np.zeros((n_y, n_data), dtype=np.complex128)
-            uw_contrib = np.zeros(n_y, dtype=np.complex128)
+            u_win = _wiener_uw_window(k, n_blocks, wiener_taps)
+            h_win = h_uws[u_win]
+            h_row = np.empty((n_y, n_taps), dtype=np.complex128)
             for row_i in range(n_y):
-                r = y_rel_lo + row_i
-                for i_t, lag in enumerate(lags):
-                    src = r - int(lag)
-                    hv = h_row[row_i, i_t]
-                    if 0 <= src < n_uw:
-                        uw_contrib[row_i] += hv * uw[src]
-                    elif n_uw <= src < n_uw + n_data:
-                        H_mat[row_i, src - n_uw] += hv
-                    elif n_uw + n_data <= src < n_uw + n_data + n_uw:
-                        uw_contrib[row_i] += hv * uw[src - (n_uw + n_data)]
-            base_off = k * n_block
-            y_clean_list[k] = rx_syms[base_off + y_rel_lo : base_off + y_rel_hi] - uw_contrib
+                w, _ = _wiener_temporal_weights(u_win, float(k) + float(t_pos[row_i]), coh, uw_noise_ratio)
+                h_row[row_i] = w @ h_win
+            H_mat, y_clean = self._assemble_tv_block_from_h_row(rx_syms, uw, h_row, k, n_data, n_uw, l_pre, y_rel_lo)
             H_list[k] = H_mat
+            y_clean_list[k] = y_clean
         return H_list, y_clean_list
+
+    def _refine_tv_block_dd_cir(
+        self,
+        rx_syms: np.ndarray,
+        uw: np.ndarray,
+        h_uws: np.ndarray,
+        tap_pdp: np.ndarray,
+        est_noise_var: float,
+        coh: float,
+        uw_noise_ratio: float,
+        n_start: int,
+        n_obs: int,
+        k: int,
+        n_blocks: int,
+        n_data: int,
+        n_uw: int,
+        l_pre: int,
+        l_post: int,
+        sbar: np.ndarray,
+        v_slice: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """MAP-anchored mid-block Decision-Directed CIR refinement for fast-Doppler turbo passes (matches Rust)."""
+        if float(np.mean(v_slice)) > 0.65 or len(tap_pdp) != h_uws.shape[1]:
+            return None
+        n_taps = h_uws.shape[1]
+        n_block = n_data + n_uw
+        max_p = float(np.max(tap_pdp)) if n_taps else 0.0
+        if max_p <= 1e-12:
+            return None
+        active_taps = [t for t in range(n_taps) if float(tap_pdp[t]) >= 0.03 * max_p]
+        n_act = len(active_taps)
+        if n_act == 0 or n_act > 12:
+            return None
+
+        u_win = _wiener_uw_window(k, n_blocks, 4)
+        w_mid, pred_var_norm = _wiener_temporal_weights(u_win, float(k) + 0.5, coh, uw_noise_ratio)
+        h_prior = w_mid @ h_uws[u_win]
+
+        d_lo = n_data // 4
+        d_hi = (3 * n_data) // 4
+        if d_hi <= d_lo + n_act + 2:
+            return None
+
+        base_off = k * n_block
+        g_mat = np.zeros((n_act, n_act), dtype=np.complex128)
+        rhs = np.zeros(n_act, dtype=np.complex128)
+        a_row = np.zeros(n_act, dtype=np.complex128)
+
+        for d in range(d_lo, d_hi):
+            r_sym = n_uw + d
+            y_obs = rx_syms[base_off + n_uw + d]
+            pred_all = 0j
+            var_sym_noise = float(est_noise_var)
+            for t in range(n_taps):
+                src = r_sym - (t - l_pre)
+                if 0 <= src < n_uw:
+                    xs, xv = uw[src], 0.0
+                elif n_uw <= src < n_uw + n_data:
+                    di = src - n_uw
+                    xs, xv = sbar[di], float(v_slice[di])
+                elif n_uw + n_data <= src < n_uw + n_data + n_uw:
+                    xs, xv = uw[src - (n_uw + n_data)], 0.0
+                else:
+                    xs, xv = 0j, 1.0
+                pred_all += h_prior[t] * xs
+                var_sym_noise += float(tap_pdp[t]) * xv
+            for a_i, t in enumerate(active_taps):
+                src = r_sym - (t - l_pre)
+                if 0 <= src < n_uw:
+                    a_row[a_i] = uw[src]
+                elif n_uw <= src < n_uw + n_data:
+                    a_row[a_i] = sbar[src - n_uw]
+                elif n_uw + n_data <= src < n_uw + n_data + n_uw:
+                    a_row[a_i] = uw[src - (n_uw + n_data)]
+                else:
+                    a_row[a_i] = 0j
+            resid = y_obs - pred_all
+            inv_v = 1.0 / max(var_sym_noise, 1e-9)
+            ac = np.conj(a_row) * inv_v
+            rhs += ac * resid
+            g_mat += np.outer(ac, a_row)
+
+        for i, t in enumerate(active_taps):
+            p_var = max(pred_var_norm * float(tap_pdp[t]), 1e-9)
+            g_mat[i, i] += 1.0 / p_var
+        delta_h = np.linalg.solve(g_mat, rhs)
+        h_mid_dd = h_prior.copy()
+        for i, t in enumerate(active_taps):
+            if math.isfinite(delta_h[i].real) and math.isfinite(delta_h[i].imag):
+                h_mid_dd[t] += delta_h[i]
+
+        uw_center = n_start + 0.5 * (n_obs - 1)
+        y_rel_lo = n_uw - l_pre
+        y_rel_hi = n_uw + n_data + l_post
+        n_y = y_rel_hi - y_rel_lo
+        t_arr = np.clip((y_rel_lo + np.arange(n_y, dtype=np.float64) - uw_center) / float(n_block), 0.0, 1.0)
+        l0 = (1.0 - t_arr) * (1.0 - 2.0 * t_arr)
+        lm = 4.0 * t_arr * (1.0 - t_arr)
+        l1 = t_arr * (2.0 * t_arr - 1.0)
+        h_row = l0[:, None] * h_uws[k][None, :] + lm[:, None] * h_mid_dd[None, :] + l1[:, None] * h_uws[k + 1][None, :]
+        return self._assemble_tv_block_from_h_row(rx_syms, uw, h_row, k, n_data, n_uw, l_pre, y_rel_lo)
 
     def estimate_preamble_wide_cir(
         self,
@@ -1000,7 +1425,7 @@ class BenchModem:
         est_snr_db = 10.0 * math.log10(est_sig / nv_uw)
         n_uw_taps = l_pre_uw + l_post_uw + 1
         h_uws_dummy = np.zeros((n_blocks + 1, n_uw_taps), dtype=np.complex128)
-        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.995, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
+        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.999, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
 
     def equalize_blocks_to_llrs(
         self,
@@ -1019,14 +1444,21 @@ class BenchModem:
         const = get_constellation(const_name)
         if cir is not None:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+            eff_l_pre, eff_l_post = l_pre, l_post
+            uw_noise_ratio = 1e-4
         else:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
                 rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
             )
-        use_tv = (n_data <= 48) or (coh <= 0.975 and est_snr_db >= 6.0)
+            meta = getattr(self, "_last_cir_meta", {})
+            eff_l_pre = int(meta.get("l_pre", l_pre))
+            eff_l_post = int(meta.get("l_post", l_post))
+            uw_noise_ratio = float(meta.get("uw_noise_ratio", 1e-3))
+        use_tv = (n_data <= 48) or (coh <= 0.992 and est_snr_db >= 4.0)
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
-                rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
+                rx_syms, h_uws, n_blocks, n_data, n_uw, eff_l_pre, eff_l_post, coh, n_start, n_obs,
+                est_snr_db=est_snr_db, uw_noise_ratio=uw_noise_ratio,
             )
             eq_data_2d = np.empty((n_blocks, n_data), dtype=np.complex128)
             eq_var_2d = np.empty((n_blocks, n_data), dtype=np.float64)
@@ -1086,24 +1518,60 @@ class BenchModem:
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
         if cir is not None:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = cir
+            eff_l_pre, eff_l_post = l_pre, l_post
+            tap_pdp = np.zeros(0, dtype=np.float64)
+            uw_noise_ratio = 1e-4
         else:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
                 rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
             )
+            meta = getattr(self, "_last_cir_meta", {})
+            eff_l_pre = int(meta.get("l_pre", l_pre))
+            eff_l_post = int(meta.get("l_post", l_post))
+            tap_pdp = np.asarray(meta.get("tap_pdp", np.zeros(0, dtype=np.float64)), dtype=np.float64)
+            uw_noise_ratio = float(meta.get("uw_noise_ratio", 1e-3))
 
         total_coded_bits = n_cw * ldpc.n_bits
         perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)
         slot_bits = n_blocks * n_data * const.bits_per_symbol
 
-        use_tv = (n_data <= 48) or (coh <= 0.975 and est_snr_db >= 6.0)
+        use_tv = (n_data <= 48) or (coh <= 0.992 and est_snr_db >= 4.0)
         eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
         info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
         converged = np.zeros(n_cw, dtype=bool)
-        ldpc_iters = max(25, self.sim_cfg.ldpc_max_iter)
+        ldpc_iters = max(40, self.sim_cfg.ldpc_max_iter)
+
+        filler_bits = (
+            lfsr_filler_bits(slot_bits - total_coded_bits, rv=interleaver_tag - 1)
+            if (slot_bits > total_coded_bits and 1 <= interleaver_tag <= 4)
+            else np.zeros(0, dtype=np.uint8)
+        )
+
+        def _build_feedback(coded_hat_2d: np.ndarray, ext_cw_2d: np.ndarray, conv_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            # Hard-pilot converged LDPC codewords (+-20.0) and known deterministic filler bits
+            ext_cw_flat = 0.85 * ext_cw_2d.copy()
+            ap_cw_flat = np.clip(0.75 * ext_cw_2d, -12.0, 12.0)
+            for cw_i in range(n_cw):
+                if conv_arr[cw_i]:
+                    hard_llr = np.where(coded_hat_2d[cw_i] == 0, 20.0, -20.0)
+                    ext_cw_flat[cw_i] = hard_llr
+                    ap_cw_flat[cw_i] = np.clip(hard_llr, -12.0, 12.0)
+            ext_ic = np.zeros(slot_bits, dtype=np.float64)
+            ap_full = np.zeros(slot_bits, dtype=np.float64)
+            ext_ic[:total_coded_bits] = ext_cw_flat.reshape(-1)[perm]
+            ap_full[:total_coded_bits] = ap_cw_flat.reshape(-1)[perm]
+            if len(filler_bits) > 0:
+                f_llr = np.where(filler_bits == 0, 20.0, -20.0)
+                ext_ic[total_coded_bits : total_coded_bits + len(filler_bits)] = f_llr
+                ap_full[total_coded_bits : total_coded_bits + len(filler_bits)] = np.clip(f_llr, -12.0, 12.0)
+            return ext_ic, ap_full
+
+        apriori_llrs: np.ndarray | None = None
 
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
-                rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
+                rx_syms, h_uws, n_blocks, n_data, n_uw, eff_l_pre, eff_l_post, coh, n_start, n_obs,
+                est_snr_db=est_snr_db, uw_noise_ratio=uw_noise_ratio,
             )
             n_y = H_list.shape[1]
             soft_mean_tv = np.zeros((n_blocks, n_data), dtype=np.complex128)
@@ -1112,8 +1580,19 @@ class BenchModem:
             eq_var_2d = np.ones((n_blocks, n_data), dtype=np.float64)
             I_d = np.eye(n_data, dtype=np.complex128)
             I_y = np.eye(n_y, dtype=np.complex128)
+            allow_dd_cir = coh < 0.93 and n_data >= 48 and est_snr_db >= 8.0 and len(tap_pdp) == h_uws.shape[1]
 
-            for p_idx in range(max(1, turbo_passes)):
+            passes = max(1, turbo_passes)
+            for p_idx in range(passes):
+                if p_idx >= 1 and allow_dd_cir:
+                    for k in range(n_blocks):
+                        refined = self._refine_tv_block_dd_cir(
+                            rx_syms, uw, h_uws, tap_pdp, est_noise_var, coh, uw_noise_ratio,
+                            n_start, n_obs, k, n_blocks, n_data, n_uw, eff_l_pre, eff_l_post,
+                            soft_mean_tv[k], soft_var_tv[k],
+                        )
+                        if refined is not None:
+                            H_list[k], y_clean_list[k] = refined
                 for k in range(n_blocks):
                     H = H_list[k]
                     Hh = H.conj().T
@@ -1138,18 +1617,18 @@ class BenchModem:
                         eq_var_2d[k] = np.maximum((1.0 / beta) - v, 1e-5)
 
                 eq_data = eq_data_2d.reshape(-1)
-                llrs_all = demap_llr(eq_data, noise_var=eq_var_2d.reshape(-1), const=const, method="max_log", llr_clip=llr_clip)
+                if p_idx >= 1 and const.bits_per_symbol >= 3 and apriori_llrs is not None and len(apriori_llrs) == slot_bits:
+                    llrs_all = demap_llr_max_log_apriori(
+                        eq_data, noise_var=eq_var_2d.reshape(-1), apriori_llrs=apriori_llrs, const=const, llr_clip=llr_clip
+                    )
+                else:
+                    llrs_all = demap_llr(eq_data, noise_var=eq_var_2d.reshape(-1), const=const, method="max_log", llr_clip=llr_clip)
                 llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
-                info_hat, _, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
-                if np.all(converged) or p_idx == turbo_passes - 1:
+                info_hat, coded_hat, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
+                if np.all(converged) or p_idx + 1 == passes:
                     break
-                ext_interleaved = ext_cw.reshape(-1)[perm]
-                ext_full = (
-                    np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
-                    if slot_bits > total_coded_bits
-                    else ext_interleaved
-                )
-                s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
+                ext_full, apriori_llrs = _build_feedback(coded_hat, ext_cw, converged)
+                s_m, s_v = soft_symbols_from_llrs(ext_full, const)
                 soft_mean_tv = s_m.reshape(n_blocks, n_data)
                 soft_var_tv = s_v.reshape(n_blocks, n_data)
         else:
@@ -1161,7 +1640,8 @@ class BenchModem:
             soft_var[:, n_data:] = 0.0
             H_abs2 = H_blocks.real ** 2 + H_blocks.imag ** 2
 
-            for p_idx in range(max(1, turbo_passes)):
+            passes = max(1, turbo_passes)
+            for p_idx in range(passes):
                 if p_idx == 0:
                     W = np.conj(H_blocks) / (H_abs2 + est_noise_var)
                     alpha_eq = np.maximum(np.mean(np.real(W * H_blocks), axis=1, keepdims=True), 1e-6)
@@ -1178,18 +1658,18 @@ class BenchModem:
 
                 eq_data = x_hat[:, :n_data].reshape(-1)
                 eq_var = np.broadcast_to(post_var, (n_blocks, n_data)).reshape(-1)
-                llrs_all = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
+                if p_idx >= 1 and const.bits_per_symbol >= 3 and apriori_llrs is not None and len(apriori_llrs) == slot_bits:
+                    llrs_all = demap_llr_max_log_apriori(
+                        eq_data, noise_var=eq_var, apriori_llrs=apriori_llrs, const=const, llr_clip=llr_clip
+                    )
+                else:
+                    llrs_all = demap_llr(eq_data, noise_var=eq_var, const=const, method="max_log", llr_clip=llr_clip)
                 llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, ldpc.n_bits)
-                info_hat, _, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
-                if np.all(converged) or p_idx == turbo_passes - 1:
+                info_hat, coded_hat, ext_cw, converged = ldpc.decode(llrs_cw, max_iter=ldpc_iters, llr_clip=llr_clip)
+                if np.all(converged) or p_idx + 1 == passes:
                     break
-                ext_interleaved = ext_cw.reshape(-1)[perm]
-                ext_full = (
-                    np.concatenate([ext_interleaved, np.zeros(slot_bits - total_coded_bits)])
-                    if slot_bits > total_coded_bits
-                    else ext_interleaved
-                )
-                s_m, s_v = soft_symbols_from_llrs(0.85 * ext_full, const)
+                ext_full, apriori_llrs = _build_feedback(coded_hat, ext_cw, converged)
+                s_m, s_v = soft_symbols_from_llrs(ext_full, const)
                 soft_mean[:, :n_data] = s_m.reshape(n_blocks, n_data)
                 soft_var[:, :n_data] = s_v.reshape(n_blocks, n_data)
 

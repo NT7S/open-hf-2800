@@ -181,7 +181,9 @@ def test_closed_loop_acm_controller() -> None:
     acm_hyst.update_from_feedback(rx_snr_db=13.0, rx_evm_db=-10.0, peer_recommended_gear="G3", acked=True, rv_used=0)
     assert acm_hyst.update_from_feedback(rx_snr_db=11.4, rx_evm_db=-8.8, peer_recommended_gear="G2", acked=True, rv_used=0) == "G3"
     assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.90) == "G3"
-    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.70) == "G2"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.70) == "G3"
+    assert acm_hyst.recommend_gear_for_snr(12.5, -10.0, delay_spread_ms=2.0, doppler_coherence=0.70) == "G2"
+    assert acm_hyst.recommend_gear_for_snr(24.0, -18.0, delay_spread_ms=2.0, doppler_coherence=0.45) == "G2"
 
     # Survival-floor fast escape from G1 after fade + faster upward QSB EWMA jump
     acm_qsb = ACMController(initial_gear="G1", min_gear="G0", max_gear="G7")

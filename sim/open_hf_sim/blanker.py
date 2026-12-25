@@ -33,25 +33,76 @@ def complex_excess_kurtosis(x: np.ndarray) -> float:
     return (m4 / (m2 * m2)) - 2.0
 
 
+LOCAL_BLANKER_WIN = 1024
+MAX_INTERP_RUN = 4
+
+
 def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, float]:
     """Apply time-domain impulse blanking or soft-clipping before FFT / channel filtering.
 
     When cfg.adaptive_kurtosis is True, the blanker checks complex excess kurtosis first
-    and bypasses automatically when the input is Gaussian/signal-dominated (preventing
-    clipping of high-order 64/128-APSK or QAM peaks at high SNR).
+    (and local 1024-sample block kurtosis in `interp_blank` mode) and bypasses automatically
+    when the input is Gaussian/signal-dominated (preventing clipping of high-order 64/128-APSK
+    peaks at high SNR). Matches Rust `ohf_phy::blanker::apply_qrn_blanker`.
 
     Returns:
         y: blanked/clipped complex samples.
         blanked_frac: fraction of samples modified (0.0 if bypassed).
     """
     sig = np.asarray(x, dtype=np.complex128)
-    if not cfg.enabled or cfg.stage == "none":
+    n = len(sig)
+    if not cfg.enabled or cfg.stage == "none" or n == 0:
         return sig.copy(), 0.0
 
     if cfg.adaptive_kurtosis:
-        kurt = complex_excess_kurtosis(sig)
-        if kurt < cfg.kurtosis_gate:
+        g_kurt = complex_excess_kurtosis(sig)
+        triggered = g_kurt >= cfg.kurtosis_gate
+        if not triggered and cfg.mode == "interp_blank" and n >= 2 * LOCAL_BLANKER_WIN:
+            local_gate = cfg.kurtosis_gate + 1.5
+            for off in range(0, n, LOCAL_BLANKER_WIN):
+                blk = sig[off : min(n, off + LOCAL_BLANKER_WIN)]
+                if len(blk) >= 256 and complex_excess_kurtosis(blk) >= local_gate:
+                    triggered = True
+                    break
+        if not triggered:
             return sig.copy(), 0.0
+
+    if cfg.mode == "interp_blank":
+        global_rms = robust_rms_estimate(sig)
+        floor_rms = max(0.25 * global_rms, 1e-12)
+        mag = np.abs(sig)
+        flagged = np.zeros(n, dtype=bool)
+        if n <= LOCAL_BLANKER_WIN:
+            flagged[:] = mag > (cfg.threshold_sigma * global_rms)
+        else:
+            for off in range(0, n, LOCAL_BLANKER_WIN):
+                end = min(n, off + LOCAL_BLANKER_WIN)
+                blk_rms = max(robust_rms_estimate(sig[off:end]), floor_rms) if (end - off >= 128) else max(global_rms, floor_rms)
+                flagged[off:end] = mag[off:end] > (cfg.threshold_sigma * blk_rms)
+        count = int(np.sum(flagged))
+        if count == 0:
+            return sig.copy(), 0.0
+        y = sig.copy()
+        i = 0
+        while i < n:
+            if not flagged[i]:
+                i += 1
+                continue
+            start = i
+            while i < n and flagged[i]:
+                i += 1
+            end = i
+            run_len = end - start
+            if run_len <= MAX_INTERP_RUN and start > 0 and end < n:
+                left = sig[start - 1]
+                right = sig[end]
+                denom = float(run_len + 1)
+                for k in range(run_len):
+                    t = float(k + 1) / denom
+                    y[start + k] = left * (1.0 - t) + right * t
+            else:
+                y[start:end] = 0.0 + 0.0j
+        return y, float(count) / float(n)
 
     rms_est = robust_rms_estimate(sig)
     thresh = cfg.threshold_sigma * rms_est
@@ -68,3 +119,46 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
         # Phase-preserving soft clipper
         y[mask] = sig[mask] * (thresh / mag[mask])
     return y, frac
+
+
+def apply_pre_acq_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, bool]:
+    """Local-block-only pre-acquisition QRN blanker for silence-padded captures when sync fails.
+
+    Only touches 1024-sample blocks whose own robust RMS is at least 15% of the capture's peak
+    block RMS (skipping silence-to-burst transition edges) AND whose local excess kurtosis exceeds
+    `max(kurtosis_gate + 3.5, 6.0)` (matches Rust `ohf_phy::blanker::apply_pre_acq_qrn_blanker`).
+    """
+    sig = np.asarray(x, dtype=np.complex128)
+    n = len(sig)
+    if not cfg.enabled or cfg.stage == "none" or n < 256:
+        return sig.copy(), False
+    max_blk_rms = 0.0
+    for off in range(0, n, LOCAL_BLANKER_WIN):
+        blk = sig[off : min(n, off + LOCAL_BLANKER_WIN)]
+        if len(blk) >= 256:
+            r = robust_rms_estimate(blk)
+            if r > max_blk_rms:
+                max_blk_rms = r
+    min_active_rms = max(0.15 * max_blk_rms, 1e-9)
+
+    local_gate = max(cfg.kurtosis_gate + 3.5, 6.0)
+    out = sig.copy()
+    any_blanked = False
+    local_cfg = BlankerConfig(
+        enabled=True,
+        stage=cfg.stage,
+        threshold_sigma=cfg.threshold_sigma,
+        mode="interp_blank",
+        llr_clip=cfg.llr_clip,
+        adaptive_kurtosis=False,
+        kurtosis_gate=cfg.kurtosis_gate,
+    )
+    for off in range(0, n, LOCAL_BLANKER_WIN):
+        end = min(n, off + LOCAL_BLANKER_WIN)
+        blk = sig[off:end]
+        if len(blk) >= 256 and robust_rms_estimate(blk) >= min_active_rms and complex_excess_kurtosis(blk) >= local_gate:
+            cleaned, frac = apply_qrn_blanker(blk, local_cfg)
+            if frac > 0.0:
+                out[off:end] = cleaned
+                any_blanked = True
+    return out, any_blanked

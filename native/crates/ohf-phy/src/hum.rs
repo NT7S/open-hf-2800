@@ -69,18 +69,44 @@ pub fn cancel_uw_mains_hum(
         return (rx_syms.to_vec(), 0.0, 0.0);
     }
 
-    let mut h_mean = vec![Complex64::new(0.0, 0.0); n_taps];
-    let inv_uws = 1.0 / (n_uws as f64);
-    for k in 0..n_uws {
-        for t in 0..n_taps {
-            h_mean[t] += h_arr[k * n_taps + t] * inv_uws;
+    // On stationary channels (`coh >= 0.998`) use the burst-global mean CIR; on slowly fading
+    // skywave channels (`0.94 <= coh < 0.998`, e.g. 0.5 Hz Moderate + 60 Hz hum) use a 5-UW
+    // moving-average CIR, which tracks 0.5 Hz fading cleanly while placing an exact null on
+    // 60/120/180/240 Hz harmonics (53.33 ms * 60 Hz = 16/5 cycles -> 5th roots of unity sum to 0).
+    let use_local_cir = coh < 0.998 && n_uws >= 6;
+    let build_yhat_from_h = |h_per_uw: &[Complex64]| -> Vec<Complex64> {
+        let mut out = Vec::with_capacity(total_obs);
+        if use_local_cir {
+            let mut h_loc = vec![Complex64::new(0.0, 0.0); n_taps];
+            for k in 0..n_uws {
+                let lo = k.saturating_sub(2);
+                let hi = (k + 3).min(n_uws);
+                let inv_c = 1.0 / ((hi - lo) as f64);
+                h_loc.fill(Complex64::new(0.0, 0.0));
+                for j in lo..hi {
+                    for t in 0..n_taps {
+                        h_loc[t] += h_per_uw[j * n_taps + t] * inv_c;
+                    }
+                }
+                let yh = matvec(&u, &h_loc, n_obs, n_taps);
+                out.extend_from_slice(&yh);
+            }
+        } else {
+            let mut h_mean = vec![Complex64::new(0.0, 0.0); n_taps];
+            let inv_uws = 1.0 / (n_uws as f64);
+            for k in 0..n_uws {
+                for t in 0..n_taps {
+                    h_mean[t] += h_per_uw[k * n_taps + t] * inv_uws;
+                }
+            }
+            let yh1 = matvec(&u, &h_mean, n_obs, n_taps);
+            for _ in 0..n_uws {
+                out.extend_from_slice(&yh1);
+            }
         }
-    }
-    let yhat_one = matvec(&u, &h_mean, n_obs, n_taps);
-    let mut yhat_all = Vec::with_capacity(total_obs);
-    for _ in 0..n_uws {
-        yhat_all.extend_from_slice(&yhat_one);
-    }
+        out
+    };
+    let mut yhat_all = build_yhat_from_h(&h_arr);
     let resid0: Vec<Complex64> = y_all
         .iter()
         .zip(yhat_all.iter())
@@ -131,19 +157,33 @@ pub fn cancel_uw_mains_hum(
 
     let mut g_uw = vec![Complex64::new(1.0, 0.0); total_obs];
     let mut c_hum = vec![Complex64::new(0.0, 0.0); n_h];
+    let inv_uws = 1.0 / (n_uws as f64);
 
     for _ in 0..3 {
-        let mut y_mean_obs = vec![Complex64::new(0.0, 0.0); n_obs];
-        for k in 0..n_uws {
-            for i in 0..n_obs {
-                y_mean_obs[i] += (y_all[k * n_obs + i] / g_uw[k * n_obs + i]) * inv_uws;
+        if use_local_cir {
+            let mut h_corr = vec![Complex64::new(0.0, 0.0); n_uws * n_taps];
+            let mut y_corr_k = vec![Complex64::new(0.0, 0.0); n_obs];
+            for k in 0..n_uws {
+                for i in 0..n_obs {
+                    y_corr_k[i] = y_all[k * n_obs + i] / g_uw[k * n_obs + i];
+                }
+                let hk = matvec(&pinv_ls, &y_corr_k, n_taps, n_obs);
+                h_corr[k * n_taps..(k + 1) * n_taps].copy_from_slice(&hk);
             }
-        }
-        h_mean = matvec(&pinv_ls, &y_mean_obs, n_taps, n_obs);
-        let yh1 = matvec(&u, &h_mean, n_obs, n_taps);
-        yhat_all.clear();
-        for _ in 0..n_uws {
-            yhat_all.extend_from_slice(&yh1);
+            yhat_all = build_yhat_from_h(&h_corr);
+        } else {
+            let mut y_mean_obs = vec![Complex64::new(0.0, 0.0); n_obs];
+            for k in 0..n_uws {
+                for i in 0..n_obs {
+                    y_mean_obs[i] += (y_all[k * n_obs + i] / g_uw[k * n_obs + i]) * inv_uws;
+                }
+            }
+            let h_mean = matvec(&pinv_ls, &y_mean_obs, n_taps, n_obs);
+            let yh1 = matvec(&u, &h_mean, n_obs, n_taps);
+            yhat_all.clear();
+            for _ in 0..n_uws {
+                yhat_all.extend_from_slice(&yh1);
+            }
         }
         let r_now: Vec<Complex64> = y_all
             .iter()
@@ -177,15 +217,28 @@ pub fn cancel_uw_mains_hum(
     let p_after: f64 = (0..total_obs)
         .map(|i| (y_all[i] - g_uw[i] * yhat_all[i]).norm_sqr())
         .sum();
-    let dof_den = total_obs.saturating_sub(n_taps + n_h).max(1) as f64;
+    let eff_cir_params = if use_local_cir {
+        (n_taps * n_uws.div_ceil(5)).min(total_obs / 2)
+    } else {
+        n_taps
+    };
+    let dof_den = total_obs.saturating_sub(eff_cir_params + n_h).max(1) as f64;
     let f_stat = ((p_before - p_after) / (n_h as f64)) / (p_after / dof_den).max(1e-12);
     let gain_db = 10.0 * (p_before.max(1e-12) / p_after.max(1e-12)).log10();
 
-    let max_mod = g_uw
-        .iter()
-        .map(|&g| (g - Complex64::new(1.0, 0.0)).norm())
-        .fold(0.0f64, f64::max);
-    if f_stat < 8.0 || gain_db < 0.8 || max_mod > 0.35 {
+    let mut max_mod = 0.0f64;
+    let mut g_all_finite = true;
+    for &g in &g_uw {
+        let d = (g - Complex64::new(1.0, 0.0)).norm();
+        if !d.is_finite() || !g.re.is_finite() || !g.im.is_finite() || g.norm() < 0.25 {
+            g_all_finite = false;
+            break;
+        }
+        if d > max_mod {
+            max_mod = d;
+        }
+    }
+    if !(g_all_finite && f_stat >= 8.0 && gain_db >= 0.8 && max_mod <= 0.35) {
         return (rx_syms.to_vec(), 0.0, 0.0);
     }
 
@@ -202,39 +255,157 @@ pub fn cancel_uw_mains_hum(
     (out, best_f0, gain_db)
 }
 
-/// Spectral-outlier-gated narrowband CW / carrier QRM notcher for wide 2400-baud symbol streams.
+/// Spectral-outlier-gated narrowband CW / carrier QRM canceller for wide 2400-baud symbol streams.
 ///
 /// Computes a 50%-overlapped 128-point Hann Welch PSD (18.75 Hz bins). A bin is a candidate when
-/// it exceeds `5×` the global median PSD; the strongest candidate is notched only if it also
-/// exceeds `4×` (`+6 dB`) the median of its `±2..±3`-bin (`±37..±56 Hz`) collar. Up to 2 causal
-/// 1st-order complex notches (`r = 0.86`, ~114 Hz BW, decay < `l_post = 11` symbols so the LMMSE
-/// equalizer absorbs the notch transfer function) are applied, each at a parabolic-refined
-/// frequency.
+/// it exceeds `5×` the global median PSD; the strongest candidate is excised only if it also
+/// exceeds `4×` (`+6 dB`) the median of its `±2..±3`-bin (`±37..±56 Hz`) collar. Up to 2 tones
+/// are removed via frequency-refined coherent additive subtraction:
+///   - Continuous unkeyed carriers are subtracted directly (`1/N` residual distortion, zero ISI).
+///   - Keyed OOK or fading CW tones are estimated with a zero-phase 65-symbol Hann lowpass
+///     envelope and soft Wiener gate (0 subtraction during key-up, zero causal ISI tail).
 ///
 /// No-op on AWGN, Watterson multipath, QRN and narrow IF roll-off. It **can** falsely fire on
 /// low-entropy payloads (long runs of identical bytes; there is no TX scrambler), so
 /// `HarqPhyModem::decode_harq_baseband` retries un-notched whenever a notched decode fails.
 ///
-/// Pole radius for the causal 1st-order IIR CW/carrier QRM notch filter (`suppress_narrowband_qrm`).
+/// Retained constant for API compatibility (legacy causal IIR pole radius).
 pub const QRM_NOTCH_POLE_R: f64 = 0.86;
 
-/// Apply one or more causal 1st-order IIR notches at normalized angular frequencies `omegas`
-/// (radians/symbol) matching `suppress_narrowband_qrm`.
+/// Subtract one coherent CW/carrier tone at normalized angular frequency `omega_init` (rad/sym),
+/// returning `(cleaned_syms, refined_omega)`.
+fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Complex64>, f64) {
+    let n = rx_syms.len();
+    if n < 32 {
+        return (rx_syms.to_vec(), omega_init);
+    }
+
+    // Fine-refine frequency around `omega_init` over +/- 1.0 Welch bin (TAU/128) in 17 steps using
+    // non-coherent 64-symbol block correlations (works identically for continuous, OOK-keyed, and
+    // fading CW tones with < 1.2 Hz residual error at 2400 baud).
+    let span = TAU / 128.0;
+    let seg_len = 64usize.min(n);
+    let n_segs = (n / seg_len).max(1);
+    let mut best_omega = omega_init;
+    let mut best_score = -1.0f64;
+    for step in 0..17 {
+        let cand = omega_init + ((step as f64) - 8.0) * (span / 8.0);
+        let rot = Complex64::new((-cand).cos(), (-cand).sin());
+        let mut score = 0.0f64;
+        for s in 0..n_segs {
+            let base = s * seg_len;
+            let mut ph = Complex64::new(1.0, 0.0);
+            let mut acc = Complex64::new(0.0, 0.0);
+            for i in 0..seg_len {
+                acc += rx_syms[base + i] * ph;
+                ph *= rot;
+            }
+            score += acc.norm_sqr();
+        }
+        if score > best_score {
+            best_score = score;
+            best_omega = cand;
+        }
+    }
+
+    // Mix down to DC at `best_omega`: z[i] = rx[i] * exp(-j * best_omega * i)
+    let mut z = Vec::with_capacity(n);
+    let mut mean_z = Complex64::new(0.0, 0.0);
+    let mut tot_pwr = 0.0f64;
+    for (i, &s) in rx_syms.iter().enumerate() {
+        let ang = -best_omega * (i as f64);
+        let zi = s * Complex64::new(ang.cos(), ang.sin());
+        mean_z += zi;
+        tot_pwr += zi.norm_sqr();
+        z.push(zi);
+    }
+    mean_z /= n as f64;
+    tot_pwr /= n as f64;
+
+    // Classify continuous stationary carrier vs OOK-keyed / fading CW
+    let mut blk_pwr = 0.0f64;
+    for s in 0..n_segs {
+        let base = s * seg_len;
+        let mut bmean = Complex64::new(0.0, 0.0);
+        for i in 0..seg_len {
+            bmean += z[base + i];
+        }
+        bmean /= seg_len as f64;
+        blk_pwr += bmean.norm_sqr();
+    }
+    blk_pwr /= n_segs as f64;
+
+    let mut out = rx_syms.to_vec();
+    if mean_z.norm_sqr() >= 0.75 * blk_pwr.max(1e-18) {
+        // Continuous unkeyed carrier: subtract exact coherent constant phasor (zero ISI!)
+        for (i, slot) in out.iter_mut().enumerate() {
+            let ang = best_omega * (i as f64);
+            *slot -= mean_z * Complex64::new(ang.cos(), ang.sin());
+        }
+        return (out, best_omega);
+    }
+
+    // Keyed OOK / fading CW: zero-phase Hann lowpass envelope (`L = 65` sym = 27 ms at 2400 Bd)
+    // followed by a smooth Wiener envelope gate so key-up intervals suffer 0.0 dB distortion.
+    let half_w = 32usize.min((n - 1) / 2);
+    let win_len = 2 * half_w + 1;
+    let mut win = Vec::with_capacity(win_len);
+    let mut win_sum = 0.0f64;
+    let mut win_sq_sum = 0.0f64;
+    for m in 0..win_len {
+        let w = 0.5 * (1.0 - (TAU * ((m + 1) as f64) / ((win_len + 1) as f64)).cos());
+        win.push(w);
+        win_sum += w;
+        win_sq_sum += w * w;
+    }
+    let inv_w = 1.0 / win_sum.max(1e-12);
+    for w in &mut win {
+        *w *= inv_w;
+    }
+    let enbw_ratio = win_sq_sum / (win_sum * win_sum).max(1e-18);
+
+    let mut env = vec![Complex64::new(0.0, 0.0); n];
+    let mut env_pwr = 0.0f64;
+    for i in 0..n {
+        let mut acc = Complex64::new(0.0, 0.0);
+        let mut w_acc = 0.0f64;
+        let lo = i.saturating_sub(half_w);
+        let hi = (i + half_w + 1).min(n);
+        for j in lo..hi {
+            let w = win[j + half_w - i];
+            acc += z[j] * w;
+            w_acc += w;
+        }
+        let e = acc / w_acc.max(1e-12);
+        env[i] = e;
+        env_pwr += e.norm_sqr();
+    }
+    env_pwr /= n as f64;
+
+    // Background wideband leakage power inside the smoothed envelope
+    let p_bg = (tot_pwr - env_pwr).max(0.05 * tot_pwr).max(1e-18) * enbw_ratio;
+    for i in 0..n {
+        let p_i = env[i].norm_sqr();
+        let gain = if p_i > 1e-18 {
+            ((p_i - 2.0 * p_bg) / p_i).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if gain > 0.0 {
+            let ang = best_omega * (i as f64);
+            out[i] -= (env[i] * gain) * Complex64::new(ang.cos(), ang.sin());
+        }
+    }
+    (out, best_omega)
+}
+
+/// Remove one or more detected narrowband CW/carrier tones at normalized angular frequencies
+/// `omegas` (radians/symbol) via coherent additive subtraction (matching `suppress_narrowband_qrm`).
 pub fn apply_narrowband_notches(rx_syms: &[Complex64], omegas: &[f64]) -> Vec<Complex64> {
     let mut cur = rx_syms.to_vec();
-    let gain = 0.5 * (1.0 + QRM_NOTCH_POLE_R);
     for &omega0 in omegas {
-        let z0 = Complex64::new(omega0.cos(), omega0.sin());
-        let p0 = z0 * QRM_NOTCH_POLE_R;
-        let mut x_prev = Complex64::new(0.0, 0.0);
-        let mut y_prev = Complex64::new(0.0, 0.0);
-        for s in &mut cur {
-            let x_cur = *s;
-            let y_cur = (x_cur - z0 * x_prev) * gain + p0 * y_prev;
-            x_prev = x_cur;
-            y_prev = y_cur;
-            *s = y_cur;
-        }
+        let (next, _) = subtract_single_cw_tone(&cur, omega0);
+        cur = next;
     }
     cur
 }
@@ -321,8 +492,9 @@ pub fn suppress_narrowband_qrm_with_omegas(
             0.0
         };
         let omega0 = TAU * ((best_bin as f64 + delta) / (N_FFT as f64));
-        cur = apply_narrowband_notches(&cur, &[omega0]);
-        omegas.push(omega0);
+        let (next_cur, omega_ref) = subtract_single_cw_tone(&cur, omega0);
+        cur = next_cur;
+        omegas.push(omega_ref);
     }
 
     (cur, omegas)
@@ -455,6 +627,34 @@ mod tests {
         assert!(
             p_after < p_before * 0.03,
             "CW tone power did not drop >15 dB: before={p_before:.4}, after={p_after:.6}"
+        );
+
+        // 4. Keyed OOK CW (50% duty cycle) must suppress key-down tone while leaving key-up symbols
+        // virtually untouched (zero causal IIR ringing tail!).
+        let mut keyed = clean.clone();
+        for (i, s) in keyed.iter_mut().enumerate() {
+            if (i / 256) % 2 == 0 {
+                let ph = TAU * f_cw * (i as f64) / baud;
+                *s += Complex64::new(ph.cos(), ph.sin()) * 1.4;
+            }
+        }
+        let (fixed_k, n_k) = suppress_narrowband_qrm(&keyed, false);
+        assert!(n_k >= 1, "expected keyed OOK CW tone to trigger canceller");
+        // Check deep interior of key-up blocks (away from 32-sym Hann edge): residual error < -20 dB
+        let mut key_up_err = 0.0f64;
+        let mut key_up_cnt = 0usize;
+        for i in 0..clean.len() {
+            let blk = i / 256;
+            let pos = i % 256;
+            if blk % 2 == 1 && (48..208).contains(&pos) {
+                key_up_err += (fixed_k[i] - clean[i]).norm_sqr();
+                key_up_cnt += 1;
+            }
+        }
+        let key_up_mse = key_up_err / (key_up_cnt.max(1) as f64);
+        assert!(
+            key_up_mse < 0.01,
+            "key-up interior suffered excessive distortion (expected < 0.01, got {key_up_mse:.5})"
         );
     }
 }

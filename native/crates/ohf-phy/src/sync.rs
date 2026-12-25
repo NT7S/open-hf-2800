@@ -431,7 +431,7 @@ pub fn acquire_preamble(
 
     // --- Stage 3: Full-rate (19.2 kHz) fractional sample timing & earliest multipath lock ---
     let coarse_samp = best_idx_2x * decim;
-    let search_rad = 24usize.max(14 * sps);
+    let search_rad = 24usize.max(18 * sps);
     let win_lo = coarse_samp.saturating_sub(search_rad);
     let win_hi = n_in.min(coarse_samp + (n_pre + 16) * sps + search_rad);
     let local_bb = &rx_bb[win_lo..win_hi];
@@ -485,7 +485,7 @@ pub fn acquire_preamble(
             }
         }
         let val_max = mag2[pk_max];
-        let earl_rad = (if narrow_mode { 4 } else { 12 }) * sps;
+        let earl_rad = (if narrow_mode { 4 } else { 16 }) * sps;
         let earl_lo = pk_max.saturating_sub(earl_rad).max(1);
         let mut chosen = pk_max;
         for idx_c in earl_lo..=pk_max {
@@ -581,7 +581,11 @@ pub fn refine_earliest_path_from_uws(
         return payload_start_sample;
     }
     let uw = zadoff_chu_sequence(n_uw, zc_root);
-    let max_shift_sym = l_post.clamp(3, 12) as isize;
+    let max_shift_sym = if n_data > 48 {
+        l_post.max(16)
+    } else {
+        l_post.clamp(3, 12)
+    } as isize;
     let shifts: Vec<isize> = (-max_shift_sym..=2).collect();
     let mut pdp = vec![0.0f64; shifts.len()];
 
@@ -612,12 +616,14 @@ pub fn refine_earliest_path_from_uws(
     let floor_val = median_f64(&pdp);
     let thresh = (0.15 * pk_val).max(6.0 * floor_val);
     let mut chosen_sym = 0isize;
+    let mut chosen_idx: Option<usize> = None;
     for (i_s, &sh_sym) in shifts.iter().enumerate() {
         if pdp[i_s] >= thresh {
             let left_ok = i_s == 0 || pdp[i_s] >= pdp[i_s - 1];
             let right_ok = i_s + 1 == shifts.len() || pdp[i_s] >= pdp[i_s + 1];
             if left_ok && right_ok {
                 chosen_sym = sh_sym;
+                chosen_idx = Some(i_s);
                 break;
             }
         }
@@ -625,6 +631,16 @@ pub fn refine_earliest_path_from_uws(
 
     if chosen_sym < -((l_pre as isize) - 1) || chosen_sym > 1 {
         let shifted = payload_start_sample + (chosen_sym * (sps as isize)) as f64;
+        // Long-path echo (> l_post symbols, e.g. 5 ms = 12 sym) where preamble locked onto Path 1:
+        // dense `uw_fit_residual(l_post=11)` cannot hold both paths simultaneously, whereas shifting
+        // to Path 0 puts the echo at causal lag `+12..+16` where the sparse extended-lag CIR solves it.
+        if chosen_sym <= -(l_post as isize) {
+            if let Some(ci) = chosen_idx {
+                if pdp[ci] >= 0.25 * pk_val && pdp[ci] >= 8.0 * floor_val {
+                    return shifted;
+                }
+            }
+        }
         let r_new = uw_fit_residual(mf_bb, shifted, n_blocks, n_data, n_uw, sps, l_pre, l_post, zc_root);
         let r_old = uw_fit_residual(
             mf_bb,
@@ -716,11 +732,18 @@ pub fn track_fine_cfo_and_sro_from_uws(
         if k == 0 {
             track_peak_ref = best_m2.max(1e-12);
             track_offset_samp = peak_off.clamp(-(sps as f64), sps as f64);
-        } else if best_m2 >= 0.15 * track_peak_ref {
-            track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2;
-            let delta = (peak_off - track_offset_samp).clamp(-0.35 * (sps as f64), 0.35 * (sps as f64));
-            let env_lim = (1.0 + 250e-6 * ((k * n_block) as f64)) * (sps as f64);
-            track_offset_samp = (track_offset_samp + 0.35 * delta).clamp(-env_lim, env_lim);
+        } else {
+            let jump = peak_off - track_offset_samp;
+            // Reject sudden multipath path-swap jumps (> 0.65 sym) during Path-0 Rayleigh nulls
+            // and cap per-block slew to 0.05 sym (~390 ppm wide / 780+ ppm narrow) so the tracker
+            // easily follows genuine +/-250 ppm crystal SRO without ever slewing onto Path 1.
+            if best_m2 >= 0.20 * track_peak_ref && jump.abs() <= 0.65 * (sps as f64) {
+                track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2;
+                let max_slew = 0.05 * (sps as f64);
+                let delta = (0.35 * jump).clamp(-max_slew, max_slew);
+                let env_lim = (1.0 + 250e-6 * ((k * n_block) as f64)) * (sps as f64);
+                track_offset_samp = (track_offset_samp + delta).clamp(-env_lim, env_lim);
+            }
         }
     }
 
@@ -740,19 +763,103 @@ pub fn track_fine_cfo_and_sro_from_uws(
     let fine_cfo_hz = mean_adj.im.atan2(mean_adj.re) / (2.0 * PI * dt_block);
 
     let sro_ppm = if n_uws >= 3 {
-        let w_sum: f64 = uw_weights.iter().sum::<f64>().max(1e-18);
-        let w: Vec<f64> = uw_weights.iter().map(|&v| v / w_sum).collect();
-        let k_bar: f64 = (0..n_uws).map(|k| w[k] * (k as f64)).sum();
-        let y_bar: f64 = (0..n_uws).map(|k| w[k] * uw_peaks_samp[k]).sum();
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for k in 0..n_uws {
-            let dk = (k as f64) - k_bar;
-            num += w[k] * dk * (uw_peaks_samp[k] - y_bar);
-            den += w[k] * dk * dk;
+        let w0_sum: f64 = uw_weights.iter().sum::<f64>().max(1e-18);
+        let w0: Vec<f64> = uw_weights.iter().map(|&v| v / w0_sum).collect();
+        let mut w = w0.clone();
+        let sps_f = sps as f64;
+        let mut slope = 0.0f64;
+        let mut k_bar = 0.0f64;
+        let mut y_bar = 0.0f64;
+
+        // 3-pass Huber/Cauchy IRLS linear regression to reject multipath path-swap outliers.
+        for pass in 0..3 {
+            let ws: f64 = w.iter().sum::<f64>().max(1e-18);
+            k_bar = (0..n_uws).map(|k| (w[k] / ws) * (k as f64)).sum();
+            y_bar = (0..n_uws).map(|k| (w[k] / ws) * uw_peaks_samp[k]).sum();
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for k in 0..n_uws {
+                let wk = w[k] / ws;
+                let dk = (k as f64) - k_bar;
+                num += wk * dk * (uw_peaks_samp[k] - y_bar);
+                den += wk * dk * dk;
+            }
+            slope = num / den.max(1e-12);
+            if pass < 2 {
+                let delta_sym = 0.20f64;
+                for k in 0..n_uws {
+                    let pred = y_bar + slope * ((k as f64) - k_bar);
+                    let r_sym = (uw_peaks_samp[k] - pred).abs() / sps_f;
+                    let rob = if pass == 0 {
+                        if r_sym <= delta_sym {
+                            1.0
+                        } else {
+                            delta_sym / r_sym
+                        }
+                    } else {
+                        let u = r_sym / delta_sym;
+                        1.0 / ((1.0 + u * u) * (1.0 + u * u))
+                    };
+                    w[k] = w0[k] * rob;
+                }
+            }
         }
-        let slope = num / den.max(1e-12);
-        ((slope / ((n_block * sps) as f64)) * 1e6).clamp(-250.0, 250.0)
+
+        // Linearity & significance gate: genuine crystal SRO produces a tight linear ramp across
+        // >= 75% of UW energy; multipath path-swaps produce bimodal steps / high residual RMSE.
+        let mut inlier_w = 0.0f64;
+        let mut inlier_res2 = 0.0f64;
+        let mut total_res2 = 0.0f64;
+        let mut ss_tot = 0.0f64;
+        let mut den_inlier = 0.0f64;
+        let mut w_inlier_sq = 0.0f64;
+        let y0_mean: f64 = (0..n_uws).map(|k| w0[k] * uw_peaks_samp[k]).sum();
+        for k in 0..n_uws {
+            let pred = y_bar + slope * ((k as f64) - k_bar);
+            let err_sym = (uw_peaks_samp[k] - pred) / sps_f;
+            let e2 = err_sym * err_sym;
+            total_res2 += w0[k] * e2;
+            let dy = (uw_peaks_samp[k] - y0_mean) / sps_f;
+            ss_tot += w0[k] * dy * dy;
+            if err_sym.abs() <= 0.25 {
+                inlier_w += w0[k];
+                inlier_res2 += w0[k] * e2;
+                let dk = (k as f64) - k_bar;
+                den_inlier += w0[k] * dk * dk;
+                w_inlier_sq += w0[k] * w0[k];
+            }
+        }
+        let total_rmse_sym = total_res2.sqrt();
+        let inlier_rmse_sym = (inlier_res2 / inlier_w.max(1e-12)).sqrt();
+        let r2 = if ss_tot > 1e-12 {
+            (1.0 - total_res2 / ss_tot).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let n_eff = (inlier_w * inlier_w / w_inlier_sq.max(1e-18)).max(1.0);
+        let den_norm = (den_inlier / inlier_w.max(1e-12)).max(1e-12);
+        let slope_sym = slope / sps_f;
+        let se_slope_sym = inlier_rmse_sym / (n_eff * den_norm).sqrt().max(1e-12);
+        let t_stat = if se_slope_sym > 1e-9 {
+            slope_sym.abs() / se_slope_sym
+        } else if slope_sym.abs() > 1e-6 {
+            100.0
+        } else {
+            0.0
+        };
+        let cand_ppm = ((slope / ((n_block * sps) as f64)) * 1e6).clamp(-250.0, 250.0);
+        let est_drift_syms = cand_ppm.abs() * 1e-6 * ((n_total_blocks * n_block) as f64);
+
+        let linear_ok = inlier_w >= 0.75
+            && inlier_rmse_sym <= 0.16
+            && total_rmse_sym <= 0.24
+            && (est_drift_syms <= 0.04
+                || (t_stat >= 3.5 && (est_drift_syms <= 0.12 || r2 >= 0.65)));
+        if linear_ok {
+            cand_ppm
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -773,5 +880,73 @@ pub fn track_fine_cfo_and_sro_from_uws(
         uw_snr_db,
         uw_peaks_offset_sym: uw_peaks_samp.iter().map(|&v| v / (sps as f64)).collect(),
         uw_coherence,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::resample_fractional_sro;
+    use crate::tables::ZC_ROOT;
+
+    #[test]
+    fn sro_tracker_preserves_true_crystal_sro_and_rejects_multipath_path_swap() {
+        let fs_hz = 19_200.0f64;
+        let baud = 2400.0f64;
+        let alpha = 0.15f64;
+        let sps = 8usize;
+        let n_data = 96usize;
+        let n_uw = 32usize;
+        let n_block = n_data + n_uw;
+        let n_blocks = 12usize;
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+
+        let mut syms = Vec::with_capacity(n_uw + n_blocks * n_block);
+        let mut rng = 0x5EED_C0DE_u64;
+        syms.extend_from_slice(&uw);
+        for _ in 0..n_blocks {
+            for _ in 0..n_data {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let ang = PI * 0.25 + ((rng & 3) as f64) * (PI * 0.5);
+                syms.push(Complex64::new(ang.cos(), ang.sin()));
+            }
+            syms.extend_from_slice(&uw);
+        }
+        let tx_bb = rrc_upsample_filter(&syms, sps, alpha, 24);
+        let start = (12 * sps) as f64;
+
+        // 1. True +80 ppm crystal SRO: resampled by 1 / (1 + 80e-6) so UWs arrive later -> +80 ppm.
+        let rx_sro = resample_fractional_sro(&tx_bb, 1.0 / (1.0 + 80e-6));
+        let trk_sro = track_fine_cfo_and_sro_from_uws(
+            &rx_sro, start, n_blocks, n_data, n_uw, baud, alpha, fs_hz, ZC_ROOT,
+        );
+        assert!(
+            (trk_sro.sro_ppm - 80.0).abs() < 15.0,
+            "true +80 ppm SRO must be tracked within 15 ppm, got {:.2} ppm",
+            trk_sro.sro_ppm
+        );
+
+        // 2. Sudden multipath path-swap mid-burst (Path 0 -> Path 1 delayed by 1 symbol = 8 samples):
+        // must NOT produce a bogus high crystal SRO estimate.
+        let delay = sps;
+        let mid = tx_bb.len() / 2;
+        let mut rx_swap = vec![Complex64::new(0.0, 0.0); tx_bb.len()];
+        for i in 0..tx_bb.len() {
+            if i < mid {
+                rx_swap[i] = tx_bb[i];
+            } else if i >= delay {
+                rx_swap[i] = tx_bb[i - delay];
+            }
+        }
+        let trk_swap = track_fine_cfo_and_sro_from_uws(
+            &rx_swap, start, n_blocks, n_data, n_uw, baud, alpha, fs_hz, ZC_ROOT,
+        );
+        assert!(
+            trk_swap.sro_ppm.abs() < 5.0,
+            "multipath path-swap step must be rejected (expected ~0 ppm, got {:.2} ppm)",
+            trk_swap.sro_ppm
+        );
     }
 }
