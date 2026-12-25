@@ -63,10 +63,54 @@ pub fn run_digital_twin(
         QsbProfile::Static
     };
 
-    // Fit 2-path Watterson parameters from observed RMS delay spread & Doppler spread
+    // Fit channel from observed telemetry: distinguish static groundwave / SSB-filtered paths
+    // (where transceiver IF group delay creates ~0.2-0.5 ms tau and finite-UW coherence ~0.997
+    // creates ~0.45 Hz apparent Doppler, while SNR and passband center stay rock-steady) from
+    // genuinely time-varying Rayleigh skywave fading.
     let tau = on_air.mean_delay_spread_ms;
     let dop = on_air.mean_doppler_hz;
-    let fading = tau > 0.1 || dop > 0.05;
+    let mut snr_vals: Vec<f64> = rx_log
+        .rx_events
+        .iter()
+        .filter(|r| r.hdr_ok)
+        .map(|r| r.snr_db)
+        .collect();
+    snr_vals.sort_by(|a, b| a.total_cmp(b));
+    let snr_iqr_db = if snr_vals.len() >= 4 {
+        let q25 = snr_vals[snr_vals.len() / 4];
+        let q75 = snr_vals[(3 * snr_vals.len()) / 4];
+        q75 - q25
+    } else {
+        99.0
+    };
+    let (has_h_profile, center_h_std_db) = {
+        let mut center_vals: Vec<f64> = Vec::new();
+        for r in rx_log.rx_events.iter().filter(|r| r.hdr_ok && r.h_profile_db.len() >= 12) {
+            let mid = &r.h_profile_db[4..12];
+            let mean = mid.iter().map(|&v| v as f64).sum::<f64>() / (mid.len() as f64);
+            let var = mid
+                .iter()
+                .map(|&v| {
+                    let d = (v as f64) - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (mid.len() as f64);
+            center_vals.push(var.sqrt());
+        }
+        if center_vals.is_empty() {
+            (false, 99.0)
+        } else {
+            (true, center_vals.iter().sum::<f64>() / (center_vals.len() as f64))
+        }
+    };
+    let static_ssb_groundwave = has_h_profile
+        && snr_vals.len() >= 4
+        && snr_iqr_db <= 2.5
+        && dop <= 0.65
+        && tau <= 0.55
+        && center_h_std_db <= 1.2;
+    let fading = !static_ssb_groundwave && (tau > 0.1 || dop > 0.05);
     let ch_cfg = if fading {
         ChannelConfig {
             name: format!("Twin Fitted ({tau:.2} ms, {dop:.2} Hz)"),
@@ -78,7 +122,7 @@ pub fn run_digital_twin(
         }
     } else {
         ChannelConfig {
-            name: "Twin Fitted (Flat AWGN)".to_owned(),
+            name: "Twin Fitted (Flat / Groundwave AWGN)".to_owned(),
             delays_ms: vec![0.0],
             doppler_spread_hz: 0.0,
             path_powers: vec![1.0],

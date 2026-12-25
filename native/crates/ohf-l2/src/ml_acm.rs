@@ -218,6 +218,14 @@ impl RxChannelTracker {
         self.last_t_sec = None;
     }
 
+    pub fn len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
     /// Normalize `(est_snr_db, evm_db)` onto the session's active bandwidth scale
     /// (2500 Hz wide scale when `!use_narrow`, 400 Hz narrow scale when `use_narrow`).
     pub fn normalize_snr_evm(

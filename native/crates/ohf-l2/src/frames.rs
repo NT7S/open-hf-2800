@@ -29,6 +29,9 @@ pub const FLAG_RV_MASK: u8 = 0x03;
 /// Bit 5 (`0x20`): on `CONNECT`/`CONN_ACK`, advertises OHF500 Phase B (`narrow_v2`);
 /// on compact 8-byte `SACK` with `FLAG_NARROW`, selects Phase B `rec_gear` codes (`0=N0..4=N5`).
 pub const FLAG_NARROW_V2: u8 = 0x20;
+/// On `CONNECT`/`CONN_ACK`, advertises trimmed TX-tail / fast RX-to-TX turnaround + progressive
+/// long-burst SRO tracking (bit 6, unused RV bit 1 on handshake frames; zero extra wire bytes).
+pub const FLAG_FAST_TURN: u8 = 0x40;
 pub const FLAG_NARROW: u8 = 0x80;
 pub const FLAG_TX_EPOCH: u8 = 0x80;
 

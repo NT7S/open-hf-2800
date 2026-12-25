@@ -251,6 +251,20 @@ pub trait L2RigBackend: Send + Sync {
         Duration::ZERO
     }
 
+    /// Trimmed RX-to-TX turnaround guard used only when the active session peer advertised
+    /// `FLAG_FAST_TURN` (confirming trimmed TX tail and persistent CAT/VOX unkey). Defaults to
+    /// `rx_turnaround_guard()` on simulated/UDP backends.
+    fn rx_turnaround_guard_fast(&self) -> Duration {
+        self.rx_turnaround_guard()
+    }
+
+    /// True when this local backend unkeys quickly enough to safely advertise `FLAG_FAST_TURN`
+    /// to peers (allowing peers to drop their RX->TX guard from 680 ms to 260 ms without risking
+    /// Issue #110 preamble clipping). Soundcard backends gate this on `ptt_tail_ms <= 60 ms`.
+    fn supports_fast_turn(&self) -> bool {
+        true
+    }
+
     /// Half-duplex yield window after transmitting a SACK that expects an immediate peer follow-up
     /// (mid-file DATA_BURST or HARQ NACK), preventing head-on collisions when both stations have
     /// queued outbound traffic. Simulated/UDP backends return zero.

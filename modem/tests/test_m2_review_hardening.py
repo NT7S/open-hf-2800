@@ -431,7 +431,7 @@ def test_connecting_promotes_to_connected_on_matching_session_data_issue_110() -
     assert eng.peer_supports_zstd is True
     assert eng.peer_wide_n1_bridge is True
     assert "winlink" in eng.peer_capabilities and "stream_abort" in eng.peer_capabilities
-    assert eng.acm.current_gear.gear_id == "G4", eng.acm.current_gear.gear_id
+    assert eng.acm.current_gear.gear_id == "G5", eng.acm.current_gear.gear_id
     assert events == [], f"late CONN_ACK must not re-emit CONNECTED: {events}"
 
     # Duplicate second CONN_ACK after hydration must be ignored.

@@ -28,16 +28,22 @@ pub fn exact_burst_duration_sec(gear: GearId, payload_bytes: usize, rv: u8) -> f
     (total_syms as f64) / geom.baud
 }
 
-/// Wire bytes required for a full `DATA_BURST` (or single `DATA` frame) at `gear`.
-pub fn data_burst_wire_and_app_bytes(gp: &GearProfile) -> (usize, usize) {
-    let app_bytes = gp.max_chunk_bytes * gp.max_subframes.max(1);
-    let wire_bytes = if gp.max_subframes <= 1 {
+/// Wire bytes required for a full `DATA_BURST` (or single `DATA` frame) at `gear` with `n_subframes`.
+pub fn data_burst_wire_and_app_bytes_with_subs(gp: &GearProfile, n_subframes: usize) -> (usize, usize) {
+    let subs = n_subframes.max(1);
+    let app_bytes = gp.max_chunk_bytes * subs;
+    let wire_bytes = if subs <= 1 {
         L2_HDR_BYTES + app_bytes
     } else {
         // L2 header + burst directory (2 B count/flags + 2 B CRC-16) + per-subframe headers
-        L2_HDR_BYTES + 4 + gp.max_subframes * (SUBFRAME_HDR_BYTES + 4) + app_bytes
+        L2_HDR_BYTES + 4 + subs * (SUBFRAME_HDR_BYTES + 4) + app_bytes
     };
     (wire_bytes, app_bytes)
+}
+
+/// Wire bytes required for a full `DATA_BURST` (or single `DATA` frame) at `gear`.
+pub fn data_burst_wire_and_app_bytes(gp: &GearProfile) -> (usize, usize) {
+    data_burst_wire_and_app_bytes_with_subs(gp, gp.max_subframes)
 }
 
 /// Wire bytes of a standard compact binary `SACK` frame (L2 Wire v2: 24 B header + 8 B body
@@ -77,7 +83,7 @@ pub fn effective_post_eq_sinr_db(
         if narrow_mode {
             inv_sinr += 0.60 * fd2 + 2.5 * fd2 * fd2;
         } else {
-            inv_sinr += 0.45 * fd2 + 3.0 * fd2 * fd2;
+            inv_sinr += 0.28 * fd2 + 3.4 * fd2 * fd2;
         }
     }
 
@@ -96,14 +102,57 @@ pub fn effective_post_eq_sinr_db(
     10.0 * (1.0 / inv_sinr.max(1e-12)).log10() - fade_penalty_db
 }
 
+/// Frozen empirical 50% QC-LDPC single-shot RV0 waterfall cliff (dB) per gear.
+///
+/// Decoupled intentionally from `ohf_l2::GEAR_LADDER.min_snr_db` so L2 ACM hysteresis tuning
+/// can never shift (or game) the Rung 2B/3 Genie-PHY and Genie-L2 ceilings.
+fn frozen_phy_cliff_50_db(gear: GearId, narrow_session: bool) -> f64 {
+    match gear {
+        GearId::G0 => if narrow_session { -3.8 } else { -11.8 },
+        GearId::N0 => -0.3,
+        GearId::N1 => if narrow_session { 2.2 } else { -4.6 },
+        GearId::N1H => 5.2,
+        GearId::N2 => 8.2,
+        GearId::N2H => 9.6,
+        GearId::N3 => 12.2,
+        GearId::N4 => 13.4,
+        GearId::N5 => 18.7,
+        GearId::G1 => -3.8,
+        GearId::G2 => 2.7,
+        GearId::G3 => 8.2,
+        GearId::G4 => 12.7,
+        GearId::G5 => 16.7,
+        GearId::G6 => 19.7,
+        GearId::G7 => 22.2,
+    }
+}
+
 /// Smooth single-shot RV0 decode probability for gear `gp` at effective post-EQ SINR.
-pub fn gear_rv0_success_prob(gp: &GearProfile, eff_sinr_db: f64, fading: bool) -> f64 {
-    // `gp.min_snr_db` in GEAR_LADDER is the operational ~90–95% keep-gear floor; the underlying
-    // QC-LDPC 50% waterfall cliff sits ~1.8 dB lower (calibrated against real ohf-phy AWGN/fading).
+pub fn gear_rv0_success_prob_for_mode(
+    gp: &GearProfile,
+    eff_sinr_db: f64,
+    fading: bool,
+    narrow_session: bool,
+) -> f64 {
+    // Calibrated against real ohf-phy AWGN/fading waterfalls (~1.8 dB below the operational
+    // ~90-95% keep-gear floor), frozen independently of L2 ACM threshold tuning.
     let width = if fading { 1.6 } else { 0.75 };
-    let cliff_50_db = gp.min_snr_db - 1.8;
+    let cliff_50_db = frozen_phy_cliff_50_db(gp.gear_id, narrow_session);
     let margin = eff_sinr_db - cliff_50_db;
     1.0 / (1.0 + (-margin / width).exp())
+}
+
+/// Smooth single-shot RV0 decode probability for gear `gp` at effective post-EQ SINR.
+pub fn gear_rv0_success_prob(gp: &GearProfile, eff_sinr_db: f64, fading: bool) -> f64 {
+    // Infer session mode from the profile thresholds: wide G0/N1 sit at -10.0/-2.8 dB,
+    // while 500 Hz narrow G0/N1 sit at -2.0/+4.0 dB (legacy 0.0/+5.0 dB).
+    let narrow_session = gp.narrow_mode
+        && match gp.gear_id {
+            GearId::G0 => gp.min_snr_db >= -5.0,
+            GearId::N1 => gp.min_snr_db >= 0.0,
+            _ => true,
+        };
+    gear_rv0_success_prob_for_mode(gp, eff_sinr_db, fading, narrow_session)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,7 +209,7 @@ pub fn evaluate_genie_ceilings(
         } else {
             eff_sinr
         };
-        let p_ok = gear_rv0_success_prob(gp, eff_for_gear, fading);
+        let p_ok = gear_rv0_success_prob_for_mode(gp, eff_for_gear, fading, narrow_only);
         // IR-HARQ-assisted PHY rate (consistent with the half-length RV1 repair model below)
         let phy_rate = if p_ok >= 0.15 {
             (gp.net_bps as f64) / (1.0 + (1.0 - p_ok) * 0.58)
@@ -171,7 +220,12 @@ pub fn evaluate_genie_ceilings(
             best_phy_bps = phy_rate;
         }
 
-        let (wire_b, app_b) = data_burst_wire_and_app_bytes(gp);
+        let subs = if !fading && !narrow_only && !gp.narrow_mode {
+            gp.steady_max_subframes()
+        } else {
+            gp.max_subframes
+        };
+        let (wire_b, app_b) = data_burst_wire_and_app_bytes_with_subs(gp, subs);
         let burst_dur = exact_burst_duration_sec(gp.gear_id, wire_b, 0);
         // With IR-HARQ, a failed RV0 only needs a half-length RV1 repair (~0.55x burst_dur + 1 SACK)
         let harq_extra = (1.0 - p_ok) * (0.58 * burst_dur + sack_dur + turnaround_rtt);

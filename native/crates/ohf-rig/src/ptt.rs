@@ -35,6 +35,13 @@ pub trait PttDriver: Send + Sync {
         false
     }
 
+    /// True when TX keying is driven by RF audio (SignaLink / DATA-VOX) rather than an explicit
+    /// CAT/RTS/DTR control line, allowing the soundcard backend to skip the post-PTT relay-release
+    /// sleep and use the trimmed VOX audio tail.
+    fn is_vox(&self) -> bool {
+        false
+    }
+
     fn set_ptt(&self, on: bool) -> Result<bool, PttError>;
 
     fn get_dial_freq_hz(&self) -> Option<f64> {
@@ -57,6 +64,10 @@ pub trait PttDriver: Send + Sync {
 pub struct VoxPtt;
 
 impl PttDriver for VoxPtt {
+    fn is_vox(&self) -> bool {
+        true
+    }
+
     fn set_ptt(&self, _on: bool) -> Result<bool, PttError> {
         Ok(true)
     }
@@ -228,6 +239,10 @@ impl PttWatchdog {
 impl PttDriver for PttWatchdog {
     fn supports_cat(&self) -> bool {
         self.inner.supports_cat()
+    }
+
+    fn is_vox(&self) -> bool {
+        self.inner.is_vox()
     }
 
     fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
@@ -482,6 +497,7 @@ pub struct RigctldPtt {
     port: u16,
     timeout: Duration,
     possibly_keyed: AtomicBool,
+    ptt_conn: Mutex<Option<TcpStream>>,
     poll: Mutex<RigctldPollConn>,
 }
 
@@ -492,6 +508,7 @@ impl RigctldPtt {
             port,
             timeout: Duration::from_secs_f64(timeout_sec.max(0.2)),
             possibly_keyed: AtomicBool::new(false),
+            ptt_conn: Mutex::new(None),
             poll: Mutex::new(RigctldPollConn {
                 stream: None,
                 buf: Vec::new(),
@@ -499,6 +516,80 @@ impl RigctldPtt {
                 rig_name: None,
             }),
         }
+    }
+
+    /// Send a single `T 1\n` or `T 0\n` PTT command over a persistent TCP socket, reading a
+    /// complete `\n`-terminated `RPRT <code>` reply and reconnecting once transparently if the
+    /// cached socket was closed or desynced by `rigctld`.
+    fn send_ptt_cmd(&self, cmd: &[u8]) -> Result<bool, std::io::Error> {
+        let mut guard = lock_tolerant(&self.ptt_conn);
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let s = connect_tcp_timeout(&self.host, self.port, self.timeout)?;
+                let _ = s.set_nodelay(true);
+                *guard = Some(s);
+            }
+            if let Some(ref mut s) = *guard {
+                let res = (|| -> Result<bool, std::io::Error> {
+                    s.write_all(cmd)?;
+                    let mut buf = Vec::with_capacity(64);
+                    let mut chunk = [0u8; 64];
+                    loop {
+                        let n = s.read(&mut chunk)?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "rigctld closed PTT socket",
+                            ));
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                            let line = String::from_utf8_lossy(&buf[..nl]).trim().to_owned();
+                            // Unexpected trailing bytes after the single-line RPRT reply would
+                            // desync the next command; drop the socket if any remain.
+                            if nl + 1 != buf.len() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "unexpected trailing bytes on rigctld PTT socket",
+                                ));
+                            }
+                            if let Some(code_str) = line.strip_prefix("RPRT ") {
+                                let code: i32 = code_str.trim().parse().map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("malformed rigctld PTT reply: {line}"),
+                                    )
+                                })?;
+                                return Ok(code == 0);
+                            }
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("unexpected rigctld PTT reply: {line}"),
+                            ));
+                        }
+                        if buf.len() > 256 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "rigctld PTT reply exceeded 256 bytes without newline",
+                            ));
+                        }
+                    }
+                })();
+                match res {
+                    Ok(ok) => return Ok(ok),
+                    Err(e) => {
+                        *guard = None;
+                        if attempt == 1 {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "rigctld PTT socket unavailable",
+        ))
     }
 
     fn find_rprt(buf: &[u8]) -> Option<(usize, usize, i32)> {
@@ -578,11 +669,7 @@ impl PttDriver for RigctldPtt {
     fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
         if on {
             self.possibly_keyed.store(true, Ordering::SeqCst);
-            let mut s = connect_tcp_timeout(&self.host, self.port, self.timeout)?;
-            s.write_all(b"T 1\n")?;
-            let mut resp = [0u8; 128];
-            let n = s.read(&mut resp)?;
-            let ok = String::from_utf8_lossy(&resp[..n]).contains("RPRT 0");
+            let ok = self.send_ptt_cmd(b"T 1\n")?;
             if !ok {
                 self.possibly_keyed.store(false, Ordering::SeqCst);
             }
@@ -596,12 +683,7 @@ impl PttDriver for RigctldPtt {
         };
         let mut last_err = None;
         for attempt in 0..attempts {
-            match connect_tcp_timeout(&self.host, self.port, self.timeout).and_then(|mut s| {
-                s.write_all(b"T 0\n")?;
-                let mut resp = [0u8; 128];
-                let n = s.read(&mut resp)?;
-                Ok(String::from_utf8_lossy(&resp[..n]).contains("RPRT 0"))
-            }) {
+            match self.send_ptt_cmd(b"T 0\n") {
                 Ok(true) => {
                     self.possibly_keyed.store(false, Ordering::SeqCst);
                     return Ok(true);
@@ -690,6 +772,7 @@ impl PttDriver for RigctldPtt {
         if self.possibly_keyed.load(Ordering::SeqCst) {
             let _ = self.set_ptt(false);
         }
+        *lock_tolerant(&self.ptt_conn) = None;
         let mut conn = self.poll.lock().unwrap();
         conn.stream = None;
         conn.buf.clear();
@@ -1635,5 +1718,66 @@ mod tests {
             "watchdog must issue forced set_ptt(false) on timeout"
         );
         wd.close();
+    }
+
+    #[test]
+    fn vox_flag_and_rigctld_persistent_ptt_socket_reuse_and_reconnect() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let vox = VoxPtt;
+        assert!(vox.is_vox());
+        let wd = PttWatchdog::new(Arc::new(VoxPtt), 5.0, None).unwrap();
+        assert!(wd.is_vox());
+        wd.close();
+
+        // Mock rigctld server counting accepted TCP connections and dropping after 2 commands
+        // to prove both persistent reuse (1 connection for T 1 + T 0) and transparent reconnect.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                for cmd_idx in 0..2 {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if cmd_idx == 0 {
+                        // Split the reply across two TCP writes to verify newline framing!
+                        stream.write_all(b"RPRT").unwrap();
+                        thread::sleep(Duration::from_millis(5));
+                        stream.write_all(b" 0\n").unwrap();
+                    } else {
+                        stream.write_all(b"RPRT 0\n").unwrap();
+                    }
+                }
+                // Drop connection after 2 commands to force transparent reconnect on 3rd command.
+            }
+        });
+
+        let rig = RigctldPtt::new("127.0.0.1", port, 1.5);
+        assert!(!rig.is_vox());
+        assert!(rig.set_ptt(true).unwrap());
+        assert!(rig.set_ptt(false).unwrap());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "T 1 and T 0 must reuse one persistent TCP connection"
+        );
+        // Next T 1 / T 0 hits EOF on the closed first socket and reconnects cleanly once.
+        assert!(rig.set_ptt(true).unwrap());
+        assert!(rig.set_ptt(false).unwrap());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "rigctld PTT socket must reconnect transparently once after peer EOF"
+        );
+        rig.close();
+        srv.join().unwrap();
     }
 }

@@ -102,6 +102,7 @@ class HARQRxResult:
     ch_h_profile_db: list[float] | None = None
     est_noise_var: float = 0.0
     blanked_fraction: float = 0.0
+    cw_notched_bins: int = 0
     carrier_hz: float = USB_CARRIER_HZ
     sync: SyncAcquisition | None = None
     tracking: TrackingEstimate | None = None
@@ -679,7 +680,7 @@ class HARQPhyModem:
 
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(trk_blocks * trk_n_block)
         sro_pre_params: tuple[float, float] | None = None
-        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
+        if est_drift_syms > 0.04 and abs(sro_ppm) > 2.0 and trk_full.uw_coherence >= 0.65:
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
             rate_ratio = 1.0 + sro_ppm * 1e-6
@@ -710,7 +711,7 @@ class HARQPhyModem:
         # The notcher can mistake a data-induced spectral line (long runs of identical payload bytes;
         # there is no TX scrambler) for CW QRM and notch the wanted signal. When it fired, also keep
         # the un-notched stream and fall back to it if the notched decode fails (matches Rust).
-        def _prep_stream(syms: np.ndarray) -> dict[str, Any]:
+        def _prep_stream(syms: np.ndarray, notched_bins: int) -> dict[str, Any]:
             syms_h, hum_f0_c, hum_gain_c = self.bench._cancel_uw_mains_hum(
                 syms, trk_blocks, trk_n_data, n_uw, l_pre, l_post, baud
             )
@@ -724,11 +725,12 @@ class HARQPhyModem:
                 "tau_rms_ms": tau_c,
                 "dop_coh": coh_c,
                 "est_dop_hz": doppler_hz_from_coherence(coh_c, float(trk_n_block) / float(baud)),
+                "cw_notched_bins": int(notched_bins),
             }
 
-        preps = [_prep_stream(all_rx_syms_notched)]
+        preps = [_prep_stream(all_rx_syms_notched, n_notches)]
         if n_notches > 0:
-            preps.append(_prep_stream(all_rx_syms_raw))
+            preps.append(_prep_stream(all_rx_syms_raw, 0))
 
         pre_rx_cache: dict[str, np.ndarray | None] = {}
 
@@ -795,9 +797,10 @@ class HARQPhyModem:
                     gear.modulation, gear.code_rate, n_cw, rv_tag,
                     turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
                 )
+                ch_prof_fast = getattr(self.bench, "_last_ls_h_profile_db", None) or summarize_h_profile_db(h_blocks_fast)
                 payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
                 eff_coh = max(trk_full.uw_coherence, prep["dop_coh"]) if (prep_idx == 0 and notch_omegas) else trk_full.uw_coherence
-                if not pay_ok or (evm_db + est_snr_db) > 2.5:
+                if not pay_ok or (evm_db + est_snr_db) > 2.0 or (eff_coh >= 0.985 and hdr.n_payload_blocks >= 8):
                     pre_syms = _get_pre_rx_syms(prep_idx, eff_coh)
                     if pre_syms is not None:
                         cir_pre = self.bench.estimate_preamble_wide_cir(
@@ -810,12 +813,11 @@ class HARQPhyModem:
                                 turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip, cir=cir_pre,
                             )
                             alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
-                            h_prof_uw = summarize_h_profile_db(h_blocks_fast)
-                            has_both_edges = len(h_prof_uw) >= 4 and (-h_prof_uw[0] >= 3.0) and (-h_prof_uw[-1] >= 3.0)
                             if (alt_ok and not pay_ok) or (
-                                alt_ok and pay_ok and has_both_edges and eff_coh >= 0.985 and alt_evm < evm_db - 1.5
+                                alt_ok and pay_ok and eff_coh >= 0.985 and alt_evm < evm_db - 0.25
                             ):
                                 eq_syms_fast, h_blocks_fast, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
+                                ch_prof_fast = summarize_h_profile_db(alt_hb)
                                 payload, pay_ok = alt_pay, True
                 if pay_ok:
                     mean_h_pwr = float(np.mean(np.abs(h_blocks_fast) ** 2)) if h_blocks_fast.size else 1.0
@@ -827,9 +829,10 @@ class HARQPhyModem:
                         hum_freq_hz=prep["hum_f0"], hum_gain_db=prep["hum_gain_db"],
                         delay_spread_ms=prep["tau_rms_ms"], doppler_coherence=prep["dop_coh"],
                         est_doppler_hz=prep["est_dop_hz"],
-                        ch_h_profile_db=summarize_h_profile_db(h_blocks_fast),
+                        ch_h_profile_db=ch_prof_fast,
                         est_noise_var=est_nv_fast,
                         blanked_fraction=float(burst_blanked_frac),
+                        cw_notched_bins=int(prep["cw_notched_bins"]),
                         carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
                         eq_symbols=eq_syms_fast[:512] if eq_syms_fast is not None else None,
                     )
@@ -848,11 +851,10 @@ class HARQPhyModem:
                 prep["pay_rx_syms"], hdr.n_payload_blocks, pay_n_data, n_uw, l_pre, l_post, gear.modulation,
                 llr_clip=blk_cfg.llr_clip,
             )
-            uw_prof = summarize_h_profile_db(uw_res[2])
-            uw_both_edges = len(uw_prof) >= 4 and (-uw_prof[0] >= 3.0) and (-uw_prof[-1] >= 3.0)
+            uw_ls_prof = getattr(self.bench, "_last_ls_h_profile_db", None) or summarize_h_profile_db(uw_res[2])
 
             eff_coh = max(trk_full.uw_coherence, prep["dop_coh"]) if (prep_idx == 0 and notch_omegas) else trk_full.uw_coherence
-            def _eval_cand(res_tuple: tuple[Any, ...], is_pre: bool) -> bool:
+            def _eval_cand(res_tuple: tuple[Any, ...], is_pre: bool, ch_prof: list[float]) -> bool:
                 nonlocal chosen
                 llrs_all, eq_syms_soft, h_blocks_soft, est_nv_soft, est_snr_db, evm_db = res_tuple
                 llrs_cw = llrs_all[:total_coded_bits][inv_perm].reshape(n_cw, bits_per_cw)
@@ -868,18 +870,18 @@ class HARQPhyModem:
                 elif chosen["pay_ok"]:
                     better = False
                 elif is_pre and not chosen["is_pre"]:
-                    better = uw_both_edges and eff_coh >= 0.985 and evm_db < chosen["evm_db"] - 1.5
+                    better = eff_coh >= 0.985 and evm_db < chosen["evm_db"] - 0.5
                 else:
                     better = evm_db < chosen["evm_db"]
                 if better:
                     chosen = {
                         "prep": prep, "is_pre": is_pre, "entry": entry, "payload": payload, "pay_ok": pay_ok,
                         "raw_dec_bytes": dec_bytes[: hdr.payload_len], "eq_syms": eq_syms_soft,
-                        "h_blocks": h_blocks_soft, "est_nv": est_nv_soft, "est_snr_db": est_snr_db, "evm_db": evm_db,
+                        "h_blocks": h_blocks_soft, "ch_prof": ch_prof, "est_nv": est_nv_soft, "est_snr_db": est_snr_db, "evm_db": evm_db,
                     }
                 return pay_ok
 
-            if _eval_cand(uw_res, False):
+            if _eval_cand(uw_res, False, uw_ls_prof):
                 break
             pre_syms = _get_pre_rx_syms(prep_idx, eff_coh)
             if pre_syms is not None:
@@ -891,7 +893,7 @@ class HARQPhyModem:
                         prep["pay_rx_syms"], hdr.n_payload_blocks, n_data, n_uw, l_pre, l_post, gear.modulation,
                         llr_clip=blk_cfg.llr_clip, cir=cir_pre,
                     )
-                    if _eval_cand(pre_res, True):
+                    if _eval_cand(pre_res, True, summarize_h_profile_db(pre_res[2])):
                         break
         assert chosen is not None
         prep = chosen["prep"]
@@ -927,9 +929,10 @@ class HARQPhyModem:
             delay_spread_ms=prep["tau_rms_ms"],
             doppler_coherence=prep["dop_coh"],
             est_doppler_hz=prep["est_dop_hz"],
-            ch_h_profile_db=summarize_h_profile_db(chosen["h_blocks"]),
+            ch_h_profile_db=chosen["ch_prof"],
             est_noise_var=float(chosen["est_nv"]),
             blanked_fraction=float(burst_blanked_frac),
+            cw_notched_bins=int(prep["cw_notched_bins"]),
             carrier_hz=float(carrier_hz),
             sync=sync,
             tracking=trk_full,

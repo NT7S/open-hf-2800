@@ -729,13 +729,40 @@ class WinlinkTncShim:
         try:
             while self._running:
                 try:
-                    data = conn.recv(4096)
+                    data = conn.recv(32768)
                 except socket.timeout:
                     continue
                 if not data:
                     break
-                self.engine.send_stream_data(self.STREAM_ID, data, compressible=self.compression_enabled)
+                buf = bytearray(data)
+                # Briefly coalesce back-to-back TCP writes on an idle TX stream (up to 35 ms or 12 KiB)
+                # so small B2F STX chunks do not trigger an underfilled first RF burst (matches Rust).
+                eof = False
+                if self.engine.stream_tx_unacked_bytes(self.STREAM_ID) == 0 and len(buf) < 12288:
+                    deadline = time.monotonic() + 0.035
+                    conn.settimeout(0.015)
+                    try:
+                        while self._running and len(buf) < 12288 and time.monotonic() < deadline:
+                            try:
+                                more = conn.recv(32768)
+                            except socket.timeout:
+                                break
+                            except OSError:
+                                eof = True
+                                break
+                            if not more:
+                                eof = True
+                                break
+                            buf.extend(more)
+                    finally:
+                        try:
+                            conn.settimeout(0.5)
+                        except OSError:
+                            pass
+                self.engine.send_stream_data(self.STREAM_ID, bytes(buf), compressible=self.compression_enabled)
                 self._emit_buffer(force=True)
+                if eof:
+                    break
         except OSError:
             pass
         finally:

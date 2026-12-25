@@ -13,6 +13,7 @@ Implements the complete Layer 2 Link Convergence Layer specified in docs/06-uppe
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import inspect
@@ -31,6 +32,7 @@ from .callsign import CallsignAddress, StationIDTracker
 from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, generate_cw_audio
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import (
+    FLAG_FAST_TURN,
     FLAG_FIN,
     FLAG_NARROW_V2,
     FLAG_URGENT,
@@ -267,6 +269,9 @@ FLAG_STREAM_ABORT_CAP = FLAG_URGENT
 # 7-rung narrow gear ladder (G0, N0, N1, N1H, N2H, N4, N5). Uses unused RV bit 0 on CONNECT / CONN_ACK
 # so the handshake costs zero extra bytes. Matches Rust CAP_NARROW_V2 / FLAG_NARROW_V2.
 CAP_NARROW_V2 = "narrow_v2"
+# CONNECT / CONN_ACK capability advertising trimmed TX-tail fast turnaround and progressive
+# long-burst SRO tracking (0x40, unused RV bit 1 on handshake frames). Matches Rust CAP_FAST_TURN.
+CAP_FAST_TURN = "fast_turn"
 # Re-sends of an unacknowledged STREAM_RESUME abort (after the first). Matches Rust MAX_ABORT_RETRIES.
 MAX_ABORT_RETRIES = 3
 # STREAM_RESUME handler marker for a re-sent abort (same seq) already applied, or a peer RX abort that
@@ -292,6 +297,8 @@ def _peer_caps_with_flags(frame: L2Frame) -> list[str]:
         caps.append(CAP_STREAM_ABORT)
     if frame.flags & FLAG_NARROW_V2 and CAP_NARROW_V2 not in caps:
         caps.append(CAP_NARROW_V2)
+    if frame.flags & FLAG_FAST_TURN and CAP_FAST_TURN not in caps:
+        caps.append(CAP_FAST_TURN)
     return caps
 _VALID_GEAR_IDS = frozenset({
     "G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7",
@@ -529,6 +536,10 @@ class OpenHFLinkEngine:
         self._outbound_report_mono: float | None = None
         self._sack_upgrade_blocked_mono: float | None = None
         self._last_data_ack_seq: int | None = None
+        # Rolling receiver-side channel observation window (last 6 wide bursts from active peer)
+        # used by `_is_wide_channel_steady` (mirrors Rust `RxChannelTracker`).
+        self._rx_recent_snrs: deque[float] = deque(maxlen=6)
+        self._rx_recent_fails: deque[int] = deque(maxlen=6)
         self.accept_inbound_connects: bool = True
         self.peer_supports_zstd: bool = False  # Negotiated in CONNECT / CONN_ACK for Python 3.10-3.14 interop
         self._conn_ack_received: bool = False
@@ -779,6 +790,8 @@ class OpenHFLinkEngine:
         self._outbound_report_mono = None
         self._sack_upgrade_blocked_mono = None
         self._last_data_ack_seq = None
+        self._rx_recent_snrs.clear()
+        self._rx_recent_fails.clear()
         self._sack_yield_until = 0.0
         self._last_rx_was_hdr_only = False
         self._rx_timeout_defers = 0
@@ -915,13 +928,14 @@ class OpenHFLinkEngine:
                 # Keep legacy 4-rung ladder until CONN_ACK confirms FLAG_NARROW_V2 (matches Rust).
                 self.acm.set_extended_narrow(False)
             seq = self._alloc_seq()
+            fast_flag = FLAG_FAST_TURN if bool(getattr(self.backend, "supports_fast_turn", lambda: True)()) else 0
             frame = L2Frame(
                 ftype=FrameType.CONNECT,
                 src=self.local_addr,
                 dst=self.peer_addr,
                 seq=seq,
                 session_id=self.session_id,
-                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2,
+                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag,
                 meta={
                     "gear": self.acm.current_gear.gear_id,
                     "proto": "ohf2800-l2-v3.2",
@@ -3289,7 +3303,10 @@ class OpenHFLinkEngine:
         self._promote_pending_transfers_locked()
         gear = self.acm.current_gear
         max_raw = gear.max_chunk_bytes
-        max_subs = max(1, min(MAX_BURST_SUBFRAMES, gear.max_subframes))
+        peer_fast = CAP_FAST_TURN in self.peer_capabilities
+        max_subs = max(1, min(MAX_BURST_SUBFRAMES, self.acm.effective_max_subframes(bool(self._retry_subframes))))
+        if not peer_fast and not self.narrow_only:
+            max_subs = min(max_subs, gear.max_subframes + 2)
 
         # 1. Strict preemption: URGENT selective-retry subframe first
         for idx, sf in enumerate(self._retry_subframes):
@@ -4375,12 +4392,60 @@ class OpenHFLinkEngine:
         idx = self.acm.index_map.get(stepped)
         return stepped if (idx is not None and idx >= self.acm.min_idx) else min_g
 
+    def _record_wide_rx_obs_locked(self, rx_res: HARQRxResult) -> tuple[int, float, float]:
+        """Record a wide peer burst observation and return (n_obs, snr_std_recent, recent_fail_rate)."""
+        snr = float(getattr(rx_res, "est_snr_db", float("nan")))
+        if math.isfinite(snr):
+            self._rx_recent_snrs.append(snr)
+        self._rx_recent_fails.append(0 if bool(getattr(rx_res, "payload_ok", True)) else 1)
+        n = len(self._rx_recent_snrs)
+        if n >= 2:
+            mean = sum(self._rx_recent_snrs) / float(n)
+            snr_std = math.sqrt(sum((v - mean) ** 2 for v in self._rx_recent_snrs) / float(n))
+        else:
+            snr_std = 0.0
+        nf = len(self._rx_recent_fails)
+        fail_rate = (sum(self._rx_recent_fails) / float(nf)) if nf > 0 else 0.0
+        return n, snr_std, fail_rate
+
+    @staticmethod
+    def _is_wide_channel_steady(
+        rx_res: HARQRxResult,
+        n_obs: int,
+        snr_std_recent: float,
+        recent_fail_rate: float,
+    ) -> bool:
+        """4-gate receiver-side classifier proving a steady flat/groundwave wide channel (matches Rust)."""
+        if n_obs < 2 or not bool(getattr(rx_res, "payload_ok", False)) or int(getattr(rx_res, "rv", 0)) != 0:
+            return False
+        if float(getattr(rx_res, "doppler_coherence", 0.0)) < 0.985 or float(getattr(rx_res, "est_doppler_hz", 99.0)) > 0.65:
+            return False
+        snr = float(getattr(rx_res, "est_snr_db", float("nan")))
+        evm = float(getattr(rx_res, "evm_db", 0.0))
+        if not math.isfinite(snr) or not math.isfinite(evm) or evm >= -1.0 or (snr + evm) > 2.2:
+            return False
+        prof = getattr(rx_res, "ch_h_profile_db", None)
+        if prof is not None and len(prof) >= 12:
+            mid = prof[4:12]
+            center_span_db = float(max(mid) - min(mid))
+        else:
+            center_span_db = 0.0
+        if center_span_db > 3.5 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.55:
+            return False
+        if float(getattr(rx_res, "blanked_fraction", 0.0)) >= 0.005 or int(getattr(rx_res, "cw_notched_bins", 0)) > 0:
+            return False
+        if snr_std_recent > 1.25 or recent_fail_rate > 0.0:
+            return False
+        return True
+
     def _reply_and_rec_gear(
         self,
         rx_res: HARQRxResult,
         use_narrow: bool,
         wide_reply: str,
         allow_narrow_v2: bool | None = None,
+        record_steady_obs: bool = False,
+        allow_steady: bool = True,
     ) -> tuple[str, str]:
         """Pick (gear for our reply, TX gear to recommend to the peer) from how well we heard the peer's burst."""
         est, evm = rx_res.est_snr_db, rx_res.evm_db
@@ -4419,20 +4484,37 @@ class OpenHFLinkEngine:
                         return "N1", "N1"
                 return "G0", "G0"
             est, evm = est - NARROW_SNR_OFFSET_DB, evm + NARROW_SNR_OFFSET_DB
+        steady_ch = False
+        if record_steady_obs and not heard_narrow:
+            with self._lock:
+                n_obs, snr_std, fail_rate = self._record_wide_rx_obs_locked(rx_res)
+            if allow_steady:
+                steady_ch = self._is_wide_channel_steady(rx_res, n_obs, snr_std, fail_rate)
         return wide_reply, self.acm.recommend_gear_for_snr(
             est,
             evm,
             delay_spread_ms=tau_ms,
             doppler_coherence=dop_coh,
+            steady_channel=steady_ch,
         )
 
     def _wait_rx_turnaround_guard(self) -> bool:
         """Wait out any remaining real-radio RX-to-TX turnaround guard (0.0 on sim/UDP backends)."""
-        guard = float(getattr(self.backend, "rx_turnaround_guard_sec", lambda: 0.0)())
-        if guard <= 0.0:
-            return True
         with self._lock:
             last_rx = self._last_rx_burst_mono
+            peer_fast = CAP_FAST_TURN in self.peer_capabilities
+        if peer_fast:
+            guard = float(
+                getattr(
+                    self.backend,
+                    "rx_turnaround_guard_fast_sec",
+                    getattr(self.backend, "rx_turnaround_guard_sec", lambda: 0.0),
+                )()
+            )
+        else:
+            guard = float(getattr(self.backend, "rx_turnaround_guard_sec", lambda: 0.0)())
+        if guard <= 0.0:
+            return True
         if last_rx > 0.0:
             target = last_rx + guard
             while True:
@@ -4477,7 +4559,11 @@ class OpenHFLinkEngine:
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
         allow_narrow_v2 = bool(session_id != 0 and sess_bound and use_narrow and self.narrow_only and self.peer_narrow_v2)
         ack_gear, rec_gear = self._reply_and_rec_gear(
-            rx_res, use_narrow, "G2" if fast_ok else self.control_gear, allow_narrow_v2=allow_narrow_v2
+            rx_res,
+            use_narrow,
+            "G2" if fast_ok else self.control_gear,
+            allow_narrow_v2=allow_narrow_v2,
+            record_steady_obs=sess_bound and not use_narrow,
         )
         rec_gear = self._rec_gear_for_peer(rec_gear, use_narrow, allow_narrow_v2=allow_narrow_v2)
         # Asymmetric HF path optimization (wide G1/N1 upgrade and narrow N2/N3 upgrade):
@@ -4881,6 +4967,7 @@ class OpenHFLinkEngine:
                     wide_reply="N1",
                     allow_narrow_v2=bool(self.peer_narrow_v2),
                 )
+                fast_flag = FLAG_FAST_TURN if bool(getattr(self.backend, "supports_fast_turn", lambda: True)()) else 0
                 reply = L2Frame(
                     ftype=FrameType.CONN_ACK,
                     src=self._session_local_addr(),
@@ -4890,7 +4977,8 @@ class OpenHFLinkEngine:
                     flags=make_flags(eot_id=True, narrow=True)
                     | FLAG_WIDE_N1_BRIDGE
                     | FLAG_STREAM_ABORT_CAP
-                    | FLAG_NARROW_V2,
+                    | FLAG_NARROW_V2
+                    | fast_flag,
                     meta={
                         "ack_seq": int(self._last_connect_seq or 0),
                         "snr": int(round(float(rx.est_snr_db))),
@@ -5393,7 +5481,11 @@ class OpenHFLinkEngine:
         if not rx.payload_ok:
             if rx.raw_decoded_bytes:
                 p_hdr, p_bm, p_sc, p_valid = unpack_partial_data_burst(rx.raw_decoded_bytes)
-                if p_hdr is not None and p_bm != 0 and p_sc > 0 and p_hdr.seq == rx.header.seq_num:
+                # Only commit partial salvage (which discards the PHY IR-HARQ soft buffer) when
+                # >= 50% of subframes survived or we are already on RV >= 2; otherwise an RV1
+                # 50%-parity repair recovers all subframes in half the air time (matches Rust).
+                worth_salvaging = (len(p_valid) * 2 >= p_sc) or (int(rx.rv) >= 2)
+                if p_hdr is not None and p_bm != 0 and p_sc > 0 and p_hdr.seq == rx.header.seq_num and worth_salvaging:
                     p_to_us = self._is_addressed_to_us(p_hdr.dst)
                     delivered_p: list[tuple[int, int, bytes, bool]] = []
                     salvaged_ok = False
@@ -5886,7 +5978,12 @@ class OpenHFLinkEngine:
                 if self.narrow_only:
                     self.acm.set_extended_narrow(nv2)
                 reply_gear, rec_gear = self._reply_and_rec_gear(
-                    rx, self.narrow_only, self.control_gear, allow_narrow_v2=bool(self.narrow_only and self.peer_narrow_v2)
+                    rx,
+                    self.narrow_only,
+                    self.control_gear,
+                    allow_narrow_v2=bool(self.narrow_only and self.peer_narrow_v2),
+                    record_steady_obs=not self.narrow_only,
+                    allow_steady=False,
                 )
                 if is_dup_connect:
                     reply_gear = self._step_down_dup_conn_ack_gear(reply_gear)
@@ -5897,13 +5994,14 @@ class OpenHFLinkEngine:
                     ]
                 self._last_conn_ack_gear = reply_gear
                 self.acm.update_from_feedback(peer_recommended_gear=rec_gear, acked=True, rv_used=0)
+                fast_flag = FLAG_FAST_TURN if bool(getattr(self.backend, "supports_fast_turn", lambda: True)()) else 0
                 reply = L2Frame(
                     ftype=FrameType.CONN_ACK,
                     src=self._session_local_addr(),
                     dst=frame.src,
                     seq=self._alloc_seq(),
                     session_id=self.session_id,
-                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2,
+                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag,
                     meta={
                         "ack_seq": frame.seq,
                         "snr": int(round(float(rx.est_snr_db))),
@@ -6013,18 +6111,11 @@ class OpenHFLinkEngine:
                     ca_snr = frame.meta.get("snr")
                     if ca_snr is not None:
                         self._outbound_report_mono = time.monotonic()
-                    self.acm.update_from_feedback(
+                    self.acm.apply_conn_ack_feedback(
                         rx_snr_db=ca_snr,
                         rx_evm_db=frame.meta.get("evm"),
                         peer_recommended_gear=frame.meta.get("rec_gear"),
-                        acked=True,
-                        rv_used=0,
                     )
-                    # Wide Classic still needs the legacy second tick to clear 2-ACK hysteresis;
-                    # narrow ACM handles initial CONN_ACK jumps inside its single feedback call.
-                    rec = frame.meta.get("rec_gear")
-                    if rec and not self.narrow_only:
-                        self.acm.update_from_feedback(peer_recommended_gear=rec, acked=True, rv_used=0)
                     if initial_connect:
                         self._emit_state()
                     else:
@@ -6331,6 +6422,11 @@ class OpenHFLinkEngine:
             if aborted_early:
                 return
             # Always ACK valid DATA frames (even duplicates if our previous SACK was lost!)
+            rx_gear_id = rx.header.gear_id if rx.header is not None else "G0"
+            with self._lock:
+                g_idx = self.acm.index_map.get(rx_gear_id)
+                rx_gear_max_subs = self.acm.ladder[g_idx].max_subframes if g_idx is not None else 1
+            expect_followup = (not frame.is_urgent) and (not frame.is_fin) and (rx_gear_max_subs <= 1)
             self._send_sack(
                 frame.src,
                 ack_seq=frame.seq,
@@ -6340,7 +6436,7 @@ class OpenHFLinkEngine:
                 carrier_hz=reply_slot,
                 session_id=sess_id,
                 force_robust=is_dup,
-                expect_peer_followup=(not frame.is_urgent) and (not frame.is_fin),
+                expect_peer_followup=expect_followup,
             )
             self._maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx)
             with self._lock:
@@ -6456,6 +6552,11 @@ class OpenHFLinkEngine:
             n_subs = len(frame.subframes)
             full_bm = (1 << n_subs) - 1 if n_subs > 0 else 0
             any_fin = any(sf.is_fin for sf in frame.subframes)
+            rx_gear_id = rx.header.gear_id if rx.header is not None else "G0"
+            with self._lock:
+                g_idx = self.acm.index_map.get(rx_gear_id)
+                rx_base_max_subs = self.acm.ladder[g_idx].max_subframes if g_idx is not None else 1
+            expect_followup = (not any_fin) and (not has_aborted_sub) and (n_subs >= rx_base_max_subs)
             self._send_sack(
                 frame.src,
                 ack_seq=frame.seq,
@@ -6467,10 +6568,10 @@ class OpenHFLinkEngine:
                 ack_bitmap=full_bm,
                 sub_count=n_subs,
                 force_robust=is_dup,
-                expect_peer_followup=(not any_fin) and (not has_aborted_sub),
+                expect_peer_followup=expect_followup,
             )
             self._maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx)
-            if any_fin or has_aborted_sub:
+            if not expect_followup:
                 with self._lock:
                     self._sack_yield_until = 0.0
             delivered_b: list[tuple[int, int, bytes, bool]] = []

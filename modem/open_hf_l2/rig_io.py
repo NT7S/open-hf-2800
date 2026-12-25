@@ -454,6 +454,14 @@ class BaseRigBackend:
         """Minimum RX-to-TX turnaround guard after burst capture before keying TX (0.0 on sim/UDP)."""
         return 0.0
 
+    def rx_turnaround_guard_fast_sec(self) -> float:
+        """Shortened RX-to-TX turnaround guard when both peers advertise FLAG_FAST_TURN (matches Rust)."""
+        return self.rx_turnaround_guard_sec()
+
+    def supports_fast_turn(self) -> bool:
+        """True when this backend unkeys quickly enough to safely advertise FLAG_FAST_TURN (matches Rust)."""
+        return True
+
     def post_sack_yield_sec(self) -> float:
         """Half-duplex yield after SACKing a mid-transfer burst or NACK before starting outbound DATA."""
         return 0.0
@@ -2043,7 +2051,8 @@ class StreamingBurstDetector:
             )
             pay_n_block = pay_n_data + n_uw
             total_syms = n_uw + hdr_blk * n_block + hdr.n_payload_blocks * pay_n_block + 36
-            total_dur_sec = total_syms / baud + 0.08
+            trail_pad = 0.08 if self._active_narrow else 0.03
+            total_dur_sec = total_syms / baud + trail_pad
             self._target_end_abs = self._payload_start_abs + int(math.ceil(total_dur_sec * self.fs_audio))
         else:
             # Header CRC failed (e.g. false trigger or corrupted header): release slot immediately instead
@@ -2725,6 +2734,9 @@ class UdpAudioBackend(BaseRigBackend):
 class BasePttDriver:
     #: True for drivers that can read the dial over CAT (rigctld, FLRIG, CI-V).
     supports_cat: bool = False
+    #: True when TX keying is audio-driven VOX (SignaLink / DATA-VOX) rather than CAT/RTS/DTR,
+    #: allowing the backend to skip the post-PTT relay-release sleep and use a trimmed VOX tail.
+    is_vox: bool = False
 
     def set_ptt(self, on: bool) -> bool:
         return True
@@ -2840,6 +2852,10 @@ class PttWatchdog(BasePttDriver):
     def supports_cat(self) -> bool:  # type: ignore[override]
         return bool(getattr(self.inner, "supports_cat", False))
 
+    @property
+    def is_vox(self) -> bool:  # type: ignore[override]
+        return bool(getattr(self.inner, "is_vox", False))
+
     def rig_info(self) -> tuple[int | None, str | None]:
         return self.inner.rig_info()
 
@@ -2858,6 +2874,8 @@ class PttWatchdog(BasePttDriver):
 
 class VoxPtt(BasePttDriver):
     """No-op PTT driver for VOX / SignaLink USB / DATA-VOX interfaces."""
+
+    is_vox = True
 
 
 class RigctldError(Exception):
@@ -2892,33 +2910,72 @@ class RigctldPtt(BasePttDriver):
         self._poll_lock = threading.Lock()
         self._poll_sock: socket.socket | None = None
         self._poll_buf = b""
+        self._ptt_lock = threading.Lock()
+        self._ptt_sock: socket.socket | None = None
         self._rig_model: int | None = None
         self._rig_name: str | None = None
         self._possibly_keyed: bool = False
 
+    def _close_ptt(self) -> None:
+        if self._ptt_sock is not None:
+            try:
+                self._ptt_sock.close()
+            except OSError:
+                pass
+        self._ptt_sock = None
+
+    def _send_ptt_cmd(self, cmd: bytes) -> bool:
+        """Send a single `T 1` or `T 0` over a persistent TCP socket, reading a complete newline-terminated
+        `RPRT <code>` reply and reconnecting once on EOF, timeout, or framing desync."""
+        with self._ptt_lock:
+            for attempt in range(2):
+                try:
+                    if self._ptt_sock is None:
+                        s = socket.create_connection((self.host, self.port), timeout=self.timeout)
+                        _set_tcp_nodelay(s)
+                        self._ptt_sock = s
+                    self._ptt_sock.sendall(cmd)
+                    buf = b""
+                    while True:
+                        chunk = self._ptt_sock.recv(64)
+                        if not chunk:
+                            raise OSError("rigctld closed PTT socket")
+                        buf += chunk
+                        nl = buf.find(b"\n")
+                        if nl != -1:
+                            if nl + 1 != len(buf):
+                                raise OSError("unexpected trailing bytes on rigctld PTT socket")
+                            line = buf[:nl].decode("ascii", errors="replace").strip()
+                            if not line.startswith("RPRT "):
+                                raise OSError(f"unexpected rigctld PTT reply: {line!r}")
+                            try:
+                                code = int(line[5:].strip())
+                            except ValueError as exc:
+                                raise OSError(f"malformed rigctld PTT reply: {line!r}") from exc
+                            return code == 0
+                        if len(buf) > 256:
+                            raise OSError("rigctld PTT reply exceeded 256 bytes without newline")
+                except OSError:
+                    self._close_ptt()
+                    if attempt == 1:
+                        raise
+            return False
+
     def set_ptt(self, on: bool) -> bool:
         if on:
             self._possibly_keyed = True
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-                _set_tcp_nodelay(s)
-                s.sendall(b"T 1\n")
-                resp = s.recv(128)
-                ok = b"RPRT 0" in resp
-                if not ok:
-                    self._possibly_keyed = False
-                return ok
+            ok = self._send_ptt_cmd(b"T 1\n")
+            if not ok:
+                self._possibly_keyed = False
+            return ok
 
         attempts = 3 if self._possibly_keyed else 1
         last_err: OSError | None = None
         for attempt in range(attempts):
             try:
-                with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-                    _set_tcp_nodelay(s)
-                    s.sendall(b"T 0\n")
-                    resp = s.recv(128)
-                    if b"RPRT 0" in resp:
-                        self._possibly_keyed = False
-                        return True
+                if self._send_ptt_cmd(b"T 0\n"):
+                    self._possibly_keyed = False
+                    return True
             except OSError as exc:
                 last_err = exc
             if attempt + 1 < attempts:
@@ -3020,6 +3077,8 @@ class RigctldPtt(BasePttDriver):
                 self.set_ptt(False)
             except OSError:
                 pass
+        with self._ptt_lock:
+            self._close_ptt()
         with self._poll_lock:
             self._close_poll()
 
@@ -3927,8 +3986,8 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         input_device: int | str | None = None,
         output_device: int | str | None = None,
         ptt: BasePttDriver | None = None,
-        ptt_lead_ms: float = 120.0,
-        ptt_tail_ms: float = 120.0,
+        ptt_lead_ms: float = 60.0,
+        ptt_tail_ms: float = 40.0,
         tx_gain: float = 1.0,
         tx_timeout_sec: float = 25.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
@@ -4072,6 +4131,12 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
     def rx_turnaround_guard_sec(self) -> float:
         return 0.68
 
+    def rx_turnaround_guard_fast_sec(self) -> float:
+        return 0.26
+
+    def supports_fast_turn(self) -> bool:
+        return self.ptt_tail_ms <= 60.0
+
     def post_sack_yield_sec(self) -> float:
         return 1.8
 
@@ -4188,10 +4253,11 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         self._last_tx_keyed = False
         try:
             self._detector.reset()
-            # Pad 100 ms leading + 250 ms trailing silence into the playback buffer so PipeWire/PortAudio/USB-CODEC
-            # output buffers completely flush the final payload symbols BEFORE PTT unkeys!
-            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float32)
-            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float32)
+            is_vox = bool(getattr(self.ptt, "is_vox", False))
+            # Trimmed 20 ms lead + 150 ms (VOX) / 160 ms (CAT) tail to flush OS DAC ring buffers
+            # cleanly before PTT release without inflating half-duplex turnaround (matches Rust).
+            lead_pad = np.zeros(int(0.02 * AUDIO_FS_HZ), dtype=np.float32)
+            tail_pad = np.zeros(int((0.15 if is_vox else 0.16) * AUDIO_FS_HZ), dtype=np.float32)
             out = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99).astype(np.float32), tail_pad])
             with self._get_tx_lock():
                 if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
@@ -4284,8 +4350,8 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
                     wait = getattr(self._sd, "wait", None)
                     if callable(wait):
                         wait()
-            if not self._tx_abort.is_set():
-                self._tx_abort.wait(max(self.ptt_tail_ms, 180.0) / 1000.0)
+            if not self._tx_abort.is_set() and self.ptt_tail_ms > 0:
+                self._tx_abort.wait(self.ptt_tail_ms / 1000.0)
         finally:
             try:
                 if self._tx_abort.is_set() or int(getattr(self.ptt, "trip_count", 0)) > wd_before:
@@ -4295,7 +4361,8 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
                         self.ptt.set_ptt(False)
                     except Exception:
                         pass
-                    time.sleep(0.08)
+                    if not bool(getattr(self.ptt, "is_vox", False)):
+                        time.sleep(0.04)
                 # Drain any stale mic chunks captured during TX before re-arming RX
                 while True:
                     try:
@@ -4539,8 +4606,8 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         sink_name: str,
         source_name: str,
         ptt: BasePttDriver | None = None,
-        ptt_lead_ms: float = 120.0,
-        ptt_tail_ms: float = 120.0,
+        ptt_lead_ms: float = 60.0,
+        ptt_tail_ms: float = 40.0,
         tx_gain: float = 1.0,
         tx_timeout_sec: float = 25.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
@@ -4665,8 +4732,9 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
             if self._tx_abort.is_set() or getattr(self, "_tx_inhibited_flag", False) or getattr(self, "_closed", False) or getattr(self, "_tx_stopped", False):
                 self._last_tx_aborted = True
                 return
-            lead_pad = np.zeros(int(0.10 * AUDIO_FS_HZ), dtype=np.float64)
-            tail_pad = np.zeros(int(0.25 * AUDIO_FS_HZ), dtype=np.float64)
+            is_vox = bool(getattr(self.ptt, "is_vox", False))
+            lead_pad = np.zeros(int(0.02 * AUDIO_FS_HZ), dtype=np.float64)
+            tail_pad = np.zeros(int((0.15 if is_vox else 0.16) * AUDIO_FS_HZ), dtype=np.float64)
             scaled = np.concatenate([lead_pad, np.clip(usb_audio * self.tx_gain, -0.99, 0.99), tail_pad])
             pcm = np.clip(np.round(scaled * 32767.0), -32768, 32767).astype("<i2").tobytes()
             with tempfile.NamedTemporaryFile(prefix="ohf_tx_", suffix=".wav", delete=False) as tf:
@@ -4712,7 +4780,7 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
                     proc.wait()
                     raise
                 self._play_proc = None
-            if not self._tx_abort.is_set():
+            if not self._tx_abort.is_set() and self.ptt_tail_ms > 0:
                 self._tx_abort.wait(self.ptt_tail_ms / 1000.0)
         finally:
             try:
@@ -4729,8 +4797,8 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
                         os.unlink(tmp_wav)
                     except OSError:
                         pass
-                if ptt_attempted:
-                    time.sleep(0.08)
+                if ptt_attempted and not bool(getattr(self.ptt, "is_vox", False)):
+                    time.sleep(0.04)
                 self._detector.reset()
             finally:
                 self._tx_active.clear()
@@ -4939,6 +5007,13 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
 
     def rx_turnaround_guard_sec(self) -> float:
         return 0.68
+
+    def rx_turnaround_guard_fast_sec(self) -> float:
+        return 0.26
+
+    def supports_fast_turn(self) -> bool:
+        # Subprocess `paplay` teardown has higher latency jitter than persistent audio streams.
+        return False
 
     def post_sack_yield_sec(self) -> float:
         return 1.8

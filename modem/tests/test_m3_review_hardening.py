@@ -322,7 +322,10 @@ def test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear() -> None:
         dst=CallsignAddress.parse("NT7S-1"),
         seq=100,
         session_id=0x4242,
-        subframes=[SubFrame(stream_id=2, flags=0, stream_offset=0, payload=b"chunk1")],
+        subframes=[
+            SubFrame(stream_id=2, flags=0, stream_offset=i * 6, payload=f"chunk{i + 1}".encode())
+            for i in range(4)
+        ],
     )
     bb = tx_phy.encode_harq_burst(pack_l2_frame(burst), "G3", "NT7S-2", 100, rv=0).baseband_iq
     t0 = time.monotonic()

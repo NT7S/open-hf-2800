@@ -365,7 +365,8 @@ impl StreamingBurstDetector {
                 + geom.hdr_blocks * n_block
                 + (h.n_payload_blocks as usize) * pgeom.n_block()
                 + 36;
-            let total_dur_sec = (total_syms as f64) / geom.baud + 0.08;
+            let trail_pad = if self.active_narrow { 0.08 } else { 0.03 };
+            let total_dur_sec = (total_syms as f64) / geom.baud + trail_pad;
             self.target_end_abs =
                 self.payload_start_abs + (total_dur_sec * self.fs_audio).ceil() as usize;
         } else {

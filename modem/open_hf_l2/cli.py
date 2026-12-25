@@ -198,8 +198,8 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         default=0.5,
         help="Digital TX audio scaling (0.1..1.0, default 0.5; keep OS mixer near 100%% and set power via rig RF POWER / USB MOD)",
     )
-    p.add_argument("--ptt-lead-ms", type=float, default=120.0, help="PTT key-up lead time before audio (ms)")
-    p.add_argument("--ptt-tail-ms", type=float, default=120.0, help="PTT release tail time after audio (ms)")
+    p.add_argument("--ptt-lead-ms", type=float, default=60.0, help="PTT key-up lead time before audio (ms)")
+    p.add_argument("--ptt-tail-ms", type=float, default=40.0, help="PTT release tail time after audio (ms)")
     p.add_argument("--tx-timeout", type=float, default=25.0, help="Independent hardware-style PTT watchdog TOT in seconds (default 25.0)")
     p.add_argument("--max-link-timeouts", type=int, default=3, help="Dead-peer retry cycles before auto-disconnecting to IDLE (default 3)")
     p.add_argument("--sink", default="", help="PipeWire TX sink name (for --backend pipewire)")

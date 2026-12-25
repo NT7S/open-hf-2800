@@ -661,6 +661,7 @@ class BenchModem:
         Uh = U.conj().T
 
         pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
+        h_ls_all = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
         resid_pwrs: list[float] = []
         sig_pwrs: list[float] = []
         pdp = np.zeros(n_taps, dtype=np.float64)
@@ -669,6 +670,7 @@ class BenchModem:
             off = k * n_block
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             hk = pinv_ls @ y_obs
+            h_ls_all[k] = hk
             res = y_obs - U @ hk
             resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
             hk_p = hk.real ** 2 + hk.imag ** 2
@@ -678,26 +680,24 @@ class BenchModem:
 
         est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
         est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
+        tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
+        est_sig_pwr = max(
+            est_sig_raw - est_noise_var * float(np.sum(tap_noise_gain)),
+            0.05 * est_sig_raw,
+            1e-18,
+        )
         if n_data <= 48:
-            # Narrow mode (16-symbol UW, n_taps=6, n_obs=11, dof=5): remove LS noise-projection
-            # bias from both the reported SNR and an Empirical-Bayes per-tap PDP prior.
-            tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
-            est_sig_pwr = max(
-                est_sig_raw - est_noise_var * float(np.sum(tap_noise_gain)),
-                0.05 * est_sig_raw,
-                1e-18,
-            )
             est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
             tap_floor = max(est_sig_pwr * 1e-3, 1e-18)
-            tap_prior = np.maximum(pdp - est_noise_var * tap_noise_gain, tap_floor)
-            tap_prior[l_pre] = max(float(tap_prior[l_pre]), max(est_sig_pwr / float(n_taps), 1e-18))
-            regs = np.clip(est_noise_var / tap_prior, 1e-6, 1e3)
-            pinv_lmmse = np.linalg.solve(Uh @ U + np.diag(regs.astype(np.complex128)), Uh)
+            reg_max = 1e3
         else:
             est_snr_db = 10.0 * math.log10(est_sig_raw / est_noise_var)
-            tap_prior = max(est_sig_raw / float(n_taps), 1e-18)
-            reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
-            pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
+            tap_floor = max(est_sig_pwr * 1e-5, 1e-18)
+            reg_max = 1e4
+        tap_prior = np.maximum(pdp - est_noise_var * tap_noise_gain, tap_floor)
+        tap_prior[l_pre] = max(float(tap_prior[l_pre]), max(est_sig_pwr / float(n_taps), 1e-18))
+        regs = np.clip(est_noise_var / tap_prior, 1e-6, reg_max)
+        pinv_lmmse = np.linalg.solve(Uh @ U + np.diag(regs.astype(np.complex128)), Uh)
 
         h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
         for k in range(n_blocks + 1):
@@ -705,17 +705,46 @@ class BenchModem:
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             h_uws[k] = pinv_lmmse @ y_obs
 
+        # Active-tap LS-noise-debiased adjacent-UW coherence (matches Rust `estimate_uw_cirs`).
+        p_max = float(np.max(pdp)) if n_taps > 0 else 0.0
+        act_thresh = max(0.05 * p_max, 3.0 * est_noise_var / float(max(n_obs, 1)))
+        active = pdp >= act_thresh
+        if n_taps > 0 and not np.any(active):
+            active[int(np.argmax(pdp))] = True
         if n_blocks >= 2:
-            num_c = float(np.real(np.sum(np.conj(h_uws[:-1]) * h_uws[1:])))
-            den_c = max(float(np.sum(np.abs(h_uws[:-1]) * np.abs(h_uws[1:]))), 1e-12)
-            coh = max(0.0, num_c / den_c)
+            a = h_ls_all[:-1, active]
+            b = h_ls_all[1:, active]
+            num_mean = max(0.0, float(np.real(np.sum(np.conj(a) * b)))) / float(n_blocks)
+            p_tot = float(np.sum(0.5 * (a.real ** 2 + a.imag ** 2 + b.real ** 2 + b.imag ** 2))) / float(n_blocks)
+            tr_active = float(np.sum(tap_noise_gain[active]))
+            den_deb = max(p_tot - est_noise_var * tr_active, 0.15 * p_tot, 1e-12)
+            coh = float(np.clip(num_mean / den_deb, 0.0, 1.0))
         else:
             coh = 0.0
 
-        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
+        # Un-shrunk passband profile from LS CIR (matches Rust `UwCirEstimate::ch_h_profile_db`):
+        # use coherent mean on stationary channels (coh > 0.96), otherwise non-coherent power mean
+        # across UWs so Rayleigh fading / Doppler phase rotation never cancels the passband.
         lags = np.arange(-l_pre, l_post + 1, dtype=np.int32)
+        if coh > 0.96:
+            h_ls_mean = np.mean(h_ls_all, axis=0)
+            h_circ_ls = np.zeros(n_block, dtype=np.complex128)
+            for i_t, lag in enumerate(lags):
+                h_circ_ls[lag % n_block] = h_ls_mean[i_t]
+            self._last_ls_h_profile_db = summarize_h_profile_db(np.fft.fft(h_circ_ls)[None, :])
+        else:
+            hf_ls_all = np.empty((n_blocks + 1, n_block), dtype=np.complex128)
+            for k in range(n_blocks + 1):
+                h_circ_ls = np.zeros(n_block, dtype=np.complex128)
+                for i_t, lag in enumerate(lags):
+                    h_circ_ls[lag % n_block] = h_ls_all[k, i_t]
+                hf_ls_all[k] = np.fft.fft(h_circ_ls)
+            self._last_ls_h_profile_db = summarize_h_profile_db(hf_ls_all)
+
+        H_blocks = np.empty((n_blocks, n_block), dtype=np.complex128)
+        wide_6uw_thresh = 0.96 if n_data <= 48 else 0.990
         for k in range(n_blocks):
-            if coh > 0.96:
+            if coh > wide_6uw_thresh:
                 lo = max(0, k - 2)
                 hi = min(n_blocks + 1, k + 4)
                 h_mid = np.mean(h_uws[lo:hi], axis=0)
@@ -760,7 +789,7 @@ class BenchModem:
                 lo = max(0, k - 2)
                 hi = min(n_blocks + 1, k + 4)
                 h_row = np.broadcast_to(np.mean(h_uws[lo:hi], axis=0)[None, :], (n_y, n_taps))
-            elif n_blocks >= 3 and est_snr_db >= 10.0:
+            elif n_blocks >= 3 and est_snr_db >= 14.0:
                 km1 = max(0, k - 1)
                 kp2 = min(n_blocks, k + 2)
                 p0, p1, p2, p3 = h_uws[km1], h_uws[k], h_uws[k + 1], h_uws[kp2]
@@ -835,48 +864,115 @@ class BenchModem:
         nv_pre = max(res2 / float(dof), sig_p * 1e-6, 1e-18)
 
         gram_inv_diag = np.maximum(np.real(np.diag(np.linalg.inv(gram_ls))), 0.0)
-        tap_floor = max(sig_p * 1e-4, 1e-18)
+        tap_floor = max(sig_p * 1e-5, 1e-18)
         priors = np.maximum(np.abs(hp_ls) ** 2 - nv_pre * gram_inv_diag, tap_floor)
-        regs = np.clip(nv_pre / priors, 1e-4, 50.0)
-        hp = np.linalg.solve(gram0 + np.diag(regs.astype(np.complex128)), Ah @ y_pre)
+        regs = np.clip(nv_pre / priors, 1e-4, 1e4)
+        ahy = Ah @ y_pre
+        hp = np.linalg.solve(gram0 + np.diag(regs.astype(np.complex128)), ahy)
 
         uw = zadoff_chu_sequence(n_uw, root=self.ZC_ROOT)
-        uw_hat = np.zeros(n_uw, dtype=np.complex128)
-        for idx_u in range(n_uw):
-            s = 0j
-            for lag, hv in zip(lags, hp):
-                j = idx_u - int(lag)
-                if 0 <= j < n_uw:
-                    s += hv * uw[j]
-            uw_hat[idx_u] = s
         i0 = min(14, n_uw)
         i1 = min(29, n_uw)
         r0 = min(l_post, n_uw)
         r1 = max(0, n_uw - l_pre)
         if i1 <= i0 + 4 or r1 <= r0 + 4:
             return None
-        u_ref = uw_hat[i0:i1]
-        u_res = uw_hat[r0:r1]
-        denom = float(np.vdot(u_ref, u_ref).real)
-        if not math.isfinite(denom) or denom <= 1e-18:
+
+        def _fit_uw(h_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray, float] | None:
+            uw_hat = np.zeros(n_uw, dtype=np.complex128)
+            for idx_u in range(n_uw):
+                s = 0j
+                for lag, hv in zip(lags, h_vec):
+                    j = idx_u - int(lag)
+                    if 0 <= j < n_uw:
+                        s += hv * uw[j]
+                uw_hat[idx_u] = s
+            u_ref = uw_hat[i0:i1]
+            u_res = uw_hat[r0:r1]
+            denom = float(np.vdot(u_ref, u_ref).real)
+            if not math.isfinite(denom) or denom <= 1e-18:
+                return None
+            gk_v = np.empty(n_blocks + 1, dtype=np.complex128)
+            res_v = np.empty(n_blocks + 1, dtype=np.float64)
+            for k in range(n_blocks + 1):
+                off = k * n_block
+                y_u = pay_rx_syms[off + i0 : off + i1]
+                gk = complex(np.vdot(u_ref, y_u)) / denom
+                gk_v[k] = gk
+                y_r = pay_rx_syms[off + r0 : off + r1]
+                res_v[k] = float(np.mean(np.abs(y_r - gk * u_res) ** 2))
+            gc = 1.0
+            if n_blocks >= 1:
+                num_c = float(np.real(np.sum(np.conj(gk_v[:-1]) * gk_v[1:])))
+                den_c = max(float(np.sum(np.abs(gk_v[:-1]) * np.abs(gk_v[1:]))), 1e-12)
+                gc = max(0.0, num_c / den_c)
+            return gk_v, res_v, gc
+
+        fit0 = _fit_uw(hp)
+        if fit0 is None:
+            return None
+        g_k, uw_res2, g_coh = fit0
+        if g_coh < 0.95:
             return None
 
-        g_k = np.empty(n_blocks + 1, dtype=np.complex128)
-        uw_res2 = np.empty(n_blocks + 1, dtype=np.float64)
-        for k in range(n_blocks + 1):
-            off = k * n_block
-            y_u = pay_rx_syms[off + i0 : off + i1]
-            gk = complex(np.vdot(u_ref, y_u)) / denom
-            g_k[k] = gk
-            y_r = pay_rx_syms[off + r0 : off + r1]
-            uw_res2[k] = float(np.mean(np.abs(y_r - gk * u_res) ** 2))
-        g_coh = 1.0
-        if n_blocks >= 1:
-            num_c = float(np.real(np.sum(np.conj(g_k[:-1]) * g_k[1:])))
-            den_c = max(float(np.sum(np.abs(g_k[:-1]) * np.abs(g_k[1:]))), 1e-12)
-            g_coh = max(0.0, num_c / den_c)
-            if g_coh < 0.95:
-                return None
+        n_r = r1 - r0
+        coh_long = 1.0
+        if n_blocks >= 6:
+            thirds = [np.zeros(n_r, dtype=np.complex128) for _ in range(3)]
+            counts = [0, 0, 0]
+            for k in range(n_blocks + 1):
+                gk = g_k[k]
+                g2 = float(abs(gk) ** 2)
+                if g2 <= 1e-12:
+                    continue
+                b = min(2, (k * 3) // (n_blocks + 1))
+                off = k * n_block
+                thirds[b] += pay_rx_syms[off + r0 : off + r1] * (np.conj(gk) / g2)
+                counts[b] += 1
+            if all(c > 0 for c in counts):
+                for b in range(3):
+                    thirds[b] /= float(counts[b])
+                def _pcoh(x: np.ndarray, y: np.ndarray) -> float:
+                    den = max(math.sqrt(float(np.vdot(x, x).real * np.vdot(y, y).real)), 1e-12)
+                    return float(np.clip(float(np.vdot(x, y).real) / den, 0.0, 1.0))
+                coh_long = min(_pcoh(thirds[0], thirds[2]), _pcoh(thirds[0], thirds[1]), _pcoh(thirds[1], thirds[2]))
+                if coh_long < 0.85:
+                    return None
+
+        mean_g2_init = float(np.mean(np.abs(g_k) ** 2))
+        if not math.isfinite(mean_g2_init) or mean_g2_init <= 1e-18:
+            return None
+        nv_uw_init = max(float(np.median(uw_res2)), 1e-18)
+        if n_blocks >= 4 and g_coh >= 0.985 and coh_long >= 0.96 and nv_uw_init <= max(nv_pre * mean_g2_init, 1e-18) * 3.5:
+            ur_mat = np.zeros((n_r, n_taps), dtype=np.complex128)
+            for r in range(n_r):
+                idx_u = r0 + r
+                for t_i, lag in enumerate(lags):
+                    src = idx_u - int(lag)
+                    if 0 <= src < n_uw:
+                        ur_mat[r, t_i] = uw[src]
+            ur_h = ur_mat.conj().T
+            w_uw = float(np.clip(nv_pre / nv_uw_init, 0.1, 4.0))
+            sum_g2 = float(np.sum(np.abs(g_k) ** 2))
+            sum_y = np.zeros(n_r, dtype=np.complex128)
+            for k in range(n_blocks + 1):
+                off = k * n_block
+                sum_y += pay_rx_syms[off + r0 : off + r1] * np.conj(g_k[k])
+            gram_j = gram0 + (w_uw * sum_g2) * (ur_h @ ur_mat)
+            ahy_j = ahy + w_uw * (ur_h @ sum_y)
+            gram_j_ls = gram_j + 1e-4 * np.eye(n_taps, dtype=np.complex128)
+            hp_j_ls = np.linalg.solve(gram_j_ls, ahy_j)
+            sig_j = float(np.sum(np.abs(hp_j_ls) ** 2))
+            if math.isfinite(sig_j) and sig_j > 1e-18:
+                gj_inv = np.maximum(np.real(np.diag(np.linalg.inv(gram_j_ls))), 0.0)
+                tf_j = max(sig_j * 1e-5, 1e-18)
+                pr_j = np.maximum(np.abs(hp_j_ls) ** 2 - nv_pre * gj_inv, tf_j)
+                reg_j = np.clip(nv_pre / pr_j, 1e-4, 1e4)
+                hp_j = np.linalg.solve(gram_j + np.diag(reg_j.astype(np.complex128)), ahy_j)
+                fit_j = _fit_uw(hp_j)
+                if fit_j is not None and fit_j[2] >= 0.95:
+                    hp = hp_j
+                    g_k, uw_res2, g_coh = fit_j
 
         mean_g2 = float(np.mean(np.abs(g_k) ** 2))
         if not math.isfinite(mean_g2) or mean_g2 <= 1e-18:
@@ -900,7 +996,7 @@ class BenchModem:
         est_snr_db = 10.0 * math.log10(est_sig / nv_uw)
         n_uw_taps = l_pre_uw + l_post_uw + 1
         h_uws_dummy = np.zeros((n_blocks + 1, n_uw_taps), dtype=np.complex128)
-        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.99, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
+        return h_uws_dummy, H_blocks, nv_uw, est_snr_db, 0.995, l_post_uw, max(0, n_uw - l_pre_uw - l_post_uw)
 
     def equalize_blocks_to_llrs(
         self,
@@ -923,7 +1019,7 @@ class BenchModem:
             h_uws, H_blocks, est_noise_var, est_snr_db, coh, n_start, n_obs = self._estimate_uw_cirs(
                 rx_syms, n_blocks, n_data, n_uw, l_pre, l_post
             )
-        use_tv = (n_data <= 48) or (coh <= 0.96 and est_snr_db >= 6.0)
+        use_tv = (n_data <= 48) or (coh <= 0.975 and est_snr_db >= 6.0)
         if use_tv:
             H_list, y_clean_list = self._build_tv_mmse_blocks(
                 rx_syms, h_uws, n_blocks, n_data, n_uw, l_pre, l_post, coh, n_start, n_obs, est_snr_db=est_snr_db
@@ -995,7 +1091,7 @@ class BenchModem:
         perm, inv_perm = _deterministic_interleaver(total_coded_bits, tag=interleaver_tag)
         slot_bits = n_blocks * n_data * const.bits_per_symbol
 
-        use_tv = (n_data <= 48) or (coh <= 0.96 and est_snr_db >= 6.0)
+        use_tv = (n_data <= 48) or (coh <= 0.975 and est_snr_db >= 6.0)
         eq_data = np.zeros(n_blocks * n_data, dtype=np.complex128)
         info_hat = np.zeros((n_cw, ldpc.k_bits), dtype=np.uint8)
         converged = np.zeros(n_cw, dtype=bool)

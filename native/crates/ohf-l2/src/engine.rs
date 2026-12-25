@@ -643,6 +643,11 @@ pub const CAP_NARROW_V2: &str = "narrow_v2";
 /// handshake frames — zero extra bytes on the wire).
 pub use crate::frames::FLAG_NARROW_V2;
 
+/// CONNECT / CONN_ACK capability advertising trimmed TX-tail fast turnaround and progressive
+/// long-burst SRO tracking (`0x40`, unused RV bit 1 on handshake frames).
+pub const CAP_FAST_TURN: &str = "fast_turn";
+pub use crate::frames::FLAG_FAST_TURN;
+
 /// Retransmissions of an unacknowledged STREAM_RESUME abort (after the first send).
 const MAX_ABORT_RETRIES: u32 = 3;
 
@@ -1992,7 +1997,20 @@ impl EngineState {
         let peer = self.peer_addr.clone()?;
         let gear = self.acm.current_gear();
         let max_raw = gear.max_chunk_bytes;
-        let max_subs = gear.max_subframes.clamp(1, MAX_BURST_SUBFRAMES);
+        let peer_fast = self
+            .peer_capabilities
+            .iter()
+            .any(|c| c == CAP_FAST_TURN);
+        let mut max_subs = self
+            .acm
+            .effective_max_subframes(!self.retry_subframes.is_empty())
+            .clamp(1, MAX_BURST_SUBFRAMES);
+        // Legacy v0.5/v0.6 peers without progressive SRO tracking cap safe burst length near
+        // <= 7 s on high-SRO USB soundcards: keep legacy peer bursts modest while unlocking full
+        // steady bursts with v0.6.2+ peers advertising FLAG_FAST_TURN.
+        if !peer_fast && !self.narrow_only {
+            max_subs = max_subs.min(gear.max_subframes + 2);
+        }
 
         // 1. Strict preemption: URGENT selective-retry subframe first
         if let Some(idx) = self.retry_subframes.iter().position(|sf| sf.urgent) {
@@ -2714,6 +2732,57 @@ impl EngineState {
     /// When `allow_ml_upshift_above_classic` is `false` (e.g. `CONNECT` handshake, failed/partial
     /// bursts, or short 1-subframe tails), ML may still hold back conservatively below Classic but
     /// never recommends a higher gear than Classic's SNR/EVM recommendation.
+    /// 4-gate receiver-side classifier distinguishing steady flat/groundwave wide channels
+    /// (including static SSB transceiver crystal/DSP filter group delay) from Rayleigh fading,
+    /// PA clipping, narrow IF filters, impulsive QRN, and in-band CW QRM.
+    fn is_wide_channel_steady(
+        rx: &HarqRxResult,
+        hist: &crate::ml_acm::RxHistorySummary,
+        n_obs: usize,
+    ) -> bool {
+        // Require at least 2 observations before unlocking reduced steady-channel SNR thresholds:
+        // burst #1 is typically a low-PAPR G1 CONNECT (~1.5 dB less PA backoff than G3-G7) and
+        // has no SNR-volatility history yet, so gating on n_obs >= 2 prevents G1->G4 overshoot
+        // on mid-SNR Class AB links (e.g. +18 dB PEP AWGN) and prevents Quiet skywave bursts from
+        // false-triggering on handshake.
+        if n_obs < 2 || !rx.payload_ok || rx.rv != 0 {
+            return false;
+        }
+        // Gate 1: High temporal coherence (allows real-radio finite-UW Doppler floor <= 0.65 Hz)
+        if rx.doppler_coherence < 0.985 || rx.est_doppler_hz > 0.65 {
+            return false;
+        }
+        // Gate 2: Equalizer fidelity (separates flat/SSB groundwave `snr+evm <= 2.2 dB` from
+        // Rayleigh notches `3-7 dB`, overdriven PA `+6 dB`, and sharp IF roll-off)
+        if !rx.est_snr_db.is_finite()
+            || !rx.evm_db.is_finite()
+            || rx.evm_db >= -1.0
+            || (rx.est_snr_db + rx.evm_db) > 2.2
+        {
+            return false;
+        }
+        // Gate 3: Flat center passband (ignores SSB band-edge roll-off) & bounded delay spread
+        let center_span_db = if rx.ch_h_profile_db.len() >= 12 {
+            let mid = &rx.ch_h_profile_db[4..12];
+            let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            (hi - lo) as f64
+        } else {
+            0.0
+        };
+        if center_span_db > 3.5 || rx.delay_spread_ms >= 0.55 {
+            return false;
+        }
+        // Gate 4: Zero active QRN/CW and low recent SNR volatility
+        if rx.blanked_fraction >= 0.005 || rx.cw_notched_bins > 0 {
+            return false;
+        }
+        if hist.snr_std_recent > 1.25 || hist.recent_fail_rate > 0.0 {
+            return false;
+        }
+        true
+    }
+
     fn reply_and_rec_gear_for_session_locked(
         &mut self,
         t_sec: f64,
@@ -2723,13 +2792,34 @@ impl EngineState {
         allow_ml_upshift_above_classic: bool,
     ) -> (GearId, GearId) {
         let allow_nv2 = use_narrow && self.narrow_only && self.peer_narrow_v2;
-        let (reply_gear, classic_rec) =
-            self.reply_and_rec_gear_ext_locked(rx, use_narrow, wide_reply, allow_nv2);
+        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
+        let hist = if !use_narrow && heard_narrow {
+            None
+        } else {
+            Some(self.rx_channel_tracker.observe(t_sec, rx, use_narrow))
+        };
+        let (reply_gear, classic_rec) = if !use_narrow && !heard_narrow {
+            // Only unlock steady-channel wide thresholds when `allow_ml_upshift_above_classic` is
+            // true (data/SACK frames, never low-PAPR G1 CONNECT or duplicate CONNECT retries).
+            let steady = allow_ml_upshift_above_classic
+                && hist
+                    .as_ref()
+                    .is_some_and(|h| Self::is_wide_channel_steady(rx, h, self.rx_channel_tracker.len()));
+            let rec = self.acm.recommend_gear_for_channel_steady(
+                rx.est_snr_db,
+                Some(rx.evm_db),
+                rx.delay_spread_ms,
+                rx.doppler_coherence,
+                steady,
+            );
+            (wide_reply, rec)
+        } else {
+            self.reply_and_rec_gear_ext_locked(rx, use_narrow, wide_reply, allow_nv2)
+        };
         if self.acm_mode == AcmMode::Classic {
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
-        let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
         if (!use_narrow && heard_narrow) || allow_nv2 {
             // Datagen trains one ladder per trajectory and never labels a wide session hearing
             // a 400-baud narrow (G0/N1) burst, nor the Phase B 7-rung extended narrow ladder.
@@ -2737,7 +2827,7 @@ impl EngineState {
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
-        let hist = self.rx_channel_tracker.observe(t_sec, rx, use_narrow);
+        let hist = hist.expect("observed above for non-narrow-in-wide");
         let (lo, hi) = if use_narrow == self.acm.narrow_only {
             (self.acm.min_idx, self.acm.max_idx)
         } else if use_narrow {
@@ -3583,6 +3673,9 @@ impl OpenHFLinkEngine {
                 cbor_kv("caps", CborValue::Array(cap_vals)),
             ];
             frame.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2;
+            if self.core.backend.supports_fast_turn() {
+                frame.flags |= FLAG_FAST_TURN;
+            }
             let ctrl_g = st.control_gear;
             st.set_in_flight_locked(frame, ctrl_g, 0, Vec::new(), false, None);
             old_p
@@ -7343,11 +7436,21 @@ impl EngineCore {
     /// Wait out any remaining real-radio RX-to-TX turnaround guard (0 ms on simulated/UDP backends).
     /// Returns `false` if aborted by TX Hold or shutdown while waiting.
     fn wait_rx_turnaround_guard(&self) -> bool {
-        let guard = self.backend.rx_turnaround_guard();
+        let (last_rx, peer_fast) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.last_rx_burst_mono,
+                st.peer_capabilities.iter().any(|c| c == CAP_FAST_TURN),
+            )
+        };
+        let guard = if peer_fast {
+            self.backend.rx_turnaround_guard_fast()
+        } else {
+            self.backend.rx_turnaround_guard()
+        };
         if guard.is_zero() {
             return true;
         }
-        let last_rx = self.state.lock().unwrap().last_rx_burst_mono;
         if let Some(rx_t) = last_rx {
             let target = rx_t + guard;
             while self.clock.now() < target {
@@ -9405,7 +9508,12 @@ impl EngineCore {
                     let p_bm = partial.ack_bitmap;
                     let p_sc = partial.sub_count;
                     let p_valid = partial.valid_subframes;
-                    if p_bm != 0 && p_sc > 0 && p_hdr.seq == hdr.seq_num {
+                    // Break-even IR-HARQ gate: only discard the soft LLR buffer for partial-burst
+                    // selective RV0 retransmission when >= 50% of subframes passed (making RV0
+                    // selective retry strictly cheaper than a 50%-length RV1 IR-HARQ repair) or
+                    // when soft combining has already run through RV2+.
+                    let salvage_worthwhile = p_valid.len() * 2 >= p_sc || rx.rv >= 2;
+                    if p_bm != 0 && p_sc > 0 && p_hdr.seq == hdr.seq_num && salvage_worthwhile {
                         let mut delivered_p = Vec::new();
                         let mut salvaged_ok = false;
                         let mut reply_slot_p = USB_CARRIER_HZ as f64;
@@ -11760,7 +11868,12 @@ impl EngineCore {
                         cbor_kv("comp", CborValue::Array(comp_vals)),
                         cbor_kv("caps", CborValue::Array(cap_vals)),
                     ];
-                    reply.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2;
+                    reply.flags |= FLAG_WIDE_N1_BRIDGE
+                        | FLAG_STREAM_ABORT_CAP
+                        | FLAG_NARROW_V2;
+                    if self.backend.supports_fast_turn() {
+                        reply.flags |= FLAG_FAST_TURN;
+                    }
                     let sess_c = st.session_carrier_hz;
                     st.queue_control_tx_locked(reply, reply_gear, sess_c, true, cached_dial);
                     emit_s = true;
@@ -11904,14 +12017,7 @@ impl EngineCore {
                 if snr.is_some() {
                     st.outbound_report_at = Some(self.clock.now());
                 }
-                let mut next_gear = st.acm.update_from_feedback(snr, evm, rec, true, 0);
-                // Narrow ACM handles initial CONN_ACK jumps inside its single feedback call;
-                // only wide Classic still needs the legacy second tick to clear 2-ACK hysteresis.
-                if !st.narrow_only {
-                    if let Some(r) = rec {
-                        next_gear = st.acm.update_from_feedback(None, None, Some(r), true, 0);
-                    }
-                }
+                let next_gear = st.acm.apply_conn_ack_feedback(snr, evm, rec);
                 let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
                 log_acm_step_locked(
                     self.logger.as_deref(),
@@ -12796,7 +12902,12 @@ impl EngineCore {
                 .to_u8()
                     | FLAG_WIDE_N1_BRIDGE
                     | FLAG_STREAM_ABORT_CAP
-                    | FLAG_NARROW_V2;
+                    | FLAG_NARROW_V2
+                    | if self.backend.supports_fast_turn() {
+                        FLAG_FAST_TURN
+                    } else {
+                        0
+                    };
                 reply.meta = vec![
                     cbor_kv("ack_seq", CborValue::Integer((ack_seq as i64).into())),
                     cbor_kv("snr", CborValue::Integer((rx.est_snr_db.round() as i64).into())),
@@ -12917,7 +13028,16 @@ impl EngineCore {
         if aborted_early {
             return;
         }
-        let expect_followup = !frame.is_urgent() && !frame.is_fin();
+        let session_narrow = self.state.lock().unwrap().narrow_only;
+        let rx_gear_max_subs = rx
+            .header
+            .as_ref()
+            .map(|h| crate::acm::gear_profile_for_mode(h.gear_id, session_narrow).max_subframes)
+            .unwrap_or(1);
+        // On multi-subframe gears (G1..G7, N0..N5), a sender with more queued bulk data packs a
+        // DATA_BURST rather than a single DATA frame — so a single DATA frame (e.g. Winlink B2F
+        // Banner, FS Y, FF, FQ) is end-of-turn and must not stall the responder for post_sack_yield.
+        let expect_followup = !frame.is_urgent() && !frame.is_fin() && rx_gear_max_subs <= 1;
         self.send_sack(
             frame.src.clone(),
             frame.seq,
@@ -13069,6 +13189,16 @@ impl EngineCore {
             0
         };
         let any_fin = frame.subframes.iter().any(SubFrame::is_fin);
+        let session_narrow = self.state.lock().unwrap().narrow_only;
+        let rx_base_max_subs = rx
+            .header
+            .as_ref()
+            .map(|h| crate::acm::gear_profile_for_mode(h.gear_id, session_narrow).max_subframes)
+            .unwrap_or(1);
+        // Only arm post_sack_yield when the peer sent a full burst (`n_subs >= base max_subframes`),
+        // indicating more bulk chunks remain queued; a partial tail burst (such as the final B2F
+        // upload burst where Winlink never sets FIN) lets the responder reply immediately.
+        let expect_followup = !any_fin && !has_aborted_sub && n_subs >= rx_base_max_subs;
         self.send_sack(
             frame.src.clone(),
             frame.seq,
@@ -13081,10 +13211,10 @@ impl EngineCore {
             Some(full_bm),
             n_subs as u8,
             force_robust,
-            !any_fin && !has_aborted_sub,
+            expect_followup,
         );
         self.maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx);
-        if any_fin || has_aborted_sub {
+        if !expect_followup {
             self.state.lock().unwrap().sack_yield_until = None;
         }
         let mut delivered_b = Vec::new();
@@ -13394,6 +13524,9 @@ fn peer_caps_with_flags(frame: &L2Frame) -> Vec<String> {
     }
     if frame.flags & FLAG_NARROW_V2 != 0 && !caps.iter().any(|c| c == CAP_NARROW_V2) {
         caps.push(CAP_NARROW_V2.to_owned());
+    }
+    if frame.flags & FLAG_FAST_TURN != 0 && !caps.iter().any(|c| c == CAP_FAST_TURN) {
+        caps.push(CAP_FAST_TURN.to_owned());
     }
     caps
 }
@@ -14438,12 +14571,14 @@ mod tests {
         );
         burst.seq = 100;
         burst.session_id = 0x4242;
-        burst.subframes.push(SubFrame {
-            stream_id: 2,
-            flags: 0, // non-FIN -> peer has more chunks coming!
-            stream_offset: 0,
-            payload: b"chunk1".to_vec(),
-        });
+        for idx in 0..4usize {
+            burst.subframes.push(SubFrame {
+                stream_id: 2,
+                flags: 0, // non-FIN full G3 burst (4 subs) -> peer has more chunks coming!
+                stream_offset: (idx * 6) as u32,
+                payload: format!("chunk{}", idx + 1).into_bytes(),
+            });
+        }
         let bb = tx_phy
             .encode_harq_burst(&pack_l2_frame(&burst).unwrap(), GearId::G3, "NT7S-2", 100, 0, 1500.0, 0.0)
             .unwrap()
@@ -16754,7 +16889,7 @@ mod tests {
             );
             assert_eq!(
                 st.acm.current_gear().gear_id,
-                GearId::G4,
+                GearId::G5,
                 "late CONN_ACK must apply peer rec_gear"
             );
         }
@@ -19598,6 +19733,163 @@ mod tests {
             rig.tx_count.load(Ordering::SeqCst),
             2,
             "DATA #2 must transmit cleanly once second backlog drains"
+        );
+    }
+
+    #[test]
+    fn wide_fast_turn_negotiation_steady_classifier_and_post_sack_yield_gating() {
+        use crate::ml_acm::RxHistorySummary;
+        use ohf_phy::HarqRxResult;
+
+        // 1. 4-gate is_wide_channel_steady classifier checks.
+        let mut rx = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: GearId::G4,
+                narrow_mode: false,
+                n_payload_blocks: 30,
+                payload_len: 1000,
+                callsign: "HB9AUR".to_owned(),
+                seq_num: 1,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 17.0,
+            evm_db: -16.5,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.20,
+            doppler_coherence: 0.995,
+            est_doppler_hz: 0.25,
+            ch_h_profile_db: vec![-2.0, -1.0, -0.5, -0.2, 0.0, 0.2, 0.1, -0.1, 0.0, 0.3, 0.1, -0.2, -0.5, -1.0, -1.5, -2.5],
+            est_noise_var: 0.02,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        let clean_hist = RxHistorySummary {
+            norm_snr_db: 17.0,
+            norm_evm_db: -16.5,
+            snr_ewma: 17.0,
+            evm_ewma: -16.5,
+            snr_trend_db: 0.0,
+            snr_std_recent: 0.4,
+            evm_std_recent: 0.3,
+            recent_rv0_rate: 1.0,
+            recent_fail_rate: 0.0,
+            dt_since_prev_sec: 4.0,
+        };
+        assert!(!EngineState::is_wide_channel_steady(&rx, &clean_hist, 1), "n_obs < 2 must hold off");
+        assert!(EngineState::is_wide_channel_steady(&rx, &clean_hist, 2), "clean groundwave must pass all 4 gates");
+
+        // Gate 1: Doppler
+        let mut r_dop = rx.clone();
+        r_dop.doppler_coherence = 0.97;
+        assert!(!EngineState::is_wide_channel_steady(&r_dop, &clean_hist, 3));
+        // Gate 2: Equalizer fidelity / PA clip (snr + evm > 2.2)
+        let mut r_clip = rx.clone();
+        r_clip.evm_db = -14.0;
+        assert!(!EngineState::is_wide_channel_steady(&r_clip, &clean_hist, 3));
+        // Gate 3: Center passband notch (> 3.5 dB) or delay spread >= 0.55 ms
+        let mut r_notch = rx.clone();
+        r_notch.ch_h_profile_db[7] = -4.5;
+        assert!(!EngineState::is_wide_channel_steady(&r_notch, &clean_hist, 3));
+        rx.delay_spread_ms = 0.60;
+        assert!(!EngineState::is_wide_channel_steady(&rx, &clean_hist, 3));
+        rx.delay_spread_ms = 0.20;
+        // Gate 4: QRN blanking, CW notching, or SNR volatility / recent fail
+        let mut r_cw = rx.clone();
+        r_cw.cw_notched_bins = 2;
+        assert!(!EngineState::is_wide_channel_steady(&r_cw, &clean_hist, 3));
+        let mut noisy_hist = clean_hist;
+        noisy_hist.snr_std_recent = 1.8;
+        assert!(!EngineState::is_wide_channel_steady(&rx, &noisy_hist, 3));
+
+        // 2. FLAG_FAST_TURN negotiation on CONNECT/CONN_ACK + post_sack_yield gating on single DATA
+        //    and partial DATA_BURST (Winlink B2F turn-around).
+        let (eng, _rig) = make_engine("NT7S", false);
+        let pkt = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+        eng.connect("HB9AUR", None, None).unwrap();
+        let conn_flags = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .unwrap()
+            .frame
+            .flags;
+        assert_ne!(conn_flags & FLAG_FAST_TURN, 0, "CONNECT must advertise FLAG_FAST_TURN");
+
+        let me = CallsignAddress::parse("NT7S").unwrap();
+        let peer = CallsignAddress::parse("HB9AUR").unwrap();
+        let mut ack = L2Frame::new(FrameType::ConnAck, peer.clone(), me.clone());
+        ack.session_id = eng.core.state.lock().unwrap().session_id;
+        ack.seq = 1;
+        ack.flags = FLAG_FAST_TURN | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP;
+        ack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(1.into())),
+            cbor_kv("snr", CborValue::Integer(18.into())),
+            cbor_kv("evm", CborValue::Integer((-17i64).into())),
+            cbor_kv("rec_gear", CborValue::Text("G4".to_owned())),
+        ];
+        eng.core.handle_conn_ack(&ack);
+        assert!(
+            eng.core
+                .state
+                .lock()
+                .unwrap()
+                .peer_capabilities
+                .iter()
+                .any(|c| c == CAP_FAST_TURN),
+            "CONN_ACK with FLAG_FAST_TURN must record CAP_FAST_TURN"
+        );
+
+        // Single non-FIN DATA frame on G4 (base max_subframes=5 > 1) must NOT arm sack_yield_until.
+        let mut single_data = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        single_data.seq = 50;
+        single_data.session_id = ack.session_id;
+        single_data.stream_id = 5;
+        single_data.payload = b"FS Y\r".to_vec();
+        eng.core.handle_data(&single_data, &rx, &pkt);
+        assert!(
+            eng.core.state.lock().unwrap().sack_yield_until.is_none(),
+            "single DATA on multi-subframe wide gear must not arm post_sack_yield"
+        );
+
+        // Partial tail DATA_BURST (2 subframes on G4 where base max_subframes=5) must NOT arm sack_yield_until.
+        let mut partial_burst = L2Frame::new(FrameType::DataBurst, peer.clone(), me.clone());
+        partial_burst.seq = 51;
+        partial_burst.session_id = ack.session_id;
+        for i in 0..2usize {
+            partial_burst.subframes.push(SubFrame {
+                stream_id: 5,
+                flags: 0,
+                stream_offset: (5 + i * 4) as u32,
+                payload: b"tail".to_vec(),
+            });
+        }
+        eng.core.handle_data_burst(&partial_burst, &rx, &pkt);
+        assert!(
+            eng.core.state.lock().unwrap().sack_yield_until.is_none(),
+            "partial tail DATA_BURST (< base max_subframes) must not arm post_sack_yield"
         );
     }
 }

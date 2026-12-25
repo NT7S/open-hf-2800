@@ -1100,7 +1100,7 @@ impl HarqPhyModem {
 
         let est_drift_syms = sro_ppm.abs() * 1e-6 * ((trk_blocks * trk_n_block) as f64);
         let (mf_final, start_final, sro_pre_params) =
-            if est_drift_syms > 0.04 && sro_ppm.abs() > 5.0 && trk_full.uw_coherence >= 0.65 {
+            if est_drift_syms > 0.04 && sro_ppm.abs() > 2.0 && trk_full.uw_coherence >= 0.65 {
                 let origin_floor = pay_origin.floor().max(0.0) as usize;
                 let pre_pad = origin_floor.min(256);
                 let anchor = origin_floor - pre_pad;
@@ -1291,8 +1291,10 @@ impl HarqPhyModem {
                 } else {
                     trk_full.uw_coherence
                 };
-                let degraded_evm = (fast.evm_db + fast.est_snr_db) > 2.5;
-                if !pay_ok || degraded_evm {
+                let degraded_evm = (fast.evm_db + fast.est_snr_db) > 2.0;
+                let try_joint_pre25 =
+                    !pay_ok || degraded_evm || (eff_coh >= 0.985 && n_pay_blocks >= 8);
+                if try_joint_pre25 {
                     if let Some(pre_syms) = get_pre_rx_syms(prep_idx, eff_coh) {
                         if let Some(cir_pre) = estimate_preamble_wide_cir(
                             &pre_syms,
@@ -1322,16 +1324,11 @@ impl HarqPhyModem {
                             let alt_raw = bits_to_bytes(&alt.info_bits);
                             let (alt_pay, alt_ok) =
                                 unpack_payload_with_crc32(&alt_raw, hdr.payload_len as usize);
-                            let has_both_edges = {
-                                let p = &fast.ch_h_profile_db;
-                                p.len() >= 4 && (-p[0] >= 3.0) && (-p[p.len() - 1] >= 3.0)
-                            };
                             if (alt_ok && !pay_ok)
                                 || (alt_ok
                                     && pay_ok
-                                    && has_both_edges
                                     && eff_coh >= 0.985
-                                    && alt.evm_db < fast.evm_db - 1.5)
+                                    && alt.evm_db < fast.evm_db - 0.25)
                             {
                                 fast = alt;
                                 payload = alt_pay;
@@ -1396,10 +1393,6 @@ impl HarqPhyModem {
                 spec.modulation,
                 blk_cfg.llr_clip,
             );
-            let uw_both_edges = {
-                let p = &eq_uw.ch_h_profile_db;
-                p.len() >= 4 && (-p[0] >= 3.0) && (-p[p.len() - 1] >= 3.0)
-            };
             let eff_coh = if idx == 0 && !notch_omegas.is_empty() {
                 trk_full.uw_coherence.max(prep.dop_coh)
             } else {
@@ -1421,9 +1414,7 @@ impl HarqPhyModem {
                         } else if c.pay_ok {
                             false
                         } else if is_pre && !c.is_pre {
-                            uw_both_edges
-                                && eff_coh >= 0.985
-                                && eq.evm_db < c.eq.evm_db - 1.5
+                            eff_coh >= 0.985 && eq.evm_db < c.eq.evm_db - 0.5
                         } else {
                             eq.evm_db < c.eq.evm_db
                         }
@@ -2243,6 +2234,64 @@ mod tests {
         assert!(
             r1.payload_ok && r1.harq_combined && r1.payload == payload,
             "N2H RV0+RV1 must soft-combine cleanly"
+        );
+    }
+
+    #[test]
+    fn long_wide_burst_tracks_120ppm_sro_and_preserves_unshrunk_h_profile() {
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x2026_0602_CAFE_0001);
+        // 10-subframe G7 payload (~10.9 KiB, ~8.6 s burst) at +120 ppm SRO (~2.5 symbols cumulative
+        // drift across the burst, which previously walked out of the fixed +/-1.5 symbol UW window).
+        let payload = rng.bytes(10_800);
+        let tx = modem
+            .encode_harq_burst_default(&payload, GearId::G7, "HB9AUR", 12, 0)
+            .unwrap();
+        assert!(tx.duration_sec > 8.0, "expected >8 s G7 burst, got {:.2}s", tx.duration_sec);
+
+        // Apply +120 ppm SRO via linear interpolation + pad + 26 dB AWGN
+        let ratio = 1.0 + 120e-6;
+        let out_len = ((tx.baseband_iq.len() as f64) / ratio).floor() as usize;
+        let mut resampled = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let pos = (i as f64) * ratio;
+            let idx = pos.floor() as usize;
+            let frac = pos - (idx as f64);
+            let s0 = tx.baseband_iq[idx.min(tx.baseband_iq.len() - 1)];
+            let s1 = tx.baseband_iq[(idx + 1).min(tx.baseband_iq.len() - 1)];
+            resampled.push(s0 * (1.0 - frac) + s1 * frac);
+        }
+        let rx_iq = channel(&resampled, Some(26.0), None, &mut rng);
+        let mut dec = HarqPhyModem::default();
+        let res = dec.decode_harq_baseband(
+            &rx_iq,
+            DecodeMode::Wide,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            res.detected && res.header_ok && res.payload_ok,
+            "10-subframe G7 burst at +120 ppm SRO must decode cleanly (snr={:.1}, evm={:.1}, sro={:.1})",
+            res.est_snr_db,
+            res.evm_db,
+            res.sro_ppm
+        );
+        assert_eq!(res.payload, payload);
+        // Sampling tx at step (1 + 120e-6) compresses duration -> -120 ppm received SRO.
+        assert!(
+            (res.sro_ppm + 120.0).abs() < 15.0,
+            "expected ~-120 ppm SRO tracking, got {:.1} ppm",
+            res.sro_ppm
+        );
+        assert_eq!(res.ch_h_profile_db.len(), 16);
+        let center_lo = res.ch_h_profile_db[4..12].iter().copied().fold(f32::INFINITY, f32::min);
+        let center_hi = res.ch_h_profile_db[4..12].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (center_hi - center_lo) < 2.0,
+            "flat AWGN un-shrunk center h_profile_db span should be <2 dB, got {:?}",
+            res.ch_h_profile_db
         );
     }
 }
