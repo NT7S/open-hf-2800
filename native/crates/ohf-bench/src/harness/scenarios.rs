@@ -495,14 +495,14 @@ pub fn backlog_scenarios() -> Vec<QsoScenario> {
             300.0,
             3004,
         ),
-        // B5. External QRM / LBT busy-channel hold (15 s mid-QSO busy window)
+        // B5. External QRM / pre-connect LBT busy-channel hold (15 s CONNECT busy window, #62 / #140)
         make_scenario(
             "lbt_qrm_busy_hold",
-            "Moderate +20 dB interrupted by 15 s external QRM busy hold (t=10..25 s)",
+            "Moderate +20 dB held by 15 s pre-connect external QRM busy window (t=0..15 s)",
             PathProfile::new(20.0, ChannelPreset::Moderate, PaPreset::Tier1ClassAb)
-                .with_busy_windows(vec![(10.0, 25.0)]),
+                .with_busy_windows(vec![(0.0, 15.0)]),
             PathProfile::new(20.0, ChannelPreset::Moderate, PaPreset::Tier1ClassAb)
-                .with_busy_windows(vec![(10.0, 25.0)]),
+                .with_busy_windows(vec![(0.0, 15.0)]),
             false,
             8_000,
             14_105_000.0,

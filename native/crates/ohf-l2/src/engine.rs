@@ -2768,33 +2768,37 @@ impl EngineState {
         }
     }
 
-    fn queued_tx_items_locked(&self) -> Vec<String> {
+    fn queued_tx_items_locked(&self, lbt_held: bool, conn_held: bool) -> Vec<String> {
         let mut items = Vec::new();
-        for d in &self.pending_dgrams_tx {
-            items.push(format!(
-                "DGRAM/{} seq={} gear={}",
-                port_name(d.frame.stream_id),
-                d.frame.seq,
-                d.gear_id.as_str()
-            ));
-        }
-        for _ in &self.pending_beacons_tx {
-            items.push("BEACON".to_owned());
-        }
-        for c in &self.pending_control_tx {
-            if !c.session_bound {
+        if lbt_held {
+            for d in &self.pending_dgrams_tx {
                 items.push(format!(
-                    "{} seq={} gear={}",
-                    control_kind(&c.frame),
-                    c.frame.seq,
-                    c.gear_id.as_str()
+                    "DGRAM/{} seq={} gear={}",
+                    port_name(d.frame.stream_id),
+                    d.frame.seq,
+                    d.gear_id.as_str()
                 ));
             }
+            for _ in &self.pending_beacons_tx {
+                items.push("BEACON".to_owned());
+            }
+            for c in &self.pending_control_tx {
+                if !c.session_bound {
+                    items.push(format!(
+                        "{} seq={} gear={}",
+                        control_kind(&c.frame),
+                        c.frame.seq,
+                        c.gear_id.as_str()
+                    ));
+                }
+            }
         }
-        // Outbound CONNECT and Wide sessions are gated by passive passband BUSY; an already-Connected
-        // narrow ARQ link bypasses it (VARA HF / PACTOR semantics, #62).
-        if (self.link_state == LinkState::Connecting
-            || (self.link_state == LinkState::Connected && !self.session_is_narrow_locked()))
+        // Outbound CONNECT is gated by passive passband BUSY (`lbt_held`); an already-Connected
+        // ARQ link (both Wide and Narrow) defers only to an incoming Open-HF burst overlapping its
+        // own band (`conn_held`, VARA HF / PACTOR semantics, #62 / #140).
+        let link_held = (lbt_held && self.link_state == LinkState::Connecting)
+            || (conn_held && self.link_state == LinkState::Connected);
+        if link_held
             && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                 || !self.retry_subframes.is_empty()
                 || self.streams.values().any(StreamState::has_tx_data))
@@ -6007,19 +6011,13 @@ impl EngineCore {
         self.session_burst_active_locked(&st)
     }
 
-    /// Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY (mostly other
-    /// slots) and defers only to a burst on its own slot; a Wide session occupies the whole passband,
-    /// so any BUSY is in-band and it keeps full listen-before-talk.
+    /// Hold for Connected-session DATA (#62, #140). Once two stations are in an active ARQ session
+    /// (Wide or Narrow), they already hold the channel and defer only to an incoming Open-HF burst
+    /// overlapping their session band (full 2.8 kHz passband for Wide, own 500 Hz slot for Narrow),
+    /// matching VARA HF / PACTOR / ARDOP semantics. All initiating / non-connected TX (`CONNECT`,
+    /// `BEACON`, `DGRAM`, idle `ID_FRAME`) still obeys full `ChannelBusyDetector` LBT.
     fn connected_data_held(&self) -> bool {
-        let (narrow, burst) = {
-            let st = self.state.lock().unwrap();
-            (st.session_is_narrow_locked(), self.session_burst_active_locked(&st))
-        };
-        if narrow {
-            burst
-        } else {
-            self.is_tx_held()
-        }
+        self.session_burst_active()
     }
 
     fn trace(&self, msg: &str) {
@@ -6129,6 +6127,8 @@ impl EngineCore {
         let tx_gain = round3(self.backend.get_tx_gain()) as f32;
         let tx_check = self.tx_quality.status();
 
+        let lbt_held = self.is_tx_held();
+        let conn_held = self.connected_data_held();
         let st = self.state.lock().unwrap();
         let tx_q_bytes: u64 = st
             .streams
@@ -6141,7 +6141,7 @@ impl EngineCore {
         let (tx_waiting_busy, tx_waiting_desc, tx_waiting_sec) = match st.busy_hold_started {
             None => (false, None, None),
             Some(started) => {
-                let queued = st.queued_tx_items_locked();
+                let queued = st.queued_tx_items_locked(lbt_held, conn_held);
                 let desc = if queued.is_empty() {
                     None
                 } else if queued.len() > 3 {
@@ -6431,14 +6431,16 @@ impl EngineCore {
             ignore_busy: bool,
             expire_sec: Option<f64>,
         }
+        let conn_held = if held { self.connected_data_held() } else { false };
+        let any_held = held || conn_held;
         let log_action: Option<BusyLogAction> = {
             let mut st = self.state.lock().unwrap();
-            let queued = if held || st.busy_hold_started.is_some() {
-                st.queued_tx_items_locked()
+            let queued = if any_held || st.busy_hold_started.is_some() {
+                st.queued_tx_items_locked(held, conn_held)
             } else {
                 Vec::new()
             };
-            let holding = held && !queued.is_empty();
+            let holding = any_held && !queued.is_empty();
             if holding && st.busy_hold_started.is_none() {
                 st.busy_hold_started = Some(now);
                 st.busy_hold_logged = Some(now);
@@ -8136,7 +8138,8 @@ impl EngineCore {
                         || !st.retry_subframes.is_empty()
                         || st.streams.values().any(StreamState::has_tx_data));
                 // VARA HF / PACTOR LBT semantics: Connecting defers to full passband BUSY, while an
-                // already-Connected narrow link only defers to a burst on its own slot (#62).
+                // already-Connected ARQ link (Wide or Narrow) defers only to an incoming Open-HF
+                // burst overlapping its session band (#62, #140).
                 let data_held_now = if st.link_state == LinkState::Connected {
                     conn_held_now
                 } else {
@@ -8189,8 +8192,9 @@ impl EngineCore {
         }
 
         // Listen-Before-Talk (LBT) + CSMA/CA deferral tracking for connectionless traffic (auto-relays,
-        // datagrams, beacons) and outbound CONNECT setup. Connected narrow-session DATA below bypasses passive
-        // passband BUSY (VARA HF / PACTOR semantics) and defers only to a burst on its own slot (#62).
+        // datagrams, beacons) and outbound CONNECT setup. Connected ARQ session DATA (Wide or Narrow)
+        // below bypasses passive passband BUSY (VARA HF / PACTOR semantics) and defers only to an
+        // incoming Open-HF burst overlapping its session band (#62, #140).
         let lbt_held = self.is_tx_held();
         if lbt_held {
             let mut st = self.state.lock().unwrap();
@@ -8685,8 +8689,8 @@ impl EngineCore {
 
         // 5. Schedule next reliable DATA / DATA_BURST or retransmit/timeout active in-flight frame.
         // VARA HF / PACTOR LBT semantics: outbound CONNECT obeys full passband BUSY (`lbt_held`),
-        // whereas an already-Connected narrow ARQ link only defers to a burst on its own slot; a Wide
-        // session fills the passband, so it keeps full LBT (`connected_data_held`, #62).
+        // whereas an already-Connected ARQ link (Wide or Narrow) defers only to an incoming Open-HF
+        // burst overlapping its session band (`connected_data_held`, #62, #140).
         {
             let connected = self.state.lock().unwrap().link_state == LinkState::Connected;
             let in_flight_held = if connected {
@@ -15868,20 +15872,77 @@ mod tests {
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(rig.tx_burst_count(), 1);
 
-        // A Wide session fills the passband: passband BUSY is in-band, so DATA keeps full LBT,
-        // and a narrow burst anywhere in the passband overlaps it.
+        // A Wide Connected session follows the same VARA HF / PACTOR connected-session LBT rule
+        // (#140): passive passband BUSY must not stall in-session DATA (e.g. Winlink FQ on a
+        // scanning gateway), while any incoming Open-HF burst overlapping its 2.8 kHz passband
+        // (including a narrow burst at 600 Hz) STILL holds DATA.
         let (_clock, rig, eng) = connected_engine(false);
         rig.set_busy(true);
-        eng.send_stream_data(1, b"wide", false, None, Some(false)).unwrap();
+        rig.set_burst_span(None);
+        eng.send_stream_data(1, b"FQ\r", false, None, Some(false)).unwrap();
         eng.core.run_tick(Duration::ZERO);
-        assert_eq!(rig.tx_burst_count(), 0, "Wide Connected DATA must still obey passband BUSY");
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "Wide Connected DATA must transmit despite passive passband BUSY (#140)"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().busy_tx_wait_since.is_none(),
+            "passive passband BUSY must not arm dead_peer_busy_timeout on a Wide Connected link"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().queued_tx_items_locked(true, false).is_empty(),
+            "Wide Connected DATA must not report as held by passive BUSY"
+        );
+        assert!(
+            !eng.get_status().tx_waiting_busy,
+            "tx_waiting_busy must stay false for Wide Connected DATA under passive BUSY"
+        );
+        // Any narrow burst inside the Wide session's 2.8 kHz passband still holds DATA and
+        // surfaces in `tx_waiting_busy` / `tx_waiting_desc` (#141 review Medium #3).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.in_flight = None;
+        }
+        eng.send_stream_data(1, b"wide", false, None, Some(false)).unwrap();
         rig.set_busy(false);
         rig.set_burst_span(Some((600.0, true)));
         eng.core.run_tick(Duration::ZERO);
-        assert_eq!(rig.tx_burst_count(), 0, "a narrow burst inside a Wide session's band must hold it");
+        assert_eq!(rig.tx_burst_count(), 1, "a narrow burst inside a Wide session's band must hold it");
+        let st_burst = eng.get_status();
+        assert!(
+            st_burst.tx_waiting_busy,
+            "burst-held Wide Connected DATA must surface tx_waiting_busy=true"
+        );
+        assert!(
+            st_burst.tx_waiting_desc.as_deref().unwrap_or("").contains("DATA"),
+            "burst-held Wide Connected DATA must name DATA in tx_waiting_desc: {:?}",
+            st_burst.tx_waiting_desc
+        );
         rig.set_burst_span(None);
         eng.core.run_tick(Duration::ZERO);
-        assert_eq!(rig.tx_burst_count(), 1);
+        assert_eq!(rig.tx_burst_count(), 2);
+
+        // Outbound Wide CONNECT (not yet Connected) STILL obeys full passive passband BUSY.
+        let (clock_c, rig_c, eng_c) = connected_engine(false);
+        {
+            let mut st = eng_c.core.state.lock().unwrap();
+            st.link_state = LinkState::Idle;
+            st.peer_addr = None;
+            st.session_id = 0;
+        }
+        rig_c.set_busy(true);
+        rig_c.set_burst_span(None);
+        eng_c.connect("K5DAT-7", None, None).unwrap();
+        eng_c.core.run_tick(Duration::ZERO);
+        assert_eq!(rig_c.tx_burst_count(), 0, "Wide CONNECT must still obey full passband BUSY");
+        assert!(
+            eng_c.core.state.lock().unwrap().busy_tx_wait_since.is_some(),
+            "Wide CONNECT held by passive BUSY must track busy_tx_wait_since"
+        );
+        clock_c.advance(Duration::from_secs(37));
+        eng_c.core.run_tick(Duration::ZERO);
+        assert_eq!(eng_c.link_state(), LinkState::Idle);
 
         // Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check
         // burst overlap against its own 600 Hz slot, not the default 1500 Hz carrier.

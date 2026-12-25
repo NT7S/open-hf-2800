@@ -1815,22 +1815,24 @@ class OpenHFLinkEngine:
             self.on_status_update(self.get_status())
         return True
 
-    def _queued_tx_items(self) -> list[str]:
-        """Human-readable list of transmissions waiting to go out (datagrams, beacons, link data)."""
+    def _queued_tx_items(self, lbt_held: bool = True, conn_held: bool = False) -> list[str]:
+        """Human-readable list of transmissions currently held by LBT or an overlapping burst."""
         items: list[str] = []
         with self._lock:
-            for d in self._pending_dgrams_tx:
-                try:
-                    port = StreamID(int(d.frame.stream_id)).name
-                except ValueError:
-                    port = f"port {int(d.frame.stream_id)}"
-                items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
-            for _b in self._pending_beacons_tx:
-                items.append("BEACON")
-            for c in self._pending_control_tx:
-                if not c.session_bound:
-                    items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
-            if (self.state == "CONNECTING" or (self.state == "CONNECTED" and not self._session_is_narrow())) and (
+            if lbt_held:
+                for d in self._pending_dgrams_tx:
+                    try:
+                        port = StreamID(int(d.frame.stream_id)).name
+                    except ValueError:
+                        port = f"port {int(d.frame.stream_id)}"
+                    items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
+                for _b in self._pending_beacons_tx:
+                    items.append("BEACON")
+                for c in self._pending_control_tx:
+                    if not c.session_bound:
+                        items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
+            link_held = (lbt_held and self.state == "CONNECTING") or (conn_held and self.state == "CONNECTED")
+            if link_held and (
                 (self._in_flight is not None and not self._in_flight.is_probe)
                 or bool(self._retry_subframes)
                 or any(st.has_tx_data() for st in self._streams.values())
@@ -1858,9 +1860,11 @@ class OpenHFLinkEngine:
         return self.tx_expire_sec if self.tx_expire_sec > 0.0 else None
 
     def _track_busy_hold(self, now: float, held: bool) -> None:
-        """Log when listen-before-talk starts, keeps, or ends holding queued transmissions."""
-        queued = self._queued_tx_items() if held or self._busy_hold_started > 0.0 else []
-        holding = held and bool(queued)
+        """Log when listen-before-talk or an overlapping burst starts, keeps, or ends holding TX."""
+        conn_held = self._connected_data_held() if held else False
+        any_held = held or conn_held
+        queued = self._queued_tx_items(lbt_held=held, conn_held=conn_held) if any_held or self._busy_hold_started > 0.0 else []
+        holding = any_held and bool(queued)
         levels = busy_levels(self.backend) if holding or self._busy_hold_started > 0.0 else {}
         if holding and self._busy_hold_started <= 0.0:
             self._busy_hold_started = now
@@ -1902,7 +1906,7 @@ class OpenHFLinkEngine:
     def busy_hold_status(self) -> dict[str, Any]:
         if self._busy_hold_started <= 0.0:
             return {"tx_waiting_busy": False, "tx_waiting_desc": None, "tx_waiting_sec": None}
-        queued = self._queued_tx_items()
+        queued = self._queued_tx_items(lbt_held=self.is_tx_held(), conn_held=self._connected_data_held())
         desc = "; ".join(queued[:3]) + (f"; +{len(queued) - 3} more" if len(queued) > 3 else "")
         return {
             "tx_waiting_busy": True,
@@ -2557,11 +2561,10 @@ class OpenHFLinkEngine:
         return self._burst_active_near(carrier, narrow)
 
     def _connected_data_held(self) -> bool:
-        """Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY and defers only
-        to a burst on its own slot; a Wide session fills the passband, so it keeps full LBT."""
-        with self._lock:
-            narrow = self._session_is_narrow()
-        return self._session_burst_active() if narrow else self.is_tx_held()
+        """Hold for Connected-session DATA (#62, #140). Once CONNECTED (Wide or Narrow),
+        in-session ARQ frames ignore passive passband BUSY and defer only to an incoming
+        Open-HF burst overlapping our session band (full passband for Wide, own slot for Narrow)."""
+        return self._session_burst_active()
 
     def _eot_id_owed(self) -> bool:
         """True if ending the session now owes a § 97.119 EOT ID (mirrors `_queue_eot_id_locked`)."""
@@ -3821,8 +3824,9 @@ class OpenHFLinkEngine:
 
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
             # starting ONLY when we actually have data waiting to transmit (never dropping healthy idle sessions!).
-            # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an already-CONNECTED
-            # narrow link only defers to a burst on its own slot (Wide sessions keep full LBT, #62).
+            # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an
+            # already-CONNECTED ARQ link (Wide or Narrow) defers only to an incoming burst
+            # overlapping its session band (#62, #140).
             now = time.monotonic()
             held_now = self.is_tx_held()
             conn_held_now = self._connected_data_held()
@@ -3866,7 +3870,7 @@ class OpenHFLinkEngine:
                     self._busy_tx_wait_since = 0.0
 
             # Listen-Before-Talk (LBT): hold off connectionless datagrams and beacons while channel is busy.
-            # Connected narrow-session DATA below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62).
+            # Connected ARQ session DATA (Wide or Narrow) below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62, #140).
             lbt_held = self.is_tx_held()
 
             # 4. Drain connectionless FEC-only datagrams (with LBT + optional contention backoff + Chase RV)
@@ -4102,8 +4106,8 @@ class OpenHFLinkEngine:
 
             # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame.
             # VARA HF / PACTOR LBT semantics: outbound CONNECT obeys full passband BUSY (`lbt_held`),
-            # whereas an already-CONNECTED narrow ARQ link only defers to a burst on its own slot; a Wide
-            # session fills the passband, so it keeps full LBT (`_connected_data_held`, #62).
+            # whereas an already-CONNECTED ARQ link (Wide or Narrow) defers only to an incoming Open-HF
+            # burst overlapping its session band (`_connected_data_held`, #62, #140).
             with self._lock:
                 is_connected = self.state == "CONNECTED"
             if self._connected_data_held() if is_connected else lbt_held:

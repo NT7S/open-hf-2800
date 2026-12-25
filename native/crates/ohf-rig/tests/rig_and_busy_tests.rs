@@ -388,6 +388,140 @@ fn busy_crest_db_ignores_muted_zero_blocks_after_unkey() {
 }
 
 #[test]
+fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
+    let mut rng = Rng::new(140);
+    let mut det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    // 1. Establish a normal live HF receiver floor (~-28 dBFS full-band, ~-38 dBFS in-band,
+    //    matching HB9AUR's TS-590 USB Audio CODEC in Issue #140).
+    let live_noise = synth_floor(&mut rng, 4.0, -28.0);
+    feed_detector(&mut det, &live_noise);
+    let base_floor = det.noise_floor_db().expect("noise floor should be learned");
+    assert!(!det.is_busy(), "live band noise should be clear");
+
+    // 2. Simulate squelch / Windows noise suppression closing to ~-75 dBFS with a prominent
+    //    codec/USB hum spur (~+50 dB above the -130 dBFS digital floor, still >30 dB below
+    //    the live RF floor). Must NEVER trip BUSY or drag the established floor down.
+    let squelch_n = 4 * FS;
+    let squelched: Vec<f64> = (0..squelch_n)
+        .map(|i| {
+            1e-6 * rng.normal()
+                + 2e-4 * (std::f64::consts::TAU * 1000.0 * (i as f64) / (FS as f64)).sin()
+        })
+        .collect();
+    let squelch_busy = feed_detector(&mut det, &squelched);
+    assert!(
+        !squelch_busy.iter().any(|&b| b),
+        "squelched RX codec hum far below established RF floor must never trip BUSY"
+    );
+    assert!(
+        (det.noise_floor_db().unwrap() - base_floor).abs() < 0.5,
+        "squelched RX must not drag established RF noise floor down: {base_floor:.2} -> {:.2}",
+        det.noise_floor_db().unwrap()
+    );
+
+    // 3. Squelch reopen: `blk_hist` must NOT be poisoned by -75 dBFS squelch (no +50 dB crest
+    //    spike!), and a short 0.35 s wideband burst right after reopen must still trip BUSY.
+    let brief_live = synth_floor(&mut rng, 0.10, -28.0);
+    feed_detector(&mut det, &brief_live);
+    assert!(
+        det.last_crest_db < 20.0,
+        "squelched RX poisoned blk_hist crest_db on reopen: {:.1} dB",
+        det.last_crest_db
+    );
+    let short_wb = synth_floor(&mut rng, 0.35, -16.0);
+    feed_detector(&mut det, &short_wb);
+    assert!(
+        det.is_busy(),
+        "short wideband burst right after squelch reopen must still trip BUSY"
+    );
+
+    // 4. Active BUSY -> squelch closes for > hang_sec (2 s): BUSY must release cleanly, clear
+    //    stale branch/inputs, and record the release flip in period stats.
+    let _ = det.take_period_stats();
+    let live_cw: Vec<f64> = synth_floor(&mut rng, 1.0, -28.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 0.08 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut det, &live_cw);
+    assert!(det.is_busy(), "real carrier must trip BUSY");
+    let squelch_2s: Vec<f64> = (0..(2 * FS))
+        .map(|i| {
+            1e-6 * rng.normal()
+                + 2e-4 * (std::f64::consts::TAU * 1000.0 * (i as f64) / (FS as f64)).sin()
+        })
+        .collect();
+    feed_detector(&mut det, &squelch_2s);
+    assert!(!det.is_busy(), "BUSY must clear cleanly after hang_sec under squelched RX");
+    assert!(det.last_branch.is_empty(), "stale last_branch after mute: {}", det.last_branch);
+    assert!(det.last_inputs.is_empty(), "stale last_inputs after mute: {:?}", det.last_inputs);
+    assert_eq!(det.last_crest_db, 0.0, "last_crest_db must clear during mute (Low #7)");
+    let stats = det.take_period_stats();
+    assert!(
+        stats["flips"].as_u64().unwrap_or(0) >= 1,
+        "BUSY release under mute must record flip in period stats: {stats}"
+    );
+
+    // 5. Grok PR #141 High #2: After a stale loud (-28 dBFS) floor, a REAL weak tonal carrier on
+    //    live quiet receiver noise (~-68 dBFS and ~-74 dBFS total on -70/-80 dBFS noise) MUST
+    //    still trip BUSY immediately (never hidden by the squelch codec-hum mute gate!).
+    for (noise_db, tone_amp, label) in [
+        (-70.0, 5.8e-4, "-68 dBFS weak carrier"),
+        (-80.0, 2.8e-4, "-74 dBFS weak carrier"),
+    ] {
+        let mut wdet = ChannelBusyDetector::new(BusyDetectorConfig::default());
+        feed_detector(&mut wdet, &synth_floor(&mut rng, 4.0, -28.0));
+        assert!(!wdet.is_busy());
+        let weak_occ: Vec<f64> = synth_floor(&mut rng, 6.0, noise_db)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s + tone_amp * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+            .collect();
+        let occ_busy = feed_detector(&mut wdet, &weak_occ);
+        let hits = occ_busy.iter().filter(|&&b| b).count();
+        assert!(
+            hits >= occ_busy.len() / 2,
+            "{label} after loud floor was hidden by mute gate ({hits}/{} hops)",
+            occ_busy.len()
+        );
+    }
+
+    // 6. Quiet -70 dBFS receiver with a brief 0.2 s -30 dBFS startup burst must NOT lock out!
+    let mut quiet_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    let startup_burst = synth_floor(&mut rng, 0.20, -30.0);
+    feed_detector(&mut quiet_det, &startup_burst);
+    let quiet_floor = synth_floor(&mut rng, 4.0, -70.0);
+    feed_detector(&mut quiet_det, &quiet_floor);
+    let quiet_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -70.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 1.5e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut quiet_det, &quiet_cw);
+    assert!(
+        quiet_det.is_busy(),
+        "steady quiet -70 dBFS receiver after brief startup burst must still detect real carriers"
+    );
+
+    // 7. Grok PR #141 #8 Case 2: On an ultra-quiet receiver whose floor never learned (< -95 dBFS),
+    //    a narrow -62.5 dBFS carrier with sub5 < -110 dBFS must STILL trip BUSY (squelch gate
+    //    only suppresses codec hum after an established RF floor drops >= 24 dB).
+    let mut silent_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    feed_detector(&mut silent_det, &synth_floor(&mut rng, 2.0, -100.0));
+    assert!(silent_det.noise_floor_db().is_none());
+    let narrow_car: Vec<f64> = synth_floor(&mut rng, 2.0, -100.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 1.0e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut silent_det, &narrow_car);
+    assert!(
+        silent_det.is_busy(),
+        "narrow carrier on uninitialized ultra-quiet receiver must still trip BUSY"
+    );
+}
+
+#[test]
 fn streaming_multislot_detector_captures_wide_and_narrow_slot_bursts() {
     let mut phy = HarqPhyModem::default();
     let tx_wide = phy

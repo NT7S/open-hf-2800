@@ -1642,7 +1642,91 @@ impl ChannelBusyDetector {
             self.apply_sensitivity_now();
         }
 
-        // fix11: 5 ms block-energy crest & 50 ms sustained-energy exemption
+        // Main 2048-pt Hann RFFT
+        let mut fft_in: Vec<f64> = frame
+            .iter()
+            .zip(self.window.iter())
+            .map(|(&s, &w)| (if s.is_finite() { s } else { 0.0 }) * w)
+            .collect();
+        let mut fft_out = self.fft_main.make_output_vec();
+        let mut scratch = self.fft_main.make_scratch_vec();
+        let _ = self
+            .fft_main
+            .process_with_scratch(&mut fft_in, &mut fft_out, &mut scratch);
+        let denom = self.win_norm.max(1e-18);
+        let mut raw_total_pwr = 0.0_f64;
+        let mut sub_pwr = vec![0.0_f64; self.n_subbands];
+        for (sb, chunk_idxs) in self.band_idxs.chunks_exact(self.subband_bins).enumerate() {
+            let mut acc = 0.0_f64;
+            for &k in chunk_idxs {
+                let c = fft_out[k];
+                let p = (c.re * c.re + c.im * c.im) / denom;
+                acc += p;
+            }
+            sub_pwr[sb] = acc;
+            if !self.excluded_mask[sb] {
+                raw_total_pwr += acc;
+            }
+        }
+        let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
+        self.last_total_db = raw_total_db;
+
+        // 1. Digital silence, post-TX codec mute, or squelched RX audio after an established RF
+        //    noise floor (`raw_total_db < -58 dBFS`, `>= 24 dB` below `noise_floor_db`, and fewer
+        //    than 5 subbands above `-110 dBFS` — i.e., passband noise has collapsed to 16-bit
+        //    digital silence despite a tiny codec/USB hum spur): never drag the noise floor down,
+        //    poison `blk_hist`, or trip tonal/peak BUSY on squelched codec hum (#140). Requiring
+        //    an established floor (`>= 24 dB` drop) keeps uninitialized ultra-quiet receivers
+        //    able to detect narrow carriers, while `sub5_db < -110` keeps real weak carriers on
+        //    live `-70..-85 dBFS` receiver noise unmuted even after a loud floor.
+        let mut sorted_sub_db: Vec<f64> = sub_pwr
+            .iter()
+            .map(|&p| 10.0 * (p + 1e-18).log10())
+            .collect();
+        sorted_sub_db.sort_by(|a, b| a.total_cmp(b));
+        let sub5_db = sorted_sub_db[sorted_sub_db.len().saturating_sub(5)];
+        let squelched_codec_hum = raw_total_db < -58.0
+            && sub5_db < -110.0
+            && self
+                .noise_floor_db
+                .is_some_and(|flr| raw_total_db < flr - 24.0);
+        if raw_total_db < self.min_signal_db || squelched_codec_hum {
+            let was_busy = self.busy;
+            self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
+            self.prev_raw_total_db = None;
+            self.slow_prev_frame = None;
+            self.slow_contrast_db = 0.0;
+            self.slow_confirm_contrast_db = 0.0;
+            self.slow_run = (self.slow_run - self.hop_sec).max(0.0);
+            self.last_crest_db = 0.0;
+            self.last_sustained = false;
+            self.last_slow_busy = false;
+            self.last_wide_busy = false;
+            self.last_tonal_busy = false;
+            self.last_branch.clear();
+            self.last_branch_margins.clear();
+            self.last_inputs.clear();
+            self.ml_tracker.reset();
+            self.last_ml_features = None;
+            self.last_ml_decision = None;
+            self.votes.push(false);
+            if self.votes.len() > self.votes_window {
+                self.votes.remove(0);
+            }
+            self.hot_run = self.hot_run.saturating_sub(1);
+            self.frame_strong = false;
+            if self.busy && (now_s - self.last_busy_sec) >= self.hang_sec {
+                self.busy = false;
+            }
+            if was_busy && !self.busy {
+                self.note_decision(was_busy, false);
+            }
+            return;
+        }
+
+        // fix11: 5 ms block-energy crest & 50 ms sustained-energy exemption. Runs after the
+        // silence/squelch gate so muted non-zero codec leakage (e.g. -75 dBFS) never pins p20
+        // and spikes `last_crest_db` when live audio resumes (#140).
         if self.static_crest_db > 0.0 {
             let new_slice = &frame[frame.len() - self.hop..];
             let blk = ((0.005 * self.fs_audio).round() as usize).max(16);
@@ -1686,54 +1770,6 @@ impl ChannelBusyDetector {
                     }
                 }
             }
-        }
-
-        // Main 2048-pt Hann RFFT
-        let mut fft_in: Vec<f64> = frame
-            .iter()
-            .zip(self.window.iter())
-            .map(|(&s, &w)| (if s.is_finite() { s } else { 0.0 }) * w)
-            .collect();
-        let mut fft_out = self.fft_main.make_output_vec();
-        let mut scratch = self.fft_main.make_scratch_vec();
-        let _ = self
-            .fft_main
-            .process_with_scratch(&mut fft_in, &mut fft_out, &mut scratch);
-        let denom = self.win_norm.max(1e-18);
-        let mut raw_total_pwr = 0.0_f64;
-        let mut sub_pwr = vec![0.0_f64; self.n_subbands];
-        for (sb, chunk_idxs) in self.band_idxs.chunks_exact(self.subband_bins).enumerate() {
-            let mut acc = 0.0_f64;
-            for &k in chunk_idxs {
-                let c = fft_out[k];
-                let p = (c.re * c.re + c.im * c.im) / denom;
-                acc += p;
-            }
-            sub_pwr[sb] = acc;
-            if !self.excluded_mask[sb] {
-                raw_total_pwr += acc;
-            }
-        }
-        let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
-        self.last_total_db = raw_total_db;
-
-        // 1. Digital silence / post-TX codec mute: never drag noise floor down!
-        if raw_total_db < self.min_signal_db {
-            self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
-            self.prev_raw_total_db = None;
-            self.ml_tracker.reset();
-            self.last_ml_features = None;
-            self.last_ml_decision = None;
-            self.votes.push(false);
-            if self.votes.len() > self.votes_window {
-                self.votes.remove(0);
-            }
-            self.hot_run = self.hot_run.saturating_sub(1);
-            self.frame_strong = false;
-            if self.busy && (now_s - self.last_busy_sec) >= self.hang_sec {
-                self.busy = false;
-            }
-            return;
         }
 
         // Falling-edge AGC ducking guard
