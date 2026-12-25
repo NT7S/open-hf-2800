@@ -1250,7 +1250,7 @@ No remaining Must-Fix on the two named scorecard inversions or the on-air narrow
 
 - Periodic CW ID at TTL expiry can now transmit during an active burst (`engine.rs` **8267–8269**).
 - PR body scorecard and “strictly tightening” sentence were not updated after `6bbc14d`. Follow-up comment reports digital twin **4229 bps / 92.6%**; PR body still says **4289 / 94.3%**. Twin was not re-run here.
-- At recheck time GitHub CI on `6bbc14d` was incomplete: Python, ARM NEON, and the Linux/ARM/macOS/Arch smoke jobs had succeeded; Windows smoke and Linux native tests/clippy/interop were still `in_progress`.
+- GitHub CI on `6bbc14d` later completed green: all 8 runnable checks succeeded (Windows/Linux/ARM/macOS/Arch smoke, Python L2, ARM NEON tests+clippy, Linux native tests+clippy+interop). The release-publish job was skipped. Green CI does not close the remaining honesty blocker.
 
 ### What was not verified
 
@@ -1258,7 +1258,7 @@ No remaining Must-Fix on the two named scorecard inversions or the on-air narrow
 - HB9AUR ↔ HB9AK-1 digital twin.
 - Live mixed-version on-air sessions.
 - Real IC-7300 ↔ IC-705 hardware.
-- Local full `cargo test --workspace`, clippy, and `test_rust_python_interop.py` on this head.
+- Local full `cargo test --workspace`, clippy, and `test_rust_python_interop.py` on this head. GitHub Linux native tests, clippy, and interop on `6bbc14d` passed.
 - Whether blanker-MSE Genie SNR matches the live decoder’s post-blanker SNR.
 - On-air capture of stale hint bits on a HARQ retry.
 - CW ID overlap on a real burst.
