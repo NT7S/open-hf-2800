@@ -3841,12 +3841,17 @@ class OpenHFLinkEngine:
                     cw_reason, cw_text, cw_not_before, cw_expires, cw_ends_disc = self._pending_cw_id
                     if now_cw > cw_expires:
                         self._pending_cw_id = None
-                        if cw_ends_disc and self.state == "DISCONNECTING":
+                        if cw_reason == "periodic" and not cw_ends_disc and not self.tx_hold:
+                            # Never drop a due §97.119 periodic ID at TTL expiry if burst_cw deferred it.
+                            cw_job = (cw_reason, cw_text, cw_not_before, cw_expires, cw_ends_disc)
+                        elif cw_ends_disc and self.state == "DISCONNECTING":
                             self._finish_disconnect_to_idle_locked()
                             cw_expired_emit = True
                     elif now_cw >= cw_not_before:
                         burst_cw = self._session_burst_active()
-                        if (cw_reason != "peer_disconnect" or not burst_cw) and (
+                        if (
+                            cw_reason != "peer_disconnect" or not burst_cw or (cw_expires - now_cw) <= 2.0
+                        ) and (
                             cw_reason != "periodic" or not burst_cw or (cw_expires - now_cw) <= 2.0
                         ):
                             cw_job = self._pending_cw_id
@@ -4198,6 +4203,7 @@ class OpenHFLinkEngine:
                                 return
                             self._rx_timeout_defers = 0
                             self._consecutive_link_timeouts += 1
+                            self._peer_sack_hint = 0
                             min_gear_id = self.acm.ladder[self.acm.min_idx].gear_id
                             # DATA only gives up after a cycle at the survival floor (#4); the final cycle
                             # below jumps straight there, so this costs at most one extra cycle.
@@ -4459,11 +4465,11 @@ class OpenHFLinkEngine:
         if not math.isfinite(snr) or not math.isfinite(evm) or evm >= -1.0 or (snr + evm) > 2.2:
             return False
         prof = getattr(rx_res, "ch_h_profile_db", None)
-        if prof is None or len(prof) < 14:
+        if prof is None or len(prof) < 13:
             return False
-        mid = prof[2:14]
+        mid = prof[3:13]
         center_span_db = float(max(mid) - min(mid))
-        if center_span_db > 3.0 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.30:
+        if center_span_db > 3.2 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.45:
             return False
         if float(getattr(rx_res, "blanked_fraction", 0.0)) >= 0.005 or int(getattr(rx_res, "cw_notched_bins", 0)) > 0:
             return False
@@ -4500,11 +4506,11 @@ class OpenHFLinkEngine:
         if heard_narrow:
             # 400-baud narrow burst inside a wide session:
             # - Below N1 threshold: hold G0 (80 bps).
-            # - Between N1 threshold and +10 dB narrow SNR (or delay spread >= 2.25 ms, beyond wide
-            #   l_post=4.58 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 without the 7.8 dB
-            #   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
-            #   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
-            # - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
+            # - Between N1 threshold and 7.8 dB narrow SNR (NARROW_EST_SNR_FOR_G1_DB, or delay
+            #   spread >= 3.25 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 without the 7.8 dB
+            #   bandwidth dilution). Upshift G0 -> N1 at >= +5.0 dB effSNR; hold an already-clean N1
+            #   burst with hysteresis down to N1's +4.0 dB min_snr_db floor.
+            # - At >= +7.8 dB narrow SNR with tau_rms < 3.25 ms: step back up into wide G1+.
             if est < NARROW_EST_SNR_FOR_G1_DB or tau_ms >= 3.25:
                 n1_idx = self.acm.index_map.get("N1")
                 n1_allowed = n1_idx is not None and self.acm.min_idx <= n1_idx <= self.acm.max_idx
@@ -4700,7 +4706,7 @@ class OpenHFLinkEngine:
         short_sack_tx: ShortSack | None = None
         short_sack_stepped_down = False
         if allow_narrow_v2 and sub_count <= 8 and int(ack_bitmap or 0) <= 0xFF:
-            # Compact Narrow Short-SACK (1.48 s Fast QPSK / 1.88 s Robust pi/2-BPSK).
+            # Compact Narrow Short-SACK (1.54 s Fast QPSK / 1.94 s Robust pi/2-BPSK).
             # Step-down chain on repeated force_robust: Fast QPSK -> Robust BPSK -> Legacy G0.
             # Routine HARQ NACKs (!ok) and transient < 6.5 dB bursts do not latch step-down.
             prev_stepped_down = bool(
@@ -6480,7 +6486,9 @@ class OpenHFLinkEngine:
                     aborted_early = True
                 else:
                     self._last_data_ack_seq = frame.seq
-                    self._peer_sack_hint = frame.rv
+                    # Ignore/clear reverse-SACK hint on HARQ retries (rx.rv > 0): frozen wire_bytes
+                    # may carry a stale pre-fade hint from RV0.
+                    self._peer_sack_hint = frame.rv if int(getattr(rx, "rv", 0)) == 0 else 0
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:
@@ -6609,7 +6617,9 @@ class OpenHFLinkEngine:
                     for sid, next_ep in aborted_streams:
                         self._queue_rx_abort_reply_locked(sid, next_ep)
                     self._last_data_ack_seq = frame.seq
-                    self._peer_sack_hint = frame.rv
+                    # Ignore/clear reverse-SACK hint on HARQ retries (rx.rv > 0): frozen wire_bytes
+                    # may carry a stale pre-fade hint from RV0.
+                    self._peer_sack_hint = frame.rv if int(getattr(rx, "rv", 0)) == 0 else 0
             if promo_trace is not None:
                 self._trace(promo_trace)
             if promoted:

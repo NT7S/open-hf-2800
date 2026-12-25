@@ -51,11 +51,64 @@ fn ppv_finite_blocklength_and_genie_ceilings_are_strictly_ordered() {
             ge.genie_phy_bps
         );
         assert!(
+            ge.genie_phy_bps <= c_ppv + 1e-6,
+            "Genie-PHY ({:.1}) must not exceed PPV ({:.1}) at {snr_db} dB",
+            ge.genie_phy_bps,
+            c_ppv
+        );
+        assert!(
             ge.genie_phy_bps <= c_sh + 1e-6,
             "Genie-PHY ({:.1}) must not exceed Shannon ({:.1}) at {snr_db} dB",
             ge.genie_phy_bps,
             c_sh
         );
+    }
+
+    // Full wide & narrow, AWGN & fading sweep (-18..=+35 dB): enforce strict
+    // Genie-L2 <= Genie-PHY <= PPV <= Shannon ordering everywhere so no cliff/burst update can invert bounds.
+    for narrow_only in [false, true] {
+        let occ_bw = if narrow_only { 400.0 } else { 2400.0 };
+        let bw_shift_db = if narrow_only {
+            0.0
+        } else {
+            10.0 * (2500.0_f64 / occ_bw).log10()
+        };
+        for &(tau_ms, dop_hz) in &[(0.0, 0.0), (1.0, 1.0), (2.0, 3.0)] {
+            let mut snr = -18.0_f64;
+            while snr <= 35.0 {
+                let rev_ctrl = if narrow_only {
+                    if snr < 6.5 { GearId::G0 } else { GearId::N1 }
+                } else if snr >= 8.0 {
+                    GearId::G2
+                } else {
+                    GearId::G1
+                };
+                let c_sh = shannon_awgn_bps(occ_bw, snr + bw_shift_db);
+                let c_ppv = ohf_ppv_ceiling_bps(narrow_only, snr + bw_shift_db, &[]);
+                let ge = evaluate_genie_ceilings(
+                    snr, None, tau_ms, dop_hz, narrow_only, 0.25, 0.015, rev_ctrl,
+                );
+                assert!(
+                    ge.genie_l2_bps <= ge.genie_phy_bps + 1e-6,
+                    "narrow={narrow_only} tau={tau_ms} dop={dop_hz} snr={snr}: L2 {:.1} > PHY {:.1}",
+                    ge.genie_l2_bps,
+                    ge.genie_phy_bps
+                );
+                assert!(
+                    ge.genie_phy_bps <= c_ppv + 1e-6,
+                    "narrow={narrow_only} tau={tau_ms} dop={dop_hz} snr={snr}: PHY {:.1} > PPV {:.1}",
+                    ge.genie_phy_bps,
+                    c_ppv
+                );
+                assert!(
+                    c_ppv <= c_sh + 1e-6,
+                    "narrow={narrow_only} snr={snr}: PPV {:.1} > Shannon {:.1}",
+                    c_ppv,
+                    c_sh
+                );
+                snr += 2.0;
+            }
+        }
     }
 
     // Eb/N0 sanity check: at 2500 bps in 2500 Hz BW, Eb/N0 == SNR

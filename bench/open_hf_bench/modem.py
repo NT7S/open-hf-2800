@@ -1695,21 +1695,28 @@ class BenchModem:
         # 1. Asynchronous preamble acquisition directly on raw capture (never run a global-median
         # QRN blanker across seconds of leading/trailing silence, or the burst itself looks like a
         # high-kurtosis impulse and gets clipped!). Pre-FFT blanking runs on the active burst below.
-        if mode == "wide":
-            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
-        elif mode == "narrow":
-            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
-        else:
-            sync_w = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
-            sync_n = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+        def _run_acq(buf: np.ndarray) -> SyncAcquisition:
+            if mode == "wide":
+                return acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            if mode == "narrow":
+                return acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+            sync_w = acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            sync_n = acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
             if sync_w.detected and sync_n.detected:
-                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
-            elif sync_w.detected:
-                sync = sync_w
-            elif sync_n.detected:
-                sync = sync_n
-            else:
-                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+                return sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+            if sync_w.detected:
+                return sync_w
+            if sync_n.detected:
+                return sync_n
+            return sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+
+        sync = _run_acq(sig)
+        if not sync.detected and blk_cfg.enabled:
+            pre_clean, fired = apply_pre_acq_qrn_blanker(sig, blk_cfg)
+            if fired:
+                retry_sync = _run_acq(pre_clean)
+                if retry_sync.detected:
+                    sync = retry_sync
 
         blanked_frac = 0.0
         if not sync.detected:
@@ -1872,8 +1879,11 @@ class BenchModem:
         bb_c2 = sig_clean * np.exp(-2j * np.pi * cfo_so_far * t_all)
         mf_full_pre = _fast_matched_filter_bb(bb_c2, sps=sps, alpha=alpha, span_symbols=self.RRC_SPAN_SYM)
         if split_geom:
-            pay_origin = hdr_start_bb
-            trk_pay_origin = hdr_start_bb + float(hdr_blk * n_block * sps)
+            trk_origin_guess = hdr_start_bb + float(hdr_blk * n_block * sps)
+            trk_pay_origin = refine_earliest_path_from_uws(
+                mf_full_pre, trk_origin_guess, hdr.n_payload_blocks, pay_n_data, n_uw, sps, l_pre, l_post, self.ZC_ROOT
+            )
+            pay_origin = trk_pay_origin - float(hdr_blk * n_block * sps)
             trk_n_blocks = hdr.n_payload_blocks
             trk_n_data = pay_n_data
         else:
@@ -1905,7 +1915,7 @@ class BenchModem:
         # and channel coherence is high enough that peak shifts reflect true clock SRO (not multipath fading)
         est_drift_syms = abs(sro_ppm) * 1e-6 * float(burst_syms)
         sro_pre_params: tuple[float, float] | None = None
-        if est_drift_syms > 0.04 and abs(sro_ppm) > 5.0 and trk_full.uw_coherence >= 0.65:
+        if est_drift_syms > 0.04 and abs(sro_ppm) > 2.0 and trk_full.uw_coherence >= 0.65:
             # Slice starting slightly before payload_start_sample_bb so fractional anchor stays exact
             pre_pad = min(int(math.floor(pay_origin)), 256)
             anchor = int(math.floor(pay_origin)) - pre_pad
@@ -1987,6 +1997,54 @@ class BenchModem:
 
         raw_pay_bytes = bits_to_bytes(pay_info_bits)
         payload, pay_ok = unpack_payload_with_crc32(raw_pay_bytes, hdr.payload_len)
+
+        # If the CW notcher fired and decode failed, retry the un-notched stream (low-entropy payload guard,
+        # matching Rust ohf-phy and HARQPhyModem).
+        if n_notches > 0 and not pay_ok:
+            if split_geom:
+                pay_raw_h, hum_f_raw, hum_g_raw = self._cancel_uw_mains_hum(
+                    rx_syms=all_rx_syms_raw[hdr_blk * n_block :],
+                    n_blocks=hdr.n_payload_blocks,
+                    n_data=pay_n_data,
+                    n_uw=n_uw,
+                    l_pre=l_pre,
+                    l_post=l_post,
+                    baud=baud,
+                )
+                all_raw_h = all_rx_syms_raw
+            else:
+                all_raw_h, hum_f_raw, hum_g_raw = self._cancel_uw_mains_hum(
+                    rx_syms=all_rx_syms_raw,
+                    n_blocks=n_total_blocks,
+                    n_data=n_data,
+                    n_uw=n_uw,
+                    l_pre=l_pre,
+                    l_post=l_post,
+                    baud=baud,
+                )
+                pay_raw_h = all_raw_h[hdr_blk * n_block :]
+            raw_bits, raw_eq, raw_hb, _, raw_snr, raw_evm = self._equalize_and_decode_blocks(
+                rx_syms=pay_raw_h,
+                n_blocks=hdr.n_payload_blocks,
+                n_data=pay_n_data,
+                n_uw=n_uw,
+                l_pre=l_pre,
+                l_post=l_post,
+                const_name=gear.modulation,
+                code_rate=gear.code_rate,
+                n_cw=n_cw_pay,
+                interleaver_tag=1,
+                turbo_passes=turbo_passes,
+                llr_clip=blk_cfg.llr_clip,
+            )
+            raw_cand_pay, raw_cand_ok = unpack_payload_with_crc32(bits_to_bytes(raw_bits), hdr.payload_len)
+            if raw_cand_ok:
+                payload, pay_ok = raw_cand_pay, True
+                eq_syms, H_pay, est_snr_db, evm_db = raw_eq, raw_hb, raw_snr, raw_evm
+                pay_rx_syms = pay_raw_h
+                all_rx_syms = all_raw_h
+                hum_freq_hz, hum_gain_db = hum_f_raw, hum_g_raw
+                notch_omegas = []
 
         # 25-tap preamble-aided wide CIR fallback (`PRE25+g_k`), matching HARQPhyModem / Rust ohf-phy.
         if not narrow and (not pay_ok or (evm_db + est_snr_db) > 2.5):

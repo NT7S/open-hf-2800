@@ -395,8 +395,26 @@ pub fn demap_llr_max_log_apriori(
 
     for s in 0..n_sym {
         let base = s * m;
+        let nv = noise_var[s];
+        let mut yr = symbols[s].re;
+        let mut yi = symbols[s].im;
+        if !yr.is_finite() || !yi.is_finite() || !nv.is_finite() {
+            // Non-finite input symbol or noise variance -> neutral erasure (0.0 LLRs).
+            continue;
+        }
+        if c.pi2_rotate && ((s + start_index) & 1) == 1 {
+            let nr = yi;
+            let ni = -yr;
+            yr = nr;
+            yi = ni;
+        }
         for b in 0..m {
-            la[b] = apriori_llrs[base + b].clamp(-12.0, 12.0);
+            let raw_la = apriori_llrs[base + b];
+            la[b] = if raw_la.is_finite() {
+                raw_la.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
         // Build symbol a-priori log-probability `sum_j (+0.5*la[j] if bit_j==0 else -0.5*la[j])`
         // in O(2^m) additions using MSB-first doubling.
@@ -412,9 +430,7 @@ pub fn demap_llr_max_log_apriori(
             cur_len *= 2;
         }
 
-        let inv_nv = 1.0 / noise_var[s].max(1e-9);
-        let yr = symbols[s].re;
-        let yi = symbols[s].im;
+        let inv_nv = 1.0 / nv.max(1e-9);
         let mut max0 = [f64::NEG_INFINITY; 8];
         let mut max1 = [f64::NEG_INFINITY; 8];
 
@@ -435,7 +451,9 @@ pub fn demap_llr_max_log_apriori(
 
         for b in 0..m {
             let mut ext = (max0[b] - max1[b]) - la[b];
-            if llr_clip > 0.0 {
+            if !ext.is_finite() {
+                ext = 0.0;
+            } else if llr_clip > 0.0 {
                 ext = ext.clamp(-llr_clip, llr_clip);
             }
             llrs[base + b] = ext;
@@ -666,5 +684,16 @@ mod tests {
                 l_ext[0]
             );
         }
+    }
+
+    #[test]
+    fn bicm_id_apriori_demapper_turns_nan_symbols_into_zero_erasures() {
+        let c = get_constellation(ConstellationId::Apsk16);
+        let syms = vec![Complex64::new(f64::NAN, 0.0), c.points[0]];
+        let nv = vec![0.1, 0.1];
+        let ap = vec![f64::NAN, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let llrs = demap_llr_max_log_apriori(&syms, &nv, &ap, c, 0, 20.0);
+        assert!(llrs.iter().all(|v| v.is_finite()), "NaN leaked into LLRs: {llrs:?}");
+        assert_eq!(&llrs[0..4], &[0.0, 0.0, 0.0, 0.0]);
     }
 }

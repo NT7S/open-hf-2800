@@ -37,11 +37,18 @@ impl Default for BlankerConfig {
 }
 
 /// Robust complex RMS estimator using `median(|x|) / sqrt(ln 2)`.
+/// Ignores non-finite samples and returns `1e-12` when empty or all non-finite.
 pub fn robust_rms_estimate(x: &[Complex64]) -> f64 {
-    if x.is_empty() {
+    let mut mags: Vec<f64> = x
+        .iter()
+        .filter_map(|v| {
+            let m = v.norm();
+            m.is_finite().then_some(m)
+        })
+        .collect();
+    if mags.is_empty() {
         return 1e-12;
     }
-    let mut mags: Vec<f64> = x.iter().map(|v| v.norm()).collect();
     mags.sort_by(f64::total_cmp);
     let n = mags.len();
     let med = if n % 2 == 1 {
@@ -57,20 +64,28 @@ pub fn complex_excess_kurtosis(x: &[Complex64]) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
-    let n = x.len() as f64;
+    let mut count = 0usize;
     let mut sum_p = 0.0f64;
     let mut sum_p2 = 0.0f64;
     for v in x {
         let p = v.norm_sqr();
-        sum_p += p;
-        sum_p2 += p * p;
+        if p.is_finite() {
+            sum_p += p;
+            sum_p2 += p * p;
+            count += 1;
+        }
     }
+    if count == 0 {
+        return 0.0;
+    }
+    let n = count as f64;
     let m2 = sum_p / n;
-    if m2 <= 1e-18 {
+    if !m2.is_finite() || m2 <= 1e-18 {
         return 0.0;
     }
     let m4 = sum_p2 / n;
-    (m4 / (m2 * m2)) - 2.0
+    let k = (m4 / (m2 * m2)) - 2.0;
+    if k.is_finite() { k } else { 0.0 }
 }
 
 /// Local window size (1024 samples = 53.3 ms at 19.2 kHz baseband) for fade-tracking QRN blanking.
@@ -83,7 +98,8 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
     if !cfg.enabled || x.is_empty() {
         return (x.to_vec(), 0.0);
     }
-    if cfg.adaptive_kurtosis {
+    let has_non_finite = x.iter().any(|v| !v.re.is_finite() || !v.im.is_finite());
+    if cfg.adaptive_kurtosis && !has_non_finite {
         let g_kurt = complex_excess_kurtosis(x);
         let triggered = if g_kurt >= cfg.kurtosis_gate {
             true
@@ -110,7 +126,8 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
         if n <= LOCAL_BLANKER_WIN {
             let thresh = cfg.threshold_sigma * global_rms;
             for i in 0..n {
-                if x[i].norm() > thresh {
+                let mag = x[i].norm();
+                if !mag.is_finite() || mag > thresh {
                     flagged[i] = true;
                     count += 1;
                 }
@@ -126,7 +143,8 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
                 };
                 let thresh = cfg.threshold_sigma * blk_rms;
                 for i in off..end {
-                    if x[i].norm() > thresh {
+                    let mag = x[i].norm();
+                    if !mag.is_finite() || mag > thresh {
                         flagged[i] = true;
                         count += 1;
                     }
@@ -151,7 +169,14 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
             }
             let end = i;
             let run_len = end - start;
-            if run_len <= MAX_INTERP_RUN && start > 0 && end < n {
+            if run_len <= MAX_INTERP_RUN
+                && start > 0
+                && end < n
+                && x[start - 1].re.is_finite()
+                && x[start - 1].im.is_finite()
+                && x[end].re.is_finite()
+                && x[end].im.is_finite()
+            {
                 let left = x[start - 1];
                 let right = x[end];
                 let denom = (run_len + 1) as f64;
@@ -174,12 +199,14 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
     let mut count = 0usize;
     for v in &mut out {
         let mag = v.norm();
-        if mag > thresh {
+        if !mag.is_finite() {
+            count += 1;
+            *v = Complex64::new(0.0, 0.0);
+        } else if mag > thresh {
             count += 1;
             match cfg.mode {
-                BlankerMode::ZeroBlank => *v = Complex64::new(0.0, 0.0),
+                BlankerMode::ZeroBlank | BlankerMode::InterpBlank => *v = Complex64::new(0.0, 0.0),
                 BlankerMode::SoftClip => *v *= thresh / mag,
-                BlankerMode::InterpBlank => unreachable!(),
             }
         }
     }
@@ -331,6 +358,23 @@ mod tests {
         assert!(frac > 0.0);
         for v in &cleaned[500..506] {
             assert_eq!(*v, Complex64::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn blanker_handles_nan_and_empty_inputs_cleanly() {
+        assert_eq!(robust_rms_estimate(&[]), 1e-12);
+        assert_eq!(complex_excess_kurtosis(&[]), 0.0);
+        let nans = vec![Complex64::new(f64::NAN, f64::NAN); 64];
+        assert_eq!(robust_rms_estimate(&nans), 1e-12);
+        for mode in [BlankerMode::InterpBlank, BlankerMode::SoftClip, BlankerMode::ZeroBlank] {
+            let cfg = BlankerConfig {
+                mode,
+                ..BlankerConfig::default()
+            };
+            let (out, frac) = apply_qrn_blanker(&nans, &cfg);
+            assert_eq!(frac, 1.0);
+            assert!(out.iter().all(|v| v.re == 0.0 && v.im == 0.0));
         }
     }
 }

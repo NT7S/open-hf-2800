@@ -12,8 +12,8 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench", _REPO_ROOT / "modem"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from open_hf_sim.blanker import apply_pre_acq_qrn_blanker, apply_qrn_blanker  # noqa: E402
-from open_hf_sim.config import BlankerConfig  # noqa: E402
+from open_hf_sim.blanker import apply_pre_acq_qrn_blanker, apply_qrn_blanker, robust_rms_estimate  # noqa: E402
+from open_hf_sim.config import BlankerConfig, SimConfig  # noqa: E402
 from open_hf_sim.constellations import (  # noqa: E402
     demap_llr,
     demap_llr_max_log_apriori,
@@ -31,8 +31,8 @@ from open_hf_bench.modem import BenchModem  # noqa: E402
 from open_hf_bench.sync import track_fine_cfo_and_sro_from_uws  # noqa: E402
 
 from open_hf_l2.acm import ACMController  # noqa: E402
-from open_hf_l2.frames import CallsignAddress  # noqa: E402
-from open_hf_l2.link_engine import CAP_FAST_TURN, OpenHFLinkEngine  # noqa: E402
+from open_hf_l2.frames import CallsignAddress, FrameType, L2Frame, pack_l2_frame  # noqa: E402
+from open_hf_l2.link_engine import CAP_FAST_TURN, OpenHFLinkEngine, RxBurstPacket  # noqa: E402
 from open_hf_l2.phy_bridge import HARQRxResult  # noqa: E402
 from open_hf_l2.rig_io import SimHFChannelHub  # noqa: E402
 
@@ -240,6 +240,88 @@ def test_wave_b_acm_and_reverse_sack_hint_parity() -> None:
         eng._send_sack(peer, 42, True, 0, rx_mp, session_id=0x1234, force_robust=False)
         assert eng._pending_control_tx.pop().gear_id == "N1"
 
+    # Gate 3 steady-passband check: accept 2.4 kHz SSB roofing filter ([3..13] flat, 0.38 ms)
+    # while rejecting 2.2 kHz narrow IF (>3.2 dB ripple in [3..13]) and multipath (>= 0.45 ms).
+    rx_ssb24 = HARQRxResult(
+        detected=True, header_ok=True, payload_ok=True,
+        header=BurstHeader(gear_id="G4", narrow_mode=False, n_payload_blocks=8, payload_len=100, callsign="W7AW", seq_num=12),
+        payload=b"", rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
+        total_cfo_hz=0.0, sro_ppm=0.0, est_snr_db=22.0, evm_db=-21.0,
+        delay_spread_ms=0.38, doppler_coherence=0.995, est_doppler_hz=0.1,
+        ch_h_profile_db=[-9.0, -6.0, -4.2, -1.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0],
+    )
+    assert eng._is_wide_channel_steady(rx_ssb24, 3, 0.3, 0.0)
+    rx_if22 = HARQRxResult(**{**rx_ssb24.__dict__, "ch_h_profile_db": [-9.0, -6.0, -4.2, -4.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0]})
+    assert not eng._is_wide_channel_steady(rx_if22, 3, 0.3, 0.0)
+    rx_tau = HARQRxResult(**{**rx_ssb24.__dict__, "delay_spread_ms": 0.46})
+    assert not eng._is_wide_channel_steady(rx_tau, 3, 0.3, 0.0)
+
+    # HARQ retry (rx.rv > 0) must clear stale pre-fade _peer_sack_hint carried in frozen wire_bytes
+    me = CallsignAddress.parse("NT7S")
+    eng._peer_sack_hint = 3
+    f_retry = L2Frame(
+        ftype=FrameType.DATA,
+        src=peer,
+        dst=me,
+        seq=77,
+        session_id=0x1234,
+        stream_id=1,
+        stream_offset=0,
+        flags=(3 << 5),
+        payload=b"retry-data",
+    )
+    rx_rv1 = HARQRxResult(
+        detected=True, header_ok=True, payload_ok=True,
+        header=BurstHeader(gear_id="G3", narrow_mode=False, n_payload_blocks=4, payload_len=len(pack_l2_frame(f_retry)), callsign="W7AW", seq_num=77),
+        payload=pack_l2_frame(f_retry), rv=1, harq_combined=True, harq_rv_count=2, next_rv_needed=0,
+        total_cfo_hz=0.0, sro_ppm=0.0, est_snr_db=14.0, evm_db=-13.0,
+        delay_spread_ms=0.2, doppler_coherence=0.99, ch_h_profile_db=[0.0] * 16,
+    )
+    orig_decode = eng.phy.decode_harq_baseband
+    eng.phy.decode_harq_baseband = lambda *a, **k: rx_rv1  # type: ignore[method-assign]
+    try:
+        eng._handle_rx_packet_inner(
+            RxBurstPacket(
+                samples=np.zeros(64, dtype=np.complex128),
+                is_baseband=True,
+                fs_hz=19200.0,
+                timestamp=0.0,
+                carrier_hz=1500.0,
+                mode_hint="auto",
+            )
+        )
+    finally:
+        eng.phy.decode_harq_baseband = orig_decode  # type: ignore[method-assign]
+    assert eng._peer_sack_hint == 0, f"HARQ retry (rx.rv > 0) must clear _peer_sack_hint, got {eng._peer_sack_hint}"
+
+
+def test_nan_guards_and_bench_decode_baseband_parity() -> None:
+    # 1. Empty / all-NaN blanker and BICM-ID demapper guards (matches Rust)
+    assert robust_rms_estimate(np.array([], dtype=np.complex128)) == 1e-12
+    nans = np.full(64, np.nan + 1j * np.nan, dtype=np.complex128)
+    assert robust_rms_estimate(nans) == 1e-12
+    for mode in ("interp_blank", "soft_clip", "zero_blank"):
+        y, frac = apply_qrn_blanker(nans, BlankerConfig(enabled=True, mode=mode))
+        assert frac == 1.0
+        assert np.all(np.isfinite(y.real) & np.isfinite(y.imag))
+        assert np.all(y == 0.0)
+
+    c16 = get_constellation("16apsk")
+    syms = np.array([np.nan + 0j, c16.points[0]], dtype=np.complex128)
+    ap = np.array([np.nan, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    llrs = demap_llr_max_log_apriori(syms, np.array([0.1, 0.1]), ap, c16, llr_clip=20.0)
+    assert np.all(np.isfinite(llrs))
+    assert np.allclose(llrs[:4], 0.0)
+
+    # 2. BenchModem.decode_baseband low-entropy G4 CW-notcher fallback parity
+    modem = BenchModem(SimConfig())
+    zero_payload = bytes([0x00] * 600)
+    tx = modem.encode_burst(zero_payload, gear_id="G4", callsign="NT7S", seq_num=1)
+    pad = np.zeros(1200, dtype=np.complex128)
+    rx_res = modem.decode_baseband(np.concatenate([pad, tx.baseband_iq, pad]), mode="wide")
+    assert rx_res.header_ok and rx_res.payload_ok, f"BenchModem low-entropy G4 decode failed: {rx_res}"
+    assert rx_res.payload == zero_payload
+
 
 if __name__ == "__main__":
     test_interp_blanker_and_pre_acq_safety()
@@ -252,4 +334,6 @@ if __name__ == "__main__":
     print("[PASS] test_sro_tracker_true_sro_and_path_swap_rejection")
     test_wave_b_acm_and_reverse_sack_hint_parity()
     print("[PASS] test_wave_b_acm_and_reverse_sack_hint_parity")
+    test_nan_guards_and_bench_decode_baseband_parity()
+    print("[PASS] test_nan_guards_and_bench_decode_baseband_parity")
     print("\nALL v0.6.2 EFFICIENCY PARITY TESTS PASSED.")

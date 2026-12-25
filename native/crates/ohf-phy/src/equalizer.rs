@@ -110,8 +110,9 @@ fn wiener_temporal_weights(
         }
     }
 
-    // Cholesky factorization A = L L^T
+    // Cholesky factorization A = L L^T with positive-definite fallback
     let mut l = [[0.0f64; 6]; 6];
+    let mut pd_ok = true;
     for i in 0..m {
         for j in 0..=i {
             let mut s = a[i][j];
@@ -119,11 +120,21 @@ fn wiener_temporal_weights(
                 s -= l_ik * l[j][k];
             }
             if i == j {
-                l[i][j] = s.max(1e-12).sqrt();
+                if !s.is_finite() || s <= 1e-12 {
+                    pd_ok = false;
+                    break;
+                }
+                l[i][j] = s.sqrt();
             } else {
                 l[i][j] = s / l[j][j];
             }
         }
+        if !pd_ok {
+            break;
+        }
+    }
+    if !pd_ok {
+        return (vec![1.0 / (m as f64); m], 1.0);
     }
     // Forward solve L z = r
     let mut z = [0.0f64; 6];
@@ -195,8 +206,10 @@ fn sparse_uw_toeplitz(
     for r in 0..n_obs {
         let row_sym = (n_start + r) as isize;
         for (c, &lag) in lags.iter().enumerate() {
-            let src = (row_sym - lag) as usize;
-            u[r * n_cols + c] = uw[src];
+            let src = row_sym - lag;
+            if src >= 0 && (src as usize) < uw.len() {
+                u[r * n_cols + c] = uw[src as usize];
+            }
         }
     }
     (u, n_obs, n_start)
@@ -371,9 +384,19 @@ pub fn measure_uw_channel_metrics(
     let mut h_arr = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_taps];
     let mut resid_pwrs = Vec::with_capacity(n_blocks + 1);
     let dof = n_obs.saturating_sub(n_taps).max(1) as f64;
+    let mut y_scratch = vec![Complex64::new(0.0, 0.0); n_obs];
     for k in 0..=n_blocks {
         let off = k * n_block + n_start;
-        let y_obs = &rx_syms[off..off + n_obs];
+        let y_obs: &[Complex64] = if off + n_obs <= rx_syms.len() {
+            &rx_syms[off..off + n_obs]
+        } else {
+            y_scratch.fill(Complex64::new(0.0, 0.0));
+            if off < rx_syms.len() {
+                let avail = (rx_syms.len() - off).min(n_obs);
+                y_scratch[..avail].copy_from_slice(&rx_syms[off..off + avail]);
+            }
+            &y_scratch
+        };
         let hk = matvec(&pinv_ls, y_obs, n_taps, n_obs);
         let pred = matvec(&u, &hk, n_obs, n_taps);
         let mut res2 = 0.0f64;
@@ -564,9 +587,19 @@ pub fn estimate_uw_cirs(
     let mut pdp = vec![0.0f64; n_taps];
     let dof_usize = n_obs.saturating_sub(n_taps).max(1);
     let dof = dof_usize as f64;
+    let mut y_scratch = vec![Complex64::new(0.0, 0.0); n_obs];
     for k in 0..=n_blocks {
         let off = k * n_block + n_start;
-        let y_obs = &rx_syms[off..off + n_obs];
+        let y_obs: &[Complex64] = if off + n_obs <= rx_syms.len() {
+            &rx_syms[off..off + n_obs]
+        } else {
+            y_scratch.fill(Complex64::new(0.0, 0.0));
+            if off < rx_syms.len() {
+                let avail = (rx_syms.len() - off).min(n_obs);
+                y_scratch[..avail].copy_from_slice(&rx_syms[off..off + avail]);
+            }
+            &y_scratch
+        };
         let hk = matvec(&pinv_ls, y_obs, n_taps, n_obs);
         let pred = matvec(&u, &hk, n_obs, n_taps);
         let mut res2 = 0.0f64;

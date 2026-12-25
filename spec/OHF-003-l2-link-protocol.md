@@ -71,8 +71,15 @@ Bits   | Mask | Name / Context-Specific Meaning
   5    | 0x20 | FLAG_NARROW_V2 (CONNECT / CONN_ACK: advertises OHF500 Phase B N0..N5 gears +
        |      |                 Compact Narrow Short-SACK; SACK with FLAG_NARROW: selects Phase B
        |      |                 rec_gear table in Section 4.1)
- 6..5  | 0x60 | FLAG_RV (2-bit redundancy version hint on DATA frames; HARQ RV is authoritative
-       |      |          in the L1 BurstHeader so bit 5 on CONNECT/CONN_ACK/SACK does not affect RV)
+  6    | 0x40 | FLAG_FAST_TURN (CONNECT / CONN_ACK: advertises trimmed TX-tail fast RX->TX
+       |      |                 turnaround, progressive long-burst SRO tracking, and support for
+       |      |                 the 2-bit reverse-SACK gear hint on DATA / DATA_BURST)
+ 6..5  | 0x60 | FLAG_RV (on DATA / DATA_BURST: HARQ RV is always authoritative in the L1
+       |      |          BurstHeader, never in L2 flags. When the peer advertised FLAG_FAST_TURN,
+       |      |          bits 6..5 carry a 2-bit reverse-SACK gear hint on wide RV0 bursts:
+       |      |          0=none/unproven, 1=avoid G2 SACK (use G1), 2=prefer wide G1 SACK over
+       |      |          narrow N1, 3=wide G2 SACK safe. Receivers ignore/clear the hint on
+       |      |          rx.rv > 0 HARQ retries and on link timeouts; legacy peers send 0.)
   7    | 0x80 | FLAG_NARROW (CONNECT / CONN_ACK / CONN_BUSY / top-level DATA_BURST narrow-only
        |      |              session mode; SACK narrow rec_gear qualifier)
        |      | FLAG_TX_EPOCH (DATA / SubFrame 1-bit transfer epoch toggle)
@@ -90,8 +97,8 @@ Every CBOR body in this document (control frames, and the `QSO`, `BULLETIN`, `RE
 
 | Code | Name | Body Encoding |
 | :---: | :--- | :--- |
-| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, and `FLAG_NARROW_V2` in `flags`. |
-| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, and `FLAG_NARROW_V2`. |
+| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when backend supports fast turnaround) in `flags`. |
+| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when supported). |
 | `0x03` | `DATA` | `stream_offset` (`u32` big-endian, 4 bytes) followed by stream payload bytes (decompressed according to `flags & 0x03`). |
 | `0x04` | `SACK` | Exact **8-byte compact binary body** (32 bytes total including 24-byte header — fits in 1 `G2`/`N1` codeword). See Section 4.1. |
 | `0x05` | `STREAM_RESUME` | CBOR map: `rx_offset` (int). For mid-session stream abort (only when peer advertised `FLAG_STREAM_ABORT_CAP`), also carries `abort: true`, `side: "tx"\|"rx"`, `epoch: 0\|1`. |

@@ -21,7 +21,7 @@ pub struct GearProfile {
 pub const GEAR_LADDER: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
     // N1 bridge: NARROW_GEAR_LADDER's N1 thresholds (+5.0 / +6.5 dB in 400 Hz) less NARROW_SNR_OFFSET_DB.
-    // Wide sessions keep short survival bridge bursts (48 B G0 / 96 B N1) so fades recover fast;
+    // Wide sessions keep short survival bridge bursts (48 B G0 / 128x2 B N1) so fades recover fast;
     // dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
     GearProfile { gear_id: GearId::N1, narrow_mode: true,  net_bps: 240,   min_snr_db: -2.8,  upshift_snr_db: -1.3,  max_chunk_bytes: 128,  max_subframes: 2 },
     GearProfile { gear_id: GearId::G1, narrow_mode: false, net_bps: 600,   min_snr_db: -2.0,  upshift_snr_db: 0.0,   max_chunk_bytes: 128,  max_subframes: 2 },

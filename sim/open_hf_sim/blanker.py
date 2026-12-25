@@ -11,10 +11,16 @@ def robust_rms_estimate(x: np.ndarray) -> float:
     """Estimate complex RMS of x robustly in the presence of heavy Middleton Class A impulses.
 
     For circular complex Gaussian noise/signals, median(|x|) = sigma_rms * sqrt(ln 2),
-    so sigma_rms ~= median(|x|) / 0.8325546.
+    so sigma_rms ~= median(|x|) / 0.8325546. Ignores non-finite samples and returns 1e-12 on empty.
     """
-    mag = np.abs(x)
-    med = float(np.median(mag))
+    arr = np.asarray(x)
+    if arr.size == 0:
+        return 1e-12
+    mag = np.abs(arr)
+    finite = mag[np.isfinite(mag)]
+    if finite.size == 0:
+        return 1e-12
+    med = float(np.median(finite))
     return max(med / 0.8325546111576977, 1e-12)
 
 
@@ -25,12 +31,19 @@ def complex_excess_kurtosis(x: np.ndarray) -> float:
     - Single-carrier APSK + RRC: ~ -0.4 to +0.5
     - Middleton Class A impulsive QRN: >> 3.0 (typically 10 to 500+)
     """
-    pwr = x.real ** 2 + x.imag ** 2
-    m2 = float(np.mean(pwr))
-    if m2 <= 1e-18:
+    arr = np.asarray(x)
+    if arr.size == 0:
         return 0.0
-    m4 = float(np.mean(pwr ** 2))
-    return (m4 / (m2 * m2)) - 2.0
+    pwr = arr.real ** 2 + arr.imag ** 2
+    finite = pwr[np.isfinite(pwr)]
+    if finite.size == 0:
+        return 0.0
+    m2 = float(np.mean(finite))
+    if not np.isfinite(m2) or m2 <= 1e-18:
+        return 0.0
+    m4 = float(np.mean(finite ** 2))
+    k = (m4 / (m2 * m2)) - 2.0
+    return float(k) if np.isfinite(k) else 0.0
 
 
 LOCAL_BLANKER_WIN = 1024
@@ -54,7 +67,8 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
     if not cfg.enabled or cfg.stage == "none" or n == 0:
         return sig.copy(), 0.0
 
-    if cfg.adaptive_kurtosis:
+    has_non_finite = bool(not np.all(np.isfinite(sig.real) & np.isfinite(sig.imag)))
+    if cfg.adaptive_kurtosis and not has_non_finite:
         g_kurt = complex_excess_kurtosis(sig)
         triggered = g_kurt >= cfg.kurtosis_gate
         if not triggered and cfg.mode == "interp_blank" and n >= 2 * LOCAL_BLANKER_WIN:
@@ -71,14 +85,15 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
         global_rms = robust_rms_estimate(sig)
         floor_rms = max(0.25 * global_rms, 1e-12)
         mag = np.abs(sig)
+        non_fin = ~(np.isfinite(sig.real) & np.isfinite(sig.imag))
         flagged = np.zeros(n, dtype=bool)
         if n <= LOCAL_BLANKER_WIN:
-            flagged[:] = mag > (cfg.threshold_sigma * global_rms)
+            flagged[:] = non_fin | (mag > (cfg.threshold_sigma * global_rms))
         else:
             for off in range(0, n, LOCAL_BLANKER_WIN):
                 end = min(n, off + LOCAL_BLANKER_WIN)
                 blk_rms = max(robust_rms_estimate(sig[off:end]), floor_rms) if (end - off >= 128) else max(global_rms, floor_rms)
-                flagged[off:end] = mag[off:end] > (cfg.threshold_sigma * blk_rms)
+                flagged[off:end] = non_fin[off:end] | (mag[off:end] > (cfg.threshold_sigma * blk_rms))
         count = int(np.sum(flagged))
         if count == 0:
             return sig.copy(), 0.0
@@ -93,7 +108,13 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
                 i += 1
             end = i
             run_len = end - start
-            if run_len <= MAX_INTERP_RUN and start > 0 and end < n:
+            if (
+                run_len <= MAX_INTERP_RUN
+                and start > 0
+                and end < n
+                and not non_fin[start - 1]
+                and not non_fin[end]
+            ):
                 left = sig[start - 1]
                 right = sig[end]
                 denom = float(run_len + 1)
@@ -107,7 +128,8 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
     rms_est = robust_rms_estimate(sig)
     thresh = cfg.threshold_sigma * rms_est
     mag = np.abs(sig)
-    mask = mag > thresh
+    non_fin = ~(np.isfinite(sig.real) & np.isfinite(sig.imag))
+    mask = non_fin | (mag > thresh)
     frac = float(np.mean(mask))
     if not np.any(mask):
         return sig.copy(), 0.0
@@ -116,8 +138,10 @@ def apply_qrn_blanker(x: np.ndarray, cfg: BlankerConfig) -> tuple[np.ndarray, fl
     if cfg.mode == "zero_blank":
         y[mask] = 0.0
     else:
-        # Phase-preserving soft clipper
-        y[mask] = sig[mask] * (thresh / mag[mask])
+        # Phase-preserving soft clipper (non-finite samples zeroed cleanly)
+        y[non_fin] = 0.0 + 0.0j
+        clip_mask = (~non_fin) & (mag > thresh)
+        y[clip_mask] = sig[clip_mask] * (thresh / mag[clip_mask])
     return y, frac
 
 

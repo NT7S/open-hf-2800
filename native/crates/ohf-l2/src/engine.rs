@@ -2727,11 +2727,11 @@ impl EngineState {
         if heard_narrow {
             // 400-baud narrow burst inside a wide session:
             // - Below N1 threshold: stay in G0 (80 bps).
-            // - Between N1 threshold and +10 dB narrow SNR (or delay spread >= 2.25 ms, beyond wide
-            //   l_post=4.58 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 with no 7.8 dB
-            //   bandwidth dilution). Upshift G0 -> N1 at >= +6.5 dB effSNR; hold an already-clean N1
-            //   burst with hysteresis down to N1's +5.0 dB min_snr_db floor.
-            // - At >= +10 dB narrow SNR with tau_rms < 2.25 ms: step back up into wide G1+.
+            // - Between N1 threshold and 7.8 dB narrow SNR (`NARROW_EST_SNR_FOR_G1_DB`, or delay
+            //   spread >= 3.25 ms): bridge with 500 Hz N1 (240 bps, 3x faster than G0 with no 7.8 dB
+            //   bandwidth dilution). Upshift G0 -> N1 at >= +5.0 dB effSNR; hold an already-clean N1
+            //   burst with hysteresis down to N1's +4.0 dB min_snr_db floor.
+            // - At >= +7.8 dB narrow SNR with tau_rms < 3.25 ms: step back up into wide G1+.
             if est < NARROW_EST_SNR_FOR_G1_DB || rx.delay_spread_ms >= 3.25 {
                 let n1_allowed = self
                     .acm
@@ -2800,16 +2800,17 @@ impl EngineState {
         {
             return false;
         }
-        // Gate 3: Flat center passband (ignores SSB band-edge roll-off) & bounded delay spread.
+        // Gate 3: Flat center passband (center 1.5 kHz `[3..13]`, safely inside 2.4 kHz SSB roofing
+        // filters while still catching 2.2 kHz narrow IF roll-off) & bounded delay spread.
         // Fail closed if the 16-bin passband profile is missing so narrow IF filters cannot slip through.
-        if rx.ch_h_profile_db.len() < 14 {
+        if rx.ch_h_profile_db.len() < 13 {
             return false;
         }
-        let mid = &rx.ch_h_profile_db[2..14];
+        let mid = &rx.ch_h_profile_db[3..13];
         let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
         let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let center_span_db = (hi - lo) as f64;
-        if center_span_db > 3.0 || rx.delay_spread_ms >= 0.30 {
+        if center_span_db > 3.2 || rx.delay_spread_ms >= 0.45 {
             return false;
         }
         // Gate 4: Zero active QRN/CW and low recent SNR volatility
@@ -7729,7 +7730,7 @@ impl EngineCore {
         let mut short_sack_tx: Option<ShortSack> = None;
         let mut short_sack_stepped_down = false;
         if allow_narrow_v2 && sub_count <= 8 && ack_bitmap.unwrap_or(0) <= 0xFF {
-            // Compact Narrow Short-SACK (1.48 s Fast QPSK / 1.88 s Robust pi/2-BPSK).
+            // Compact Narrow Short-SACK (1.54 s Fast QPSK / 1.94 s Robust pi/2-BPSK).
             // Step-down chain on repeated `force_robust`: Fast QPSK -> Robust BPSK -> Legacy G0.
             // Routine HARQ NACKs (`!ok`) and transient `< 6.5 dB` bursts use Robust BPSK without
             // latching `short_sack_stepped_down`, so subsequent clean bursts recover to Fast QPSK.
@@ -8263,13 +8264,18 @@ impl EngineCore {
                 if now_cw > cw.expires {
                     let is_disc_cw = cw.ends_disconnect;
                     st.pending_cw_id = None;
-                    if is_disc_cw && st.link_state == LinkState::Disconnecting {
+                    if cw.reason == "periodic" && !is_disc_cw && !st.tx_hold {
+                        // Never drop a due §97.119 periodic ID at TTL expiry if burst_cw deferred it.
+                        (Some(cw), false, Vec::new())
+                    } else if is_disc_cw && st.link_state == LinkState::Disconnecting {
                         (None, true, st.finish_disconnect_to_idle_locked())
                     } else {
                         (None, false, Vec::new())
                     }
                 } else if now_cw >= cw.not_before
-                    && (cw.reason != "peer_disconnect" || !burst_cw)
+                    && (cw.reason != "peer_disconnect"
+                        || !burst_cw
+                        || cw.expires.saturating_duration_since(now_cw).as_secs_f64() <= 2.0)
                     && (cw.reason != "periodic"
                         || !burst_cw
                         || cw.expires.saturating_duration_since(now_cw).as_secs_f64() <= 2.0)
@@ -8961,6 +8967,7 @@ impl EngineCore {
                         }
                         st.rx_timeout_defers = 0;
                         st.consecutive_link_timeouts += 1;
+                        st.peer_sack_hint = 0;
                         let min_gear_id = st.acm.ladder()[st.acm.min_idx].gear_id;
                         // DATA only gives up after a cycle at the survival floor (#4); the final
                         // cycle below jumps straight there, so this costs at most one extra cycle.
@@ -13110,7 +13117,9 @@ impl EngineCore {
                     (true, st.session_carrier_hz, st.session_id, promo_trace, false, can_promote, true)
                 } else {
                     st.last_data_ack_seq = Some(frame.seq);
-                    st.peer_sack_hint = frame.rv();
+                    // Ignore/clear reverse-SACK hint on HARQ retries (`rx.rv > 0`): frozen wire_bytes
+                    // may carry a stale pre-fade hint from RV0.
+                    st.peer_sack_hint = if rx.rv == 0 { frame.rv() } else { 0 };
                     (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, can_promote, false)
                 }
             }
@@ -13267,7 +13276,9 @@ impl EngineCore {
                         st.acm.set_gear(cg);
                     }
                     st.last_data_ack_seq = Some(frame.seq);
-                    st.peer_sack_hint = frame.rv();
+                    // Ignore/clear reverse-SACK hint on HARQ retries (`rx.rv > 0`): frozen wire_bytes
+                    // may carry a stale pre-fade hint from RV0.
+                    st.peer_sack_hint = if rx.rv == 0 { frame.rv() } else { 0 };
                     (true, st.session_carrier_hz, st.session_id, promo_trace, is_dup, had_aborted, can_promote, false)
                 }
             }
@@ -20106,12 +20117,77 @@ mod tests {
             assert_eq!(item.gear_id, GearId::G2, "hint=3 must upgrade positive wide SACK to G2");
         }
         // force_robust=true ignores hint=3 and keeps rugged G1.
-        eng.core.send_sack(peer, 41, true, 0, &strong_rx, None, 1500.0, 0x1234, None, 0, true, false);
+        eng.core.send_sack(peer.clone(), 41, true, 0, &strong_rx, None, 1500.0, 0x1234, None, 0, true, false);
         {
             let mut st = eng.core.state.lock().unwrap();
             let item = st.pending_control_tx.pop().expect("force_robust SACK");
             assert_eq!(item.gear_id, GearId::G1, "force_robust must override peer_sack_hint");
-            let _ = me;
+        }
+
+        // 3. Gate 3 steady-passband check: accept 2.4 kHz SSB roofing filter (flat [3..13],
+        //    0.38 ms delay spread) while rejecting 2.2 kHz narrow IF (>3.2 dB ripple on [3..13])
+        //    and multipath (>= 0.45 ms).
+        {
+            let hist = crate::ml_acm::RxHistorySummary {
+                norm_snr_db: 22.0,
+                norm_evm_db: -21.0,
+                snr_ewma: 22.0,
+                evm_ewma: -21.0,
+                snr_trend_db: 0.0,
+                snr_std_recent: 0.3,
+                evm_std_recent: 0.2,
+                recent_rv0_rate: 1.0,
+                recent_fail_rate: 0.0,
+                dt_since_prev_sec: 4.0,
+            };
+            let mut rx_ssb24 = make_wide_rx(22.0);
+            rx_ssb24.evm_db = -21.0;
+            rx_ssb24.delay_spread_ms = 0.38;
+            // Steep band-edge roll-off at bins 0..2 and 14..15, flat across center 1.5 kHz [3..13]
+            rx_ssb24.ch_h_profile_db = vec![-9.0, -6.0, -4.2, -1.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0];
+            assert!(
+                EngineState::is_wide_channel_steady(&rx_ssb24, &hist, 3),
+                "2.4 kHz SSB roofing filter with flat [3..13] and 0.38 ms delay spread should stay steady"
+            );
+
+            let mut rx_if22 = rx_ssb24.clone();
+            rx_if22.ch_h_profile_db[3] = -4.0;
+            assert!(
+                !EngineState::is_wide_channel_steady(&rx_if22, &hist, 3),
+                "2.2 kHz narrow IF (>3.2 dB ripple in [3..13]) must be rejected by Gate 3"
+            );
+
+            let mut rx_mp = rx_ssb24.clone();
+            rx_mp.delay_spread_ms = 0.46;
+            assert!(
+                !EngineState::is_wide_channel_steady(&rx_mp, &hist, 3),
+                "multipath >= 0.45 ms must be rejected by Gate 3"
+            );
+        }
+
+        // 4. HARQ retry (`rx.rv > 0`) must clear `peer_sack_hint` instead of trusting a stale
+        //    pre-fade hint carried in frozen `wire_bytes`.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.peer_sack_hint = 3;
+        }
+        let mut f_retry = L2Frame::new(FrameType::Data, peer.clone(), me);
+        f_retry.seq = 77;
+        f_retry.session_id = 0x1234;
+        f_retry.stream_id = 1;
+        f_retry.stream_offset = 0;
+        f_retry.flags = 3u8 << 5; // stale hint=3 from RV0
+        f_retry.payload = b"retry-data".to_vec();
+        let mut rx_rv1 = make_wide_rx(14.0);
+        rx_rv1.rv = 1;
+        let pkt = RxBurstPacket::from_baseband(Vec::new(), 1500.0, ohf_phy::DecodeMode::Auto);
+        eng.core.handle_data(&f_retry, &rx_rv1, &pkt);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(
+                st.peer_sack_hint, 0,
+                "HARQ retry (rx.rv > 0) must clear stale pre-fade peer_sack_hint"
+            );
         }
     }
 }
