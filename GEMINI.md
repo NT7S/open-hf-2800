@@ -1284,6 +1284,14 @@ still ignores passive passband BUSY.
    head. Field WAVs were not available, so whether HB9AUR's squelch was digital silence or
    residual passband noise is unverified; residual at the reported levels is not muted.
 
+**Low:**
+
+10. **The Python `#140` test docstring still describes the replaced relative-floor gate.**
+    `test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140` still says
+    squelched RX is `<-58 dBFS` and `>=24 dB` below the floor
+    (`modem/tests/test_m3_review_hardening.py` line 1151). The implementation now uses
+    `sub5_db < -110`. The test body itself was updated for the new gate.
+
 **Verified on `9ad082d`:** Python `test_m2_review_hardening.py`, `test_m3_review_hardening.py`,
 and `test_issue62_shared_radio.py` passed. Rust `busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140`,
 `engine::tests::connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`,
