@@ -1830,7 +1830,7 @@ class OpenHFLinkEngine:
             for c in self._pending_control_tx:
                 if not c.session_bound:
                     items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
-            if (self.state == "CONNECTING" or (self.state == "CONNECTED" and not self._session_is_narrow())) and (
+            if self.state == "CONNECTING" and (
                 (self._in_flight is not None and not self._in_flight.is_probe)
                 or bool(self._retry_subframes)
                 or any(st.has_tx_data() for st in self._streams.values())
@@ -2557,11 +2557,10 @@ class OpenHFLinkEngine:
         return self._burst_active_near(carrier, narrow)
 
     def _connected_data_held(self) -> bool:
-        """Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY and defers only
-        to a burst on its own slot; a Wide session fills the passband, so it keeps full LBT."""
-        with self._lock:
-            narrow = self._session_is_narrow()
-        return self._session_burst_active() if narrow else self.is_tx_held()
+        """Hold for Connected-session DATA (#62, #140). Once CONNECTED (Wide or Narrow),
+        in-session ARQ frames ignore passive passband BUSY and defer only to an incoming
+        Open-HF burst overlapping our session band (full passband for Wide, own slot for Narrow)."""
+        return self._session_burst_active()
 
     def _eot_id_owed(self) -> bool:
         """True if ending the session now owes a § 97.119 EOT ID (mirrors `_queue_eot_id_locked`)."""
@@ -3822,7 +3821,8 @@ class OpenHFLinkEngine:
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
             # starting ONLY when we actually have data waiting to transmit (never dropping healthy idle sessions!).
             # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an already-CONNECTED
-            # narrow link only defers to a burst on its own slot (Wide sessions keep full LBT, #62).
+            # already-CONNECTED ARQ link (Wide or Narrow) defers only to an incoming burst
+            # overlapping its session band (#62, #140).
             now = time.monotonic()
             held_now = self.is_tx_held()
             conn_held_now = self._connected_data_held()
@@ -4102,8 +4102,8 @@ class OpenHFLinkEngine:
 
             # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame.
             # VARA HF / PACTOR LBT semantics: outbound CONNECT obeys full passband BUSY (`lbt_held`),
-            # whereas an already-CONNECTED narrow ARQ link only defers to a burst on its own slot; a Wide
-            # session fills the passband, so it keeps full LBT (`_connected_data_held`, #62).
+            # whereas an already-CONNECTED ARQ link (Wide or Narrow) defers only to an incoming Open-HF
+            # burst overlapping its session band (`_connected_data_held`, #62, #140).
             with self._lock:
                 is_connected = self.state == "CONNECTED"
             if self._connected_data_held() if is_connected else lbt_held:

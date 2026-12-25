@@ -1549,6 +1549,43 @@ def test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111():
     print(f"[PASS] Issue #111: G0/N1 3-phase PENDING hold, RV1 defer, queued-ACK timeout, RX-backlog watchdog, & G1 detector lock ({locks}/20)")
 
 
+def test_wide_connected_data_bypasses_passive_busy_while_connect_obeys_issue_140() -> None:
+    """Issue #140: Wide CONNECTED Winlink FQ transmits under passive BUSY; CONNECT still obeys BUSY."""
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=20.0))
+    be = hub.register("HB9AK")
+    eng = OpenHFLinkEngine("HB9AK", be, ack_timeout_sec=6.0, max_link_timeouts=3, cw_id_enabled=False)
+
+    # 1. Active Wide CONNECTED session: passive passband BUSY must not stall FQ or arm busy watchdog.
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("HB9AUR")
+        eng.session_id = 0x1400
+        eng.session_carrier_hz = 1500.0
+        eng._last_peer_rx_mono = time.monotonic()
+    eng.open_stream(5, "winlink-b2f", compressible=False)
+    eng.send_stream_data(5, b"FQ\r")
+    be.forced_rx_active = True
+    be.forced_burst_active = False
+    eng._run_tick()
+    assert eng.frames_tx == 1, "Wide CONNECTED DATA (FQ) must transmit despite passive passband BUSY"
+    assert eng._busy_tx_wait_since == 0.0, "passive BUSY must not arm busy_tx_wait_since while CONNECTED"
+    assert eng._queued_tx_items() == [], "CONNECTED DATA must not report as held by passive BUSY"
+
+    # 2. Outbound Wide CONNECT (not yet Connected) still obeys passive passband BUSY.
+    eng2 = OpenHFLinkEngine("HB9AUR", hub.register("HB9AUR"), ack_timeout_sec=6.0, max_link_timeouts=3, cw_id_enabled=False)
+    eng2.backend.forced_rx_active = True
+    eng2.backend.forced_burst_active = False
+    eng2.connect("HB9AK")
+    eng2._run_tick()
+    assert eng2.frames_tx == 0, "Outbound Wide CONNECT must still obey passive passband BUSY"
+    assert eng2._busy_tx_wait_since > 0.0
+    print("[PASS] Issue #140: Wide CONNECTED FQ transmits under passive BUSY while CONNECT still obeys BUSY")
+
+
 if __name__ == "__main__":
     test_decompress_rejects_zstd_and_zlib_bombs()
     test_truncated_zstd_frame_is_rejected_on_every_backend()
@@ -1566,4 +1603,5 @@ if __name__ == "__main__":
     test_short_sack_nack_rechunks_wide_in_flight_to_narrow_rv0_issue_136()
     test_cli_file_tx_trackers_unequal_sizes_and_skipped_epoch_issue_136()
     test_scanning_gateway_connect_cadence_and_hdr_only_pending_hold_issue_111()
+    test_wide_connected_data_bypasses_passive_busy_while_connect_obeys_issue_140()
     print("[PASS] All M2 review hardening tests passed!")

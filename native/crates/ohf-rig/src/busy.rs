@@ -1717,10 +1717,23 @@ impl ChannelBusyDetector {
         let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
         self.last_total_db = raw_total_db;
 
-        // 1. Digital silence / post-TX codec mute: never drag noise floor down!
-        if raw_total_db < self.min_signal_db {
+        // 1. Digital silence, post-TX codec mute, or squelched RX audio far below the established
+        //    RF noise floor (<-58 dBFS and >=24 dB below floor): never drag the noise floor down
+        //    or trip tonal/peak BUSY on tiny codec/USB hum spurs inside squelched silence (#140).
+        let muted_below_floor = raw_total_db < -58.0
+            && self
+                .noise_floor_db
+                .is_some_and(|flr| raw_total_db < flr - 24.0);
+        if raw_total_db < self.min_signal_db || muted_below_floor {
             self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
             self.prev_raw_total_db = None;
+            self.slow_prev_frame = None;
+            self.slow_run = (self.slow_run - self.hop_sec).max(0.0);
+            self.last_slow_busy = false;
+            self.last_wide_busy = false;
+            self.last_tonal_busy = false;
+            self.last_branch.clear();
+            self.last_branch_margins.clear();
             self.ml_tracker.reset();
             self.last_ml_features = None;
             self.last_ml_decision = None;

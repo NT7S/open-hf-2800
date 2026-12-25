@@ -1451,10 +1451,24 @@ class ChannelBusyDetector:
         raw_total_db = 10.0 * math.log10(raw_total_pwr + 1e-18)
         self.last_total_db = raw_total_db
 
-        # 1. Pure digital silence / post-TX codec mute: NEVER drag the noise floor down!
-        if raw_total_db < self.min_signal_db:
+        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio far below the
+        #    established RF noise floor (<-58 dBFS and >=24 dB below floor): NEVER drag the
+        #    noise floor down or trip tonal/peak BUSY on tiny codec/USB hum spurs (#140)!
+        muted_below_floor = (
+            raw_total_db < -58.0
+            and self.noise_floor_db is not None
+            and raw_total_db < self.noise_floor_db - 24.0
+        )
+        if raw_total_db < self.min_signal_db or muted_below_floor:
             self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
             self._prev_raw_total_db = None
+            self._slow_prev_frame = None
+            self._slow_run = max(0.0, self._slow_run - self.hop_sec)
+            self.last_slow_busy = False
+            self._last_wide_busy = False
+            self._last_tonal_busy = False
+            self.last_branch = ""
+            self.last_branch_margins = {}
             self._votes.append(False)
             if len(self._votes) > self.votes_window:
                 self._votes.pop(0)

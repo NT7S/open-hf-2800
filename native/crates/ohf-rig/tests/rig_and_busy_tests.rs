@@ -388,6 +388,63 @@ fn busy_crest_db_ignores_muted_zero_blocks_after_unkey() {
 }
 
 #[test]
+fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
+    let mut rng = Rng::new(140);
+    let mut det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    // 1. Establish a normal live HF receiver floor (~-28 dBFS full-band, ~-38 dBFS in-band,
+    //    matching HB9AUR's TS-590 USB Audio CODEC in Issue #140).
+    let live_noise = synth_floor(&mut rng, 4.0, -28.0);
+    feed_detector(&mut det, &live_noise);
+    let base_floor = det.noise_floor_db().expect("noise floor should be learned");
+    assert!(!det.is_busy(), "live band noise should be clear");
+
+    // 2. Simulate squelch / Windows noise suppression closing to ~-75 dBFS with a prominent
+    //    codec/USB hum spur (~+50 dB above the -130 dBFS digital floor, still >30 dB below
+    //    the live RF floor). Must NEVER trip BUSY or drag the established floor down.
+    let squelch_n = 4 * FS;
+    let squelched: Vec<f64> = (0..squelch_n)
+        .map(|i| {
+            1e-6 * rng.normal()
+                + 2e-4 * (std::f64::consts::TAU * 1000.0 * (i as f64) / (FS as f64)).sin()
+        })
+        .collect();
+    let squelch_busy = feed_detector(&mut det, &squelched);
+    assert!(
+        !squelch_busy.iter().any(|&b| b),
+        "squelched RX codec hum far below established RF floor must never trip BUSY"
+    );
+    assert!(
+        (det.noise_floor_db().unwrap() - base_floor).abs() < 0.5,
+        "squelched RX must not drag established RF noise floor down: {base_floor:.2} -> {:.2}",
+        det.noise_floor_db().unwrap()
+    );
+
+    // 3. Once squelch reopens to live audio, a real carrier still trips BUSY immediately.
+    let live_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -28.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 0.08 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut det, &live_cw);
+    assert!(det.is_busy(), "real carrier after squelch reopens must still trip BUSY");
+
+    // 4. A genuinely quiet receiver whose steady floor is -70 dBFS still detects signals normally.
+    let mut quiet_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    let quiet_floor = synth_floor(&mut rng, 4.0, -70.0);
+    feed_detector(&mut quiet_det, &quiet_floor);
+    let quiet_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -70.0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s + 1.5e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+        .collect();
+    feed_detector(&mut quiet_det, &quiet_cw);
+    assert!(
+        quiet_det.is_busy(),
+        "steady quiet -70 dBFS receiver must still detect real narrowband carriers"
+    );
+}
+
+#[test]
 fn streaming_multislot_detector_captures_wide_and_narrow_slot_bursts() {
     let mut phy = HarqPhyModem::default();
     let tx_wide = phy

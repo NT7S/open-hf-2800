@@ -681,22 +681,28 @@ def test_connected_session_defers_only_to_bursts_on_its_own_slot() -> None:
     eng._run_tick()
     assert eng.frames_tx == 1
 
-    # A Wide session fills the passband: passband BUSY is in-band, so DATA keeps full LBT, and a
-    # narrow burst anywhere in the passband overlaps it.
+    # A Wide CONNECTED session follows VARA HF / PACTOR connected-session LBT semantics (#140):
+    # passive passband BUSY must not stall in-session DATA (e.g. Winlink FQ on a scanning gateway),
+    # while any incoming Open-HF burst overlapping its 2.8 kHz band (including 600 Hz narrow) still holds it.
     eng, be = _connected_engine(False)
     be.forced_rx_active = True
-    eng.send_stream_data(1, b"wide")
+    be.forced_burst_active = False
+    eng.send_stream_data(1, b"FQ\r")
     eng._run_tick()
-    assert eng.frames_tx == 0, "Wide CONNECTED DATA must still obey passband BUSY"
+    assert eng.frames_tx == 1, "Wide CONNECTED DATA must transmit despite passive passband BUSY (#140)"
+    assert eng._busy_tx_wait_since == 0.0, "passive BUSY must not arm dead_peer_busy_timeout on Wide CONNECTED"
+    with eng._lock:
+        eng._in_flight = None
+    eng.send_stream_data(1, b"wide")
     be.forced_rx_active = False
     be.forced_burst_active = True
     be.forced_burst_span = (600.0, True)
     eng._run_tick()
-    assert eng.frames_tx == 0, "a narrow burst inside a Wide session's band must hold it"
+    assert eng.frames_tx == 1, "a narrow burst inside a Wide session's band must hold it"
     be.forced_burst_active = False
     be.forced_burst_span = None
     eng._run_tick()
-    assert eng.frames_tx == 1
+    assert eng.frames_tx == 2
 
     # Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check burst
     # overlap against its own 600 Hz slot, not the default 1500 Hz carrier.

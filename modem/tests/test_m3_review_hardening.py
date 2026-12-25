@@ -1147,6 +1147,45 @@ def test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92() -> None:
     print("[PASS] probe_rx_audio feeds raw RX blocks to the rail-clip detector")
 
 
+def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() -> None:
+    """Issue #140: squelched/muted RX audio (<-58 dBFS and >=24 dB below floor) with codec hum must not trip BUSY."""
+    import numpy as np
+    from open_hf_l2.rig_io import ChannelBusyDetector
+
+    fs = 48_000
+    rng = np.random.default_rng(140)
+    det = ChannelBusyDetector(fs_audio=fs)
+    sigma_live = 10.0 ** (-28.0 / 20.0)
+    for _ in range(4):
+        det.push(rng.normal(0.0, sigma_live, size=fs))
+    assert det.noise_floor_db is not None and not det.is_busy
+    base_floor = det.noise_floor_db
+
+    # Squelched codec leakage (~-75 dBFS) with a +50 dB 1000 Hz hum spur above -130 dBFS digital floor.
+    t = np.arange(4 * fs) / float(fs)
+    squelched = rng.normal(0.0, 1e-6, size=4 * fs) + 2e-4 * np.sin(2.0 * np.pi * 1000.0 * t)
+    busy_hits = 0
+    for i in range(0, len(squelched), 2048):
+        if det.push(squelched[i : i + 2048]):
+            busy_hits += 1
+    assert busy_hits == 0, f"squelched RX codec hum falsely tripped BUSY on {busy_hits} chunks"
+    assert abs(det.noise_floor_db - base_floor) < 0.5, f"squelch dragged floor {base_floor:.2f} -> {det.noise_floor_db:.2f}"
+
+    # When squelch reopens, a real carrier still trips BUSY.
+    t2 = np.arange(2 * fs) / float(fs)
+    live_cw = rng.normal(0.0, sigma_live, size=2 * fs) + 0.08 * np.sin(2.0 * np.pi * 1200.0 * t2)
+    assert det.push(live_cw), "real carrier after squelch reopen must still trip BUSY"
+
+    # A genuinely quiet -70 dBFS receiver still detects real tones normally.
+    qdet = ChannelBusyDetector(fs_audio=fs)
+    sigma_quiet = 10.0 ** (-70.0 / 20.0)
+    for _ in range(4):
+        qdet.push(rng.normal(0.0, sigma_quiet, size=fs))
+    quiet_cw = rng.normal(0.0, sigma_quiet, size=2 * fs) + 1.5e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)
+    assert qdet.push(quiet_cw), "steady -70 dBFS receiver must still detect real narrowband carriers"
+    print("[PASS] Issue #140: squelched RX below floor never trips BUSY; live and -70 dBFS quiet RX unaffected")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -1168,4 +1207,5 @@ if __name__ == "__main__":
     test_busy_crest_db_ignores_muted_zero_blocks()
     test_upstream_rail_clipping_detector_pr92()
     test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92()
+    test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140()
     print("[PASS] All M3 review hardening tests passed!")
