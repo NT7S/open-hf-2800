@@ -340,6 +340,60 @@ def demap_llr(
     return llrs.reshape(*orig_shape, n_sym * m)
 
 
+def demap_llr_max_log_apriori(
+    symbols: np.ndarray,
+    noise_var: np.ndarray | float,
+    apriori_llrs: np.ndarray,
+    const: Constellation,
+    start_index: int = 0,
+    llr_clip: float = 20.0,
+) -> np.ndarray:
+    """Extrinsic max-log BICM-ID demapper using a-priori bit LLRs from the previous turbo pass.
+
+    Incorporates sibling-bit a-priori log-probabilities into each symbol metric for `m >= 3`
+    (`8-PSK` / `16..128-APSK`) and subtracts `L_a(b)` so only extrinsic information feeds the
+    next LDPC pass. Falls back to `demap_llr` for `m <= 2` (matches Rust).
+    """
+    m = const.bits_per_symbol
+    if m <= 2:
+        return demap_llr(symbols, noise_var=noise_var, const=const, start_index=start_index, method="max_log", llr_clip=llr_clip)
+
+    syms = np.asarray(symbols, dtype=np.complex128)
+    orig_shape = syms.shape[:-1]
+    n_sym = syms.shape[-1]
+    if const.pi2_rotate:
+        idx = np.arange(start_index, start_index + n_sym)
+        syms = syms * np.where((idx & 1) == 1, -1j, 1.0 + 0j)
+    flat_y = syms.reshape(-1)
+    nvar_raw = np.broadcast_to(np.asarray(noise_var, dtype=np.float64), syms.shape).reshape(-1)
+    bad_sym = (~np.isfinite(flat_y.real)) | (~np.isfinite(flat_y.imag)) | (~np.isfinite(nvar_raw))
+    safe_y = np.where(bad_sym, 0.0 + 0.0j, flat_y)
+    nvar = np.maximum(np.where(bad_sym, 1.0, nvar_raw), 1e-9)
+    la_raw = np.asarray(apriori_llrs, dtype=np.float64).reshape(flat_y.shape[0], m)
+    la = np.clip(np.where(np.isfinite(la_raw), la_raw, 0.0), -12.0, 12.0)
+
+    # Symbol a-priori metric: sum_j (+0.5*la_j if bit_j == 0 else -0.5*la_j)
+    # bit_labels is (M, m) in {0, 1}; sign is +0.5 for 0, -0.5 for 1 -> 0.5 - bit_labels
+    bit_signs = 0.5 - const.bit_labels.astype(np.float64)  # (M, m)
+    ap_metric = la @ bit_signs.T  # (N, M)
+
+    diff = safe_y[:, None] - const.points[None, :]
+    metric = -(diff.real ** 2 + diff.imag ** 2) / nvar[:, None] + ap_metric
+
+    llrs = np.empty((flat_y.shape[0], m), dtype=np.float64)
+    for b in range(m):
+        mask0 = const.bit_labels[:, b] == 0
+        mask1 = ~mask0
+        llrs[:, b] = (np.max(metric[:, mask0], axis=1) - np.max(metric[:, mask1], axis=1)) - la[:, b]
+
+    if np.any(bad_sym):
+        llrs[bad_sym, :] = 0.0
+    llrs = np.where(np.isfinite(llrs), llrs, 0.0)
+    if llr_clip > 0:
+        np.clip(llrs, -llr_clip, llr_clip, out=llrs)
+    return llrs.reshape(*orig_shape, n_sym * m)
+
+
 def soft_symbols_from_llrs(
     llrs: np.ndarray,
     const: Constellation,

@@ -114,7 +114,10 @@ class StreamID(IntEnum):
 #   bit  2:    FIN (on DATA / SubFrame) / ACK_REQ (on connectionless DGRAM frames -> 1-shot SACK!)
 #   bit  3:    EOT / explicit §97.119 ID flag
 #   bit  4:    URGENT / high-priority interactive stream (e.g., chat)
-#   bits 5..6: HARQ redundancy version (RV 0..3)
+#   bits 5..6: DATA/DATA_BURST 2-bit reverse-SACK gear hint when peer advertised FLAG_FAST_TURN
+#              (0=none, 1=avoid G2 SACK, 2=wide G1 preferred, 3=G2 SACK safe; HARQ RV is always
+#              authoritative in the L1 BurstHeader). On CONNECT/CONN_ACK: bit 5=FLAG_NARROW_V2,
+#              bit 6=FLAG_FAST_TURN.
 #   bit  7:    NARROW (on SACK/CONNECT/CONN_ACK/CONN_BUSY) / TX_EPOCH (on DATA/SubFrame: 1-bit alternating transfer toggle)
 FLAG_COMP_MASK = 0x03
 FLAG_FIN = 0x04

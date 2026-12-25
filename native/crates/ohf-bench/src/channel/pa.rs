@@ -6,6 +6,7 @@
 
 use num_complex::Complex64;
 use ohf_proto::GearId;
+use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,4 +222,63 @@ pub fn apply_rapp_pa(x: &[Complex64], cfg: &PaConfig, ibo_db: f64) -> PaOutput {
         obo_db: -10.0 * avg_p.log10(),
         pa_evm_db,
     }
+}
+
+/// Measure in-band PA distortion EVM (dB) strictly within `|f| <= occ_bw_hz / 2`.
+///
+/// `PaOutput::pa_evm_db` is computed on the full 19.2 kHz (8x oversampled) TX waveform, which
+/// includes out-of-band IMD3/IMD5 spectral regrowth that the receiver's RRC matched filter
+/// rejects. For Genie-L2 ceiling evaluation (`effective_post_eq_sinr_db`), only the in-band
+/// distortion energy inside the occupied passband degrades demodulator SINR.
+pub fn inband_pa_evm_db(x: &[Complex64], y: &[Complex64], fs_hz: f64, occ_bw_hz: f64) -> f64 {
+    let n = x.len().min(y.len());
+    if n < 64 || fs_hz <= 0.0 || occ_bw_hz <= 0.0 {
+        return -99.0;
+    }
+    // Best-fit linear complex gain g_opt = E[y x*] / E[|x|^2]
+    let mut num_g = Complex64::new(0.0, 0.0);
+    let mut den_g = 0.0f64;
+    for i in 0..n {
+        num_g += y[i] * x[i].conj();
+        den_g += x[i].norm_sqr();
+    }
+    if den_g <= 1e-18 {
+        return -99.0;
+    }
+    let g_opt = num_g / den_g;
+
+    // Next power of two (capped at 65536 samples ~3.4 s for speed) for exact frequency-domain masking
+    let seg_n = n.min(65_536);
+    let nfft = seg_n.next_power_of_two();
+    let mut err_buf = vec![Complex64::new(0.0, 0.0); nfft];
+    let mut ref_buf = vec![Complex64::new(0.0, 0.0); nfft];
+    for i in 0..seg_n {
+        let u_fit = x[i] * g_opt;
+        err_buf[i] = y[i] - u_fit;
+        ref_buf[i] = u_fit;
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(nfft);
+    fft.process(&mut err_buf);
+    fft.process(&mut ref_buf);
+
+    let f_cut = 0.5 * occ_bw_hz;
+    let df = fs_hz / (nfft as f64);
+    let mut err_inband = 0.0f64;
+    let mut ref_inband = 0.0f64;
+    for k in 0..nfft {
+        let f = if k <= nfft / 2 {
+            (k as f64) * df
+        } else {
+            ((k as f64) - (nfft as f64)) * df
+        };
+        if f.abs() <= f_cut {
+            err_inband += err_buf[k].norm_sqr();
+            ref_inband += ref_buf[k].norm_sqr();
+        }
+    }
+    if ref_inband <= 1e-18 {
+        return -99.0;
+    }
+    10.0 * (err_inband / ref_inband).max(1e-12).log10()
 }

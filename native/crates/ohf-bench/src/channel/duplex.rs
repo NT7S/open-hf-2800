@@ -18,7 +18,7 @@ use crate::channel::impairments::{
     add_cw_qrm, apply_if_passband_filter, apply_rf_impairments, if_filter_power_response,
     CwQrmConfig, IfFilterConfig, QsbProfile,
 };
-use crate::channel::pa::{apply_rapp_pa, PaPreset};
+use crate::channel::pa::{apply_rapp_pa, inband_pa_evm_db, PaPreset};
 use crate::channel::prng::Rng64;
 use crate::channel::qrn::{generate_noise, pep_noise_variance_per_sample, QrnConfig, QrnPreset};
 use crate::channel::watterson::{ChannelConfig, ChannelPreset, WattersonPath};
@@ -247,26 +247,19 @@ fn post_blanker_gain_db(rx_burst: &[Complex64], clean_sig: &[Complex64], raw_noi
     if rx_burst.len() != clean_sig.len() || rx_burst.len() < 64 || raw_noise_var <= 1e-18 {
         return 0.0;
     }
-    let mut mags: Vec<f64> = rx_burst.iter().map(|c| c.norm()).collect();
-    let mid = mags.len() / 2;
-    let (_, med_ref, _) = mags.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    let thresh_sq = (3.5 * (*med_ref).max(1e-9)).powi(2);
-    let mut err_sum = 0.0f64;
-    let mut n_blanked = 0usize;
-    for (&r, &s) in rx_burst.iter().zip(clean_sig.iter()) {
-        if r.norm_sqr() > thresh_sq {
-            n_blanked += 1;
-            err_sum += s.norm_sqr();
-        } else {
-            err_sum += (r - s).norm_sqr();
-        }
-    }
-    if n_blanked == 0 {
+    // Run the live Wave A InterpBlank QRN blanker directly so Genie-L2 sees the exact physical
+    // post-blanker noise variance rather than a stale 6 dB-capped zero-blanker proxy.
+    let cfg = ohf_phy::blanker::BlankerConfig::default();
+    let (cleaned, frac) = ohf_phy::blanker::apply_qrn_blanker(rx_burst, &cfg);
+    if frac <= 0.0 {
         return 0.0;
     }
+    let mut err_sum = 0.0f64;
+    for (&c, &s) in cleaned.iter().zip(clean_sig.iter()) {
+        err_sum += (c - s).norm_sqr();
+    }
     let err_var = (err_sum / (rx_burst.len() as f64)).max(1e-18);
-    // Cap at physical RRC-bandlimited impulsive blanker ceiling (~6 dB net SNR gain over total-power QRN)
-    (10.0 * (raw_noise_var / err_var).log10()).clamp(0.0, 6.0)
+    (10.0 * (raw_noise_var / err_var).log10()).clamp(0.0, 15.0)
 }
 
 struct DirectionalState {
@@ -519,6 +512,11 @@ impl DuplexHfLink {
         let shannon_pep_bps =
             shannon_fading_bps(occ_bw, pep_snr_true_db + bw_shift_db, &h_power_bins);
 
+        let inband_pa_evm = if pa_cfg.linear_bypass {
+            -99.0
+        } else {
+            inband_pa_evm_db(baseband_iq, &pa_out.y, fs_bb, occ_bw)
+        };
         let truth = BurstChannelTruth {
             burst_index: burst_idx,
             direction: dir,
@@ -528,7 +526,7 @@ impl DuplexHfLink {
             duration_sec: dur_sec,
             turnaround_sec: turnaround,
             pa_obo_db: pa_out.obo_db,
-            pa_evm_db: pa_out.pa_evm_db,
+            pa_evm_db: inband_pa_evm,
             pep_snr_true_db,
             rx_snr_true_db,
             post_blanker_snr_db,

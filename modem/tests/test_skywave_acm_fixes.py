@@ -96,10 +96,10 @@ def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
     hub = SimHFChannelHub()
     eng = OpenHFLinkEngine("K5PO", hub.register("K5PO"), ack_timeout_sec=6.0)
 
-    # 1. N1 bridge on narrow bursts in [6..10) dB and tau >= 2.25 ms
+    # 1. N1 bridge on narrow bursts in [5..7.8) dB and tau >= 3.25 ms
     assert eng._reply_and_rec_gear(_make_narrow_rx(4.5, 0.5), False, "G1") == ("G0", "G0")
     assert eng._reply_and_rec_gear(_make_narrow_rx(7.5, -3.5), False, "G1") == ("N1", "N1")
-    assert eng._reply_and_rec_gear(_make_narrow_rx(12.0, -9.0, 2.5), False, "G1") == ("N1", "N1")
+    assert eng._reply_and_rec_gear(_make_narrow_rx(12.0, -9.0, 3.5), False, "G1") == ("N1", "N1")
     _, rec_w = eng._reply_and_rec_gear(_make_narrow_rx(11.0, -7.0, 0.2), False, "G1")
     assert rec_w not in ("G0", "N1", "N2", "N3")
 
@@ -116,11 +116,11 @@ def test_asymmetric_sack_n1_reply_data_yield_and_retry_separation() -> None:
     assert item.gear_id == "G1", f"expected G1 asymmetric SACK, got {item.gear_id}"
     assert item.frame.meta["rec_gear"] == "G0"
 
-    # 2b. Severe multipath (delay_spread_ms >= 2.25 ms) must NOT upgrade narrow SACK to wide G1
-    longpath_rx = _make_narrow_rx(16.0, -9.0, 2.5)
+    # 2b. Severe multipath (delay_spread_ms >= 3.25 ms) must NOT upgrade narrow SACK to wide G1
+    longpath_rx = _make_narrow_rx(16.0, -9.0, 3.5)
     eng._send_sack(eng.peer_addr, 11, True, 0, longpath_rx, session_id=42, force_robust=False)
     lp_item = eng._pending_control_tx.pop()
-    assert lp_item.gear_id == "N1", f"expected N1 SACK on >=2.25ms multipath, got {lp_item.gear_id}"
+    assert lp_item.gear_id == "N1", f"expected N1 SACK on >=3.25ms multipath, got {lp_item.gear_id}"
 
     # 2a. A peer that did not advertise the N1 bridge gets rec_gear G0 instead of N1; one that did gets N1.
     for feat, want in ((False, "G0"), (True, "N1")):
@@ -290,11 +290,11 @@ def test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown() -> None:
     eng._outbound_report_mono = time.monotonic() + 1.0
     assert _pop_sack_gear(peer, 77, 19.0, -21.0, force_robust=False) == "N3"
 
-    # 3. Wide fallback keeps nimble G0=48x1 / N1=96x1 while narrow uses 96x1 / 128x3, and a late
+    # 3. Wide fallback uses G0=48x1 / N1=128x2 while narrow uses 96x1 / 128x3, and a late
     #    ok=True SACK for a just-rechunked sequence clears superseded bytes instead of livelocking.
     assert GEAR_LADDER[GEAR_INDEX["G0"]].max_chunk_bytes == 48
-    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_chunk_bytes == 96
-    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_subframes == 1
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_chunk_bytes == 128
+    assert GEAR_LADDER[GEAR_INDEX["N1"]].max_subframes == 2
     assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["G0"]].max_chunk_bytes == 96
     assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["N1"]].max_chunk_bytes == 128
     assert NARROW_GEAR_LADDER_LEGACY[NARROW_GEAR_INDEX_LEGACY["N1"]].max_subframes == 3

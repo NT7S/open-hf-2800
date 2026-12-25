@@ -114,6 +114,7 @@ jobs:
               "bench/tests/test_bench.py",
               "modem/tests/test_wave2_l2_reliability.py",
               "modem/tests/test_skywave_acm_fixes.py",
+              "modem/tests/test_v062_efficiency_parity.py",
               "bench/tests/test_wave3_l1_v2.py",
           ]
           def run_one(script):

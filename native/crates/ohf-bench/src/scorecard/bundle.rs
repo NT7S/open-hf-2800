@@ -1772,7 +1772,13 @@ pub(crate) fn grade_on_air_qso_with_options(
     let turnaround = meta.and_then(|m| m.ptt_turnaround_sec).unwrap_or(0.30);
     let mean_eval_snr = eval_rx.iter().map(|r| r.snr_db).sum::<f64>() / (eval_rx.len() as f64);
     let rev_ctrl = if narrow_only {
-        GearId::N1
+        // On-air narrow `rx` logs record `est_snr_db` directly on the 400 Hz scale (`snr_ref_bw_hz = 400.0`).
+        // Match `runner.rs` and live Short-SACK switching: use Robust BPSK (`G0`) below 6.5 dB, else Fast QPSK (`N1`).
+        if mean_eval_snr < 6.5 {
+            GearId::G0
+        } else {
+            GearId::N1
+        }
     } else if mean_eval_snr >= 8.0 {
         GearId::G2
     } else {
@@ -1802,6 +1808,9 @@ pub(crate) fn grade_on_air_qso_with_options(
             .collect();
         let bw_shift = 10.0 * (snr_ref_bw_hz / occ_bw_hz).log10();
         let ppv = ohf_ppv_ceiling_bps(narrow_only, r.snr_db + bw_shift, &h_lin);
+        // Note: `r.snr_db` for narrow-only on-air logs is already the receiver's 400-baud `est_snr_db`
+        // (`snr_ref_bw_hz = 400.0`), matching `evaluate_genie_ceilings(..., narrow_only=true)` directly
+        // without the `+7.8 dB` 2500->400 Hz conversion that `runner.rs` applies to `post_blanker_snr_db`.
         let ge = evaluate_genie_ceilings(
             r.snr_db,
             r.evm_db,

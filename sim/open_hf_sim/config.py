@@ -66,8 +66,8 @@ class BlankerConfig:
 
     enabled: bool = True
     stage: Literal["pre_filter", "post_filter", "none"] = "pre_filter"
-    threshold_sigma: float = 4.5
-    mode: Literal["soft_clip", "zero_blank"] = "soft_clip"
+    threshold_sigma: float = 3.0
+    mode: Literal["interp_blank", "soft_clip", "zero_blank"] = "interp_blank"
     llr_clip: float = 20.0
     adaptive_kurtosis: bool = True
     kurtosis_gate: float = 2.5  # Engage blanking only when complex excess kurtosis >= gate
@@ -94,7 +94,7 @@ class SimConfig:
     mask_bw_hz: float = 2800.0  # FCC 47 CFR § 97.307(f)(3)
     acpr_limit_dbc: float = -43.0  # FCC 47 CFR § 97.307(d)
     ldpc_block_bits: int = 576
-    ldpc_max_iter: int = 15
+    ldpc_max_iter: int = 40
     turbo_passes: int = 3  # Pass 0 (MMSE-FDE) + 2 Turbo-FDE soft-IC passes
     perfect_csi: bool = False
     seed: int = 2800

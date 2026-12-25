@@ -24,13 +24,16 @@ pub const FLAG_FIN: u8 = 0x04;
 pub const FLAG_ACK_REQ: u8 = 0x04;
 pub const FLAG_EOT_ID: u8 = 0x08;
 pub const FLAG_URGENT: u8 = 0x10;
+/// Bits 5..6 (`0x60`): HARQ RV is authoritative in the L1 `BurstHeader` (never L2 flags).
+/// On `DATA`/`DATA_BURST` when peer advertised `FLAG_FAST_TURN`, carries a 2-bit reverse-SACK
+/// gear hint (`0`=none, `1`=avoid `G2` SACK, `2`=wide `G1` preferred, `3`=wide `G2` SACK safe).
 pub const FLAG_RV_SHIFT: u8 = 5;
 pub const FLAG_RV_MASK: u8 = 0x03;
 /// Bit 5 (`0x20`): on `CONNECT`/`CONN_ACK`, advertises OHF500 Phase B (`narrow_v2`);
 /// on compact 8-byte `SACK` with `FLAG_NARROW`, selects Phase B `rec_gear` codes (`0=N0..4=N5`).
 pub const FLAG_NARROW_V2: u8 = 0x20;
-/// On `CONNECT`/`CONN_ACK`, advertises trimmed TX-tail / fast RX-to-TX turnaround + progressive
-/// long-burst SRO tracking (bit 6, unused RV bit 1 on handshake frames; zero extra wire bytes).
+/// Bit 6 (`0x40`): on `CONNECT`/`CONN_ACK`, advertises trimmed TX-tail / fast RX-to-TX
+/// turnaround, progressive long-burst SRO tracking, and `DATA`/`DATA_BURST` reverse-SACK hints.
 pub const FLAG_FAST_TURN: u8 = 0x40;
 pub const FLAG_NARROW: u8 = 0x80;
 pub const FLAG_TX_EPOCH: u8 = 0x80;

@@ -24,7 +24,7 @@ for _p in (_REPO_ROOT / "sim", _REPO_ROOT / "bench"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from open_hf_sim.blanker import apply_qrn_blanker  # noqa: E402
+from open_hf_sim.blanker import apply_pre_acq_qrn_blanker, apply_qrn_blanker  # noqa: E402
 from open_hf_sim.config import BlankerConfig, SimConfig  # noqa: E402
 from open_hf_sim.constellations import get_constellation, map_bits  # noqa: E402
 from open_hf_sim.fec import get_ldpc_code  # noqa: E402
@@ -470,22 +470,30 @@ class HARQPhyModem:
         sig = np.asarray(rx_bb, dtype=np.complex128)
         blk_cfg = blanker if blanker is not None else BlankerConfig(enabled=True, stage="pre_filter", adaptive_kurtosis=True)
 
-        # 1. Async m-sequence preamble acquisition (with 4-segment fading fallback in narrow mode)
-        if mode == "wide":
-            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
-        elif mode == "narrow":
-            sync = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
-        else:
-            sync_w = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
-            sync_n = acquire_preamble(sig, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+        # 1. Async m-sequence preamble acquisition (with local-block-kurtosis pre-blanking rescue ONLY
+        # when initial acquisition fails under severe impulsive QRN; matches Rust modem.rs).
+        def _run_acq(buf: np.ndarray) -> SyncAcquisition:
+            if mode == "wide":
+                return acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            if mode == "narrow":
+                return acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
+            sync_w = acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=False, max_cfo_hz=max_cfo_hz)
+            sync_n = acquire_preamble(buf, fs_hz=self.sim_cfg.fs_hz, narrow_mode=True, max_cfo_hz=max_cfo_hz)
             if sync_w.detected and sync_n.detected:
-                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
-            elif sync_w.detected:
-                sync = sync_w
-            elif sync_n.detected:
-                sync = sync_n
-            else:
-                sync = sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+                return sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+            if sync_w.detected:
+                return sync_w
+            if sync_n.detected:
+                return sync_n
+            return sync_w if sync_w.metric_z >= sync_n.metric_z else sync_n
+
+        sync = _run_acq(sig)
+        if not sync.detected and blk_cfg.enabled:
+            pre_clean, fired = apply_pre_acq_qrn_blanker(sig, blk_cfg)
+            if fired:
+                retry_sync = _run_acq(pre_clean)
+                if retry_sync.detected:
+                    sync = retry_sync
 
         if not sync.detected:
             return HARQRxResult(
@@ -790,6 +798,8 @@ class HARQPhyModem:
         existing = self._soft_buf.get(key)
 
         # Fast path: fresh self-decodable RV0 or RV3 without prior buffer tries full 3-pass Turbo TV-MMSE/FDE first!
+        # Preserve best 3-pass turbo raw_decoded_bytes on failure for partial DATA_BURST salvage (matches Rust).
+        best_turbo_fail_raw: tuple[float, bytes] | None = None
         if rv in (0, 3) and existing is None:
             for prep_idx, prep in enumerate(preps):
                 info_bits, eq_syms_fast, h_blocks_fast, _, est_snr_db, evm_db = self.bench._equalize_and_decode_blocks(
@@ -798,7 +808,8 @@ class HARQPhyModem:
                     turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip,
                 )
                 ch_prof_fast = getattr(self.bench, "_last_ls_h_profile_db", None) or summarize_h_profile_db(h_blocks_fast)
-                payload, pay_ok = unpack_payload_with_crc32(bits_to_bytes(info_bits), hdr.payload_len)
+                raw_bytes_fast = bits_to_bytes(info_bits)
+                payload, pay_ok = unpack_payload_with_crc32(raw_bytes_fast, hdr.payload_len)
                 eff_coh = max(trk_full.uw_coherence, prep["dop_coh"]) if (prep_idx == 0 and notch_omegas) else trk_full.uw_coherence
                 if not pay_ok or (evm_db + est_snr_db) > 2.0 or (eff_coh >= 0.985 and hdr.n_payload_blocks >= 8):
                     pre_syms = _get_pre_rx_syms(prep_idx, eff_coh)
@@ -812,12 +823,14 @@ class HARQPhyModem:
                                 gear.modulation, gear.code_rate, n_cw, rv_tag,
                                 turbo_passes=turbo_passes, llr_clip=blk_cfg.llr_clip, cir=cir_pre,
                             )
-                            alt_pay, alt_ok = unpack_payload_with_crc32(bits_to_bytes(alt_bits), hdr.payload_len)
+                            alt_raw_bytes = bits_to_bytes(alt_bits)
+                            alt_pay, alt_ok = unpack_payload_with_crc32(alt_raw_bytes, hdr.payload_len)
                             if (alt_ok and not pay_ok) or (
                                 alt_ok and pay_ok and eff_coh >= 0.985 and alt_evm < evm_db - 0.25
                             ):
                                 eq_syms_fast, h_blocks_fast, est_snr_db, evm_db = alt_eq, alt_hb, alt_snr, alt_evm
                                 ch_prof_fast = summarize_h_profile_db(alt_hb)
+                                raw_bytes_fast = alt_raw_bytes
                                 payload, pay_ok = alt_pay, True
                 if pay_ok:
                     mean_h_pwr = float(np.mean(np.abs(h_blocks_fast) ** 2)) if h_blocks_fast.size else 1.0
@@ -836,6 +849,9 @@ class HARQPhyModem:
                         carrier_hz=float(carrier_hz), sync=sync, tracking=trk_full,
                         eq_symbols=eq_syms_fast[:512] if eq_syms_fast is not None else None,
                     )
+                cand_raw = raw_bytes_fast[: hdr.payload_len]
+                if best_turbo_fail_raw is None or evm_db < best_turbo_fail_raw[0]:
+                    best_turbo_fail_raw = (evm_db, cand_raw)
 
         # Soft-buffer HARQ combining (RV0 fail, or RV1/RV2/RV3 repair!). Each candidate stream is
         # combined into a copy of the soft entry; the first that passes CRC wins, otherwise the
@@ -910,6 +926,12 @@ class HARQPhyModem:
             self._soft_buf[key] = entry
         eq_syms_soft = chosen["eq_syms"]
 
+        final_raw_dec_bytes = (
+            b""
+            if pay_ok
+            else (best_turbo_fail_raw[1] if (rv_count == 1 and best_turbo_fail_raw is not None) else chosen["raw_dec_bytes"])
+        )
+
         return HARQRxResult(
             detected=True,
             header_ok=True,
@@ -936,7 +958,7 @@ class HARQPhyModem:
             carrier_hz=float(carrier_hz),
             sync=sync,
             tracking=trk_full,
-            raw_decoded_bytes=b"" if pay_ok else chosen["raw_dec_bytes"],
+            raw_decoded_bytes=final_raw_dec_bytes,
             eq_symbols=eq_syms_soft[:512] if eq_syms_soft is not None else None,
         )
 

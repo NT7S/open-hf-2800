@@ -351,7 +351,7 @@ def acquire_preamble(
 
     # --- Stage 3: Full-rate (19.2 kHz) fractional sample timing & earliest multipath lock ---
     coarse_samp = best_idx_2x * decim
-    search_rad = max(24, 14 * sps)  # +-14 symbols covers > 5 ms multipath + edge margin
+    search_rad = max(24, 18 * sps)  # +-18 symbols covers > 6.5 ms multipath + edge margin
     win_lo = max(0, coarse_samp - search_rad)
     win_hi = min(n_in, coarse_samp + (n_pre + 16) * sps + search_rad)
     local_bb = sig[win_lo:win_hi]
@@ -386,7 +386,7 @@ def acquire_preamble(
         pk_max = int(np.argmax(mag2))
         val_max = float(mag2[pk_max])
 
-        earl_rad = (4 if narrow_mode else 12) * sps
+        earl_rad = (4 if narrow_mode else 16) * sps
         earl_lo = max(1, pk_max - earl_rad)
         chosen = pk_max
         for idx_c in range(earl_lo, pk_max + 1):
@@ -456,7 +456,7 @@ def refine_earliest_path_from_uws(
     if n_uws < 2:
         return payload_start_sample
     uw = zadoff_chu_sequence(n_uw, root=zc_root)
-    max_shift_sym = max(3, min(12, l_post))
+    max_shift_sym = max(16, l_post) if n_data > 48 else max(3, min(12, l_post))
     shifts = np.arange(-max_shift_sym, 3, dtype=np.int64)
     pdp = np.zeros(len(shifts), dtype=np.float64)
     offsets = np.arange(n_uw, dtype=np.int64) * sps
@@ -479,16 +479,24 @@ def refine_earliest_path_from_uws(
     floor_val = float(np.median(pdp))
     thresh = max(0.15 * pk_val, 6.0 * floor_val)
     chosen_sym = 0
+    chosen_idx: int | None = None
     for i_s, sh_sym in enumerate(shifts):
         if pdp[i_s] >= thresh:
             left_ok = (i_s == 0) or (pdp[i_s] >= pdp[i_s - 1])
             right_ok = (i_s == len(shifts) - 1) or (pdp[i_s] >= pdp[i_s + 1])
             if left_ok and right_ok:
                 chosen_sym = int(sh_sym)
+                chosen_idx = i_s
                 break
     if chosen_sym < -(l_pre - 1) or chosen_sym > 1:
         # Data next to the UWs can correlate like an early path, so only move if the UWs really fit better there.
         shifted = payload_start_sample + float(chosen_sym * sps)
+        # Long-path echo (> l_post symbols, e.g. 5 ms = 12 sym) where preamble locked onto Path 1:
+        # dense _uw_fit_residual(l_post=11) cannot hold both paths simultaneously, whereas shifting
+        # to Path 0 puts the echo at causal lag +12..+16 where sparse extended-lag CIR solves it.
+        if chosen_sym <= -l_post and chosen_idx is not None:
+            if pdp[chosen_idx] >= 0.25 * pk_val and pdp[chosen_idx] >= 8.0 * floor_val:
+                return shifted
         geom = (n_blocks, n_data, n_uw, sps, l_pre, l_post, zc_root)
         if _uw_fit_residual(mf_bb, shifted, *geom) < _uw_fit_residual(mf_bb, payload_start_sample, *geom):
             return shifted
@@ -554,11 +562,17 @@ def track_fine_cfo_and_sro_from_uws(
         if k == 0:
             track_peak_ref = max(best_m2, 1e-12)
             track_offset_samp = max(-float(sps), min(float(sps), peak_off))
-        elif best_m2 >= 0.15 * track_peak_ref:
-            track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2
-            delta = max(-0.35 * float(sps), min(0.35 * float(sps), peak_off - track_offset_samp))
-            env_lim = (1.0 + 250e-6 * float(k * n_block)) * float(sps)
-            track_offset_samp = max(-env_lim, min(env_lim, track_offset_samp + 0.35 * delta))
+        else:
+            jump = peak_off - track_offset_samp
+            # Reject sudden multipath path-swap jumps (> 0.65 sym) during Path-0 Rayleigh nulls
+            # and cap per-block slew to 0.05 sym (~390 ppm wide / 780+ ppm narrow) so the tracker
+            # easily follows genuine +/-250 ppm crystal SRO without ever slewing onto Path 1.
+            if best_m2 >= 0.20 * track_peak_ref and abs(jump) <= 0.65 * float(sps):
+                track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2
+                max_slew = 0.05 * float(sps)
+                delta = max(-max_slew, min(max_slew, 0.35 * jump))
+                env_lim = (1.0 + 250e-6 * float(k * n_block)) * float(sps)
+                track_offset_samp = max(-env_lim, min(env_lim, track_offset_samp + delta))
 
     # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block)).
     # Pre-CFO-removal tracker coherence MUST use complex magnitude |mean_adj| rather than Re():
@@ -572,19 +586,71 @@ def track_fine_cfo_and_sro_from_uws(
     dt_block = float(n_block) / baud
     fine_cfo = math.atan2(mean_adj.imag, mean_adj.real) / (2.0 * math.pi * dt_block)
 
-    # SRO from weighted linear regression of fractional peak drift across UWs
+    # SRO from 3-pass Huber/Cauchy IRLS regression + linearity/t-stat gate (matches Rust sync.rs)
     if n_uws >= 3:
         k_arr = np.arange(n_uws, dtype=np.float64)
-        w = uw_weights / max(float(np.sum(uw_weights)), 1e-18)
-        k_bar = float(np.sum(w * k_arr))
-        y_bar = float(np.sum(w * uw_peaks_samp))
-        dk = k_arr - k_bar
-        denom = float(np.sum(w * dk * dk))
-        slope_samp_per_blk = float(np.sum(w * dk * (uw_peaks_samp - y_bar))) / max(denom, 1e-12)
-        # Positive slope means UW arrives later and later => RX clock is running FAST by +sro_ppm
-        sro_ppm = (slope_samp_per_blk / float(n_block * sps)) * 1e6
-        # Guard against noise-induced wild SRO estimates at very low SNR
-        sro_ppm = float(np.clip(sro_ppm, -250.0, 250.0))
+        w0 = uw_weights / max(float(np.sum(uw_weights)), 1e-18)
+        w = w0.copy()
+        sps_f = float(sps)
+        slope = 0.0
+        k_bar = 0.0
+        y_bar = 0.0
+        for pass_idx in range(3):
+            ws = max(float(np.sum(w)), 1e-18)
+            wn = w / ws
+            k_bar = float(np.sum(wn * k_arr))
+            y_bar = float(np.sum(wn * uw_peaks_samp))
+            dk = k_arr - k_bar
+            denom = float(np.sum(wn * dk * dk))
+            slope = float(np.sum(wn * dk * (uw_peaks_samp - y_bar))) / max(denom, 1e-12)
+            if pass_idx < 2:
+                delta_sym = 0.20
+                pred = y_bar + slope * dk
+                r_sym = np.abs(uw_peaks_samp - pred) / sps_f
+                if pass_idx == 0:
+                    rob = np.where(r_sym <= delta_sym, 1.0, delta_sym / np.maximum(r_sym, 1e-12))
+                else:
+                    u = r_sym / delta_sym
+                    rob = 1.0 / ((1.0 + u * u) ** 2)
+                w = w0 * rob
+
+        pred = y_bar + slope * (k_arr - k_bar)
+        err_sym = (uw_peaks_samp - pred) / sps_f
+        e2 = err_sym * err_sym
+        total_res2 = float(np.sum(w0 * e2))
+        y0_mean = float(np.sum(w0 * uw_peaks_samp))
+        dy = (uw_peaks_samp - y0_mean) / sps_f
+        ss_tot = float(np.sum(w0 * dy * dy))
+
+        inlier_mask = np.abs(err_sym) <= 0.25
+        inlier_w = float(np.sum(w0[inlier_mask]))
+        inlier_res2 = float(np.sum(w0[inlier_mask] * e2[inlier_mask]))
+        dk_all = k_arr - k_bar
+        den_inlier = float(np.sum(w0[inlier_mask] * dk_all[inlier_mask] * dk_all[inlier_mask]))
+        w_inlier_sq = float(np.sum(w0[inlier_mask] * w0[inlier_mask]))
+
+        total_rmse_sym = math.sqrt(max(total_res2, 0.0))
+        inlier_rmse_sym = math.sqrt(max(inlier_res2 / max(inlier_w, 1e-12), 0.0))
+        r2 = float(np.clip(1.0 - total_res2 / ss_tot, 0.0, 1.0)) if ss_tot > 1e-12 else 0.0
+        n_eff = max((inlier_w * inlier_w) / max(w_inlier_sq, 1e-18), 1.0)
+        den_norm = max(den_inlier / max(inlier_w, 1e-12), 1e-12)
+        slope_sym = slope / sps_f
+        se_slope_sym = inlier_rmse_sym / max(math.sqrt(n_eff * den_norm), 1e-12)
+        if se_slope_sym > 1e-9:
+            t_stat = abs(slope_sym) / se_slope_sym
+        elif abs(slope_sym) > 1e-6:
+            t_stat = 100.0
+        else:
+            t_stat = 0.0
+        cand_ppm = float(np.clip((slope / float(n_block * sps)) * 1e6, -250.0, 250.0))
+        est_drift_syms = abs(cand_ppm) * 1e-6 * float(n_total_blocks * n_block)
+        linear_ok = (
+            inlier_w >= 0.75
+            and inlier_rmse_sym <= 0.16
+            and total_rmse_sym <= 0.24
+            and (est_drift_syms <= 0.04 or (t_stat >= 3.5 and (est_drift_syms <= 0.12 or r2 >= 0.65)))
+        )
+        sro_ppm = cand_ppm if linear_ok else 0.0
     else:
         sro_ppm = 0.0
 

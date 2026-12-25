@@ -221,6 +221,23 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
         "overdriven PA should not climb to G7: {:?}",
         r_ov.scorecard.gear_hist
     );
+    assert!(
+        r_ov.scorecard.eta_genie_l2 <= 1.02,
+        "Genie-L2 bound exceeded on overdriven_alc_pa_28db: {:.1}%",
+        r_ov.scorecard.eta_genie_l2 * 100.0
+    );
+
+    let r_qrn = run_qso_scenario(&scenario_by_name("severe_storm_80m_qrn").unwrap());
+    assert!(
+        r_qrn.scorecard.completed && r_qrn.scorecard.sha256_ok,
+        "severe_storm_80m_qrn failed: {:?}",
+        r_qrn.scorecard
+    );
+    assert!(
+        r_qrn.scorecard.eta_genie_l2 <= 1.02,
+        "Genie-L2 bound exceeded on severe_storm_80m_qrn: {:.1}%",
+        r_qrn.scorecard.eta_genie_l2 * 100.0
+    );
 
     // 4. QSB deep-fade survival, asymmetric ERP, and 3 Hz NVIS tightening regressions
     let r_qsb = run_qso_scenario(&scenario_by_name("qsb_deep_fade_survival").unwrap());
@@ -911,4 +928,46 @@ fn paired_multi_qso_logs_split_and_no_split_bidirectional_grades_both_legs() {
     assert_eq!(no_split_reps.len(), 2, "--no-split bidirectional QSO must emit both _tx and _rx");
     assert!(no_split_reps.iter().any(|r| r.scorecard.scenario_name == "nosplit_bidir_tx"));
     assert!(no_split_reps.iter().any(|r| r.scorecard.scenario_name == "nosplit_bidir_rx"));
+}
+
+#[test]
+fn on_air_weak_narrow_uses_robust_bpsk_short_sack_without_double_bw_shift() {
+    // On-air narrow `rx` logs already carry 400-baud `est_snr_db` (`snr_ref_bw_hz = 400.0`).
+    // At 3.0 dB (< 6.5 dB), `bundle.rs` must pick `GearId::G0` (1.94 s Robust BPSK Short-SACK),
+    // matching `runner.rs`, and must NOT add a spurious `+7.8 dB` shift.
+    let weak_narrow = r#"
+{"ts_utc":"2026-12-25T20:00:00.000Z","kind":"startup","callsign":"NT7S","narrow_only":true}
+{"ts_utc":"2026-12-25T20:00:05.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"W7AW","dst":"NT7S","gear":"N1","seq":1,"rv":0,"payload_bytes":240,"snr_db":3.0,"evm_db":-8.0}
+{"ts_utc":"2026-12-25T20:00:18.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"W7AW","dst":"NT7S","gear":"N1","seq":2,"rv":0,"payload_bytes":240,"snr_db":3.0,"evm_db":-8.0}
+"#;
+    let parsed = parse_session_jsonl_str(weak_narrow).unwrap();
+    let reps = grade_on_air_sessions("weak_narrow", &parsed, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 1);
+    let expected = ohf_bench::capacity::evaluate_genie_ceilings(
+        3.0,
+        Some(-8.0),
+        0.0,
+        0.0,
+        true,
+        0.30,
+        0.015,
+        ohf_proto::GearId::G0,
+    );
+    let wrong_n1 = ohf_bench::capacity::evaluate_genie_ceilings(
+        3.0,
+        Some(-8.0),
+        0.0,
+        0.0,
+        true,
+        0.30,
+        0.015,
+        ohf_proto::GearId::N1,
+    );
+    assert!(
+        (reps[0].scorecard.genie_l2_bps - expected.genie_l2_bps).abs() < 1.0,
+        "weak narrow on-air genie_l2 ({:.2}) must match G0 robust Short-SACK ({:.2}), not N1 ({:.2})",
+        reps[0].scorecard.genie_l2_bps,
+        expected.genie_l2_bps,
+        wrong_n1.genie_l2_bps
+    );
 }
