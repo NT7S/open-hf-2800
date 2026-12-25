@@ -1773,7 +1773,7 @@ pub(crate) fn grade_on_air_qso_with_options(
     let mean_eval_snr = eval_rx.iter().map(|r| r.snr_db).sum::<f64>() / (eval_rx.len() as f64);
     let rev_ctrl = if narrow_only {
         GearId::N1
-    } else if mean_eval_snr >= 7.0 {
+    } else if mean_eval_snr >= 8.0 {
         GearId::G2
     } else {
         GearId::G1

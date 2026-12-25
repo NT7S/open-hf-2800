@@ -736,9 +736,11 @@ class WinlinkTncShim:
                     break
                 buf = bytearray(data)
                 # Briefly coalesce back-to-back TCP writes on an idle TX stream (up to 35 ms or 12 KiB)
-                # so small B2F STX chunks do not trigger an underfilled first RF burst (matches Rust).
+                # for bulk B2F uploads (>= 64 B or B2F STX 0x02); short ASCII commands (FS Y, FF, FQ)
+                # flush immediately with 0 ms extra latency (matches Rust).
                 eof = False
-                if self.engine.stream_tx_unacked_bytes(self.STREAM_ID) == 0 and len(buf) < 12288:
+                looks_like_bulk = len(buf) >= 64 or (len(buf) > 0 and buf[0] == 0x02)
+                if looks_like_bulk and self.engine.stream_tx_unacked_bytes(self.STREAM_ID) == 0 and len(buf) < 12288:
                     deadline = time.monotonic() + 0.035
                     conn.settimeout(0.015)
                     try:

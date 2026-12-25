@@ -1089,10 +1089,15 @@ impl WinlinkTncShim {
                 Ok(n) => {
                     coalesced.clear();
                     coalesced.extend_from_slice(&buf[..n]);
-                    // When starting a fresh Winlink B2F turn on an idle TX stream, briefly
-                    // coalesce back-to-back TCP writes (up to 35 ms or 12 KiB) so small B2F
-                    // STX chunks do not trigger an underfilled first RF burst.
-                    if engine.stream_tx_unacked_bytes(Self::STREAM_ID) == 0
+                    // When starting a fresh Winlink B2F bulk upload on an idle TX stream, briefly
+                    // coalesce back-to-back TCP writes (up to 35 ms or 12 KiB) so small B2F STX
+                    // chunks do not trigger an underfilled first RF burst. Short ASCII B2F control
+                    // commands (`FS Y\r`, `FF\r`, `FQ\r`, < 64 B and not starting with STX 0x02)
+                    // flush immediately with 0 ms extra latency.
+                    let looks_like_bulk =
+                        coalesced.len() >= 64 || coalesced.first() == Some(&0x02);
+                    if looks_like_bulk
+                        && engine.stream_tx_unacked_bytes(Self::STREAM_ID) == 0
                         && coalesced.len() < 12288
                     {
                         let deadline = Instant::now() + Duration::from_millis(35);

@@ -4425,11 +4425,10 @@ class OpenHFLinkEngine:
         if not math.isfinite(snr) or not math.isfinite(evm) or evm >= -1.0 or (snr + evm) > 2.2:
             return False
         prof = getattr(rx_res, "ch_h_profile_db", None)
-        if prof is not None and len(prof) >= 12:
-            mid = prof[4:12]
-            center_span_db = float(max(mid) - min(mid))
-        else:
-            center_span_db = 0.0
+        if prof is None or len(prof) < 12:
+            return False
+        mid = prof[4:12]
+        center_span_db = float(max(mid) - min(mid))
         if center_span_db > 3.5 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.55:
             return False
         if float(getattr(rx_res, "blanked_fraction", 0.0)) >= 0.005 or int(getattr(rx_res, "cw_notched_bins", 0)) > 0:

@@ -958,15 +958,19 @@ class BenchModem:
             for k in range(n_blocks + 1):
                 off = k * n_block
                 sum_y += pay_rx_syms[off + r0 : off + r1] * np.conj(g_k[k])
-            gram_j = gram0 + (w_uw * sum_g2) * (ur_h @ ur_mat)
+            ur_gram = ur_h @ ur_mat
+            gram_j = gram0 + (w_uw * sum_g2) * ur_gram
             ahy_j = ahy + w_uw * (ur_h @ sum_y)
             gram_j_ls = gram_j + 1e-4 * np.eye(n_taps, dtype=np.complex128)
             hp_j_ls = np.linalg.solve(gram_j_ls, ahy_j)
             sig_j = float(np.sum(np.abs(hp_j_ls) ** 2))
             if math.isfinite(sig_j) and sig_j > 1e-18:
-                gj_inv = np.maximum(np.real(np.diag(np.linalg.inv(gram_j_ls))), 0.0)
+                # Exact weighted-LS sandwich covariance (matches Rust `estimate_preamble_wide_cir`)
+                gj_inv_mat = np.linalg.inv(gram_j_ls)
+                noise_mid = nv_pre * gram0 + (w_uw * w_uw * nv_uw_init * sum_g2) * ur_gram
+                tap_nv = np.maximum(np.real(np.sum((gj_inv_mat @ noise_mid) * gj_inv_mat.T, axis=1)), 0.0)
                 tf_j = max(sig_j * 1e-5, 1e-18)
-                pr_j = np.maximum(np.abs(hp_j_ls) ** 2 - nv_pre * gj_inv, tf_j)
+                pr_j = np.maximum(np.abs(hp_j_ls) ** 2 - tap_nv, tf_j)
                 reg_j = np.clip(nv_pre / pr_j, 1e-4, 1e4)
                 hp_j = np.linalg.solve(gram_j + np.diag(reg_j.astype(np.complex128)), ahy_j)
                 fit_j = _fit_uw(hp_j)

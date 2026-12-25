@@ -2895,8 +2895,9 @@ def _set_tcp_nodelay(sock: socket.socket) -> None:
 class RigctldPtt(BasePttDriver):
     """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS).
 
-    PTT uses a fresh short-lived connection per command, so keying never waits on a
-    dial poll. Dial reads use one persistent connection in rigctld's extended
+    PTT uses a dedicated persistent TCP connection (`T 1` / `T 0` with newline-framed
+    `RPRT <code>` replies and transparent reconnect on EOF/error), so keying never waits
+    on a dial poll. Dial reads use a separate persistent connection in rigctld's extended
     response mode (`+f`), and on each (re)connect the driver asks rigctld which
     Hamlib model it is driving (`+\\dump_caps`) so the UI can flag the Dummy rig.
     """
@@ -4132,7 +4133,7 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         return 0.68
 
     def rx_turnaround_guard_fast_sec(self) -> float:
-        return 0.26
+        return 0.38
 
     def supports_fast_turn(self) -> bool:
         return self.ptt_tail_ms <= 60.0
@@ -5009,7 +5010,7 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         return 0.68
 
     def rx_turnaround_guard_fast_sec(self) -> float:
-        return 0.26
+        return 0.38
 
     def supports_fast_turn(self) -> bool:
         # Subprocess `paplay` teardown has higher latency jitter than persistent audio streams.

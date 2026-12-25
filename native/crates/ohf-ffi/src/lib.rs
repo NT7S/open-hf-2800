@@ -1451,6 +1451,11 @@ impl L2RigBackend for FfiRigBackend {
         self.timing.rx_turnaround
     }
 
+    fn supports_fast_turn(&self) -> bool {
+        // FFI hosts keep legacy 680 ms turnaround / 120 ms lead defaults unless updated.
+        false
+    }
+
     fn post_sack_yield(&self) -> Duration {
         self.timing.post_sack_yield
     }

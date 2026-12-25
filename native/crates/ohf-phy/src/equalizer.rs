@@ -1177,7 +1177,7 @@ pub fn estimate_preamble_wide_cir(
         }
         let ur_hy = matvec(&ur_h, &sum_y, n_taps, n_r);
         let scale_g = w_uw * sum_g2;
-        let mut gram_j = gram0;
+        let mut gram_j = gram0.clone();
         let mut ahy_j = ahy;
         for i in 0..(n_taps * n_taps) {
             gram_j[i] += ur_gram[i] * scale_g;
@@ -1193,11 +1193,23 @@ pub fn estimate_preamble_wide_cir(
         let gram_j_inv = invert_hpd(&gram_j_ls, n_taps);
         let sig_j: f64 = hp_j_ls.iter().map(|v| v.norm_sqr()).sum();
         if sig_j.is_finite() && sig_j > 1e-18 {
+            // Exact weighted-LS sandwich covariance:
+            //   Cov(hp_j_ls) = G_j^{-1} (nv_pre * G_pre + w_uw^2 * nv_uw_init * sum_g2 * G_uw) G_j^{-1}
+            // Reduces to nv_pre * G_j^{-1} when w_uw is unclamped and stays exact on clamp edges.
+            let cov_uw_scale = w_uw * w_uw * nv_uw_init * sum_g2;
+            let mut noise_mid = vec![Complex64::new(0.0, 0.0); n_taps * n_taps];
+            for i in 0..(n_taps * n_taps) {
+                noise_mid[i] = gram0[i] * nv_pre + ur_gram[i] * cov_uw_scale;
+            }
+            let tmp_cov = matmul(&gram_j_inv, &noise_mid, n_taps, n_taps, n_taps);
             let mut gram_j_eb = gram_j;
             let tf_j = (sig_j * 1e-5).max(1e-18);
             for t in 0..n_taps {
-                let ng = gram_j_inv[t * n_taps + t].re.max(0.0);
-                let prior = (hp_j_ls[t].norm_sqr() - nv_pre * ng).max(tf_j);
+                let mut tap_nv = 0.0f64;
+                for j in 0..n_taps {
+                    tap_nv += (tmp_cov[t * n_taps + j] * gram_j_inv[j * n_taps + t]).re;
+                }
+                let prior = (hp_j_ls[t].norm_sqr() - tap_nv.max(0.0)).max(tf_j);
                 let reg = (nv_pre / prior).clamp(1e-4, 1e4);
                 gram_j_eb[t * n_taps + t].re += reg;
             }

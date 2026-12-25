@@ -2761,15 +2761,15 @@ impl EngineState {
         {
             return false;
         }
-        // Gate 3: Flat center passband (ignores SSB band-edge roll-off) & bounded delay spread
-        let center_span_db = if rx.ch_h_profile_db.len() >= 12 {
-            let mid = &rx.ch_h_profile_db[4..12];
-            let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
-            let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            (hi - lo) as f64
-        } else {
-            0.0
-        };
+        // Gate 3: Flat center passband (ignores SSB band-edge roll-off) & bounded delay spread.
+        // Fail closed if the 16-bin passband profile is missing so narrow IF filters cannot slip through.
+        if rx.ch_h_profile_db.len() < 12 {
+            return false;
+        }
+        let mid = &rx.ch_h_profile_db[4..12];
+        let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let center_span_db = (hi - lo) as f64;
         if center_span_db > 3.5 || rx.delay_spread_ms >= 0.55 {
             return false;
         }
@@ -19806,7 +19806,10 @@ mod tests {
         let mut r_clip = rx.clone();
         r_clip.evm_db = -14.0;
         assert!(!EngineState::is_wide_channel_steady(&r_clip, &clean_hist, 3));
-        // Gate 3: Center passband notch (> 3.5 dB) or delay spread >= 0.55 ms
+        // Gate 3: Center passband notch (> 3.5 dB), missing h_profile (fail closed), or delay spread >= 0.55 ms
+        let mut r_empty_prof = rx.clone();
+        r_empty_prof.ch_h_profile_db.clear();
+        assert!(!EngineState::is_wide_channel_steady(&r_empty_prof, &clean_hist, 3));
         let mut r_notch = rx.clone();
         r_notch.ch_h_profile_db[7] = -4.5;
         assert!(!EngineState::is_wide_channel_steady(&r_notch, &clean_hist, 3));

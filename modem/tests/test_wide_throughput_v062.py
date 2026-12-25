@@ -86,6 +86,13 @@ def test_python_steady_classifier_and_fast_turn_flag() -> None:
     )
     assert not OpenHFLinkEngine._is_wide_channel_steady(rx, 1, 0.4, 0.0)
     assert OpenHFLinkEngine._is_wide_channel_steady(rx, 2, 0.4, 0.0)
+    # Missing/short passband profile must fail closed (Grok M3)
+    saved_prof = rx.ch_h_profile_db
+    rx.ch_h_profile_db = None
+    assert not OpenHFLinkEngine._is_wide_channel_steady(rx, 3, 0.4, 0.0)
+    rx.ch_h_profile_db = []
+    assert not OpenHFLinkEngine._is_wide_channel_steady(rx, 3, 0.4, 0.0)
+    rx.ch_h_profile_db = saved_prof
     rx.cw_notched_bins = 1
     assert not OpenHFLinkEngine._is_wide_channel_steady(rx, 2, 0.4, 0.0)
     rx.cw_notched_bins = 0

@@ -3020,10 +3020,11 @@ impl L2RigBackend for SoundcardRigBackend {
 
     fn rx_turnaround_guard_fast(&self) -> Duration {
         // Both peers advertised FLAG_FAST_TURN (trimmed TX tail <= 60 ms: ~190 ms VOX / ~240 ms CAT
-        // + persistent rigctld socket). Combined with ~85 ms RX+detector latency and 60 ms TX lead,
-        // 260 ms leaves >160 ms margin past the peer's unkey (including Windows WASAPI + slow CAT)
-        // while saving ~840 ms/RTT vs the 680 ms legacy guard.
-        Duration::from_millis(260)
+        // + persistent rigctld socket). Combined with 30 ms wide detector trail + 60 ms TX lead +
+        // 20 ms lead_n (490 ms from peer's last payload symbol), 380 ms maintains positive margin
+        // even against worst-case 4800-baud CAT T 0 (~150 ms) + 80 ms WASAPI/CoreAudio drain
+        // (~470 ms unkey), while still saving 600 ms/RTT vs the 680 ms legacy guard.
+        Duration::from_millis(380)
     }
 
     fn supports_fast_turn(&self) -> bool {
