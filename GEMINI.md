@@ -1075,6 +1075,141 @@ addressed on `feat/v0.6.1-ml-telemetry` with regression tests:
 daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm-mode`, and
 `--busy-ml-mode` flags so GUI/TUI fallback starts cleanly, and still emits spots only via `on_spot_rx`.
 
+## PR #141 (`fix/connected-lbt-and-busy-squelch-guard`): review notes (2026-12-25)
+
+Reviewed `fix/connected-lbt-and-busy-squelch-guard` at `bd676cb059a8af19d1bbbf372c13b6d796c99a41`
+against `main` (`897d39f3fc67c216a83e406fd80b8a79d23aa4cf`). Two commits: `fedabb5` and follow-up
+`bd676cb` (squelch-mute hardening). Review only: the feature branch was not edited. Live L2 is
+Python `modem/open_hf_l2` and Rust `ohf-l2` / `ohf-rig`. Checks below ran on this review host.
+
+PR title: `fix(l2,busy): Wide CONNECTED LBT parity and squelched-RX BUSY mute guard (#140)`.
+The PR makes two changes: Wide `CONNECTED` DATA now holds only for an overlapping Open-HF burst,
+and `ChannelBusyDetector` treats audio that is `< -58 dBFS` and `>= 24 dB` below the learned
+in-band floor as muted.
+
+**High:**
+
+1. **Wide `CONNECTED` DATA now keys over passive passband occupancy.**
+   `_connected_data_held()` / `connected_data_held()` return only `session_burst_active()`
+   (`modem/open_hf_l2/link_engine.py` lines 2559–2563; `native/crates/ohf-l2/src/engine.rs`
+   lines 6010–6017). Section 5 then transmits whenever that hold is false
+   (`link_engine.py` lines 4103–4110; `engine.rs` lines 8682–8695). Passive BUSY from SSB, CW,
+   FT8, or other non-Open-HF energy no longer holds Wide in-session DATA. `#62` kept Wide LBT
+   because a Wide session fills the 2.8 kHz passband, so that BUSY is in-band
+   (`GEMINI.md` lines 598–601 on `main`). `CONNECT` still uses full `is_tx_held()`.
+   Bench B5 `lbt_qrm_busy_hold` drives `is_channel_busy` from `external_busy_windows` and leaves
+   the default `is_burst_active()` false (`native/crates/ohf-bench/src/harness/scenarios.rs`
+   lines 499–513; `native/crates/ohf-l2/src/backend.rs` lines 191–192;
+   `native/crates/ohf-bench/src/channel/duplex.rs` lines 643–645), so a connected Wide B5 run
+   would no longer hold through the 15 s QRM window.
+   Failure case: a Wide Winlink session is `CONNECTED` while an 80 m SSB QSO or FT8 cycle occupies
+   the same passband. The peer has not started an Open-HF burst. This head transmits `FQ` / DATA
+   anyway. Confirmed on Python: Wide `CONNECTED`, `forced_rx_active=True`,
+   `forced_burst_active=False` → `frames_tx=1`. The updated tests now require that transmit
+   (`modem/tests/test_issue62_shared_radio.py` lines 684–693;
+   `modem/tests/test_m2_review_hardening.py` lines 1552–1576;
+   `engine.rs` `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`).
+
+2. **The mute guard hides real tonal occupancy after a stale loud floor, and that occupancy
+   blocks the 4 s recovery.** A hop is muted when `raw_total_db < -58`, `hist_len >= 96`, a floor
+   exists, and `raw_total_db < floor - 24` (`modem/open_hf_l2/rig_io.py` lines 1434–1439;
+   `native/crates/ohf-rig/src/busy.rs` lines 1684–1688). Muted hops skip detection, leave the
+   floor unchanged, and recover only when the sub-band span stays below `tonal_base_db` for 4 s
+   (`rig_io.py` lines 1440–1454; `busy.rs` lines 1689–1710). A carrier makes the spectrum tonal,
+   so `_muted_flat_hops` / `muted_flat_hops` resets to 0 and the loud floor never restarts.
+   `CONNECT`, beacons, datagrams, and idle ID still use this detector through `is_tx_held()`.
+   Failure case: learn 4 s of `-28 dBFS` noise (in-band floor about `-41.4 dBFS`), then feed 6 s
+   of weak 1200 Hz occupancy at about `-67.7 dBFS` total. PR head: `busy=False`, `0/141` hops,
+   floor stays `-41.4`, `muted_flat=0`. `main` on the same samples: `busy=True`, `139/141` hops,
+   branch `tonal+peak`, floor adapts to `-67.8`. The same lockout held for weaker tonal audio at
+   about `-73.8 dBFS` (`0/141` vs `main` `138/141`) and for an immediate 2 s weak carrier
+   (`busy=False`, `0/47`). Flat `-70 dBFS` noise does recover on this head. The new squelch tests
+   cover codec hum near `-75 dBFS` and a later flat gain drop; they do not cover a real carrier
+   that remains inside the mute window (`modem/tests/test_m3_review_hardening.py` lines 1150–1211;
+   `native/crates/ohf-rig/tests/rig_and_busy_tests.rs` lines 391–452).
+
+**Medium:**
+
+3. **Burst-held Wide `CONNECTED` DATA is invisible in the waiting-on-BUSY status.**
+   `_queued_tx_items()` / `queued_tx_items_locked()` now list in-session DATA only while
+   `CONNECTING` (`link_engine.py` lines 1833–1839; `engine.rs` lines 2794–2801). The new tests
+   assert an empty queue under passive BUSY. The same empty list is used when a real overlapping
+   burst is holding DATA. Failure case: Wide `CONNECTED`, queued `FQ`, narrow burst on 600 Hz.
+   Probe: `_connected_data_held()=True`, `frames_tx` stays 1 after the extra send,
+   `_queued_tx_items()=[]`, `tx_waiting_busy=False`. `CONNECT` held by passive BUSY still lists
+   `CONNECT (link with HB9AK)` and sets `tx_waiting_busy=True`. Operators and logs cannot see
+   that connected DATA is waiting on a burst.
+
+4. **Docs and the `#62` contract still describe Wide passband LBT.**
+   `docs/benchmark-scenarios.md` line 92 still says Wide sessions keep passband LBT while
+   Connected. `GEMINI.md` lines 598–601 on `main` still record that Wide `connected_data_held()`
+   uses `is_tx_held()`, and that B5 measures a real Wide hold because of that rule. This PR
+   changes the code and the `#62` tests and leaves those two texts unchanged. Failure case: a
+   B5 scorecard or operator reading the scenario table expects a 15 s Wide hold during the QRM
+   window; the engine now transmits through that window unless an Open-HF burst is present.
+
+5. **Issue `#140` false BUSY still blocks `CONNECT` and other initiating TX.**
+   The PR body attributes the HB9AK hang to passive `slow`/`peak` BUSY. This head unsticks
+   already-`CONNECTED` DATA by skipping that BUSY. Outbound `CONNECT` still requires a clear
+   detector (`test_m2_review_hardening.py` lines 1578–1585; Rust `#62` test CONNECT case).
+   Failure case: HB9AK is scanning with no CAT, the detector asserts false slow BUSY, and the
+   gateway tries to start a new Winlink session. `CONNECT` stays held. The mute guard helps only
+   when the false trip is squelched audio inside the new gate; a scanning false trip on live
+   audio is unchanged.
+
+6. **The PR body says connected DATA also defers to `has_pending_rx()`.**
+   `_connected_data_held()` / `connected_data_held()` check only the session burst. The
+   `has_pending_rx()` check is the existing in-flight pre-TX gate
+   (`link_engine.py` lines 4274–4284; `engine.rs` lines 8967–8981), which runs after a frame is
+   already selected. Failure case: a reader of the PR body expects the connected hold itself to
+   wait for queued unread RX. The hold returns false while `has_pending_rx()` is true and no
+   burst is active; only the later pre-TX gate can still defer that one keyed frame.
+
+**Low:**
+
+7. **`last_crest_db` is left stale across a mute.** The mute path returns before the crest
+   update (`rig_io.py` lines 1454–1477 and 1479–1482; `busy.rs` lines 1710–1745). Probe after
+   squelch: `last_crest_db` stayed `1.1` through mute and 50 ms of reopen. The new tests check
+   that reopen does not spike crest above 20 dB; they do not require the mute path to clear
+   crest.
+
+**Verified correct:**
+
+- Squelched codec-hum audio far below a learned floor no longer trips BUSY, and the floor is
+  not dragged down. Confirmed by the new Python and Rust `#140` tests and by a probe of the
+  same squelch-hum fixture: PR `busy=False`; `main` `busy=True` on `91/94` hops, branch
+  `tonal+peak`.
+- A sustained flat gain drop to quiet noise recovers after 4 s, and a later carrier can trip
+  BUSY. The new tests cover that path.
+- Narrow `CONNECTED` DATA still defers to a burst on its own slot. A narrow burst inside a Wide
+  session still holds Wide DATA. Outbound Wide `CONNECT` still obeys passive BUSY.
+- Python and Rust mute-gate constants and recovery logic match. `busy_replay_matches_python_golden`
+  passed on this head.
+
+**Verified by running:**
+
+- Python on `bd676cb`: `test_m2_review_hardening.py` (including the new `#140` test),
+  `test_m3_review_hardening.py` (including the new squelch test), `test_issue62_shared_radio.py`,
+  `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`,
+  `test_header_consistency.py`, `test_phase3.py`, `test_busy_fix10.py`,
+  `pytest modem/tests/test_busy_occupied_channel.py modem/tests/test_busy_adaptive.py` (23 passed),
+  `pytest modem/tests/test_tx_queue_safety.py modem/tests/test_gui_telemetry_and_cat.py`
+  (50 passed).
+- Rust 1.100.1: `ohf-rig` `rig_and_busy_tests` 14/14 including the new squelch test;
+  `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`;
+  `busy_replay_matches_python_golden`; `clippy -D warnings` on `ohf-l2` and `ohf-rig`.
+- Adversarial probes listed in the High and Medium items.
+- GitHub CI on `bd676cb` completed successfully: Python L2, Linux Native Rust / Clippy,
+  ARM64 Rust, and the Linux / Arch / ARM64 / Windows / macOS smoke jobs.
+
+**Could not verify:**
+
+- Full local `cargo test --workspace` and `cargo clippy --workspace`.
+- A B5 bench run on this head.
+- On-air radio, the HB9AUR / HB9AK field WAVs from `#140`, and the GUI.
+- Whether VARA HF / PACTOR actually ignore passive occupancy after connect; that comparison is
+  from the PR text, not from those modems on this host.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
