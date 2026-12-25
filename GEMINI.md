@@ -1081,3 +1081,95 @@ daemon (`modem/open_hf_l2/cli.py`) accepts and ignores `--ml-telemetry*`, `--acm
 - Keep Rust and Python behaviour identical unless a difference is deliberate; if it is, comment it in both places and record it here.
 - Every fix gets a regression test that fails without the fix.
 - Before calling an item done: run `test --workspace` and workspace clippy on `random`; run the Python suites `test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py` and `test_m3_review_hardening.py` locally; and sync `Cargo.lock` if dependencies changed.
+
+
+## PR #145 adversarial review (`feat/v0.6.2-all-modes-efficiency` @ `ecf539d`)
+
+Reviewed 2026-12-25. Live head `ecf539da1ea2b1e9d12ec56b0fb53b780b3aca64` matched the requested SHA (did not move). Base `main` `d7ea141` (`v0.6.2-beta.1`). Review only: the feature branch and `main` were not edited.
+
+Two commits, 23 files, +3734/−642. Wave A (`ohf-phy`, `sim/`, `bench/`), Wave B (`ohf-l2`, `modem/open_hf_l2/`), and Wave C1 (`ohf-bench` `genie.rs` / `runner.rs`) are present in the diff. Wave C2 “100% Rust ↔ Python parity” is incomplete on the bench `decode_baseband` path. Version strings remain `0.6.2-beta.1`.
+
+### Must-Fix
+
+1. **Wave C1 ceiling claim is false, and Genie-L2 is still not a ceiling on the PR’s own scorecard.**
+   - `native/crates/ohf-bench/src/capacity/genie.rs` **106–114**: multipath `fade_penalty_db` cut `2.0/1.8/1.0` → `1.2/1.1/0.7` (raises effective SINR and ceilings).
+   - `native/crates/ohf-bench/src/capacity/genie.rs` **123–141**: frozen PHY cliffs loosened vs `main` (`N1` wide `−4.6` → `−5.6`; `G4` `12.7` → `12.0`; `G5` `16.7` → `15.0`; `G6` `19.7` → `17.8`; `G7` `22.2` → `21.2`).
+   - `native/crates/ohf-bench/src/capacity/genie.rs` **248–258**: fading Genie grants `G2 +1` / `G3–G5 +2` subframes with no ACM `clean_rv0_streak` / EWMA guards (`native/crates/ohf-l2/src/acm.rs` **473–484**).
+   - PR body table still reports calibrated Genie-L2 efficiency **> 100%**: `overdriven_alc_pa_28db` **112.7%**, `severe_storm_80m_qrn` **108.8%**. `actual > genie_l2` means the published “ceiling” is below measured goodput.
+   - `native/crates/ohf-bench/tests/capacity_math_tests.rs` **37–58** asserts only wide AWGN `genie_l2 ≤ genie_phy ≤ shannon` at `{0,6,12,18,24}` dB. It does **not** assert `ppv ≥ genie_phy`, and it does **not** sweep narrow.
+   - Independent sweep on this head (`SNR −18..+35`, wide and narrow, AWGN and fading) found `l2 ≤ phy ≤ ppv` on that grid, so the inequality is not currently inverted in `evaluate_genie_ceilings`. The Must-Fix is the false “strictly tightening / verified” claim plus remaining `η_G-L2 > 100%` with no regression guard on those two scenarios (`qso_efficiency_tests.rs` **233–237** / **263–267** cap only QSB/NVIS at `1.02`).
+
+### Should-Fix
+
+1. **DATA / DATA_BURST bits 5..6 are overloaded without a spec update, and `v0.6.2-beta.1` already advertises `FLAG_FAST_TURN`.**
+   - Stamp: `native/crates/ohf-l2/src/engine.rs` **2025–2047**, **2071–2078**, **2201–2208**, **2241–2246**; Python `modem/open_hf_l2/link_engine.py` **3318–3335**, **3368**, **3506**.
+   - Apply: `engine.rs` **7679–7705**; `link_engine.py` **4661–4678**.
+   - Probe: hint `1/2/3` packs DATA flags `0x20/0x40/0x60` (same bits as `FLAG_NARROW_V2` / `FLAG_FAST_TURN` on CONNECT). Payload CRC still unpacks.
+   - `v0.5` / `v0.6.0` / `v0.6.1-beta.9` have no `FLAG_FAST_TURN`, so the sender keeps `rv=0`. `main` (`v0.6.2-beta.1`) **does** advertise `FLAG_FAST_TURN` (`engine.rs` CONNECT path) and never reads DATA `frame.rv()`. Mixed beta.1 ↔ this PR: beta.1 ignores the hint; this PR may stamp `1/2/3` toward beta.1. No payload break found in-tree, because HARQ RV stays in the L1 header.
+   - Spec still documents the old meaning: `spec/OHF-003-l2-link-protocol.md` **74–75**; `modem/open_hf_l2/frames.py` **117**; `native/crates/ohf-l2/src/frames.rs` **27–34**. A third-party decoder that trusts L2 `rv` as HARQ RV (OHF-003 still calls it a redundancy-version hint) will mis-combine.
+
+2. **Stale reverse-SACK hint on HARQ retries and after timeouts.**
+   - PR text: hints “cleared on link timeouts and fallback re-packs”. Timeout re-pack does clear bits 5..6 (`engine.rs` **9019–9022**; `link_engine.py` **4240–4243**) and a new pick stamps `0` while `consecutive_link_timeouts != 0` (**2031**, **3324**).
+   - HARQ RV retries reuse frozen `inf.wire_bytes` while PHY `inf.rv` advances (`engine.rs` **9059–9063**, **9115–9118**; `link_engine.py` **4316–4318**). A pre-fade hint `2/3` stays on the wire through RV1–RV3.
+   - Receiver stores `peer_sack_hint = frame.rv()` (`engine.rs` **13113**, **13270**; `link_engine.py` **6483**, **6612**) and never clears it on timeout. The next SACK can still follow a stale hint.
+
+3. **On-air scorecard Genie inputs diverged from the sim harness.**
+   - `native/crates/ohf-bench/src/harness/runner.rs` **401–410**, **446–449**: narrow reverse gear `G0` if `mean_rev_snr+7.8 < 6.5`; genie SNR `+7.8`.
+   - `native/crates/ohf-bench/src/scorecard/bundle.rs` **1774–1775**, **1805–1806**: narrow reverse always `N1`; genie SNR is raw `r.snr_db` (no `+7.8`). On-air narrow Genie-L2 / η can disagree with the 27-scenario harness. `bundle.rs` is unchanged on this PR; `runner.rs` moved.
+
+4. **`BenchModem.decode_baseband` is not at parity with Rust / `phy_bridge` (Wave C2 gap).** L2 uses `phy_bridge.py`, which matches Rust more closely. Bench CLI / WAV decode still diverges:
+   - Pre-acq QRN retry missing: `bench/open_hf_bench/modem.py` **16** imports `apply_pre_acq_qrn_blanker` but **1715–1733** returns on `not sync.detected`. Rust `modem.rs` **712–720**; `phy_bridge.py` **491–496**.
+   - Split-geometry N0/N1H/N2H/N4/N5: bench **1874–1885** sets `pay_origin = hdr_start_bb` and skips payload `refine_earliest_path_from_uws`. Rust `modem.rs` **1057–1093**; `phy_bridge.py` **655–678**. Clean 22 dB N4 still decoded in a probe; the timing path is still different.
+   - SRO gate: bench **1908** uses `> 5.0` ppm; Rust `modem.rs` **1116** and `phy_bridge.py` **691** use `> 2.0`.
+   - CW-notcher fallback missing on `decode_baseband` **1948–1986**. Rust **1149–1187** and `phy_bridge.py` **719–741** retry the un-notched stream. Low-entropy G3/G4/N4 payloads decoded on the HARQ path in probes.
+
+5. **Gate 3 steady-passband check tightened; real IC-7300 ↔ IC-705 IF risk.**
+   - `engine.rs` **2805–2813** and `link_engine.py` **4462–4466**: profile length `≥ 14`, bins `[2..14]`, span `> 3.0` dB, `delay_spread ≥ 0.30` ms.
+   - `main` used length `≥ 12`, bins `[4..12]`, span `> 3.5` dB, tau `≥ 0.55` ms. A 2.4 kHz SSB roofing filter that previously counted as “steady” may now be denied long bursts. Not measured on hardware here.
+
+6. **ACM is more aggressive than `main` (real-rig climb risk).**
+   - Wide `N1` `96×1` → `128×2`: `acm.rs` **26**; `acm.py` **74**. Comment at `acm.rs` **24** still says `96 B N1`.
+   - `G4` min/upshift `14.5/16.5` → `13.2/14.6`; `G5` `18.5/20.5` → `17.2/18.8` (`acm.rs` **30–31**).
+   - Narrow `N1H` `6.8/7.6` dB (`acm.rs` **55**). `G0 → G1` skip-N1 (`acm.rs` **934–988**).
+
+7. **Part 97 § 97.119 periodic / EOT CW ID deferral can drop or cut into a live burst.**
+   - Queue TTL 30 s: `engine.rs` **8053**, **1654–1673**.
+   - Drain: `engine.rs` **8262–8276**; `link_engine.py` **3842–3851**. Periodic ID waits while `session_burst_active()`, then may TX in the last 2 s of the TTL (can overlap an incoming burst). If still active at expiry, pending ID is dropped (`**8263–8270**`). `id_due_periodic` stays true, so it re-queues, but the 10-minute ID can slip by a burst plus retry. EOT `peer_disconnect` also waits on `burst_cw` with no 2 s escape.
+
+8. **`modem/tests/test_v062_efficiency_parity.py` is not in CI** (`.github/workflows/ci.yml` Python job lists `test_skywave_acm_fixes.py` at **116**, not the new parity file). Hint stamp/apply coverage can rot.
+
+9. **NaN / empty numeric edges (no panic in probes; silent non-finite outputs).**
+   - InterpBlank of an all-NaN buffer returns NaN samples (`blanker.rs` has no `is_finite` guard; Python `blanker.py` same).
+   - `demap_llr_max_log_apriori` on a NaN 16-APSK symbol produced NaN LLRs (`constellations.py` probe).
+   - Python `robust_rms_estimate([])` → NaN (`blanker.py` **16–18**); Rust returns `1e-12` (`blanker.rs` **41–43**).
+
+### Nits
+
+- Stale comments: `engine.rs` **2730–2734** and `link_engine.py` **4503–4507** still say `+10 dB` / `2.25 ms`; code uses `NARROW_EST_SNR_FOR_G1_DB = 7.8` and `3.25 ms` (`engine.rs` **73–74**, **2735**).
+- Short-SACK comments still say `1.48 s` / `1.88 s` (`engine.rs` **7732**; `link_engine.py` **4703**). Probe and `genie.rs` **31–43** give **1.54 s** QPSK / **1.94 s** BPSK.
+- `demap_llr_max_log_apriori` ignores `start_index` for `m ≥ 3` (`constellations.rs` **374–442**; Python falls back for `m ≤ 2`). Turbo currently calls it with `start_index = 0` (`equalizer.rs` **1490**, **1570**).
+- Wiener Cholesky uses `s.max(1e-12).sqrt()` with no PD check (`equalizer.rs` **121–122**).
+- `estimate_uw_cirs` still indexes `rx_syms[off..off+n_obs]` with no length guard (`equalizer.rs` **541–569**). Beacon caller is `modem.rs` **986**. Pre-existing shape; still a panic footgun on a short header slice.
+- Version not bumped: `native/Cargo.toml` **19** and `modem/open_hf_l2/version.py` **8** still `0.6.2-beta.1`; `pyproject.toml` **7** still `0.6.2b1`.
+- `docs/07-roadmap.md` post-v0.6.2 checklist is fine; it does not repair the Wave C1 claim.
+
+### What was verified
+
+- Live PR head SHA `ecf539d`.
+- `cargo test --locked --workspace --release` on this VM with rustc 1.96: **pass**.
+- GitHub CI on `ecf539d`: Linux/ARM/Windows/macOS builds, ARM NEON tests+clippy, Linux native tests+clippy+interop, Python L2 job: **success**.
+- Python: `test_v062_efficiency_parity.py`, `test_skywave_acm_fixes.py`, `test_phase3.py`, `test_header_consistency.py`, `test_m2_review_hardening.py`, `test_m3_review_hardening.py`, `spec/verify_cleanroom.py`: **pass**. Isolated rerun of `test_wave1_safety_compliance.py` and `test_wave2_l2_reliability.py` (including G7 → −5 dB): **pass**.
+- Wire pack/unpack of DATA/DATA_BURST with rv 0..3.
+- PHY HARQ probes: N0/N1H/N2H/N4/N5/N1/G0/G1/G4 at ~22 dB with silence pad; zeros/0xFF; truncated G2 (no panic); silence (no detect); +25 dB decode OK; −5 dB header OK / payload fail / finite metrics; 5 ms echo payload OK.
+- Genie Short-SACK durations 1.54 / 1.94 s. Sweep `ppv ≥ genie_phy ≥ genie_l2` on the grid above.
+
+### What was not verified
+
+- Author’s 27-scenario scorecard re-run and HB9AUR ↔ HB9AK-1 digital twin (numbers taken from the PR body only).
+- Live mixed-version on-air sessions against tagged `v0.5` / `v0.6.0` / `v0.6.1` / `v0.6.2-beta.1`.
+- Real IC-7300 ↔ IC-705 hardware (Gate 3, ALC, USB audio SRO, CW ID timing).
+- Local `test_rust_python_interop.py` (CI interop job passed).
+- Local clippy (CI clippy jobs passed).
+- `test_wave4_l2_v2.py` Issue #11 deep-fade burst split **failed on this VM for both `main` and the PR head** (`state=IDLE`, partial RX) even with numpy 2.5.5. GitHub Python CI on the PR head passed. Treated as an environment/timing flake here, not a PR-only regression.
+- First-pass `test_wave1` turnaround `0.370 s` failed under compile load and passed on isolated rerun (`0.240 s`).
+
