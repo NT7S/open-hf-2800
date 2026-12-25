@@ -848,7 +848,6 @@ class ChannelBusyDetector:
         self._last_busy_sec: float = -1e9
         self._busy: bool = False
         self.last_total_db: float = -120.0
-        self._muted_flat_hops: int = 0
         self.last_branch: str = ""
         self.last_branch_margins: dict[str, float] = {}
         self.last_tonal_db: float = 0.0
@@ -900,7 +899,6 @@ class ChannelBusyDetector:
         self._last_busy_sec = -1e9
         self._hot_run = 0
         self._prev_raw_total_db = None
-        self._muted_flat_hops = 0
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
     def reset(self) -> None:
@@ -1052,7 +1050,6 @@ class ChannelBusyDetector:
         self._noise_floor_db = None
         self._active_mask = np.ones(self._n_subbands, dtype=bool)
         self._recent_pwr.clear()
-        self._muted_flat_hops = 0
 
     def _restore_band(self, key: str | None) -> bool:
         mem = self._band_memory.get(key) if key is not None else None
@@ -1425,33 +1422,16 @@ class ChannelBusyDetector:
         self.last_total_db = raw_total_db
         sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
 
-        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio far below an
-        #    established RF noise floor (<-58 dBFS, >=24 dB below floor, and >=96 floor hops /
-        #    ~2 s learned): NEVER drag the noise floor down, poison `_blk_hist`, or trip
-        #    tonal/peak BUSY on tiny codec/USB hum spurs (#140). If broadband flat noise persists
-        #    above `min_signal_db` for >=4 s (real attenuator/RF-gain/manual band drop), re-seed
-        #    the floor so BUSY cannot lock out permanently.
-        muted_below_floor = (
-            raw_total_db < -58.0
-            and self._hist_len >= 96
-            and self.noise_floor_db is not None
-            and raw_total_db < self.noise_floor_db - 24.0
-        )
-        if muted_below_floor and raw_total_db >= self.min_signal_db:
-            sorted_sub = np.sort(10.0 * np.log10(sub_pwr + 1e-18))
-            ref_i = max(0, len(sorted_sub) - 5)
-            span_db = float(sorted_sub[-1] - sorted_sub[ref_i])
-            if span_db < self.tonal_base_db:
-                self._muted_flat_hops += 1
-                recover_hops = max(1, int(round(4.0 / self.hop_sec)))
-                if self._muted_flat_hops >= recover_hops:
-                    self._restart_floor()
-                    muted_below_floor = False
-            else:
-                self._muted_flat_hops = 0
-        else:
-            self._muted_flat_hops = 0
-        if raw_total_db < self.min_signal_db or muted_below_floor:
+        # 1. Pure digital silence, post-TX codec mute, or squelched RX audio (`raw_total_db < -58 dBFS`
+        #    and fewer than 5 subbands above `-110 dBFS`, meaning the passband noise floor has
+        #    collapsed to 16-bit digital silence despite a tiny codec/USB hum spur): NEVER drag
+        #    the noise floor down, poison `_blk_hist`, or trip tonal/peak BUSY on squelched codec
+        #    hum (#140). Real weak carriers on a live quiet receiver (e.g. -70 to -85 dBFS floor)
+        #    keep `sub5_db > -110 dBFS` and still trip BUSY normally.
+        sorted_sub_db = np.sort(10.0 * np.log10(sub_pwr + 1e-18))
+        sub5_db = float(sorted_sub_db[max(0, len(sorted_sub_db) - 5)])
+        squelched_codec_hum = raw_total_db < -58.0 and sub5_db < -110.0
+        if raw_total_db < self.min_signal_db or squelched_codec_hum:
             was_busy = self._busy
             self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
             self._prev_raw_total_db = None
@@ -1459,6 +1439,8 @@ class ChannelBusyDetector:
             self.slow_contrast_db = 0.0
             self.slow_confirm_contrast_db = 0.0
             self._slow_run = max(0.0, self._slow_run - self.hop_sec)
+            self.last_crest_db = 0.0
+            self.last_sustained = False
             self.last_slow_busy = False
             self._last_wide_busy = False
             self._last_tonal_busy = False

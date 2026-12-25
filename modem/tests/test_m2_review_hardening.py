@@ -1573,7 +1573,24 @@ def test_wide_connected_data_bypasses_passive_busy_while_connect_obeys_issue_140
     eng._run_tick()
     assert eng.frames_tx == 1, "Wide CONNECTED DATA (FQ) must transmit despite passive passband BUSY"
     assert eng._busy_tx_wait_since == 0.0, "passive BUSY must not arm busy_tx_wait_since while CONNECTED"
-    assert eng._queued_tx_items() == [], "CONNECTED DATA must not report as held by passive BUSY"
+    assert eng._queued_tx_items(lbt_held=True, conn_held=False) == [], "CONNECTED DATA must not report as held by passive BUSY"
+    assert not eng.busy_hold_status()["tx_waiting_busy"]
+
+    # Burst-held Wide CONNECTED DATA DOES surface in busy_hold_status() (#141 review Medium #3).
+    with eng._lock:
+        eng._in_flight = None
+    eng.send_stream_data(5, b"more\r")
+    be.forced_rx_active = False
+    be.forced_burst_active = True
+    be.forced_burst_span = (600.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 1, "overlapping 600 Hz burst must hold Wide CONNECTED DATA"
+    bhs = eng.busy_hold_status()
+    assert bhs["tx_waiting_busy"] and "DATA" in (bhs["tx_waiting_desc"] or ""), bhs
+    be.forced_burst_active = False
+    be.forced_burst_span = None
+    eng._run_tick()
+    assert eng.frames_tx == 2
 
     # 2. Outbound Wide CONNECT (not yet Connected) still obeys passive passband BUSY.
     eng2 = OpenHFLinkEngine("HB9AUR", hub.register("HB9AUR"), ack_timeout_sec=6.0, max_link_timeouts=3, cw_id_enabled=False)

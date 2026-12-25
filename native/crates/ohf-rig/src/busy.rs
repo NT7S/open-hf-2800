@@ -458,7 +458,6 @@ pub struct ChannelBusyDetector {
     last_busy_sec: f64,
     busy: bool,
     pub last_total_db: f64,
-    muted_flat_hops: usize,
     pub last_branch: String,
     pub last_branch_margins: BTreeMap<String, f64>,
     pub last_tonal_db: f64,
@@ -678,7 +677,6 @@ impl ChannelBusyDetector {
             last_busy_sec: -1e9,
             busy: false,
             last_total_db: -120.0,
-            muted_flat_hops: 0,
             last_branch: String::new(),
             last_branch_margins: BTreeMap::new(),
             last_tonal_db: 0.0,
@@ -760,7 +758,6 @@ impl ChannelBusyDetector {
         self.last_busy_sec = -1e9;
         self.hot_run = 0;
         self.prev_raw_total_db = None;
-        self.muted_flat_hops = 0;
         self.ml_tracker.reset();
         self.last_ml_features = None;
         self.last_ml_decision = None;
@@ -886,7 +883,6 @@ impl ChannelBusyDetector {
         self.noise_floor_db = None;
         self.active_mask.fill(true);
         self.recent_pwr.clear();
-        self.muted_flat_hops = 0;
     }
 
     fn restore_band(&mut self, key: Option<&str>) -> bool {
@@ -1675,39 +1671,20 @@ impl ChannelBusyDetector {
         let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
         self.last_total_db = raw_total_db;
 
-        // 1. Digital silence, post-TX codec mute, or squelched RX audio far below an established
-        //    RF noise floor (<-58 dBFS, >=24 dB below floor, and >=96 floor hops / ~2 s learned):
-        //    never drag the floor down, poison `blk_hist`, or trip tonal/peak BUSY on tiny
-        //    codec/USB hum spurs inside squelched silence (#140). If broadband flat noise persists
-        //    above `min_signal_db` for >=4 s (real attenuator/RF-gain/manual band drop), re-seed
-        //    the floor so BUSY cannot lock out permanently.
-        let mut muted_below_floor = raw_total_db < -58.0
-            && self.hist_len >= 96
-            && self
-                .noise_floor_db
-                .is_some_and(|flr| raw_total_db < flr - 24.0);
-        if muted_below_floor && raw_total_db >= self.min_signal_db {
-            let mut sorted_sub: Vec<f64> = sub_pwr
-                .iter()
-                .map(|&p| 10.0 * (p + 1e-18).log10())
-                .collect();
-            sorted_sub.sort_by(|a, b| a.total_cmp(b));
-            let ref_i = sorted_sub.len().saturating_sub(5);
-            let span_db = sorted_sub[sorted_sub.len() - 1] - sorted_sub[ref_i];
-            if span_db < self.tonal_base_db {
-                self.muted_flat_hops += 1;
-                let recover_hops = (4.0 / self.hop_sec).round().max(1.0) as usize;
-                if self.muted_flat_hops >= recover_hops {
-                    self.restart_floor();
-                    muted_below_floor = false;
-                }
-            } else {
-                self.muted_flat_hops = 0;
-            }
-        } else {
-            self.muted_flat_hops = 0;
-        }
-        if raw_total_db < self.min_signal_db || muted_below_floor {
+        // 1. Digital silence, post-TX codec mute, or squelched RX audio (`raw_total_db < -58 dBFS`
+        //    and fewer than 5 subbands above `-110 dBFS`, meaning the passband noise floor has
+        //    collapsed to 16-bit digital silence despite a tiny codec/USB hum spur): never drag
+        //    the noise floor down, poison `blk_hist`, or trip tonal/peak BUSY on squelched codec
+        //    hum (#140). Real weak carriers on a live quiet receiver (e.g. -70 to -85 dBFS floor)
+        //    keep `sub5_db > -110 dBFS` and still trip BUSY normally.
+        let mut sorted_sub_db: Vec<f64> = sub_pwr
+            .iter()
+            .map(|&p| 10.0 * (p + 1e-18).log10())
+            .collect();
+        sorted_sub_db.sort_by(|a, b| a.total_cmp(b));
+        let sub5_db = sorted_sub_db[sorted_sub_db.len().saturating_sub(5)];
+        let squelched_codec_hum = raw_total_db < -58.0 && sub5_db < -110.0;
+        if raw_total_db < self.min_signal_db || squelched_codec_hum {
             let was_busy = self.busy;
             self.agc_settle_until = self.agc_settle_until.max(now_s + 0.40);
             self.prev_raw_total_db = None;
@@ -1715,6 +1692,8 @@ impl ChannelBusyDetector {
             self.slow_contrast_db = 0.0;
             self.slow_confirm_contrast_db = 0.0;
             self.slow_run = (self.slow_run - self.hop_sec).max(0.0);
+            self.last_crest_db = 0.0;
+            self.last_sustained = false;
             self.last_slow_busy = false;
             self.last_wide_busy = false;
             self.last_tonal_busy = false;

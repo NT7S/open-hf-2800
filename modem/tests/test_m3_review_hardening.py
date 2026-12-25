@@ -1189,18 +1189,29 @@ def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() ->
         det.push(squelch_2s[i : i + 2048])
     assert not det.is_busy, "BUSY must clear cleanly after hang_sec under squelched RX"
     assert det.last_branch == "" and det.last_inputs == {}, f"stale mute state: {det.last_branch!r} {det.last_inputs!r}"
+    assert det.last_crest_db == 0.0, f"last_crest_db must clear during mute (Low #7): {det.last_crest_db}"
     assert det.take_period_stats()["flips"] >= 1, "BUSY release under mute must record flip in period stats"
 
-    # 5. Sustained flat RX gain/attenuator drop (-28 dBFS -> -68 dBFS for 5 s) recovers floor cleanly.
-    sigma_68 = 10.0 ** (-68.0 / 20.0)
-    for _ in range(5):
-        det.push(rng.normal(0.0, sigma_68, size=fs))
-    t2 = np.arange(2 * fs) / float(fs)
-    assert det.push(rng.normal(0.0, sigma_68, size=2 * fs) + 2.0e-3 * np.sin(2.0 * np.pi * 1200.0 * t2)), (
-        "sustained flat RX gain drop to -68 dBFS must recover floor and detect signals"
-    )
+    # 5. Grok PR #141 High #2: After a stale loud (-28 dBFS) floor, a REAL weak tonal carrier on
+    #    live quiet receiver noise (~-68 dBFS and ~-74 dBFS total on -70/-80 dBFS noise) MUST
+    #    still trip BUSY immediately (never hidden by the squelch codec-hum mute gate).
+    t6 = np.arange(6 * fs) / float(fs)
+    for noise_db, tone_amp, label in [(-70.0, 5.8e-4, "-68 dBFS carrier"), (-80.0, 2.8e-4, "-74 dBFS carrier")]:
+        wdet = ChannelBusyDetector(fs_audio=fs)
+        for _ in range(4):
+            wdet.push(rng.normal(0.0, sigma_live, size=fs))
+        assert not wdet.is_busy
+        sig = rng.normal(0.0, 10.0 ** (noise_db / 20.0), size=6 * fs) + tone_amp * np.sin(2.0 * np.pi * 1200.0 * t6)
+        hits = 0
+        total = 0
+        for i in range(0, len(sig), 2048):
+            total += 1
+            if wdet.push(sig[i : i + 2048]):
+                hits += 1
+        assert hits >= total // 2, f"{label} after loud floor was hidden by mute gate ({hits}/{total})"
 
     # 6. Quiet -70 dBFS receiver after brief 0.2 s -30 dBFS startup burst must NOT lock out.
+    t2 = np.arange(2 * fs) / float(fs)
     qdet = ChannelBusyDetector(fs_audio=fs)
     qdet.push(rng.normal(0.0, 10.0 ** (-30.0 / 20.0), size=int(0.20 * fs)))
     sigma_quiet = 10.0 ** (-70.0 / 20.0)

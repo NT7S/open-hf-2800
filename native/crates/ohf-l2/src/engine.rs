@@ -2768,33 +2768,37 @@ impl EngineState {
         }
     }
 
-    fn queued_tx_items_locked(&self) -> Vec<String> {
+    fn queued_tx_items_locked(&self, lbt_held: bool, conn_held: bool) -> Vec<String> {
         let mut items = Vec::new();
-        for d in &self.pending_dgrams_tx {
-            items.push(format!(
-                "DGRAM/{} seq={} gear={}",
-                port_name(d.frame.stream_id),
-                d.frame.seq,
-                d.gear_id.as_str()
-            ));
-        }
-        for _ in &self.pending_beacons_tx {
-            items.push("BEACON".to_owned());
-        }
-        for c in &self.pending_control_tx {
-            if !c.session_bound {
+        if lbt_held {
+            for d in &self.pending_dgrams_tx {
                 items.push(format!(
-                    "{} seq={} gear={}",
-                    control_kind(&c.frame),
-                    c.frame.seq,
-                    c.gear_id.as_str()
+                    "DGRAM/{} seq={} gear={}",
+                    port_name(d.frame.stream_id),
+                    d.frame.seq,
+                    d.gear_id.as_str()
                 ));
             }
+            for _ in &self.pending_beacons_tx {
+                items.push("BEACON".to_owned());
+            }
+            for c in &self.pending_control_tx {
+                if !c.session_bound {
+                    items.push(format!(
+                        "{} seq={} gear={}",
+                        control_kind(&c.frame),
+                        c.frame.seq,
+                        c.gear_id.as_str()
+                    ));
+                }
+            }
         }
-        // Outbound CONNECT is gated by passive passband BUSY; an already-Connected ARQ link
-        // (both Wide and Narrow) defers only to incoming Open-HF bursts overlapping its own band
-        // (VARA HF / PACTOR semantics, #62 / #140).
-        if self.link_state == LinkState::Connecting
+        // Outbound CONNECT is gated by passive passband BUSY (`lbt_held`); an already-Connected
+        // ARQ link (both Wide and Narrow) defers only to an incoming Open-HF burst overlapping its
+        // own band (`conn_held`, VARA HF / PACTOR semantics, #62 / #140).
+        let link_held = (lbt_held && self.link_state == LinkState::Connecting)
+            || (conn_held && self.link_state == LinkState::Connected);
+        if link_held
             && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                 || !self.retry_subframes.is_empty()
                 || self.streams.values().any(StreamState::has_tx_data))
@@ -6123,6 +6127,8 @@ impl EngineCore {
         let tx_gain = round3(self.backend.get_tx_gain()) as f32;
         let tx_check = self.tx_quality.status();
 
+        let lbt_held = self.is_tx_held();
+        let conn_held = self.connected_data_held();
         let st = self.state.lock().unwrap();
         let tx_q_bytes: u64 = st
             .streams
@@ -6135,7 +6141,7 @@ impl EngineCore {
         let (tx_waiting_busy, tx_waiting_desc, tx_waiting_sec) = match st.busy_hold_started {
             None => (false, None, None),
             Some(started) => {
-                let queued = st.queued_tx_items_locked();
+                let queued = st.queued_tx_items_locked(lbt_held, conn_held);
                 let desc = if queued.is_empty() {
                     None
                 } else if queued.len() > 3 {
@@ -6425,14 +6431,16 @@ impl EngineCore {
             ignore_busy: bool,
             expire_sec: Option<f64>,
         }
+        let conn_held = if held { self.connected_data_held() } else { false };
+        let any_held = held || conn_held;
         let log_action: Option<BusyLogAction> = {
             let mut st = self.state.lock().unwrap();
-            let queued = if held || st.busy_hold_started.is_some() {
-                st.queued_tx_items_locked()
+            let queued = if any_held || st.busy_hold_started.is_some() {
+                st.queued_tx_items_locked(held, conn_held)
             } else {
                 Vec::new()
             };
-            let holding = held && !queued.is_empty();
+            let holding = any_held && !queued.is_empty();
             if holding && st.busy_hold_started.is_none() {
                 st.busy_hold_started = Some(now);
                 st.busy_hold_logged = Some(now);
@@ -15883,14 +15891,15 @@ mod tests {
             "passive passband BUSY must not arm dead_peer_busy_timeout on a Wide Connected link"
         );
         assert!(
-            eng.core.state.lock().unwrap().queued_tx_items_locked().is_empty(),
+            eng.core.state.lock().unwrap().queued_tx_items_locked(true, false).is_empty(),
             "Wide Connected DATA must not report as held by passive BUSY"
         );
         assert!(
             !eng.get_status().tx_waiting_busy,
             "tx_waiting_busy must stay false for Wide Connected DATA under passive BUSY"
         );
-        // Any narrow burst inside the Wide session's 2.8 kHz passband still holds DATA.
+        // Any narrow burst inside the Wide session's 2.8 kHz passband still holds DATA and
+        // surfaces in `tx_waiting_busy` / `tx_waiting_desc` (#141 review Medium #3).
         {
             let mut st = eng.core.state.lock().unwrap();
             st.in_flight = None;
@@ -15900,6 +15909,16 @@ mod tests {
         rig.set_burst_span(Some((600.0, true)));
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(rig.tx_burst_count(), 1, "a narrow burst inside a Wide session's band must hold it");
+        let st_burst = eng.get_status();
+        assert!(
+            st_burst.tx_waiting_busy,
+            "burst-held Wide Connected DATA must surface tx_waiting_busy=true"
+        );
+        assert!(
+            st_burst.tx_waiting_desc.as_deref().unwrap_or("").contains("DATA"),
+            "burst-held Wide Connected DATA must name DATA in tx_waiting_desc: {:?}",
+            st_burst.tx_waiting_desc
+        );
         rig.set_burst_span(None);
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(rig.tx_burst_count(), 2);

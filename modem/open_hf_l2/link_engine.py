@@ -1815,22 +1815,24 @@ class OpenHFLinkEngine:
             self.on_status_update(self.get_status())
         return True
 
-    def _queued_tx_items(self) -> list[str]:
-        """Human-readable list of transmissions waiting to go out (datagrams, beacons, link data)."""
+    def _queued_tx_items(self, lbt_held: bool = True, conn_held: bool = False) -> list[str]:
+        """Human-readable list of transmissions currently held by LBT or an overlapping burst."""
         items: list[str] = []
         with self._lock:
-            for d in self._pending_dgrams_tx:
-                try:
-                    port = StreamID(int(d.frame.stream_id)).name
-                except ValueError:
-                    port = f"port {int(d.frame.stream_id)}"
-                items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
-            for _b in self._pending_beacons_tx:
-                items.append("BEACON")
-            for c in self._pending_control_tx:
-                if not c.session_bound:
-                    items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
-            if self.state == "CONNECTING" and (
+            if lbt_held:
+                for d in self._pending_dgrams_tx:
+                    try:
+                        port = StreamID(int(d.frame.stream_id)).name
+                    except ValueError:
+                        port = f"port {int(d.frame.stream_id)}"
+                    items.append(f"DGRAM/{port} seq={d.frame.seq} gear={d.gear_id}")
+                for _b in self._pending_beacons_tx:
+                    items.append("BEACON")
+                for c in self._pending_control_tx:
+                    if not c.session_bound:
+                        items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
+            link_held = (lbt_held and self.state == "CONNECTING") or (conn_held and self.state == "CONNECTED")
+            if link_held and (
                 (self._in_flight is not None and not self._in_flight.is_probe)
                 or bool(self._retry_subframes)
                 or any(st.has_tx_data() for st in self._streams.values())
@@ -1858,9 +1860,11 @@ class OpenHFLinkEngine:
         return self.tx_expire_sec if self.tx_expire_sec > 0.0 else None
 
     def _track_busy_hold(self, now: float, held: bool) -> None:
-        """Log when listen-before-talk starts, keeps, or ends holding queued transmissions."""
-        queued = self._queued_tx_items() if held or self._busy_hold_started > 0.0 else []
-        holding = held and bool(queued)
+        """Log when listen-before-talk or an overlapping burst starts, keeps, or ends holding TX."""
+        conn_held = self._connected_data_held() if held else False
+        any_held = held or conn_held
+        queued = self._queued_tx_items(lbt_held=held, conn_held=conn_held) if any_held or self._busy_hold_started > 0.0 else []
+        holding = any_held and bool(queued)
         levels = busy_levels(self.backend) if holding or self._busy_hold_started > 0.0 else {}
         if holding and self._busy_hold_started <= 0.0:
             self._busy_hold_started = now
@@ -1902,7 +1906,7 @@ class OpenHFLinkEngine:
     def busy_hold_status(self) -> dict[str, Any]:
         if self._busy_hold_started <= 0.0:
             return {"tx_waiting_busy": False, "tx_waiting_desc": None, "tx_waiting_sec": None}
-        queued = self._queued_tx_items()
+        queued = self._queued_tx_items(lbt_held=self.is_tx_held(), conn_held=self._connected_data_held())
         desc = "; ".join(queued[:3]) + (f"; +{len(queued) - 3} more" if len(queued) > 3 else "")
         return {
             "tx_waiting_busy": True,

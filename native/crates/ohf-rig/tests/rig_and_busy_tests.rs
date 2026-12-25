@@ -455,26 +455,36 @@ fn busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() {
     assert!(!det.is_busy(), "BUSY must clear cleanly after hang_sec under squelched RX");
     assert!(det.last_branch.is_empty(), "stale last_branch after mute: {}", det.last_branch);
     assert!(det.last_inputs.is_empty(), "stale last_inputs after mute: {:?}", det.last_inputs);
+    assert_eq!(det.last_crest_db, 0.0, "last_crest_db must clear during mute (Low #7)");
     let stats = det.take_period_stats();
     assert!(
         stats["flips"].as_u64().unwrap_or(0) >= 1,
         "BUSY release under mute must record flip in period stats: {stats}"
     );
 
-    // 5. Real sustained RX gain/attenuator drop (-28 dBFS -> -68 dBFS flat broadband noise for 5 s)
-    //    must recover floor cleanly instead of locking out BUSY permanently.
-    let quiet_flat_5s = synth_floor(&mut rng, 5.0, -68.0);
-    feed_detector(&mut det, &quiet_flat_5s);
-    let quiet_drop_cw: Vec<f64> = synth_floor(&mut rng, 2.0, -68.0)
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| s + 2.0e-3 * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
-        .collect();
-    feed_detector(&mut det, &quiet_drop_cw);
-    assert!(
-        det.is_busy(),
-        "sustained flat RX gain drop to -68 dBFS must recover floor and still detect signals"
-    );
+    // 5. Grok PR #141 High #2: After a stale loud (-28 dBFS) floor, a REAL weak tonal carrier on
+    //    live quiet receiver noise (~-68 dBFS and ~-74 dBFS total on -70/-80 dBFS noise) MUST
+    //    still trip BUSY immediately (never hidden by the squelch codec-hum mute gate!).
+    for (noise_db, tone_amp, label) in [
+        (-70.0, 5.8e-4, "-68 dBFS weak carrier"),
+        (-80.0, 2.8e-4, "-74 dBFS weak carrier"),
+    ] {
+        let mut wdet = ChannelBusyDetector::new(BusyDetectorConfig::default());
+        feed_detector(&mut wdet, &synth_floor(&mut rng, 4.0, -28.0));
+        assert!(!wdet.is_busy());
+        let weak_occ: Vec<f64> = synth_floor(&mut rng, 6.0, noise_db)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s + tone_amp * (std::f64::consts::TAU * 1200.0 * (i as f64) / (FS as f64)).sin())
+            .collect();
+        let occ_busy = feed_detector(&mut wdet, &weak_occ);
+        let hits = occ_busy.iter().filter(|&&b| b).count();
+        assert!(
+            hits >= occ_busy.len() / 2,
+            "{label} after loud floor was hidden by mute gate ({hits}/{} hops)",
+            occ_busy.len()
+        );
+    }
 
     // 6. Quiet -70 dBFS receiver with a brief 0.2 s -30 dBFS startup burst must NOT lock out!
     let mut quiet_det = ChannelBusyDetector::new(BusyDetectorConfig::default());
