@@ -729,13 +729,42 @@ class WinlinkTncShim:
         try:
             while self._running:
                 try:
-                    data = conn.recv(4096)
+                    data = conn.recv(32768)
                 except socket.timeout:
                     continue
                 if not data:
                     break
-                self.engine.send_stream_data(self.STREAM_ID, data, compressible=self.compression_enabled)
+                buf = bytearray(data)
+                # Briefly coalesce back-to-back TCP writes on an idle TX stream (up to 35 ms or 12 KiB)
+                # for bulk B2F uploads (>= 64 B or B2F STX 0x02); short ASCII commands (FS Y, FF, FQ)
+                # flush immediately with 0 ms extra latency (matches Rust).
+                eof = False
+                looks_like_bulk = len(buf) >= 64 or (len(buf) > 0 and buf[0] == 0x02)
+                if looks_like_bulk and self.engine.stream_tx_unacked_bytes(self.STREAM_ID) == 0 and len(buf) < 12288:
+                    deadline = time.monotonic() + 0.035
+                    conn.settimeout(0.015)
+                    try:
+                        while self._running and len(buf) < 12288 and time.monotonic() < deadline:
+                            try:
+                                more = conn.recv(32768)
+                            except socket.timeout:
+                                break
+                            except OSError:
+                                eof = True
+                                break
+                            if not more:
+                                eof = True
+                                break
+                            buf.extend(more)
+                    finally:
+                        try:
+                            conn.settimeout(0.5)
+                        except OSError:
+                            pass
+                self.engine.send_stream_data(self.STREAM_ID, bytes(buf), compressible=self.compression_enabled)
                 self._emit_buffer(force=True)
+                if eof:
+                    break
         except OSError:
             pass
         finally:

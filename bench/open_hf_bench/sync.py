@@ -522,8 +522,11 @@ def track_fine_cfo_and_sro_from_uws(
     uw_weights = np.empty(n_uws, dtype=np.float64)
 
     offsets = np.arange(n_uw, dtype=np.int64) * sps
+    track_offset_samp = 0.0
+    track_peak_ref = 0.0
     for k in range(n_uws):
-        nom = int(round(payload_start_sample + k * n_block * sps))
+        nom_f = payload_start_sample + k * n_block * sps
+        nom = int(round(nom_f + track_offset_samp))
         best_m2 = -1.0
         best_c = 0.0 + 0.0j
         best_sh = 0
@@ -544,9 +547,18 @@ def track_fine_cfo_and_sro_from_uws(
         frac = 0.0
         if 0 < best_sh < len(sh_vals) - 1:
             frac = _parabolic_peak_offset(mags[best_sh - 1], mags[best_sh], mags[best_sh + 1])
-        uw_peaks_samp[k] = float(nom + sh_vals[best_sh]) + frac - (payload_start_sample + k * n_block * sps)
+        peak_off = float(nom + sh_vals[best_sh]) + frac - nom_f
+        uw_peaks_samp[k] = peak_off
         uw_corrs[k] = best_c
         uw_weights[k] = max(best_m2, 1e-12)
+        if k == 0:
+            track_peak_ref = max(best_m2, 1e-12)
+            track_offset_samp = max(-float(sps), min(float(sps), peak_off))
+        elif best_m2 >= 0.15 * track_peak_ref:
+            track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2
+            delta = max(-0.35 * float(sps), min(0.35 * float(sps), peak_off - track_offset_samp))
+            env_lim = (1.0 + 250e-6 * float(k * n_block)) * float(sps)
+            track_offset_samp = max(-env_lim, min(env_lim, track_offset_samp + 0.35 * delta))
 
     # Fine CFO from weighted adjacent UW phase advance (unambiguous up to +-baud / (2 * n_block)).
     # Pre-CFO-removal tracker coherence MUST use complex magnitude |mean_adj| rather than Re():

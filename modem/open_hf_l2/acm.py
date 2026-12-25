@@ -7,7 +7,9 @@ conservative upshift requiring sustained SNR margin to prevent gear-hunting).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+import math
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,45 @@ class GearProfile:
     max_chunk_bytes: int  # Target L2 single-subframe payload size (bytes)
     max_subframes: int = 1  # Max independently CRC-32-checked subframes per DATA_BURST (#11; ~3.5-5.5s wide, ~17.5-19.3s narrow)
 
+    def steady_min_snr_db(self) -> float:
+        """Keep-gear hysteresis floor on proven steady (non-fading AWGN/groundwave) wide channels (matches Rust)."""
+        if self.narrow_mode:
+            return self.min_snr_db
+        return {
+            "G2": 4.5,
+            "G3": 9.5,
+            "G4": 13.0,
+            "G5": 15.8,
+            "G6": 20.2,
+            "G7": 23.2,
+        }.get(self.gear_id, self.min_snr_db)
+
+    def steady_upshift_snr_db(self) -> float:
+        """Upshift threshold on proven steady (non-fading AWGN/groundwave) wide channels (matches Rust)."""
+        if self.narrow_mode:
+            return self.upshift_snr_db
+        return {
+            "G2": 5.5,
+            "G3": 10.5,
+            "G4": 13.8,
+            "G5": 16.6,
+            "G6": 21.0,
+            "G7": 24.0,
+        }.get(self.gear_id, self.upshift_snr_db)
+
+    def steady_max_subframes(self) -> int:
+        """Max subframes per DATA_BURST on proven steady wide links (~7.8-9.5 s air time, matches Rust)."""
+        if self.narrow_mode:
+            return self.max_subframes
+        return {
+            "G2": 6,
+            "G3": 8,
+            "G4": 9,
+            "G5": 9,
+            "G6": 10,
+            "G7": 10,
+        }.get(self.gear_id, self.max_subframes)
+
 
 # Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
 # Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
@@ -34,7 +75,7 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
     GearProfile("G2", False, 1800,    4.5,   6.5,  256, 4),
     GearProfile("G3", False, 3600,   10.0,  12.0,  448, 4),
     GearProfile("G4", False, 5400,   14.5,  16.5,  640, 5),
-    GearProfile("G5", False, 7500,   18.5,  20.5,  832, 5),
+    GearProfile("G5", False, 6750,   18.5,  20.5,  832, 5),
     GearProfile("G6", False, 9000,   21.5,  23.0,  960, 5),
     GearProfile("G7", False, 10500,  24.0,  25.5, 1080, 6),
 )
@@ -142,7 +183,9 @@ class ACMController:
         self.snr_ewma_db: float | None = None
         self.evm_ewma_db: float | None = None
         self.consecutive_rv0_acks: int = 0
+        self.clean_rv0_streak: int = 0
         self.consecutive_failures: int = 0
+        self._recent_rx_snrs: deque[float] = deque(maxlen=6)
 
     def set_extended_narrow(self, enabled: bool) -> None:
         """Switch a narrow_only controller between legacy 4-rung and Phase B 7-rung ladders (matches Rust)."""
@@ -182,7 +225,41 @@ class ACMController:
         self.snr_ewma_db = None
         self.evm_ewma_db = None
         self.consecutive_rv0_acks = 0
+        self.clean_rv0_streak = 0
         self.consecutive_failures = 0
+        self._recent_rx_snrs.clear()
+
+    def outbound_snr_std(self) -> float | None:
+        """Standard deviation (dB) of recent outbound peer-reported SNR values (when >= 2 samples)."""
+        n = len(self._recent_rx_snrs)
+        if n < 2:
+            return None
+        mean = sum(self._recent_rx_snrs) / float(n)
+        var = sum((v - mean) ** 2 for v in self._recent_rx_snrs) / float(n)
+        return math.sqrt(var)
+
+    def is_outbound_steady(self) -> bool:
+        """True when outbound telemetry indicates a clean, low-volatility wide link (matches Rust)."""
+        if self.narrow_only or self.clean_rv0_streak == 0:
+            return False
+        if self.snr_ewma_db is None or self.evm_ewma_db is None:
+            return False
+        if not math.isfinite(self.evm_ewma_db) or self.evm_ewma_db >= -1.0 or (self.snr_ewma_db + self.evm_ewma_db) > 2.2:
+            return False
+        std = self.outbound_snr_std()
+        return std is None or std <= 1.25
+
+    def effective_max_subframes(self, has_retries: bool = False) -> int:
+        """Adaptive DATA_BURST subframe cap for the current gear (matches Rust)."""
+        gp = self.current_gear
+        if self.narrow_only or has_retries or not self.is_outbound_steady():
+            return gp.max_subframes
+        if self.snr_ewma_db is not None and self.snr_ewma_db < gp.steady_min_snr_db() + 0.5:
+            return gp.max_subframes
+        steady = gp.steady_max_subframes()
+        if self.clean_rv0_streak == 1:
+            return min(steady, gp.max_subframes + 3)
+        return steady
 
     def recommend_gear_for_snr(
         self,
@@ -190,18 +267,24 @@ class ACMController:
         evm_db: float | None = None,
         delay_spread_ms: float = 0.0,
         doppler_coherence: float = 1.0,
+        steady_channel: bool = False,
     ) -> str:
         """Compute receiver-side recommended TX gear given SNR, EVM, delay spread, and Doppler coherence."""
         eff_snr = _effective_acm_snr(snr_db, evm_db, delay_spread_ms)
+        use_steady = bool(steady_channel) and not self.narrow_only
         best = self.min_idx
         for idx in range(self.min_idx, self.max_idx + 1):
             gp = self.ladder[idx]
-            if eff_snr >= gp.upshift_snr_db:
-                # High-order 32/64-APSK (G6/G7) are sensitive to TX PA/ALC peak compression even
+            thresh = gp.steady_upshift_snr_db() if use_steady else gp.upshift_snr_db
+            if eff_snr >= thresh:
+                # High-order 32/64/128-APSK (G6/G7) are sensitive to TX PA/ALC peak compression even
                 # when filter group delay exceeds 0.15 ms (which unlocks the +7.5 dB multipath
-                # margin on G0..G5): cap G6/G7 EVM allowance to +1.5 dB (requiring -evm >=
-                # gp.min_snr_db, i.e. <= -21.5 dB for G6 and <= -24.0 dB for G7, #135).
-                if gp.gear_id in ("G6", "G7") and evm_db is not None and float(evm_db) < -1.0 and -float(evm_db) < gp.min_snr_db:
+                # margin on G0..G5): require strong post-EQ EVM before unlocking G6/G7 (#135).
+                if use_steady:
+                    evm_floor = 21.0 if gp.gear_id == "G6" else (23.8 if gp.gear_id == "G7" else gp.min_snr_db)
+                else:
+                    evm_floor = gp.min_snr_db
+                if gp.gear_id in ("G6", "G7") and evm_db is not None and float(evm_db) < -1.0 and -float(evm_db) < evm_floor:
                     continue
                 best = idx
         if not self.narrow_only and float(snr_db) >= 8.0 and float(doppler_coherence) > 0.0:
@@ -214,6 +297,74 @@ class ACMController:
                 dop_cap = self.max_idx
             best = min(best, max(self.min_idx, min(self.max_idx, dop_cap)))
         return self.ladder[best].gear_id
+
+    def apply_conn_ack_feedback(
+        self,
+        rx_snr_db: float | None = None,
+        rx_evm_db: float | None = None,
+        peer_recommended_gear: str | None = None,
+    ) -> str:
+        """Apply initial CONN_ACK feedback on session establishment (matches Rust `apply_conn_ack_feedback`)."""
+        if self.narrow_only:
+            return self.update_from_feedback(
+                rx_snr_db=rx_snr_db,
+                rx_evm_db=rx_evm_db,
+                peer_recommended_gear=peer_recommended_gear,
+                acked=True,
+                rv_used=0,
+            )
+        was_initial = self.snr_ewma_db is None
+        start_idx = self.current_idx
+        g = self.update_from_feedback(
+            rx_snr_db=rx_snr_db,
+            rx_evm_db=rx_evm_db,
+            peer_recommended_gear=peer_recommended_gear,
+            acked=True,
+            rv_used=0,
+        )
+        if not was_initial or peer_recommended_gear is None or peer_recommended_gear not in self.index_map:
+            return g
+        target_idx = max(self.min_idx, min(self.max_idx, self.index_map[peer_recommended_gear]))
+        if target_idx <= self.current_idx:
+            return self.current_gear.gear_id
+        clean_evm = (
+            rx_snr_db is not None
+            and rx_evm_db is not None
+            and math.isfinite(float(rx_evm_db))
+            and float(rx_evm_db) < -1.0
+            and (float(rx_snr_db) + float(rx_evm_db)) <= 2.5
+        )
+        g5_idx = self.index_map.get("G5", self.max_idx)
+        g6_idx = self.index_map.get("G6", self.max_idx)
+        g7_idx = self.index_map.get("G7", self.max_idx)
+        strong_mid = (
+            target_idx <= g5_idx
+            and rx_snr_db is not None
+            and float(rx_snr_db) >= self.ladder[target_idx].steady_upshift_snr_db() + 1.0
+        )
+        if clean_evm or strong_mid:
+            if target_idx == g7_idx:
+                g7_proven = (
+                    rx_snr_db is not None
+                    and float(rx_snr_db) >= 25.5
+                    and rx_evm_db is not None
+                    and float(rx_evm_db) <= -24.5
+                )
+                if not g7_proven:
+                    target_idx = min(g6_idx, self.max_idx)
+            self.current_idx = max(self.current_idx, target_idx)
+            self.consecutive_rv0_acks = 0
+        else:
+            big_headroom = (
+                target_idx >= start_idx + 2
+                and self.snr_ewma_db is not None
+                and start_idx + 2 < len(self.ladder)
+                and self.snr_ewma_db >= self.ladder[start_idx + 2].upshift_snr_db + 2.0
+            )
+            step = 2 if big_headroom else 1
+            self.current_idx = max(self.current_idx, min(target_idx, start_idx + step))
+            self.consecutive_rv0_acks = 0
+        return self.current_gear.gear_id
 
     def _loss_rungs(self) -> list[int]:
         """Ladder indices a run of lost bursts steps down through (wide ladder: all but the N1 bridge).
@@ -239,6 +390,8 @@ class ACMController:
         is_initial_feedback = self.snr_ewma_db is None
         if rx_snr_db is not None:
             snr_f = float(rx_snr_db)
+            if math.isfinite(snr_f):
+                self._recent_rx_snrs.append(snr_f)
             if self.snr_ewma_db is None:
                 self.snr_ewma_db = snr_f
             else:
@@ -252,6 +405,7 @@ class ACMController:
 
         if not acked:
             self.consecutive_rv0_acks = 0
+            self.clean_rv0_streak = 0
             self.consecutive_failures += 1
             # Aggressive fade downshift so sudden deep fades (e.g. G7 -> -5 dB) reach rugged G1/G0
             # survival gears before the dead-peer watchdog fires!
@@ -276,16 +430,19 @@ class ACMController:
         if rv_used >= 2:
             # Needed RV2/RV3 repair: step down 1 gear immediately to avoid constant HARQ overhead
             self.consecutive_rv0_acks = 0
+            self.clean_rv0_streak = 0
             self.current_idx = max(self.min_idx, self.current_idx - 1)
             return self.current_gear.gear_id
 
         if rv_used == 1:
             # Needed 1 IR repair: hold gear steady, reset upshift streak
             self.consecutive_rv0_acks = 0
+            self.clean_rv0_streak = 0
             return self.current_gear.gear_id
 
         # Clean RV0 first-shot ACK!
         self.consecutive_rv0_acks += 1
+        self.clean_rv0_streak += 1
 
         # Determine target index from peer recommendation or local SNR EWMA
         target_idx = self.current_idx
@@ -300,8 +457,13 @@ class ACMController:
             # Always obey initial CONN_ACK feedback (unproven default gear), deep drops (>= 2 gears),
             # or smoothed SNR below current gear's hysteresis floor (`min_snr_db`). A 1-gear dip inside
             # `[min_snr_db, upshift_snr_db)` on a subsequent clean RV0 ACK holds steady.
+            cur_min_snr = (
+                self.ladder[self.current_idx].steady_min_snr_db()
+                if self.is_outbound_steady()
+                else self.ladder[self.current_idx].min_snr_db
+            )
             deep_drop = (self.current_idx - target_idx) >= 2
-            below_floor = self.snr_ewma_db is None or self.snr_ewma_db < self.ladder[self.current_idx].min_snr_db
+            below_floor = self.snr_ewma_db is None or self.snr_ewma_db < cur_min_snr
             if is_initial_feedback or deep_drop or below_floor:
                 self.current_idx = target_idx
             self.consecutive_rv0_acks = 0
@@ -360,8 +522,27 @@ class ACMController:
                     and self.current_idx + 1 < len(self.ladder)
                     and float(rx_snr_db) >= self.ladder[self.current_idx + 1].upshift_snr_db + 3.0
                 )
+                steady_fast_step = (
+                    not is_initial_feedback
+                    and self.clean_rv0_streak >= 2
+                    and self.is_outbound_steady()
+                    and self.consecutive_rv0_acks >= 1
+                    and self.snr_ewma_db is not None
+                    and self.current_idx + 1 < len(self.ladder)
+                    and self.snr_ewma_db >= self.ladder[self.current_idx + 1].steady_upshift_snr_db() + 0.8
+                )
                 if fast_survival_escape:
                     self.current_idx = min(target_idx, self.current_idx + 1)
+                    self.consecutive_rv0_acks = 0
+                elif steady_fast_step:
+                    jump2 = (
+                        target_idx >= self.current_idx + 2
+                        and self.snr_ewma_db is not None
+                        and self.current_idx + 2 < len(self.ladder)
+                        and self.snr_ewma_db >= self.ladder[self.current_idx + 2].steady_upshift_snr_db() + 1.5
+                    )
+                    step = 2 if jump2 else 1
+                    self.current_idx = min(target_idx, self.current_idx + step)
                     self.consecutive_rv0_acks = 0
                 elif self.consecutive_rv0_acks >= 2:
                     # Step up conservatively (at most 1 gear per 2 clean RV0 ACKs, or +2 if strong SNR headroom >= +2 dB above +2 gear)

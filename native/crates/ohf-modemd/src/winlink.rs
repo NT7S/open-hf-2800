@@ -1081,15 +1081,74 @@ impl WinlinkTncShim {
     ) {
         let comp = state.lock().unwrap().compression_enabled;
         engine.open_stream(Self::STREAM_ID, "winlink-b2f", comp, false, 0);
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 32768];
+        let mut coalesced: Vec<u8> = Vec::with_capacity(16384);
         while running.load(Ordering::Relaxed) {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    coalesced.clear();
+                    coalesced.extend_from_slice(&buf[..n]);
+                    // When starting a fresh Winlink B2F bulk upload on an idle TX stream, briefly
+                    // coalesce back-to-back TCP writes (up to 35 ms or 12 KiB) so small B2F STX
+                    // chunks do not trigger an underfilled first RF burst. Short ASCII B2F control
+                    // commands (`FS Y\r`, `FF\r`, `FQ\r`, < 64 B and not starting with STX 0x02)
+                    // flush immediately with 0 ms extra latency.
+                    let looks_like_bulk =
+                        coalesced.len() >= 64 || coalesced.first() == Some(&0x02);
+                    if looks_like_bulk
+                        && engine.stream_tx_unacked_bytes(Self::STREAM_ID) == 0
+                        && coalesced.len() < 12288
+                    {
+                        let deadline = Instant::now() + Duration::from_millis(35);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(15)));
+                        let mut eof = false;
+                        while running.load(Ordering::Relaxed)
+                            && coalesced.len() < 12288
+                            && Instant::now() < deadline
+                        {
+                            match stream.read(&mut buf) {
+                                Ok(0) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(m) => coalesced.extend_from_slice(&buf[..m]),
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    break;
+                                }
+                                Err(_) => {
+                                    eof = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let comp = state.lock().unwrap().compression_enabled;
+                        let _ = engine.send_stream_data(
+                            Self::STREAM_ID,
+                            &coalesced,
+                            false,
+                            None,
+                            Some(comp),
+                        );
+                        let unacked = engine.stream_tx_unacked_bytes(Self::STREAM_ID);
+                        state.lock().unwrap().last_buffer_sent = Some(unacked);
+                        Self::send_ctrl_line(&state, &format!("BUFFER {unacked}"));
+                        if eof {
+                            break;
+                        }
+                        continue;
+                    }
                     let comp = state.lock().unwrap().compression_enabled;
                     let _ = engine.send_stream_data(
                         Self::STREAM_ID,
-                        &buf[..n],
+                        &coalesced,
                         false,
                         None,
                         Some(comp),

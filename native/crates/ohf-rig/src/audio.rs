@@ -572,8 +572,8 @@ impl Default for SoundcardConfig {
             input_device: None,
             output_device: None,
             ptt: None,
-            ptt_lead_ms: 120.0,
-            ptt_tail_ms: 120.0,
+            ptt_lead_ms: 60.0,
+            ptt_tail_ms: 40.0,
             tx_gain: 0.5,
             tx_timeout_sec: 25.0,
             narrow_slots_hz: Vec::new(),
@@ -2807,8 +2807,12 @@ impl SoundcardRigBackend {
         }
 
         let gain = self.get_tx_gain();
-        let lead_n = (0.10 * (AUDIO_FS_HZ as f64)) as usize;
-        let tail_n = (0.25 * (AUDIO_FS_HZ as f64)) as usize;
+        let is_vox = self.ptt.is_vox();
+        // Persistent output stream only needs a minimal 20 ms leading zero frame (avoiding
+        // double-counting with ptt_lead_ms or burning 100 ms of silent zeros on VOX); tail_n
+        // flushes the OS DAC ring buffer cleanly before PTT release.
+        let lead_n = (0.02 * (AUDIO_FS_HZ as f64)) as usize;
+        let tail_n = ((if is_vox { 0.15 } else { 0.16 }) * (AUDIO_FS_HZ as f64)) as usize;
         let mut out = Vec::with_capacity(lead_n + usb_audio.len() + tail_n);
         out.resize(lead_n, 0.0);
         for &s in usb_audio {
@@ -2872,9 +2876,8 @@ impl SoundcardRigBackend {
                     self.record_tx_audio_error("oneshot_playback", &e.to_string(), publish);
                 }
             }
-            if !had_tx_error && !self.tx_abort.load(Ordering::SeqCst) {
-                let tail_ms = self.ptt_tail_ms.max(180.0);
-                self.wait_abortable(Duration::from_secs_f64(tail_ms / 1000.0));
+            if !had_tx_error && !self.tx_abort.load(Ordering::SeqCst) && self.ptt_tail_ms > 0.0 {
+                self.wait_abortable(Duration::from_secs_f64(self.ptt_tail_ms / 1000.0));
             }
         }
 
@@ -2890,7 +2893,9 @@ impl SoundcardRigBackend {
         if ptt_attempted {
             let _ = self.ptt.set_ptt(false);
             tx_guard.ptt_keyed = false;
-            thread::sleep(Duration::from_millis(80));
+            if !is_vox {
+                thread::sleep(Duration::from_millis(40));
+            }
         }
         // `tx_guard` drop resets detector/flags, marks `last_tx_end_ms`, and clears
         // `beacon_owns_tx` + `tx_active` under `tx_lock`.
@@ -3007,13 +3012,23 @@ impl Drop for SoundcardRigBackend {
 
 impl L2RigBackend for SoundcardRigBackend {
     fn rx_turnaround_guard(&self) -> Duration {
-        // Peer rigs hold PTT + RX-mute (`tx_active` + `detector.reset()`) for 250 ms tail_n +
-        // 180 ms ptt_tail + 80 ms post-PTT (~510 ms) plus OS audio buffer drain and CAT/rigctld
-        // PTT-off latency (~200-450 ms on Windows WASAPI + rigctld, Issue #110). Waiting 680 ms
-        // from burst-end (+ 120 ms ptt_lead + 100 ms lead_n = 900 ms + RX/CAT latency) ensures
-        // fast-keying responders (e.g. direct-CAT Winlink RMS) never clip their CONN_ACK/SACK
-        // preamble into the peer's unkeying window.
+        // Legacy v0.5/v0.6 peers hold PTT + RX-mute for 250 ms tail_n + 180 ms ptt_tail + 80 ms
+        // post-PTT (~510 ms) plus OS audio buffer drain and rigctld PTT-off latency (Issue #110).
+        // Keep 680 ms when talking to un-negotiated legacy peers so preambles are never clipped.
         Duration::from_millis(680)
+    }
+
+    fn rx_turnaround_guard_fast(&self) -> Duration {
+        // Both peers advertised FLAG_FAST_TURN (trimmed TX tail <= 60 ms: ~190 ms VOX / ~240 ms CAT
+        // + persistent rigctld socket). Combined with 30 ms wide detector trail + 60 ms TX lead +
+        // 20 ms lead_n (490 ms from peer's last payload symbol), 380 ms maintains positive margin
+        // even against worst-case 4800-baud CAT T 0 (~150 ms) + 80 ms WASAPI/CoreAudio drain
+        // (~470 ms unkey), while still saving 600 ms/RTT vs the 680 ms legacy guard.
+        Duration::from_millis(380)
+    }
+
+    fn supports_fast_turn(&self) -> bool {
+        self.ptt_tail_ms <= 60.0
     }
 
     fn post_sack_yield(&self) -> Duration {
@@ -3695,7 +3710,9 @@ mod tests {
     /// change the beacon's own outcome.
     #[test]
     fn refused_engine_tx_during_ohfd_beacon_reports_aborted_and_beacon_keeps_status() {
-        let Some(be) = open_null_backend() else { return };
+        // The ALSA `null` sink drains faster than real time; use a short lead wait so the
+        // concurrent engine TX reliably lands while the beacon owns the transmitter.
+        let Some(be) = open_null_backend_with_lead(300.0) else { return };
         let be = Arc::new(be);
         // Previous engine TX left "keyed, not aborted" behind.
         be.last_tx_keyed.store(true, Ordering::SeqCst);

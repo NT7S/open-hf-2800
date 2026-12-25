@@ -124,6 +124,7 @@ FLAG_URGENT = 0x10
 FLAG_RV_SHIFT = 5
 FLAG_RV_MASK = 0x03
 FLAG_NARROW_V2 = 0x20  # On CONNECT/CONN_ACK: Phase B narrow_v2 cap; on compact SACK + FLAG_NARROW: N0/N1H/N2H/N4/N5 rec_gear
+FLAG_FAST_TURN = 0x40  # On CONNECT/CONN_ACK: trimmed TX-tail fast turnaround + progressive long-burst SRO tracking
 FLAG_NARROW = 0x80
 FLAG_TX_EPOCH = 0x80
 

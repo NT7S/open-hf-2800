@@ -670,9 +670,13 @@ pub fn track_fine_cfo_and_sro_from_uws(
     let mut uw_weights = vec![1e-12f64; n_uws];
     let mut mags = vec![0.0f64; n_sh];
 
+    let mut track_offset_samp = 0.0f64;
+    let mut track_peak_ref = 0.0f64;
     for k in 0..n_uws {
         let nom_f = payload_start_sample + ((k * n_block * sps) as f64);
-        let nom = nom_f.round() as isize;
+        // Progressively track cumulative SRO sample drift so long bursts (8-12 s) at high
+        // soundcard SRO (up to +/-150 ppm -> +/-3.6 symbols) stay centered in the +/-1.5 sym window.
+        let nom = (nom_f + track_offset_samp).round() as isize;
         let mut best_m2 = -1.0f64;
         let mut best_c = Complex64::new(0.0, 0.0);
         let mut best_sh_i = 0usize;
@@ -704,9 +708,20 @@ pub fn track_fine_cfo_and_sro_from_uws(
             0.0
         };
         let best_sh = -search_half + (best_sh_i as isize);
-        uw_peaks_samp[k] = ((nom + best_sh) as f64) + frac - nom_f;
+        let peak_off = ((nom + best_sh) as f64) + frac - nom_f;
+        uw_peaks_samp[k] = peak_off;
         uw_corrs[k] = best_c;
         uw_weights[k] = best_m2.max(1e-12);
+
+        if k == 0 {
+            track_peak_ref = best_m2.max(1e-12);
+            track_offset_samp = peak_off.clamp(-(sps as f64), sps as f64);
+        } else if best_m2 >= 0.15 * track_peak_ref {
+            track_peak_ref = 0.85 * track_peak_ref + 0.15 * best_m2;
+            let delta = (peak_off - track_offset_samp).clamp(-0.35 * (sps as f64), 0.35 * (sps as f64));
+            let env_lim = (1.0 + 250e-6 * ((k * n_block) as f64)) * (sps as f64);
+            track_offset_samp = (track_offset_samp + 0.35 * delta).clamp(-env_lim, env_lim);
+        }
     }
 
     let mut mean_adj = Complex64::new(0.0, 0.0);

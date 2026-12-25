@@ -86,9 +86,9 @@ struct Cli {
     audio_out: String,
     #[arg(long, default_value_t = 0.5)]
     tx_gain: f64,
-    #[arg(long, default_value_t = 120.0)]
+    #[arg(long, default_value_t = 60.0)]
     ptt_lead_ms: f64,
-    #[arg(long, default_value_t = 120.0)]
+    #[arg(long, default_value_t = 40.0)]
     ptt_tail_ms: f64,
     #[arg(long, default_value_t = 25.0)]
     tx_timeout: f64,

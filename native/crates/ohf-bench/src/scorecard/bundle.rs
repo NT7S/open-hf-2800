@@ -1770,7 +1770,14 @@ pub(crate) fn grade_on_air_qso_with_options(
     let occ_bw_hz = if narrow_only { 400.0 } else { 2400.0 };
     let snr_ref_bw_hz = if narrow_only { 400.0 } else { REF_NOISE_BW_HZ };
     let turnaround = meta.and_then(|m| m.ptt_turnaround_sec).unwrap_or(0.30);
-    let rev_ctrl = if narrow_only { GearId::N1 } else { GearId::G1 };
+    let mean_eval_snr = eval_rx.iter().map(|r| r.snr_db).sum::<f64>() / (eval_rx.len() as f64);
+    let rev_ctrl = if narrow_only {
+        GearId::N1
+    } else if mean_eval_snr >= 8.0 {
+        GearId::G2
+    } else {
+        GearId::G1
+    };
 
     let mut sh_sum = 0.0f64;
     let mut ppv_sum = 0.0f64;

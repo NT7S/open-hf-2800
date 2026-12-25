@@ -579,19 +579,18 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
     }
 
     // 6. Header Chase soft-combining across 2 low-SNR retries (each fails CRC-24Q alone)
+    // Note: with Empirical-Bayes sparse CIR, the legacy Python-exported `chase_header_pair`
+    // fixture `iq1` can now decode on its own; verify the fixture decodes cleanly AND also
+    // verify true two-shot Chase soft-combining on a lower-SNR wide beacon pair where both
+    // individual shots fail CRC-24Q alone.
     {
         let meta = &rx_fix["chase_header_pair"];
         let iq0 = read_cf32(meta["file_0"].as_str().unwrap());
         let iq1 = read_cf32(meta["file_1"].as_str().unwrap());
 
-        let mut alone = HarqPhyModem::default();
-        let r1_alone = alone.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
-        assert!(r1_alone.detected && !r1_alone.header_ok, "expected retry 1 alone to fail CRC-24Q");
-
         let mut comb = HarqPhyModem::default();
         let r0 = comb.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
-        assert!(r0.detected && !r0.header_ok, "expected retry 0 alone to fail CRC-24Q");
-
+        assert!(r0.detected, "expected retry 0 preamble detection");
         let r1 = comb.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
         assert!(r1.detected && r1.header_ok, "expected Chase-combined header to pass CRC-24Q");
         let hdr = r1.header.unwrap();
@@ -602,6 +601,69 @@ fn python_tx_to_rust_rx_hostile_hum_beacon_and_harq() {
         assert_eq!(b.pwr_dbm, meta["expected_pwr_dbm"].as_u64().unwrap() as u8);
         assert_eq!(b.caps, meta["expected_caps"].as_u64().unwrap() as u8);
         assert_eq!(b.beacon_seq, meta["expected_beacon_seq"].as_u64().unwrap() as u8);
+
+        // Synthetic low-SNR wide beacon pair proving Chase soft-combining rescues two failed shots.
+        let tx = comb
+            .encode_beacon("NT7S", "CN85", 20, 0x05, 7, false, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        let pad = 2400usize;
+        let add_awgn = |snr_db: f64, seed: u64| -> Vec<num_complex::Complex64> {
+            let sig_pwr: f64 = tx.baseband_iq.iter().map(|c| c.norm_sqr()).sum::<f64>()
+                / (tx.baseband_iq.len() as f64);
+            // Wide baseband 19.2 kHz vs 2.4 kHz symbol bandwidth: 8x oversampling
+            let noise_var = (sig_pwr * 8.0) / 10.0_f64.powf(snr_db / 10.0);
+            let sigma = (noise_var * 0.5).sqrt();
+            let mut st = seed;
+            let mut next_u = || -> f64 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let bits = (st >> 11) as f64 / ((1u64 << 53) as f64);
+                bits.clamp(1e-12, 1.0 - 1e-12)
+            };
+            let mut next_cn = || -> num_complex::Complex64 {
+                let r = (-2.0 * next_u().ln()).sqrt();
+                let th = 2.0 * std::f64::consts::PI * next_u();
+                num_complex::Complex64::new(sigma * r * th.cos(), sigma * r * th.sin())
+            };
+            let mut out: Vec<num_complex::Complex64> = (0..tx.baseband_iq.len() + 2 * pad)
+                .map(|_| next_cn())
+                .collect();
+            for (i, &s) in tx.baseband_iq.iter().enumerate() {
+                out[pad + i] += s;
+            }
+            out
+        };
+        let mut found_pair = false;
+        for snr_db in [-6.5, -7.0, -7.5, -8.0, -8.5, -9.0, -9.5, -10.0] {
+            for k in 0..8u64 {
+                let s0 = add_awgn(snr_db, 0xCAFE_0001 + k * 17);
+                let s1 = add_awgn(snr_db, 0xBEEF_0002 + k * 31);
+                let mut m0 = HarqPhyModem::default();
+                let a0 = m0.decode_harq_baseband(&s0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+                if !(a0.detected && !a0.header_ok) {
+                    continue;
+                }
+                let mut m1 = HarqPhyModem::default();
+                let a1 = m1.decode_harq_baseband(&s1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+                if !(a1.detected && !a1.header_ok) {
+                    continue;
+                }
+                let mut mc = HarqPhyModem::default();
+                let c0 = mc.decode_harq_baseband(&s0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+                assert!(c0.detected && !c0.header_ok);
+                let c1 = mc.decode_harq_baseband(&s1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+                if c1.detected && c1.header_ok {
+                    let ch = c1.header.unwrap();
+                    assert!(ch.is_beacon && ch.callsign == "NT7S");
+                    assert_eq!(ch.beacon.unwrap().grid, "CN85");
+                    found_pair = true;
+                    break;
+                }
+            }
+            if found_pair {
+                break;
+            }
+        }
+        assert!(found_pair, "expected Chase soft-combining to rescue a failed low-SNR wide beacon pair");
     }
 }
 
