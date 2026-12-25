@@ -1210,6 +1210,90 @@ in-band floor as muted.
 - Whether VARA HF / PACTOR actually ignore passive occupancy after connect; that comparison is
   from the PR text, not from those modems on this host.
 
+### Re-review of `9ad082d` (2026-12-25)
+
+Jason asked to look over Gemini's changes. Re-reviewed `fix/connected-lbt-and-busy-squelch-guard`
+at `9ad082d6c61abd20891fe3d615030f035e261efc` against the earlier notes on `bd676cb`. One new
+commit: `9ad082d` (`fix(busy,l2,bench): sub5_db squelch gate, burst-held status visibility, and
+B5 pre-connect LBT`). No GitHub review, inline comment, or conversation reply on PR `#141`, and
+no notes-PR reply. Gemini did not update `GEMINI.md` on the reviewed branch. The PR body was
+rewritten. Review only: the feature branch was not edited.
+
+**What changed:** the relative-floor mute (`< -58 dBFS` and `>= 24 dB` below the learned floor,
+with 4 s flat-spectrum recovery) was replaced by `raw_total_db < -58` and `sub5_db < -110`
+(`modem/open_hf_l2/rig_io.py` lines 1425–1434; `native/crates/ohf-rig/src/busy.rs` lines
+1674–1687). Mute now clears `last_crest_db`. Burst-held `CONNECTED` DATA is listed in
+`tx_waiting_busy`. B5's QRM window moved from `t=10..25 s` to `t=0..15 s`, and
+`docs/benchmark-scenarios.md` now describes pre-connect `CONNECT` LBT. Wide `CONNECTED` DATA
+still ignores passive passband BUSY.
+
+**Earlier findings:**
+
+1. **High, still present.** Wide `CONNECTED` DATA still keys over passive passband occupancy.
+   `_connected_data_held()` still returns only `session_burst_active()`
+   (`link_engine.py` lines 2563–2567; `engine.rs` lines 6019–6020). Probe on this head: Wide
+   `CONNECTED`, `forced_rx_active=True`, no burst → `frames_tx=1`. The updated tests still
+   require that transmit. B5 no longer measures a connected Wide hold; it now holds `CONNECT`
+   during `t=0..15 s`.
+2. **High, fixed for the original broadband probe.** The same weak 1200 Hz occupancy at about
+   `-67.7 dBFS` after a `-28 dBFS` learn now trips BUSY: `139/141` hops, branch `tonal+peak`,
+   floor adapts to `-67.8`. The weaker `-73.8 dBFS` case trips `138/141`. Immediate 2 s weak CW
+   trips `44/47`. The new tests cover `-68` and `-74 dBFS` carriers on `-70/-80 dBFS` noise.
+   The replacement gate introduces the new High items below.
+3. **Medium, fixed.** Burst-held Wide `CONNECTED` DATA now surfaces. Probe: overlapping 600 Hz
+   burst, `frames_tx` stays 1, `tx_waiting_busy=True`, `tx_waiting_desc='DATA (link with HB9AUR)'`.
+   Passive BUSY still leaves `tx_waiting_busy=False`. Tests:
+   `test_wide_connected_data_bypasses_passive_busy_while_connect_obeys_issue_140` and the Rust
+   `#62` test.
+4. **Medium, partly fixed.** `docs/benchmark-scenarios.md` line 92 now matches the new B5 window
+   and the connected-session rule. `GEMINI.md` line 599 on `main` and on the reviewed branch
+   still says Wide sessions keep passband LBT.
+5. **Medium, still present.** Outbound `CONNECT` still obeys passive BUSY. Probe: `frames_tx=0`,
+   `tx_waiting_desc='CONNECT (link with HB9AK)'`. A scanning false BUSY on live audio still
+   blocks a new session.
+6. **Medium, withdrawn.** The PR body now says the existing in-flight pre-TX `has_pending_rx()`
+   gate still defers a keyed frame, and no longer claims that `_connected_data_held()` itself
+   checks `has_pending_rx()`.
+7. **Low, fixed.** Mute clears `last_crest_db` (`rig_io.py` line 1442; `busy.rs` line 1695).
+   Probe: crest after the digital squelch fixture is `0.0`. The Python and Rust `#140` tests
+   assert that clear.
+
+**New findings:**
+
+**High:**
+
+8. **The `sub5_db < -110` gate hides a real carrier that occupies fewer than five subbands
+   when in-band total is below `-58 dBFS`.** A hop is muted when total `< -58` and the fifth
+   strongest subband is below `-110` (`rig_io.py` lines 1431–1434; `busy.rs` lines 1685–1687).
+   Failure case: after a `-28 dBFS` learn, feed a 1200 Hz carrier on near-silent noise
+   (`-100 dBFS` leak). Measured total `-68.0 dBFS`, only 2 subbands above `-110`, `sub5=-122.6`.
+   This head: `busy=False`, `0/141` hops, floor stays `-41.5`. `main` on the same samples:
+   `busy=True`, `139/141`, branch `tonal+peak`. A second case: learn fails on `-90 dBFS` noise
+   (`last_total=-102.4`, below `min_signal_db`), then a carrier raises total to `-62.5` with
+   only 4 subbands above `-110` (`sub5=-114.5`). This head: `busy=False`, floor stays unset.
+   `main` and `bd676cb`: `busy=True`, `92/94` hops, branch `peak`. The PR body says the gate
+   never hides real weak carriers; these two probes do.
+9. **Squelch residual that is quiet but not digitally silent false-trips BUSY again, so the
+   `#140` HB9AUR case is only covered for the digital-silence fixture.** `#140` reported
+   squelched RX from `-61` to `-142 dBFS`. The new gate mutes only when most subbands sit
+   below `-110`. Failure case: after a `-28 dBFS` learn, feed `-70 dBFS` broadband residual
+   plus the same `2e-4` hum spur used by the `#140` test. All 34 subbands stay above `-110`
+   (`sub5=-95.0`), total `-77.7`. This head: `busy=True`, `91/94` hops, branch `tonal+peak`,
+   floor stays `-42.1`. `bd676cb` on the same samples: `busy=False`, `0/94`. `main` also
+   false-trips. The digital fixture (`1e-6` noise plus that hum) still stays clear on this
+   head. Field WAVs were not available, so whether HB9AUR's squelch was digital silence or
+   residual passband noise is unverified; residual at the reported levels is not muted.
+
+**Verified on `9ad082d`:** Python `test_m2_review_hardening.py`, `test_m3_review_hardening.py`,
+and `test_issue62_shared_radio.py` passed. Rust `busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140`,
+`engine::tests::connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`,
+`busy_replay_matches_python_golden`, and clippy `-D warnings` on `ohf-l2` and `ohf-rig` passed.
+A 500 Hz brickwall around the original weak-carrier probe still tripped BUSY (`138/141`).
+GitHub CI on `9ad082d` was still running at re-review time.
+
+**Could not verify:** full local workspace tests, a B5 bench run, on-air radio, the `#140`
+field WAVs, and the GUI.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
