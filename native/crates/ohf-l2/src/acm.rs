@@ -591,7 +591,7 @@ impl AcmController {
         rx_evm_db: Option<f64>,
         peer_recommended_gear: Option<GearId>,
     ) -> GearId {
-        if self.narrow_only || self.mode == AcmMode::Ml {
+        if self.narrow_only {
             return self.update_from_feedback(rx_snr_db, rx_evm_db, peer_recommended_gear, true, 0);
         }
         let was_initial = self.snr_ewma_db.is_none();
@@ -786,12 +786,15 @@ impl AcmController {
             // falls below `cur_min_snr`, post-EQ EVM is degraded (e.g. PA clipping / multipath),
             // or the GBDT persistently recommends a lower gear for 2 consecutive clean ACKs
             // (catching non-SNR impairments like CW QRM, narrow IF rolloff, or Doppler flutter).
-            let ml_active = self.mode == AcmMode::Ml && !(self.narrow_only && self.extended_narrow);
+            let ml_active = self.mode == AcmMode::Ml;
             let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
             let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
             let evm_degraded = rx_evm_db
-                .filter(|e| e.is_finite() && *e < 0.0)
-                .is_some_and(|e| -e < cur_min_snr + 4.5);
+                .filter(|e| e.is_finite() && *e < -1.0)
+                .is_some_and(|e| {
+                    -e < cur_min_snr + 2.0
+                        || (rx_snr_db.is_some_and(|s| (s + e) > 3.5) && -e < cur_min_snr + 4.5)
+                });
             let ml_proactive_drop = ml_active
                 && (rx_snr_db.is_some_and(|s| s < cur_min_snr)
                     || evm_degraded
@@ -821,7 +824,7 @@ impl AcmController {
             self.consecutive_rv0_acks = 0;
         } else if target_idx > self.current_idx {
             self.consecutive_lower_recs = 0;
-            let ml_active = self.mode == AcmMode::Ml && !(self.narrow_only && self.extended_narrow);
+            let ml_active = self.mode == AcmMode::Ml;
             let ladder = self.ladder();
             let survival_floor = if self.narrow_only {
                 self.current_idx == 0
@@ -834,18 +837,29 @@ impl AcmController {
             if ml_active {
                 // In ML mode, receiver-side GBDT recommendations already embed EWMA, trend,
                 // volatility, Doppler, multipath, PA distortion, QRN, and CW-QRM margins.
-                if is_initial_feedback && rx_snr_db.is_some() {
-                    // Initial handshake (CONNECT/CONN_ACK): jump directly to the peer's
-                    // calibrated ML recommendation when an outbound SNR report is present
-                    // (inbound-only `handle_connect` passes `rx_snr_db = None` and must never
-                    // upshift an asymmetric responder before hearing how its own TX arrives).
-                    self.current_idx = target_idx;
+                if is_initial_feedback && rx_snr_db.is_some() && self.narrow_only {
+                    // Narrow initial handshake (CONNECT/CONN_ACK): jump directly to the peer's
+                    // calibrated recommendation (guarding high-PAPR 32/64-APSK N4/N5 unless
+                    // low-PAPR CONNECT EVM proves linear headroom). Wide CONNECT handshakes
+                    // use `apply_conn_ack_feedback` so fading/echo/CW paths keep the +1/+2 ramp
+                    // while clean flat paths jump directly to G6/G7.
+                    let mut init_idx = target_idx;
+                    if self.extended_narrow {
+                        let n2h_idx = self.index_of(GearId::N2H).unwrap_or(init_idx);
+                        let high_apsk_ok = rx_snr_db.is_some_and(|s| {
+                            rx_evm_db.is_some_and(|e| e.is_finite() && e <= -18.0 && (s + e) <= 3.0)
+                        });
+                        if init_idx > n2h_idx && !high_apsk_ok {
+                            init_idx = n2h_idx.max(self.current_idx);
+                        }
+                    }
+                    self.current_idx = init_idx.max(self.current_idx);
                     self.consecutive_rv0_acks = 0;
                 } else if !is_initial_feedback && survival_floor && self.consecutive_rv0_acks == 1 {
                     let step = if target_idx >= self.current_idx + 2
                         && rx_snr_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
-                                && s >= ladder[self.current_idx + 2].min_snr_db + 2.5
+                                && s >= ladder[self.current_idx + 2].upshift_snr_db + 1.0
                         }) {
                         2
                     } else {
@@ -854,15 +868,23 @@ impl AcmController {
                     self.current_idx = (self.current_idx + step).min(target_idx);
                     self.consecutive_rv0_acks = 0;
                 } else if !is_initial_feedback && self.consecutive_rv0_acks >= 1 {
+                    let steady = self.is_outbound_steady();
+                    let next_up = |i: usize| {
+                        if steady {
+                            ladder[i].steady_upshift_snr_db()
+                        } else {
+                            ladder[i].upshift_snr_db
+                        }
+                    };
                     let jump2 = target_idx >= self.current_idx + 2
                         && rx_snr_db.is_some_and(|s| {
                             self.current_idx + 2 < ladder.len()
-                                && s >= ladder[self.current_idx + 2].min_snr_db + 2.0
+                                && s >= next_up(self.current_idx + 2) + 1.0
                         });
                     let step1_confident = self.consecutive_rv0_acks >= 2
                         || self.snr_ewma_db.is_some_and(|s| {
                             self.current_idx + 1 < ladder.len()
-                                && s >= ladder[self.current_idx + 1].min_snr_db + 1.5
+                                && s >= next_up(self.current_idx + 1) + 0.5
                         });
                     if jump2 {
                         self.current_idx = (self.current_idx + 2).min(target_idx);
@@ -1396,16 +1418,16 @@ mod tests {
             GearId::G0,
             "ML survival-floor G0 must not upshift on inbound CONNECT without outbound SNR"
         );
-        // AcmMode::Ml on Phase B (narrow_only && extended_narrow) defers to Classic Phase B
-        // sender policy so `ml_proactive_drop` does not break multipath EVM hysteresis hold.
+        // AcmMode::Ml on Phase B (narrow_only && extended_narrow) runs active ML sender policy
+        // while preserving hysteresis hold on clean multipath EVM (no spurious proactive drop).
         let mut ml_pb = AcmController::new(GearId::N1, GearId::G0, GearId::N5, true, true, 0.35)
             .with_mode(AcmMode::Ml);
         assert_eq!(
             ml_pb.update_from_feedback(Some(17.5), Some(-20.0), Some(GearId::N4), true, 0),
             GearId::N4
         );
-        // SNR=15.5 (>= N4 min_snr 15.2) with moderate multipath EVM=-18.5 (< 15.2+4.5=19.7):
-        // Classic hysteresis holds N4 on a 1-gear peer dip instead of triggering ml_proactive_drop.
+        // SNR=15.5 (>= N4 min_snr 15.2) with clean EVM=-18.5 (>= 15.2+2.0=17.2, snr+evm=-3.0):
+        // hysteresis holds N4 on a single 1-gear peer dip instead of ping-ponging.
         assert_eq!(
             ml_pb.update_from_feedback(Some(15.5), Some(-18.5), Some(GearId::N2H), true, 0),
             GearId::N4

@@ -33,7 +33,7 @@ use crate::acm::{
     recommend_narrow_gear_for_channel, recommend_narrow_gear_for_channel_ext, AcmController,
 };
 use crate::ml_acm::{
-    ml_recommend_gear, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
+    ml_recommend_gear_ext, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
 };
 use crate::backend::{L2RigBackend, RxBurstPacket};
 use crate::bulletin::{
@@ -2862,28 +2862,43 @@ impl EngineState {
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
-        if (!use_narrow && heard_narrow) || allow_nv2 {
+        if !use_narrow && heard_narrow {
             // Datagen trains one ladder per trajectory and never labels a wide session hearing
-            // a 400-baud narrow (G0/N1) burst, nor the Phase B 7-rung extended narrow ladder.
-            // Preserve Classic's calibrated recommendation directly.
+            // a 400-baud narrow (G0/N1) burst. Preserve Classic's calibrated recommendation directly.
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
         let hist = hist.expect("observed above for non-narrow-in-wide");
-        let (lo, hi) = if use_narrow == self.acm.narrow_only {
+        let (lo, hi) = if use_narrow == self.acm.narrow_only
+            && (!use_narrow || allow_nv2 == self.acm.extended_narrow)
+        {
             (self.acm.min_idx, self.acm.max_idx)
         } else if use_narrow {
-            (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
+            if allow_nv2 {
+                (0, crate::acm::NARROW_GEAR_LADDER.len() - 1)
+            } else {
+                (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
+            }
         } else {
             (0, crate::acm::GEAR_LADDER.len() - 1)
         };
-        let ml_dec = ml_recommend_gear(rx, &hist, use_narrow, lo, hi);
+        let ml_dec = ml_recommend_gear_ext(rx, &hist, use_narrow, allow_nv2, lo, hi);
         self.last_ml_decision = Some(ml_dec);
         let effective_ml_rec = if allow_ml_upshift_above_classic {
             ml_dec.rec_gear
+        } else if self.rx_channel_tracker.len() <= 1 {
+            // Initial 1-frame CONNECT handshake (`G1`/`N1` short BPSK probe with zero rolling
+            // history): use Classic's calibrated handshake recommendation (avoids out-of-distribution
+            // BPSK hard-decision EVM bias on narrow IF filters and high-SNR cold starts), then let
+            // ML drive every subsequent DATA_BURST once real multi-subframe telemetry exists.
+            classic_rec
         } else {
             let ladder = if use_narrow {
-                &crate::acm::NARROW_GEAR_LADDER_LEGACY[..]
+                if allow_nv2 {
+                    &crate::acm::NARROW_GEAR_LADDER[..]
+                } else {
+                    &crate::acm::NARROW_GEAR_LADDER_LEGACY[..]
+                }
             } else {
                 &crate::acm::GEAR_LADDER[..]
             };
@@ -16841,6 +16856,29 @@ mod tests {
             assert_eq!(
                 h.dt_since_prev_sec, 0.0,
                 "ml -> classic -> ml must reset RxChannelTracker"
+            );
+        }
+
+        // 7. Phase B 7-rung narrow (`narrow_only && peer_narrow_v2`) runs active ML (`gbdt-v2`),
+        //    populating `last_ml_decision` and selecting N4/N5 on strong clean narrow bursts.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.narrow_only = true;
+            st.peer_narrow_v2 = true;
+            st.acm.narrow_only = true;
+            st.acm.set_extended_narrow(true);
+            st.rx_channel_tracker.reset();
+            st.last_ml_decision = None;
+            let rx_pb_hi = make_rx(24.0, -23.0, GearId::N2H, true);
+            let (_, pb_rec) =
+                st.reply_and_rec_gear_for_session_locked(100.0, &rx_pb_hi, true, GearId::N1, true);
+            let dec = st
+                .last_ml_decision
+                .expect("Phase B narrow ML must populate last_ml_decision");
+            assert_eq!(dec.rec_gear, pb_rec);
+            assert!(
+                matches!(pb_rec, GearId::N4 | GearId::N5),
+                "Phase B narrow ML at +24 dB clean should recommend N4/N5, got {pb_rec:?}"
             );
         }
     }

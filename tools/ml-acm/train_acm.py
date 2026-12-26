@@ -55,6 +55,8 @@ FEATURE_NAMES = [
     "cand_min_snr_db",
     "snr_margin_vs_cand",
     "ewma_margin_vs_cand",
+    "extended_narrow",
+    "cand_net_bps",
 ]
 
 
@@ -190,10 +192,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--version", type=str, default="gbdt-v1")
-    ap.add_argument("--trees", type=int, default=64)
-    ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--lr", type=float, default=0.08)
+    ap.add_argument("--version", type=str, default="gbdt-v2")
+    ap.add_argument("--trees", type=int, default=100)
+    ap.add_argument("--depth", type=int, default=5)
+    ap.add_argument("--lr", type=float, default=0.06)
+    ap.add_argument("--dump-fixtures", type=int, default=5)
     args = ap.parse_args()
 
     X, trajs, y0, y01 = load_dataset(args.csv)
@@ -225,6 +228,19 @@ def main():
     ]
     args.out.write_text("\n".join(rust_src) + "\n")
     print(f"Wrote {args.out} ({len(n0) + len(n01)} total GbdtNode entries)")
+
+    if args.dump_fixtures > 0:
+        X_va = X[val_mask]
+        # Pick evenly spaced validation rows covering wide, legacy narrow, and Phase B narrow
+        step = max(1, X_va.shape[0] // args.dump_fixtures)
+        idxs = [min(i * step, X_va.shape[0] - 1) for i in range(args.dump_fixtures)]
+        sample = X_va[idxs]
+        p0_f = py_eval_exported(b0, t0, n0, sample)
+        p01_f = py_eval_exported(b01, t01, n01, sample)
+        print("\n// Rust parity fixtures (paste into ml_acm.rs):")
+        for row, p0v, p01v in zip(sample, p0_f, p01_f):
+            vals = ", ".join(f"{float(v):.5f}" for v in row)
+            print(f"            ([{vals}], {float(p0v):.6f}_f32, {float(p01v):.6f}_f32),")
 
 
 if __name__ == "__main__":

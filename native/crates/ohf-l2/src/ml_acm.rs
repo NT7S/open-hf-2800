@@ -15,11 +15,11 @@ use ohf_phy::HarqRxResult;
 use ohf_proto::GearId;
 use serde::{Deserialize, Serialize};
 
-use crate::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
+use crate::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use crate::engine::NARROW_SNR_OFFSET_DB;
 
 /// Number of causal input features fed into the compiled GBDT models.
-pub const ML_ACM_NUM_FEATURES: usize = 26;
+pub const ML_ACM_NUM_FEATURES: usize = 28;
 
 /// Human-readable feature names (exact order matching `extract_ml_features` and `train_acm.py`).
 pub const ML_ACM_FEATURE_NAMES: [&str; ML_ACM_NUM_FEATURES] = [
@@ -49,6 +49,8 @@ pub const ML_ACM_FEATURE_NAMES: [&str; ML_ACM_NUM_FEATURES] = [
     "cand_min_snr_db",
     "snr_margin_vs_cand",
     "ewma_margin_vs_cand",
+    "extended_narrow",
+    "cand_net_bps",
 ];
 
 /// Runtime ACM policy mode.
@@ -165,7 +167,7 @@ impl GbdtModel {
     }
 }
 
-#[allow(clippy::excessive_precision)]
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
 mod weights {
     use super::{GbdtModel, GbdtNode};
     include!("ml_acm_weights.rs");
@@ -423,11 +425,12 @@ pub fn h_profile_stats(h_db: &[f32]) -> (f32, f32, f32) {
     (span, edge_rolloff, var.sqrt().clamp(0.0, 20.0))
 }
 
-/// Extract the exact 26-element causal feature vector for `(rx, hist, candidate_gear)`.
+/// Extract the exact 28-element causal feature vector for `(rx, hist, candidate_gear)`.
 pub fn extract_ml_features(
     rx: &HarqRxResult,
     hist: &RxHistorySummary,
     use_narrow: bool,
+    extended_narrow: bool,
     cand_idx: usize,
     cand_profile: &GearProfile,
 ) -> [f32; ML_ACM_NUM_FEATURES] {
@@ -454,6 +457,7 @@ pub fn extract_ml_features(
     };
     let cw_bins = (rx.cw_notched_bins as f32).clamp(0.0, 64.0);
     let cand_min_snr = cand_profile.min_snr_db as f32;
+    let ext_narrow = use_narrow && extended_narrow;
 
     [
         hist.norm_snr_db,
@@ -482,32 +486,54 @@ pub fn extract_ml_features(
         cand_min_snr,
         hist.norm_snr_db - cand_min_snr,
         hist.snr_ewma - cand_min_snr,
+        if ext_narrow { 1.0 } else { 0.0 },
+        cand_profile.net_bps as f32,
     ]
 }
 
-/// Full `DATA_BURST` (`max_subframes * max_chunk_bytes`) payload bytes and realistic round-trip
-/// air + turnaround + SACK cycle duration (seconds) for renewal-reward goodput scoring.
-fn expected_cycle_sec(gear: GearId, narrow_session: bool) -> (f64, f64) {
+/// Full `DATA_BURST` (`max_subframes * max_chunk_bytes`) payload bytes and realistic v0.6.2
+/// round-trip air + fast-turnaround + SACK cycle duration (seconds) for renewal-reward scoring.
+fn expected_cycle_sec(gear: GearId, narrow_session: bool, extended_narrow: bool) -> (f64, f64) {
     // (full_burst_payload_bytes, single_rv0_round_trip_sec)
+    // - Wide v0.6.2 uses FLAG_FAST_TURN (~0.45 s turnarounds + ~0.85 s G1/G2 SACK).
+    // - Phase B narrow (extended_narrow = true) uses Compact Narrow Short-SACK (~1.54 s + ~0.9 s turn).
+    // - Legacy narrow (extended_narrow = false) uses full N1 L2 SACK (~4.34 s + ~1.2 s turn).
     // Note: in a wide session, N1 carries extra narrow-bridge turnaround/fallback overhead
     // relative to wide G1, intentionally biasing wide sessions to prefer G1 when both decode.
+    let ext_narrow = narrow_session && extended_narrow;
     match gear {
-        GearId::G0 => if narrow_session { (96.0, 26.0) } else { (48.0, 13.8) },
-        GearId::N0 => (304.0, 21.4),
-        GearId::N1 => if narrow_session { (384.0, 23.6) } else { (96.0, 11.8) },
-        GearId::N1H => (820.0, 21.2),
-        GearId::N2 => (800.0, 22.8), // legacy-only: ML runs on legacy sessions (full N1 SACK)
-        GearId::N2H => (1440.0, 21.4),
-        GearId::N3 => (1344.0, 23.6), // legacy-only: ML runs on legacy sessions (full N1 SACK)
-        GearId::N4 => (1920.0, 21.3),
-        GearId::N5 => (2880.0, 21.2),
-        GearId::G1 => (256.0, 5.5),
-        GearId::G2 => (1024.0, 6.4),
-        GearId::G3 => (1792.0, 5.7),
-        GearId::G4 => (3200.0, 6.2),
+        GearId::G0 => {
+            if ext_narrow {
+                (112.0, 15.2)
+            } else if narrow_session {
+                (96.0, 17.5)
+            } else {
+                (48.0, 12.8)
+            }
+        }
+        GearId::N0 => (304.0, 17.8),
+        GearId::N1 => {
+            if ext_narrow {
+                (408.0, 17.6)
+            } else if narrow_session {
+                (384.0, 20.5)
+            } else {
+                (256.0, 11.4)
+            }
+        }
+        GearId::N1H => (820.0, 18.2),
+        GearId::N2 => (800.0, 20.8),
+        GearId::N2H => (1440.0, 18.5),
+        GearId::N3 => (1344.0, 22.0),
+        GearId::N4 => (1920.0, 18.6),
+        GearId::N5 => (2880.0, 18.6),
+        GearId::G1 => (256.0, 4.9),
+        GearId::G2 => (1024.0, 5.9),
+        GearId::G3 => (1792.0, 5.3),
+        GearId::G4 => (3200.0, 6.0),
         GearId::G5 => (4160.0, 5.9),
-        GearId::G6 => (4800.0, 5.7),
-        GearId::G7 => (6480.0, 6.4),
+        GearId::G6 => (4800.0, 5.4),
+        GearId::G7 => (6480.0, 6.1),
     }
 }
 
@@ -522,10 +548,24 @@ pub struct MlAcmDecision {
 
 /// Evaluate all allowed candidate gears on the active ladder `[min_idx..=max_idx]` using the
 /// compiled GBDT models and return the expected-goodput-optimal gear subject to survival guardrails.
+/// (Wide sessions and legacy 4-rung narrow sessions; see [`ml_recommend_gear_ext`] for Phase B.)
 pub fn ml_recommend_gear(
     rx: &HarqRxResult,
     hist: &RxHistorySummary,
     use_narrow: bool,
+    min_idx: usize,
+    max_idx: usize,
+) -> MlAcmDecision {
+    ml_recommend_gear_ext(rx, hist, use_narrow, false, min_idx, max_idx)
+}
+
+/// Evaluate all allowed candidate gears on the active ladder (`GEAR_LADDER`,
+/// `NARROW_GEAR_LADDER_LEGACY`, or Phase B `NARROW_GEAR_LADDER` when `use_narrow && extended_narrow`).
+pub fn ml_recommend_gear_ext(
+    rx: &HarqRxResult,
+    hist: &RxHistorySummary,
+    use_narrow: bool,
+    extended_narrow: bool,
     min_idx: usize,
     max_idx: usize,
 ) -> MlAcmDecision {
@@ -535,32 +575,40 @@ pub fn ml_recommend_gear(
         rx,
         hist,
         use_narrow,
+        extended_narrow,
         min_idx,
         max_idx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ml_recommend_gear_with_models(
     rv0_model: &GbdtModel,
     rv01_model: &GbdtModel,
     rx: &HarqRxResult,
     hist: &RxHistorySummary,
     use_narrow: bool,
+    extended_narrow: bool,
     min_idx: usize,
     max_idx: usize,
 ) -> MlAcmDecision {
+    let ext_narrow = use_narrow && extended_narrow;
     let ladder: &[GearProfile] = if use_narrow {
-        &NARROW_GEAR_LADDER_LEGACY
+        if ext_narrow {
+            &NARROW_GEAR_LADDER
+        } else {
+            &NARROW_GEAR_LADDER_LEGACY
+        }
     } else {
         &GEAR_LADDER
     };
     let lo = min_idx.min(ladder.len() - 1);
     let hi = max_idx.min(ladder.len() - 1).max(lo);
 
-    // Hard physical safety guardrail: delay spread >= 2.25 ms exceeds the wide 4.58 ms equalizer
-    // horizon (same invariant as Classic ACM's long-path echo G0 hold).
+    // Hard physical safety guardrail: delay spread >= 3.25 ms exceeds the v0.6.2 wide 6.25 ms
+    // equalizer horizon (same invariant as Classic ACM's long-path echo narrow hold in `engine.rs`).
     let mut eff_hi = hi;
-    if !use_narrow && rx.delay_spread_ms.is_finite() && rx.delay_spread_ms >= 2.25 {
+    if !use_narrow && rx.delay_spread_ms.is_finite() && rx.delay_spread_ms >= 3.25 {
         if let Some(n1_i) = ladder.iter().position(|g| g.gear_id == GearId::N1) {
             eff_hi = eff_hi.min(n1_i.max(lo));
         } else {
@@ -571,7 +619,7 @@ pub(crate) fn ml_recommend_gear_with_models(
     let mut best_safe: Option<(usize, f64, f32, f32)> = None;
 
     for (idx, gp) in ladder.iter().enumerate().take(eff_hi + 1).skip(lo) {
-        let feats = extract_ml_features(rx, hist, use_narrow, idx, gp);
+        let feats = extract_ml_features(rx, hist, use_narrow, ext_narrow, idx, gp);
         let p0_raw = rv0_model.predict_proba(&feats);
         let p0 = if p0_raw.is_finite() {
             p0_raw.clamp(0.0, 1.0)
@@ -585,11 +633,12 @@ pub(crate) fn ml_recommend_gear_with_models(
             p0
         };
 
-        let (bytes, t0) = expected_cycle_sec(gp.gear_id, use_narrow);
+        let (bytes, t0) = expected_cycle_sec(gp.gear_id, use_narrow, ext_narrow);
         let p_fail = (1.0 - p01 as f64).max(0.0);
-        // Renewal-reward expected goodput (bps): delivered bits / expected time including RV1 repair
-        // and penalty for RV2+/timeout failures so we avoid link-drop cliffs.
-        let exp_time = t0 + (1.0 - p0 as f64) * t0 + p_fail * (1.8 * t0 + 4.5);
+        // Renewal-reward expected goodput (bps): Type-II IR-HARQ RV1 sends punctured incremental
+        // redundancy (~0.58x air time + SACK/turnaround ≈ 0.65 * t0 across wide & Phase B narrow),
+        // while RV2+/timeout failures still carry a steep penalty to avoid link-drop cliffs.
+        let exp_time = t0 + (1.0 - p0 as f64) * (0.65 * t0) + p_fail * (1.8 * t0 + 4.5);
         let exp_bps = (bytes * 8.0 * (p01 as f64)) / exp_time.max(0.5);
 
         // Survival guardrail: require solid RV0+RV1 reliability and non-trivial RV0 chance
@@ -687,7 +736,7 @@ mod tests {
             d_lo
         );
 
-        // 3. Long-path echo (>= 2.25 ms) hard guardrail holds narrow (G0/N1) even at +20 dB.
+        // 3. Long-path echo (>= 3.25 ms) hard guardrail holds narrow (G0/N1) even at +20 dB.
         let mut tr_lp = RxChannelTracker::new();
         let rx_lp = make_rx(20.0, -14.0, 3.5, 0.96, 0.0, 0, vec![0.0; 16]);
         let h_lp = tr_lp.observe(1.0, &rx_lp, false);
@@ -706,12 +755,31 @@ mod tests {
             d_capped
         );
 
-        // 5. Narrow-only session always stays on narrow ladder.
+        // 5. Legacy narrow-only session stays on legacy narrow ladder (G0..N3).
         let mut tr_n = RxChannelTracker::new();
         let h_n = tr_n.observe(1.0, &rx_hi, true);
         let d_n = ml_recommend_gear(&rx_hi, &h_n, true, 0, NARROW_GEAR_LADDER_LEGACY.len() - 1);
         assert!(d_n.rec_gear.is_narrow(), "narrow_only must return narrow gear: {d_n:?}");
         assert_eq!(d_n.rec_gear, GearId::N3);
+
+        // 6. Phase B narrow-only session (`extended_narrow = true`) reaches N5 at high clean SNR
+        //    and holds G0/N0 at weak SNR.
+        let d_pb_hi = ml_recommend_gear_ext(&rx_hi, &h_n, true, true, 0, NARROW_GEAR_LADDER.len() - 1);
+        assert!(
+            matches!(d_pb_hi.rec_gear, GearId::N4 | GearId::N5),
+            "Phase B narrow at high clean SNR should pick N4/N5, got {:?}",
+            d_pb_hi
+        );
+        let mut tr_pb_lo = RxChannelTracker::new();
+        // `make_rx` has `header: None` (wide-scale SNR), so -10 dB wide -> ~-2 dB in 400 Hz narrow.
+        let rx_pb_lo = make_rx(-10.0, 4.0, 0.5, 0.96, 0.0, 0, vec![0.0; 16]);
+        let h_pb_lo = tr_pb_lo.observe(1.0, &rx_pb_lo, true);
+        let d_pb_lo = ml_recommend_gear_ext(&rx_pb_lo, &h_pb_lo, true, true, 0, NARROW_GEAR_LADDER.len() - 1);
+        assert!(
+            matches!(d_pb_lo.rec_gear, GearId::G0 | GearId::N0 | GearId::N1),
+            "Phase B narrow at weak SNR (-2 dB narrow) should hold survival floor (G0/N0/N1), got {:?}",
+            d_pb_lo
+        );
     }
 
     #[test]
@@ -776,31 +844,36 @@ mod tests {
     fn rust_f32_gbdt_evaluator_matches_sklearn_validation_fixtures() {
         // Exact validation rows + float64 scikit-learn `predict_proba` outputs from
         // `train_acm.py` on the same training dataset that produced `ml_acm_weights.rs`.
-        let fixtures: [([f32; ML_ACM_NUM_FEATURES], f32, f32); 5] = [
+        let fixtures: [([f32; ML_ACM_NUM_FEATURES], f32, f32); 6] = [
             (
-                [4.74551, -1.04120, 3.70432, 0.17280, 0.99454, 0.62477, 0.00000, 0.00000, 3.80000, 2.57500, 1.17713, 0.00000, 0.00000, 4.74551, -1.04120, 0.00000, 0.00000, 0.00000, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, -10.00000, 14.74551, 14.74551],
-                0.922212_f32,
-                0.886496_f32,
+                [18.22033, -9.56345, 8.65687, 0.49488, 0.66784, 5.36289, 0.00000, 1.00000, 7.90000, 3.05000, 1.86983, 1.00000, 0.00000, 18.22033, -9.56345, 0.00000, 0.00000, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, 0.00000, -10.00000, 28.22033, 28.22033, 0.00000, 80.00000],
+                0.824796_f32,
+                0.711015_f32,
             ),
             (
-                [23.47320, -16.63793, 6.83527, 0.60718, 1.00000, 0.00000, 0.00000, 0.00000, 11.50000, 0.38750, 3.68260, 1.00000, 0.00000, 22.28996, -16.91266, 2.52032, 3.86016, 1.22498, 0.60000, 0.40000, 7.17051, 0.00000, 5.00000, 14.50000, 8.97320, 7.78996],
-                0.870089_f32,
-                0.966857_f32,
+                [3.43420, -3.98893, -0.55472, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, 1.10000, -0.13750, 0.32590, 0.00000, 0.00000, 3.76263, -3.86271, -0.56654, 0.28117, 0.21458, 0.80000, 0.20000, 19.88393, 1.00000, 4.00000, 11.40000, -7.96580, -7.63737, 1.00000, 762.00000],
+                0.013111_f32,
+                0.021748_f32,
             ),
             (
-                [13.80305, -12.83736, 0.96568, 0.00000, 0.99675, 0.48124, 0.00000, 0.00000, 0.40000, -0.02500, 0.09270, 1.00000, 0.00000, 13.84205, -12.88676, -0.25436, 0.76379, 0.25516, 1.00000, 0.00000, 6.38627, 0.00000, 3.00000, 4.50000, 9.30305, 9.34205],
-                0.948433_f32,
-                0.976120_f32,
+                [24.88494, -20.18948, 4.69546, 1.25659, 0.91225, 2.55786, 0.00175, 0.00000, 1.50000, -0.02500, 0.55099, 1.00000, 0.00000, 24.72311, -20.07145, -0.89121, 0.93397, 1.31949, 0.83333, 0.16667, 7.31398, 0.00000, 2.00000, -2.00000, 26.88494, 26.72311, 0.00000, 600.00000],
+                0.986407_f32,
+                0.989974_f32,
             ),
             (
-                [15.13465, -7.44292, 7.69173, 0.92435, 0.71088, 4.93068, 0.02040, 0.00000, 1.20000, 0.45000, 0.32692, 1.00000, 0.00000, 15.13465, -7.44292, 0.00000, 0.00000, 0.00000, 1.00000, 0.00000, 0.00000, 0.00000, 5.00000, 14.50000, 0.63465, 0.63465],
-                0.073971_f32,
-                0.579564_f32,
+                [20.42638, -16.18160, 4.24478, 0.49736, 0.96037, 1.69731, 0.00000, 0.00000, 2.80000, 0.38750, 0.76883, 1.00000, 0.00000, 19.24856, -13.63193, 3.87238, 3.52859, 4.07173, 0.80000, 0.20000, 6.40752, 0.00000, 2.00000, -2.00000, 22.42638, 21.24856, 0.00000, 600.00000],
+                0.987897_f32,
+                0.990520_f32,
             ),
             (
-                [13.78046, -9.56130, 4.21916, 0.82929, 0.97551, 1.32917, 0.01040, 1.00000, 9.10000, -1.31250, 2.06242, 1.00000, 0.00000, 12.12496, -6.51212, 2.54693, 1.27346, 2.34552, 1.00000, 0.00000, 7.63522, 0.00000, 2.00000, -2.00000, 15.78046, 14.12496],
-                0.977505_f32,
-                0.973106_f32,
+                [16.25942, -14.65896, 1.60046, 2.00044, 0.97471, 1.35089, 0.00000, 0.00000, 6.80000, 0.55000, 2.11538, 1.00000, 0.00000, 16.35923, -12.21020, -0.15356, 0.07678, 1.88366, 1.00000, 0.00000, 7.06652, 0.00000, 0.00000, -10.00000, 26.25942, 26.35923, 0.00000, 80.00000],
+                0.988076_f32,
+                0.989816_f32,
+            ),
+            (
+                [-4.04303, 6.17390, 2.13087, 1.24191, 0.99875, 0.15904, 0.00000, 0.00000, 13.20000, -1.18750, 4.20548, 1.00000, 1.00000, -6.05025, 9.30172, 3.11874, 1.45918, 2.29443, 0.33333, 0.66667, 13.79348, 0.00000, 2.00000, -2.00000, -2.04303, -4.05025, 0.00000, 600.00000],
+                0.032806_f32,
+                0.115941_f32,
             ),
         ];
         for (i, (feats, exp_p0, exp_p01)) in fixtures.iter().enumerate() {
@@ -836,6 +909,7 @@ mod tests {
             &rx,
             &hist,
             false,
+            false,
             0,
             GEAR_LADDER.len() - 1,
         );
@@ -847,6 +921,7 @@ mod tests {
             &const_model(0.80),
             &rx,
             &hist,
+            false,
             false,
             2,
             GEAR_LADDER.len() - 1,
@@ -860,10 +935,24 @@ mod tests {
             &rx,
             &hist,
             false,
+            false,
             0,
             GEAR_LADDER.len() - 1,
         );
         assert_eq!(d_ok.rec_gear, GearId::G7);
+
+        // Phase B narrow (`extended_narrow = true`) allows up to N5 when above thresholds.
+        let d_pb = ml_recommend_gear_with_models(
+            &const_model(0.80),
+            &const_model(0.95),
+            &rx,
+            &hist,
+            true,
+            true,
+            0,
+            NARROW_GEAR_LADDER.len() - 1,
+        );
+        assert_eq!(d_pb.rec_gear, GearId::N5);
 
         // Identical PHY features across dt = 0.2, 8.0, 20.0 s must not jump by more than 1 rung.
         let mut idxs = Vec::new();
