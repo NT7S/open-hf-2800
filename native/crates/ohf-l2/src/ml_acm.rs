@@ -398,7 +398,12 @@ pub fn h_profile_stats(h_db: &[f32]) -> (f32, f32, f32) {
     let n = vals.len() as f32;
     let mean = sum / n;
     let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
-    let span = (mx - mn).clamp(0.0, 40.0);
+    let span_raw = mx - mn;
+    let span = if span_raw.is_finite() {
+        span_raw.clamp(0.0, 40.0)
+    } else {
+        40.0
+    };
     // Anchor outer/center bins to the original `h_db` spectrum indices (filtering non-finite
     // bins in-place) so a NaN bin never shifts the edge/center band boundaries.
     let edge_rolloff = if h_db.len() >= 8 {
@@ -415,14 +420,25 @@ pub fn h_profile_stats(h_db: &[f32]) -> (f32, f32, f32) {
         if !outer_f.is_empty() && !center_f.is_empty() {
             let outer = outer_f.iter().sum::<f32>() / (outer_f.len() as f32);
             let center = center_f.iter().sum::<f32>() / (center_f.len() as f32);
-            (center - outer).clamp(-20.0, 30.0)
+            let diff = center - outer;
+            if diff.is_finite() {
+                diff.clamp(-20.0, 30.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         }
     } else {
         0.0
     };
-    (span, edge_rolloff, var.sqrt().clamp(0.0, 20.0))
+    let std_raw = var.sqrt();
+    let std = if std_raw.is_finite() {
+        std_raw.clamp(0.0, 20.0)
+    } else {
+        20.0
+    };
+    (span, edge_rolloff, std)
 }
 
 /// Extract the exact 28-element causal feature vector for `(rx, hist, candidate_gear)`.

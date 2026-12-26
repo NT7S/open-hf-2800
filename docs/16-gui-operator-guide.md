@@ -114,7 +114,7 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Three Modes in Step 1 (`ohf-gui` / `ohf-tui` `/acm` / `ohf-modemd --acm-mode`):**
   - **`Classic` (default):** Deterministic rule-based ACM from `v0.6.0`.
   - **`ML Shadow`:** Runs the compiled pure-Rust GBDT channel predictor alongside Classic and logs `ml_rec_gear` / `ml_p_rv0` / `ml_p_rv01` into `acm_step` telemetry without changing on-air gear decisions — ideal for validating ML predictions on your real HF antennas.
-  - **`ML Active`:** Uses the pure-Rust GBDT (`gbdt-v1`, zero external runtime, `< 5 µs`/burst) to predict per-gear RV0 and RV0+RV1 decode probabilities from SNR, EVM, delay spread, Doppler, impulse blanking, CW notching, `|H(f)|` profile shape, and causal QSO history, maximizing renewal-reward goodput under hard bandplan and survival guardrails. Changes push live without restarting the daemon and are 100% over-the-air compatible with Classic peers.
+  - **`ML Active`:** Uses the pure-Rust GBDT (`gbdt-v2`, zero external runtime, `< 7 µs`/burst, covering wide `G0`–`G7`, legacy narrow `G0`–`N3`, and Phase B `OHF500` narrow `G0`–`N5`) to predict per-gear RV0 and RV0+RV1 decode probabilities from SNR, EVM, delay spread, Doppler, impulse blanking, CW notching, `|H(f)|` profile shape, and causal QSO history, maximizing renewal-reward goodput under hard bandplan and survival guardrails. Changes push live without restarting the daemon and are 100% over-the-air compatible with Classic peers.
 
 ### ML Channel-BUSY Classifier Mode (Classic / Shadow / ML Active)
 - **Three Modes in Step 1 (`ohf-gui` / `ohf-tui` `/busyml` / `ohf-modemd --busy-ml-mode`):**

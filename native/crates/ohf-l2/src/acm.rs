@@ -789,10 +789,13 @@ impl AcmController {
             let ml_active = self.mode == AcmMode::Ml;
             let deep_drop = self.current_idx.saturating_sub(target_idx) >= 2;
             let below_hysteresis_floor = self.snr_ewma_db.is_none_or(|s| s < cur_min_snr);
+            // Only flag EVM degradation when post-EQ EVM breaches the gear's SNR floor directly
+            // (`-e < cur_min_snr`) or diverges significantly from SNR (`snr + evm > 3.5`, e.g.
+            // PA/ALC clipping or severe multipath distortion), preserving clean AWGN hysteresis.
             let evm_degraded = rx_evm_db
                 .filter(|e| e.is_finite() && *e < -1.0)
                 .is_some_and(|e| {
-                    -e < cur_min_snr + 2.0
+                    -e < cur_min_snr
                         || (rx_snr_db.is_some_and(|s| (s + e) > 3.5) && -e < cur_min_snr + 4.5)
                 });
             let ml_proactive_drop = ml_active
@@ -854,6 +857,16 @@ impl AcmController {
                         }
                     }
                     self.current_idx = init_idx.max(self.current_idx);
+                    self.consecutive_rv0_acks = 0;
+                } else if !self.narrow_only
+                    && ladder[self.current_idx].gear_id == GearId::G0
+                    && self.index_of(GearId::G1).is_some_and(|gi| target_idx >= gi)
+                    && self.consecutive_rv0_acks >= 1
+                    && rx_snr_db.is_some_and(|s| s >= 0.0)
+                {
+                    // Mirror Classic `g0_skip_n1`: when wide SNR >= 0 dB and peer recommends G1+,
+                    // jump straight G0 -> G1 instead of stepping into narrow N1.
+                    self.current_idx = self.index_of(GearId::G1).unwrap().min(target_idx);
                     self.consecutive_rv0_acks = 0;
                 } else if !is_initial_feedback && survival_floor && self.consecutive_rv0_acks == 1 {
                     let step = if target_idx >= self.current_idx + 2
@@ -1419,18 +1432,83 @@ mod tests {
             "ML survival-floor G0 must not upshift on inbound CONNECT without outbound SNR"
         );
         // AcmMode::Ml on Phase B (narrow_only && extended_narrow) runs active ML sender policy
-        // while preserving hysteresis hold on clean multipath EVM (no spurious proactive drop).
+        // while preserving hysteresis hold on clean AWGN EVM (no spurious proactive drop).
         let mut ml_pb = AcmController::new(GearId::N1, GearId::G0, GearId::N5, true, true, 0.35)
             .with_mode(AcmMode::Ml);
         assert_eq!(
-            ml_pb.update_from_feedback(Some(17.5), Some(-20.0), Some(GearId::N4), true, 0),
+            ml_pb.update_from_feedback(Some(17.5), Some(-17.5), Some(GearId::N4), true, 0),
+            GearId::N2H,
+            "Phase B CONN_ACK with EVM=-17.5 (> -18.0) must cap jump at N2H"
+        );
+        // Clean flat EVM=-18.5 (<= -18.0, snr+evm=-0.5 <= 3.0) unlocks direct jump to N4 on CONN_ACK.
+        let mut ml_pb_clean =
+            AcmController::new(GearId::N1, GearId::G0, GearId::N5, true, true, 0.35)
+                .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_pb_clean.update_from_feedback(Some(18.0), Some(-18.5), Some(GearId::N4), true, 0),
             GearId::N4
         );
-        // SNR=15.5 (>= N4 min_snr 15.2) with clean EVM=-18.5 (>= 15.2+2.0=17.2, snr+evm=-3.0):
-        // hysteresis holds N4 on a single 1-gear peer dip instead of ping-ponging.
+        // Realistic clean AWGN inside N4 hysteresis band (SNR=15.5 >= 15.2, EVM=-15.5):
+        // must hold N4 on a single 1-gear peer dip instead of triggering evm_degraded ping-pong.
         assert_eq!(
-            ml_pb.update_from_feedback(Some(15.5), Some(-18.5), Some(GearId::N2H), true, 0),
+            ml_pb_clean.update_from_feedback(Some(15.5), Some(-15.5), Some(GearId::N2H), true, 0),
             GearId::N4
+        );
+        // PA-clipped EVM (-14.0 at SNR=18.0 -> snr+evm=+4.0 > 3.5) proactively drops N4 -> N2H.
+        assert_eq!(
+            ml_pb_clean.update_from_feedback(Some(18.0), Some(-14.0), Some(GearId::N2H), true, 0),
+            GearId::N2H
+        );
+
+        // Wide AcmMode::Ml through apply_conn_ack_feedback:
+        // 1. Clean high-SNR G7 jump guarded to G6 when EVM does not prove G7 (-24.5 dB),
+        //    and to G5 when EVM does not prove G6 (-18.5 dB).
+        let mut ml_g7_cap =
+            AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_g7_cap.apply_conn_ack_feedback(Some(26.0), Some(-24.0), Some(GearId::G7)),
+            GearId::G6
+        );
+        let mut ml_g6_cap =
+            AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_g6_cap.apply_conn_ack_feedback(Some(20.0), Some(-18.0), Some(GearId::G6)),
+            GearId::G5
+        );
+        // 2. Fading/marginal CONN_ACK keeps conservative +1 ramp instead of jumping blindly to G4.
+        let mut ml_fade =
+            AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_fade.apply_conn_ack_feedback(Some(15.0), Some(-9.5), Some(GearId::G4)),
+            GearId::G3
+        );
+        // 3. Shadow matches Classic bit-for-bit on apply_conn_ack_feedback.
+        let mut cl_ca = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+            .with_mode(AcmMode::Classic);
+        let mut sh_ca = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35)
+            .with_mode(AcmMode::Shadow);
+        assert_eq!(
+            cl_ca.apply_conn_ack_feedback(Some(26.5), Some(-25.5), Some(GearId::G7)),
+            sh_ca.apply_conn_ack_feedback(Some(26.5), Some(-25.5), Some(GearId::G7))
+        );
+        // 4. Wide ML skips N1 and jumps straight G0 -> G1 at 0.0 <= snr < 1.0 dB.
+        let mut ml_g0_wide =
+            AcmController::new(GearId::G0, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        assert_eq!(
+            ml_g0_wide.apply_conn_ack_feedback(Some(0.5), Some(-0.5), Some(GearId::G1)),
+            GearId::G1
+        );
+        let mut ml_g0_rec =
+            AcmController::new(GearId::G0, GearId::G0, GearId::G7, true, false, 0.35)
+                .with_mode(AcmMode::Ml);
+        ml_g0_rec.update_from_feedback(Some(-4.0), None, Some(GearId::G0), true, 0);
+        assert_eq!(
+            ml_g0_rec.update_from_feedback(Some(0.5), None, Some(GearId::G1), true, 0),
+            GearId::G1
         );
     }
 
