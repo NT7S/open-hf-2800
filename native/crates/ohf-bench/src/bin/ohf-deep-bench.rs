@@ -49,6 +49,14 @@ struct Args {
     /// Run only the extended on-air stress probe (wideband bursts, AGC, cross-tier, Doppler, SRO, drifting CW, IF tilt).
     #[arg(long)]
     stress_only: bool,
+
+    /// Run only the pre-release audit suite (130s production buffer, async Watterson Quiet..Auroral crossover, slow QSB, stacked impairments, all-schema low-entropy).
+    #[arg(long)]
+    audit_only: bool,
+
+    /// Run only the fast high-SNR/NVIS diagnostic + all-8-schema low-entropy check.
+    #[arg(long)]
+    diag_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +300,14 @@ fn main() {
         args.trials, args.noise_trials, n_threads
     );
 
+    if args.diag_only {
+        run_high_snr_diag(args.trials, n_threads);
+        return;
+    }
+    if args.audit_only {
+        run_prerelease_audit(args.trials, n_threads);
+        return;
+    }
     if args.stress_only {
         run_extended_stress_probe(args.trials, n_threads);
         return;
@@ -1327,6 +1343,515 @@ fn run_extended_stress_probe(trials: usize, n_threads: usize) {
         println!(
             "  Back-to-back OHFD30 (same call, seq 1 & 2, 65s buf) -> seq1={got1}, seq2={got2}, total_decs={}",
             decs.len()
+        );
+    }
+}
+
+fn run_prerelease_audit(trials: usize, n_threads: usize) {
+    let fs = OHFD_BASEBAND_FS_HZ;
+    let t_count = trials.clamp(12, 40);
+
+    println!("\n================================================================");
+    println!("OHFD PRE-RELEASE AUDIT SUITE (trials={t_count}, threads={n_threads})");
+    println!("================================================================");
+
+    // --- A. Production-Exact 130s Rolling Buffer Check (ALL 3 tiers, drift=4.0, max_cand=32) ---
+    println!("\n[A. PROD 130s BUFFER] Real ohf-modemd/ohf-decode config (130s buf, ALL 3 tiers, max_drift=4.0, max_cand=32):");
+    for &(tier, snrs) in &[
+        (OhfdTier::Ohfd30, [-19.0, -20.0, -21.0, -22.0, -23.0]),
+        (OhfdTier::Ohfd60, [-22.0, -23.0, -24.0, -25.0, -26.0]),
+        (OhfdTier::Ohfd120, [-25.0, -26.0, -27.0, -28.0, -29.0]),
+    ] {
+        let mut pts = Vec::new();
+        for (k, &snr) in snrs.iter().enumerate() {
+            let snr_lin = 10f64.powf(snr / 10.0);
+            let noise_var = (fs / 2500.0) / snr_lin;
+            let decoded_cnt = AtomicUsize::new(0);
+            let bp_cnt = AtomicUsize::new(0);
+            let osd_cnt = AtomicUsize::new(0);
+            let false_cnt = AtomicUsize::new(0);
+            let total_us = AtomicUsize::new(0);
+            let next_i = AtomicUsize::new(0);
+            let seed_base = 0xAA00_0000u64 ^ ((tier.idx() as u64) * 100) ^ (k as u64);
+
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| loop {
+                        let i = next_i.fetch_add(1, Ordering::Relaxed);
+                        if i >= t_count {
+                            break;
+                        }
+                        let mut rng = Rng64::from_seed(
+                            seed_base ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        );
+                        let frame = sample_frame(i);
+                        let syms = encode_ohfd_symbols(&frame, tier).expect("encode");
+                        let f_off = rng.uniform(-75.0, 75.0 - tier.bandwidth_hz());
+                        let tx = modulate_ohfd_complex(
+                            &syms,
+                            tier,
+                            &OhfdModConfig {
+                                fs_hz: fs,
+                                carrier_hz: f_off,
+                                gfsk_bt: None,
+                                freq_quant_hz: Some(0.01),
+                                drift_hz_per_min: 0.0,
+                                edge_ramp_ms: 10.0,
+                            },
+                        );
+                        let total_len = (130.0 * fs) as usize;
+                        let max_pre = (total_len - tx.len()).saturating_sub((1.0 * fs) as usize);
+                        let pre_samples = rng.uniform(0.5 * fs, (max_pre as f64).max(0.6 * fs)) as usize;
+                        let mut rx: Vec<Complex64> = (0..total_len)
+                            .map(|_| rng.complex_normal(noise_var))
+                            .collect();
+                        for (m, &v) in tx.iter().enumerate() {
+                            if pre_samples + m < total_len {
+                                rx[pre_samples + m] += v;
+                            }
+                        }
+                        let cfg = OhfdRxConfig {
+                            tiers: OhfdTier::ALL.to_vec(),
+                            search_bw_hz: 200.0,
+                            max_drift_hz_per_min: 4.0,
+                            time_window_sec: None,
+                            osd_order: 3,
+                            max_candidates_per_tier: 32,
+                            ..OhfdRxConfig::default()
+                        };
+                        let t0 = Instant::now();
+                        let decs = decode_ohfd_baseband(&rx, &cfg);
+                        total_us.fetch_add(t0.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        let mut got = false;
+                        for d in decs {
+                            if d.frame == frame {
+                                got = true;
+                                match d.decoder_stage {
+                                    OhfdDecoderStage::Bp => {
+                                        bp_cnt.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    OhfdDecoderStage::Osd(_) => {
+                                        osd_cnt.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                false_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if got {
+                            decoded_cnt.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            pts.push(PointStats {
+                snr_db: snr,
+                trials: t_count,
+                decoded: decoded_cnt.load(Ordering::Relaxed),
+                bp_hits: bp_cnt.load(Ordering::Relaxed),
+                osd_hits: osd_cnt.load(Ordering::Relaxed),
+                false_decodes: false_cnt.load(Ordering::Relaxed),
+                mean_ms: (total_us.load(Ordering::Relaxed) as f64) / (t_count as f64) / 1000.0,
+            });
+        }
+        print_sweep(&format!("{} PROD 130s Buffer (ALL 3 tiers, drift=4)", tier.mode_name()), &pts);
+    }
+
+    // --- B. Fully-Async Watterson Doppler Crossover Matrix (Quiet .. Auroral 6.0 Hz!) ---
+    println!("\n[B. ASYNC DOPPLER CROSSOVER] Fully-Async Si5351 across ITU-R F.1487 Quiet / Moderate / Disturbed / NVIS / Auroral:");
+    let matrix: [(OhfdTier, ChannelPreset, [f64; 5]); 15] = [
+        (OhfdTier::Ohfd30, ChannelPreset::Quiet,     [-16.0, -18.0, -20.0, -22.0, -24.0]),
+        (OhfdTier::Ohfd30, ChannelPreset::Moderate,  [-14.0, -16.0, -18.0, -20.0, -22.0]),
+        (OhfdTier::Ohfd30, ChannelPreset::Disturbed, [-12.0, -14.0, -16.0, -18.0, -20.0]),
+        (OhfdTier::Ohfd30, ChannelPreset::Nvis,      [-10.0, -13.0, -16.0, -18.0, -20.0]),
+        (OhfdTier::Ohfd30, ChannelPreset::Auroral,   [ -6.0, -10.0, -13.0, -16.0, -18.0]),
+        (OhfdTier::Ohfd60, ChannelPreset::Quiet,     [-19.0, -21.0, -23.0, -25.0, -27.0]),
+        (OhfdTier::Ohfd60, ChannelPreset::Moderate,  [-16.0, -18.0, -20.0, -22.0, -24.0]),
+        (OhfdTier::Ohfd60, ChannelPreset::Disturbed, [-12.0, -15.0, -18.0, -20.0, -22.0]),
+        (OhfdTier::Ohfd60, ChannelPreset::Nvis,      [ -6.0, -10.0, -14.0, -17.0, -20.0]),
+        (OhfdTier::Ohfd60, ChannelPreset::Auroral,   [  0.0,  -6.0, -10.0, -14.0, -18.0]),
+        (OhfdTier::Ohfd120, ChannelPreset::Quiet,    [-22.0, -24.0, -26.0, -28.0, -30.0]),
+        (OhfdTier::Ohfd120, ChannelPreset::Moderate, [-18.0, -20.0, -22.0, -24.0, -26.0]),
+        (OhfdTier::Ohfd120, ChannelPreset::Disturbed,[-12.0, -16.0, -19.0, -22.0, -25.0]),
+        (OhfdTier::Ohfd120, ChannelPreset::Nvis,     [  0.0,  -6.0, -12.0, -16.0, -20.0]),
+        (OhfdTier::Ohfd120, ChannelPreset::Auroral,  [  6.0,   0.0,  -6.0, -12.0, -18.0]),
+    ];
+    for (idx, &(tier, preset, snrs)) in matrix.iter().enumerate() {
+        let mut pts = Vec::new();
+        let mut line = format!("  {:<7} {:<9} (fd={:.1}Hz):", tier.mode_name(), format!("{preset:?}"), preset.config().doppler_spread_hz);
+        for (k, &snr) in snrs.iter().enumerate() {
+            let p = run_point(
+                tier,
+                preset,
+                snr,
+                true,
+                true,
+                0.0,
+                t_count,
+                0xAB00_0000 ^ ((idx as u64) * 100) ^ (k as u64),
+                n_threads,
+            );
+            line.push_str(&format!("  {:>+4.0}dB={:>5.1}%", snr, p.pct()));
+            pts.push(p);
+        }
+        let t50 = interp_threshold(&pts, 50.0)
+            .map(|v| format!("{v:.1} dB"))
+            .unwrap_or_else(|| "N/A".to_owned());
+        line.push_str(&format!("  | 50%={t50}"));
+        println!("{line}");
+    }
+
+    // --- C. Slow Deep QSB Envelope (10 dB and 15 dB slow fading across the burst) ---
+    println!("\n[C. SLOW DEEP QSB] 10 dB & 15 dB slow sinusoidal fade (period = 1.5x burst, random phase, async):");
+    for &(tier, base_snr) in &[
+        (OhfdTier::Ohfd30, -18.0),
+        (OhfdTier::Ohfd60, -21.0),
+        (OhfdTier::Ohfd120, -24.0),
+    ] {
+        let mut line = format!("  {:<7} @ {:>5.1} dB mean:", tier.mode_name(), base_snr);
+        for &depth_db in &[0.0, 10.0, 15.0] {
+            let ok = AtomicUsize::new(0);
+            let next_i = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| loop {
+                        let i = next_i.fetch_add(1, Ordering::Relaxed);
+                        if i >= t_count {
+                            break;
+                        }
+                        let mut rng = Rng64::from_seed(
+                            0xAC00_0000 ^ ((tier.idx() as u64) << 16) ^ ((depth_db as u64) << 8) ^ (i as u64),
+                        );
+                        let frame = sample_frame(i);
+                        let syms = encode_ohfd_symbols(&frame, tier).expect("encode");
+                        let f_off = rng.uniform(-70.0, 70.0 - tier.bandwidth_hz());
+                        let mut tx = modulate_ohfd_complex(
+                            &syms,
+                            tier,
+                            &OhfdModConfig {
+                                fs_hz: fs,
+                                carrier_hz: f_off,
+                                freq_quant_hz: Some(0.01),
+                                ..OhfdModConfig::default()
+                            },
+                        );
+                        if depth_db > 0.0 {
+                            let phase0 = rng.uniform(0.0, std::f64::consts::TAU);
+                            let period_s = tier.frame_duration_sec() * 1.5;
+                            let mut gains = Vec::with_capacity(tx.len());
+                            let mut psum = 0.0;
+                            for n in 0..tx.len() {
+                                let t = (n as f64) / fs;
+                                // 0 to -depth_db sinusoidal dB dip, then RMS-normalized so mean SNR equals base_snr
+                                let dip_db = -0.5 * depth_db * (1.0 - (std::f64::consts::TAU * t / period_s + phase0).cos());
+                                let g = 10f64.powf(dip_db / 20.0);
+                                psum += g * g;
+                                gains.push(g);
+                            }
+                            let rms = (psum / tx.len() as f64).sqrt().max(1e-9);
+                            for (v, g) in tx.iter_mut().zip(gains.iter()) {
+                                *v *= g / rms;
+                            }
+                        }
+                        let noise_var = (fs / 2500.0) / 10f64.powf(base_snr / 10.0);
+                        let span_sec = (tier.frame_duration_sec() * 0.25).max(8.0);
+                        let pre_samples = (rng.uniform(0.5, 0.5 + span_sec) * fs).round() as usize;
+                        let total_len = ((0.5 + span_sec + 1.0) * fs).round() as usize + tx.len();
+                        let mut rx: Vec<Complex64> = (0..total_len)
+                            .map(|_| rng.complex_normal(noise_var))
+                            .collect();
+                        for (m, &v) in tx.iter().enumerate() {
+                            rx[pre_samples + m] += v;
+                        }
+                        let cfg = OhfdRxConfig {
+                            tiers: vec![tier],
+                            search_bw_hz: 200.0,
+                            max_drift_hz_per_min: 4.0,
+                            time_window_sec: None,
+                            osd_order: 3,
+                            max_candidates_per_tier: 32,
+                            ..OhfdRxConfig::default()
+                        };
+                        if decode_ohfd_baseband(&rx, &cfg).iter().any(|d| d.frame == frame) {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            line.push_str(&format!(
+                "  QSB-{:>2.0}dB={:>5.1}%",
+                depth_db,
+                100.0 * ok.load(Ordering::Relaxed) as f64 / t_count as f64
+            ));
+        }
+        println!("{line}");
+    }
+
+    // --- D. Stacked Real-World Impairments (Watterson + Thermal Drift + MCU SRO, Async) ---
+    println!("\n[D. STACKED IMPAIRMENTS] Watterson + Si5351 Thermal Drift + ±200 ppm MCU SRO (Async):");
+    for &(label, tier, preset, snr_db, drift_hm, sro_ppm) in &[
+        ("OHFD30 Mod + 2Hz/m + 200ppm @ -16dB", OhfdTier::Ohfd30, ChannelPreset::Moderate, -16.0f64, 2.0f64, 200.0f64),
+        ("OHFD60 Mod + 2Hz/m + 200ppm @ -19dB", OhfdTier::Ohfd60, ChannelPreset::Moderate, -19.0, 2.0, 200.0),
+        ("OHFD120 Mod + 1.5Hz/m + 200ppm @ -21dB", OhfdTier::Ohfd120, ChannelPreset::Moderate, -21.0, 1.5, 200.0),
+        ("OHFD30 Dist + 2Hz/m + 200ppm @ -14dB", OhfdTier::Ohfd30, ChannelPreset::Disturbed, -14.0, 2.0, 200.0),
+        ("OHFD60 Dist + 1.5Hz/m + 200ppm @ -16dB", OhfdTier::Ohfd60, ChannelPreset::Disturbed, -16.0, 1.5, 200.0),
+        ("OHFD120 Dist + 1.5Hz/m + 200ppm @ -16dB", OhfdTier::Ohfd120, ChannelPreset::Disturbed, -16.0, 1.5, 200.0),
+    ] {
+        let ok = AtomicUsize::new(0);
+        let next_i = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| loop {
+                    let i = next_i.fetch_add(1, Ordering::Relaxed);
+                    if i >= t_count {
+                        break;
+                    }
+                    let mut rng = Rng64::from_seed(0xAD00_0000 ^ (i as u64) ^ (tier.idx() as u64) ^ ((snr_db.abs() as u64) << 8));
+                    let frame = sample_frame(i);
+                    let syms = encode_ohfd_symbols(&frame, tier).expect("encode");
+                    let f_off = rng.uniform(-70.0, 70.0 - tier.bandwidth_hz());
+                    let dr = if i.is_multiple_of(2) { drift_hm } else { -drift_hm };
+                    let raw_tx = modulate_ohfd_complex(
+                        &syms,
+                        tier,
+                        &OhfdModConfig {
+                            fs_hz: fs,
+                            carrier_hz: f_off,
+                            freq_quant_hz: Some(0.01),
+                            drift_hz_per_min: dr,
+                            ..OhfdModConfig::default()
+                        },
+                    );
+                    let stretched = resample_time_stretch(&raw_tx, if i.is_multiple_of(2) { sro_ppm } else { -sro_ppm });
+                    let ch = WattersonPath::new(preset.config(), &mut rng);
+                    let faded = ch.apply(&stretched, fs, rng.uniform(0.0, 1000.0), tier.bandwidth_hz(), 16).y;
+                    let noise_var = (fs / 2500.0) / 10f64.powf(snr_db / 10.0);
+                    let span_sec = (tier.frame_duration_sec() * 0.25).max(8.0);
+                    let pre_samples = (rng.uniform(0.5, 0.5 + span_sec) * fs).round() as usize;
+                    let total_len = ((0.5 + span_sec + 1.0) * fs).round() as usize + faded.len();
+                    let mut rx: Vec<Complex64> = (0..total_len)
+                        .map(|_| rng.complex_normal(noise_var))
+                        .collect();
+                    for (m, &v) in faded.iter().enumerate() {
+                        rx[pre_samples + m] += v;
+                    }
+                    let cfg = OhfdRxConfig {
+                        tiers: vec![tier],
+                        search_bw_hz: 200.0,
+                        max_drift_hz_per_min: 4.0,
+                        time_window_sec: None,
+                        osd_order: 3,
+                        max_candidates_per_tier: 32,
+                        ..OhfdRxConfig::default()
+                    };
+                    if decode_ohfd_baseband(&rx, &cfg).iter().any(|d| d.frame == frame) {
+                        ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        println!(
+            "  {:<42} -> {:>5.1}% ({}/{})",
+            label,
+            100.0 * ok.load(Ordering::Relaxed) as f64 / t_count as f64,
+            ok.load(Ordering::Relaxed),
+            t_count
+        );
+    }
+
+    // --- E. Low-Entropy & All-8-Schema High-SNR + Weak-SNR Parity (CW-Notcher False-Trigger Guard) ---
+    println!("\n[E. ALL SCHEMAS & LOW-ENTROPY] Testing high-SNR (+10 dB, CW-excision stress) and weak (-18/-21/-24 dB):");
+    run_all_schemas_check();
+}
+
+fn run_high_snr_diag(trials: usize, n_threads: usize) {
+    let fs = OHFD_BASEBAND_FS_HZ;
+    let t_count = trials.clamp(12, 24);
+    println!("\n=== HIGH-SNR FADING & CONDITIONING DIAGNOSTIC (trials={t_count}) ===");
+    for &(tier, preset, snr_db) in &[
+        (OhfdTier::Ohfd60, ChannelPreset::Nvis, 0.0f64),
+        (OhfdTier::Ohfd60, ChannelPreset::Nvis, -6.0),
+        (OhfdTier::Ohfd60, ChannelPreset::Nvis, -10.0),
+        (OhfdTier::Ohfd30, ChannelPreset::Nvis, 0.0),
+        (OhfdTier::Ohfd30, ChannelPreset::Nvis, -6.0),
+        (OhfdTier::Ohfd30, ChannelPreset::Auroral, 0.0),
+        (OhfdTier::Ohfd30, ChannelPreset::Auroral, -6.0),
+        (OhfdTier::Ohfd60, ChannelPreset::Moderate, 0.0),
+        (OhfdTier::Ohfd120, ChannelPreset::Moderate, 0.0),
+    ] {
+        let mut results = [0usize; 2];
+        let mut kurt_sum = 0.0f64;
+        for cond in [true, false] {
+            let ok = AtomicUsize::new(0);
+            let next_i = AtomicUsize::new(0);
+            let k_acc = std::sync::Mutex::new(0.0f64);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| loop {
+                        let i = next_i.fetch_add(1, Ordering::Relaxed);
+                        if i >= t_count {
+                            break;
+                        }
+                        let mut rng = Rng64::from_seed(
+                            0xFA00_0000 ^ ((tier.idx() as u64) << 16) ^ ((snr_db.abs() as u64) << 8) ^ (i as u64),
+                        );
+                        let frame = sample_frame(i);
+                        let syms = encode_ohfd_symbols(&frame, tier).expect("encode");
+                        let f_off = rng.uniform(-75.0, 75.0 - tier.bandwidth_hz());
+                        let tx = modulate_ohfd_complex(
+                            &syms,
+                            tier,
+                            &OhfdModConfig {
+                                fs_hz: fs,
+                                carrier_hz: f_off,
+                                gfsk_bt: None,
+                                freq_quant_hz: Some(0.01),
+                                ..OhfdModConfig::default()
+                            },
+                        );
+                        let ch = WattersonPath::new(preset.config(), &mut rng);
+                        let faded = ch.apply(&tx, fs, rng.uniform(0.0, 1000.0), tier.bandwidth_hz(), 16).y;
+                        let span_sec = (tier.frame_duration_sec() * 0.25).max(8.0);
+                        let pre_samples = (rng.uniform(0.5, 0.5 + span_sec) * fs).round() as usize;
+                        let total_len = ((0.5 + span_sec + 1.0) * fs).round() as usize + faded.len();
+                        let noise_var = (fs / 2500.0) / 10f64.powf(snr_db / 10.0);
+                        let mut rx: Vec<Complex64> = (0..total_len).map(|_| rng.complex_normal(noise_var)).collect();
+                        for (m, &v) in faded.iter().enumerate() {
+                            rx[pre_samples + m] += v;
+                        }
+                        if cond {
+                            let m2 = rx.iter().map(|z| z.norm_sqr()).sum::<f64>() / rx.len() as f64;
+                            let m4 = rx.iter().map(|z| { let p = z.norm_sqr(); p * p }).sum::<f64>() / rx.len() as f64;
+                            let ek = m4 / (m2 * m2).max(1e-30) - 2.0;
+                            *k_acc.lock().unwrap() += ek;
+                        }
+                        let cfg = OhfdRxConfig {
+                            tiers: vec![tier],
+                            search_bw_hz: 200.0,
+                            max_drift_hz_per_min: 2.0,
+                            time_window_sec: None,
+                            osd_order: 3,
+                            max_candidates_per_tier: 40,
+                            enable_qrm_mitigation: cond,
+                            ..OhfdRxConfig::default()
+                        };
+                        if decode_ohfd_baseband(&rx, &cfg).iter().any(|d| d.frame == frame) {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            if cond {
+                results[0] = ok.load(Ordering::Relaxed);
+                kurt_sum = *k_acc.lock().unwrap() / t_count as f64;
+            } else {
+                results[1] = ok.load(Ordering::Relaxed);
+            }
+        }
+        println!(
+            "  {:<7} {:<9} @ {:>+5.1} dB (avg excess_kurt={:>+5.2}) -> cond=ON: {:>5.1}% ({:>2}/{}) | cond=OFF: {:>5.1}% ({:>2}/{})",
+            tier.mode_name(),
+            format!("{preset:?}"),
+            snr_db,
+            kurt_sum,
+            100.0 * results[0] as f64 / t_count as f64, results[0], t_count,
+            100.0 * results[1] as f64 / t_count as f64, results[1], t_count,
+        );
+    }
+    println!("\n[E. ALL SCHEMAS & LOW-ENTROPY] Testing high-SNR (+10 dB, CW-excision stress) and weak (-18/-21/-24 dB):");
+    run_all_schemas_check();
+}
+
+fn run_all_schemas_check() {
+    let fs = OHFD_BASEBAND_FS_HZ;
+    let edge_frames: [(&str, OhfdFrame); 9] = [
+        ("Zero-Raw(0x0)", OhfdFrame {
+            callsign: "A0A".to_owned(), ssid: 0, grid: None, power_dbm: Some(-30), seq: 0,
+            payload: OhfdPayload::Raw { bits38: 0 },
+        }),
+        ("Ones-Raw(MAX)", OhfdFrame {
+            callsign: "ZZZZZZZZ".to_owned(), ssid: 15, grid: Some("RR99xx".to_owned()), power_dbm: Some(60), seq: 7,
+            payload: OhfdPayload::Raw { bits38: (1u64 << 38) - 1 },
+        }),
+        ("Schema0-Beacon", OhfdFrame {
+            callsign: "NT7S".to_owned(), ssid: 0, grid: Some("CN85kb".to_owned()), power_dbm: Some(10), seq: 1,
+            payload: OhfdPayload::Beacon { caps: 0x01, tag: String::new() },
+        }),
+        ("Schema1-Balloon", sample_frame(0)),
+        ("Schema2-Weather", OhfdFrame {
+            callsign: "NT7S".to_owned(), ssid: 7, grid: Some("CN85kb".to_owned()), power_dbm: Some(10), seq: 2,
+            payload: OhfdPayload::Weather {
+                voltage_dv: Some(48), temp_c: Some(12), pressure_hpa: Some(1013),
+                humidity_pct: Some(64), wind_kt: Some(4), alarm_flags: 0,
+            },
+        }),
+        ("Schema3-AprsTelem", OhfdFrame {
+            callsign: "NT7S".to_owned(), ssid: 1, grid: Some("CN85kb".to_owned()), power_dbm: Some(0), seq: 3,
+            payload: OhfdPayload::AprsTelemetry { ch: [0, 0, 0, 0], digital_bits: 0 },
+        }),
+        ("Schema4-ShortText", OhfdFrame {
+            callsign: "NT7S".to_owned(), ssid: 0, grid: Some("CN85kb".to_owned()), power_dbm: Some(-30), seq: 4,
+            payload: OhfdPayload::ShortText { category: 0, text: "US3186".to_owned() },
+        }),
+        ("Schema5-ExtCall", OhfdFrame {
+            callsign: "VP2E/W1A".to_owned(), ssid: 0, grid: Some("FK88mm".to_owned()), power_dbm: Some(20), seq: 5,
+            payload: OhfdPayload::ExtendedCall { call_suffix: "B/P".to_owned(), caps: 0x03, aux14: 0 },
+        }),
+        ("Schema6-PrecPos", OhfdFrame {
+            callsign: "NT7S".to_owned(), ssid: 9, grid: Some("CN85kb".to_owned()), power_dbm: Some(13), seq: 6,
+            payload: OhfdPayload::PrecisionPos {
+                lat_sub7: 64, lon_sub7: 64, course_deg6: 18, speed_kt: 12,
+                voltage_mv: 3300, temp_c: 20,
+            },
+        }),
+    ];
+    for &tier in &OhfdTier::ALL {
+        let weak_snr = match tier {
+            OhfdTier::Ohfd30 => -18.0,
+            OhfdTier::Ohfd60 => -21.0,
+            OhfdTier::Ohfd120 => -24.0,
+        };
+        let mut hi_ok = 0usize;
+        let mut lo_ok = 0usize;
+        let mut failed = Vec::new();
+        for (idx, (name, frame)) in edge_frames.iter().enumerate() {
+            let syms = encode_ohfd_symbols(frame, tier).expect("encode");
+            let tx = modulate_ohfd_complex(
+                &syms,
+                tier,
+                &OhfdModConfig { fs_hz: fs, carrier_hz: 15.0, freq_quant_hz: Some(0.01), ..OhfdModConfig::default() },
+            );
+            for &(is_hi, snr_db) in &[(true, 10.0), (false, weak_snr)] {
+                let mut rng = Rng64::from_seed(0xAE00_0000 ^ (idx as u64) ^ ((tier.idx() as u64) << 8) ^ (is_hi as u64));
+                let noise_var = (fs / 2500.0) / 10f64.powf(snr_db / 10.0);
+                let pad = (1.5 * fs) as usize;
+                let total = tx.len() + 2 * pad;
+                let mut rx: Vec<Complex64> = (0..total).map(|_| rng.complex_normal(noise_var)).collect();
+                for (m, &v) in tx.iter().enumerate() {
+                    rx[pad + m] += v;
+                }
+                let cfg = OhfdRxConfig {
+                    tiers: vec![tier],
+                    search_bw_hz: 200.0,
+                    max_drift_hz_per_min: 4.0,
+                    time_window_sec: None,
+                    osd_order: 3,
+                    max_candidates_per_tier: 32,
+                    ..OhfdRxConfig::default()
+                };
+                let matched = decode_ohfd_baseband(&rx, &cfg).iter().any(|d| d.frame == *frame);
+                if is_hi {
+                    if matched { hi_ok += 1; } else { failed.push(format!("{name}@+10dB")); }
+                } else if matched {
+                    lo_ok += 1;
+                } else {
+                    failed.push(format!("{name}@{weak_snr:.0}dB"));
+                }
+            }
+        }
+        println!(
+            "  {:<7} -> +10 dB: {}/{} | {:.0} dB: {}/{} | failures: {:?}",
+            tier.mode_name(), hi_ok, edge_frames.len(), weak_snr, lo_ok, edge_frames.len(), failed
         );
     }
 }
