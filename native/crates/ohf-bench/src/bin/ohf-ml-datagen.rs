@@ -2,9 +2,10 @@
 //!
 //! Runs randomized Watterson / QSB / PA / QRN / CW-QRM / IF-filter / CFO-SRO-hum trajectories
 //! completely disjoint from the 27 held-out `ohf-scorecard` scenarios, extracts the EXACT
-//! 26-feature causal vector via `ohf_l2::ml_acm::extract_ml_features`, and evaluates every
-//! candidate gear on the active ladder against the true next-burst future channel realization
-//! using the real `HarqPhyModem` (RV0 and soft-combined RV0+RV1).
+//! 28-feature causal vector via `ohf_l2::ml_acm::extract_ml_features`, and evaluates every
+//! candidate gear on the active ladder (Wide `G0..G7`, Legacy Narrow `G0..N3`, or Phase B
+//! Narrow `G0..N5`) against the true next-burst future channel realization using the real
+//! `HarqPhyModem` (RV0 and soft-combined RV0+RV1).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -19,7 +20,7 @@ use ohf_bench::channel::{
     apply_path_profile_at, ChannelConfig, ChannelPreset, CwQrmConfig, IfFilterConfig, PaPreset,
     PathProfile, QrnPreset, QsbProfile, Rng64, WattersonPath,
 };
-use ohf_l2::acm::{gear_profile, GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
+use ohf_l2::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use ohf_l2::ml_acm::{
     extract_ml_features, RxChannelTracker, ML_ACM_FEATURE_NAMES, ML_ACM_NUM_FEATURES,
 };
@@ -30,7 +31,7 @@ use ohf_proto::{GearId, USB_CARRIER_HZ};
 #[command(name = "ohf-ml-datagen", about = "Generate physically labeled HF ML ACM dataset")]
 struct Cli {
     /// Number of randomized HF channel trajectories to simulate.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 640)]
     trajectories: usize,
     /// Number of causal burst steps per trajectory.
     #[arg(long, default_value_t = 8)]
@@ -39,7 +40,7 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     threads: usize,
     /// Base PRNG seed (disjoint from held-out scorecard seeds 1001..3009).
-    #[arg(long, default_value_t = 100_000)]
+    #[arg(long, default_value_t = 200_000)]
     seed_base: u64,
     /// Output CSV path.
     #[arg(long, default_value = "/tmp/ohf_ml_acm_train.csv")]
@@ -55,32 +56,37 @@ struct PreEncodedGear {
     dur_sec: f64,
 }
 
-fn preencode_gear(phy: &HarqPhyModem, gear: GearId, seq: u16) -> PreEncodedGear {
-    // Match live full `DATA_BURST` framing (`max_chunk_bytes * max_subframes`) so both
-    // candidate RV0/RV0+RV1 labels and probe `dur_sec` / `dt_since_prev_sec` align with
-    // `ml_acm::expected_cycle_sec` and real on-air file transfers.
-    let gp = gear_profile(gear);
+fn preencode_gear(phy: &HarqPhyModem, gp: GearProfile, seq: u16) -> PreEncodedGear {
+    // Match live full `DATA_BURST` framing (`max_chunk_bytes * max_subframes`) for the specific
+    // ladder profile so wide, legacy narrow, and Phase B narrow (`N0..N5`) all have exact sizes.
     let payload_len = gp.max_chunk_bytes * gp.max_subframes;
-    let mut rng = Rng64::from_seed(0xC0DE_0000 ^ (gear as u64) ^ ((seq as u64) << 16));
+    let mut rng = Rng64::from_seed(0xC0DE_0000 ^ (gp.gear_id as u64) ^ ((seq as u64) << 16));
     let mut payload = vec![0u8; payload_len];
     rng.fill_bytes(&mut payload);
     let rv0 = phy
-        .encode_harq_burst(&payload, gear, "NT7S", seq, 0, USB_CARRIER_HZ as f64, -1.5)
+        .encode_harq_burst(&payload, gp.gear_id, "NT7S", seq, 0, USB_CARRIER_HZ as f64, -1.5)
         .expect("encode rv0");
     let rv1 = phy
-        .encode_harq_burst(&payload, gear, "NT7S", seq, 1, USB_CARRIER_HZ as f64, -1.5)
+        .encode_harq_burst(&payload, gp.gear_id, "NT7S", seq, 1, USB_CARRIER_HZ as f64, -1.5)
         .expect("encode rv1");
     let rv2 = phy
-        .encode_harq_burst(&payload, gear, "NT7S", seq, 2, USB_CARRIER_HZ as f64, -1.5)
+        .encode_harq_burst(&payload, gp.gear_id, "NT7S", seq, 2, USB_CARRIER_HZ as f64, -1.5)
         .expect("encode rv2");
     PreEncodedGear {
-        gear,
+        gear: gp.gear_id,
         seq,
         rv0_bb: rv0.baseband_iq,
         rv1_bb: rv1.baseband_iq,
         rv2_bb: rv2.baseband_iq,
         dur_sec: rv0.duration_sec,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LadderKind {
+    Wide,
+    NarrowLegacy,
+    NarrowV2,
 }
 
 fn rand_uniform(rng: &mut Rng64, lo: f64, hi: f64) -> f64 {
@@ -91,12 +97,21 @@ fn rand_log_uniform(rng: &mut Rng64, lo: f64, hi: f64) -> f64 {
     (lo.ln() + (hi.ln() - lo.ln()) * rng.next_f64()).exp()
 }
 
-fn sample_random_profile(rng: &mut Rng64) -> (PathProfile, bool) {
-    let narrow_only = rng.next_f64() < 0.22;
-    let snr_pep_db = if narrow_only {
-        rand_uniform(rng, -2.0, 26.0)
+fn sample_random_profile(rng: &mut Rng64) -> (PathProfile, LadderKind) {
+    // 66% Wide (G0..G7), 22% Phase B Narrow (G0..N5), 12% Legacy Narrow (G0..N3)
+    let mode_r = rng.next_f64();
+    let kind = if mode_r < 0.66 {
+        LadderKind::Wide
+    } else if mode_r < 0.88 {
+        LadderKind::NarrowV2
     } else {
-        rand_uniform(rng, -2.0, 36.0)
+        LadderKind::NarrowLegacy
+    };
+    let narrow_only = kind != LadderKind::Wide;
+    let snr_pep_db = if narrow_only {
+        rand_uniform(rng, -4.0, 28.0)
+    } else {
+        rand_uniform(rng, -4.0, 36.0)
     };
 
     let pa_r = rng.next_f64();
@@ -111,11 +126,11 @@ fn sample_random_profile(rng: &mut Rng64) -> (PathProfile, bool) {
     };
 
     let ch_r = rng.next_f64();
-    let channel = if ch_r < 0.18 {
+    let channel = if ch_r < 0.20 {
         ChannelPreset::Awgn.config()
-    } else if ch_r < 0.24 {
-        // Long-path echo past wide EQ horizon (2.8..5.5 ms)
-        let d = rand_uniform(rng, 2.8, 5.5);
+    } else if ch_r < 0.28 {
+        // Long-path echo across v0.6.2 wide equalizer horizon (2.5..5.8 ms)
+        let d = rand_uniform(rng, 2.5, 5.8);
         let fd = rand_log_uniform(rng, 0.2, 2.0);
         let p0 = rand_uniform(rng, 0.45, 0.65);
         ChannelConfig {
@@ -190,9 +205,10 @@ fn sample_random_profile(rng: &mut Rng64) -> (PathProfile, bool) {
         });
     }
 
-    if !narrow_only && rng.next_f64() < 0.14 {
+    if !narrow_only && rng.next_f64() < 0.18 {
+        // Cover both pinched 1.9..2.3 kHz roofing filters and typical 2.4..2.7 kHz SSB DSP filters.
         prof.if_filter = Some(IfFilterConfig {
-            passband_bw_hz: rand_uniform(rng, 1900.0, 2350.0),
+            passband_bw_hz: rand_uniform(rng, 1900.0, 2700.0),
             center_offset_hz: rand_uniform(rng, -130.0, 130.0),
         });
     }
@@ -206,7 +222,7 @@ fn sample_random_profile(rng: &mut Rng64) -> (PathProfile, bool) {
         prof.hum = Some((freq, rand_uniform(rng, 0.04, 0.14)));
     }
 
-    (prof, narrow_only)
+    (prof, kind)
 }
 
 fn find_preencoded(bank: &[PreEncodedGear], gear: GearId) -> &PreEncodedGear {
@@ -225,11 +241,25 @@ fn main() {
     };
 
     let init_phy = HarqPhyModem::default();
-    let bank: Arc<Vec<PreEncodedGear>> = Arc::new(
-        GearId::ALL
+    let bank_wide: Arc<Vec<PreEncodedGear>> = Arc::new(
+        GEAR_LADDER
             .iter()
             .enumerate()
-            .map(|(i, &g)| preencode_gear(&init_phy, g, (i as u16) + 1))
+            .map(|(i, &gp)| preencode_gear(&init_phy, gp, (i as u16) + 1))
+            .collect(),
+    );
+    let bank_narrow_legacy: Arc<Vec<PreEncodedGear>> = Arc::new(
+        NARROW_GEAR_LADDER_LEGACY
+            .iter()
+            .enumerate()
+            .map(|(i, &gp)| preencode_gear(&init_phy, gp, (i as u16) + 21))
+            .collect(),
+    );
+    let bank_narrow_v2: Arc<Vec<PreEncodedGear>> = Arc::new(
+        NARROW_GEAR_LADDER
+            .iter()
+            .enumerate()
+            .map(|(i, &gp)| preencode_gear(&init_phy, gp, (i as u16) + 41))
             .collect(),
     );
 
@@ -251,7 +281,9 @@ fn main() {
 
     std::thread::scope(|s| {
         for _ in 0..n_threads {
-            let bank = Arc::clone(&bank);
+            let bank_wide = Arc::clone(&bank_wide);
+            let bank_narrow_legacy = Arc::clone(&bank_narrow_legacy);
+            let bank_narrow_v2 = Arc::clone(&bank_narrow_v2);
             let writer = Arc::clone(&writer);
             let next_traj = Arc::clone(&next_traj);
             let total_rows = Arc::clone(&total_rows);
@@ -264,14 +296,16 @@ fn main() {
                         break;
                     }
                     let mut rng = Rng64::from_seed(seed_base + (tid as u64) * 7919);
-                    let (prof, narrow_only) = sample_random_profile(&mut rng);
+                    let (prof, kind) = sample_random_profile(&mut rng);
+                    let narrow_only = kind != LadderKind::Wide;
+                    let extended_narrow = kind == LadderKind::NarrowV2;
                     let watterson = WattersonPath::new(prof.channel.clone(), &mut rng);
-                    let ladder = if narrow_only {
-                        // Runtime narrow ML only serves legacy 4-rung sessions (disabled on Phase B
-                        // extended narrow), so label on the same ladder inference uses.
-                        &NARROW_GEAR_LADDER_LEGACY[..]
-                    } else {
-                        &GEAR_LADDER[..]
+                    let (ladder, bank): (&[GearProfile], &[PreEncodedGear]) = match kind {
+                        LadderKind::Wide => (&GEAR_LADDER[..], &bank_wide[..]),
+                        LadderKind::NarrowLegacy => {
+                            (&NARROW_GEAR_LADDER_LEGACY[..], &bank_narrow_legacy[..])
+                        }
+                        LadderKind::NarrowV2 => (&NARROW_GEAR_LADDER[..], &bank_narrow_v2[..]),
                     };
 
                     let mut tracker = RxChannelTracker::new();
@@ -288,7 +322,7 @@ fn main() {
 
                     for step in 0..steps {
                         let probe_gear = ladder[cur_probe_idx].gear_id;
-                        let probe_enc = find_preencoded(&bank, probe_gear);
+                        let probe_enc = find_preencoded(bank, probe_gear);
                         let cur_rv = pending_rv.unwrap_or(0);
                         if cur_rv == 0 {
                             probe_phy = HarqPhyModem::default();
@@ -331,14 +365,19 @@ fn main() {
                         }
 
                         let hist = tracker.observe(t_cur, &rx_probe, narrow_only);
-                        // Full burst duration + realistic SACK air + RX/TX turnaround (~1.4..2.6 s).
-                        let t_next = t_cur + probe_enc.dur_sec + rand_uniform(&mut rng, 1.4, 2.6);
+                        // Full burst duration + realistic v0.6.2 SACK air + RX/TX turnaround.
+                        let sack_turn = match kind {
+                            LadderKind::Wide => rand_uniform(&mut rng, 0.9, 2.2),
+                            LadderKind::NarrowV2 => rand_uniform(&mut rng, 1.8, 3.0),
+                            LadderKind::NarrowLegacy => rand_uniform(&mut rng, 4.5, 6.2),
+                        };
+                        let t_next = t_cur + probe_enc.dur_sec + sack_turn;
 
                         // Evaluate EVERY candidate gear on the active ladder against the true future
                         // channel state at `t_next`.
                         let mut best_ok_idx = 0usize;
                         for (c_idx, gp) in ladder.iter().enumerate() {
-                            let cand_enc = find_preencoded(&bank, gp.gear_id);
+                            let cand_enc = find_preencoded(bank, gp.gear_id);
                             let c_mode = if gp.gear_id.is_narrow() {
                                 DecodeMode::Narrow
                             } else {
@@ -369,10 +408,15 @@ fn main() {
                                 USB_CARRIER_HZ as f64,
                             );
                             let rv0_ok = res0.detected && res0.header_ok && res0.payload_ok;
+                            let rv1_gap = match kind {
+                                LadderKind::Wide => 1.3,
+                                LadderKind::NarrowV2 => 2.4,
+                                LadderKind::NarrowLegacy => 5.2,
+                            };
                             let rv01_ok = if rv0_ok {
                                 true
                             } else if res0.detected && res0.header_ok {
-                                let t_rv1 = t_next + cand_enc.dur_sec + 1.8;
+                                let t_rv1 = t_next + cand_enc.dur_sec + rv1_gap;
                                 let bb1 = apply_path_profile_at(
                                     &prof,
                                     &watterson,
@@ -396,7 +440,14 @@ fn main() {
                                 best_ok_idx = c_idx;
                             }
 
-                            let feats = extract_ml_features(&rx_probe, &hist, narrow_only, c_idx, gp);
+                            let feats = extract_ml_features(
+                                &rx_probe,
+                                &hist,
+                                narrow_only,
+                                extended_narrow,
+                                c_idx,
+                                gp,
+                            );
                             use std::fmt::Write as _;
                             for &v in &feats[..ML_ACM_NUM_FEATURES] {
                                 let _ = write!(local_buf, "{v:.5},");

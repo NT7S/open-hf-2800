@@ -202,7 +202,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         ml_telemetry_last_upload_utc: None,
         ml_telemetry_last_error: None,
         acm_mode: Some("classic".into()),
-        ml_acm_model_version: Some("gbdt-v1".into()),
+        ml_acm_model_version: Some("gbdt-v2".into()),
         busy_ml_mode: Some("classic".into()),
         ml_busy_model_version: Some("busy-gbdt-v1".into()),
     });

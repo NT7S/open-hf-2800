@@ -33,7 +33,7 @@ use crate::acm::{
     recommend_narrow_gear_for_channel, recommend_narrow_gear_for_channel_ext, AcmController,
 };
 use crate::ml_acm::{
-    ml_recommend_gear, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
+    ml_recommend_gear_ext, AcmMode, MlAcmDecision, RxChannelTracker, ML_ACM_MODEL_VERSION,
 };
 use crate::backend::{L2RigBackend, RxBurstPacket};
 use crate::bulletin::{
@@ -2832,6 +2832,7 @@ impl EngineState {
         use_narrow: bool,
         wide_reply: GearId,
         allow_ml_upshift_above_classic: bool,
+        is_connect_handshake: bool,
     ) -> (GearId, GearId) {
         let allow_nv2 = use_narrow && self.narrow_only && self.peer_narrow_v2;
         let heard_narrow = rx.header.as_ref().is_some_and(|h| h.narrow_mode);
@@ -2862,28 +2863,43 @@ impl EngineState {
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
-        if (!use_narrow && heard_narrow) || allow_nv2 {
-            // Datagen trains one ladder per trajectory and never labels a wide session hearing
-            // a 400-baud narrow (G0/N1) burst, nor the Phase B 7-rung extended narrow ladder.
-            // Preserve Classic's calibrated recommendation directly.
+        if !use_narrow && heard_narrow {
+            // Keep Classic's calibrated narrow-in-wide bridge recommendation directly when a wide
+            // session hears a 400-baud narrow (`G0`/`N1`) survival burst.
             self.last_ml_decision = None;
             return (reply_gear, classic_rec);
         }
         let hist = hist.expect("observed above for non-narrow-in-wide");
-        let (lo, hi) = if use_narrow == self.acm.narrow_only {
+        let (lo, hi) = if use_narrow == self.acm.narrow_only
+            && (!use_narrow || allow_nv2 == self.acm.extended_narrow)
+        {
             (self.acm.min_idx, self.acm.max_idx)
         } else if use_narrow {
-            (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
+            if allow_nv2 {
+                (0, crate::acm::NARROW_GEAR_LADDER.len() - 1)
+            } else {
+                (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
+            }
         } else {
             (0, crate::acm::GEAR_LADDER.len() - 1)
         };
-        let ml_dec = ml_recommend_gear(rx, &hist, use_narrow, lo, hi);
+        let ml_dec = ml_recommend_gear_ext(rx, &hist, use_narrow, allow_nv2, lo, hi);
         self.last_ml_decision = Some(ml_dec);
-        let effective_ml_rec = if allow_ml_upshift_above_classic {
+        let effective_ml_rec = if is_connect_handshake {
+            // Initial 1-frame CONNECT handshake (`G1`/`N1` short BPSK probe with zero rolling
+            // history): use Classic's calibrated handshake recommendation (avoids out-of-distribution
+            // BPSK hard-decision EVM bias on narrow IF filters and high-SNR cold starts), then let
+            // ML drive every subsequent DATA_BURST once real multi-subframe telemetry exists.
+            classic_rec
+        } else if allow_ml_upshift_above_classic {
             ml_dec.rec_gear
         } else {
             let ladder = if use_narrow {
-                &crate::acm::NARROW_GEAR_LADDER_LEGACY[..]
+                if allow_nv2 {
+                    &crate::acm::NARROW_GEAR_LADDER[..]
+                } else {
+                    &crate::acm::NARROW_GEAR_LADDER_LEGACY[..]
+                }
             } else {
                 &crate::acm::GEAR_LADDER[..]
             };
@@ -7565,6 +7581,7 @@ impl EngineCore {
                 use_narrow,
                 wide_reply,
                 allow_ml_upshift,
+                false,
             )
         } else {
             st.reply_and_rec_gear_ext_locked(rx_res, use_narrow, wide_reply, allow_narrow_v2)
@@ -9413,6 +9430,8 @@ impl EngineCore {
                             st.narrow_only = true;
                             st.peer_narrow_v2 = true;
                             st.acm = st.new_narrow_acm_locked(true);
+                            st.rx_channel_tracker.reset();
+                            st.last_ml_decision = None;
                             st.control_gear = GearId::N1;
                             switched_narrow_trace = Some(format!(
                                 "[L2] Switched session to 500 Hz narrow v2 on matching-session SHORT_SACK (sid=0x{:04x})",
@@ -9421,6 +9440,7 @@ impl EngineCore {
                         } else if !st.peer_narrow_v2 {
                             st.peer_narrow_v2 = true;
                             st.acm.set_extended_narrow(true);
+                            st.last_ml_decision = None;
                         }
                         st.frames_rx += 1;
                         st.consecutive_link_timeouts = 0;
@@ -11906,13 +11926,25 @@ impl EngineCore {
                     }
 
                     let (narrow_c, ctrl_c) = (st.narrow_only, st.control_gear);
-                    let (mut reply_gear, rec_gear) = st.reply_and_rec_gear_for_session_locked(
-                        now_i.as_secs_f64(),
-                        rx,
-                        narrow_c,
-                        ctrl_c,
-                        false, // CONNECT is a short burst: never upshift above Classic on handshake alone
-                    );
+                    let (mut reply_gear, rec_gear) = if is_dup_connect {
+                        // Duplicate CONNECT retry: do not push a second short BPSK observation
+                        // into `rx_channel_tracker` (prevents prematurely priming `n_obs >= 2`).
+                        st.reply_and_rec_gear_ext_locked(
+                            rx,
+                            narrow_c,
+                            ctrl_c,
+                            narrow_c && st.peer_narrow_v2,
+                        )
+                    } else {
+                        st.reply_and_rec_gear_for_session_locked(
+                            now_i.as_secs_f64(),
+                            rx,
+                            narrow_c,
+                            ctrl_c,
+                            false,
+                            true, // Initial CONNECT handshake: use Classic's calibrated cold-start rec
+                        )
+                    };
                     if is_dup_connect {
                         reply_gear = st.step_down_dup_conn_ack_gear_locked(reply_gear);
                         let sid_dup = st.session_id;
@@ -12103,6 +12135,8 @@ impl EngineCore {
                     st.session_forced_narrow = true;
                     st.narrow_only = true;
                     st.acm = st.new_narrow_acm_locked(false);
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     st.control_gear = GearId::N1;
                     st.requeue_wide_in_flight_for_narrow_locked();
                 }
@@ -12111,10 +12145,14 @@ impl EngineCore {
                     .any(|s| s == "zstd");
                 st.peer_capabilities = peer_caps_with_flags(frame);
                 st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
+                let prev_nv2 = st.peer_narrow_v2;
                 let nv2 = frame.flags & FLAG_NARROW_V2 != 0;
                 st.peer_narrow_v2 = nv2;
                 if st.narrow_only {
                     st.acm.set_extended_narrow(nv2);
+                    if nv2 != prev_nv2 {
+                        st.last_ml_decision = None;
+                    }
                 }
                 let snr = frame.meta_get("snr").and_then(cbor_as_f64);
                 let evm = frame.meta_get("evm").and_then(cbor_as_f64);
@@ -13086,11 +13124,14 @@ impl EngineCore {
                     }
                     let nv2 = st.peer_narrow_v2;
                     st.acm = st.new_narrow_acm_locked(nv2);
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     st.control_gear = GearId::N1;
                     st.requeue_wide_in_flight_for_narrow_locked();
                 } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
+                    st.last_ml_decision = None;
                 } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
                     st.acm.set_extended_narrow(false);
                 }
@@ -13229,11 +13270,14 @@ impl EngineCore {
                     }
                     let nv2 = st.peer_narrow_v2;
                     st.acm = st.new_narrow_acm_locked(nv2);
+                    st.rx_channel_tracker.reset();
+                    st.last_ml_decision = None;
                     st.control_gear = GearId::N1;
                     st.requeue_wide_in_flight_for_narrow_locked();
                 } else if st.narrow_only && nv2_from_gear && !st.peer_narrow_v2 {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
+                    st.last_ml_decision = None;
                 } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
                     st.acm.set_extended_narrow(false);
                 }
@@ -16584,6 +16628,7 @@ mod tests {
                 false,
                 GearId::G2,
                 true,
+                false,
             );
             assert_eq!(
                 shadow_pair, classic_pair,
@@ -16690,8 +16735,14 @@ mod tests {
             st.session_id = 42;
             let rx_n1 = make_rx(7.0, -6.5, GearId::N1, true);
             let (_, classic_rec) = st.reply_and_rec_gear_locked(&rx_n1, false, GearId::G2);
-            let (_, ml_rec) =
-                st.reply_and_rec_gear_for_session_locked(5.0, &rx_n1, false, GearId::G2, true);
+            let (_, ml_rec) = st.reply_and_rec_gear_for_session_locked(
+                5.0,
+                &rx_n1,
+                false,
+                GearId::G2,
+                true,
+                false,
+            );
             assert!(
                 matches!(classic_rec, GearId::G0 | GearId::N1),
                 "Classic narrow bridge expects G0/N1 at 7 dB narrow SNR, got {classic_rec:?}"
@@ -16703,15 +16754,22 @@ mod tests {
             assert!(st.last_ml_decision.is_none());
         }
 
-        // 2. Short burst / CONNECT cap (`allow_ml_upshift_above_classic = false`) must never
+        // 2. Short burst / failed burst cap (`allow_ml_upshift_above_classic = false`,
+        //    `is_connect_handshake = false`) must exercise `min(ml_dec, classic_rec)` and never
         //    recommend a gear above Classic's SNR/EVM recommendation.
         {
             let mut st = eng.core.state.lock().unwrap();
             // Marginal SNR where Classic holds lower than an aggressive GBDT guess:
             let rx_short = make_rx(19.5, -18.5, GearId::G2, false);
             let (_, classic_rec) = st.reply_and_rec_gear_locked(&rx_short, false, GearId::G2);
-            let (_, capped_rec) =
-                st.reply_and_rec_gear_for_session_locked(10.0, &rx_short, false, GearId::G2, false);
+            let (_, capped_rec) = st.reply_and_rec_gear_for_session_locked(
+                10.0,
+                &rx_short,
+                false,
+                GearId::G2,
+                false,
+                false,
+            );
             let cl_idx = crate::acm::GEAR_LADDER
                 .iter()
                 .position(|g| g.gear_id == classic_rec)
@@ -16722,7 +16780,7 @@ mod tests {
                 .unwrap();
             assert!(
                 ml_idx <= cl_idx,
-                "CONNECT/short-tail ML rec ({capped_rec:?}) must never exceed Classic ({classic_rec:?})"
+                "short-tail ML rec ({capped_rec:?}) must never exceed Classic ({classic_rec:?})"
             );
         }
 
@@ -16841,6 +16899,53 @@ mod tests {
             assert_eq!(
                 h.dt_since_prev_sec, 0.0,
                 "ml -> classic -> ml must reset RxChannelTracker"
+            );
+        }
+
+        // 7. Phase B 7-rung narrow (`narrow_only && peer_narrow_v2`) runs active ML (`gbdt-v2`),
+        //    populating `last_ml_decision`, selecting N4/N5 on strong clean narrow bursts, and
+        //    enforcing explicit `--max-gear N4` ceilings.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.narrow_only = true;
+            st.peer_narrow_v2 = true;
+            st.acm.narrow_only = true;
+            st.acm.set_extended_narrow(true);
+            st.rx_channel_tracker.reset();
+            st.last_ml_decision = None;
+            let rx_pb_hi = make_rx(24.0, -23.0, GearId::N2H, true);
+            let (_, pb_rec) = st.reply_and_rec_gear_for_session_locked(
+                100.0,
+                &rx_pb_hi,
+                true,
+                GearId::N1,
+                true,
+                false,
+            );
+            let dec = st
+                .last_ml_decision
+                .expect("Phase B narrow ML must populate last_ml_decision");
+            assert_eq!(dec.rec_gear, pb_rec);
+            assert!(
+                matches!(pb_rec, GearId::N4 | GearId::N5),
+                "Phase B narrow ML at +24 dB clean should recommend N4/N5, got {pb_rec:?}"
+            );
+
+            // Explicit ceiling (`max_idx = N4`) must never recommend N5.
+            st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N4, true, true, 0.35)
+                .with_mode(AcmMode::Ml);
+            let (_, capped_pb) = st.reply_and_rec_gear_for_session_locked(
+                115.0,
+                &rx_pb_hi,
+                true,
+                GearId::N1,
+                true,
+                false,
+            );
+            assert_ne!(
+                capped_pb,
+                GearId::N5,
+                "Phase B narrow ML must enforce explicit --max-gear N4"
             );
         }
     }

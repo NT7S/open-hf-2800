@@ -53,9 +53,9 @@ pub use mac::{
     CSMA_CW_MIN, CSMA_DIFS_SEC, CSMA_SLOT_SEC, MAX_NAV_SEC, RELAY_MIN_INTERVAL_SEC,
 };
 pub use ml_acm::{
-    extract_ml_features, h_profile_stats, ml_recommend_gear, AcmMode, GbdtModel, GbdtNode,
-    MlAcmDecision, RxChannelTracker, RxHistorySummary, ML_ACM_FEATURE_NAMES, ML_ACM_MODEL_VERSION,
-    ML_ACM_NUM_FEATURES,
+    extract_ml_features, h_profile_stats, ml_recommend_gear, ml_recommend_gear_ext, AcmMode,
+    GbdtModel, GbdtNode, MlAcmDecision, RxChannelTracker, RxHistorySummary, ML_ACM_FEATURE_NAMES,
+    ML_ACM_MODEL_VERSION, ML_ACM_NUM_FEATURES,
 };
 pub use file_transfer::{
     pack_file_bytes_payload, pack_file_stream_payload, peek_file_header,
