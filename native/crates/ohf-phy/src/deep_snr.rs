@@ -1776,7 +1776,7 @@ fn decode_bp_sum_product(
 
         // Variable-node update + posterior calculation
         for v in 0..OHFD_CODE_BITS {
-            let mut sum = ch_llr[v];
+            let mut sum = ch_llr[v].clamp(-25.0, 25.0);
             for &(c, s) in &g.var_checks[v] {
                 sum += c2v[c][s];
             }
@@ -2792,7 +2792,14 @@ fn decode_tier_pass(
         let noise_var = robust_noise_var_from_powers(&mut off_pows[..off_idx]);
         let sig_pow = ((on_pow / 28.0) - noise_var).max(0.05 * noise_var);
         let amp_est = sig_pow.sqrt();
-        let bessel_scale = (2.0 * amp_est) / noise_var;
+        // Cap effective per-symbol Es/N0 used for LLR scaling at 12 (~+10.8 dB).
+        // Below that (all weak-signal AWGN/Quiet/Moderate/Near-Far regimes), `llr_noise_var`
+        // equals `noise_var` identically. At high SNR under severe Doppler spread (NVIS/Auroral,
+        // where f_d ≈ df), the median off-tone bin misses adjacent-tone ICI, causing unclamped
+        // `2*A/noise_var` to produce ±200..±1000 hard-saturated LLRs that prevent BP/OSD from
+        // correcting Doppler-smeared symbols.
+        let llr_noise_var = noise_var.max(sig_pow / 12.0);
+        let bessel_scale = (2.0 * amp_est) / llr_noise_var;
 
         // Collect the 144 data-symbol correlation vectors
         let mut data_corrs = [[Complex64::new(0.0, 0.0); 8]; OHFD_DATA_SYMBOLS];
@@ -3299,6 +3306,150 @@ mod tests {
             (hits[0].carrier_offset_hz - (-65.0)).abs() < 2.0,
             "expected main carrier at -65 Hz, got {}",
             hits[0].carrier_offset_hz
+        );
+    }
+
+    #[test]
+    fn decode_bp_sum_product_recovers_from_saturated_wrong_channel_llrs() {
+        // Simulates high-SNR Doppler ICI where raw channel LLRs reach +/-200 and ~5% of bits
+        // have wrong high-confidence signs. Unclamped `ch_llr[v]` overwhelms the degree-3 check
+        // sum (~+/-64), making those bits unflippable by BP; clamping to +/-25 allows BP to recover.
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kb".to_owned()),
+            power_dbm: Some(10),
+            seq: 3,
+            payload: OhfdPayload::Beacon {
+                caps: 0x01,
+                tag: "NVIS".to_owned(),
+            },
+        };
+        let info = pack_ohfd_frame(&frame).unwrap();
+        let msg = append_ohfd_crc24(&info);
+        let cw = encode_ohfd_ldpc(&msg);
+        let mut ch_llr = [0.0f64; OHFD_CODE_BITS];
+        for i in 0..OHFD_CODE_BITS {
+            let bit = (cw[i / 8] >> (7 - (i % 8))) & 1;
+            ch_llr[i] = if bit == 0 { 200.0 } else { -200.0 };
+        }
+        // Flip 20 well-spaced bits to strongly wrong +/-200.0 signs.
+        for k in 0..20 {
+            let idx = (k * 21 + 5) % OHFD_CODE_BITS;
+            ch_llr[idx] = -ch_llr[idx];
+        }
+        let (decoded, _post) = decode_bp_sum_product(&ch_llr, 60);
+        assert_eq!(
+            decoded,
+            Some(frame),
+            "BP should recover from 20 saturated wrong channel LLRs instead of locking up"
+        );
+    }
+
+    #[test]
+    fn high_snr_severe_doppler_ohfd60_decodes_without_llr_saturation() {
+        // End-to-end 0 dB SNR_2500 OHFD60 through a 2-path 3.0 Hz Doppler-spread fading channel
+        // (matching ITU-R F.1487 NVIS where f_d ≈ df = 3.125 Hz). Without capping `llr_noise_var`
+        // and clamping `ch_llr` in BP, strong signals decode significantly worse than weak ones.
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 7,
+            grid: Some("CN85kb".to_owned()),
+            power_dbm: Some(10),
+            seq: 2,
+            payload: OhfdPayload::Weather {
+                voltage_dv: Some(48),
+                temp_c: Some(15),
+                pressure_hpa: Some(1013),
+                humidity_pct: Some(50),
+                wind_kt: Some(6),
+                alarm_flags: 0,
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd60).unwrap();
+        let tx = modulate_ohfd_complex(
+            &syms,
+            OhfdTier::Ohfd60,
+            &OhfdModConfig {
+                carrier_hz: 12.0,
+                freq_quant_hz: Some(0.01),
+                ..OhfdModConfig::default()
+            },
+        );
+        let fs = OHFD_BASEBAND_FS_HZ;
+        let delay_samples = (0.004 * fs).round() as usize; // 4 ms second tap
+        let sigma_f = 1.5_f64; // f_d = 2 * sigma_f = 3.0 Hz
+        let noise_var = (fs / 2500.0) / 10.0; // +10 dB SNR_2500 (strong signal -> severe LLR saturation without cap)
+        let noise_std = (0.5 * noise_var).sqrt();
+
+        let next_u = |state: &mut u64| -> f64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            ((*state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let next_g = |state: &mut u64| -> f64 {
+            let u1 = next_u(state).max(1e-12);
+            let u2 = next_u(state);
+            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+        };
+
+        let mut ok_count = 0usize;
+        let n_trials = 8usize;
+        for trial in 0..n_trials {
+            let mut x: u64 = 0xD099_1E00_0000_0001u64
+                ^ ((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+            // Build 2 independent Rayleigh taps (16 sinusoids each, Gaussian Doppler spectrum)
+            let mut freqs = [[0.0f64; 16]; 2];
+            let mut phases = [[0.0f64; 16]; 2];
+            for tap in 0..2 {
+                for m in 0..16 {
+                    freqs[tap][m] = sigma_f * next_g(&mut x);
+                    phases[tap][m] = TAU * next_u(&mut x);
+                }
+            }
+            let tap_scale = (0.5 / 16.0_f64).sqrt();
+            let pad = 1600usize;
+            let total = tx.len() + 2 * pad;
+            let mut rx = Vec::with_capacity(total);
+            for n in 0..total {
+                let mut v = Complex64::new(noise_std * next_g(&mut x), noise_std * next_g(&mut x));
+                if n >= pad && n < pad + tx.len() {
+                    let k = n - pad;
+                    let t = (k as f64) / fs;
+                    let mut h0 = Complex64::new(0.0, 0.0);
+                    let mut h1 = Complex64::new(0.0, 0.0);
+                    for m in 0..16 {
+                        let a0 = TAU * freqs[0][m] * t + phases[0][m];
+                        let a1 = TAU * freqs[1][m] * t + phases[1][m];
+                        h0 += Complex64::new(a0.cos(), a0.sin());
+                        h1 += Complex64::new(a1.cos(), a1.sin());
+                    }
+                    v += tx[k] * (h0 * tap_scale);
+                    if k >= delay_samples {
+                        v += tx[k - delay_samples] * (h1 * tap_scale);
+                    }
+                }
+                rx.push(v);
+            }
+            let cfg = OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd60],
+                search_bw_hz: 200.0,
+                max_drift_hz_per_min: 2.0,
+                time_window_sec: Some((0.0, 4.0)),
+                osd_order: 3,
+                max_candidates_per_tier: 24,
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            };
+            if decode_ohfd_baseband(&rx, &cfg).iter().any(|d| d.frame == frame) {
+                ok_count += 1;
+            }
+        }
+        assert!(
+            ok_count >= 7,
+            "expected >= 7/{n_trials} decodes at +10 dB OHFD60 NVIS (3 Hz Doppler), got {ok_count}/{n_trials}"
         );
     }
 }
