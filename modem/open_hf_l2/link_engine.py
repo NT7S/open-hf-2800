@@ -4469,7 +4469,7 @@ class OpenHFLinkEngine:
             return False
         mid = prof[3:13]
         center_span_db = float(max(mid) - min(mid))
-        if center_span_db > 3.2 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.45:
+        if center_span_db > 3.2 or float(getattr(rx_res, "delay_spread_ms", 0.0)) >= 0.75:
             return False
         if float(getattr(rx_res, "blanked_fraction", 0.0)) >= 0.005 or int(getattr(rx_res, "cw_notched_bins", 0)) > 0:
             return False

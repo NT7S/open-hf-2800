@@ -945,7 +945,7 @@ fn on_air_weak_narrow_uses_robust_bpsk_short_sack_without_double_bw_shift() {
     assert_eq!(reps.len(), 1);
     let expected = ohf_bench::capacity::evaluate_genie_ceilings(
         3.0,
-        Some(-8.0),
+        None,
         0.0,
         0.0,
         true,
@@ -955,7 +955,7 @@ fn on_air_weak_narrow_uses_robust_bpsk_short_sack_without_double_bw_shift() {
     );
     let wrong_n1 = ohf_bench::capacity::evaluate_genie_ceilings(
         3.0,
-        Some(-8.0),
+        None,
         0.0,
         0.0,
         true,
@@ -969,5 +969,56 @@ fn on_air_weak_narrow_uses_robust_bpsk_short_sack_without_double_bw_shift() {
         reps[0].scorecard.genie_l2_bps,
         expected.genie_l2_bps,
         wrong_n1.genie_l2_bps
+    );
+}
+
+#[test]
+fn on_air_scorecard_avoids_double_counting_thermal_noise_and_static_ssb_delay() {
+    // Real IC-7300 -> IC-705 bench telemetry (v0.6.2-beta.1 T1): SNR +16.6 dB, total post-EQ EVM
+    // -14.3 dB, static SSB DSP filter delay spread 0.35 ms, coherence 1.0 (0 Hz Doppler), flat
+    // center passband [3..13]. Previously `bundle.rs` double-counted thermal noise + applied a
+    // Rayleigh fade penalty, lowering Genie-L2 to ~2525 bps and inflating eta to 144%.
+    let ssb_groundwave = r#"
+{"ts_utc":"2026-12-25T23:33:30.000Z","kind":"startup","callsign":"NT7S-1","narrow_only":false}
+{"ts_utc":"2026-12-25T23:33:48.000Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S-2","dst":"NT7S-1","gear":"G4","seq":1,"rv":0,"payload_bytes":4591,"snr_db":16.6,"evm_db":-14.3,"delay_spread_ms":0.35,"coherence":1.0,"doppler_hz":0.0,"h_profile_db":[-7.6,-3.0,-1.2,-0.7,-0.2,0.2,0.7,0.5,0.5,0.9,1.5,0.8,0.2,-0.4,-2.0,-5.6]}
+{"ts_utc":"2026-12-25T23:33:57.400Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S-2","dst":"NT7S-1","gear":"G4","seq":2,"rv":0,"payload_bytes":4591,"snr_db":16.6,"evm_db":-14.3,"delay_spread_ms":0.35,"coherence":1.0,"doppler_hz":0.0,"h_profile_db":[-7.6,-3.0,-1.2,-0.7,-0.2,0.2,0.7,0.5,0.5,0.9,1.5,0.8,0.2,-0.4,-2.0,-5.6]}
+"#;
+    let parsed = parse_session_jsonl_str(ssb_groundwave).unwrap();
+    let reps = grade_on_air_sessions("ic7300_bench", &parsed, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(reps.len(), 1);
+    let g_l2 = reps[0].scorecard.genie_l2_bps;
+    assert!(
+        (3_800.0..=4_800.0).contains(&g_l2),
+        "static SSB groundwave Genie-L2 should sit in 3800..4800 bps (no thermal double-count or fade penalty), got {g_l2:.1}"
+    );
+    assert!(
+        reps[0].scorecard.eta_genie_l2 <= 1.02,
+        "static SSB groundwave eta_genie_l2 must stay <= 102%, got {:.1}%",
+        reps[0].scorecard.eta_genie_l2 * 100.0
+    );
+
+    // Real IC-705 -> IC-7300 OHF500 Phase B N5 bench telemetry: coherence=0.997..0.998 maps to
+    // ~0.10-0.12 Hz finite-UW apparent Doppler, which must NOT trigger fading width=1.6 in Genie-L2.
+    let narrow_static = r#"
+{"ts_utc":"2026-12-25T23:56:47.000Z","kind":"startup","callsign":"NT7S-2","narrow_only":true}
+{"ts_utc":"2026-12-25T23:58:27.850Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S-1","dst":"NT7S-2","gear":"N5","seq":1,"rv":0,"payload_bytes":2979,"snr_db":23.35,"evm_db":-20.86,"delay_spread_ms":0.0,"coherence":0.998}
+{"ts_utc":"2026-12-25T23:58:27.971Z","kind":"tx","ftype":"SACK","dst":"NT7S-1","gear":"N0","seq":10,"rv":0,"wire_bytes":12,"dur_sec":1.54}
+{"ts_utc":"2026-12-25T23:58:50.999Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA_BURST","src":"NT7S-1","dst":"NT7S-2","gear":"N5","seq":2,"rv":0,"payload_bytes":2979,"snr_db":23.14,"evm_db":-20.14,"delay_spread_ms":0.0,"coherence":0.997}
+{"ts_utc":"2026-12-25T23:58:51.113Z","kind":"tx","ftype":"SACK","dst":"NT7S-1","gear":"N0","seq":11,"rv":0,"wire_bytes":12,"dur_sec":1.54}
+{"ts_utc":"2026-12-25T23:58:59.363Z","kind":"rx","hdr_ok":true,"pay_ok":true,"ftype":"DATA","src":"NT7S-1","dst":"NT7S-2","gear":"N5","seq":3,"rv":0,"payload_bytes":373,"snr_db":23.75,"evm_db":-21.23,"delay_spread_ms":0.0,"coherence":0.998}
+{"ts_utc":"2026-12-25T23:58:59.518Z","kind":"tx","ftype":"SACK","dst":"NT7S-1","gear":"N0","seq":12,"rv":0,"wire_bytes":12,"dur_sec":1.54}
+"#;
+    let pn = parse_session_jsonl_str(narrow_static).unwrap();
+    let rn = grade_on_air_sessions("ic705_n5_bench", &pn, None, None, None, false, GradeOptions::default()).unwrap();
+    assert_eq!(rn.len(), 1);
+    assert!(
+        (980.0..=1_120.0).contains(&rn[0].scorecard.genie_l2_bps),
+        "static N5 bench Genie-L2 should sit in 980..1120 bps (no 0.1 Hz Doppler fading penalty), got {:.1}",
+        rn[0].scorecard.genie_l2_bps
+    );
+    assert!(
+        rn[0].scorecard.eta_genie_l2 <= 1.02,
+        "static N5 bench eta_genie_l2 must stay <= 102%, got {:.1}%",
+        rn[0].scorecard.eta_genie_l2 * 100.0
     );
 }

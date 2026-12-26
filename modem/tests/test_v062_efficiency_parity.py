@@ -240,20 +240,20 @@ def test_wave_b_acm_and_reverse_sack_hint_parity() -> None:
         eng._send_sack(peer, 42, True, 0, rx_mp, session_id=0x1234, force_robust=False)
         assert eng._pending_control_tx.pop().gear_id == "N1"
 
-    # Gate 3 steady-passband check: accept 2.4 kHz SSB roofing filter ([3..13] flat, 0.38 ms)
-    # while rejecting 2.2 kHz narrow IF (>3.2 dB ripple in [3..13]) and multipath (>= 0.45 ms).
+    # Gate 3 steady-passband check: accept 2.4 kHz SSB roofing filter ([3..13] flat, 0.65 ms Icom DSP)
+    # while rejecting 2.2 kHz narrow IF (>3.2 dB ripple in [3..13]) and multipath (>= 0.75 ms).
     rx_ssb24 = HARQRxResult(
         detected=True, header_ok=True, payload_ok=True,
         header=BurstHeader(gear_id="G4", narrow_mode=False, n_payload_blocks=8, payload_len=100, callsign="W7AW", seq_num=12),
         payload=b"", rv=0, harq_combined=False, harq_rv_count=1, next_rv_needed=0,
         total_cfo_hz=0.0, sro_ppm=0.0, est_snr_db=22.0, evm_db=-21.0,
-        delay_spread_ms=0.38, doppler_coherence=0.995, est_doppler_hz=0.1,
+        delay_spread_ms=0.65, doppler_coherence=0.995, est_doppler_hz=0.1,
         ch_h_profile_db=[-9.0, -6.0, -4.2, -1.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0],
     )
     assert eng._is_wide_channel_steady(rx_ssb24, 3, 0.3, 0.0)
     rx_if22 = HARQRxResult(**{**rx_ssb24.__dict__, "ch_h_profile_db": [-9.0, -6.0, -4.2, -4.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0]})
     assert not eng._is_wide_channel_steady(rx_if22, 3, 0.3, 0.0)
-    rx_tau = HARQRxResult(**{**rx_ssb24.__dict__, "delay_spread_ms": 0.46})
+    rx_tau = HARQRxResult(**{**rx_ssb24.__dict__, "delay_spread_ms": 0.78})
     assert not eng._is_wide_channel_steady(rx_tau, 3, 0.3, 0.0)
 
     # HARQ retry (rx.rv > 0) must clear stale pre-fade _peer_sack_hint carried in frozen wire_bytes
