@@ -1712,6 +1712,47 @@ fn grade_single_leg_or_auto_tx(
     grade_on_air_qso_with_options(name, log_a, None, meta, space_weather, enable_voacap, opts)
 }
 
+/// Extract excess hardware/PA/IF distortion floor (dB) from a logged total post-EQ RX EVM.
+///
+/// On-air session logs store total post-EQ EVM (`10^(evm/10) ~= 1/SNR_thermal + 1/SINR_excess`),
+/// whereas `evaluate_genie_ceilings` adds `pa_evm_db` on top of `1/SNR`. Subtracting the thermal
+/// component prevents double-counting thermal noise (which previously understated on-air Genie-L2
+/// by up to 3 dB on clean links).
+fn excess_hardware_evm_db(rx_snr_db: f64, total_evm_db: Option<f64>) -> Option<f64> {
+    let evm_db = total_evm_db?;
+    if !rx_snr_db.is_finite() || !evm_db.is_finite() || evm_db >= -1.0 {
+        return None;
+    }
+    let inv_total = 10.0_f64.powf(evm_db / 10.0);
+    let inv_thermal = 10.0_f64.powf(-rx_snr_db / 10.0);
+    let inv_excess = inv_total - inv_thermal;
+    if inv_excess > 1e-6 {
+        Some(10.0 * inv_excess.log10())
+    } else {
+        None
+    }
+}
+
+/// Distinguish static transceiver SSB DSP filter group delay (`0.25..0.68 ms` measured on real
+/// IC-705 / IC-7300 groundwave bench links) and finite-UW coherence noise floor (`coh = 0.997..0.999`
+/// -> `0.07..0.15 Hz` apparent Doppler) from true time-varying multipath/Doppler fading when
+/// evaluating on-air Genie-L2 ceilings.
+fn effective_on_air_fading_params(r: &ParsedRxEvent) -> (f64, f64) {
+    let passband_flat = if r.h_profile_db.len() >= 13 {
+        let mid = &r.h_profile_db[3..13];
+        let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        (hi - lo) <= 3.2
+    } else {
+        true
+    };
+    if r.delay_spread_ms < 0.75 && r.doppler_hz <= 0.25 && passband_flat {
+        (0.0, 0.0)
+    } else {
+        (r.delay_spread_ms, r.doppler_hz)
+    }
+}
+
 pub(crate) fn grade_on_air_qso_with_options(
     name: &str,
     log_a: &ParsedSessionLog,
@@ -1811,11 +1852,15 @@ pub(crate) fn grade_on_air_qso_with_options(
         // Note: `r.snr_db` for narrow-only on-air logs is already the receiver's 400-baud `est_snr_db`
         // (`snr_ref_bw_hz = 400.0`), matching `evaluate_genie_ceilings(..., narrow_only=true)` directly
         // without the `+7.8 dB` 2500->400 Hz conversion that `runner.rs` applies to `post_blanker_snr_db`.
+        // Subtract thermal noise from logged total post-EQ EVM so we only pass the excess PA/IF
+        // distortion floor, and avoid treating static SSB DSP filter group delay as Rayleigh fading.
+        let excess_pa_evm = excess_hardware_evm_db(r.snr_db, r.evm_db);
+        let (eff_tau_ms, eff_dop_hz) = effective_on_air_fading_params(r);
         let ge = evaluate_genie_ceilings(
             r.snr_db,
-            r.evm_db,
-            r.delay_spread_ms,
-            r.doppler_hz,
+            excess_pa_evm,
+            eff_tau_ms,
+            eff_dop_hz,
             narrow_only,
             turnaround,
             0.015,

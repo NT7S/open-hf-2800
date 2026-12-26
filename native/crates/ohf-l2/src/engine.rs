@@ -2801,7 +2801,9 @@ impl EngineState {
             return false;
         }
         // Gate 3: Flat center passband (center 1.5 kHz `[3..13]`, safely inside 2.4 kHz SSB roofing
-        // filters while still catching 2.2 kHz narrow IF roll-off) & bounded delay spread.
+        // filters while still catching 2.2 kHz narrow IF roll-off) & bounded delay spread (< 0.75 ms
+        // accommodates real IC-705 / IC-7300 0.25..0.68 ms static SSB DSP filter group delay while
+        // Gates 1/2/4 continue rejecting multipath fading).
         // Fail closed if the 16-bin passband profile is missing so narrow IF filters cannot slip through.
         if rx.ch_h_profile_db.len() < 13 {
             return false;
@@ -2810,7 +2812,7 @@ impl EngineState {
         let lo = mid.iter().copied().fold(f32::INFINITY, f32::min);
         let hi = mid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let center_span_db = (hi - lo) as f64;
-        if center_span_db > 3.2 || rx.delay_spread_ms >= 0.45 {
+        if center_span_db > 3.2 || rx.delay_spread_ms >= 0.75 {
             return false;
         }
         // Gate 4: Zero active QRN/CW and low recent SNR volatility
@@ -19919,14 +19921,16 @@ mod tests {
         let mut r_clip = rx.clone();
         r_clip.evm_db = -14.0;
         assert!(!EngineState::is_wide_channel_steady(&r_clip, &clean_hist, 3));
-        // Gate 3: Center passband notch (> 3.5 dB), missing h_profile (fail closed), or delay spread >= 0.55 ms
+        // Gate 3: Center passband notch (> 3.2 dB), missing h_profile (fail closed), or delay spread >= 0.75 ms
         let mut r_empty_prof = rx.clone();
         r_empty_prof.ch_h_profile_db.clear();
         assert!(!EngineState::is_wide_channel_steady(&r_empty_prof, &clean_hist, 3));
         let mut r_notch = rx.clone();
         r_notch.ch_h_profile_db[7] = -4.5;
         assert!(!EngineState::is_wide_channel_steady(&r_notch, &clean_hist, 3));
-        rx.delay_spread_ms = 0.60;
+        rx.delay_spread_ms = 0.65;
+        assert!(EngineState::is_wide_channel_steady(&rx, &clean_hist, 3));
+        rx.delay_spread_ms = 0.80;
         assert!(!EngineState::is_wide_channel_steady(&rx, &clean_hist, 3));
         rx.delay_spread_ms = 0.20;
         // Gate 4: QRN blanking, CW notching, or SNR volatility / recent fail
@@ -20142,12 +20146,12 @@ mod tests {
             };
             let mut rx_ssb24 = make_wide_rx(22.0);
             rx_ssb24.evm_db = -21.0;
-            rx_ssb24.delay_spread_ms = 0.38;
+            rx_ssb24.delay_spread_ms = 0.65;
             // Steep band-edge roll-off at bins 0..2 and 14..15, flat across center 1.5 kHz [3..13]
             rx_ssb24.ch_h_profile_db = vec![-9.0, -6.0, -4.2, -1.0, 0.0, 0.3, 0.2, 0.1, 0.0, -0.1, 0.1, -0.2, -1.2, -4.5, -7.0, -10.0];
             assert!(
                 EngineState::is_wide_channel_steady(&rx_ssb24, &hist, 3),
-                "2.4 kHz SSB roofing filter with flat [3..13] and 0.38 ms delay spread should stay steady"
+                "2.4 kHz SSB roofing filter with flat [3..13] and 0.65 ms Icom DSP delay spread should stay steady"
             );
 
             let mut rx_if22 = rx_ssb24.clone();
@@ -20158,10 +20162,10 @@ mod tests {
             );
 
             let mut rx_mp = rx_ssb24.clone();
-            rx_mp.delay_spread_ms = 0.46;
+            rx_mp.delay_spread_ms = 0.78;
             assert!(
                 !EngineState::is_wide_channel_steady(&rx_mp, &hist, 3),
-                "multipath >= 0.45 ms must be rejected by Gate 3"
+                "multipath >= 0.75 ms must be rejected by Gate 3"
             );
         }
 
