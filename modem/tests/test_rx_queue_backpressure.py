@@ -633,10 +633,12 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
         eng.peer_addr = CallsignAddress.parse("K5CG")
         eng.session_id = 0x2B1F
 
-        # Strong incoming burst (+11 dB) while our own TX ACM is still G2 -> fast G2 SACK is allowed
+        # Strong clean incoming burst (+13 dB) while our own TX ACM is still G2 -> fast G2 SACK is allowed
         rx_loud = types.SimpleNamespace(
-            est_snr_db=11.0,
-            evm_db=-10.0,
+            est_snr_db=13.0,
+            evm_db=-12.0,
+            doppler_coherence=0.95,
+            delay_spread_ms=0.2,
             header=types.SimpleNamespace(narrow_mode=False),
         )
         eng._send_sack(eng.peer_addr, ack_seq=10, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
@@ -682,8 +684,10 @@ class TestRxQueueAndScannerFixes(unittest.TestCase):
         with mock.patch.object(eng.phy, "decode_harq_usb_audio", return_value=rx_nack):
             eng._handle_rx_packet(pkt)
 
-        # ACM must have stepped down to G1, so the next SACK (even to a +11 dB incoming burst) uses G1!
-        self.assertEqual(eng.acm.current_gear.gear_id, "G1")
+        # Failed control SACK must block further G2 SACK upgrades (so the next SACK even at +13 dB
+        # uses rugged G1!) without slamming outbound DATA gear down to G0/G1.
+        self.assertIsNotNone(eng._sack_upgrade_blocked_mono)
+        self.assertEqual(eng.acm.current_gear.gear_id, "G2")
         eng._send_sack(eng.peer_addr, ack_seq=11, ok=True, next_rv=0, rx_res=rx_loud, session_id=eng.session_id)
         self.assertEqual(eng._pending_control_tx[-1].gear_id, "G1")
 

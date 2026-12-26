@@ -4612,8 +4612,8 @@ class OpenHFLinkEngine:
             and not force_robust
             and not sack_upgrade_blocked
             and rx_res.est_snr_db >= 12.0
-            and rx_res.doppler_coherence >= 0.65
-            and rx_res.delay_spread_ms < 2.0
+            and float(getattr(rx_res, "doppler_coherence", 1.0)) >= 0.65
+            and float(getattr(rx_res, "delay_spread_ms", 0.0)) < 2.0
             and g2_idx is not None
             and self.acm.max_idx >= g2_idx
             and self.acm.current_idx >= g2_idx
