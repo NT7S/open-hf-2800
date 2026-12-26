@@ -2934,6 +2934,148 @@ winlink_enabled = true
     }
 
     #[test]
+    fn ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle() {
+        use crate::state::is_transient_ohfd_repeat_error;
+        use crate::testkit::FakeDaemon;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Transient vs fatal classifier sanity
+        assert!(is_transient_ohfd_repeat_error("OHFD_TX refused: channel is busy"));
+        assert!(is_transient_ohfd_repeat_error("Transmitter is already active"));
+        assert!(is_transient_ohfd_repeat_error("an OHFD transmission is already active"));
+        assert!(is_transient_ohfd_repeat_error("Unknown dial frequency from CAT"));
+        assert!(!is_transient_ohfd_repeat_error("OHFD_TX refused in unattended mode"));
+        assert!(!is_transient_ohfd_repeat_error("TX Hold is active"));
+        assert!(!is_transient_ohfd_repeat_error("OHFD_TX refused while a link session is CONNECTED"));
+        assert!(!is_transient_ohfd_repeat_error("Data emission not authorized in US HF phone subband"));
+
+        // Infinite (`max_tx: None`) Cycle 30->60->120 + Step -3 dB x4 must wrap cleanly into TX #4
+        // (second cycle, step 3 = -9 dB) even after a transient "Transmitter is already active" refusal.
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85kc".into(),
+            pwr_dbm: 40,
+            ohfd_tx_backoff_db: 6.0,
+            ohfd_tx_power_mode: OhfdTxPowerMode::Auto,
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_c = std::sync::Arc::clone(&calls);
+        let (conn, log) = FakeDaemon::spawn(move |cmd| {
+            if cmd["cmd"] == "OHFD_TX" {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                if n == 3 {
+                    // Right at the boundary into cycle #2 (TX #4), return transient already-active!
+                    return serde_json::json!({"ok": false, "error": "Transmitter is already active"});
+                }
+            }
+            serde_json::json!({"ok": true})
+        });
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+        let mut ls = blank_link_status();
+        ls.ohfd_tx_backoff_supported = true;
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig {
+            tier_plan: OhfdTierPlan::CycleAll,
+            is_short_text: false,
+            text: "TEST".into(),
+            offset_plan: OhfdOffsetPlan::Random,
+            power_step: OhfdPowerStep::StepDown3dB,
+            gap_sec: 15,
+            jitter_max_sec: 0,
+            max_tx: None, // infinite repeat!
+        });
+        assert!(ctrl.state.lock().unwrap().ohfd_repeat.active);
+
+        let expected_tiers = ["OHFD30", "OHFD60", "OHFD120", "OHFD30", "OHFD60"];
+        let expected_backoffs = [6.0, 9.0, 12.0, 15.0, 6.0];
+        let mut expected_log_len = 0usize;
+
+        for step in 0..expected_tiers.len() {
+            expected_log_len += 1;
+            let start = std::time::Instant::now();
+            while log.lock().unwrap().len() < expected_log_len
+                && start.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(log.lock().unwrap().len() >= expected_log_len, "step {step} did not fire");
+
+            if step == 3 {
+                // Transient refusal at call index 3 must defer without stopping repeat!
+                let start_wait = std::time::Instant::now();
+                while start_wait.elapsed() < std::time::Duration::from_secs(5) {
+                    let mut st = ctrl.state.lock().unwrap();
+                    assert!(st.ohfd_repeat.active, "transient refusal must not stop infinite repeat");
+                    if let OhfdRepeatPhase::Waiting {
+                        ref mut wait_until,
+                        deferred_busy: true,
+                        ..
+                    } = st.ohfd_repeat.phase
+                    {
+                        *wait_until = std::time::Instant::now();
+                        break;
+                    }
+                    drop(st);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                expected_log_len += 1;
+                let start_retry = std::time::Instant::now();
+                while log.lock().unwrap().len() < expected_log_len
+                    && start_retry.elapsed() < std::time::Duration::from_secs(5)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(log.lock().unwrap().len() >= expected_log_len, "step 3 retry did not fire");
+            }
+
+            // Verify accepted command tier + backoff
+            {
+                let cmds = log.lock().unwrap();
+                let last = cmds.last().unwrap();
+                assert_eq!(last["tier"], expected_tiers[step], "step {step} tier");
+                assert_eq!(last["tx_backoff_db"], expected_backoffs[step], "step {step} backoff");
+            }
+
+            // Simulate daemon completing this TX and fast-forward cool-down
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                let ls = st.link_status.as_mut().unwrap();
+                ls.ohfd_tx_active = false;
+                ls.ohfd_tx_count = (step as u64) + 1;
+            }
+            let start_cd = std::time::Instant::now();
+            while start_cd.elapsed() < std::time::Duration::from_secs(5) {
+                let mut st = ctrl.state.lock().unwrap();
+                assert!(st.ohfd_repeat.active, "infinite repeat must stay active after step {step}");
+                if let OhfdRepeatPhase::Waiting {
+                    ref mut wait_until,
+                    deferred_busy: false,
+                    ..
+                } = st.ohfd_repeat.phase
+                {
+                    *wait_until = std::time::Instant::now();
+                    break;
+                }
+                drop(st);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        assert!(ctrl.state.lock().unwrap().ohfd_repeat.active);
+        assert_eq!(ctrl.state.lock().unwrap().ohfd_repeat.sent_count, 5);
+        ctrl.stop_ohfd_repeat("Test complete", false);
+    }
+
+    #[test]
     fn ohfd_repeat_fails_closed_without_status_blocks_single_shot_and_aborts_inflight_tx() {
         use crate::testkit::FakeDaemon;
         use std::sync::atomic::{AtomicBool, Ordering};

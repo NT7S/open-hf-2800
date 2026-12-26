@@ -450,6 +450,28 @@ pub(crate) fn ohfd_backoff_unsupported_notice(
     ))
 }
 
+/// Whether a daemon `OHFD_TX` rejection is transient (defer and retry) vs fatal (stop repeat).
+pub(crate) fn is_transient_ohfd_repeat_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("unattended")
+        || low.contains("tx hold")
+        || low.contains("link session")
+        || low.contains("stopping")
+        || low.contains("backoff")
+        || low.contains("bandplan")
+        || low.contains("subband")
+        || low.contains("not authorized")
+        || low.contains("prohibited")
+    {
+        return false;
+    }
+    low.contains("busy")
+        || low.contains("already active")
+        || low.contains("dial frequency")
+        || low.contains("rigctld")
+        || low.contains("flrig")
+}
+
 /// Auto-CQ hold after a QSY (CAT settle, mode switch, AGC recovery).
 const QSY_AUTO_CQ_SETTLE: Duration = Duration::from_millis(2500);
 
@@ -5618,7 +5640,7 @@ impl AppController {
                                 let err = resp
                                     .error
                                     .unwrap_or_else(|| "Daemon rejected OHFD_TX".into());
-                                if err.to_ascii_lowercase().contains("busy") {
+                                if is_transient_ohfd_repeat_error(&err) {
                                     st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
                                         wait_until: now
                                             + Duration::from_secs(
@@ -5636,6 +5658,22 @@ impl AppController {
                                     st.set_last_notice(format!("OHFD repeat stopped: {err}"));
                                     should_exit = true;
                                 }
+                                wake_now = true;
+                            }
+                            Err(crate::client::ClientError::Timeout) => {
+                                // Do not kill an infinite repeat on a single RPC reply timeout:
+                                // if the daemon actually started TX late, the `any_tx_now` check
+                                // in `Waiting` pushes the next TX out by a full cool-down gap.
+                                st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                    wait_until: now
+                                        + Duration::from_secs(OHFD_REPEAT_BUSY_RETRY_SEC as u64),
+                                    total_wait_sec: OHFD_REPEAT_BUSY_RETRY_SEC,
+                                    next_tier: tier,
+                                    deferred_busy: true,
+                                };
+                                st.set_last_notice(format!(
+                                    "OHFD_TX reply timed out — checking modem status and retrying in {OHFD_REPEAT_BUSY_RETRY_SEC}s."
+                                ));
                                 wake_now = true;
                             }
                             Err(e) => {

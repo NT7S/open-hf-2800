@@ -967,15 +967,17 @@ impl OhfdService {
         write_ohfd_capture(&self.log_dir, &buf, meta)
     }
 
-    /// Encode an `OHFD` frame into 48 kHz real USB audio with optional offset inside `±80 Hz`
-    /// and optional OHFD-only TX audio backoff in dB (`0.0..=30.0`).
-    pub fn build_tx_audio(
+    /// Encode an `OHFD` frame into its 172 MFSK symbols and resolve `(tone0_hz, duration_sec)`.
+    ///
+    /// Fast (`< 1 ms`) so the API server can validate frames and run regulatory/LBT checks
+    /// synchronously before synthesizing the multi-million-sample `OHFD120` audio waveform on the
+    /// background TX thread.
+    pub fn prepare_tx_symbols(
         frame: &OhfdFrame,
         tier: OhfdTier,
         center_hz: f64,
         offset_hz: Option<f32>,
-        tx_backoff_db: f64,
-    ) -> Result<(Vec<f64>, f64, f64), String> {
+    ) -> Result<([u8; ohf_phy::deep_snr::OHFD_TOTAL_SYMBOLS], f64, f64), String> {
         let syms = encode_ohfd_symbols(frame, tier).map_err(|e| e.to_string())?;
         let bw = tier.bandwidth_hz();
         let off = match offset_hz {
@@ -988,7 +990,18 @@ impl OhfdService {
             }
         };
         let tone0_hz = (center_hz + off).clamp(300.0, 3_400.0 - bw);
-        let mut audio = modulate_ohfd_audio(&syms, tier, tone0_hz, None);
+        Ok((syms, tone0_hz, tier.frame_duration_sec()))
+    }
+
+    /// Synthesize 48 kHz real USB audio from pre-encoded OHFD symbols and apply optional
+    /// OHFD-only TX backoff attenuation (`0.0..=30.0 dB`).
+    pub fn synthesize_tx_audio(
+        syms: &[u8; ohf_phy::deep_snr::OHFD_TOTAL_SYMBOLS],
+        tier: OhfdTier,
+        tone0_hz: f64,
+        tx_backoff_db: f64,
+    ) -> Vec<f64> {
+        let mut audio = modulate_ohfd_audio(syms, tier, tone0_hz, None);
         let backoff = if tx_backoff_db.is_finite() {
             tx_backoff_db.clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB as f64)
         } else {
@@ -1000,7 +1013,23 @@ impl OhfdService {
                 *s *= scale;
             }
         }
-        Ok((audio, tone0_hz, tier.frame_duration_sec()))
+        audio
+    }
+
+    /// Encode an `OHFD` frame into 48 kHz real USB audio with optional offset inside `±80 Hz`
+    /// and optional OHFD-only TX audio backoff in dB (`0.0..=30.0`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn build_tx_audio(
+        frame: &OhfdFrame,
+        tier: OhfdTier,
+        center_hz: f64,
+        offset_hz: Option<f32>,
+        tx_backoff_db: f64,
+    ) -> Result<(Vec<f64>, f64, f64), String> {
+        let (syms, tone0_hz, dur_sec) =
+            Self::prepare_tx_symbols(frame, tier, center_hz, offset_hz)?;
+        let audio = Self::synthesize_tx_audio(&syms, tier, tone0_hz, tx_backoff_db);
+        Ok((audio, tone0_hz, dur_sec))
     }
 
     pub fn close(&self) {
