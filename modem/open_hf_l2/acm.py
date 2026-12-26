@@ -419,6 +419,30 @@ class ACMController:
             if self.narrow_only or self.ladder[i].gear_id != "N1" or i == self.min_idx
         ]
 
+    def observe_reverse_channel(
+        self,
+        rx_snr_db: float | None = None,
+        rx_evm_db: float | None = None,
+    ) -> None:
+        """Observe reverse-path SNR/EVM telemetry from a peer NACK of our own control SACK
+        (`sack_reverse` with `ok=False`) without penalizing `consecutive_failures` or dropping
+        the outbound DATA gear straight toward G0 (matches Rust `observe_reverse_channel`)."""
+        if rx_snr_db is not None:
+            snr_f = float(rx_snr_db)
+            if math.isfinite(snr_f):
+                self._recent_rx_snrs.append(snr_f)
+                self._last_rx_snr_db = snr_f
+                if self.snr_ewma_db is None:
+                    self.snr_ewma_db = snr_f
+                else:
+                    alpha = 0.65 if snr_f <= self.snr_ewma_db - 4.0 else self.ewma_alpha
+                    self.snr_ewma_db = (1.0 - alpha) * self.snr_ewma_db + alpha * snr_f
+        if rx_evm_db is not None and math.isfinite(float(rx_evm_db)) and float(rx_evm_db) < 0.0:
+            if self.evm_ewma_db is None:
+                self.evm_ewma_db = float(rx_evm_db)
+            else:
+                self.evm_ewma_db = (1.0 - self.ewma_alpha) * self.evm_ewma_db + self.ewma_alpha * float(rx_evm_db)
+
     def update_from_feedback(
         self,
         rx_snr_db: float | None = None,

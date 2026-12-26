@@ -5,6 +5,7 @@
 //! and CLI/supervisor (`--supervised`, `OHF_READY`, `--list-*-json`, `--busy-replay`) parity.
 
 mod api_srv;
+mod config_file;
 mod kiss;
 mod ml_telemetry;
 mod ohfd;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use directories::ProjectDirs;
 use ohf_l2::{
     busy_sensitivity_settings, evaluate_tx_policy_with_profile, EngineConfig, FieldTrialLogger,
@@ -53,6 +54,14 @@ use crate::winlink::WinlinkTncShim;
     about = "open-hf-2800 Native Layer 2 Modem Daemon"
 )]
 struct Cli {
+    /// Load station, audio, rig, and TNC defaults from an `ohf-gui`/`ohf-tui` `client.toml` file.
+    /// Explicit CLI flags always override values from the config file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Portable mode: load `client.toml` from the same directory as `ohf-modemd` (overridden by `--config`).
+    #[arg(long)]
+    portable: bool,
+
     #[arg(long)]
     list_audio: bool,
     #[arg(long)]
@@ -630,7 +639,25 @@ fn list_audio_line(d: &ohf_proto::AudioDeviceInfo) -> String {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[ohf-modemd] Failed to parse arguments: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let loaded_config_path =
+        match config_file::apply_config_and_port_defaults(&mut cli, &matches, exe_dir.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ohf-modemd] {e}");
+                return ExitCode::from(2);
+            }
+        };
 
     if let Some(ref wav) = cli.busy_replay {
         return run_busy_replay(wav, &cli);
@@ -698,6 +725,9 @@ fn main() -> ExitCode {
     if cli.callsign.trim().is_empty() {
         eprintln!("--callsign is required (e.g. --callsign NT7S)");
         return ExitCode::from(2);
+    }
+    if let Some(ref p) = loaded_config_path {
+        println!("[ohf-modemd] Loaded configuration from {}", p.display());
     }
 
     let (narrow_slots, dropped_slots) = parse_narrow_slots_arg(&cli.narrow_slots);
