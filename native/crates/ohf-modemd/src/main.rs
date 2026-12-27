@@ -473,6 +473,26 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
     }
 }
 
+/// True when binding an unpinned default high port (`>= 1024`) failed because the port is
+/// occupied or excluded by the OS (on Windows, Hyper-V / WinNAT excluded ranges and
+/// `SO_EXCLUSIVEADDRUSE` conflicts surface as `WSAEACCES` / `ErrorKind::PermissionDenied`).
+fn is_default_port_unavailable(e: &std::io::Error, port: u16) -> bool {
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if port >= 1024
+            && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(10013))
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = port;
+    false
+}
+
 /// True if SIGHUP is currently ignored (e.g. the daemon was started under `nohup`).
 #[cfg(unix)]
 fn sighup_is_ignored() -> bool {
@@ -658,7 +678,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-    if cli.telemetry_port > i32::from(u16::MAX) {
+    if !(-1..=i32::from(u16::MAX)).contains(&cli.telemetry_port) {
         eprintln!(
             "[ohf-modemd] Invalid --telemetry-port {}: expected -1 to disable, 0 for ephemeral, or 1..=65535",
             cli.telemetry_port
@@ -1332,14 +1352,14 @@ fn main() -> ExitCode {
         ) {
             Ok(srv) => Ok(srv),
             Err(e)
-                if e.kind() == std::io::ErrorKind::AddrInUse
-                    && !applied_cfg.telemetry_port_explicit
-                    && cli.telemetry_port > 0 =>
+                if !applied_cfg.telemetry_port_explicit
+                    && cli.telemetry_port > 0
+                    && is_default_port_unavailable(&e, cli.telemetry_port as u16) =>
             {
                 // Issue #155: allow multiple headless `--portable` / default-port daemons to
                 // coexist cleanly when the caller did not explicitly pin `--telemetry-port`.
                 eprintln!(
-                    "[ohf-modemd] Default OHFT telemetry port {} is already in use; binding an ephemeral port instead (pass --telemetry-port <PORT> or -1 to override).",
+                    "[ohf-modemd] Default OHFT telemetry port {} is unavailable ({e}); binding an ephemeral port instead (pass --telemetry-port <PORT> or -1 to override).",
                     cli.telemetry_port
                 );
                 OhftTelemetryServer::start(&cli.host, 0, cli.waterfall_fps, Some(flags_fn))
@@ -1442,14 +1462,14 @@ fn main() -> ExitCode {
     ) {
         Ok(a) => Ok(a),
         Err(e)
-            if e.kind() == std::io::ErrorKind::AddrInUse
-                && !applied_cfg.api_port_explicit
-                && cli.api_port > 0 =>
+            if !applied_cfg.api_port_explicit
+                && cli.api_port > 0
+                && is_default_port_unavailable(&e, cli.api_port) =>
         {
             // Issue #155: allow multiple headless `--portable` / default-port daemons to
             // coexist cleanly when the caller did not explicitly pin `--api-port`.
             eprintln!(
-                "[ohf-modemd] Default L2 API port {} is already in use; binding an ephemeral port instead (pass --api-port <PORT> to override).",
+                "[ohf-modemd] Default L2 API port {} is unavailable ({e}); binding an ephemeral port instead (pass --api-port <PORT> to override).",
                 cli.api_port
             );
             L2ApiServer::start(
@@ -1467,6 +1487,9 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             eprintln!("[ohf-modemd] Failed to bind L2 API server: {e}");
+            if let Some(ref t) = telemetry {
+                t.stop();
+            }
             if let Some(m) = managed_rigctld {
                 m.stop();
             }

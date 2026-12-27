@@ -1259,6 +1259,11 @@ class OpenHFLinkEngine:
         self._in_flight = None
         return False
 
+    def is_disconnecting(self) -> bool:
+        """True when tearing down (DISCONNECTING) or flushing a small closing TX before DISCONNECT (#154)."""
+        with self._lock:
+            return self.state == "DISCONNECTING" or self._pending_graceful_disconnect_deadline is not None
+
     def _service_graceful_disconnect(self, now: float) -> None:
         trace_msg: str | None = None
         emit_idle = False
@@ -1269,12 +1274,22 @@ class OpenHFLinkEngine:
             if self.state != "CONNECTED":
                 self._pending_graceful_disconnect_deadline = None
                 return
-            drained = self._pending_data_tx_bytes_locked() == 0
+            pending_bytes = self._pending_data_tx_bytes_locked()
+            drained = pending_bytes == 0
             timed_out = now >= dl
-            if not drained and not timed_out:
+            hold_or_bulk = (
+                self.tx_hold
+                or self._calibrating_tx
+                or pending_bytes > GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES
+            )
+            if not drained and not timed_out and not hold_or_bulk:
                 return
             if timed_out and not drained:
                 trace_msg = "[L2] Graceful DISCONNECT flush timed out — sending DISCONNECT now"
+            elif hold_or_bulk and not drained:
+                trace_msg = (
+                    "[L2] Graceful DISCONNECT flush canceled (TX hold/cal or bulk TX queued) — sending DISCONNECT now"
+                )
             emit_idle = self._begin_disconnect_tx_locked()
         if trace_msg is not None:
             self._trace(trace_msg)
@@ -1287,7 +1302,12 @@ class OpenHFLinkEngine:
         with self._lock:
             if self.state == "DISCONNECTING":
                 return
-            if self.state == "CONNECTED" and self.peer_addr is not None:
+            if (
+                self.state == "CONNECTED"
+                and self.peer_addr is not None
+                and not self.tx_hold
+                and not self._calibrating_tx
+            ):
                 pending_bytes = self._pending_data_tx_bytes_locked()
                 if 0 < pending_bytes <= GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES:
                     if self._pending_graceful_disconnect_deadline is None:
@@ -5188,9 +5208,10 @@ class OpenHFLinkEngine:
         use_narrow = bool((rx.header is not None and rx.header.narrow_mode) or self.narrow_only or self.narrow_locked)
         reply_gear, _ = self._reply_and_rec_gear(rx, use_narrow, self.control_gear, allow_narrow_v2=False)
         reply_slot = float(pkt.carrier_hz) if (rx.header is not None and rx.header.narrow_mode) else USB_CARRIER_HZ
+        reply_src = frame.dst if (not frame.dst.broadcast and frame.dst.callsign) else self.local_addr
         disc = L2Frame(
             ftype=FrameType.DISCONNECT,
-            src=self.local_addr,
+            src=reply_src,
             dst=frame.src,
             seq=self._alloc_seq(),
             session_id=disc_sid,

@@ -134,6 +134,12 @@ pub struct ClientConfig {
     pub remote_host: String,
     pub remote_api_port: u16,
     pub remote_telemetry_port: u16,
+    /// Optional headless `ohf-modemd --portable` / `--config` listen port overrides (Issue #155).
+    /// Preserved across GUI/TUI saves when explicitly set in `client.toml`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_port: Option<i32>,
 
     // Station identity
     pub callsign: String,
@@ -356,6 +362,8 @@ impl Default for ClientConfig {
             remote_host: "127.0.0.1".into(),
             remote_api_port: DEFAULT_API_PORT,
             remote_telemetry_port: DEFAULT_TELEMETRY_PORT,
+            api_port: None,
+            telemetry_port: None,
             callsign: "N0CALL".into(),
             grid: String::new(),
             pwr_dbm: 40,
@@ -2094,5 +2102,27 @@ mod tests {
         assert!(!portable_min.first_run_complete);
         assert!(portable_min.auto_start_modem);
         assert!(portable_min.should_auto_start_modem());
+    }
+
+    #[test]
+    fn headless_api_and_telemetry_ports_survive_gui_save_round_trip_issue_155() {
+        // Unset by default and omitted when serialized so normal GUI saves stay unpinned.
+        let def = ClientConfig::default();
+        assert_eq!(def.api_port, None);
+        assert_eq!(def.telemetry_port, None);
+        let raw_def = toml::to_string_pretty(&def).unwrap();
+        assert!(!raw_def.contains("api_port ="));
+        assert!(!raw_def.contains("telemetry_port ="));
+
+        // Explicitly pinned headless ports in client.toml survive GUI/TUI load + save.
+        let loaded: ClientConfig =
+            toml::from_str("callsign = \"HB9AK\"\napi_port = 7360\ntelemetry_port = -1\n")
+                .unwrap();
+        assert_eq!(loaded.api_port, Some(7360));
+        assert_eq!(loaded.telemetry_port, Some(-1));
+        let saved = toml::to_string_pretty(&loaded).unwrap();
+        let reloaded: ClientConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.api_port, Some(7360));
+        assert_eq!(reloaded.telemetry_port, Some(-1));
     }
 }

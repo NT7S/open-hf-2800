@@ -1256,23 +1256,42 @@ fn modemd_session_log_writes_startup_and_shutdown_calibration_summary() {
 
 #[test]
 fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issue_155() {
+    struct HeadlessProc {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        ready: Value,
+    }
+    impl Drop for HeadlessProc {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let bin = env!("CARGO_BIN_EXE_ohf-modemd");
-    let tmp = std::env::temp_dir().join(format!(
+    let tmp = TempDirGuard(std::env::temp_dir().join(format!(
         "ohf_issue155_headless_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
-    let d1 = tmp.join("d1");
-    let d2 = tmp.join("d2");
+    )));
+    let d1 = tmp.0.join("d1");
+    let d2 = tmp.0.join("d2");
     std::fs::create_dir_all(&d1).unwrap();
     std::fs::create_dir_all(&d2).unwrap();
 
-    let pick_adjacent_ports = |exclude: Option<u16>| -> (u16, u16) {
-        for base in (28310u16..28500u16).step_by(2) {
-            if exclude == Some(base) {
+    let pick_adjacent_tcp_ports = |excluded: &[u16]| -> (u16, u16) {
+        for base in (28310u16..28700u16).step_by(2) {
+            if excluded.contains(&base) {
                 continue;
             }
             if let (Ok(l1), Ok(l2)) = (
@@ -1286,10 +1305,17 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
         }
         panic!("could not find two adjacent free TCP ports");
     };
-    let (w1_ctrl, _w1_data) = pick_adjacent_ports(None);
-    let (w2_ctrl, _w2_data) = pick_adjacent_ports(Some(w1_ctrl));
-    let (u1_bind, u1_peer) = pick_adjacent_ports(Some(w2_ctrl));
-    let (u2_bind, u2_peer) = pick_adjacent_ports(Some(u1_bind));
+    let pick_free_udp = || -> u16 {
+        let s = UdpSocket::bind(("127.0.0.1", 0)).expect("bind ephemeral UDP");
+        s.local_addr().unwrap().port()
+    };
+
+    let (w1_ctrl, _w1_data) = pick_adjacent_tcp_ports(&[]);
+    let (w2_ctrl, _w2_data) = pick_adjacent_tcp_ports(&[w1_ctrl]);
+    let u1_bind = pick_free_udp();
+    let u1_peer = pick_free_udp();
+    let u2_bind = pick_free_udp();
+    let u2_peer = pick_free_udp();
 
     let cfg1 = d1.join("client.toml");
     let cfg2 = d2.join("client.toml");
@@ -1308,7 +1334,7 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
     )
     .unwrap();
 
-    let spawn_headless = |cfg: &std::path::Path, udp_bind: u16, udp_peer: u16| {
+    let spawn_headless = |cfg: &std::path::Path, udp_bind: u16, udp_peer: u16| -> HeadlessProc {
         let mut child = Command::new(bin)
             .args([
                 "--supervised",
@@ -1325,7 +1351,16 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn headless ohf-modemd");
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut s = String::new();
+            while r.read_line(&mut s).unwrap_or(0) > 0 {
+                s.clear();
+            }
+        });
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let mut ready: Option<Value> = None;
@@ -1336,16 +1371,26 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
             }
             line.clear();
         }
-        (child, ready.expect("headless ohf-modemd must emit OHF_READY"))
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            while reader.read_line(&mut s).unwrap_or(0) > 0 {
+                s.clear();
+            }
+        });
+        HeadlessProc {
+            child,
+            stdin,
+            ready: ready.expect("headless ohf-modemd must emit OHF_READY"),
+        }
     };
 
-    let (mut c1, r1) = spawn_headless(&cfg1, u1_bind, u1_peer);
-    let (mut c2, r2) = spawn_headless(&cfg2, u2_bind, u2_peer);
+    let c1 = spawn_headless(&cfg1, u1_bind, u1_peer);
+    let c2 = spawn_headless(&cfg2, u2_bind, u2_peer);
 
-    let api1 = r1["api_port"].as_u64().unwrap() as u16;
-    let api2 = r2["api_port"].as_u64().unwrap() as u16;
-    let tel1 = r1["telemetry_port"].as_u64().unwrap() as u16;
-    let tel2 = r2["telemetry_port"].as_u64().unwrap() as u16;
+    let api1 = c1.ready["api_port"].as_u64().unwrap() as u16;
+    let api2 = c2.ready["api_port"].as_u64().unwrap() as u16;
+    let tel1 = c1.ready["telemetry_port"].as_u64().unwrap() as u16;
+    let tel2 = c2.ready["telemetry_port"].as_u64().unwrap() as u16;
     assert_ne!(api1, 0);
     assert_ne!(api2, 0);
     assert_ne!(api1, api2, "second headless daemon must fall back to a distinct API port");
@@ -1371,13 +1416,21 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
         );
     }
 
-    // Explicit --api-port colliding with a busy port must still fail fast (never silently remapped).
-    let explicit_fail = Command::new(bin)
+    // Explicit --api-port colliding with a busy port must fail fast (pass --supervised + free UDP
+    // so a regression exits on stdin EOF instead of hanging forever, and verify exact stderr).
+    let u3_bind = pick_free_udp();
+    let u3_peer = pick_free_udp();
+    let explicit_cli_fail = Command::new(bin)
         .args([
+            "--supervised",
             "--callsign",
             "HB9AK-3",
             "--backend",
             "udp",
+            "--udp-bind",
+            &format!("127.0.0.1:{u3_bind}"),
+            "--udp-peer",
+            &format!("127.0.0.1:{u3_peer}"),
             "--api-port",
             &api1.to_string(),
             "--telemetry-port",
@@ -1390,15 +1443,62 @@ fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run explicit-port collision check");
+        .expect("run explicit CLI port collision check");
     assert!(
-        !explicit_fail.status.success(),
+        !explicit_cli_fail.status.success(),
         "explicit --api-port on an occupied port must fail fast"
     );
+    let cli_err = String::from_utf8_lossy(&explicit_cli_fail.stderr);
+    assert!(
+        cli_err.contains("Failed to bind L2 API server"),
+        "expected API bind failure on stderr, got: {cli_err}"
+    );
 
-    drop(c1.stdin.take());
-    drop(c2.stdin.take());
-    let _ = c1.wait();
-    let _ = c2.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
+    // Explicit api_port pinned in client.toml must also fail fast on collision.
+    let cfg_pin = tmp.0.join("pinned.toml");
+    std::fs::write(
+        &cfg_pin,
+        format!(
+            "callsign = \"HB9AK-4\"\naudio_backend = \"udp\"\nwinlink_enabled = false\napi_port = {api1}\ntelemetry_port = -1\n"
+        ),
+    )
+    .unwrap();
+    let explicit_cfg_fail = Command::new(bin)
+        .args([
+            "--supervised",
+            "--config",
+            &cfg_pin.to_string_lossy(),
+            "--udp-bind",
+            &format!("127.0.0.1:{u3_bind}"),
+            "--udp-peer",
+            &format!("127.0.0.1:{u3_peer}"),
+            "--no-ohfd",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run explicit client.toml port collision check");
+    assert!(
+        !explicit_cfg_fail.status.success(),
+        "explicit api_port in client.toml on an occupied port must fail fast"
+    );
+    let cfg_err = String::from_utf8_lossy(&explicit_cfg_fail.stderr);
+    assert!(
+        cfg_err.contains("Failed to bind L2 API server"),
+        "expected API bind failure for pinned client.toml, got: {cfg_err}"
+    );
+
+    // Invalid negative --telemetry-port (< -1) must exit with status 2.
+    let bad_telem = Command::new(bin)
+        .args(["--callsign", "HB9AK-5", "--telemetry-port", "-2"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run invalid --telemetry-port check");
+    assert_eq!(bad_telem.status.code(), Some(2));
+
+    drop(c1);
+    drop(c2);
 }

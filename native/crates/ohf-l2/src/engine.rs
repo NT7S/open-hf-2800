@@ -3946,7 +3946,11 @@ impl OpenHFLinkEngine {
                 // Already tearing down (queued DISCONNECT or EOT ID in flight): ignore duplicate call.
                 return;
             }
-            if st.link_state == LinkState::Connected && st.peer_addr.is_some() {
+            if st.link_state == LinkState::Connected
+                && st.peer_addr.is_some()
+                && !st.tx_hold
+                && !st.calibrating_tx
+            {
                 let pending_bytes = st.pending_data_tx_bytes_locked();
                 if pending_bytes > 0 && pending_bytes <= GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES {
                     // Issue #154: allow a small closing message (e.g. Winlink `FQ\r` or final
@@ -6276,6 +6280,13 @@ impl OpenHFLinkEngine {
         self.core.state.lock().unwrap().link_state
     }
 
+    /// True when the session is actively tearing down (`LinkState::Disconnecting`) or flushing a
+    /// small closing message before transmitting `DISCONNECT` (`pending_graceful_disconnect`, #154).
+    pub fn is_disconnecting(&self) -> bool {
+        let st = self.core.state.lock().unwrap();
+        st.link_state == LinkState::Disconnecting || st.pending_graceful_disconnect.is_some()
+    }
+
     /// Test helper: expose current ACM TX gear.
     pub fn current_tx_gear(&self) -> GearId {
         self.core.state.lock().unwrap().acm.current_gear().gear_id
@@ -8247,7 +8258,12 @@ impl EngineCore {
             USB_CARRIER_HZ as f64
         };
         let seq = st.alloc_seq();
-        let mut disc = L2Frame::new(FrameType::Disconnect, st.local_addr.clone(), frame.src.clone());
+        let reply_src = if !frame.dst.broadcast && !frame.dst.callsign.is_empty() {
+            frame.dst.clone()
+        } else {
+            st.local_addr.clone()
+        };
+        let mut disc = L2Frame::new(FrameType::Disconnect, reply_src, frame.src.clone());
         disc.seq = seq;
         disc.session_id = disc_sid;
         disc.flags = FrameFlags {
@@ -12900,13 +12916,22 @@ impl EngineCore {
                 st.pending_graceful_disconnect = None;
                 return;
             }
-            let drained = st.pending_data_tx_bytes_locked() == 0;
+            let pending_bytes = st.pending_data_tx_bytes_locked();
+            let drained = pending_bytes == 0;
             let timed_out = now >= deadline;
-            if !drained && !timed_out {
+            let hold_or_bulk = st.tx_hold
+                || st.calibrating_tx
+                || pending_bytes > GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES;
+            if !drained && !timed_out && !hold_or_bulk {
                 return;
             }
             let msg = if timed_out && !drained {
                 Some("[L2] Graceful DISCONNECT flush timed out — sending DISCONNECT now".to_owned())
+            } else if hold_or_bulk && !drained {
+                Some(
+                    "[L2] Graceful DISCONNECT flush canceled (TX hold/cal or bulk TX queued) — sending DISCONNECT now"
+                        .to_owned(),
+                )
             } else {
                 None
             };
@@ -22381,8 +22406,10 @@ mod tests {
         assert_eq!(eng.link_state(), LinkState::Idle);
         assert!(eng.core.state.lock().unwrap().pending_graceful_disconnect.is_none());
 
-        // 4. Stale SACK from recently disconnected session while IDLE re-sends DISCONNECT (#154).
+        // 4. Stale SACK from recently disconnected session while IDLE re-sends DISCONNECT
+        //    preserving the multi-SSID destination callsign (`MYCALL HB9AUR HB9AUR-10`, #154).
         arm_connected(&eng, 0x1544);
+        eng.set_registered_callsigns(&["HB9AUR", "HB9AUR-10"]);
         eng.disconnect(); // idle of data -> immediate DISCONNECT
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(eng.link_state(), LinkState::Idle);
@@ -22390,7 +22417,7 @@ mod tests {
         let mut stale_sack = L2Frame::new(
             FrameType::Sack,
             CallsignAddress::parse("HB9AK").unwrap(),
-            CallsignAddress::parse("HB9AUR").unwrap(),
+            CallsignAddress::parse("HB9AUR-10").unwrap(),
         );
         stale_sack.seq = 200;
         stale_sack.session_id = 0x1544;
@@ -22409,17 +22436,53 @@ mod tests {
             USB_CARRIER_HZ as f64,
             ohf_phy::DecodeMode::Wide,
         ));
-        assert!(
-            eng.core
-                .state
-                .lock()
-                .unwrap()
+        {
+            let st = eng.core.state.lock().unwrap();
+            let disc = st
                 .pending_control_tx
                 .iter()
-                .any(|c| c.frame.ftype == FrameType::Disconnect && c.frame.session_id == 0x1544),
-            "stale SACK from recently disconnected peer must queue a DISCONNECT re-reply"
-        );
+                .find(|c| c.frame.ftype == FrameType::Disconnect && c.frame.session_id == 0x1544)
+                .expect("stale SACK from recently disconnected peer must queue a DISCONNECT re-reply");
+            assert_eq!(
+                disc.frame.src.format_call(),
+                "HB9AUR-10",
+                "stale DISCONNECT re-reply must preserve the session alias SSID"
+            );
+        }
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(eng.get_status().frames_tx, tx_before + 1);
+
+        // 5. TX Hold and post-disconnect bulk writes must never stall graceful disconnect for 15s,
+        //    and is_disconnecting() must report true while flushing so Winlink hangup won't abort.
+        arm_connected(&eng, 0x1545);
+        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert!(eng.is_disconnecting(), "is_disconnecting() must be true while flushing FQ\\r");
+        // Post-disconnect bulk write cancels flush immediately on next tick.
+        eng.send_stream_data(2, &bulk, false, None, Some(false)).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // TX Hold already active when disconnect() is called -> immediate Disconnecting (no 15s wait).
+        arm_connected(&eng, 0x1546);
+        eng.set_tx_hold(true);
+        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.set_tx_hold(false);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // TX Hold toggled ON after graceful flush armed -> moves to Disconnecting on next tick.
+        arm_connected(&eng, 0x1547);
+        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        eng.set_tx_hold(true);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.set_tx_hold(false);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
     }
 }

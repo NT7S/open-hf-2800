@@ -1101,20 +1101,49 @@ def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
     eng_a._run_tick()
     assert eng_a.state == "IDLE"
 
-    # 3. Stale SACK from recently disconnected peer while IDLE re-queues DISCONNECT.
+    # 3. Stale SACK from recently disconnected peer while IDLE re-queues DISCONNECT
+    #    preserving the session alias SSID (`MYCALL HB9AUR HB9AUR-10`).
+    eng_a.set_registered_callsigns(["HB9AUR", "HB9AUR-10"])
     phy = HARQPhyModem()
     stale_sack = L2Frame(
         ftype=FrameType.SACK,
         src=CallsignAddress.parse("HB9AK"),
-        dst=CallsignAddress.parse("HB9AUR"),
+        dst=CallsignAddress.parse("HB9AUR-10"),
         seq=200,
         session_id=0x1542,
         meta={"ack_seq": 55, "ok": False, "next_rv": 1, "rec_gear": "G1"},
     )
     tx_s = phy.encode_harq_burst(pack_l2_frame(stale_sack), gear_id="G1", callsign="HB9AK", seq_num=200, rv=0)
     eng_a._handle_rx_packet(RxBurstPacket(samples=tx_s.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=time.monotonic(), carrier_hz=1500.0))
-    assert any(c.frame.ftype == FrameType.DISCONNECT and c.frame.session_id == 0x1542 for c in eng_a._pending_control_tx)
-    print("[PASS] Issue #154 Python parity: graceful DISCONNECT TX flush, bulk bypass & stale-SACK re-DISCONNECT")
+    disc_ctrl = [c for c in eng_a._pending_control_tx if c.frame.ftype == FrameType.DISCONNECT and c.frame.session_id == 0x1542]
+    assert disc_ctrl and disc_ctrl[0].frame.src.format() == "HB9AUR-10"
+    eng_a._pending_control_tx.clear()
+
+    # 4. TX Hold and post-disconnect bulk writes must never stall graceful disconnect, and
+    #    is_disconnecting() must stay true while flushing so Winlink hangup won't abort.
+    with eng_a._lock:
+        eng_a.state = "CONNECTED"
+        eng_a.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_a.session_id = 0x1545
+    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.disconnect()
+    assert eng_a.is_disconnecting(), "is_disconnecting() must be True while flushing FQ\\r"
+    eng_a.send_stream_data(2, b"X" * (GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES + 256), fin=False, compressible=False)
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+
+    with eng_a._lock:
+        eng_a.state = "CONNECTED"
+        eng_a.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_a.session_id = 0x1546
+    eng_a.set_tx_hold(True)
+    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.disconnect()
+    assert eng_a.state == "DISCONNECTING"
+    eng_a.set_tx_hold(False)
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+    print("[PASS] Issue #154 Python parity: graceful DISCONNECT TX flush, bulk/tx_hold bypass & multi-SSID stale-SACK re-DISCONNECT")
 
 
 if __name__ == "__main__":
