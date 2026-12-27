@@ -2431,9 +2431,9 @@ below ran on this review host with cargo/rustc 1.100.1.
   -D warnings`: exit 0. The only clippy output was the existing `ohf-igate`
   unused `chrono` dependency warning.
 - GitHub CI on `e8b4367`: Linux Native Rust/Clippy/Interop, Linux ARM64
-  NEON, Python, Linux x86_64, Arch, Linux ARM64, and macOS ARM64 smoke
-  tests succeeded. The macOS ARM64 smoke job finished at 3:43 PM PT.
-  Windows x64 smoke was still in progress at 3:44 PM PT.
+  NEON, Python, Linux x86_64, Arch, Linux ARM64, macOS ARM64, and Windows
+  x64 smoke tests succeeded. Windows x64 finished at 3:44 PM PT. The
+  release-publish job was skipped.
 
 **Still open:**
 - **Medium:** on compact viewports the Heard table does not scroll
