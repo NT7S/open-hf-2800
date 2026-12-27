@@ -1985,6 +1985,92 @@ not `ghostwheel`.
 - macOS ARM64 CI was cancelled on `1338f63`; the other package and test jobs
   succeeded.
 
+## PR #156 recheck (`feat/v0.7-wire-freeze-g1h-sack-dgram` @ `bb25608`)
+
+Rechecked follow-up commits `c269a59` (`Address Grok PR #156 review findings`)
+and `bb25608` (`Match base callsign on connectionless DGRAM SACK for MYCALL
+SSID aliases`) against the `1338f63` notes above. The feature branch was not
+edited. `c269a59` is the review-fix commit. `bb25608` only changes the
+connectionless DGRAM SACK source match after Python CI on `c269a59` failed
+`test_tnc_mycall_alias_pending_and_ping_pong`: an exact `CallsignAddress`
+match rejected a SACK from base call `K5CG` for a DGRAM sent to `K5CG-10`.
+
+**Addressed:**
+- Default `dgram_dedup_ttl_sec` is 300 s on both stacks (`engine.rs` line 377;
+  `link_engine.py` lines 488 and 544). `spec_conformance.rs`
+  `dgram_dedup_ttl_default_matches_ohf_003_spec` checks the default and the
+  OHF-003 300 s / 256-entry text. OHF-003 line 178 now documents oldest-first
+  eviction and possible re-delivery after more than 256 live keys.
+- QSY of ≥ 100 Hz and a wide/narrow switch cancel armed DGRAM retries and emit
+  `on_dgram_ack(ok=false)` (`engine.rs` lines 7019–7057 and 8864–8883). A
+  Python probe kept `pending_ack_dgrams` after a 50 Hz QSY and cleared seq 14
+  with `ok=false` after a 200 Hz QSY. The committed Rust and Python tests cover
+  the 200 Hz case and the mode toggle.
+- `send_datagram` / `send_datagram_with_retry` refuse `G1H`
+  (`engine.rs` lines 4549–4554; `link_engine.py` lines 1656–1658). Explicit
+  `gear_id="G1H"` raises. A Python probe with `control_gear="G1H"` also failed
+  a default send, which is fail-closed.
+- Compact SACK decode omits `rec_gear` for reserved wide+`FLAG_NARROW_V2`
+  codes `1..=7` (`frames.rs` lines 625–629; `frames.py` lines 426–428). Both
+  stacks have a loop test for those codes.
+- A duplicate wide `FLAG_ACK_REQ` DGRAM re-SACK steps to G1 even when
+  `control_gear` is G2. The committed tests assert G2 on the first SACK and G1
+  on the duplicate.
+- The 16-entry `pending_ack_dgrams` cap emits `on_dgram_ack(ok=false)` for the
+  evicted seq (`engine.rs` lines 9132 and 21985–22012). The Rust test arms 17
+  retries and asserts seq 300 is gone with one failure event.
+- Connectionless DGRAM SACKs now require the source base callsign to match the
+  pending destination, unless the destination is broadcast (`engine.rs` lines
+  13453–13459; `link_engine.py` lines 5576–5582). A Python probe left seq 10
+  armed after a `K1ABC` SACK for a DGRAM to `W1AW`, then completed it on a
+  `W1AW` SACK. `K5CG` completed a DGRAM to `K5CG-10`.
+- Auto-retry clamps the first burst to RV0 (`engine.rs` line 4587;
+  `link_engine.py` line 1681). The Rust test decodes Attempt 1 and asserts
+  `rv == 0` after the caller passed `rv=1`.
+- Clean-room Short-SACK packing maps `G1H` to nibble 1
+  (`verify_cleanroom.py` line 999). `GearId::from_wire` has the OHF-001 table
+  test `gear_id_from_wire_matches_ohf_001_table`. The Short-SACK `G1H` test
+  asserts packed nibble 1 (`modem.rs` lines 2898–2902). `docs/15` lines 160
+  and 176 now say `gear_idx` is `0..=16`.
+- Local checks on `bb25608`: `python3 spec/verify_cleanroom.py` passed.
+  `cargo test --workspace --release --locked` passed: 740 passed, 0 failed,
+  1 ignored. `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  exited 0. The unused `chrono` note on `ohf-igate` is a cargo
+  unused-dependency warning, not a rustc deny. Python suites
+  `test_skywave_acm_fixes.py`, `test_gui_telemetry_and_cat.py`,
+  `test_m3_review_hardening.py`, `test_header_consistency.py`,
+  `test_wave4_l2_v2.py`, `test_phase3.py`, `test_wave1_safety_compliance.py`,
+  `test_wave2_l2_reliability.py`, `test_m2_review_hardening.py`,
+  `test_v062_efficiency_parity.py`, and `test_wide_throughput_v062.py` all
+  passed, including the TNC MYCALL alias PING/PONG case.
+
+**Still open:**
+- The SACK source check matches base callsign only, so a SACK from `K5CG-11`
+  completed a Python DGRAM sent to `K5CG-10`. `_is_addressed_to_us` still
+  requires exact callsign and SSID (`engine.rs` lines 1147–1154;
+  `link_engine.py` lines 712–715). The looser match is what restores the
+  MYCALL alias PING/PONG path, because the alias station SACKs as `K5CG`.
+  A third-party different base call is still rejected. Tighten to the local
+  alias set only if a same-base third SSID must not complete the ACK.
+- `test_skywave_acm_fixes.py` line 937 comments that the block covers 16-entry
+  eviction, but the Python body never arms 17 retries or asserts the failure
+  event. The Rust regression does. Add the Python assertion.
+- The Python alias regression pops the TX queue and matches against
+  `recent_ack_req_dgrams` without asserting `pending_ack_dgrams`
+  (`test_skywave_acm_fixes.py` lines 1022–1026). The Rust alias case does
+  clear pending seq 203.
+- Linux ARM64 smoke test on `bb25608` failed in
+  `ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle`
+  (`ohf-app` `sent_count` 4 versus 5 at `lib.rs` line 3074). These wire-freeze
+  commits do not touch `ohf-app`. The same test failed on PR #152 ARM64 smoke,
+  Linux ARM64 NEON tests succeeded on `bb25608`, and eight local release
+  reruns of the failing test passed. Treat it as an unrelated flake unless a
+  rerun fails again.
+- At recheck notes time, Linux ARM64 NEON tests had succeeded on `bb25608`.
+  Windows x64, macOS ARM64, Arch, Linux x86_64, Python, and Linux Native Rust
+  Tests were still running or queued. The remaining red check was the Linux
+  ARM64 smoke-test flake above.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
