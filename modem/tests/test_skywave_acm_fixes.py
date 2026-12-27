@@ -22,8 +22,13 @@ from open_hf_l2.acm import (  # noqa: E402
     ACMController,
 )
 from open_hf_l2.callsign import CallsignAddress  # noqa: E402
-from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame  # noqa: E402
-from open_hf_l2.link_engine import NARROW_SNR_OFFSET_DB, SACK_UPGRADE_MAX_REPORT_AGE_SEC, OpenHFLinkEngine  # noqa: E402
+from open_hf_l2.frames import FrameType, L2Frame, SubFrame, make_flags, pack_l2_frame  # noqa: E402
+from open_hf_l2.link_engine import (  # noqa: E402
+    CAP_FAST_TURN,
+    NARROW_SNR_OFFSET_DB,
+    SACK_UPGRADE_MAX_REPORT_AGE_SEC,
+    OpenHFLinkEngine,
+)
 from open_hf_l2.phy_bridge import HARQPhyModem, HARQRxResult  # noqa: E402
 from open_hf_l2.rig_io import HFChannelConditions, RxBurstPacket, SimHFChannelHub  # noqa: E402
 
@@ -650,6 +655,143 @@ def test_narrow_500hz_phase_b_short_sack_gears_and_compat() -> None:
     print("[PASS] OHF500 Phase B: Short-SACK, N0..N5 split-geometry gears, detector early-exit, dup-CONNECT step-down & FLAG_NARROW_V2 compat")
 
 
+def test_k5po_l2_hdr_only_reack_g2_sack_and_connected_busy_hold() -> None:
+    hub = SimHFChannelHub()
+    eng = OpenHFLinkEngine("K5PO", hub.register("K5PO-k5po"), ack_timeout_sec=6.0)
+    peer = CallsignAddress.parse("NT7S")
+    me = CallsignAddress.parse("K5PO")
+    eng.state = "CONNECTED"
+    eng.peer_addr = peer
+    eng.session_id = 0x55AA
+    eng.session_carrier_hz = 1500.0
+    eng.peer_capabilities = [CAP_FAST_TURN]
+
+    # 1. HDR_ONLY on already-decoded seq=16721 must re-ACK robustly instead of NACKing.
+    phy = HARQPhyModem()
+    burst = L2Frame(
+        ftype=FrameType.DATA_BURST,
+        src=peer,
+        dst=me,
+        seq=16721,
+        session_id=0x55AA,
+        subframes=[
+            SubFrame(stream_id=2, flags=0, stream_offset=i * 8, payload=f"payload{i}".encode())
+            for i in range(3)
+        ],
+    )
+    wire = pack_l2_frame(burst)
+    bb_rv0 = phy.encode_harq_burst(wire, "G2", "NT7S", 16721, rv=0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_rv0, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide"))
+    first_sack = eng._pending_control_tx.pop()
+    assert first_sack.frame.meta["ok"] is True and first_sack.frame.meta["ack_bitmap"] == 0b111
+
+    bb_rv2 = phy.encode_harq_burst(wire, "G2", "NT7S", 16721, rv=2).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_rv2, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide"))
+    reack = eng._pending_control_tx.pop()
+    assert reack.frame.meta["ack_seq"] == 16721
+    assert reack.frame.meta["ok"] is True, "already-decoded HDR_ONLY must re-ACK (ok=True)"
+    assert reack.frame.meta["ack_bitmap"] == 0b111 and reack.frame.meta["sub_count"] == 3
+    assert reack.gear_id == "G1"
+
+    # 2. G2 SACK threshold (>= 12.0 dB, coh >= 0.65, tau < 2.0 ms) & sack_reverse !ok protection.
+    eng.acm.current_idx = eng.acm.index_map["G2"]
+    eng._sack_upgrade_blocked_mono = None
+    eng._last_peer_rx_wide_snr_db = 9.5
+    eng._last_peer_rx_coh = 0.85
+    eng._last_peer_rx_tau_ms = 0.3
+    eng._get_or_create_stream_locked(1).tx_buf.extend(b"qsb-crest")
+    f_crest, _, _ = eng._pick_next_data_frame()
+    assert f_crest.rv == 2, f"9.5 dB crest must stay on hint=2 (G1), got {f_crest.rv}"
+
+    eng._last_peer_rx_wide_snr_db = 13.0
+    eng._last_peer_rx_coh = 0.90
+    eng._last_peer_rx_tau_ms = 0.3
+    eng._get_or_create_stream_locked(1).tx_buf.extend(b"clean")
+    f_clean, _, _ = eng._pick_next_data_frame()
+    assert f_clean.rv == 3, f"13 dB clean path should allow hint=3 (G2), got {f_clean.rv}"
+
+    rx_clean_13 = HARQRxResult(
+        detected=True,
+        header_ok=True,
+        payload_ok=True,
+        header=BurstHeader(
+            gear_id="G2",
+            narrow_mode=False,
+            n_payload_blocks=8,
+            seq_num=51,
+            rv=0,
+            payload_len=300,
+            callsign="NT7S",
+        ),
+        est_snr_db=13.0,
+        evm_db=-13.0,
+        delay_spread_ms=0.3,
+        doppler_coherence=0.90,
+        payload=b"",
+        rv=0,
+        harq_combined=False,
+        harq_rv_count=1,
+        next_rv_needed=0,
+        total_cfo_hz=0.0,
+        sro_ppm=0.0,
+    )
+    eng._send_sack(peer, 51, True, 0, rx_clean_13, session_id=0x55AA, force_robust=False)
+    g2_sack = eng._pending_control_tx.pop()
+    assert g2_sack.gear_id == "G2"
+
+    nack_of_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=peer,
+        dst=me,
+        seq=900,
+        session_id=0x55AA,
+        meta={"ack_seq": g2_sack.frame.seq, "ok": False, "next_rv": 1, "sub_count": 0, "snr": 2.5, "evm": -2.0, "rec_gear": "N1"},
+    )
+    bb_ns = phy.encode_harq_burst(pack_l2_frame(nack_of_sack), "G1", "NT7S", 900, rv=0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb_ns, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0, mode_hint="wide"))
+    assert eng.acm.current_gear.gear_id == "G2", "failed control SACK must not slam DATA gear down"
+    assert eng.acm.consecutive_failures == 0
+    assert eng._sack_upgrade_blocked_mono is not None
+    retry = eng._pending_control_tx.pop()
+    assert retry.gear_id == "G1"
+
+    # Blocked hint=3 must stay on G1 and must NOT upgrade severe-multipath N1 to G1;
+    # a newer successful outbound report clears the block and re-enables G2 SACK.
+    eng._peer_sack_hint = 3
+    eng._send_sack(peer, 52, True, 0, rx_clean_13, session_id=0x55AA, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "G1"
+    rx_mp = _make_narrow_rx(14.0, -14.0, 3.5)
+    eng._send_sack(peer, 53, True, 0, rx_mp, session_id=0x55AA, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "N1"
+    eng._outbound_report_mono = eng._sack_upgrade_blocked_mono + 1.0
+    eng._send_sack(peer, 54, True, 0, rx_clean_13, session_id=0x55AA, force_robust=False)
+    assert eng._pending_control_tx.pop().gear_id == "G2"
+
+    # 3. Connected in-flight waiting for peer SACK must not report as BUSY-held.
+    now_m = time.monotonic()
+    eng._set_in_flight(
+        L2Frame(
+            ftype=FrameType.DATA_BURST,
+            src=me,
+            dst=peer,
+            seq=16718,
+            session_id=0x55AA,
+            subframes=[SubFrame(stream_id=2, flags=0, stream_offset=0, payload=b"in-flight")],
+        ),
+        "G2",
+        0,
+    )
+    eng._in_flight.attempts = 1
+    eng._in_flight.last_tx_time = now_m
+    eng._in_flight.retry_timeout_sec = 6.0
+    eng._in_flight.nack_ready = False
+    eng._get_or_create_stream_locked(2).tx_buf.extend(b"next file chunk")
+    assert eng._queued_tx_items(lbt_held=True, conn_held=True, now=now_m + 0.5) == []
+    eng._in_flight.nack_ready = True
+    assert len(eng._queued_tx_items(lbt_held=True, conn_held=True, now=now_m + 0.6)) == 1
+    print("[PASS] K5PO L2 fixes: HDR_ONLY re-ACK, G2 SACK threshold + sack_reverse protection, connected BUSY hold")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
@@ -657,4 +799,5 @@ if __name__ == "__main__":
     test_connect_handshake_advertises_wide_n1_bridge()
     test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown()
     test_narrow_500hz_phase_b_short_sack_gears_and_compat()
+    test_k5po_l2_hdr_only_reack_g2_sack_and_connected_busy_hold()
     print("[PASS] All skywave ACM & collision fixes passed!")

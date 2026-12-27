@@ -164,7 +164,12 @@ See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the f
 
 `ohf-modemd.exe` is the independent native modem daemon bundled alongside `ohf-gui.exe`. You can run it **headless** from **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** without opening the GUI, or leave the bridges running alongside `ohf-gui`:
 
-- **VARA-HF-compatible TCP TNC (`127.0.0.1:8300` control / `:8301` data):** Enabled by default (`--tnc-ctrl-port 8300 --tnc-data-port 8301`). Supports `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, and `PTT ON`/`PTT OFF`. Pass `--ptt vox` when your client app owns CAT/PTT.
+- **VARA-HF-compatible TCP TNC (`127.0.0.1:8300` control / `:8301` data):** Enabled by default (`--tnc-ctrl-port 8300 --tnc-data-port 8301`). When `--tnc-ctrl-port` is passed without `--tnc-data-port`, the data port automatically defaults to `ctrl_port + 1` (e.g., `--tnc-ctrl-port 8310` uses `:8310/:8311`), making multi-instance BPQ32 gateways easy to configure. Supports `MYCALL`, `LISTEN ON|OFF|CQ`, `CONNECT`, `DISCONNECT`, `ABORT`, `BW500`/`BW2300`/`BW2750`, `PING`/`PONG`, `PENDING`/`CANCELPENDING`, `IAMALIVE`, `SN`, `BITRATE`, `BUFFER`, `BUSY`, and `PTT ON`/`PTT OFF`. Pass `--ptt vox` when your client app owns CAT/PTT.
+- **Reusing a GUI `client.toml` config (`--config` / `--portable`):** Configure your radio/audio once in `ohf-gui`, then launch headless `ohf-modemd` directly against that `client.toml` — any explicit CLI flag overrides the config file:
+  ```cmd
+  ohf-modemd --config C:\OHF\client.toml --tnc-ctrl-port 8310
+  ohf-modemd --portable
+  ```
 - **Optional KISS-over-TCP (`127.0.0.1:8100`):** Enable in the GUI's **Winlink / Pat** tab or pass `--kiss-port 8100` for APRS / AX.25 UI / BPQ32 KISS clients (mapped 1:1 onto FEC-only `DGRAM`s with automatic § 97.119 ID and LBT; prefer `:8300/:8301` for connected bulk sessions to avoid AX.25 double-ARQ).
 
 ```cmd

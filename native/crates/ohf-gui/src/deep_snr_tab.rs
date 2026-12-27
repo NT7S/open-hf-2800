@@ -861,6 +861,7 @@ pub fn show_deep_snr_tab(
                         }
                     });
 
+                ui.label("Count:");
                 let max_lbl = |m: Option<u32>| -> String {
                     match m {
                         Some(n) => format!("{n} TX"),
@@ -971,6 +972,13 @@ pub fn show_deep_snr_tab(
                             .small()
                             .color(duty_col),
                     );
+                    if let Some(ref reason) = repeat_snap.last_stop_reason {
+                        ui.label(
+                            RichText::new(format!("Last stop: {reason}"))
+                                .small()
+                                .color(Color32::from_rgb(245, 195, 110)),
+                        );
+                    }
                 }
             }
         });

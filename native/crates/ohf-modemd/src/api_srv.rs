@@ -1499,12 +1499,14 @@ impl ApiInner {
                     payload,
                 };
                 let center_hz = svc.center_hz();
-                let (audio, tone0_hz, dur_sec) = match crate::ohfd::OhfdService::build_tx_audio(
+                // Encode symbols & resolve tone frequency synchronously (< 1 ms), then synthesize
+                // the full 48 kHz waveform (up to 5.28M samples for OHFD120) on the background TX
+                // thread so `OHFD_TX` never stalls the API server or trips the client RPC timeout.
+                let (syms, tone0_hz, dur_sec) = match crate::ohfd::OhfdService::prepare_tx_symbols(
                     &frame,
                     tier,
                     center_hz,
                     offset_hz,
-                    tx_backoff_db,
                 ) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1527,6 +1529,20 @@ impl ApiInner {
                         }
                     }
                     let _guard = TxSlotGuard(Arc::clone(&svc_bg));
+                    if abort_flag.load(Ordering::SeqCst) {
+                        svc_bg.record_error("OHFD TX aborted by operator".to_owned());
+                        return;
+                    }
+                    let audio = crate::ohfd::OhfdService::synthesize_tx_audio(
+                        &syms,
+                        tier,
+                        tone0_hz,
+                        tx_backoff_db,
+                    );
+                    if abort_flag.load(Ordering::SeqCst) {
+                        svc_bg.record_error("OHFD TX aborted by operator".to_owned());
+                        return;
+                    }
                     if tx_fn(&audio, &abort_flag) {
                         svc_bg.record_tx();
                     } else if abort_flag.load(Ordering::SeqCst) {

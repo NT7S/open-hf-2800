@@ -1837,9 +1837,15 @@ class OpenHFLinkEngine:
             self.on_status_update(self.get_status())
         return True
 
-    def _queued_tx_items(self, lbt_held: bool = True, conn_held: bool = False) -> list[str]:
+    def _queued_tx_items(
+        self,
+        lbt_held: bool = True,
+        conn_held: bool = False,
+        now: float | None = None,
+    ) -> list[str]:
         """Human-readable list of transmissions currently held by LBT or an overlapping burst."""
         items: list[str] = []
+        now_m = time.monotonic() if now is None else float(now)
         with self._lock:
             if lbt_held:
                 for d in self._pending_dgrams_tx:
@@ -1854,11 +1860,23 @@ class OpenHFLinkEngine:
                     if not c.session_bound:
                         items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
             link_held = (lbt_held and self.state == "CONNECTING") or (conn_held and self.state == "CONNECTED")
-            if link_held and (
-                (self._in_flight is not None and not self._in_flight.is_probe)
-                or bool(self._retry_subframes)
-                or any(st.has_tx_data() for st in self._streams.values())
-            ):
+            yielding_after_sack = self._sack_yield_until > 0.0 and now_m < self._sack_yield_until
+            if self._in_flight is not None:
+                inf = self._in_flight
+                if inf.is_probe:
+                    link_wants_tx_now = False
+                else:
+                    is_data = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
+                    blocked = (inf.blocked_until > 0.0 and now_m < inf.blocked_until) or (
+                        yielding_after_sack and is_data
+                    )
+                    timed_out = inf.last_tx_time > 0.0 and (now_m - inf.last_tx_time) >= inf.retry_timeout_sec
+                    link_wants_tx_now = (not blocked) and (inf.attempts == 0 or inf.nack_ready or timed_out)
+            else:
+                link_wants_tx_now = (not yielding_after_sack) and (
+                    bool(self._retry_subframes) or any(st.has_tx_data() for st in self._streams.values())
+                )
+            if link_held and link_wants_tx_now:
                 what = self._in_flight.frame.ftype.name if self._in_flight is not None else "DATA"
                 items.append(f"{what} (link with {self.peer_addr.format() if self.peer_addr else 'peer'})")
         return items
@@ -1885,7 +1903,7 @@ class OpenHFLinkEngine:
         """Log when listen-before-talk or an overlapping burst starts, keeps, or ends holding TX."""
         conn_held = self._connected_data_held() if held else False
         any_held = held or conn_held
-        queued = self._queued_tx_items(lbt_held=held, conn_held=conn_held) if any_held or self._busy_hold_started > 0.0 else []
+        queued = self._queued_tx_items(lbt_held=held, conn_held=conn_held, now=now) if any_held or self._busy_hold_started > 0.0 else []
         holding = any_held and bool(queued)
         levels = busy_levels(self.backend) if holding or self._busy_hold_started > 0.0 else {}
         if holding and self._busy_hold_started <= 0.0:
@@ -3327,7 +3345,7 @@ class OpenHFLinkEngine:
             w_snr = self._last_peer_rx_wide_snr_db
             if self._last_peer_rx_tau_ms >= 3.25 or w_snr < 0.0:
                 reverse_sack_hint = 1
-            elif w_snr >= 8.5 and self._last_peer_rx_coh >= 0.50:
+            elif w_snr >= 12.0 and self._last_peer_rx_coh >= 0.65 and self._last_peer_rx_tau_ms < 2.0:
                 reverse_sack_hint = 3
             else:
                 reverse_sack_hint = 2
@@ -4586,10 +4604,16 @@ class OpenHFLinkEngine:
         # immediately on peer NACK / duplicate-seq feedback over asymmetric HF paths).
         heard_narrow = bool(rx_res.header is not None and rx_res.header.narrow_mode)
         g2_idx = self.acm.index_map.get("G2")
+        sack_upgrade_blocked = self._sack_upgrade_blocked_mono is not None and (
+            self._outbound_report_mono is None or self._outbound_report_mono <= self._sack_upgrade_blocked_mono
+        )
         fast_ok = (
             bool(ok)
             and not force_robust
-            and rx_res.est_snr_db >= 8.0
+            and not sack_upgrade_blocked
+            and rx_res.est_snr_db >= 12.0
+            and float(getattr(rx_res, "doppler_coherence", 1.0)) >= 0.65
+            and float(getattr(rx_res, "delay_spread_ms", 0.0)) < 2.0
             and g2_idx is not None
             and self.acm.max_idx >= g2_idx
             and self.acm.current_idx >= g2_idx
@@ -4652,18 +4676,19 @@ class OpenHFLinkEngine:
                     ack_gear = self.control_gear
                 elif ack_gear == "G0" and out_gear == "N1" and out_snr >= -1.5:
                     ack_gear = "N1"
-        elif force_robust and heard_narrow and self._last_sent_sack is not None:
-            # Our previous SACK was lost: step strictly down and stop upgrading SACKs until the peer
-            # reports on our outbound path again.
+        elif force_robust and self._last_sent_sack is not None:
+            # Our previous SACK was lost: stop upgrading SACKs (wide G2 and narrow N2/N3) until
+            # a newer outbound report succeeds, and step down narrow SACK gears strictly.
             prev_g = str(self._last_sent_sack.get("gear_id", ""))
             if prev_g != "G0":
                 self._sack_upgrade_blocked_mono = now_m
-            prev_is_wide = bool(prev_g) and not is_narrow_gear(prev_g)
-            ack_is_wide = not is_narrow_gear(ack_gear)
-            if (prev_is_wide and ack_is_wide) or prev_g in ("N2", "N3"):
-                ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
-            elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
-                ack_gear = "G0"
+            if heard_narrow:
+                prev_is_wide = bool(prev_g) and not is_narrow_gear(prev_g)
+                ack_is_wide = not is_narrow_gear(ack_gear)
+                if (prev_is_wide and ack_is_wide) or prev_g in ("N2", "N3"):
+                    ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
+                elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
+                    ack_gear = "G0"
         # Apply zero-byte 2-bit reverse-SACK gear hint from FLAG_FAST_TURN peer on wide positive SACKs (matches Rust).
         if (
             sess_bound
@@ -4678,7 +4703,13 @@ class OpenHFLinkEngine:
             elif self._peer_sack_hint == 2:
                 if ack_gear == "G2" or rx_res.delay_spread_ms < 3.25:
                     ack_gear = self.control_gear
-            elif self._peer_sack_hint == 3 and not heard_narrow and g2_idx is not None and self.acm.max_idx >= g2_idx:
+            elif (
+                self._peer_sack_hint == 3
+                and not heard_narrow
+                and not sack_upgrade_blocked
+                and g2_idx is not None
+                and self.acm.max_idx >= g2_idx
+            ):
                 ack_gear = "G2"
             elif self._peer_sack_hint == 3 and heard_narrow and rx_res.delay_spread_ms < 3.25:
                 ack_gear = self.control_gear
@@ -4739,6 +4770,10 @@ class OpenHFLinkEngine:
         if sess_bound and session_id != 0:
             self._last_sent_sack = {
                 "sack_seq": sack_seq,
+                "ack_seq": int(ack_seq),
+                "ok": bool(ok),
+                "ack_bitmap": ack_bitmap,
+                "sub_count": int(sub_count),
                 "frame": sack,
                 "carrier_hz": float(carrier_hz),
                 "sess_bound": sess_bound,
@@ -5249,15 +5284,19 @@ class OpenHFLinkEngine:
                 if (not self.narrow_only) and sack_gear is not None and is_narrow_gear(sack_gear):
                     fb_snr = (float(peer_snr) - NARROW_SNR_OFFSET_DB) if peer_snr is not None else None
                     fb_evm = (float(peer_evm) + NARROW_SNR_OFFSET_DB) if peer_evm is not None else None
-                if sack_gear is not None and fb_snr is not None:
+                if sack_gear is not None and fb_snr is not None and ok:
                     self._outbound_report_mono = time.monotonic()
-                self.acm.update_from_feedback(
-                    rx_snr_db=fb_snr,
-                    rx_evm_db=fb_evm,
-                    peer_recommended_gear=rec_gear,
-                    acked=bool(ok),
-                    rv_used=0 if ok else 3,
-                )
+                if ok:
+                    self.acm.update_from_feedback(
+                        rx_snr_db=fb_snr,
+                        rx_evm_db=fb_evm,
+                        peer_recommended_gear=rec_gear,
+                        acked=True,
+                        rv_used=0,
+                    )
+                else:
+                    self._sack_upgrade_blocked_mono = time.monotonic()
+                    self.acm.observe_reverse_channel(rx_snr_db=fb_snr, rx_evm_db=fb_evm)
                 if (
                     not ok
                     and self._last_sent_sack is not None
@@ -5662,10 +5701,48 @@ class OpenHFLinkEngine:
                 ftype_name="HDR_ONLY",
                 emit_spot=False,
             )
-            self._trace(
-                f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
-                f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
-            )
+            # Only NACK frames from our actively connected peer (never random CQ/beacons or idle leftovers)
+            already_acked: tuple[int | None, int] | None = None
+            with self._lock:
+                is_peer = self.state == "CONNECTED" and self._is_peer_l1_call(rx.header.callsign)
+                peer = self.peer_addr if is_peer else None
+                reply_slot = self.session_carrier_hz
+                sess_id = self.session_id
+                if is_peer and self._last_data_ack_seq == rx.header.seq_num:
+                    if (
+                        self._last_sent_sack is not None
+                        and self._last_sent_sack.get("ack_seq") == rx.header.seq_num
+                        and bool(self._last_sent_sack.get("ok"))
+                    ):
+                        already_acked = (
+                            self._last_sent_sack.get("ack_bitmap"),
+                            int(self._last_sent_sack.get("sub_count", 0)),
+                        )
+                    else:
+                        already_acked = (None, 0)
+                    if self._last_sent_sack is not None and self._last_sent_sack.get("gear_id") != "G0":
+                        self._sack_upgrade_blocked_mono = time.monotonic()
+                    if (
+                        self._last_sent_sack is not None
+                        and self._last_sent_sack.get("gear_id") in ("G2", "N2", "N3")
+                        and self.acm.snr_ewma_db is None
+                        and self.control_gear in self.acm.index_map
+                    ):
+                        self.acm.current_idx = max(
+                            self.acm.min_idx,
+                            min(self.acm.max_idx, self.acm.index_map[self.control_gear]),
+                        )
+            if already_acked is not None:
+                self.phy.clear_harq_entry(rx.header.callsign, rx.header.seq_num)
+                self._trace(
+                    f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
+                    f"already decoded -> re-ACK (force_robust) | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
+                )
+            else:
+                self._trace(
+                    f"[RX] Hdr=OK ({rx.header.callsign} {rx.header.gear_id} seq={rx.header.seq_num} rv={rx.rv}) | "
+                    f"Pay=CRC_FAIL -> NACK next_rv={rx.next_rv_needed} | SNR={rx.est_snr_db:+.1f}dB EVM={rx.evm_db:.1f}dB CFO={rx.total_cfo_hz:+.1f}Hz peak={rx_peak:.3f}"
+                )
             if self.logger is not None:
                 wav_p = self.logger.maybe_save_failed_wav(
                     pkt.samples, pkt.fs_hz, pkt.is_baseband, reason=f"crcfail_rv{rx.rv}", gear_id=rx.header.gear_id, seq=rx.header.seq_num
@@ -5696,23 +5773,34 @@ class OpenHFLinkEngine:
                     rx_rms=round(rx_rms, 4),
                     saved_wav=wav_p,
                 )
-            # Only NACK frames from our actively connected peer (never random CQ/beacons or idle leftovers)
-            with self._lock:
-                peer = self.peer_addr if (self.state == "CONNECTED" and self._is_peer_l1_call(rx.header.callsign)) else None
-                reply_slot = self.session_carrier_hz
-                sess_id = self.session_id
             if peer is not None:
-                self._send_sack(
-                    peer,
-                    ack_seq=rx.header.seq_num,
-                    ok=False,
-                    next_rv=rx.next_rv_needed,
-                    rx_res=rx,
-                    carrier_hz=reply_slot,
-                    session_id=sess_id,
-                    ack_bitmap=0,
-                    sub_count=0,
-                )
+                if already_acked is not None:
+                    cached_bm, cached_subs = already_acked
+                    self._send_sack(
+                        peer,
+                        ack_seq=rx.header.seq_num,
+                        ok=True,
+                        next_rv=0,
+                        rx_res=rx,
+                        carrier_hz=reply_slot,
+                        session_id=sess_id,
+                        ack_bitmap=cached_bm,
+                        sub_count=cached_subs,
+                        force_robust=True,
+                        expect_peer_followup=False,
+                    )
+                else:
+                    self._send_sack(
+                        peer,
+                        ack_seq=rx.header.seq_num,
+                        ok=False,
+                        next_rv=rx.next_rv_needed,
+                        rx_res=rx,
+                        carrier_hz=reply_slot,
+                        session_id=sess_id,
+                        ack_bitmap=0,
+                        sub_count=0,
+                    )
             return
 
         # Case B: Payload CRC-32 PASSED -> unpack L2Frame

@@ -450,8 +450,74 @@ pub(crate) fn ohfd_backoff_unsupported_notice(
     ))
 }
 
+/// Whether a daemon `OHFD_TX` rejection is transient (defer and retry) vs fatal (stop repeat).
+pub(crate) fn is_transient_ohfd_repeat_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("unattended")
+        || low.contains("tx hold")
+        || low.contains("link session")
+        || low.contains("stopping")
+        || low.contains("backoff")
+        || low.contains("bandplan")
+        || low.contains("subband")
+        || low.contains("not authorized")
+        || low.contains("prohibited")
+    {
+        return false;
+    }
+    low.contains("busy")
+        || low.contains("already active")
+        || low.contains("dial frequency")
+        || low.contains("rigctld")
+        || low.contains("flrig")
+}
+
 /// Auto-CQ hold after a QSY (CAT settle, mode switch, AGC recovery).
 const QSY_AUTO_CQ_SETTLE: Duration = Duration::from_millis(2500);
+
+/// Minimum guard between consecutive Auto-CQ transmissions (prevents rapid stop/start or
+/// double-click back-to-back CQ bursts).
+const AUTO_CQ_MIN_REFIRE_GUARD: Duration = Duration::from_secs(5);
+
+/// Bounded pseudo-random jitter for Auto-CQ repeat intervals so two stations calling CQ at the
+/// same configured interval (e.g., 30 s) never phase-lock on top of each other.
+///
+/// Applies `±min(5 s, interval / 6)` around `interval_sec`, clamped to at least 15 s.
+pub(crate) fn auto_cq_jittered_interval(interval_sec: u32, seed: u64) -> Duration {
+    let base_ms = (interval_sec.clamp(15, 600) as u64) * 1000;
+    let max_jitter_ms = (base_ms / 6).min(5_000);
+    let lo_ms = base_ms.saturating_sub(max_jitter_ms).max(15_000);
+    let hi_ms = base_ms + max_jitter_ms;
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let span = (hi_ms - lo_ms) + 1;
+    Duration::from_millis(lo_ms + (z % span))
+}
+
+/// Bounded pseudo-random jitter (`1.5..=3.5 s`) when Auto-CQ defers for BUSY/RX so two stations
+/// waiting for the same channel-clear do not key together on a fixed 2.0 s boundary.
+pub(crate) fn auto_cq_busy_defer_delay(seed: u64) -> Duration {
+    let mut z = seed.wrapping_add(0xD1B5_4A32_D192_ED03);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    Duration::from_millis(1_500 + (z % 2_001))
+}
+
+fn auto_cq_entropy_seed(callsign: &str, sent_count: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in callsign.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    h ^ nanos.rotate_left(17) ^ ((sent_count as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
 
 /// Push an active Auto-CQ's next transmission out to at least `settle` from now.
 fn defer_auto_cq_locked(st: &mut AppState, settle: Duration) {
@@ -710,6 +776,9 @@ pub struct AppState {
     /// the operator edits ports before restarting the modem (PR #107 review).
     pub active_tnc_ports: Option<ActiveTncPorts>,
     pub auto_cq: AutoCqStatus,
+    /// Monotonic timestamp of the most recent Auto-CQ send (persists across stop/restart so a
+    /// quick restart or double-click cannot fire two CQs back-to-back).
+    pub(crate) last_auto_cq_tx_at: Option<Instant>,
     pub ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
@@ -986,6 +1055,7 @@ impl AppState {
             winlink_buffer_bytes: 0,
             active_tnc_ports: None,
             auto_cq: AutoCqStatus::default(),
+            last_auto_cq_tx_at: None,
             ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
@@ -5570,7 +5640,7 @@ impl AppController {
                                 let err = resp
                                     .error
                                     .unwrap_or_else(|| "Daemon rejected OHFD_TX".into());
-                                if err.to_ascii_lowercase().contains("busy") {
+                                if is_transient_ohfd_repeat_error(&err) {
                                     st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
                                         wait_until: now
                                             + Duration::from_secs(
@@ -5588,6 +5658,22 @@ impl AppController {
                                     st.set_last_notice(format!("OHFD repeat stopped: {err}"));
                                     should_exit = true;
                                 }
+                                wake_now = true;
+                            }
+                            Err(crate::client::ClientError::Timeout) => {
+                                // Do not kill an infinite repeat on a single RPC reply timeout:
+                                // if the daemon actually started TX late, the `any_tx_now` check
+                                // in `Waiting` pushes the next TX out by a full cool-down gap.
+                                st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
+                                    wait_until: now
+                                        + Duration::from_secs(OHFD_REPEAT_BUSY_RETRY_SEC as u64),
+                                    total_wait_sec: OHFD_REPEAT_BUSY_RETRY_SEC,
+                                    next_tier: tier,
+                                    deferred_busy: true,
+                                };
+                                st.set_last_notice(format!(
+                                    "OHFD_TX reply timed out — checking modem status and retrying in {OHFD_REPEAT_BUSY_RETRY_SEC}s."
+                                ));
                                 wake_now = true;
                             }
                             Err(e) => {
@@ -6400,7 +6486,7 @@ impl AppController {
         let interval = interval_sec.clamp(15, 600);
         let timeout = timeout_min.clamp(1, 240);
         let now = Instant::now();
-        {
+        let my_gen = {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
                 st.set_last_notice("Modem is offline — start the modem in Setup before starting Auto-CQ.");
@@ -6417,6 +6503,9 @@ impl AppController {
                 (self.wake_ui)();
                 return;
             }
+            // Bump generation under the state lock BEFORE updating `st.auto_cq` so any previous
+            // Auto-CQ worker thread cannot wake up in the gap and fire a duplicate CQ.
+            let gen = self.auto_cq_gen.fetch_add(1, Ordering::SeqCst) + 1;
             st.config.auto_cq_interval_sec = interval;
             st.config.auto_cq_timeout_min = timeout;
             st.config.auto_cq_stop_on_reply = stop_on_reply;
@@ -6426,6 +6515,12 @@ impl AppController {
                 .config
                 .save_to_location(prof.as_deref(), portable.as_deref());
 
+            let first_tx_at = match st.last_auto_cq_tx_at {
+                Some(prev) if now.saturating_duration_since(prev) < AUTO_CQ_MIN_REFIRE_GUARD => {
+                    prev + AUTO_CQ_MIN_REFIRE_GUARD
+                }
+                _ => now,
+            };
             st.auto_cq = AutoCqStatus {
                 active: true,
                 message: msg.clone(),
@@ -6437,23 +6532,23 @@ impl AppController {
                 stop_on_reply,
                 started_at: Some(now),
                 expires_at: Some(now + Duration::from_secs(timeout as u64 * 60)),
-                next_tx_at: Some(now),
+                next_tx_at: Some(first_tx_at),
                 sent_count: 0,
                 deferred_busy: false,
                 last_stop_reason: None,
             };
             st.push_chat(
                 "AUTO-CQ",
-                format!("Started: calling every {interval}s on {gear} (auto-stop in {timeout}m)"),
+                format!("Started: calling every ~{interval}s on {gear} (auto-stop in {timeout}m)"),
                 true,
                 true,
             );
-        }
+            gen
+        };
         (self.wake_ui)();
 
         // Prevent Auto-CQ and OHFD Repeat from contending for PTT.
         self.stop_ohfd_repeat("Auto-CQ started", false);
-        let my_gen = self.auto_cq_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl_c = Arc::clone(self);
         thread::Builder::new()
             .name("ohf-auto-cq".into())
@@ -6468,7 +6563,7 @@ impl AppController {
                     let mut wake_now = false;
                     {
                         let mut st = ctrl_c.state.lock().unwrap();
-                        if !st.auto_cq.active {
+                        if ctrl_c.auto_cq_gen.load(Ordering::SeqCst) != my_gen || !st.auto_cq.active {
                             break;
                         }
                         let now = Instant::now();
@@ -6522,14 +6617,17 @@ impl AppController {
                                 .unwrap_or(false);
                             if wf_busy || ls_busy {
                                 st.auto_cq.deferred_busy = true;
-                                st.auto_cq.next_tx_at = Some(now + Duration::from_secs(2));
+                                let seed = auto_cq_entropy_seed(&st.config.callsign, st.auto_cq.sent_count);
+                                st.auto_cq.next_tx_at = Some(now + auto_cq_busy_defer_delay(seed));
                                 wake_now = true;
                             } else {
                                 st.auto_cq.deferred_busy = false;
                                 st.narrow_auto_cq_gear_if_needed();
                                 st.auto_cq.sent_count += 1;
-                                let iv = st.auto_cq.interval_sec as u64;
-                                st.auto_cq.next_tx_at = Some(now + Duration::from_secs(iv));
+                                st.last_auto_cq_tx_at = Some(now);
+                                let iv = st.auto_cq.interval_sec;
+                                let seed = auto_cq_entropy_seed(&st.config.callsign, st.auto_cq.sent_count);
+                                st.auto_cq.next_tx_at = Some(now + auto_cq_jittered_interval(iv, seed));
                                 fire_cq = Some((
                                     st.auto_cq.message.clone(),
                                     st.auto_cq.stream_id,
@@ -8107,5 +8205,78 @@ mod lifecycle_tests {
             300,
             "stale conn_epoch callback must not decrement new session's unsubmitted bytes"
         );
+    }
+
+    #[test]
+    fn auto_cq_jitter_bounds_spread_and_refire_guard() {
+        // 30 s interval jitters within [25.0 s, 35.0 s] and spreads across seeds so two Auto-CQ
+        // stations never stay phase-locked.
+        let mut saw_below = false;
+        let mut saw_above = false;
+        for seed in 0u64..64 {
+            let d = auto_cq_jittered_interval(30, seed);
+            assert!(
+                d >= Duration::from_secs(25) && d <= Duration::from_secs(35),
+                "30s interval jitter out of [25s, 35s]: {d:?}"
+            );
+            if d < Duration::from_secs(30) {
+                saw_below = true;
+            }
+            if d > Duration::from_secs(30) {
+                saw_above = true;
+            }
+        }
+        assert!(saw_below && saw_above, "30s jitter must span both sides of base interval");
+
+        // 15 s minimum interval never drops below the 15 s floor and spreads uniformly across [15s, 17.5s]
+        // without piling up at the exact 15.000 s boundary.
+        let mut exact_floor_hits = 0usize;
+        for seed in 0u64..64 {
+            let d = auto_cq_jittered_interval(15, seed);
+            assert!(
+                d >= Duration::from_secs(15) && d <= Duration::from_millis(17_500),
+                "15s interval jitter out of [15s, 17.5s]: {d:?}"
+            );
+            if d == Duration::from_secs(15) {
+                exact_floor_hits += 1;
+            }
+            let bd = auto_cq_busy_defer_delay(seed);
+            assert!(
+                bd >= Duration::from_millis(1_500) && bd <= Duration::from_millis(3_500),
+                "busy defer jitter out of [1.5s, 3.5s]: {bd:?}"
+            );
+        }
+        assert!(
+            exact_floor_hits <= 2,
+            "15s jitter must distribute uniformly instead of piling up at 15.000s (hits={exact_floor_hits})"
+        );
+
+        // Rapid restart within AUTO_CQ_MIN_REFIRE_GUARD defers first TX instead of double-firing.
+        let tmp = std::env::temp_dir().join(format!(
+            "ohf_app_autocq_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.portable_dir = Some(tmp.clone());
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: false,
+            };
+            st.last_auto_cq_tx_at = Some(Instant::now());
+        }
+        ctrl.start_auto_cq("CQ CQ DE NT7S".into(), 1, "G1".into(), 1500.0, 30, 5, true);
+        let next = ctrl.state.lock().unwrap().auto_cq.next_tx_at.unwrap();
+        let rem = next.saturating_duration_since(Instant::now());
+        assert!(
+            rem >= Duration::from_secs(3),
+            "restarting Auto-CQ right after a CQ send must defer instead of double-firing: {rem:?}"
+        );
+        ctrl.stop_auto_cq("test done");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

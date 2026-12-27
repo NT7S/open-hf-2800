@@ -429,9 +429,12 @@ def test_issue11_urgent_preemption_and_deep_fade_burst_rechunk() -> None:
         b.stop()
 
     # 2. Deep-fade downshift splits an in-flight multi-subframe DATA_BURST cleanly without double-counting or loss
+    # Note: ack_timeout_sec must exceed pure-Python wall-clock LDPC decode + partial-salvage time for a
+    # 971 B G2 burst (~1.6 s on a fast laptop, ~2-2.5 s on a loaded CI runner) so A2 doesn't watchdog-timeout
+    # while B2 is still decoding the burst.
     hub2 = SimHFChannelHub(HFChannelConditions(snr_db=25.0), seed=414)
-    a2 = OpenHFLinkEngine("W1AAA", hub2.register("W1AAA"), initial_gear="G4", max_gear="G4", ack_timeout_sec=0.5, max_harq_attempts=2)
-    b2 = OpenHFLinkEngine("W2BBB", hub2.register("W2BBB"), initial_gear="G4", max_gear="G4", ack_timeout_sec=0.5, max_harq_attempts=2)
+    a2 = OpenHFLinkEngine("W1AAA", hub2.register("W1AAA"), initial_gear="G4", max_gear="G4", ack_timeout_sec=3.0, max_harq_attempts=2)
+    b2 = OpenHFLinkEngine("W2BBB", hub2.register("W2BBB"), initial_gear="G4", max_gear="G4", ack_timeout_sec=3.0, max_harq_attempts=2)
     rx_b2 = bytearray()
     fin_b2 = {"done": False}
     b2.on_stream_data = lambda sid, off, d, f: (rx_b2.extend(d), fin_b2.__setitem__("done", fin_b2["done"] or f))

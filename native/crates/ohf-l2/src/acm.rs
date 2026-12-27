@@ -652,6 +652,39 @@ impl AcmController {
         self.current_gear().gear_id
     }
 
+    /// Observe reverse-path SNR/EVM telemetry from a peer NACK of our own control `SACK`
+    /// (`sack_reverse` with `ok=false`) without penalizing `consecutive_failures` or dropping
+    /// the outbound `DATA` gear straight toward `G0`.
+    pub fn observe_reverse_channel(&mut self, rx_snr_db: Option<f64>, rx_evm_db: Option<f64>) {
+        if let Some(snr) = rx_snr_db {
+            if snr.is_finite() {
+                self.recent_rx_snrs[self.recent_rx_snr_pos] = snr;
+                self.recent_rx_snr_pos = (self.recent_rx_snr_pos + 1) % self.recent_rx_snrs.len();
+                self.recent_rx_snr_len = (self.recent_rx_snr_len + 1).min(self.recent_rx_snrs.len());
+                self.last_rx_snr_db = Some(snr);
+                self.snr_ewma_db = Some(match self.snr_ewma_db {
+                    None => snr,
+                    Some(prev) => {
+                        let alpha = if snr <= prev - 4.0 {
+                            0.65
+                        } else {
+                            self.ewma_alpha
+                        };
+                        (1.0 - alpha) * prev + alpha * snr
+                    }
+                });
+            }
+        }
+        if let Some(evm) = rx_evm_db {
+            if evm.is_finite() && evm < 0.0 {
+                self.evm_ewma_db = Some(match self.evm_ewma_db {
+                    None => evm,
+                    Some(prev) => (1.0 - self.ewma_alpha) * prev + self.ewma_alpha * evm,
+                });
+            }
+        }
+    }
+
     /// Update local TX gear from peer SACK/NACK telemetry and HARQ outcome.
     pub fn update_from_feedback(
         &mut self,

@@ -861,6 +861,10 @@ impl FastRng {
 #[derive(Clone)]
 struct LastSentSack {
     sack_seq: u16,
+    ack_seq: u16,
+    ok: bool,
+    ack_bitmap: Option<u16>,
+    sub_count: u8,
     frame: L2Frame,
     carrier_hz: f64,
     sess_bound: bool,
@@ -2035,7 +2039,10 @@ impl EngineState {
                 Some(w_snr) => {
                     if self.last_peer_rx_tau_ms >= 3.25 || w_snr < 0.0 {
                         1
-                    } else if w_snr >= 8.5 && self.last_peer_rx_coh >= 0.50 {
+                    } else if w_snr >= 12.0
+                        && self.last_peer_rx_coh >= 0.65
+                        && self.last_peer_rx_tau_ms < 2.0
+                    {
                         3
                     } else {
                         2
@@ -2916,7 +2923,7 @@ impl EngineState {
         }
     }
 
-    fn queued_tx_items_locked(&self, lbt_held: bool, conn_held: bool) -> Vec<String> {
+    fn queued_tx_items_locked(&self, now: MonoTime, lbt_held: bool, conn_held: bool) -> Vec<String> {
         let mut items = Vec::new();
         if lbt_held {
             for d in &self.pending_dgrams_tx {
@@ -2944,13 +2951,32 @@ impl EngineState {
         // Outbound CONNECT is gated by passive passband BUSY (`lbt_held`); an already-Connected
         // ARQ link (both Wide and Narrow) defers only to an incoming Open-HF burst overlapping its
         // own band (`conn_held`, VARA HF / PACTOR semantics, #62 / #140).
+        // Only report the link as held when a frame is actually ready to transmit right now —
+        // while we are waiting for our peer's SACK (`in_flight.attempts > 0` and not timed out or
+        // NACK-ready) or inside `sack_yield_until`, their incoming SACK is NOT holding our TX.
         let link_held = (lbt_held && self.link_state == LinkState::Connecting)
             || (conn_held && self.link_state == LinkState::Connected);
-        if link_held
-            && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
-                || !self.retry_subframes.is_empty()
-                || self.streams.values().any(StreamState::has_tx_data))
-        {
+        let yielding_after_sack = self.sack_yield_until.is_some_and(|t| now < t);
+        let link_wants_tx_now = if !self.qsy_state.is_idle() {
+            false
+        } else if let Some(inf) = self.in_flight.as_ref() {
+            if inf.is_probe {
+                false
+            } else {
+                let is_data = matches!(inf.frame.ftype, FrameType::Data | FrameType::DataBurst);
+                let blocked = inf.blocked_until.is_some_and(|t| now < t)
+                    || (yielding_after_sack && is_data);
+                let timed_out = inf.last_tx_time.is_some_and(|t| {
+                    now.saturating_duration_since(t).as_secs_f64() >= inf.retry_timeout_sec
+                });
+                !blocked && (inf.attempts == 0 || inf.nack_ready || timed_out)
+            }
+        } else {
+            !yielding_after_sack
+                && (!self.retry_subframes.is_empty()
+                    || self.streams.values().any(StreamState::has_tx_data))
+        };
+        if link_held && link_wants_tx_now {
             let what = self
                 .in_flight
                 .as_ref()
@@ -6296,7 +6322,7 @@ impl EngineCore {
         let (tx_waiting_busy, tx_waiting_desc, tx_waiting_sec) = match st.busy_hold_started {
             None => (false, None, None),
             Some(started) => {
-                let queued = st.queued_tx_items_locked(lbt_held, conn_held);
+                let queued = st.queued_tx_items_locked(now, lbt_held, conn_held);
                 let desc = if queued.is_empty() {
                     None
                 } else if queued.len() > 3 {
@@ -6591,7 +6617,7 @@ impl EngineCore {
         let log_action: Option<BusyLogAction> = {
             let mut st = self.state.lock().unwrap();
             let queued = if any_held || st.busy_hold_started.is_some() {
-                st.queued_tx_items_locked(held, conn_held)
+                st.queued_tx_items_locked(now, held, conn_held)
             } else {
                 Vec::new()
             };
@@ -7547,9 +7573,15 @@ impl EngineCore {
         let use_narrow = reply_narrow.unwrap_or(st.narrow_only);
         let heard_narrow = rx_res.header.as_ref().is_some_and(|h| h.narrow_mode);
         let g2_idx = st.acm.index_of(GearId::G2);
+        let sack_upgrade_blocked = st
+            .sack_upgrade_blocked_at
+            .is_some_and(|b| st.outbound_report_at.is_none_or(|t| t <= b));
         let fast_ok = ok
             && !force_robust
-            && rx_res.est_snr_db >= 8.0
+            && !sack_upgrade_blocked
+            && rx_res.est_snr_db >= 12.0
+            && rx_res.doppler_coherence >= 0.65
+            && rx_res.delay_spread_ms < 2.0
             && g2_idx.is_some_and(|i| st.acm.max_idx >= i && st.acm.current_idx >= i)
             && !heard_narrow;
         let wide_reply = if fast_ok { GearId::G2 } else { st.control_gear };
@@ -7672,26 +7704,28 @@ impl EngineCore {
                     }
                 }
             }
-        } else if force_robust && heard_narrow {
-            // Peer re-sent a duplicate narrow frame (our previous SACK was lost): step strictly
-            // down from whatever faster SACK gear we tried last so the link recovers in 1 over,
-            // and stop upgrading SACKs until the peer reports on our outbound path again.
+        } else if force_robust {
+            // Peer re-sent a duplicate frame (our previous SACK was lost): block SACK upgrades
+            // (including wide G2 SACKs) until a newer outbound report succeeds, and on narrow
+            // bursts step strictly down from whatever faster SACK gear we tried last.
             if let Some(prev_g) = st.last_sent_sack.as_ref().map(|ls| ls.gear_id) {
                 if prev_g != GearId::G0 {
                     st.sack_upgrade_blocked_at = Some(now);
                 }
-                if (prev_g.is_wide() && ack_gear.is_wide())
-                    || matches!(prev_g, GearId::N2 | GearId::N3)
-                {
-                    ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
-                        GearId::N1
-                    } else {
-                        GearId::G0
-                    };
-                } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
-                    || prev_g == GearId::G0
-                {
-                    ack_gear = GearId::G0;
+                if heard_narrow {
+                    if (prev_g.is_wide() && ack_gear.is_wide())
+                        || matches!(prev_g, GearId::N2 | GearId::N3)
+                    {
+                        ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
+                            GearId::N1
+                        } else {
+                            GearId::G0
+                        };
+                    } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
+                        || prev_g == GearId::G0
+                    {
+                        ack_gear = GearId::G0;
+                    }
                 }
             }
         }
@@ -7714,7 +7748,10 @@ impl EngineCore {
                 2 if ack_gear == GearId::G2 || rx_res.delay_spread_ms < 3.25 => {
                     ack_gear = st.control_gear;
                 }
-                3 if !heard_narrow && g2_idx.is_some_and(|i| st.acm.max_idx >= i) => {
+                3 if !heard_narrow
+                    && !sack_upgrade_blocked
+                    && g2_idx.is_some_and(|i| st.acm.max_idx >= i) =>
+                {
                     ack_gear = GearId::G2;
                 }
                 3 if heard_narrow && rx_res.delay_spread_ms < 3.25 => {
@@ -7785,6 +7822,10 @@ impl EngineCore {
         if sess_bound && session_id != 0 {
             st.last_sent_sack = Some(LastSentSack {
                 sack_seq: seq,
+                ack_seq,
+                ok,
+                ack_bitmap,
+                sub_count,
                 frame: sack.clone(),
                 carrier_hz,
                 sess_bound,
@@ -9778,17 +9819,67 @@ impl EngineCore {
                     st.mac.set_nav(now_nav, dur, src_lbl);
                 }
             }
-            self.trace(&format!(
-                "[RX] Hdr=OK ({} {} seq={} rv={}) | Pay=CRC_FAIL -> NACK next_rv={} | SNR={:+.1}dB EVM={:.1}dB CFO={:+.1}Hz peak={rx_peak:.3}",
-                hdr.callsign,
-                hdr.gear_id.as_str(),
-                hdr.seq_num,
-                rx.rv,
-                rx.next_rv_needed,
-                rx.est_snr_db,
-                rx.evm_db,
-                rx.total_cfo_hz
-            ));
+            let (peer_opt, reply_slot, sess_id, already_acked) = {
+                let mut st = self.state.lock().unwrap();
+                let is_peer =
+                    st.link_state == LinkState::Connected && st.is_peer_l1_call(&hdr.callsign);
+                let p = if is_peer { st.peer_addr.clone() } else { None };
+                let dup_ack = if is_peer && st.last_data_ack_seq == Some(hdr.seq_num) {
+                    // Peer resent RV2/RV3 of a burst we ALREADY completely decoded (our earlier
+                    // positive SACK was lost, and our HARQ entry for this seq was already cleared):
+                    // re-send the positive ACK robustly instead of trapping the peer in a NACK loop.
+                    let cached = st
+                        .last_sent_sack
+                        .as_ref()
+                        .filter(|ls| ls.ack_seq == hdr.seq_num && ls.ok)
+                        .map(|ls| (ls.ack_bitmap, ls.sub_count))
+                        .unwrap_or((None, 0));
+                    if st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id != GearId::G0) {
+                        st.sack_upgrade_blocked_at = Some(self.clock.now());
+                    }
+                    if st
+                        .last_sent_sack
+                        .as_ref()
+                        .is_some_and(|ls| matches!(ls.gear_id, GearId::G2 | GearId::N2 | GearId::N3))
+                        && st.acm.snr_ewma_db.is_none()
+                    {
+                        let cg = st.control_gear;
+                        st.acm.set_gear(cg);
+                    }
+                    Some(cached)
+                } else {
+                    None
+                };
+                (p, st.session_carrier_hz, st.session_id, dup_ack)
+            };
+            if already_acked.is_some() {
+                self.phy
+                    .lock()
+                    .unwrap()
+                    .clear_harq_entry(&hdr.callsign, hdr.seq_num);
+                self.trace(&format!(
+                    "[RX] Hdr=OK ({} {} seq={} rv={}) | already decoded -> re-ACK (force_robust) | SNR={:+.1}dB EVM={:.1}dB CFO={:+.1}Hz peak={rx_peak:.3}",
+                    hdr.callsign,
+                    hdr.gear_id.as_str(),
+                    hdr.seq_num,
+                    rx.rv,
+                    rx.est_snr_db,
+                    rx.evm_db,
+                    rx.total_cfo_hz
+                ));
+            } else {
+                self.trace(&format!(
+                    "[RX] Hdr=OK ({} {} seq={} rv={}) | Pay=CRC_FAIL -> NACK next_rv={} | SNR={:+.1}dB EVM={:.1}dB CFO={:+.1}Hz peak={rx_peak:.3}",
+                    hdr.callsign,
+                    hdr.gear_id.as_str(),
+                    hdr.seq_num,
+                    rx.rv,
+                    rx.next_rv_needed,
+                    rx.est_snr_db,
+                    rx.evm_db,
+                    rx.total_cfo_hz
+                ));
+            }
             if let Some(logger) = &self.logger {
                 let wav_p = if !pkt.is_baseband {
                     logger.maybe_save_failed_wav(
@@ -9831,30 +9922,38 @@ impl EngineCore {
                 m.insert("saved_wav".to_owned(), json!(wav_p));
                 logger.log_event("rx", m);
             }
-            let (peer_opt, reply_slot, sess_id) = {
-                let st = self.state.lock().unwrap();
-                let p = if st.link_state == LinkState::Connected && st.is_peer_l1_call(&hdr.callsign) {
-                    st.peer_addr.clone()
-                } else {
-                    None
-                };
-                (p, st.session_carrier_hz, st.session_id)
-            };
             if let Some(peer) = peer_opt {
-                self.send_sack(
-                    peer,
-                    hdr.seq_num,
-                    false,
-                    rx.next_rv_needed,
-                    &rx,
-                    None,
-                    reply_slot,
-                    sess_id,
-                    Some(0),
-                    0,
-                    false,
-                    true,
-                );
+                if let Some((cached_bm, cached_subs)) = already_acked {
+                    self.send_sack(
+                        peer,
+                        hdr.seq_num,
+                        true,
+                        0,
+                        &rx,
+                        None,
+                        reply_slot,
+                        sess_id,
+                        cached_bm,
+                        cached_subs,
+                        true,
+                        false,
+                    );
+                } else {
+                    self.send_sack(
+                        peer,
+                        hdr.seq_num,
+                        false,
+                        rx.next_rv_needed,
+                        &rx,
+                        None,
+                        reply_slot,
+                        sess_id,
+                        Some(0),
+                        0,
+                        false,
+                        true,
+                    );
+                }
             }
             return;
         }
@@ -12889,18 +12988,28 @@ impl EngineCore {
                         } else {
                             (peer_snr, peer_evm)
                         };
-                    if sack_gear.is_some() && fb_snr.is_some() {
+                    if sack_gear.is_some() && fb_snr.is_some() && ok {
                         st.outbound_report_at = Some(self.clock.now());
                     }
                     let prev_gear = st.acm.current_gear().gear_id;
                     let rv_u = if ok { 0 } else { 3 };
-                    let next_gear = st.acm.update_from_feedback(
-                        fb_snr,
-                        fb_evm,
-                        rec_gear,
-                        ok,
-                        rv_u,
-                    );
+                    let next_gear = if ok {
+                        st.acm.update_from_feedback(
+                            fb_snr,
+                            fb_evm,
+                            rec_gear,
+                            true,
+                            0,
+                        )
+                    } else {
+                        // A failed control SACK (`!ok`, e.g. an optimistic G2 SACK in a QSB trough)
+                        // must block further SACK upgrades and immediately retry at a robust control
+                        // gear, without penalizing `consecutive_failures` or slamming outbound DATA
+                        // straight down to G0.
+                        st.sack_upgrade_blocked_at = Some(self.clock.now());
+                        st.acm.observe_reverse_channel(fb_snr, fb_evm);
+                        st.acm.current_gear().gear_id
+                    };
                     let peer_cs = st.peer_addr.as_ref().map(|p| p.format_call());
                     log_acm_step_locked(
                         self.logger.as_deref(),
@@ -16185,7 +16294,7 @@ mod tests {
             "passive passband BUSY must not arm dead_peer_busy_timeout on a Wide Connected link"
         );
         assert!(
-            eng.core.state.lock().unwrap().queued_tx_items_locked(true, false).is_empty(),
+            eng.core.state.lock().unwrap().queued_tx_items_locked(_clock.now(), true, false).is_empty(),
             "Wide Connected DATA must not report as held by passive BUSY"
         );
         assert!(
@@ -20298,5 +20407,369 @@ mod tests {
                 "HARQ retry (rx.rv > 0) must clear stale pre-fade peer_sack_hint"
             );
         }
+    }
+
+    #[test]
+    fn hdr_only_on_already_decoded_seq_resends_positive_ack_instead_of_nack() {
+        use crate::cbor::cbor_as_u64;
+        use crate::clock::SimClock;
+
+        struct NoopRig;
+        impl L2RigBackend for NoopRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("K5PO"),
+            Arc::new(NoopRig),
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let peer = CallsignAddress::parse("NT7S").unwrap();
+        let me = CallsignAddress::parse("K5PO").unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x55AA;
+            st.session_carrier_hz = 1500.0;
+        }
+
+        // 1. Decode a clean 3-subframe DATA_BURST seq=16721 at G2 RV0; pretend our SACK was lost.
+        let mut burst = L2Frame::new(FrameType::DataBurst, peer.clone(), me.clone());
+        burst.seq = 16721;
+        burst.session_id = 0x55AA;
+        for idx in 0..3usize {
+            burst.subframes.push(SubFrame {
+                stream_id: 2,
+                flags: 0,
+                stream_offset: (idx * 8) as u32,
+                payload: format!("payload{idx}").into_bytes(),
+            });
+        }
+        let wire = pack_l2_frame(&burst).unwrap();
+        let tx_phy = ohf_phy::HarqPhyModem::new(16);
+        let enc_rv0 = tx_phy
+            .encode_harq_burst(&wire, GearId::G2, "NT7S", 16721, 0, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            enc_rv0.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(st.last_data_ack_seq, Some(16721));
+            let first_sack = st.pending_control_tx.pop().expect("initial positive SACK");
+            assert_eq!(first_sack.frame.meta_get("ok").and_then(cbor_as_bool), Some(true));
+            assert_eq!(first_sack.frame.meta_get("ack_bitmap").and_then(cbor_as_u64), Some(0b111));
+        }
+
+        // 2. Peer did not hear our SACK and resends punctured RV2 of seq=16721, which cannot
+        //    self-decode once our HARQ soft buffer for 16721 was cleared (HDR_ONLY: Hdr=OK, Pay=CRC_FAIL).
+        let enc_rv2 = tx_phy
+            .encode_harq_burst(&wire, GearId::G2, "NT7S", 16721, 2, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            enc_rv2.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let reack = st.pending_control_tx.pop().expect("re-ACK SACK on already-decoded HDR_ONLY");
+            assert_eq!(reack.frame.ftype, FrameType::Sack);
+            assert_eq!(reack.frame.meta_get("ack_seq").and_then(cbor_as_u64), Some(16721));
+            assert_eq!(
+                reack.frame.meta_get("ok").and_then(cbor_as_bool),
+                Some(true),
+                "already-decoded seq HDR_ONLY must re-ACK (ok=true), never trap peer in NACK loop"
+            );
+            assert_eq!(reack.frame.meta_get("ack_bitmap").and_then(cbor_as_u64), Some(0b111));
+            assert_eq!(reack.frame.meta_get("sub_count").and_then(cbor_as_u64), Some(3));
+            assert_eq!(reack.gear_id, GearId::G1, "re-ACK must use robust control gear");
+        }
+
+        // 3. A genuinely undecoded new seq=16722 RV2 HDR_ONLY must still send a normal NACK (ok=false).
+        let mut burst2 = burst.clone();
+        burst2.seq = 16722;
+        let wire2 = pack_l2_frame(&burst2).unwrap();
+        let enc_new_rv2 = tx_phy
+            .encode_harq_burst(&wire2, GearId::G2, "NT7S", 16722, 2, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            enc_new_rv2.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let nack = st.pending_control_tx.pop().expect("NACK for undecoded new seq");
+            assert_eq!(nack.frame.meta_get("ack_seq").and_then(cbor_as_u64), Some(16722));
+            assert_eq!(nack.frame.meta_get("ok").and_then(cbor_as_bool), Some(false));
+        }
+    }
+
+    #[test]
+    fn g2_sack_threshold_and_sack_reverse_nack_protect_data_gear() {
+        use crate::clock::SimClock;
+
+        struct NoopRig;
+        impl L2RigBackend for NoopRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("K5PO"),
+            Arc::new(NoopRig),
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let peer = CallsignAddress::parse("NT7S").unwrap();
+        let me = CallsignAddress::parse("K5PO").unwrap();
+        let make_wide_rx = |snr_db: f64, coh: f64, tau_ms: f64| -> HarqRxResult {
+            HarqRxResult {
+                detected: true,
+                header_ok: true,
+                payload_ok: true,
+                header: Some(BurstHeader {
+                    callsign: "NT7S".to_owned(),
+                    gear_id: GearId::G2,
+                    narrow_mode: false,
+                    n_payload_blocks: 8,
+                    seq_num: 10,
+                    version: 2,
+                    rv: 0,
+                    payload_len: 300,
+                    is_beacon: false,
+                    beacon: None,
+                }),
+                payload: Vec::new(),
+                rv: 0,
+                harq_combined: false,
+                harq_rv_count: 1,
+                next_rv_needed: 0,
+                total_cfo_hz: 0.0,
+                sro_ppm: 0.0,
+                est_snr_db: snr_db,
+                evm_db: -(snr_db.max(1.0)),
+                hum_freq_hz: 0.0,
+                hum_gain_db: 0.0,
+                delay_spread_ms: tau_ms,
+                doppler_coherence: coh,
+                est_doppler_hz: 0.0,
+                ch_h_profile_db: vec![0.0; 16],
+                est_noise_var: 0.01,
+                blanked_fraction: 0.0,
+                cw_notched_bins: 0,
+                carrier_hz: USB_CARRIER_HZ as f64,
+                sync: None,
+                tracking: None,
+                raw_decoded_bytes: Vec::new(),
+                eq_symbols: Vec::new(),
+                short_sack: None,
+            }
+        };
+
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x3344;
+            st.session_carrier_hz = 1500.0;
+            st.peer_capabilities = vec![CAP_FAST_TURN.to_owned()];
+            st.acm.set_gear(GearId::G2);
+
+            // 9.5 dB QSB crest must NOT hint G2 SACK (hint=2 -> rugged G1); >= 12.0 dB clean hints 3.
+            st.last_peer_rx_wide_snr_db = Some(9.5);
+            st.last_peer_rx_coh = 0.85;
+            st.last_peer_rx_tau_ms = 0.3;
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"qsb-crest");
+            let (f_crest, _, _) = st.pick_next_data_frame_locked().unwrap();
+            assert_eq!(f_crest.rv(), 2, "9.5 dB fading crest must stay on hint=2 (G1 SACK)");
+
+            st.last_peer_rx_wide_snr_db = Some(13.0);
+            st.last_peer_rx_coh = 0.55; // too volatile for G2 SACK
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"volatile");
+            let (f_vol, _, _) = st.pick_next_data_frame_locked().unwrap();
+            assert_eq!(f_vol.rv(), 2, "low coherence (<0.65) must stay on hint=2 (G1 SACK)");
+
+            st.last_peer_rx_coh = 0.90;
+            st.last_peer_rx_tau_ms = 2.2; // multipath too high for G2 SACK
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"multipath");
+            let (f_mp, _, _) = st.pick_next_data_frame_locked().unwrap();
+            assert_eq!(f_mp.rv(), 2, "tau >= 2.0 ms must stay on hint=2 (G1 SACK)");
+
+            st.last_peer_rx_tau_ms = 0.4;
+            st.get_or_create_stream_locked(1).tx_buf.extend_from_slice(b"clean");
+            let (f_clean, _, _) = st.pick_next_data_frame_locked().unwrap();
+            assert_eq!(f_clean.rv(), 3, ">=12 dB clean reverse channel allows hint=3 (G2 SACK)");
+        }
+
+        // 9.5 dB incoming without hint must send G1 SACK (not G2); 13 dB clean sends G2.
+        eng.core.send_sack(peer.clone(), 50, true, 0, &make_wide_rx(9.5, 0.85, 0.3), None, 1500.0, 0x3344, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G1,
+            "9.5 dB SACK without hint must stay on G1"
+        );
+        eng.core.send_sack(peer.clone(), 51, true, 0, &make_wide_rx(13.0, 0.90, 0.3), None, 1500.0, 0x3344, None, 0, false, false);
+        let g2_sack = eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert_eq!(g2_sack.gear_id, GearId::G2, "13 dB clean SACK should use G2");
+
+        // Peer NACKs our G2 SACK (`sack_reverse` with ok=false):
+        // - DATA gear (G2) must NOT be slammed to G1/G0 and consecutive_failures stays 0
+        // - SNR EWMA is observed
+        // - SACK is retried immediately at G1
+        // - Future G2 SACKs are blocked until a newer successful outbound report arrives
+        let mut nack_of_sack = L2Frame::new(FrameType::Sack, peer.clone(), me);
+        nack_of_sack.seq = 900;
+        nack_of_sack.session_id = 0x3344;
+        nack_of_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer((g2_sack.frame.seq as i64).into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(1u64.into())),
+            cbor_kv("sub_count", CborValue::Integer(0u64.into())),
+            cbor_kv("snr", CborValue::Float(2.5)),
+            cbor_kv("evm", CborValue::Float(-2.0)),
+            cbor_kv("rec_gear", CborValue::Text("N1".to_owned())),
+        ];
+        let tx_phy = ohf_phy::HarqPhyModem::new(16);
+        let bb = tx_phy
+            .encode_harq_burst(&pack_l2_frame(&nack_of_sack).unwrap(), GearId::G1, "NT7S", 900, 0, 1500.0, 0.0)
+            .unwrap()
+            .baseband_iq;
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(bb, 1500.0, ohf_phy::DecodeMode::Wide));
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(
+                st.acm.current_gear().gear_id,
+                GearId::G2,
+                "failed control SACK (sack_reverse !ok) must not slam outbound DATA gear down"
+            );
+            assert_eq!(st.acm.consecutive_failures, 0);
+            assert!(st.acm.snr_ewma_db.is_some());
+            assert!(st.sack_upgrade_blocked_at.is_some());
+            let retry = st.pending_control_tx.pop().expect("immediate robust SACK retry");
+            assert_eq!(retry.gear_id, GearId::G1);
+            st.peer_sack_hint = 3; // even with hint=3, upgrade block holds G1 until newer ok report
+        }
+        eng.core.send_sack(peer.clone(), 52, true, 0, &make_wide_rx(14.0, 0.95, 0.2), None, 1500.0, 0x3344, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G1,
+            "sack_upgrade_blocked_at must keep SACK on G1 after a failed G2 SACK"
+        );
+        // Under severe multipath on a narrow survival burst while blocked, hint=3 must NOT upgrade N1 to G1!
+        let mut rx_mp_narrow = make_wide_rx(14.0, 0.95, 3.5);
+        rx_mp_narrow.header.as_mut().unwrap().narrow_mode = true;
+        rx_mp_narrow.header.as_mut().unwrap().gear_id = GearId::N1;
+        eng.core.send_sack(peer.clone(), 53, true, 0, &rx_mp_narrow, None, 1500.0, 0x3344, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::N1,
+            "sack_upgrade_blocked + hint=3 must never upgrade multipath N1 SACK to wide G1"
+        );
+        // A newer successful outbound report clears the block and re-enables G2 SACK.
+        clock.advance(Duration::from_secs(2));
+        eng.core.state.lock().unwrap().outbound_report_at = Some(clock.now());
+        eng.core.send_sack(peer, 54, true, 0, &make_wide_rx(14.0, 0.95, 0.2), None, 1500.0, 0x3344, None, 0, false, false);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G2,
+            "a newer successful outbound report must clear sack_upgrade_blocked_at and re-enable G2 SACK"
+        );
+    }
+
+    #[test]
+    fn connected_in_flight_waiting_for_peer_sack_does_not_trigger_busy_hold() {
+        use crate::clock::SimClock;
+
+        struct BurstRig {
+            burst_active: AtomicBool,
+        }
+        impl L2RigBackend for BurstRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_burst_active(&self) -> bool {
+                self.burst_active.load(Ordering::Relaxed)
+            }
+            fn is_burst_active_near(&self, _carrier_hz: f64, _narrow: bool) -> bool {
+                self.burst_active.load(Ordering::Relaxed)
+            }
+            fn is_rx_active(&self) -> bool {
+                self.burst_active.load(Ordering::Relaxed)
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let rig = Arc::new(BurstRig {
+            burst_active: AtomicBool::new(true),
+        });
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("NT7S"),
+            Arc::clone(&rig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let peer = CallsignAddress::parse("K5PO").unwrap();
+        let me = CallsignAddress::parse("NT7S").unwrap();
+
+        // Already-transmitted in_flight DATA_BURST (attempts=1, waiting for K5PO's SACK) + more queued file data.
+        let now = clock.now();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x7788;
+            st.session_carrier_hz = 1500.0;
+            let mut frm = L2Frame::new(FrameType::DataBurst, me, peer);
+            frm.seq = 16718;
+            frm.session_id = 0x7788;
+            st.set_in_flight_locked(frm, GearId::G2, 0, Vec::new(), false, None);
+            if let Some(inf) = st.in_flight.as_mut() {
+                inf.attempts = 1;
+                inf.last_tx_time = Some(now);
+                inf.retry_timeout_sec = 6.0;
+                inf.nack_ready = false;
+            }
+            st.get_or_create_stream_locked(2).tx_buf.extend_from_slice(b"next file burst");
+        }
+
+        // Peer's SACK is currently arriving (`burst_active == true`), but we are waiting for it, NOT trying to TX.
+        eng.core.track_busy_hold(now + Duration::from_millis(500), true);
+        assert!(
+            eng.core.state.lock().unwrap().busy_hold_started.is_none(),
+            "receiving peer SACK while in_flight is waiting must NOT log a bogus BUSY hold"
+        );
+        assert!(!eng.get_status().tx_waiting_busy);
+
+        // Once the in_flight frame IS ready to retransmit (e.g. NACK received) while a burst is active,
+        // it IS genuinely held by the incoming burst.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.in_flight.as_mut().unwrap().nack_ready = true;
+        }
+        eng.core.track_busy_hold(now + Duration::from_millis(600), true);
+        assert!(
+            eng.core.state.lock().unwrap().busy_hold_started.is_some(),
+            "ready-to-TX in_flight deferred by incoming session burst must record busy_hold"
+        );
     }
 }
