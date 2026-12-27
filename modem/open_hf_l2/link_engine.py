@@ -485,7 +485,7 @@ class OpenHFLinkEngine:
         monitor_dgrams: bool = False,
         ignore_busy: bool = False,
         auto_ack_anycast_dgrams: bool = False,
-        dgram_dedup_ttl_sec: float = 120.0,
+        dgram_dedup_ttl_sec: float = 300.0,
         tx_expire_sec: float = 0.0,
         cw_id_enabled: bool = True,
         cw_id_wpm: float = CW_ID_DEFAULT_WPM,
@@ -613,7 +613,7 @@ class OpenHFLinkEngine:
         self._cal_mode: str | None = None
         self._cal_thread: threading.Thread | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
-        self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
+        self._recent_ack_req_dgrams: dict[int, tuple[float, str, CallsignAddress]] = {}  # seq -> (tx_mono, gear_id, dst)
         self._pending_ack_dgrams: dict[int, _PendingAckDgram] = {}  # seq -> retry state
         self.tx_quality = TxQualityMonitor()
         self._rx_dgram_dedup: dict[tuple[str, int], float] = {}  # (src, seq) -> rx_mono
@@ -1102,7 +1102,8 @@ class OpenHFLinkEngine:
                         if (self._init_control_gear != "G0" and is_narrow_gear(self._init_control_gear))
                         else self._init_control_gear
                     )
-            return True
+        self._cancel_stale_ack_dgrams_on_context_change(self._dial_cached_hz())
+        return True
 
     def _configured_narrow_max_gear(self) -> str:
         return self._init_max_gear if is_narrow_gear(self._init_max_gear) else "N3"
@@ -1653,6 +1654,8 @@ class OpenHFLinkEngine:
         """
         with self._lock:
             g = (gear_id or self.control_gear).upper()
+            if g == "G1H":
+                raise ValueError("G1H is only allowed in connected wide sessions after FLAG_WIDE_G1H negotiation")
             # Wide 2.8 kHz gears (G1..G7) must always be centered at 1500 Hz; only narrow 500 Hz gears
             # (G0, N1..N3) may transmit on off-center narrow slots (#16).
             c_hz = float(carrier_hz) if (carrier_hz is not None and is_narrow_gear(g)) else USB_CARRIER_HZ
@@ -1673,8 +1676,9 @@ class OpenHFLinkEngine:
                 raise ValueError(dec.reason)
             dst = CallsignAddress.parse(dst_callsign)
             use_seq = int(seq) & 0xFFFF if seq is not None else self._alloc_seq()
-            use_rv = max(0, min(3, int(rv)))
             eff_retries = max(0, min(3, int(max_retries))) if (ack_req and not dst.broadcast) else 0
+            # Auto-retry DGRAMs always start at self-decodable RV0 before Chase `rv = 3` retries.
+            use_rv = 0 if eff_retries > 0 else max(0, min(3, int(rv)))
             default_retry_sec = 10.0 if is_narrow_gear(g) else 6.0
             if retry_timeout_sec is not None and math.isfinite(float(retry_timeout_sec)):
                 eff_timeout_sec = max(2.0, min(60.0, float(retry_timeout_sec)))
@@ -1717,7 +1721,7 @@ class OpenHFLinkEngine:
         with self._lock:
             if ack_req:
                 now_a = time.monotonic()
-                self._recent_ack_req_dgrams[use_seq] = (now_a, g)
+                self._recent_ack_req_dgrams[use_seq] = (now_a, g, dst)
                 if len(self._recent_ack_req_dgrams) > 64:
                     cutoff = now_a - self.dgram_dedup_ttl_sec
                     self._recent_ack_req_dgrams = {
@@ -2095,6 +2099,45 @@ class OpenHFLinkEngine:
                 except Exception:
                     pass
 
+    def _cancel_stale_ack_dgrams_on_context_change(self, cur_dial: float | None) -> None:
+        canceled_evts: list[dict[str, Any]] = []
+        traces: list[str] = []
+        with self._lock:
+            cur_narrow = bool(self.narrow_only)
+            stale_seqs = [
+                sq
+                for sq, pd in list(self._pending_ack_dgrams.items())
+                if (
+                    (pd.ctx_dial_hz is not None and cur_dial is not None and abs(cur_dial - pd.ctx_dial_hz) >= 100.0)
+                    or (pd.ctx_narrow != cur_narrow)
+                )
+            ]
+            for sq in stale_seqs:
+                pd = self._pending_ack_dgrams.pop(sq, None)
+                if pd is None:
+                    continue
+                self._recent_ack_req_dgrams.pop(sq, None)
+                self._pending_dgrams_tx = [
+                    d for d in self._pending_dgrams_tx if not (d.frame.seq == sq and d.frame.is_ack_req)
+                ]
+                dst_s = pd.frame.dst.format()
+                traces.append(f"[DGRAM] Canceled retry seq={sq} to {dst_s} (dial or mode changed)")
+                canceled_evts.append(
+                    {
+                        "src": dst_s,
+                        "ack_seq": sq,
+                        "ok": False,
+                        "snr_db": None,
+                        "evm_db": None,
+                        "rec_gear": None,
+                    }
+                )
+        for tr in traces:
+            self._trace(tr)
+        if canceled_evts and self.on_dgram_ack is not None:
+            for ev in canceled_evts:
+                self.on_dgram_ack(ev)
+
     def _tx_context(self) -> tuple[float | None, bool, bool]:
         return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
 
@@ -2369,6 +2412,9 @@ class OpenHFLinkEngine:
         if ok:
             self._check_busy_context()
             self._service_tx_queue(time.monotonic(), busy_held=False)
+            self._cancel_stale_ack_dgrams_on_context_change(
+                actual if actual is not None else self._dial_cached_hz()
+            )
             shown = actual if actual is not None else float(freq_hz)
             self._trace(f"[QSY] Tuned to {shown / 1e6:.4f} MHz ({detail})")
             if self.logger is not None:
@@ -4045,6 +4091,7 @@ class OpenHFLinkEngine:
 
             # 3d. Service automatic 2-turn ACKed DGRAM turn-retry timers (Chase `rv = 3` retry on
             #     missing peer SACK, or emit timeout `on_dgram_ack(ok=False)` after final attempt).
+            self._cancel_stale_ack_dgrams_on_context_change(self._dial_cached_hz())
             dgram_timeout_evts: list[dict[str, Any]] = []
             dgram_retry_traces: list[str] = []
             with self._lock:
@@ -4063,12 +4110,23 @@ class OpenHFLinkEngine:
                         dial_moved = (
                             pd.ctx_dial_hz is not None
                             and cur_dial is not None
-                            and abs(cur_dial - pd.ctx_dial_hz) > 500.0
+                            and abs(cur_dial - pd.ctx_dial_hz) >= 100.0
                         )
                         if dial_moved or (pd.ctx_narrow != cur_narrow):
                             self._recent_ack_req_dgrams.pop(sq, None)
+                            dst_s = pd.frame.dst.format()
                             dgram_retry_traces.append(
                                 f"[DGRAM] Canceled retry seq={sq} (dial or mode changed)"
+                            )
+                            dgram_timeout_evts.append(
+                                {
+                                    "src": dst_s,
+                                    "ack_seq": sq,
+                                    "ok": False,
+                                    "snr_db": None,
+                                    "evm_db": None,
+                                    "rec_gear": None,
+                                }
                             )
                             continue
                         pd.retries_left -= 1
@@ -4188,6 +4246,7 @@ class OpenHFLinkEngine:
                     elif sent and not aborted:
                         end_state = "sent"
                         end_reason = ""
+                        evicted_ack_evt: dict[str, Any] | None = None
                         if dgram_item.frame.is_ack_req and not dgram_item.frame.dst.broadcast:
                             now_done = time.monotonic()
                             dl = now_done + float(dgram_item.retry_timeout_sec)
@@ -4202,8 +4261,17 @@ class OpenHFLinkEngine:
                                             self._pending_ack_dgrams,
                                             key=lambda k: self._pending_ack_dgrams[k].created_at,
                                         )
-                                        self._pending_ack_dgrams.pop(oldest_k, None)
+                                        evicted = self._pending_ack_dgrams.pop(oldest_k, None)
                                         self._recent_ack_req_dgrams.pop(oldest_k, None)
+                                        if evicted is not None:
+                                            evicted_ack_evt = {
+                                                "src": evicted.frame.dst.format(),
+                                                "ack_seq": oldest_k,
+                                                "ok": False,
+                                                "snr_db": None,
+                                                "evm_db": None,
+                                                "rec_gear": None,
+                                            }
                                     self._pending_ack_dgrams[sq] = _PendingAckDgram(
                                         frame=dgram_item.frame,
                                         gear_id=dgram_item.gear_id,
@@ -4217,6 +4285,13 @@ class OpenHFLinkEngine:
                                         ctx_ignore_busy=dgram_item.ctx_ignore_busy,
                                         ctx_narrow=dgram_item.ctx_narrow,
                                     )
+                        if evicted_ack_evt is not None:
+                            self._trace(
+                                f"[DGRAM] Evicted oldest pending ACK seq={evicted_ack_evt['ack_seq']} "
+                                f"to {evicted_ack_evt['src']} (16-entry cap)"
+                            )
+                            if self.on_dgram_ack is not None:
+                                self.on_dgram_ack(evicted_ack_evt)
                     else:
                         end_state = "canceled"
                         end_reason = "aborted by TX Hold" if self.tx_hold else ("modem stopped" if self._stopping else "TX aborted")
@@ -4907,6 +4982,10 @@ class OpenHFLinkEngine:
                 # Connectionless duplicate FLAG_ACK_REQ narrow DGRAM (session_id == 0):
                 # step directly down to rugged G0 without touching any unrelated session state.
                 ack_gear = "G0"
+            elif ack_gear not in ("G0", "N1", "G1"):
+                # Connectionless duplicate FLAG_ACK_REQ wide DGRAM (session_id == 0):
+                # step explicitly down to rugged wide G1 (independent of control_gear).
+                ack_gear = "G1"
         # Apply zero-byte 2-bit reverse-SACK gear hint from FLAG_FAST_TURN peer on wide positive SACKs (matches Rust).
         if (
             sess_bound
@@ -5494,8 +5573,15 @@ class OpenHFLinkEngine:
                         acked=True,
                         rv_used=1,
                     )
-            elif frame.session_id == 0 and ack_seq in self._recent_ack_req_dgrams:
-                _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
+            elif (
+                frame.session_id == 0
+                and ack_seq in self._recent_ack_req_dgrams
+                and (
+                    self._recent_ack_req_dgrams[ack_seq][2].broadcast
+                    or self._recent_ack_req_dgrams[ack_seq][2] == frame.src
+                )
+            ):
+                _, dgram_gear, _ = self._recent_ack_req_dgrams.pop(ack_seq)
                 self._pending_ack_dgrams.pop(ack_seq, None)
                 self._pending_dgrams_tx = [
                     d for d in self._pending_dgrams_tx if not (d.frame.seq == ack_seq and d.frame.is_ack_req)

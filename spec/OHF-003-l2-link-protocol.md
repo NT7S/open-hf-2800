@@ -175,7 +175,7 @@ Bytes 9..11: CRC-24Q over bytes 0..=8 (3 bytes big-endian)
 ### 4.4 ACKed Connectionless `DGRAM` Turn-Retry & Deduplication (`FLAG_ACK_REQ`)
 When a sender transmits a unicast `DGRAM` with `FLAG_ACK_REQ = 1` and opt-in automatic retries (`max_retries ∈ 1..=3`):
 - If no matching `SACK(ack_seq = seq)` arrives within `retry_timeout_sec` (default `6.0 s` wide / `10.0 s` narrow, clamped `2.0..=60.0 s`), the sender retransmits the **bit-identical** L2 `DGRAM` bytes with L1 `BurstHeader.rv = 3` (self-decodable Chase combining with the receiver's soft buffer, +3 dB SNR gain).
-- If the receiver already decoded `(src, seq)` within its deduplication window (`300 s`, bounded to at most `256` entries with oldest-first eviction), it suppresses duplicate upper-layer delivery while re-transmitting a `SACK(ack_seq = seq, ok = true)` stepped down (`force_robust = true`) so a lost initial SACK recovers cleanly.
+- If the receiver already decoded `(src, seq)` within its deduplication window (`300 s`, bounded to at most `256` entries with oldest-first eviction), it suppresses duplicate upper-layer delivery while re-transmitting a `SACK(ack_seq = seq, ok = true)` stepped down (`force_robust = true`) so a lost initial SACK recovers cleanly. If more than `256` distinct live `(src, seq)` tuples arrive within the `300 s` window, oldest-first eviction bounds memory usage and a later retry of an evicted tuple may be delivered again to the upper layer.
 - If all retries expire without a matching `SACK`, the sender emits a timeout failure event (`ok = false`) and clears pending retry state.
 
 ## 5. Open Lossless Compression (47 CFR § 97.309(a)(4))

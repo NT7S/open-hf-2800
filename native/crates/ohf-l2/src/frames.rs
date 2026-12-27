@@ -613,24 +613,25 @@ pub fn unpack_l2_frame(raw: &[u8]) -> Result<L2Frame, FrameError> {
             let snr_i = rest[6] as i8;
             let evm_i = rest[7] as i8;
             let rec_g_i = (bits >> 3) & 0x07;
-            let rec_g_str = if (flags & FLAG_NARROW) != 0 && (flags & FLAG_NARROW_V2) != 0 {
+            let rec_g_opt: Option<String> = if (flags & FLAG_NARROW) != 0 && (flags & FLAG_NARROW_V2) != 0 {
                 match rec_g_i {
-                    0 => "N0".to_owned(),
-                    1 => "N1H".to_owned(),
-                    2 => "N2H".to_owned(),
-                    3 => "N4".to_owned(),
-                    4 => "N5".to_owned(),
-                    _ => format!("G{rec_g_i}"),
+                    0 => Some("N0".to_owned()),
+                    1 => Some("N1H".to_owned()),
+                    2 => Some("N2H".to_owned()),
+                    3 => Some("N4".to_owned()),
+                    4 => Some("N5".to_owned()),
+                    _ => Some(format!("G{rec_g_i}")),
                 }
             } else if (flags & FLAG_NARROW) == 0 && (flags & FLAG_NARROW_V2) != 0 {
                 match rec_g_i {
-                    0 => "G1H".to_owned(),
-                    _ => format!("G{rec_g_i}"),
+                    0 => Some("G1H".to_owned()),
+                    // OHF-003 Section 4.1: wide + FLAG_NARROW_V2 codes 1..=7 are reserved.
+                    _ => None,
                 }
             } else if (flags & FLAG_NARROW) != 0 && rec_g_i > 0 {
-                format!("N{rec_g_i}")
+                Some(format!("N{rec_g_i}"))
             } else {
-                format!("G{rec_g_i}")
+                Some(format!("G{rec_g_i}"))
             };
             let mut meta = vec![
                 cbor_kv("ack_seq", CborValue::Integer(ack_seq.into())),
@@ -638,8 +639,10 @@ pub fn unpack_l2_frame(raw: &[u8]) -> Result<L2Frame, FrameError> {
                 cbor_kv("sub_count", CborValue::Integer(sub_count.into())),
                 cbor_kv("ok", CborValue::Bool((bits & 0x01) != 0)),
                 cbor_kv("next_rv", CborValue::Integer(((bits >> 1) & 0x03).into())),
-                cbor_kv("rec_gear", CborValue::Text(rec_g_str)),
             ];
+            if let Some(rec_g_str) = rec_g_opt {
+                meta.push(cbor_kv("rec_gear", CborValue::Text(rec_g_str)));
+            }
             if (bits & 0x40) != 0 {
                 let snr_db = ((snr_i as f64) / 2.0 * 10.0).round() / 10.0;
                 meta.push(cbor_kv("snr", CborValue::Float(snr_db)));
@@ -725,6 +728,36 @@ mod tests {
                 dec.meta_get("rec_gear").and_then(cbor_as_str),
                 Some(g),
                 "compact SACK roundtrip failed for {g}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_sack_ignores_reserved_wide_narrow_v2_codes() {
+        let src = CallsignAddress::parse("NT7S").unwrap();
+        let dst = CallsignAddress::parse("W1AW").unwrap();
+        let mut f = L2Frame::new(FrameType::Sack, src, dst);
+        f.seq = 42;
+        f.session_id = 0x1234;
+        f.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(99.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("sub_count", CborValue::Integer(1.into())),
+            cbor_kv("ack_bitmap", CborValue::Integer(1.into())),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("rec_gear", CborValue::Text("G1H".into())),
+        ];
+        let base_wire = pack_l2_frame(&f).unwrap();
+        for code in 1u8..=7u8 {
+            let mut wire = base_wire.clone();
+            // Keep FLAG_NARROW=0, FLAG_NARROW_V2=1, set rec_g_i to reserved 1..=7.
+            wire[2] = (wire[2] & !FLAG_NARROW) | FLAG_NARROW_V2;
+            wire[24 + 4] = (wire[24 + 4] & !(0x07 << 3)) | ((code & 0x07) << 3);
+            let dec = unpack_l2_frame(&wire).unwrap();
+            assert!(
+                dec.meta_get("rec_gear").is_none(),
+                "reserved wide+FLAG_NARROW_V2 rec_g_i={code} must not decode as a gear (got {:?})",
+                dec.meta_get("rec_gear")
             );
         }
     }

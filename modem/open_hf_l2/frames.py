@@ -420,10 +420,12 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
     if ftype == FrameType.SACK and len(rest) == _SACK_BIN_BYTES:
         ack_seq, ack_bitmap, bits, sub_count, snr_i, evm_i = struct.unpack_from(_SACK_BIN_FMT, rest, 0)
         rec_g_i = (bits >> 3) & 0x07
+        rec_g_str: str | None
         if (flags & FLAG_NARROW) and (flags & FLAG_NARROW_V2):
             rec_g_str = _SACK_PHASE_B_CODE_TO_REC.get(rec_g_i, f"G{rec_g_i}")
-        elif (not (flags & FLAG_NARROW)) and (flags & FLAG_NARROW_V2) and rec_g_i == 0:
-            rec_g_str = "G1H"
+        elif (not (flags & FLAG_NARROW)) and (flags & FLAG_NARROW_V2):
+            # OHF-003 Section 4.1: wide + FLAG_NARROW_V2 codes 1..=7 are reserved.
+            rec_g_str = "G1H" if rec_g_i == 0 else None
         elif (flags & FLAG_NARROW) and rec_g_i > 0:
             rec_g_str = f"N{rec_g_i}"
         else:
@@ -434,8 +436,9 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
             "sub_count": sub_count,
             "ok": bool(bits & 0x01),
             "next_rv": (bits >> 1) & 0x03,
-            "rec_gear": rec_g_str,
         }
+        if rec_g_str is not None:
+            meta_s["rec_gear"] = rec_g_str
         if bits & 0x40:
             meta_s["snr"] = round(snr_i / 2.0, 1)
         if bits & 0x80:

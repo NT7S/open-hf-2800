@@ -2894,7 +2894,13 @@ mod tests {
             evm_db: Some(-10.0),
             robust_bpsk: false,
         };
-        let up = unpack_short_sack(&pack_short_sack(&ss)).expect("ShortSack unpack");
+        let packed = pack_short_sack(&ss);
+        assert_eq!(
+            packed[5] & 0x0F,
+            1,
+            "ShortSack must encode G1H as G1 nibble 1 (never wrap 16 & 0x0F -> 0)"
+        );
+        let up = unpack_short_sack(&packed).expect("ShortSack unpack");
         assert_eq!(up.rec_gear, GearId::G1);
     }
 }

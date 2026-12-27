@@ -895,6 +895,129 @@ def test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry() -> None:
     assert gear_id_from_wire(16, False) is None
     assert gear_id_from_wire(16, True) is None
     assert gear_id_from_wire(-1, False) is None
+
+    # 7. Grok PR #156 review regressions (Python parity):
+    # #1: default dgram_dedup_ttl_sec matches OHF-003 (300 s).
+    assert eng.dgram_dedup_ttl_sec == 300.0
+    # #3: reject explicit G1H on connectionless DGRAM.
+    try:
+        eng.send_datagram("W1AW", b"NO G1H", gear_id="G1H")
+        raise AssertionError("send_datagram must reject gear_id='G1H'")
+    except ValueError:
+        pass
+    # #4: compact SACK reserved wide+FLAG_NARROW_V2 codes 1..=7 decode with rec_gear omitted.
+    base_sack_wire = bytearray(
+        pack_l2_frame(
+            L2Frame(
+                ftype=FrameType.SACK,
+                src=me,
+                dst=peer,
+                seq=1,
+                session_id=0x1234,
+                meta={"ack_seq": 99, "ok": True, "sub_count": 1, "ack_bitmap": 1, "next_rv": 0, "rec_gear": "G1H"},
+            )
+        )
+    )
+    for code in range(1, 8):
+        w = bytearray(base_sack_wire)
+        w[2] = (w[2] & ~FLAG_NARROW) | FLAG_NARROW_V2
+        w[24 + 4] = (w[24 + 4] & ~(0x07 << 3)) | ((code & 0x07) << 3)
+        dec = unpack_l2_frame(bytes(w))
+        assert "rec_gear" not in dec.meta, f"reserved wide+FLAG_NARROW_V2 code {code} decoded as {dec.meta}"
+    # #5: wide duplicate FLAG_ACK_REQ DGRAM steps down to G1 even when control_gear == G2.
+    reng.control_gear = "G2"
+    dg_c2 = L2Frame(ftype=FrameType.DGRAM, src=me, dst=peer, seq=404, stream_id=10, flags=make_flags(ack_req=True, eot_id=True), payload=b"G2")
+    dg_c2_w = pack_l2_frame(dg_c2)
+    tx_c2_0 = phy.encode_harq_burst(dg_c2_w, gear_id="G2", callsign="NT7S", seq_num=404, rv=0)
+    tx_c2_3 = phy.encode_harq_burst(dg_c2_w, gear_id="G2", callsign="NT7S", seq_num=404, rv=3)
+    reng._handle_rx_packet(RxBurstPacket(samples=tx_c2_0.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=5.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "G2"
+    reng._handle_rx_packet(RxBurstPacket(samples=tx_c2_3.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=6.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "G1"
+    # #2, #6, #8, #9: auto-retry RV0 clamp, QSY/mode cancel emitting ok=False, src-check on SACK, 16-entry eviction ok=False.
+    from open_hf_l2.link_engine import _PendingAckDgram
+    qsy_ack_evts: list[dict] = []
+    qrig = hub.register("NT7S-Q")
+    qrig.set_dial_freq_hz(14_115_000.0)
+    qeng = OpenHFLinkEngine("NT7S", qrig, ignore_busy=True, cw_id_enabled=False)
+    qeng.on_dgram_ack = lambda ev: qsy_ack_evts.append(ev)
+    # #9: auto-retry clamps rv=1 -> rv=0 on Attempt 1.
+    qeng.send_datagram("W1AW", b"RVCLAMP", gear_id="G1", seq=200, rv=1, ack_req=True, max_retries=1, retry_timeout_sec=5.0)
+    assert qeng._pending_dgrams_tx[-1].rv == 0
+    assert qeng._pending_dgrams_tx[-1].frame.rv == 0
+    # Arm pending_ack_dgrams entry and test 200 Hz QSY immediate cancel + ok=False.
+    pd_item = qeng._pending_dgrams_tx.pop()
+    qeng._pending_ack_dgrams[200] = _PendingAckDgram(
+        frame=pd_item.frame,
+        gear_id="G1",
+        carrier_hz=1500.0,
+        retries_left=1,
+        attempts=1,
+        retry_timeout_sec=5.0,
+        deadline=time.monotonic() + 5.0,
+        created_at=time.monotonic(),
+        ctx_dial_hz=14_115_000.0,
+        ctx_ignore_busy=True,
+        ctx_narrow=False,
+    )
+    ok_qsy, _, _ = qeng.set_dial_freq_hz(14_115_200.0)
+    assert ok_qsy
+    assert 200 not in qeng._pending_ack_dgrams
+    assert len(qsy_ack_evts) == 1 and qsy_ack_evts[0]["ack_seq"] == 200 and qsy_ack_evts[0]["ok"] is False
+    qsy_ack_evts.clear()
+    # Narrow/wide toggle immediate cancel + ok=False.
+    qeng.send_datagram("W1AW", b"MODE", gear_id="G1", seq=201, rv=0, ack_req=True, max_retries=1, retry_timeout_sec=5.0)
+    pd_item2 = qeng._pending_dgrams_tx.pop()
+    qeng._pending_ack_dgrams[201] = _PendingAckDgram(
+        frame=pd_item2.frame,
+        gear_id="G1",
+        carrier_hz=1500.0,
+        retries_left=1,
+        attempts=1,
+        retry_timeout_sec=5.0,
+        deadline=time.monotonic() + 5.0,
+        created_at=time.monotonic(),
+        ctx_dial_hz=14_115_200.0,
+        ctx_ignore_busy=True,
+        ctx_narrow=False,
+    )
+    assert qeng.set_narrow_only(True)
+    assert 201 not in qeng._pending_ack_dgrams
+    assert len(qsy_ack_evts) == 1 and qsy_ack_evts[0]["ack_seq"] == 201 and qsy_ack_evts[0]["ok"] is False
+    qsy_ack_evts.clear()
+    assert qeng.set_narrow_only(False)
+    # #8: third-party SACK from K1ABC does NOT clear unicast DGRAM sent to W1AW; W1AW SACK DOES.
+    qeng.send_datagram("W1AW", b"SRC", gear_id="G1", seq=202, rv=0, ack_req=True, max_retries=1, retry_timeout_sec=5.0)
+    pd_item3 = qeng._pending_dgrams_tx.pop()
+    qeng._pending_ack_dgrams[202] = _PendingAckDgram(
+        frame=pd_item3.frame,
+        gear_id="G1",
+        carrier_hz=1500.0,
+        retries_left=1,
+        attempts=1,
+        retry_timeout_sec=5.0,
+        deadline=time.monotonic() + 5.0,
+        created_at=time.monotonic(),
+        ctx_dial_hz=14_115_200.0,
+        ctx_ignore_busy=True,
+        ctx_narrow=False,
+    )
+    def _send_rx_sack(sender: str, ack_seq: int) -> None:
+        sf = L2Frame(
+            ftype=FrameType.SACK,
+            src=CallsignAddress.parse(sender),
+            dst=me,
+            seq=1,
+            session_id=0,
+            meta={"ack_seq": ack_seq, "ok": True, "sub_count": 1, "ack_bitmap": 1, "next_rv": 0, "rec_gear": "G1"},
+        )
+        txs = phy.encode_harq_burst(pack_l2_frame(sf), gear_id="G1", callsign=sender, seq_num=1, rv=0)
+        qeng._handle_rx_packet(RxBurstPacket(samples=txs.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=7.0, carrier_hz=1500.0))
+    _send_rx_sack("K1ABC", 202)
+    assert 202 in qeng._pending_ack_dgrams and not qsy_ack_evts
+    _send_rx_sack("W1AW", 202)
+    assert 202 not in qeng._pending_ack_dgrams
+    assert len(qsy_ack_evts) == 1 and qsy_ack_evts[0]["src"] == "W1AW" and qsy_ack_evts[0]["ok"] is True
     print("[PASS] v0.7 wire-freeze Python parity: G1H, Short-SACK 2 dB hysteresis & DGRAM retry/dedup")
 
 

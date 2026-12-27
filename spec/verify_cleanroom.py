@@ -996,10 +996,11 @@ def verify_ohf_003() -> None:
         (dict(sid=0xBEEF, ack=421, ok=False, rv=1, sub=6, bm=0x2D, gear="N0", snr=2.5, evm=-4.0, robust=True),
          "a5beef01a56b2d4110951444"),
     ]:
+        rec_nibble = 1 if ss["gear"] == "G1H" else (gear_idx[ss["gear"]] & 0x0F)
         body = bytes([
             0xA0 | (0x08 if ss["ok"] else 0) | (0x04 if ss["robust"] else 0) | (ss["rv"] & 0x03),
             *struct.pack(">HH", ss["sid"], ss["ack"]),
-            ((ss["sub"] & 0x0F) << 4) | (gear_idx[ss["gear"]] & 0x0F),
+            ((ss["sub"] & 0x0F) << 4) | rec_nibble,
             ss["bm"],
             min(254, max(0, math.floor((ss["snr"] + 30.0) * 2.0 + 0.5))),
             min(254, max(0, math.floor(-ss["evm"] * 4.0 + 0.5))),

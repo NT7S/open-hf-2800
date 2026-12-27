@@ -532,3 +532,22 @@ fn check_or_write_json(rel_path: &str, expected: &Value) {
 fn published_l2_spec_vectors_match_implementation() {
     check_or_write_json("spec/vectors/l2_v2_vectors.json", &build_l2_v2_vectors());
 }
+
+#[test]
+fn dgram_dedup_ttl_default_matches_ohf_003_spec() {
+    let cfg = ohf_l2::EngineConfig::new("NT7S");
+    assert_eq!(
+        cfg.dgram_dedup_ttl_sec, 300.0,
+        "EngineConfig default dgram_dedup_ttl_sec must match OHF-003 Section 4.4 (300 s)"
+    );
+    let spec_path = repo_root().join("spec/OHF-003-l2-link-protocol.md");
+    let spec_md = fs::read_to_string(&spec_path).expect("read OHF-003-l2-link-protocol.md");
+    assert!(
+        spec_md.contains("(`300 s`, bounded to at most `256` entries"),
+        "OHF-003 must document the 300 s / 256-entry DGRAM dedup window"
+    );
+    assert!(
+        spec_md.contains("more than `256` distinct live `(src, seq)` tuples"),
+        "OHF-003 must document oldest-first eviction under >256 live dedup entries"
+    );
+}
