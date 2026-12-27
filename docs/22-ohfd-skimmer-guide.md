@@ -65,7 +65,7 @@ ohfd-decode --rate 12000 --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
 
 ## 3. KA9Q-radio (`radiod`) Multi-Band Broadband Skimmer (RX888 MkII / Airspy HF+)
 
-`ohfd-decode` binds multicast sockets with `SO_REUSEADDR`/`SO_REUSEPORT` on the group address, strips RFC 3550 RTP headers (`--rtp`), ignores muxed RTCP packets, locks onto the audio SSRC (or filter explicitly with `--rtp-ssrc 0x...`), and handles big-endian L16 (`s16be`) natively—so you can run one instance per HF band simultaneously:
+`ohfd-decode` binds multicast sockets with `SO_REUSEADDR`/`SO_REUSEPORT` on the group address, strips RFC 3550 RTP headers (`--rtp`), ignores muxed RTCP packets, locks onto the audio SSRC (or filter explicitly with `--rtp-ssrc 0x...`), and handles big-endian L16 (`s16be`) natively—so you can run one instance per HF band simultaneously. A dedicated UDP/RTP reader thread drains the socket continuously into a bounded audio queue (`--udp-queue-sec`, default `30` s) with a `1 MiB` default `SO_RCVBUF` request (`--udp-rcvbuf`, `0` to keep the OS default) and logs effective socket sizing plus any RTP sequence/timestamp gaps or queue overruns to `stderr`:
 
 ```bash
 ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
