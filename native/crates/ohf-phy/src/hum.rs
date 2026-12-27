@@ -474,9 +474,11 @@ fn subtract_single_cw_tone(
         let lo_i = i.saturating_sub(14);
         let hi_i = (i + 14).min(n - 1);
         let p_near = env[lo_i].norm_sqr().max(env[hi_i].norm_sqr()).max(p_i);
-        if p_near > 2.5 * p_bg {
+        // Gate above the 4.5*p_bg Rayleigh-squared noise floor (~1.1% tail) so deep key-up
+        // interiors stay at exact 0.0 while true CW keying edges (>> 10*p_bg) are preserved.
+        if p_near > 4.5 * p_bg {
             let edge_pwr = (env[hi_i] - env[lo_i]).norm_sqr();
-            let edge_excess = (edge_pwr - 2.5 * p_bg).max(0.0);
+            let edge_excess = (edge_pwr - 4.5 * p_bg).max(0.0);
             let resid_pwr = 0.02 * p_i * gain * gain + 0.30 * edge_excess;
             let isr = (resid_pwr / p_sig).min(4.0);
             if isr > 1e-3 {
@@ -844,5 +846,37 @@ mod tests {
             .fold(0.0f64, f64::max);
         assert!(edge_peak > 0.10, "expected strong excess_isr at OOK edge, got {edge_peak:.4}");
         assert_eq!(key_up_mid, 0.0, "deep key-up interior must stay exact 0.0, got {key_up_mid:.4}");
+
+        // 3. 20 WPM OOK CW (60 ms = 144-symbol dit/space at 2400 baud): deep key-up centers
+        //    (>= 48 symbols away from each transition edge) must stay tightly bounded near 0.0.
+        let mut keyed_20wpm = long_clean;
+        for (i, s) in keyed_20wpm.iter_mut().enumerate() {
+            if (i / 144) % 2 == 0 {
+                let ph = TAU * f_cw * (i as f64) / baud;
+                *s += Complex64::new(ph.cos(), ph.sin()) * 1.0;
+            }
+        }
+        let (_, omegas_20, isr_20_opt) = suppress_narrowband_qrm_with_details(&keyed_20wpm, false);
+        assert!(!omegas_20.is_empty());
+        let isr_20 = isr_20_opt.expect("20 WPM keyed OOK CW must emit excess_isr");
+        let mut deep_up_cnt = 0usize;
+        let mut deep_up_nonzero = 0usize;
+        let mut deep_up_max = 0.0f64;
+        for (i, &v) in isr_20.iter().enumerate() {
+            let blk = i / 144;
+            let pos = i % 144;
+            if blk % 2 == 1 && (48..96).contains(&pos) {
+                deep_up_cnt += 1;
+                if v > 0.0 {
+                    deep_up_nonzero += 1;
+                    deep_up_max = deep_up_max.max(v);
+                }
+            }
+        }
+        let frac_nz = (deep_up_nonzero as f64) / (deep_up_cnt.max(1) as f64);
+        assert!(
+            frac_nz < 0.03 && deep_up_max < 0.015,
+            "20 WPM deep key-up interior leaked excessive excess_isr: frac_nonzero={frac_nz:.3}, max={deep_up_max:.4}"
+        );
     }
 }

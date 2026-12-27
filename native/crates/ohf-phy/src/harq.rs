@@ -414,9 +414,6 @@ impl HarqSoftEntry {
             let mut l0_p: Option<Vec<f64>> = self.evicted_llrs[0].clone();
             let mut l1_p: Option<Vec<f64>> = self.evicted_llrs[1].clone();
             let mut l2_p: Option<Vec<f64>> = self.evicted_llrs[2].clone();
-            // If every codeword satisfied its LDPC parity check yet CRC-32 still failed, at least
-            // one converged codeword is a false codeword; do not hard-lock +/-20 onto wrong bits.
-            let all_conv_bad_crc = dec.converged.iter().all(|&b| b);
 
             for obs in &self.observations {
                 let (bit_off, bits_per_cw) = match obs.rv {
@@ -444,35 +441,18 @@ impl HarqSoftEntry {
                     continue;
                 }
 
-                let mut ext_ic = vec![0.0f64; slot_bits];
-                let mut apriori = vec![0.0f64; slot_bits];
-                for i in 0..total_rv_bits {
-                    let local_bit = perm[i];
-                    let cw_idx = local_bit / bits_per_cw;
-                    let in_cw = local_bit % bits_per_cw;
-                    let joint_bit = cw_idx * n_joint + bit_off + in_cw;
-                    if dec.converged[cw_idx] && !all_conv_bad_crc {
-                        let hard_llr = if dec.coded_hat[joint_bit] == 0 {
-                            20.0
-                        } else {
-                            -20.0
-                        };
-                        ext_ic[i] = hard_llr;
-                        apriori[i] = hard_llr.clamp(-12.0, 12.0);
-                    } else {
-                        let e = dec.ext_llrs[joint_bit];
-                        ext_ic[i] = 0.85 * e;
-                        apriori[i] = (0.75 * e).clamp(-12.0, 12.0);
-                    }
-                }
-                if slot_bits > total_rv_bits && (1..=4).contains(&rv_tag) {
-                    let filler = lfsr_filler_bits(slot_bits - total_rv_bits, (rv_tag - 1) as u8);
-                    for (j, &fb) in filler.iter().enumerate() {
-                        let hard_llr = if fb == 0 { 20.0 } else { -20.0 };
-                        ext_ic[total_rv_bits + j] = hard_llr;
-                        apriori[total_rv_bits + j] = hard_llr.clamp(-12.0, 12.0);
-                    }
-                }
+                // While CRC-32 has failed, keep damped extrinsic LLRs for every codeword (never
+                // hard-locking +/-20 onto a codeword that may have falsely converged on wrong bits,
+                // so subsequent turbo passes can always revise it).
+                let (ext_ic, apriori) = Self::build_turbo_feedback_slot(
+                    &dec.ext_llrs,
+                    &perm,
+                    n_joint,
+                    bit_off,
+                    bits_per_cw,
+                    slot_bits,
+                    rv_tag,
+                );
 
                 let llrs_slot = equalize_blocks_soft_ic_llrs(
                     &obs.rx_syms,
@@ -518,6 +498,37 @@ impl HarqSoftEntry {
         }
 
         (best_info, best_conv, None)
+    }
+
+    fn build_turbo_feedback_slot(
+        ext_llrs: &[f64],
+        perm: &[usize],
+        n_joint: usize,
+        bit_off: usize,
+        bits_per_cw: usize,
+        slot_bits: usize,
+        rv_tag: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let total_rv_bits = perm.len();
+        let mut ext_ic = vec![0.0f64; slot_bits];
+        let mut apriori = vec![0.0f64; slot_bits];
+        for (i, &local_bit) in perm.iter().enumerate() {
+            let cw_idx = local_bit / bits_per_cw;
+            let in_cw = local_bit % bits_per_cw;
+            let joint_bit = cw_idx * n_joint + bit_off + in_cw;
+            let e = ext_llrs[joint_bit];
+            ext_ic[i] = 0.85 * e;
+            apriori[i] = (0.75 * e).clamp(-12.0, 12.0);
+        }
+        if slot_bits > total_rv_bits && (1..=4).contains(&rv_tag) {
+            let filler = lfsr_filler_bits(slot_bits - total_rv_bits, (rv_tag - 1) as u8);
+            for (j, &fb) in filler.iter().enumerate() {
+                let hard_llr = if fb == 0 { 20.0 } else { -20.0 };
+                ext_ic[total_rv_bits + j] = hard_llr;
+                apriori[total_rv_bits + j] = hard_llr.clamp(-12.0, 12.0);
+            }
+        }
+        (ext_ic, apriori)
     }
 }
 
@@ -581,5 +592,142 @@ mod tests {
         assert_eq!(info.len(), 288);
         assert_eq!(conv.len(), 1);
         assert!(pay.is_none());
+    }
+
+    #[test]
+    fn multi_rv_turbo_revises_falsely_converged_codeword_when_crc_fails() {
+        // Construct a 2-codeword G4 (16-APSK R3/4) HARQ entry where Pass 0 has CW 0 falsely
+        // converged on an all-zero valid LDPC codeword while CW 1 fails to converge (CRC-32 fails).
+        // Because multi-RV turbo never hard-locks +/-20 onto a converged codeword while CRC-32 has
+        // failed, Pass 1's Soft-IC + BICM-ID across the true RV0+RV1 observations revises CW 0 and
+        // recovers the exact payload.
+        use crate::constellations::map_bits;
+        use crate::equalizer::estimate_uw_cirs;
+        use crate::framing::{bytes_to_bits, pack_payload_with_crc32};
+        use crate::tables::{zadoff_chu_sequence, ZC_ROOT};
+
+        let codec = get_ir_harq_codec(CodeRate::R3_4);
+        let n_cw = 2usize;
+        let payload: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let framed = pack_payload_with_crc32(&payload);
+        let mut info_bits = bytes_to_bits(&framed);
+        info_bits.resize(n_cw * codec.k_bits(), 0);
+
+        let rv0_bits = codec.encode_rv(&info_bits, 0);
+        let rv1_bits = codec.encode_rv(&info_bits, 1);
+        assert!(rv0_bits[..576].contains(&1), "CW 0 must be non-zero");
+
+        let c = get_constellation(ConstellationId::Apsk16);
+        let (n_data, n_uw, l_pre, l_post) = (96usize, 32usize, 3usize, 11usize);
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let build_obs = |rv: u8, coded: &[u8]| -> HarqRvObservation {
+            let tag = interleaver_tag_for_rv(rv);
+            let (perm, _) = closed_form_interleaver(coded.len(), tag);
+            let n_blocks = coded.len().div_ceil(n_data * c.bits_per_symbol);
+            let slot_bits = n_blocks * n_data * c.bits_per_symbol;
+            let mut slot = vec![0u8; slot_bits];
+            for (i, &p) in perm.iter().enumerate() {
+                slot[i] = coded[p];
+            }
+            if slot_bits > coded.len() {
+                let filler = lfsr_filler_bits(slot_bits - coded.len(), (tag - 1) as u8);
+                slot[coded.len()..].copy_from_slice(&filler);
+            }
+            let syms = map_bits(&slot, c, 0);
+            let mut tx = Vec::with_capacity(n_uw + n_blocks * (n_data + n_uw));
+            tx.extend_from_slice(&uw);
+            for k in 0..n_blocks {
+                tx.extend_from_slice(&syms[k * n_data..(k + 1) * n_data]);
+                tx.extend_from_slice(&uw);
+            }
+            // Apply a 2-path channel (0 and +2 sym) so incorrect +/-20 hard-lock destroys ISI IC!
+            let amp = std::f64::consts::FRAC_1_SQRT_2;
+            let mut rx = vec![Complex64::new(0.0, 0.0); tx.len()];
+            for i in 0..tx.len() {
+                rx[i] = tx[i] * amp;
+                if i >= 2 {
+                    rx[i] += tx[i - 2] * Complex64::new(0.0, amp);
+                }
+            }
+            let cir = estimate_uw_cirs(&rx, n_blocks, n_data, n_uw, l_pre, l_post);
+            HarqRvObservation {
+                rv,
+                rx_syms: rx,
+                n_blocks,
+                n_data,
+                n_uw,
+                l_pre,
+                l_post,
+                modulation: ConstellationId::Apsk16,
+                cir,
+                excess_isr: None,
+                init_llrs: Vec::new(),
+            }
+        };
+
+        let mut entry = HarqSoftEntry::new(42, GearId::G4, payload.len() as u16, CodeRate::R3_4, n_cw);
+        // Seed Pass-0 LLR buffers so CW 0 falsely converges to all-zeros (a valid LDPC codeword!)
+        // with small extrinsic magnitude, while CW 1 has saturated conflicting errors (cannot
+        // converge on Pass 0).
+        let mut fake_l0 = vec![0.0f64; n_cw * 576];
+        for v in &mut fake_l0[..576] {
+            *v = 0.25; // weak all-zero codeword -> converges on Pass 0 with soft ext_llrs
+        }
+        for (idx, v) in fake_l0[576..].iter_mut().enumerate() {
+            *v = if idx % 3 == 0 { -20.0 } else { 20.0 };
+        }
+        let mut fake_l1 = vec![0.0f64; n_cw * IR_EXT_BITS];
+        for v in &mut fake_l1[..IR_EXT_BITS] {
+            *v = 0.25;
+        }
+        for (idx, v) in fake_l1[IR_EXT_BITS..].iter_mut().enumerate() {
+            *v = if idx % 3 == 0 { -20.0 } else { 20.0 };
+        }
+        entry.add_llrs(0, &fake_l0);
+        entry.add_llrs(1, &fake_l1);
+        entry.add_observation(build_obs(0, &rv0_bits));
+        entry.add_observation(build_obs(1, &rv1_bits));
+
+        // Confirm Pass 0 indeed has CW 0 falsely converged and CW 1 unconverged (CRC fails).
+        let (dec0, n_joint) = entry.decode_combined_full(40, 20.0);
+        assert!(dec0.converged[0], "test setup requires CW 0 to falsely converge on Pass 0");
+        assert!(!dec0.converged[1], "test setup requires CW 1 to remain unconverged on Pass 0");
+
+        // Verify feedback slot uses damped extrinsic LLRs even for converged CW 0 (no +/-20 lock).
+        let (perm0, _) = closed_form_interleaver(n_cw * 576, interleaver_tag_for_rv(0));
+        let (ext_ic, apriori) = HarqSoftEntry::build_turbo_feedback_slot(
+            &dec0.ext_llrs,
+            &perm0,
+            n_joint,
+            0,
+            576,
+            entry.observations[0].n_blocks * n_data * c.bits_per_symbol,
+            interleaver_tag_for_rv(0),
+        );
+        let max_cw0_ext = perm0
+            .iter()
+            .enumerate()
+            .filter(|&(_, &local_bit)| local_bit < 576)
+            .map(|(i, _)| ext_ic[i].abs())
+            .fold(0.0f64, f64::max);
+        let max_cw0_ap = perm0
+            .iter()
+            .enumerate()
+            .filter(|&(_, &local_bit)| local_bit < 576)
+            .map(|(i, _)| apriori[i].abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_cw0_ext < 19.0 && max_cw0_ap < 11.5,
+            "converged CW 0 must stay soft/revisable while CRC-32 failed (max_ext={max_cw0_ext:.2}, max_ap={max_cw0_ap:.2})"
+        );
+
+        // Multi-RV turbo must NOT hard-lock +/-20 onto falsely converged CW 0, so Pass 1 revises
+        // CW 0 from the real RV0+RV1 observations and recovers the true payload.
+        let (_, conv, pay_opt) = entry.decode_combined_with_turbo(40, 20.0, 3, payload.len());
+        assert!(
+            conv.iter().all(|&b| b) && pay_opt.as_deref() == Some(payload.as_slice()),
+            "multi-RV turbo must revise a falsely converged codeword when CRC fails (conv={conv:?}, ok={})",
+            pay_opt.is_some()
+        );
     }
 }

@@ -1271,6 +1271,82 @@ fn cir_snr_lin(cir: &UwCirEstimate) -> f64 {
     }
 }
 
+/// Decide whether to run exact heteroscedastic TV-MMSE instead of block FFT-FDE.
+///
+/// Switches to TV-MMSE on narrow/fading channels as before, and also whenever a UW-CIR burst
+/// (`!cir.tap_pdp.is_empty()`) has any significantly erased observation (data or UW, `w < 0.85`)
+/// so blanked/CW-corrupted samples are down-weighted directly in `(H, y_c)` without circular FFT
+/// leakage into adjacent data symbols. Clean bursts (`excess_isr == None`) stay on fast FFT-FDE.
+fn should_use_tv_mmse(
+    n_data: usize,
+    cir: &UwCirEstimate,
+    snr_lin: f64,
+    excess_isr: Option<&[f64]>,
+) -> bool {
+    if (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0) {
+        return true;
+    }
+    if !cir.tap_pdp.is_empty() {
+        if let Some(isr_buf) = excess_isr {
+            return isr_buf
+                .iter()
+                .any(|&isr| excess_isr_to_obs_weight(isr, snr_lin) < 0.85);
+        }
+    }
+    false
+}
+
+/// Effective per-data-symbol observation weight for the static `PRE25` FFT-FDE fallback
+/// (`cir.tap_pdp.is_empty()`), combining data symbol `i`'s own `excess_isr` with any erased
+/// adjacent UW symbols within the channel's pre/post-cursor span (`l_pre`/`l_post`).
+#[allow(clippy::too_many_arguments)]
+fn fft_data_sym_obs_weight(
+    excess_isr: Option<&[f64]>,
+    k: usize,
+    n_block: usize,
+    n_data: usize,
+    n_uw: usize,
+    l_pre: usize,
+    l_post: usize,
+    i: usize,
+    snr_lin: f64,
+) -> f64 {
+    let Some(isr_buf) = excess_isr else {
+        return 1.0;
+    };
+    let mut eff_isr = isr_buf.get(n_uw + k * n_block + i).copied().unwrap_or(0.0);
+    if !eff_isr.is_finite() || eff_isr < 0.0 {
+        eff_isr = 0.0;
+    }
+    // Propagate erased leading-UW symbols into the first `l_post` data symbols (causal ISI)
+    if i < l_post {
+        let uw_base = k * n_block;
+        let max_lag = l_post - i;
+        for lag in 1..=max_lag {
+            if let Some(u_idx) = n_uw.checked_sub(lag) {
+                let u_isr = isr_buf.get(uw_base + u_idx).copied().unwrap_or(0.0);
+                if u_isr.is_finite() && u_isr > 0.0 {
+                    eff_isr = eff_isr.max(u_isr);
+                }
+            }
+        }
+    }
+    // Propagate erased trailing-UW symbols into the last `l_post` / `l_pre` boundary data symbols
+    let dist_end = n_data.saturating_sub(i);
+    let end_span = l_post.max(l_pre);
+    if dist_end <= end_span {
+        let trail_base = n_uw + k * n_block + n_data;
+        let look = (end_span + 1).saturating_sub(dist_end).min(n_uw);
+        for off in 0..look {
+            let u_isr = isr_buf.get(trail_base + off).copied().unwrap_or(0.0);
+            if u_isr.is_finite() && u_isr > 0.0 {
+                eff_isr = eff_isr.max(u_isr);
+            }
+        }
+    }
+    excess_isr_to_obs_weight(eff_isr, snr_lin)
+}
+
 /// Apply optional per-observation heteroscedastic scaling (`sqrt(w_r)`) to a TV-MMSE block
 /// `(H, y_c)` from normalized excess interference-to-signal ratio `excess_isr`, giving erased QRN
 /// or keyed-CW observations `1 / w_r` higher effective noise variance in both linear MMSE and
@@ -1355,8 +1431,8 @@ pub fn equalize_blocks_to_llrs_with_cir_and_rel(
 ) -> EqualizeLlrsResult {
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
-    let use_tv = (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0);
     let snr_lin = cir_snr_lin(cir);
+    let use_tv = should_use_tv_mmse(n_data, cir, snr_lin, excess_isr);
 
     let mut eq_data = vec![Complex64::new(0.0, 0.0); n_blocks * n_data];
     let mut eq_var = vec![1.0f64; n_blocks * n_data];
@@ -1408,10 +1484,9 @@ pub fn equalize_blocks_to_llrs_with_cir_and_rel(
             let x_hat = ifft_c64(&wy, n_block);
             let post_var = ((1.0 - alpha_eq) / alpha_eq).max(1e-6);
             for i in 0..n_data {
-                let w_i = excess_isr
-                    .and_then(|r| r.get(n_uw + k * n_block + i).copied())
-                    .map(|isr| excess_isr_to_obs_weight(isr, snr_lin))
-                    .unwrap_or(1.0);
+                let w_i = fft_data_sym_obs_weight(
+                    excess_isr, k, n_block, n_data, n_uw, l_pre, l_post, i, snr_lin,
+                );
                 eq_data[k * n_data + i] = x_hat[i] / alpha_eq;
                 eq_var[k * n_data + i] = (post_var / w_i).max(1e-6);
             }
@@ -1459,8 +1534,8 @@ pub fn equalize_blocks_soft_ic_llrs(
     let n_block = n_data + n_uw;
     let c = get_constellation(const_id);
     let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
-    let use_tv = (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0);
     let snr_lin = cir_snr_lin(cir);
+    let use_tv = should_use_tv_mmse(n_data, cir, snr_lin, excess_isr);
     let slot_bits = n_blocks * n_data * c.bits_per_symbol;
     let (sm, sv) = soft_symbols_from_llrs(ext_ic_full, c, 0);
 
@@ -1550,10 +1625,9 @@ pub fn equalize_blocks_soft_ic_llrs(
             let ic_t = ifft_c64(&w_resid, n_block);
             let post_var = ((1.0 / beta) - v_bar).max(1e-5);
             for i in 0..n_data {
-                let w_i = excess_isr
-                    .and_then(|r| r.get(n_uw + k * n_block + i).copied())
-                    .map(|isr| excess_isr_to_obs_weight(isr, snr_lin))
-                    .unwrap_or(1.0);
+                let w_i = fft_data_sym_obs_weight(
+                    excess_isr, k, n_block, n_data, n_uw, l_pre, l_post, i, snr_lin,
+                );
                 eq_data[k * n_data + i] = ic_t[i] / beta + soft_mean_blk[i];
                 eq_var[k * n_data + i] = (post_var / w_i).max(1e-5);
             }
@@ -1678,8 +1752,8 @@ pub fn equalize_and_decode_blocks_with_cir_and_rel(
     let total_coded_bits = n_cw * ldpc.n_bits;
     let (perm, inv_perm) = closed_form_interleaver(total_coded_bits, interleaver_tag);
     let slot_bits = n_blocks * n_data * c.bits_per_symbol;
-    let use_tv = (n_data <= 48) || (cir.coh <= 0.992 && cir.est_snr_db >= 4.0);
     let snr_lin = cir_snr_lin(cir);
+    let use_tv = should_use_tv_mmse(n_data, cir, snr_lin, excess_isr);
     let passes = turbo_passes.max(1);
     let ldpc_iters = ldpc_max_iter.max(40);
 
@@ -1874,10 +1948,9 @@ pub fn equalize_and_decode_blocks_with_cir_and_rel(
                     let x_hat = ifft_c64(&wy, n_block);
                     let post_var = ((1.0 - alpha_eq) / alpha_eq).max(1e-6);
                     for i in 0..n_data {
-                        let w_i = excess_isr
-                            .and_then(|r| r.get(n_uw + k * n_block + i).copied())
-                            .map(|isr| excess_isr_to_obs_weight(isr, snr_lin))
-                            .unwrap_or(1.0);
+                        let w_i = fft_data_sym_obs_weight(
+                            excess_isr, k, n_block, n_data, n_uw, l_pre, l_post, i, snr_lin,
+                        );
                         eq_data[k * n_data + i] = x_hat[i] / alpha_eq;
                         eq_var[k * n_data + i] = (post_var / w_i).max(1e-6);
                     }
@@ -1898,10 +1971,9 @@ pub fn equalize_and_decode_blocks_with_cir_and_rel(
                     let ic_t = ifft_c64(&w_resid, n_block);
                     let post_var = ((1.0 / beta) - v_bar).max(1e-5);
                     for i in 0..n_data {
-                        let w_i = excess_isr
-                            .and_then(|r| r.get(n_uw + k * n_block + i).copied())
-                            .map(|isr| excess_isr_to_obs_weight(isr, snr_lin))
-                            .unwrap_or(1.0);
+                        let w_i = fft_data_sym_obs_weight(
+                            excess_isr, k, n_block, n_data, n_uw, l_pre, l_post, i, snr_lin,
+                        );
                         eq_data[k * n_data + i] = ic_t[i] / beta + sm_blk[i];
                         eq_var[k * n_data + i] = (post_var / w_i).max(1e-5);
                     }
@@ -2601,5 +2673,87 @@ mod tests {
         );
         assert!(dec.converged.iter().all(|&ok| ok), "all G3 codewords must decode cleanly on 5 ms echo");
         assert_eq!(dec.info_bits, info_bits);
+    }
+
+    #[test]
+    fn zero_blanked_uw_symbol_does_not_leave_boundary_data_llrs_overconfident() {
+        // Static wide 2-path channel (coh > 0.995 -> clean burst uses FFT-FDE).
+        // Zero-blanking trailing UW symbol `n_uw + n_data + 2` (which carries the lag +2 echo of
+        // boundary data symbol `n_data - 1` / `n_data - 2`) leaves FFT-FDE boundary data LLRs
+        // corrupted & over-confident if the UW erasure is ignored.
+        let (n_data, n_uw, l_pre, l_post) = (96usize, 32usize, 3usize, 11usize);
+        let n_block = n_data + n_uw;
+        let n_blocks = 4usize;
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let c = get_constellation(ConstellationId::Qpsk);
+        let mut rng = Lcg(0x2026_0701_0001_BEEF);
+        let mut tx_data = Vec::with_capacity(n_blocks * n_data);
+        let mut tx = Vec::with_capacity(n_uw + n_blocks * n_block);
+        tx.extend_from_slice(&uw);
+        for _ in 0..n_blocks {
+            let mut bits = Vec::with_capacity(n_data * 2);
+            for _ in 0..(n_data * 2) {
+                bits.push((rng.next_u64() & 1) as u8);
+            }
+            let syms = map_bits(&bits, c, 0);
+            tx_data.extend_from_slice(&syms);
+            tx.extend_from_slice(&syms);
+            tx.extend_from_slice(&uw);
+        }
+        // Static 2-tap dispersive channel: main tap at 0, strong causal echo at +2 symbols
+        let amp = std::f64::consts::FRAC_1_SQRT_2;
+        let mut rx_clean = vec![Complex64::new(0.0, 0.0); tx.len()];
+        for i in 0..tx.len() {
+            rx_clean[i] = tx[i] * amp;
+            if i >= 2 {
+                rx_clean[i] += tx[i - 2] * Complex64::new(0.0, amp);
+            }
+            // Add tiny +26 dB AWGN so SNR is high and FFT-FDE is chosen on clean bursts
+            rx_clean[i] += Complex64::new(rng.gauss() * 0.035, rng.gauss() * 0.035);
+        }
+        let cir = estimate_uw_cirs(&rx_clean, n_blocks, n_data, n_uw, l_pre, l_post);
+        assert!(cir.coh > 0.992, "expected static coh > 0.992, got {:.4}", cir.coh);
+
+        // Zero-blank trailing UW symbols [n_uw + n_data .. n_uw + n_data + 3] in block 0
+        let mut rx_blanked = rx_clean;
+        let mut isr = vec![0.0f64; rx_blanked.len()];
+        for off in 0..3 {
+            let idx = n_uw + n_data + off;
+            rx_blanked[idx] = Complex64::new(0.0, 0.0);
+            isr[idx] = 1.0;
+        }
+
+        // Without UW erasure weighting (FFT-FDE ignores blanked UW): boundary data symbol `n_data - 1`
+        // suffers severe circular-convolution distortion with full LLR confidence.
+        let without = equalize_blocks_to_llrs_with_cir_and_rel(
+            &rx_blanked, n_blocks, n_data, n_uw, l_pre, l_post, ConstellationId::Qpsk, 20.0, &cir, None,
+        );
+        let with = equalize_blocks_to_llrs_with_cir_and_rel(
+            &rx_blanked, n_blocks, n_data, n_uw, l_pre, l_post, ConstellationId::Qpsk, 20.0, &cir, Some(&isr),
+        );
+        let err_without = (without.eq_data[n_data - 1] - tx_data[n_data - 1]).norm();
+        let err_with = (with.eq_data[n_data - 1] - tx_data[n_data - 1]).norm();
+        assert!(
+            err_without > 0.35 && err_with < 0.20,
+            "switching erased wide block to heteroscedastic TV-MMSE must eliminate blanked-UW pull on boundary data (err_with={err_with:.3}, err_without={err_without:.3})"
+        );
+
+        // Also check PRE25 FFT-FDE fallback (`tap_pdp.is_empty()`): boundary data LLRs must be
+        // strongly down-weighted instead of staying at full confidence when trailing UW is blanked.
+        let mut cir_pre = cir;
+        cir_pre.tap_pdp.clear();
+        let pre_without = equalize_blocks_to_llrs_with_cir_and_rel(
+            &rx_blanked, n_blocks, n_data, n_uw, l_pre, l_post, ConstellationId::Qpsk, 20.0, &cir_pre, None,
+        );
+        let pre_with = equalize_blocks_to_llrs_with_cir_and_rel(
+            &rx_blanked, n_blocks, n_data, n_uw, l_pre, l_post, ConstellationId::Qpsk, 20.0, &cir_pre, Some(&isr),
+        );
+        let b_idx = (n_data - 1) * 2;
+        let llr_mag_without = pre_without.llrs[b_idx].abs() + pre_without.llrs[b_idx + 1].abs();
+        let llr_mag_with = pre_with.llrs[b_idx].abs() + pre_with.llrs[b_idx + 1].abs();
+        assert!(
+            llr_mag_with < llr_mag_without * 0.15,
+            "PRE25 FFT-FDE fallback must down-weight boundary data LLRs next to blanked UW (with={llr_mag_with:.2}, without={llr_mag_without:.2})"
+        );
     }
 }

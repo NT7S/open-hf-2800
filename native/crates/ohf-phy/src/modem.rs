@@ -2529,7 +2529,7 @@ mod tests {
     }
 
     #[test]
-    fn qrn_erasure_aware_llrs_rescue_16apsk_under_zero_blanked_lightning_crashes() {
+    fn qrn_erasure_aware_llrs_rescue_32apsk_under_zero_blanked_lightning_crashes() {
         // Inject repeated 24-sample (1.25 ms = 3 symbol) impulsive lightning crashes into a G5
         // (32-APSK R3/4) burst at 18 dB SNR so InterpBlank zero-blanks ~7% of payload symbols.
         // Without erasure weighting, zero-blanked symbols (`0+0j`) inject high-confidence bogus
@@ -2571,7 +2571,7 @@ mod tests {
         );
         assert!(
             res.detected && res.header_ok && res.payload_ok && res.payload == payload,
-            "G5 16-APSK burst with {n_crashes} lightning crashes must decode via erasure-aware LLRs (blanked={:.3}, snr={:.1}, evm={:.1})",
+            "G5 32-APSK burst with {n_crashes} lightning crashes must decode via erasure-aware LLRs (blanked={:.3}, snr={:.1}, evm={:.1})",
             res.blanked_fraction,
             res.est_snr_db,
             res.evm_db
@@ -2634,12 +2634,12 @@ mod tests {
         let conv_with = with.converged.iter().filter(|&&b| b).count();
         assert!(
             conv_with > conv_without && conv_with == n_cw,
-            "erasure-aware LLRs must rescue zero-blanked 16-APSK codewords (with={conv_with}/{n_cw}, without={conv_without}/{n_cw})"
+            "erasure-aware LLRs must rescue zero-blanked 32-APSK codewords (with={conv_with}/{n_cw}, without={conv_without}/{n_cw})"
         );
     }
 
     #[test]
-    fn keyed_cw_erasure_aware_llrs_rescue_16apsk_under_strong_ook_qrm() {
+    fn keyed_cw_erasure_aware_llrs_rescue_32apsk_under_strong_ook_qrm() {
         // Inject a strong 20 WPM OOK-keyed CW interferer (+420 Hz, amplitude 1.0x signal RMS =
         // 0 dB SIR) across a G5 (32-APSK R3/4) payload at 18 dB SNR. The Hann-window CW canceller
         // removes steady key-down energy cleanly, leaving residual keying-edge transients that
@@ -2771,9 +2771,9 @@ mod tests {
             out
         };
 
-        let mut iq0 = channel(&apply_fading_2path(&tx0.baseband_iq, 2.2, 0.3), Some(8.0), None, &mut rng);
-        let iq1 = channel(&apply_fading_2path(&tx1.baseband_iq, 2.2, 1.4), Some(8.0), None, &mut rng);
-        let iq2 = channel(&apply_fading_2path(&tx2.baseband_iq, 2.2, 2.5), Some(8.0), None, &mut rng);
+        let mut iq0 = channel(&apply_fading_2path(&tx0.baseband_iq, 2.2, 0.3), Some(6.5), None, &mut rng);
+        let iq1 = channel(&apply_fading_2path(&tx1.baseband_iq, 2.2, 1.4), Some(6.5), None, &mut rng);
+        let iq2 = channel(&apply_fading_2path(&tx2.baseband_iq, 2.2, 2.5), Some(6.5), None, &mut rng);
         // Inject 6 zero-blanked 16-sample lightning crashes inside RV0 payload to trigger TV-MMSE
         // observation weighting + DD-CIR per-observation weighting.
         let pay_lo = 1500 + (256 + 32 + 6 * 128) * 8;
@@ -2789,24 +2789,36 @@ mod tests {
         let mut dec = HarqPhyModem::default();
         let r0 = dec.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
         assert!(r0.header_ok, "RV0 fading header should decode");
-        assert!(r0.doppler_coherence < 0.95, "expected fading coherence < 0.95, got {:.3}", r0.doppler_coherence);
+        assert!(
+            !r0.payload_ok,
+            "expected RV0 to fail at 5 dB fading so joint2 RV0+RV1+RV2 is exercised"
+        );
+        assert!(
+            r0.doppler_coherence < 0.95,
+            "expected fading coherence < 0.95, got {:.3}",
+            r0.doppler_coherence
+        );
         assert!(r0.blanked_fraction > 0.0, "expected lightning crashes to trigger blanker");
-        if !r0.payload_ok {
-            let r1 = dec.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
-            assert!(r1.header_ok);
-            if !r1.payload_ok {
-                let r2 = dec.decode_harq_baseband(&iq2, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
-                assert!(
-                    r2.header_ok && r2.payload_ok && r2.harq_combined && r2.payload == payload,
-                    "fading TV-MMSE + joint2 (RV0+RV1+RV2) must decode cleanly (rv_cnt={}, snr={:.1})",
-                    r2.harq_rv_count,
-                    r2.est_snr_db
-                );
-            } else {
-                assert_eq!(r1.payload, payload);
-            }
-        } else {
-            assert_eq!(r0.payload, payload);
-        }
+
+        let r1 = dec.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r1.header_ok, "RV1 fading header should decode");
+        assert!(
+            !r1.payload_ok,
+            "expected RV0+RV1 to fail at 5 dB fading so joint2 RV0+RV1+RV2 is exercised"
+        );
+
+        let r2 = dec.decode_harq_baseband(&iq2, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(
+            r2.header_ok
+                && r2.payload_ok
+                && r2.harq_combined
+                && r2.harq_rv_count == 3
+                && r2.payload == payload,
+            "fading TV-MMSE + joint2 (RV0+RV1+RV2) must decode cleanly (ok={}, combined={}, rv_cnt={}, snr={:.1})",
+            r2.payload_ok,
+            r2.harq_combined,
+            r2.harq_rv_count,
+            r2.est_snr_db
+        );
     }
 }
