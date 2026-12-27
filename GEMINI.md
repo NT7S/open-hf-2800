@@ -1700,6 +1700,105 @@ Checks below ran on `cursor`, which is not `ghostwheel`.
   The committed stall test uses 15 s `HDR_ONLY` spacing, which stays inside the
   default gap.
 
+## PR #152 (v0.7 Wave 1 multi-RV HARQ Turbo Soft-IC and erasure-aware QRN/CW LLRs): review notes (2026-12-26)
+
+Reviewed `feat/v0.7-phy-harq-turbo-erasure` at `e7314ca` against `main` (`4fd0a2e`).
+Do the fixes on `feat/v0.7-phy-harq-turbo-erasure`. Every fix gets a regression test
+that fails without the fix. Review only: the feature branch was not edited. The change
+is receiver-side `ohf-phy` only (5 files, +1552/−102). Live L2 is Python
+`modem/open_hf_l2` and Rust `ohf-l2`. `random` did not resolve from the review host.
+Checks below ran on `cursor`, which is not `ghostwheel`.
+
+**Verified correct:**
+- Pass 0 still decodes the stored linear MMSE LLRs and returns immediately when CRC-32
+  passes. Multi-RV turbo runs only after Pass 0 fails and `rv_count >= 2`. The stored
+  HARQ buffers keep the Pass-0 LLRs; turbo output is used for that decode attempt.
+- Observation storage stays bounded at 4. Eviction prefers the lowest-SNR observation
+  in the same RV slot and keeps that observation's Pass-0 LLRs in `evicted_llrs`.
+  The committed test covers the bound and RV1 arriving without RV0.
+- The all-converged LDPC / bad CRC-32 guard skips the ±20 hard lock, so a fully
+  converged wrong decode is not frozen.
+- QRN blanking emits no erasure mask on a clean capture. Short interpolated spikes get
+  a small severity, and zero-blanked crashes get `1.0`. Symbol projection accounts for
+  mask offset, SRO anchor, and rate ratio, and returns zeros for NaN or a non-positive
+  rate. Header and payload both project the mask onto the symbol grid.
+- Continuous unkeyed carriers still take the coherent phasor path and emit no CW
+  `excess_isr`. The committed long-burst off-bin test covers 420.37, −317.83, and
+  608.19 Hz.
+- TV-MMSE scales both `H` and `y` by `sqrt(w)`. DD-CIR skips a mid-block whose erased
+  fraction is high and inflates observation noise by `1/w`.
+- Independent replay of the PR's targeted cases, same seeds as the committed tests:
+  G5 32-APSK QRN crashes at 18 dB decode on this branch and fail on `main`; the
+  with/without codeword counts are 10/10 vs 2/10. The 20 WPM keyed-CW case is the same
+  10/10 vs 2/10, and `main` fails the modem decode. Joint multi-RV turbo rescues 3/16
+  G4 RV0+RV1 seeds where 1-pass linear HARQ rescues 0/16, and `main` with
+  `turbo_passes = 3` also rescues 0/16. A clean G4 burst at 20 dB still decodes, with
+  blanked fraction 0 and EVM −19.78 dB on both trees.
+- `ohf-scorecard sim --suite extended` is 27/27 PASS on this branch. The three claimed
+  deltas match `main` on this host: `lbt_qrm_busy_hold` 1789 → 2051 bps, `n_GL2`
+  60.8% → 70.5%, transfer 35.78 → 31.20 s, forward bursts 6 → 5;
+  `periodic_qsb_20s` `n_GL2` 50.8% → 53.1%, `n_ShRX` 12.34% → 12.54%, `mean_evm_db`
+  −5.64 → −7.57; `summer_40m_qrn_18db` `mean_evm_db` −17.17 → −17.53.
+- Local checks: `cargo test -p ohf-phy --release --locked` passed (57 lib, 9 golden,
+  1 C parity, 1 spec). `cargo clippy -p ohf-phy --all-targets --locked -- -D warnings`
+  was clean. `cargo test --workspace --release --locked` passed: 730 passed, 0 failed,
+  1 ignored. `cargo clippy --workspace --all-targets --locked -- -D warnings` exited 0.
+  The PR text says 740 passed; that count was not reproduced on this host.
+- CI on `e7314ca` at notes time: Linux Native Rust Tests, Clippy, Interop & Resource
+  Budgets succeeded. Linux ARM64 tests, Linux x86_64 packages, Linux ARM64 packages,
+  Arch packages, and Python L2/TNC/KISS/compliance also succeeded. Windows x64 and
+  macOS ARM64 smoke tests were still in progress.
+
+**Medium:**
+- Wide static FFT-FDE does not down-weight the erased observation. `use_tv` is false
+  when `n_data > 48` and coherence is above 0.992. On that path the blanked or
+  CW-hit symbol still enters the block FFT at full weight, and the code only divides
+  that data symbol's post-EQ variance by `w_i` (`equalizer.rs` lines 1410–1416,
+  1552–1558, and 1876–1906). A blanked UW symbol is not weighted at all, because the
+  weight is read only for data indices `n_uw + k * n_block + i`. Neighboring data
+  symbols that absorb the FFT leakage keep full LLR confidence. TV-MMSE does scale
+  the observation. The committed G5 QRN modem decode happened at coherence 0.993, so
+  it used this FFT path and still passed; a lighter UW-crash probe also decoded on
+  both `main` and this branch. The hole is the missing observation weight, not a
+  failed rescue on those two probes. Fix: apply the same `sqrt(w)` observation weight
+  to the FFT-FDE input symbols, including UW symbols, or switch the block to TV-MMSE
+  when any symbol in the block is erased. Add a regression where a zero-blanked UW
+  symbol leaves neighboring data LLRs over-confident without the fix.
+- Multi-RV turbo hard-locks a converged codeword even when CRC-32 has already failed.
+  `all_conv_bad_crc` skips the lock only when every codeword converged
+  (`harq.rs` lines 417–461). If some codewords converged and CRC-32 failed, those
+  codewords are fed back as ±20 and later turbo passes cannot revise them. A false
+  LDPC convergence on one codeword then stays locked. Fix: keep extrinsic LLRs for
+  every codeword until CRC-32 passes, and add a regression where one falsely
+  converged codeword must remain revisable.
+
+**Low:**
+- The QRN and keyed-CW tests are named and messaged as 16-APSK
+  (`modem.rs` lines 2458, 2532, 2574, and 2642), but both encode `GearId::G5`, which
+  is 32-APSK R3/4. The PR text correctly says 32-APSK. Rename the tests and the
+  assert strings.
+- `fading_tv_mmse_dd_cir_and_joint2_harq_turbo_handle_erased_crashes_cleanly` accepts
+  an RV0-only decode (`modem.rs` lines 2794–2808). It does not require the joint2
+  RV0+RV1+RV2 path named in the test. Force RV0 and RV1 to fail, or assert
+  `harq_combined` and `harq_rv_count`.
+- On the 20 WPM keyed-CW probe, deep key-up interiors were not all exact `0.0`
+  (about 15% of interior symbols above `1e-3`, max `excess_isr` 0.036). Key-down
+  interiors stayed marked (mean 0.021), which matches the residual model in the PR.
+  The unit test only checks 256-symbol keying. Extend that test to 20 WPM and assert
+  a bound on deep key-up `excess_isr`.
+- `periodic_qsb_20s` still PASSes, and the claimed `n_GL2` and EVM gains reproduced,
+  but goodput fell from 1023.5 to 978.2 bps and transfer time rose from 78.16 s to
+  81.78 s versus `main`. Record that trade, or keep the previous goodput if the
+  extra turbo work is what lengthened the transfer.
+
+**Residual:**
+- The Python decoder does not include this receiver DSP. Wire format is unchanged, so
+  a Python receiver still decodes the same bursts and does not get the QRN, keyed-CW,
+  or multi-RV turbo gains.
+- Windows x64 and macOS ARM64 CI had not finished when these notes were written.
+- The PR's 740 workspace-test count was not reproduced here; this host counted 730
+  passed and 1 ignored, with 0 failures.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
