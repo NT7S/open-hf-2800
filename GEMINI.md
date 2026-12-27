@@ -2293,6 +2293,109 @@ was not edited. The PR is now 2 commits, 12 files, +3722/−90 versus `main`
   when hopping is not running (`state.rs` lines 3727–3742). That is safer
   than retuning under PTT, and it is broader than the hop abort fix.
 
+## PR #161 (graceful DISCONNECT flush and headless port fallback): review notes (2026-12-27)
+
+Reviewed `fix/issues-154-155-disconnect-and-headless-ports` at `6458f83`
+against `main` (`8aac64c`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 3 commits, 10 files, +1304/−93. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- `disconnect()` on a `CONNECTED` session with `1..=2048` pending stream TX
+  bytes, and with neither TX Hold nor calibration active, arms
+  `pending_graceful_disconnect` for `clamp(3 * ack_timeout_sec, 2.0, 15.0)` s
+  and leaves `in_flight` alone (`engine.rs` lines 3949–3975). The tick then
+  sends `DISCONNECT` only after those bytes drain, the deadline expires, TX
+  Hold/calibration starts, or a later write pushes pending TX over 2048 B
+  (`engine.rs` lines 12908–12939). Idle disconnects, `CONNECTING` cancels,
+  bulk `> 2048` B, and `abort()` still tear down immediately. `abort()`
+  clears the pending flush through `reset_session_state_locked`
+  (`engine.rs` lines 1478, 4012–4013). Python matches (`link_engine.py`
+  lines 1267–1332, 1216–1231).
+- The Winlink hangup path skips `abort()` while `is_disconnecting()` is true,
+  so a control-socket close during the `FQ\r` flush does not drop the closing
+  message (`winlink.rs` lines 842–851; `winlink_shim.py` lines 588–596).
+  `DISCONNECT` yields 25 ms only when a data client is connected and Winlink
+  stream unacked bytes are still 0 (`winlink.rs` lines 1054–1066;
+  `winlink_shim.py` lines 720–730). The hangup regression writes `FQ\r`,
+  sends `DISCONNECT`, closes both sockets, and requires the peer to receive
+  `FQ\r` (`winlink.rs` lines 1993–2052). That test passed.
+- While the flush is pending the link stays `CONNECTED`, so Winlink `BUFFER`
+  still reports stream-5 unacked bytes (`winlink.rs` lines 343–345, 376–379).
+  `DISCONNECTED` is still emitted only on the later `IDLE` transition
+  (`winlink.rs` lines 347–359). EOT CW ID still starts only after the
+  `DISCONNECT` frame is sent (`engine.rs` lines 8664–8688).
+- Stale-session recovery now also answers a matching `SACK` while `IDLE`
+  (`engine.rs` lines 10994–11015, 8222–8288). The reply requires `LISTEN ON`,
+  no TX Hold, `session_id != 0`, the last disconnected peer and session id,
+  a 120 s window, and a 6 s rate limit. Reply `src` is `frame.dst` when that
+  destination is a real local address, so `MYCALL HB9AK HB9AK-10` keeps the
+  session alias (`engine.rs` lines 8261–8266). Python matches
+  (`link_engine.py` lines 5190–5231, 6928–6936). Adversarial probes passed:
+  `LISTEN OFF` suppresses the stale-`SACK` reply; `session_id == 0` is
+  ignored; a different peer is ignored; a stale `SACK` during a new session
+  does not disconnect; Winlink stream 5 `FQ\r` flushes before `DISCONNECT`.
+- Unpinned default API/telemetry bind failures fall back to ephemeral port 0.
+  Windows also treats `PermissionDenied` / `WSAEACCES` 10013 as unavailable
+  for ports `>= 1024` (`main.rs` lines 479–493, 1354–1366, 1464–1483).
+  Explicit CLI or `client.toml` ports still fail fast. `ClientConfig` keeps
+  optional `api_port` / `telemetry_port` and omits them when unset
+  (`config.rs` lines 137–142). The GUI save round-trip test passed
+  (`config.rs` lines 2108–2126). Two headless daemons with distinct Winlink
+  ports coexist, and pinned collisions exit (`modemd_integration_tests.rs`
+  lines 1258–1503). `WINDOWS.md` line 173 documents the multi-instance
+  launch.
+- Local `cargo test --workspace --release --locked`: **754 passed, 0 failed,
+  1 ignored**. Local `cargo clippy --workspace --all-targets --locked --
+  -D warnings`: exit 0. The only clippy output was the existing `ohf-igate`
+  unused `chrono` dependency warning. Python: `test_skywave_acm_fixes.py`,
+  `test_issue62_shared_radio.py`, `test_wave4_l2_v2.py`,
+  `test_wave1_safety_compliance.py`, `test_rx_queue_backpressure.py`,
+  `test_m3_review_hardening.py`, `test_phase3.py`,
+  `test_m2_review_hardening.py`, and `test_header_consistency.py` passed.
+  `test_wave2_l2_reliability.py` flaked locally on the unchanged fade tests
+  (3 of 6 runs failed; one `main` run passed). GitHub Python CI on `6458f83`
+  succeeded.
+- GitHub CI on `6458f83`: Linux Native Rust/Clippy/Interop, Linux ARM64 NEON,
+  Python, Linux x86_64, Arch, Windows x64, and Linux ARM64 smoke tests
+  succeeded. The macOS ARM64 smoke job was cancelled at 2026-12-27 11:33 AM PT
+  after waiting with no runner assigned (`runner_id` 0, no steps). The
+  release publish job was skipped. `mergeable_state` was `unstable` because
+  of that cancelled macOS job.
+
+**Still open:**
+- **Medium:** after the flush, `DISCONNECT` is still a single fire-and-forget
+  control frame. `begin_disconnect_tx_locked` queues one `DISCONNECT` and
+  clears `in_flight` (`engine.rs` lines 1648–1691). Once that frame is sent,
+  the engine leaves `DISCONNECTING` without waiting for a peer `SACK`
+  (`engine.rs` lines 8664–8690). Issue #154's planned fix asked for a
+  `DISCONNECT` `SACK` and a retry. The new stale-`SACK` / stale-`DATA` reply
+  recovers only if the peer transmits again (`engine.rs` lines 8222–8288).
+  A quiet peer that missed the one `DISCONNECT` still waits for its
+  inactivity timer. Retry `DISCONNECT` for a bounded number of attempts, or
+  keep answering until the peer goes idle, without changing the on-air frame
+  layout. Add a regression that drops the first `DISCONNECT` after `FQ\r`
+  has been delivered and requires the peer to leave `CONNECTED`.
+- **Low:** the 25 ms cross-socket yield is best-effort (`winlink.rs` lines
+  1059–1065). If `FQ\r` is still unread on the data socket when the yield
+  ends, `disconnect()` sees 0 pending bytes and tears down immediately. The
+  later data-socket write can then queue `FQ\r` after teardown. Wait until
+  the data socket has been drained, or arm the flush from the Winlink shim
+  when a data client is connected, instead of relying on a fixed sleep.
+- **Low:** a Winlink bind collision still logs a warning and continues with
+  the TNC disabled (`main.rs` lines 1803–1816). After the API/telemetry
+  fallback, a second `--portable` instance that kept the default `8300`/`8301`
+  ports can print `OHF_READY` while BPQ32 cannot connect. `WINDOWS.md` line
+  173 already says to give each folder its own `winlink_ctrl_port`. Fail
+  startup when Winlink is enabled and those ports cannot bind, or fall back
+  the same way the API ports do.
+- **Low:** the committed `LISTEN OFF` test covers stale `DATA`, not a stale
+  session `SACK` (`engine.rs` lines 16405–16478). The shared guard does
+  suppress the `SACK` reply; add that case next to the existing stale-`DATA`
+  assertion. The engine unit tests also send `FQ\r` on stream 4
+  (`engine.rs` line 22265); the Winlink hangup test covers stream 5.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
