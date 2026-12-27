@@ -2070,6 +2070,127 @@ match rejected a SACK from base call `K5CG` for a DGRAM sent to `K5CG-10`.
   Windows x64, and the macOS ARM64 rerun all succeeded. The first macOS ARM64
   job was cancelled.
 
+## PR #159 (OHFD band hopping and pre-QSY flush): review notes (2026-12-27)
+
+Reviewed `feat/ohfd-band-hopping` at `01560e7` against `main` (`75d562f`).
+Do the fixes on `feat/ohfd-band-hopping`. Every fix gets a regression test
+that fails without the fix. Review only: the feature branch was not edited.
+The change is 1 commit, 12 files, +3031/−85. Checks below ran on this review
+host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- Default hop mode is Coordinated UTC, default dwell 180 s, default settle 3 s,
+  and global `tx_enabled` defaults to false. Per-band TX defaults on 40m/20m
+  stay gated by that global flag (`ohfd_hop.rs` lines 186–187, 253–266, 411).
+- Start refuses offline modem, disabled OHFD RX, missing live CAT, non-IDLE
+  link, active TX, empty RX band set, and TX hop with `N0CALL`, unattended, or
+  TX Hold (`state.rs` lines 5859–5954). The controller test covers the CAT gate,
+  first `SET_FREQ`, manual `set_freq_hz`, VFO spin, single-shot refusal,
+  bandplan reload, and link activation (`lib.rs` lines 3161–3288).
+- Hopper QSY goes through `select_calling_preset_internal(..., Some(gen))`,
+  which skips the QSY if the hop generation changed or hopping is no longer
+  active, and refuses CAT QSY while TX is active (`state.rs` lines 7093–7114).
+  In-flight hop `OHFD_TX` sends `OHFD_ABORT` if hopping was cancelled
+  (`state.rs` lines 6460–6468). Single-shot OHFD TX is refused while hopping
+  (`state.rs` lines 5118–5124).
+- Listen-first TX placement waits `settle + 12 s` plus stagger and skips a
+  burst that cannot leave a 15 s post-TX guard (`ohfd_hop.rs` lines 721–741).
+  The unit test checks OHFD30 in 180 s and OHFD120 rejected in 120 s
+  (`ohfd_hop.rs` lines 1080–1092).
+- Pre-QSY flush tags the final scan with the old dial and sample time, clears
+  ring/decimator/dedup, and discards 2 s of post-QSY audio (`ohfd.rs` lines
+  835–869). The modemd test decoded `AA7US` once and required RF near
+  14.1476 MHz, not 40m (`ohfd.rs` lines 1591–1688). That test passed locally.
+- GUI and TUI both declare `UiFeature::OhfdBandHopping` (`ohf-gui/src/ui.rs`
+  lines 7431–7432; `ohf-tui/src/parity.rs` lines 118–119).
+- Local `cargo test --workspace --release --locked`: **747 passed, 0 failed,
+  1 ignored**. The 7 new tests all ran and passed. Local
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+  The only clippy output was the existing `ohf-igate` unused `chrono`
+  dependency warning. These match the PR claim. GitHub CI on `01560e7` was
+  still in progress at review time.
+
+**High:**
+- Coordinated UTC filters the canonical 10-band ring by the local Maidenhead
+  solar period, then falls back with `slot % active.len()` (`ohfd_hop.rs`
+  lines 531, 547–579). Default 20m/17m/15m/10m RX is night-disabled
+  (`ohfd_hop.rs` lines 186–192). The PR says solar filtering makes hopping
+  stations land on the same band together. At 2026-12-21 18:00Z, `CN85` is Day
+  and `JO62` is Night. On a 20m UTC slot a default Day station stays on 20m,
+  while a default Night station’s active set is only 40m and 30m and falls
+  back to 30m. The alignment test uses `CN85` for both stations and only
+  checks shared 40m/20m slots (`ohfd_hop.rs` lines 928–1012). Use one shared
+  band rule for Coordinated UTC, or drop the same-band claim and document that
+  each station follows its own solar mask. Add a two-grid regression that
+  fails on the current fallback.
+- Manual QSY and physical VFO motion stop hopping without aborting an on-air
+  hop burst. `set_freq_hz` calls `stop_ohfd_hop(..., false)` and then sends
+  `SET_FREQ` with no TX check (`state.rs` lines 3694, 3717). LinkStatus VFO
+  detection calls `ohfd_hop.stop` and does not abort TX (`state.rs` lines
+  1664–1671). `is_manual_qsy` is armed during `Transmitting` (`ohfd_hop.rs`
+  lines 823–836). `stop_ohfd_hop` can abort TX, but every caller passes
+  `false`. GUI Stop Hop and TUI `[h]` / `/ohfd hop stop` also pass `false`
+  (`deep_snr_tab.rs` line 1320; `ohf-tui/src/app.rs` line 994;
+  `commands.rs` line 714). `abort_ohfd_tx` does send `OHFD_ABORT`
+  (`state.rs` lines 5165–5168), and the global Abort path does too
+  (`state.rs` lines 3250–3261). A VFO spin or typed QSY during a hop burst
+  can leave the transmitter keyed after the dial moved. Abort hop TX before
+  any manual CAT change, and refuse `SET_FREQ` while OHFD TX is active, matching
+  `select_calling_preset_internal`.
+
+**Medium:**
+- The OHFD worker updates `last_dial_hz` only on a detected QSY, disable, or
+  timeout flush (`ohfd.rs` lines 810, 825, 864). The ordinary audio path
+  updates `last_sample_time` and never writes `last_dial_hz` (`ohfd.rs` lines
+  871–918). Slow tuning in steps under 100 Hz therefore accumulates against
+  the last hop frequency. A total shift of 100–149 Hz flushes the ring and
+  discards 2 s, while the hopper stays running because manual-QSY tolerance is
+  150 Hz (`ohfd_hop.rs` line 49; `ohfd.rs` line 31). Update `last_dial_hz` on
+  every sub-threshold block, and add a regression that walks 40 Hz steps
+  without flushing.
+- `dial_changed` treats any `Some <-> None` CAT transition as a QSY
+  (`ohfd.rs` lines 605–610). A brief missing `dial_freq_hz` flushes the ring
+  and discards 2 s even when the operator never left the band. Ignore a
+  transient `None` unless CAT is actually lost.
+- If the daemon accepts hop `OHFD_TX` but `ohfd_tx_active` stays false for
+  10 s, the hopper returns to Listening (`state.rs` lines 6187–6193). A later
+  dwell expiry can then attempt QSY. Hopper QSY is refused only after TX is
+  already active (`state.rs` lines 7111–7114). Keep the dwell in Transmitting
+  until the daemon reports TX start or a hard timeout, and do not QSY while a
+  hop TX command is outstanding.
+- A failed hopper `SET_FREQ` returns without stopping the hop
+  (`state.rs` lines 7166–7175). Status keeps the new target band while the rig
+  is still on the old dial. After settle and grace, the mismatch is reported as
+  a manual VFO change. Stop hopping immediately on a failed hopper QSY and say
+  that the CAT tune failed.
+- GUI Start Hop with TX enabled starts on one click (`deep_snr_tab.rs` lines
+  1117–1126). TUI `[h]` requires a second press within 3 s (`ohf-tui/src/app.rs`
+  lines 1005–1014). `/ohfd hop start` has no confirm (`commands.rs` lines
+  700–711). Require the same TX confirm on GUI and `/ohfd hop start`.
+- TUI hop start always passes `is_short_text=false` and empty text
+  (`ohf-tui/src/app.rs` line 1017; `commands.rs` line 702), so TUI hop TX is
+  always a beacon with an empty tag. GUI hop start uses the Deep-SNR TX schema
+  and text (`deep_snr_tab.rs` lines 1123–1126). Pass the TUI OHFD TX text
+  through the same start path.
+
+**Low:**
+- `6m` is in the UI band list and can be RX-enabled, but Coordinated UTC only
+  walks the 10-band HF ring (`ohfd_hop.rs` lines 54–60, 564–565). 6m appears
+  in UTC mode only as a fallback. Either add 6m to the UTC ring or hide it
+  from UTC RX selection.
+- TUI `/ohfd hop bands` can set RX/TX bands and cannot edit Sunrise/Day/Sunset/
+  Night flags (`commands.rs` lines 866–899). GUI can (`deep_snr_tab.rs` lines
+  1192–1212).
+- The new tests do not cover two different grids, sub-threshold dial drift,
+  `Some <-> None` CAT blips, failed hopper QSY, or TX abort on VFO/QSY.
+- LinkStatus, State, and several hop-thread stop paths call `ohfd_hop.stop`
+  without bumping `ohfd_hop_gen` (`state.rs` lines 1668, 1716, 6118–6159).
+  In-flight QSY still checks `ohfd_hop.active`, so this is currently contained.
+  Bump the generation on every stop so a late QSY cannot race a restart.
+- `start_ohfd_hop` does not refuse an already-active hop (`state.rs` lines
+  5833–6020). `/ohfd hop start` can restart a running hop. Refuse or document
+  restart.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
