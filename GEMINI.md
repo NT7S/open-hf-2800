@@ -1799,6 +1799,48 @@ Checks below ran on `cursor`, which is not `ghostwheel`.
 - The PR's 740 workspace-test count was not reproduced here; this host counted 730
   passed and 1 ignored, with 0 failures.
 
+## PR #152 recheck (`feat/v0.7-phy-harq-turbo-erasure` @ `cf047c9`)
+
+Rechecked the follow-up commit `cf047c9` (`fix(phy): address PR #152 review`) against
+the `e7314ca` notes above. The feature branch was not edited.
+
+**Addressed:**
+- Wide erased bursts with a UW CIR now switch to heteroscedastic TV-MMSE when any
+  symbol weight is below 0.85 (`equalizer.rs` `should_use_tv_mmse`). The PRE25
+  FFT-FDE fallback, used only when `tap_pdp` is empty, spreads a blanked UW erasure
+  onto the adjacent boundary data LLRs. The new test
+  `zero_blanked_uw_symbol_does_not_leave_boundary_data_llrs_overconfident` passed.
+- Multi-RV turbo no longer hard-locks a converged codeword while CRC-32 has failed.
+  Feedback stays on damped extrinsic LLRs. The new test
+  `multi_rv_turbo_revises_falsely_converged_codeword_when_crc_fails` passed, and the
+  independent G4 replay still rescues 3/16 seeds versus 0/16 for 1-pass linear HARQ.
+- The QRN and keyed-CW tests are renamed to 32-APSK. The fading test now requires
+  RV0 and RV0+RV1 to fail and asserts `harq_rv_count == 3`. Both passed.
+- The 20 WPM key-up gate was raised from `2.5 * p_bg` to `4.5 * p_bg`. On the same
+  modem probe, deep key-up interior `excess_isr` is now exact 0.0. The committed
+  20 WPM bound passed. QRN and keyed-CW modem decodes still succeed, with 10/10
+  versus 2/10 codewords.
+- Extended scorecard remains 27/27 PASS. `lbt_qrm_busy_hold` is still 2051 bps.
+  `summer_40m_qrn_18db` `mean_evm_db` is −17.87. `periodic_qsb_20s` goodput is
+  1022 bps and transfer time is 78.27 s, so the `e7314ca` goodput drop no longer
+  reproduces. `n_GL2` is 55.4% and `mean_evm_db` is −7.29.
+- `cargo clippy -p ohf-phy --all-targets --locked -- -D warnings` was clean.
+  Clean G4 at 20 dB still decodes with EVM −19.78 dB.
+
+**Still open:**
+- The fading-test assert text says RV0 should fail at 5 dB, but the channel is
+  built at 6.5 dB (`modem.rs` lines 2774–2776 and 2793–2794). The test itself
+  passed.
+- Linux ARM64 smoke test on `cf047c9` failed in
+  `ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle`
+  (`ohf-app` `sent_count` 4 versus 5). That commit does not touch `ohf-app`. The
+  same ARM64 smoke test passed on `e7314ca`, Linux Native Rust Tests passed on
+  `cf047c9`, and five local release reruns of the failing test passed. Treat it as
+  an unrelated flake unless a rerun fails again.
+- Windows x64, macOS ARM64, Linux x86_64, Arch, Linux ARM64 NEON tests, and
+  Python tests succeeded on `cf047c9`. The remaining red check is the Linux
+  ARM64 smoke-test flake above.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
