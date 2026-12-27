@@ -55,6 +55,10 @@ const MAX_UDP_APP_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ZERO_FILL_SEC: u64 = 15;
 /// Number of consecutive out-of-order RTP packets before treating the stream as restarted/resynced.
 const RTP_OOO_RESYNC_THRESHOLD: u32 = 16;
+/// Maximum future RTP packets buffered while waiting for a swapped/reordered packet.
+const RTP_REORDER_MAX_PACKETS: usize = 8;
+/// Maximum time to hold future RTP packets before declaring the missing sequence lost.
+const RTP_REORDER_HOLD_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
@@ -1084,6 +1088,19 @@ impl RtpStreamLock {
         }
     }
 
+    /// Returns `true` if the stream is already locked onto `ssrc` (with valid L16 PT if enforced).
+    fn is_locked_to(&self, payload_type: u8, ssrc: u32) -> bool {
+        if self.enforce_l16_pt && !is_l16_rtp_payload_type(payload_type) {
+            return false;
+        }
+        self.last_pkt.is_some() && self.locked_ssrc == Some(ssrc)
+    }
+
+    /// Refresh last-packet timestamp for an already-locked SSRC (e.g. post-lock empty RTP packet).
+    fn touch(&mut self, now: Instant) {
+        self.last_pkt = Some(now);
+    }
+
     /// Returns `(accepted, switched_to_new_ssrc, had_prior_packets)`.
     fn accept(&mut self, payload_type: u8, ssrc: u32, now: Instant) -> (bool, bool, bool) {
         if self.enforce_l16_pt && !is_l16_rtp_payload_type(payload_type) {
@@ -1230,6 +1247,20 @@ impl RtpContinuityTracker {
         let max_sane_gap = (self.rate_hz as usize).saturating_mul(600);
 
         if seq_diff == 1 {
+            // Post-lock empty-payload RTP packet: advance sequence without treating a repeated
+            // timestamp (`ts == prev_ts`) as a backward resync or injecting a phantom gap.
+            if pkt_samples == 0 && (ts_delta == 0 || ts == prev_ts) {
+                self.last_seq = Some(seq);
+                if ts_delta == 0 {
+                    self.last_ts = ts;
+                    self.last_pkt_samples = 0;
+                    self.ts_matches_samples = Some(true);
+                    self.last_non1to1_step = None;
+                }
+                self.last_rx_at = Some(now);
+                return RtpContinuityEvent::Contiguous;
+            }
+
             self.last_seq = Some(seq);
             self.last_ts = ts;
             self.last_pkt_samples = pkt_samples;
@@ -1305,6 +1336,164 @@ impl RtpContinuityTracker {
             curr_seq: seq,
             ts_delta,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BufferedRtpPacket {
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    payload_type: u8,
+    payload: Vec<u8>,
+    received_at: SystemTime,
+    rx_inst: Instant,
+}
+
+/// Small bounded RTP sequence reorder buffer (`RTP_REORDER_MAX_PACKETS`, `RTP_REORDER_HOLD_TIMEOUT`).
+///
+/// In-order packets pass through with zero added delay. When a forward sequence jump within the
+/// reorder window occurs (e.g. `10, 12, 11, 13` across a LAN/Wi-Fi hop), future packets are held
+/// briefly so the late swapped packet can be reassembled in order without declaring a false gap.
+/// Backward packets (older than `next_expected`) pass straight through to `RtpContinuityTracker`
+/// for duplicate / late out-of-order / stream-resync handling.
+struct RtpReorderBuffer {
+    next_expected: Option<u16>,
+    pending: Vec<BufferedRtpPacket>,
+    wait_started_at: Option<Instant>,
+}
+
+impl RtpReorderBuffer {
+    fn new() -> Self {
+        Self {
+            next_expected: None,
+            pending: Vec::with_capacity(RTP_REORDER_MAX_PACKETS),
+            wait_started_at: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_expected = None;
+        self.pending.clear();
+        self.wait_started_at = None;
+    }
+
+    fn sync_after_resync(&mut self, curr_seq: u16) {
+        self.pending.clear();
+        self.wait_started_at = None;
+        self.next_expected = Some(curr_seq.wrapping_add(1));
+    }
+
+    fn drain_contiguous(&mut self, mut expected: u16, out: &mut Vec<BufferedRtpPacket>) {
+        while let Some(pos) = self.pending.iter().position(|p| p.seq == expected) {
+            let p = self.pending.swap_remove(pos);
+            out.push(p);
+            expected = expected.wrapping_add(1);
+        }
+        self.next_expected = Some(expected);
+        self.wait_started_at = self.pending.iter().map(|p| p.rx_inst).min();
+    }
+
+    fn flush_earliest_contiguous(&mut self, out: &mut Vec<BufferedRtpPacket>) {
+        let Some(expected) = self.next_expected else {
+            return;
+        };
+        let Some(min_pos) = self
+            .pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| p.seq.wrapping_sub(expected) as i16)
+            .map(|(i, _)| i)
+        else {
+            self.wait_started_at = None;
+            return;
+        };
+        let earliest = self.pending.swap_remove(min_pos);
+        let next = earliest.seq.wrapping_add(1);
+        out.push(earliest);
+        self.drain_contiguous(next, out);
+    }
+
+    /// Returns `(packets_ready_in_order, dropped_buffered_duplicate)`.
+    fn push(&mut self, pkt: BufferedRtpPacket) -> (Vec<BufferedRtpPacket>, bool) {
+        let mut ready = Vec::new();
+        let Some(expected) = self.next_expected else {
+            self.next_expected = Some(pkt.seq.wrapping_add(1));
+            ready.push(pkt);
+            return (ready, false);
+        };
+
+        let diff = pkt.seq.wrapping_sub(expected) as i16;
+        if diff < 0 {
+            // Older than `next_expected`: pass directly to `RtpContinuityTracker` for
+            // Duplicate / OutOfOrder / Resync classification.
+            ready.push(pkt);
+            return (ready, false);
+        }
+
+        if diff == 0 {
+            let next = expected.wrapping_add(1);
+            ready.push(pkt);
+            self.drain_contiguous(next, &mut ready);
+            return (ready, false);
+        }
+
+        // Future packet (diff > 0).
+        if (diff as usize) > RTP_REORDER_MAX_PACKETS {
+            // Jump exceeds reorder window: flush any buffered packets in order, then release `pkt`.
+            self.flush_all_into(&mut ready);
+            self.next_expected = Some(pkt.seq.wrapping_add(1));
+            ready.push(pkt);
+            return (ready, false);
+        }
+
+        if self.pending.iter().any(|p| p.seq == pkt.seq) {
+            return (ready, true);
+        }
+
+        let now = pkt.rx_inst;
+        if self.wait_started_at.is_none() {
+            self.wait_started_at = Some(now);
+        }
+        self.pending.push(pkt);
+
+        if self.pending.len() >= RTP_REORDER_MAX_PACKETS
+            || self
+                .wait_started_at
+                .is_some_and(|t| now.duration_since(t) >= RTP_REORDER_HOLD_TIMEOUT)
+        {
+            self.flush_earliest_contiguous(&mut ready);
+        }
+        (ready, false)
+    }
+
+    fn flush_expired(&mut self, now: Instant) -> Vec<BufferedRtpPacket> {
+        let mut ready = Vec::new();
+        while self
+            .wait_started_at
+            .is_some_and(|t| now.duration_since(t) >= RTP_REORDER_HOLD_TIMEOUT)
+        {
+            self.flush_earliest_contiguous(&mut ready);
+        }
+        ready
+    }
+
+    fn flush_all_into(&mut self, out: &mut Vec<BufferedRtpPacket>) {
+        if let Some(expected) = self.next_expected {
+            self.pending
+                .sort_by_key(|p| p.seq.wrapping_sub(expected) as i16);
+        }
+        if let Some(last) = self.pending.last() {
+            self.next_expected = Some(last.seq.wrapping_add(1));
+        }
+        out.append(&mut self.pending);
+        self.wait_started_at = None;
+    }
+
+    fn flush_all(&mut self) -> Vec<BufferedRtpPacket> {
+        let mut out = Vec::new();
+        self.flush_all_into(&mut out);
+        out
     }
 }
 
@@ -1887,7 +2076,7 @@ where
         eprintln!("[ohfd-decode] warning: {w}");
     }
     socket
-        .set_read_timeout(Some(Duration::from_millis(200)))
+        .set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|e| format!("set UDP read timeout: {e}"))?;
 
     let (max_queue_bytes, max_queue_packets, effective_queue_sec) =
@@ -1945,118 +2134,204 @@ where
             let mut pkt_buf = vec![0u8; 65_536];
             let mut rtp_lock = RtpStreamLock::new(rtp_ssrc, enforce_l16_pt);
             let mut rtp_cont = RtpContinuityTracker::new(rate_hz);
+            let mut rtp_reorder = RtpReorderBuffer::new();
+            let mut pending_reader_events: Vec<ReaderEvent> = Vec::new();
+
+            let emit_ordered_rtp =
+                |pkt: BufferedRtpPacket,
+                 rtp_cont: &mut RtpContinuityTracker,
+                 rtp_reorder: &mut RtpReorderBuffer,
+                 pending_events: &mut Vec<ReaderEvent>| {
+                    let pkt_samples = pkt.payload.len() / frame_bytes;
+                    match rtp_cont.observe(pkt.seq, pkt.timestamp, pkt_samples, pkt.rx_inst) {
+                        RtpContinuityEvent::Contiguous => {}
+                        RtpContinuityEvent::Duplicate => {
+                            queue_reader.record_rtp_duplicate();
+                            return;
+                        }
+                        RtpContinuityEvent::OutOfOrder => {
+                            queue_reader.record_rtp_out_of_order();
+                            return;
+                        }
+                        RtpContinuityEvent::Gap {
+                            lost_packets,
+                            missing_samples,
+                            prev_seq,
+                            curr_seq,
+                            ts_delta,
+                        } => {
+                            pending_events.push(ReaderEvent::RtpGap {
+                                ssrc: pkt.ssrc,
+                                lost_packets,
+                                missing_samples,
+                                prev_seq,
+                                curr_seq,
+                                ts_delta,
+                            });
+                        }
+                        RtpContinuityEvent::Resync { prev_seq, curr_seq } => {
+                            rtp_reorder.sync_after_resync(curr_seq);
+                            pending_events.push(ReaderEvent::RtpResync {
+                                ssrc: pkt.ssrc,
+                                prev_seq,
+                                curr_seq,
+                            });
+                        }
+                    }
+                    // Post-lock empty-payload RTP packets advance sequence tracking cleanly without
+                    // queuing zero-byte audio items (any preceding events stay buffered for the
+                    // next audio packet).
+                    if pkt.payload.is_empty() {
+                        return;
+                    }
+                    let preceding_events = std::mem::take(pending_events);
+                    queue_reader.push(UdpPacketItem {
+                        payload: pkt.payload,
+                        received_at: pkt.received_at,
+                        rtp_meta: Some(RtpPacketMeta {
+                            ssrc: pkt.ssrc,
+                            payload_type: pkt.payload_type,
+                            sequence_number: pkt.seq,
+                            timestamp: pkt.timestamp,
+                        }),
+                        preceding_events,
+                        preceding_overrun: None,
+                    });
+                };
 
             while !stop_reader.load(Ordering::Acquire) {
                 match socket.recv(&mut pkt_buf) {
                     Ok(n) => {
                         let now_inst = Instant::now();
                         let now_sys = SystemTime::now();
-                        let mut preceding_events = Vec::new();
-                        let (payload, rtp_meta) = if rtp_enabled {
+                        if rtp_enabled {
                             let Some(rtp) = parse_rtp_packet(&pkt_buf[..n]) else {
                                 continue;
                             };
-                            // Ignore empty-payload RTP packets *before* SSRC lock/switch so they
-                            // never lock a stream or swallow a `ReaderEvent::SsrcSwitch`.
                             if rtp.payload.is_empty() {
-                                continue;
-                            }
-                            let (ok, locked_new, had_prior) =
-                                rtp_lock.accept(rtp.payload_type, rtp.ssrc, now_inst);
-                            if !ok {
-                                continue;
-                            }
-                            if locked_new {
-                                if pretty {
-                                    eprintln!(
-                                        "[ohfd-decode] locked onto RTP SSRC 0x{:08x} (PT={})",
-                                        rtp.ssrc, rtp.payload_type
-                                    );
-                                }
-                                if had_prior {
-                                    rtp_cont.reset();
-                                    preceding_events.push(ReaderEvent::SsrcSwitch {
-                                        new_ssrc: rtp.ssrc,
-                                        payload_type: rtp.payload_type,
-                                    });
-                                }
-                            }
-                            let pkt_samples = rtp.payload.len() / frame_bytes;
-                            match rtp_cont.observe(
-                                rtp.sequence_number,
-                                rtp.timestamp,
-                                pkt_samples,
-                                now_inst,
-                            ) {
-                                RtpContinuityEvent::Contiguous => {}
-                                RtpContinuityEvent::Duplicate => {
-                                    queue_reader.record_rtp_duplicate();
+                                // Ignore empty-payload RTP packets before locking or switching
+                                // SSRC so they never lock a stream or swallow an SsrcSwitch.
+                                // Once locked to this SSRC, still observe its sequence number so
+                                // the next audio packet does not look like a 1-packet gap.
+                                if !rtp_lock.is_locked_to(rtp.payload_type, rtp.ssrc) {
                                     continue;
                                 }
-                                RtpContinuityEvent::OutOfOrder => {
-                                    queue_reader.record_rtp_out_of_order();
+                                rtp_lock.touch(now_inst);
+                            } else {
+                                let (ok, locked_new, had_prior) =
+                                    rtp_lock.accept(rtp.payload_type, rtp.ssrc, now_inst);
+                                if !ok {
                                     continue;
                                 }
-                                RtpContinuityEvent::Gap {
-                                    lost_packets,
-                                    missing_samples,
-                                    prev_seq,
-                                    curr_seq,
-                                    ts_delta,
-                                } => {
-                                    preceding_events.push(ReaderEvent::RtpGap {
-                                        ssrc: rtp.ssrc,
-                                        lost_packets,
-                                        missing_samples,
-                                        prev_seq,
-                                        curr_seq,
-                                        ts_delta,
-                                    });
-                                }
-                                RtpContinuityEvent::Resync { prev_seq, curr_seq } => {
-                                    preceding_events.push(ReaderEvent::RtpResync {
-                                        ssrc: rtp.ssrc,
-                                        prev_seq,
-                                        curr_seq,
-                                    });
+                                if locked_new {
+                                    if pretty {
+                                        eprintln!(
+                                            "[ohfd-decode] locked onto RTP SSRC 0x{:08x} (PT={})",
+                                            rtp.ssrc, rtp.payload_type
+                                        );
+                                    }
+                                    if had_prior {
+                                        for prev in rtp_reorder.flush_all() {
+                                            emit_ordered_rtp(
+                                                prev,
+                                                &mut rtp_cont,
+                                                &mut rtp_reorder,
+                                                &mut pending_reader_events,
+                                            );
+                                        }
+                                        rtp_reorder.reset();
+                                        rtp_cont.reset();
+                                        pending_reader_events.push(ReaderEvent::SsrcSwitch {
+                                            new_ssrc: rtp.ssrc,
+                                            payload_type: rtp.payload_type,
+                                        });
+                                    }
                                 }
                             }
-                            (
-                                rtp.payload.to_vec(),
-                                Some(RtpPacketMeta {
-                                    ssrc: rtp.ssrc,
-                                    payload_type: rtp.payload_type,
-                                    sequence_number: rtp.sequence_number,
-                                    timestamp: rtp.timestamp,
-                                }),
-                            )
+
+                            let (ready, dropped_dup) = rtp_reorder.push(BufferedRtpPacket {
+                                seq: rtp.sequence_number,
+                                timestamp: rtp.timestamp,
+                                ssrc: rtp.ssrc,
+                                payload_type: rtp.payload_type,
+                                payload: rtp.payload.to_vec(),
+                                received_at: now_sys,
+                                rx_inst: now_inst,
+                            });
+                            if dropped_dup {
+                                queue_reader.record_rtp_duplicate();
+                            }
+                            for ordered in ready {
+                                emit_ordered_rtp(
+                                    ordered,
+                                    &mut rtp_cont,
+                                    &mut rtp_reorder,
+                                    &mut pending_reader_events,
+                                );
+                            }
+                            for expired in rtp_reorder.flush_expired(now_inst) {
+                                emit_ordered_rtp(
+                                    expired,
+                                    &mut rtp_cont,
+                                    &mut rtp_reorder,
+                                    &mut pending_reader_events,
+                                );
+                            }
                         } else {
                             if n == 0 {
                                 continue;
                             }
-                            (pkt_buf[..n].to_vec(), None)
-                        };
-
-                        queue_reader.push(UdpPacketItem {
-                            payload,
-                            received_at: now_sys,
-                            rtp_meta,
-                            preceding_events,
-                            preceding_overrun: None,
-                        });
+                            queue_reader.push(UdpPacketItem {
+                                payload: pkt_buf[..n].to_vec(),
+                                received_at: now_sys,
+                                rtp_meta: None,
+                                preceding_events: Vec::new(),
+                                preceding_overrun: None,
+                            });
+                        }
                     }
                     Err(ref e)
                         if e.kind() == io::ErrorKind::WouldBlock
                             || e.kind() == io::ErrorKind::TimedOut
                             || e.kind() == io::ErrorKind::Interrupted =>
                     {
+                        if rtp_enabled {
+                            for expired in rtp_reorder.flush_expired(Instant::now()) {
+                                emit_ordered_rtp(
+                                    expired,
+                                    &mut rtp_cont,
+                                    &mut rtp_reorder,
+                                    &mut pending_reader_events,
+                                );
+                            }
+                        }
                         continue;
                     }
                     Err(e) => {
+                        if rtp_enabled {
+                            for rem in rtp_reorder.flush_all() {
+                                emit_ordered_rtp(
+                                    rem,
+                                    &mut rtp_cont,
+                                    &mut rtp_reorder,
+                                    &mut pending_reader_events,
+                                );
+                            }
+                        }
                         close_guard.disarm();
                         queue_reader.mark_closed(Some(format!("UDP recv error: {e}")));
                         return;
                     }
+                }
+            }
+            if rtp_enabled {
+                for rem in rtp_reorder.flush_all() {
+                    emit_ordered_rtp(
+                        rem,
+                        &mut rtp_cont,
+                        &mut rtp_reorder,
+                        &mut pending_reader_events,
+                    );
                 }
             }
             close_guard.disarm();
@@ -2930,6 +3205,245 @@ mod tests {
         assert_eq!(seen_ssrcs, vec![0xBEEF]);
         assert_eq!(stats.rx_packets, 1);
         assert_eq!(stats.ssrc_switches, 0);
+    }
+
+    #[test]
+    fn rtp_reorder_buffer_unit_wraparound_duplicates_and_timeout_flush() {
+        let t0 = Instant::now();
+        let now_sys = SystemTime::now();
+        let mk = |seq: u16, dt_ms: u64| BufferedRtpPacket {
+            seq,
+            timestamp: (seq as u32).wrapping_mul(240),
+            ssrc: 0x1234,
+            payload_type: 122,
+            payload: vec![0u8; 480],
+            received_at: now_sys,
+            rx_inst: t0 + Duration::from_millis(dt_ms),
+        };
+
+        let mut rb = RtpReorderBuffer::new();
+        // 16-bit sequence wraparound swap: 65535, 1, 0, 2 -> exact [65535, 0, 1, 2]
+        let (r0, dup0) = rb.push(mk(65_535, 0));
+        assert!(!dup0);
+        assert_eq!(r0.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![65_535]);
+
+        let (r1, dup1) = rb.push(mk(1, 20));
+        assert!(!dup1);
+        assert!(r1.is_empty(), "seq 1 should wait briefly for missing seq 0");
+
+        // Duplicate of buffered future packet seq 1 is rejected cleanly.
+        let (r_dup, dup2) = rb.push(mk(1, 25));
+        assert!(dup2);
+        assert!(r_dup.is_empty());
+
+        // Missing seq 0 arrives -> emits [0, 1] in order immediately.
+        let (r2, dup3) = rb.push(mk(0, 30));
+        assert!(!dup3);
+        assert_eq!(r2.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![0, 1]);
+
+        let (r3, dup4) = rb.push(mk(2, 40));
+        assert!(!dup4);
+        assert_eq!(r3.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![2]);
+
+        // Truly lost packet seq 3: seq 4 waits until RTP_REORDER_HOLD_TIMEOUT expires.
+        let (r4, _) = rb.push(mk(4, 60));
+        assert!(r4.is_empty());
+        assert!(rb.flush_expired(t0 + Duration::from_millis(120)).is_empty());
+        let expired = rb.flush_expired(t0 + Duration::from_millis(165));
+        assert_eq!(expired.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![4]);
+    }
+
+    /// Reordered RTP packets within the reorder window (e.g. `10, 12, 11, 13`) are delivered in
+    /// order with zero false gaps; a packet arriving after the reorder window has flushed past it
+    /// is classified as `OutOfOrder` and dropped while the gap is zero-filled.
+    #[test]
+    fn udp_rtp_reorders_swapped_packets_without_gap_and_drops_late_after_window() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        let rx_addr = rx_sock.local_addr().expect("local_addr");
+        let rx_addr_str = rx_addr.to_string();
+
+        let opts = UdpRxOpts {
+            addr_str: &rx_addr_str,
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            rtp: true,
+            rtp_ssrc: Some(14_085),
+            enforce_l16_pt: true,
+            rate: 12_000,
+            fmt: SampleFormat::S16Be,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 10.0,
+        };
+        let mut scanner = StreamScanner::new(40, 120.0, OhfdRxConfig::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let observed_sync = Arc::new((Mutex::new(Vec::<u16>::new()), Condvar::new()));
+        let observed_sync_sender = Arc::clone(&observed_sync);
+
+        // Phase 1: swapped 10, 12, 11, 13 -> must arrive as [10, 11, 12, 13] (4 packets, 0 gaps).
+        // Phase 2: omit 14, send 15..=24 (10 packets > 8-pkt reorder cap) -> flushes gap 13->15,
+        // then send late seq 14 -> must be dropped as OutOfOrder (total 14 ingested packets).
+        let sender = thread::spawn(move || {
+            let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            let payload = vec![0u8; 480];
+            let send_seq = |seq: u16| {
+                let ts = (seq as u32) * 240;
+                let pkt = build_rtp_l16_packet(122, seq, ts, 14_085, &payload);
+                tx_sock.send_to(&pkt, rx_addr).expect("send rtp");
+            };
+
+            for seq in [10u16, 12, 11, 13] {
+                send_seq(seq);
+                thread::sleep(Duration::from_millis(5));
+            }
+            for seq in 15u16..=24 {
+                send_seq(seq);
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Wait until consumer has seen through seq 24 (proving reorder window flushed past 14).
+            {
+                let (lock, cv) = &*observed_sync_sender;
+                let mut seqs = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !seqs.contains(&24) {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, _) = cv.wait_timeout(seqs, rem).unwrap();
+                    seqs = g;
+                }
+            }
+            // Now send late seq 14 + trailing seq 25 so waiting for seq 25 guarantees late 14 was processed.
+            send_seq(14);
+            thread::sleep(Duration::from_millis(5));
+            send_seq(25);
+
+            let (lock, cv) = &*observed_sync_sender;
+            let mut seqs = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !seqs.contains(&25) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv.wait_timeout(seqs, rem).unwrap();
+                seqs = g;
+            }
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let stats = run_udp_socket_pipeline(
+            rx_sock,
+            &opts,
+            &mut scanner,
+            &stop,
+            |_sc, _window_end| {},
+            |item| {
+                let seq = item.rtp_meta.expect("RTP meta").sequence_number;
+                let (lock, cv) = &*observed_sync;
+                let mut seqs = lock.lock().unwrap();
+                seqs.push(seq);
+                cv.notify_all();
+            },
+        )
+        .expect("pipeline ok");
+
+        sender.join().expect("sender join");
+        let observed = observed_sync.0.lock().unwrap().clone();
+
+        let expected: Vec<u16> = [10, 11, 12, 13]
+            .into_iter()
+            .chain(15u16..=25)
+            .collect();
+        assert_eq!(observed, expected, "swapped 10,12,11,13 must be reordered; late 14 dropped");
+        assert_eq!(stats.rtp_gaps, 1, "only truly missed seq 14 should trigger a gap");
+        assert_eq!(stats.rtp_lost_packets, 1);
+        assert_eq!(stats.rtp_out_of_order, 1, "late seq 14 after gap must count as OOO");
+        assert_eq!(stats.zero_filled_samples, 240);
+        assert_eq!(stats.discontinuities, 1);
+    }
+
+    /// Post-lock empty-payload RTP packets advance sequence tracking without creating phantom gaps
+    /// or injecting silence (handling both advancing and repeated RTP timestamps).
+    #[test]
+    fn udp_rtp_post_lock_empty_payload_advances_sequence_without_false_gap() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        let rx_addr = rx_sock.local_addr().expect("local_addr");
+        let rx_addr_str = rx_addr.to_string();
+
+        let opts = UdpRxOpts {
+            addr_str: &rx_addr_str,
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            rtp: true,
+            rtp_ssrc: None,
+            enforce_l16_pt: true,
+            rate: 12_000,
+            fmt: SampleFormat::S16Be,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 10.0,
+        };
+        let mut scanner = StreamScanner::new(40, 120.0, OhfdRxConfig::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let observed_sync = Arc::new((Mutex::new(Vec::<u16>::new()), Condvar::new()));
+        let observed_sync_sender = Arc::clone(&observed_sync);
+
+        let sender = thread::spawn(move || {
+            let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            let audio = vec![0u8; 480];
+            // seq 20 (audio, ts=0) -> seq 21 (empty, ts=240) -> seq 22 (audio, ts=240)
+            // -> seq 23 (empty, repeated ts=240) -> seq 24 (audio, ts=480)
+            let pkts = [
+                build_rtp_l16_packet(122, 20, 0, 0xCAFE, &audio),
+                build_rtp_l16_packet(122, 21, 240, 0xCAFE, &[]),
+                build_rtp_l16_packet(122, 22, 240, 0xCAFE, &audio),
+                build_rtp_l16_packet(122, 23, 240, 0xCAFE, &[]),
+                build_rtp_l16_packet(122, 24, 480, 0xCAFE, &audio),
+            ];
+            for pkt in &pkts {
+                tx_sock.send_to(pkt, rx_addr).expect("send rtp");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (lock, cv) = &*observed_sync_sender;
+            let mut seqs = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seqs.len() < 3 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv.wait_timeout(seqs, rem).unwrap();
+                seqs = g;
+            }
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let stats = run_udp_socket_pipeline(
+            rx_sock,
+            &opts,
+            &mut scanner,
+            &stop,
+            |_sc, _window_end| {},
+            |item| {
+                let seq = item.rtp_meta.expect("RTP meta").sequence_number;
+                let (lock, cv) = &*observed_sync;
+                let mut seqs = lock.lock().unwrap();
+                seqs.push(seq);
+                cv.notify_all();
+            },
+        )
+        .expect("pipeline ok");
+
+        sender.join().expect("sender join");
+        let observed = observed_sync.0.lock().unwrap().clone();
+        assert_eq!(observed, vec![20, 22, 24]);
+        assert_eq!(stats.ingested_packets, 3);
+        assert_eq!(stats.rtp_gaps, 0, "post-lock empty RTP packets must not cause false gaps");
+        assert_eq!(stats.rtp_lost_packets, 0);
+        assert_eq!(stats.rtp_resyncs, 0);
+        assert_eq!(stats.discontinuities, 0);
+        assert_eq!(stats.zero_filled_samples, 0);
     }
 
     /// Issue #162 regression test #1:
