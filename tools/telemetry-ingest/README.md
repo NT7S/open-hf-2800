@@ -51,3 +51,21 @@ Each uploaded `.zip` contains:
 - `manifest.json` — schema version, `open-hf-2800` version, OS/arch, CAT rig model, coarse 4-char `rx_grid4`, `install_id`, event counts, and audio clip inventory.
 - `telemetry.jsonl` — strict allowlist of scrubbed PHY/L2/ACM/BUSY/propagation JSONL events (callsigns salted-SHA256 hashed, grids truncated to 4 chars, zero chat/files/filenames/passcodes/paths).
 - `audio/*.wav` *(only when the operator explicitly opts into audio clips)* — short 12 kHz mono 16-bit WAV clips of `BUSY` assert events, clear-channel background noise references, and failed bursts (when local failed-burst WAV saving is also enabled). **Privacy note:** unlike JSONL, raw RX audio waveforms are not hashed and can identify stations via decodable OHF headers, voice, CW, or other digital modes.
+
+## 4. Check Collection Progress & `v2` Retraining Readiness
+
+`inspect_r2.py` (Python 3.11+ stdlib only, zero pip dependencies) prints a live summary of uploaded bundles, unique stations, event kinds, ML-vs-Classic disagreements, audio clips, privacy audit flags, and `v2` retraining readiness gauges:
+
+```bash
+# Fast metadata-only summary straight from R2 (uses CLOUDFLARE_API_TOKEN or Wrangler login)
+python3 tools/telemetry-ingest/inspect_r2.py --fast
+
+# Deep-inspect 40 diverse bundles (caching zips locally for instant reruns)
+python3 tools/telemetry-ingest/inspect_r2.py --cache-dir /tmp/ohf-r2-cache
+
+# Deep-inspect EVERY bundle in R2 (incremental local cache)
+python3 tools/telemetry-ingest/inspect_r2.py --all --cache-dir ~/datasets/open-hf-2800/raw
+
+# Offline inspection of an rclone-synced directory
+python3 tools/telemetry-ingest/inspect_r2.py --local-dir ~/datasets/open-hf-2800/raw
+```

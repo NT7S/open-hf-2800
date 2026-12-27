@@ -14,6 +14,10 @@ Reframe immediately away from "another weak-signal propagation mode" toward **"c
    No WSPR Type-3 hash collisions, no 2-slot U4B pseudo-callsign tables, no 10-minute cycles. One 27–110 s frame carries a real 8-char callsign, SSID, 6-char grid (or `NO_FIX`), signed TX power down to **`-30 dBm` (1 µW)**, and typed telemetry across 8 schemas (Beacon+Caps, Balloon, Weather/Solar Site, APRS `T#` 4-ch analog + 6 digital bits, 6-char Short Text/POTA, Extended Call, Precision Pos, Raw 38-bit).
 3. **Sub-Noise Calling & Discovery Layer (Schema 0 `caps`):**
    Unlike WSPR (a dead-end one-way beacon), Schema 0's 8-bit `caps` bitmask (`QRP`, `POTA`, `SOTA`, `IGATE`, `BBS`, `WINLINK`, `WIDE`, `SPOTTER`) lets a station advertise live capabilities at −26 dB—including whether it is listening for full 2.8 kHz `open-hf-2800` ARQ QSOs, BBS mail, or Winlink relay.
+4. **Doppler-Adaptive 3-Tier Cycling (`OHFD30` / `OHFD60` / `OHFD120`):**
+   WSPR is permanently stuck at one fixed `1.4648 Hz` tone spacing—once twilight, 80m/40m NVIS, or polar/auroral Doppler spread exceeds `~1.5–2 Hz`, WSPR hits a hard brick wall even at high power. OHFD's 3-tier ladder (`6.25 Hz` / `3.125 Hz` / `1.5625 Hz`, all decoded simultaneously in one 200 Hz sub-band) lets beacons cycle `OHFD60 ↔ OHFD120` (or `OHFD30` on polar/disturbed paths), confirmed both in `ohf-deep-bench` Watterson sims and in our first 100 live spots (where `OHFD60` beat `OHFD120` by a median `+1.5 dB` on dusk/fading paths while `OHFD120` dug deeper to `-26.0 dB` on quiet paths).
+5. **Asynchronous Timing Jitter (Anti-Collision Spectral Efficiency):**
+   Because OHFD has no forced even-minute `:00` start boundary, beacons randomize **both** start time (jitter) and frequency offset inside the 200 Hz sub-band—eliminating WSPR's synchronized `:00` pileups and letting far more low-power transmitters share the band cleanly (backed by 3-pass cross-tier SIC on receive).
 
 ```mermaid
 flowchart LR
@@ -116,7 +120,7 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (free tier, dedicated repo
 
 | Channel | Angle / Deliverable |
 | :--- | :--- |
-| **Applied Etherics (Substack)** & **QRPedia** | 2-part feature: (1) *Why Weak-Signal Beacons Shouldn't Need GPS*; (2) *Build a Solar ATtiny3226 10 mW HF Weather Station That Plots on aprs.fi*. |
+| **Applied Etherics (Substack)** & **QRPedia** | 3-part feature series: (1) *Why Weak-Signal Beacons Shouldn't Need GPS*; (2) *Build a Solar ATtiny3226 10 mW HF Weather Station That Plots on aprs.fi*; (3) *Deep Dive (once proven on air): How OHFD Packs 2.4× WSPR's Payload into 110 Seconds Without Giving Up Sensitivity* (8-FSK orthogonality, QC-LDPC+OSD-3, Costas semi-coherent tracking, Doppler crossover, and live field data). |
 | **X (`@NT7S_Jason` / `@Etherkit`)** | Build-in-public clips: zoomed OHFD slow waterfall pulling out a `-25 dB` signal, breadboard/ATtiny3226 TX → live `aprs.fi` weather pin, tagging `@ok1hra` & QRP/SDR builders. |
 | **Direct Builder Outreach** | Dan (`OK1HRA` / IonoSpotter), Hans Summers (QRP Labs / QDX / QMX / U4B), pico-balloon groups (SF-HAB, UKHAS, Traquito), OpenWebRX+ & `wsprdaemon` / `KA9Q` communities. |
 | **Podcasts / YouTube / Press** | Pitch **Ham Radio Workbench** (`JTEncode` + ATtiny3226 + telemetry), **SolderSmoke** (homebrew sub-milliwatt QRP), **Tech Minds** (SDR skimmer demo), and **Hackaday** (clockless solar 10 mW HF weather station). |
@@ -138,4 +142,5 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (free tier, dedicated repo
 ## Follow-Up Notes (`v0.7.x` UX/UI Overhaul)
 
 - [ ] **Restart-required Setup clarity (`ohf-gui` & `ohf-tui`):** Clearly distinguish live-applied settings from settings that require a modem restart (iGate/fan-out toggles including `OHFD Directory (ohfd.org)`, PSKReporter, APRS-IS, SondeHub, ML telemetry, audio/CAT, Winlink/KISS)—e.g., show an explicit "Restart required" badge/banner whenever a restart-only setting is modified and prompt/highlight **Save & Restart Modem** so operators don't assume a checkbox took effect immediately. (Part of the broader `v0.7.x` UX/UI overhaul.)
+- [ ] **Deep SNR TX schema selector styling (`ohf-gui`):** Make the `Beacon` / `Short Text` (and future schemas) selector clearly read as a segmented toggle / radio group with a `"Type:"` label so operators don't mistake it for plain action pushbuttons.
 
