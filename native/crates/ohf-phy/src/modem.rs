@@ -9,11 +9,14 @@ use num_complex::Complex64;
 use ohf_proto::{GearId, BASEBAND_FS_HZ, USB_CARRIER_HZ};
 use thiserror::Error;
 
-use crate::blanker::{apply_pre_acq_qrn_blanker, apply_qrn_blanker, BlankerConfig};
+use crate::blanker::{
+    apply_pre_acq_qrn_blanker, apply_qrn_blanker, apply_qrn_blanker_with_erasure,
+    project_sample_erasures_to_excess_isr, BlankerConfig,
+};
 use crate::constellations::{get_constellation, map_bits};
 use crate::equalizer::{
-    doppler_hz_from_coherence, equalize_and_decode_blocks, equalize_and_decode_blocks_with_cir,
-    equalize_blocks_to_llrs, equalize_blocks_to_llrs_with_cir, estimate_preamble_wide_cir,
+    doppler_hz_from_coherence, equalize_and_decode_blocks_with_cir_and_rel,
+    equalize_blocks_to_llrs, equalize_blocks_to_llrs_with_cir_and_rel, estimate_preamble_wide_cir,
     estimate_uw_cirs, measure_uw_channel_metrics, summarize_h_profile_db, H_PROFILE_BINS,
 };
 use crate::filters::{
@@ -25,10 +28,10 @@ use crate::framing::{
     unpack_header, unpack_payload_with_crc32, unpack_short_sack, BeaconInfo, BurstHeader,
     FramingError, ShortSack, SHORT_SACK_FAST_BLOCKS, SHORT_SACK_ROBUST_BLOCKS,
 };
-use crate::harq::{get_ir_harq_codec, HarqSoftEntry};
+use crate::harq::{get_ir_harq_codec, HarqRvObservation, HarqSoftEntry};
 use crate::hum::{
     apply_narrowband_notches, cancel_uw_mains_hum, suppress_narrowband_qrm,
-    suppress_narrowband_qrm_with_omegas,
+    suppress_narrowband_qrm_with_details,
 };
 use crate::ldpc::get_ldpc_code;
 use crate::linalg::sample_symbols_fractional;
@@ -188,14 +191,31 @@ impl HarqRxResult {
 
 type SoftBufKey = (String, u16, GearId, u16);
 
-/// Post-notch symbol stream with its hum cancellation and UW channel metrics applied.
+/// Post-notch symbol stream with its hum cancellation, UW channel metrics, and optional
+/// per-symbol normalized excess interference-to-signal ratio (`excess_isr`) from QRN blanking
+/// and keyed CW subtraction.
 struct PreparedStream {
     all_rx_syms: Vec<Complex64>,
+    excess_isr: Option<Vec<f64>>,
     hum_f0: f64,
     hum_gain_db: f64,
     tau_rms_ms: f64,
     dop_coh: f64,
     est_dop_hz: f64,
+}
+
+fn combine_excess_isr(a: Option<&[f64]>, b: Option<&[f64]>) -> Option<Vec<f64>> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(va), None) => Some(va.to_vec()),
+        (None, Some(vb)) => Some(vb.to_vec()),
+        (Some(va), Some(vb)) => Some(
+            va.iter()
+                .zip(vb.iter())
+                .map(|(&x, &y)| (x + y).min(4.0))
+                .collect(),
+        ),
+    }
 }
 
 /// One candidate stream's soft-combining outcome (see the notch fallback in `decode_harq_baseband`).
@@ -588,6 +608,7 @@ impl HarqPhyModem {
     fn decode_header_with_combining(
         &mut self,
         hdr_rx_syms: &[Complex64],
+        hdr_sym_rel: Option<&[f64]>,
         hdr_blk: usize,
         n_data: usize,
         n_uw: usize,
@@ -597,7 +618,8 @@ impl HarqPhyModem {
         carrier_hz: f64,
         llr_clip: f64,
     ) -> (Option<BurstHeader>, f64, f64) {
-        let res = equalize_and_decode_blocks(
+        let cir_hdr = estimate_uw_cirs(hdr_rx_syms, hdr_blk, n_data, n_uw, l_pre, l_post);
+        let res = equalize_and_decode_blocks_with_cir_and_rel(
             hdr_rx_syms,
             hdr_blk,
             n_data,
@@ -611,6 +633,8 @@ impl HarqPhyModem {
             2,
             self.ldpc_max_iter,
             llr_clip,
+            &cir_hdr,
+            hdr_sym_rel,
         );
         let slot_key = (narrow, (carrier_hz / 50.0).round() as i32);
         if let Some(hdr) = unpack_header(&bits_to_bytes(&res.info_bits)) {
@@ -619,7 +643,7 @@ impl HarqPhyModem {
         }
 
         // Fresh single-burst header failed CRC-24Q: try Chase-combining with recent failed headers
-        let eq = equalize_blocks_to_llrs(
+        let eq = equalize_blocks_to_llrs_with_cir_and_rel(
             hdr_rx_syms,
             hdr_blk,
             n_data,
@@ -628,6 +652,8 @@ impl HarqPhyModem {
             l_post,
             ConstellationId::Pi2Bpsk,
             llr_clip,
+            &cir_hdr,
+            hdr_sym_rel,
         );
         let ldpc_hdr = get_ldpc_code(CodeRate::R1_4);
         let (_, inv_perm_hdr) = closed_form_interleaver(ldpc_hdr.n_bits, INTERLEAVER_TAG_HEADER);
@@ -885,10 +911,12 @@ impl HarqPhyModem {
             .ceil() as usize)
             .min(sig_clean.len());
         let mut hdr_blanked_frac = 0.0f64;
+        let mut hdr_erasure_mask: Option<Vec<f64>> = None;
         if hdr_hi > hdr_lo + 64 {
-            let (cleaned, bf) = apply_qrn_blanker(&rx_bb[hdr_lo..hdr_hi], &blk_cfg);
+            let (cleaned, bf, mask) = apply_qrn_blanker_with_erasure(&rx_bb[hdr_lo..hdr_hi], &blk_cfg);
             sig_clean[hdr_lo..hdr_hi].copy_from_slice(&cleaned);
             hdr_blanked_frac = bf;
+            hdr_erasure_mask = mask;
         }
 
         let bb_c1 = Self::derotate(&sig_clean, sync.cfo_hz, self.fs_bb);
@@ -923,13 +951,24 @@ impl HarqPhyModem {
         let cfo_so_far = sync.cfo_hz + hdr_fine_cfo;
         let bb_c2 = Self::derotate(&sig_clean, cfo_so_far, self.fs_bb);
         let mf_hdr = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
-        let hdr_rx_syms_raw = sample_symbols_fractional(
-            &mf_hdr,
-            hdr_start_bb,
-            geom.n_uw + geom.hdr_blocks * n_block,
-            geom.sps,
-        );
-        let (hdr_rx_syms, hdr_notches) = suppress_narrowband_qrm(&hdr_rx_syms_raw, narrow);
+        let hdr_n_syms = geom.n_uw + geom.hdr_blocks * n_block;
+        let hdr_rx_syms_raw = sample_symbols_fractional(&mf_hdr, hdr_start_bb, hdr_n_syms, geom.sps);
+        let (hdr_rx_syms, hdr_omegas, hdr_cw_isr) =
+            suppress_narrowband_qrm_with_details(&hdr_rx_syms_raw, narrow);
+        let hdr_notches = hdr_omegas.len();
+        let hdr_qrn_isr = hdr_erasure_mask.as_deref().map(|mask| {
+            project_sample_erasures_to_excess_isr(
+                mask,
+                hdr_lo,
+                hdr_start_bb,
+                hdr_n_syms,
+                geom.sps,
+                1.0,
+                0,
+            )
+        });
+        let hdr_excess_isr =
+            combine_excess_isr(hdr_qrn_isr.as_deref(), hdr_cw_isr.as_deref());
         let hdr_slot_key = (narrow, (carrier_hz / 50.0).round() as i32);
         let prev_hdr_soft = if narrow {
             self.hdr_soft_buf.get(&hdr_slot_key).cloned()
@@ -938,6 +977,7 @@ impl HarqPhyModem {
         };
         let (hdr_opt, est_snr_hdr, evm_hdr) = self.decode_header_with_combining(
             &hdr_rx_syms,
+            hdr_excess_isr.as_deref(),
             geom.hdr_blocks,
             geom.n_data,
             geom.n_uw,
@@ -1073,10 +1113,13 @@ impl HarqPhyModem {
             .min(rx_bb.len());
         let mut sig_clean = rx_bb.to_vec();
         let mut burst_blanked_frac = hdr_blanked_frac;
+        let mut burst_erasure_mask: Option<Vec<f64>> = None;
         if burst_hi > burst_lo + 64 {
-            let (cleaned, bf) = apply_qrn_blanker(&rx_bb[burst_lo..burst_hi], &blk_cfg);
+            let (cleaned, bf, mask) =
+                apply_qrn_blanker_with_erasure(&rx_bb[burst_lo..burst_hi], &blk_cfg);
             sig_clean[burst_lo..burst_hi].copy_from_slice(&cleaned);
             burst_blanked_frac = bf;
+            burst_erasure_mask = mask;
         }
         let bb_c2 = Self::derotate(&sig_clean, cfo_so_far, self.fs_bb);
         let mf_full_pre = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
@@ -1112,7 +1155,7 @@ impl HarqPhyModem {
         let bb_final = Self::derotate(&sig_clean, total_cfo, self.fs_bb);
 
         let est_drift_syms = sro_ppm.abs() * 1e-6 * ((trk_blocks * trk_n_block) as f64);
-        let (mf_final, start_final, sro_pre_params) =
+        let (mf_final, start_final, sro_pre_params, sro_anchor) =
             if est_drift_syms > 0.04 && sro_ppm.abs() > 2.0 && trk_full.uw_coherence >= 0.65 {
                 let origin_floor = pay_origin.floor().max(0.0) as usize;
                 let pre_pad = origin_floor.min(256);
@@ -1134,25 +1177,36 @@ impl HarqPhyModem {
                 total_cfo += trk_post.fine_cfo_hz;
                 let sub_derot = Self::derotate(&sub_corr, trk_post.fine_cfo_hz, self.fs_bb);
                 let mf = fast_matched_filter_bb(&sub_derot, geom.sps, geom.alpha, RRC_SPAN_SYM);
-                (mf, local_start, Some((rate_ratio, trk_post.fine_cfo_hz)))
+                (mf, local_start, Some((rate_ratio, trk_post.fine_cfo_hz)), anchor)
             } else {
                 let mf = fast_matched_filter_bb(&bb_final, geom.sps, geom.alpha, RRC_SPAN_SYM);
-                (mf, pay_origin, None)
+                (mf, pay_origin, None, 0usize)
             };
 
-        let all_rx_syms_raw = sample_symbols_fractional(
-            &mf_final,
-            start_final,
-            pgeom.n_uw + trk_blocks * trk_n_block,
-            geom.sps,
-        );
-        let (all_rx_syms_notched, notch_omegas) =
-            suppress_narrowband_qrm_with_omegas(&all_rx_syms_raw, narrow);
+        let total_trk_syms = pgeom.n_uw + trk_blocks * trk_n_block;
+        let all_rx_syms_raw =
+            sample_symbols_fractional(&mf_final, start_final, total_trk_syms, geom.sps);
+        let (all_rx_syms_notched, notch_omegas, cw_excess_isr) =
+            suppress_narrowband_qrm_with_details(&all_rx_syms_raw, narrow);
         let n_notches = notch_omegas.len();
+        let qrn_excess_isr = burst_erasure_mask.as_deref().map(|mask| {
+            let rr = sro_pre_params.map(|(r, _)| r).unwrap_or(1.0);
+            project_sample_erasures_to_excess_isr(
+                mask,
+                burst_lo,
+                start_final,
+                total_trk_syms,
+                geom.sps,
+                rr,
+                sro_anchor,
+            )
+        });
+        let notched_excess_isr =
+            combine_excess_isr(qrn_excess_isr.as_deref(), cw_excess_isr.as_deref());
         // The notcher can mistake a data-induced spectral line (long runs of identical payload
         // bytes; there is no TX scrambler) for CW QRM and notch the wanted signal. When it fired,
         // also keep the un-notched stream and fall back to it if the notched decode fails.
-        let prep_stream = |syms: &[Complex64]| -> PreparedStream {
+        let prep_stream = |syms: &[Complex64], excess_isr: Option<Vec<f64>>| -> PreparedStream {
             let (all_rx_syms, hum_f0, hum_gain_db) = cancel_uw_mains_hum(
                 syms,
                 trk_blocks,
@@ -1174,6 +1228,7 @@ impl HarqPhyModem {
             let est_dop_hz = doppler_hz_from_coherence(dop_coh, (trk_n_block as f64) / pgeom.baud);
             PreparedStream {
                 all_rx_syms,
+                excess_isr,
                 hum_f0,
                 hum_gain_db,
                 tau_rms_ms,
@@ -1181,9 +1236,9 @@ impl HarqPhyModem {
                 est_dop_hz,
             }
         };
-        let mut preps = vec![prep_stream(&all_rx_syms_notched)];
+        let mut preps = vec![prep_stream(&all_rx_syms_notched, notched_excess_isr)];
         if n_notches > 0 {
-            preps.push(prep_stream(&all_rx_syms_raw));
+            preps.push(prep_stream(&all_rx_syms_raw, qrn_excess_isr));
         }
         // Extract wide preamble symbols lazily on demand, applying SRO resampling + post-SRO fine
         // CFO derotation on a local window when SRO correction ran (so `sub_corr`/`mf_final` stays
@@ -1283,8 +1338,18 @@ impl HarqPhyModem {
         let mut best_turbo_fail_raw: Option<(f64, Vec<u8>)> = None;
         if (rv == 0 || rv == 3) && !has_existing {
             for (prep_idx, prep) in preps.iter().enumerate() {
-                let fast = equalize_and_decode_blocks(
-                    &prep.all_rx_syms[pay_start..],
+                let pay_syms = &prep.all_rx_syms[pay_start..];
+                let pay_isr = prep.excess_isr.as_deref().map(|r| &r[pay_start..]);
+                let cir_uw = estimate_uw_cirs(
+                    pay_syms,
+                    n_pay_blocks,
+                    pgeom.n_data,
+                    pgeom.n_uw,
+                    pgeom.l_pre,
+                    pgeom.l_post,
+                );
+                let mut fast = equalize_and_decode_blocks_with_cir_and_rel(
+                    pay_syms,
                     n_pay_blocks,
                     pgeom.n_data,
                     pgeom.n_uw,
@@ -1297,8 +1362,9 @@ impl HarqPhyModem {
                     turbo_passes,
                     self.ldpc_max_iter,
                     blk_cfg.llr_clip,
+                    &cir_uw,
+                    pay_isr,
                 );
-                let mut fast = fast;
                 let mut raw_bytes = bits_to_bytes(&fast.info_bits);
                 let (mut payload, mut pay_ok) =
                     unpack_payload_with_crc32(&raw_bytes, hdr.payload_len as usize);
@@ -1314,15 +1380,15 @@ impl HarqPhyModem {
                     if let Some(pre_syms) = get_pre_rx_syms(prep_idx, eff_coh) {
                         if let Some(cir_pre) = estimate_preamble_wide_cir(
                             &pre_syms,
-                            &prep.all_rx_syms[pay_start..],
+                            pay_syms,
                             n_pay_blocks,
                             geom.n_data,
                             geom.n_uw,
                             geom.l_pre,
                             geom.l_post,
                         ) {
-                            let alt = equalize_and_decode_blocks_with_cir(
-                                &prep.all_rx_syms[pay_start..],
+                            let alt = equalize_and_decode_blocks_with_cir_and_rel(
+                                pay_syms,
                                 n_pay_blocks,
                                 geom.n_data,
                                 geom.n_uw,
@@ -1336,6 +1402,7 @@ impl HarqPhyModem {
                                 self.ldpc_max_iter,
                                 blk_cfg.llr_clip,
                                 &cir_pre,
+                                pay_isr,
                             );
                             let alt_raw = bits_to_bytes(&alt.info_bits);
                             let (alt_pay, alt_ok) =
@@ -1399,17 +1466,28 @@ impl HarqPhyModem {
         }
 
         // Soft-buffer HARQ combining path (RV0 fail, or RV1/RV2/RV3 repair). Each candidate stream
-        // is combined into a copy of the soft entry; the first that passes CRC wins, otherwise the
-        // candidate with the best post-EQ EVM is the one kept in the HARQ buffer. PRE25 is only
-        // evaluated lazily when the 15-tap UW candidate fails CRC.
+        // is combined into a copy of the soft entry; when RV0+RV1/RV2/RV3 fails Pass 0 linear EQ,
+        // `decode_combined_with_turbo` runs up to `turbo_passes` iterations of Joint Multi-RV Turbo
+        // Soft-IC + BICM-ID across all stored RV observations. The first candidate that passes CRC
+        // wins; otherwise the candidate with the best post-EQ EVM is kept in the HARQ buffer.
         let base_entry = self.soft_buf.get(&key).cloned().unwrap_or_else(|| {
             HarqSoftEntry::new(hdr.seq_num, hdr.gear_id, hdr.payload_len, spec.code_rate, n_cw)
         });
         let plen = hdr.payload_len as usize;
         let mut chosen: Option<SoftCandidate> = None;
         for (idx, prep) in preps.iter().enumerate() {
-            let eq_uw = equalize_blocks_to_llrs(
-                &prep.all_rx_syms[pay_start..],
+            let pay_syms = &prep.all_rx_syms[pay_start..];
+            let pay_isr = prep.excess_isr.as_deref().map(|r| &r[pay_start..]);
+            let cir_uw = estimate_uw_cirs(
+                pay_syms,
+                n_pay_blocks,
+                pgeom.n_data,
+                pgeom.n_uw,
+                pgeom.l_pre,
+                pgeom.l_post,
+            );
+            let eq_uw = equalize_blocks_to_llrs_with_cir_and_rel(
+                pay_syms,
                 n_pay_blocks,
                 pgeom.n_data,
                 pgeom.n_uw,
@@ -1417,20 +1495,49 @@ impl HarqPhyModem {
                 pgeom.l_post,
                 spec.modulation,
                 blk_cfg.llr_clip,
+                &cir_uw,
+                pay_isr,
             );
             let eff_coh = if idx == 0 && !notch_omegas.is_empty() {
                 trk_full.uw_coherence.max(prep.dop_coh)
             } else {
                 trk_full.uw_coherence
             };
-            let mut eval_candidate = |eq: crate::equalizer::EqualizeLlrsResult, is_pre: bool| -> bool {
+            let mut eval_candidate = |eq: crate::equalizer::EqualizeLlrsResult,
+                                      cir_used: crate::equalizer::UwCirEstimate,
+                                      obs_n_data: usize,
+                                      obs_n_uw: usize,
+                                      obs_l_pre: usize,
+                                      obs_l_post: usize,
+                                      is_pre: bool|
+             -> bool {
                 let llrs_cw: Vec<f64> = inv_perm.iter().map(|&i| eq.llrs[i]).collect();
                 let mut entry = base_entry.clone();
                 entry.add_llrs(rv, &llrs_cw);
-                let (info_hat, _) =
-                    entry.decode_combined(self.ldpc_max_iter.max(35), blk_cfg.llr_clip);
+                entry.add_observation(HarqRvObservation {
+                    rv,
+                    rx_syms: pay_syms.to_vec(),
+                    n_blocks: n_pay_blocks,
+                    n_data: obs_n_data,
+                    n_uw: obs_n_uw,
+                    l_pre: obs_l_pre,
+                    l_post: obs_l_post,
+                    modulation: spec.modulation,
+                    cir: cir_used,
+                    excess_isr: pay_isr.map(|r| r.to_vec()),
+                    init_llrs: llrs_cw,
+                });
+                let (info_hat, _, pay_opt) = entry.decode_combined_with_turbo(
+                    self.ldpc_max_iter.max(40),
+                    blk_cfg.llr_clip,
+                    turbo_passes,
+                    plen,
+                );
                 let all_dec_bytes = bits_to_bytes(&info_hat);
-                let (payload, pay_ok) = unpack_payload_with_crc32(&all_dec_bytes, plen);
+                let (payload, pay_ok) = match pay_opt {
+                    Some(p) => (p, true),
+                    None => (Vec::new(), false),
+                };
                 let better = match &chosen {
                     None => true,
                     Some(c) => {
@@ -1459,21 +1566,29 @@ impl HarqPhyModem {
                 pay_ok
             };
 
-            if eval_candidate(eq_uw, false) {
+            if eval_candidate(
+                eq_uw,
+                cir_uw,
+                pgeom.n_data,
+                pgeom.n_uw,
+                pgeom.l_pre,
+                pgeom.l_post,
+                false,
+            ) {
                 break;
             }
             if let Some(pre_syms) = get_pre_rx_syms(idx, eff_coh) {
                 if let Some(cir_pre) = estimate_preamble_wide_cir(
                     &pre_syms,
-                    &prep.all_rx_syms[pay_start..],
+                    pay_syms,
                     n_pay_blocks,
                     geom.n_data,
                     geom.n_uw,
                     geom.l_pre,
                     geom.l_post,
                 ) {
-                    let eq_pre = equalize_blocks_to_llrs_with_cir(
-                        &prep.all_rx_syms[pay_start..],
+                    let eq_pre = equalize_blocks_to_llrs_with_cir_and_rel(
+                        pay_syms,
                         n_pay_blocks,
                         geom.n_data,
                         geom.n_uw,
@@ -1482,8 +1597,17 @@ impl HarqPhyModem {
                         spec.modulation,
                         blk_cfg.llr_clip,
                         &cir_pre,
+                        pay_isr,
                     );
-                    if eval_candidate(eq_pre, true) {
+                    if eval_candidate(
+                        eq_pre,
+                        cir_pre,
+                        geom.n_data,
+                        geom.n_uw,
+                        geom.l_pre,
+                        geom.l_post,
+                        true,
+                    ) {
                         break;
                     }
                 }
@@ -2327,6 +2451,374 @@ mod tests {
             (center_hi - center_lo) < 2.0,
             "flat AWGN un-shrunk center h_profile_db span should be <2 dB, got {:?}",
             res.ch_h_profile_db
+        );
+    }
+
+    #[test]
+    fn harq_multi_rv_turbo_soft_ic_rescues_marginal_16apsk_multipath() {
+        // Construct a harsh 2-path equal-power multipath channel (0 ms + 2.5 ms = 48 bb samples)
+        // where G4 (16-APSK R3/4) RV0+RV1 sits right in the marginal waterfall region: 1-pass
+        // linear HARQ combining (`turbo_passes = 1`) fails on several seeds while 3-pass Joint
+        // Multi-RV Turbo Soft-IC + BICM-ID (`turbo_passes = 3`) rescues them.
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x2026_0701_16A5_0001);
+        let payload = rng.bytes(420);
+        let tx0 = modem
+            .encode_harq_burst_default(&payload, GearId::G4, "NT7S", 55, 0)
+            .unwrap();
+        let tx1 = modem
+            .encode_harq_burst_default(&payload, GearId::G4, "NT7S", 55, 1)
+            .unwrap();
+
+        let apply_2path = |sig: &[Complex64], delay_samp: usize, phase_rad: f64| -> Vec<Complex64> {
+            let amp = std::f64::consts::FRAC_1_SQRT_2;
+            let g0 = Complex64::new(amp, 0.0);
+            let g1 = Complex64::new(amp * phase_rad.cos(), amp * phase_rad.sin());
+            let mut out = vec![Complex64::new(0.0, 0.0); sig.len() + delay_samp];
+            for (i, &s) in sig.iter().enumerate() {
+                out[i] += s * g0;
+                out[i + delay_samp] += s * g1;
+            }
+            out
+        };
+
+        let mut ok_linear = 0usize;
+        let mut ok_turbo = 0usize;
+        let mut rv0_failed_both = 0usize;
+        for seed in 0..16u64 {
+            let ph0 = 0.6 + 0.37 * (seed as f64);
+            let ph1 = 1.9 + 0.51 * (seed as f64);
+            let mp0 = apply_2path(&tx0.baseband_iq, 48, ph0);
+            let mp1 = apply_2path(&tx1.baseband_iq, 48, ph1);
+            let mut r_ch = TestRng(0xA5A5_0000_0001 + seed * 9973);
+            let iq0 = channel(&mp0, Some(13.0), None, &mut r_ch);
+            let iq1 = channel(&mp1, Some(13.0), None, &mut r_ch);
+
+            // Baseline: 1-pass linear HARQ (`turbo_passes = 1`)
+            let mut dec1 = HarqPhyModem::default();
+            let a0 = dec1.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 1, USB_CARRIER_HZ as f64);
+            if a0.payload_ok {
+                continue;
+            }
+            let a1 = dec1.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 1, USB_CARRIER_HZ as f64);
+
+            // PR 1: 3-pass Joint Multi-RV Turbo Soft-IC + BICM-ID (`turbo_passes = 3`)
+            let mut dec3 = HarqPhyModem::default();
+            let b0 = dec3.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+            if b0.payload_ok {
+                continue;
+            }
+            let b1 = dec3.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+
+            rv0_failed_both += 1;
+            if a1.payload_ok && a1.payload == payload {
+                ok_linear += 1;
+            }
+            if b1.payload_ok && b1.payload == payload {
+                ok_turbo += 1;
+            }
+        }
+        assert!(
+            rv0_failed_both >= 6,
+            "test setup should exercise HARQ combining (only {rv0_failed_both} RV0 failures)"
+        );
+        assert!(
+            ok_turbo > ok_linear,
+            "Joint Multi-RV Turbo Soft-IC must rescue more G4 multipath RV0+RV1 bursts than 1-pass linear HARQ (turbo={ok_turbo}/{rv0_failed_both}, linear={ok_linear}/{rv0_failed_both})"
+        );
+    }
+
+    #[test]
+    fn qrn_erasure_aware_llrs_rescue_32apsk_under_zero_blanked_lightning_crashes() {
+        // Inject repeated 24-sample (1.25 ms = 3 symbol) impulsive lightning crashes into a G5
+        // (32-APSK R3/4) burst at 18 dB SNR so InterpBlank zero-blanks ~7% of payload symbols.
+        // Without erasure weighting, zero-blanked symbols (`0+0j`) inject high-confidence bogus
+        // inner-ring LLRs into the 32-APSK demapper; with exact `excess_isr` variance inflation,
+        // they become soft erasures and LDPC recovers the frame.
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x2026_0701_57A7_0002);
+        let payload = rng.bytes(520);
+        let tx = modem
+            .encode_harq_burst_default(&payload, GearId::G5, "W7AW", 71, 0)
+            .unwrap();
+
+        let mut rx_iq = channel(&tx.baseband_iq, Some(18.0), None, &mut rng);
+        // Inject 32 zero-blank-triggering 24-sample lightning crashes across the payload region
+        // (keeping the preamble & header clean so we isolate payload equalization/demapping).
+        let pay_bb_start = 1500 + (256 + 32 + 6 * 128) * 8;
+        let pay_bb_end = rx_iq.len().saturating_sub(1600);
+        let n_crashes = 32usize;
+        let stride = ((pay_bb_end - pay_bb_start) / n_crashes).max(48);
+        for c_idx in 0..n_crashes {
+            let pos = pay_bb_start + 24 + c_idx * stride;
+            for k in 0..24 {
+                if pos + k < rx_iq.len() {
+                    let sign = if (k + c_idx) % 2 == 0 { 1.0 } else { -1.0 };
+                    rx_iq[pos + k] += Complex64::new(35.0 * sign, -35.0 * sign);
+                }
+            }
+        }
+
+        // Verify full modem decode succeeds with erasure-aware LLRs.
+        let mut dec = HarqPhyModem::default();
+        let res = dec.decode_harq_baseband(
+            &rx_iq,
+            DecodeMode::Wide,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            res.detected && res.header_ok && res.payload_ok && res.payload == payload,
+            "G5 32-APSK burst with {n_crashes} lightning crashes must decode via erasure-aware LLRs (blanked={:.3}, snr={:.1}, evm={:.1})",
+            res.blanked_fraction,
+            res.est_snr_db,
+            res.evm_db
+        );
+        assert!(res.blanked_fraction > 0.02);
+
+        // Directly verify on the exact same blanked payload symbols that `excess_isr = Some(...)`
+        // yields strictly more converged codewords than `excess_isr = None` (proving the gain
+        // comes from erasure-aware LLRs rather than blanking alone).
+        let (cleaned, _, mask_opt) = apply_qrn_blanker_with_erasure(&rx_iq, &BlankerConfig::default());
+        let mask = mask_opt.expect("lightning crashes must produce erasure mask");
+        let geom = mode_geom(false);
+        let mf = fast_matched_filter_bb(&cleaned, geom.sps, geom.alpha, RRC_SPAN_SYM);
+        let n_pay_blocks = tx.header.n_payload_blocks as usize;
+        let sync = res.sync.as_ref().expect("sync present");
+        let start_bb =
+            sync.payload_start_sample_bb + ((geom.hdr_blocks * geom.n_block()) * geom.sps) as f64;
+        let n_syms = geom.n_uw + n_pay_blocks * geom.n_block();
+        let pay_syms = sample_symbols_fractional(&mf, start_bb, n_syms, geom.sps);
+        let pay_isr = project_sample_erasures_to_excess_isr(&mask, 0, start_bb, n_syms, geom.sps, 1.0, 0);
+        let cir = estimate_uw_cirs(&pay_syms, n_pay_blocks, geom.n_data, geom.n_uw, geom.l_pre, geom.l_post);
+        let spec = gear_spec(GearId::G5);
+        let harq_codec = get_ir_harq_codec(spec.code_rate);
+        let n_cw = ((payload.len() + 4) * 8).div_ceil(harq_codec.k_bits());
+        let without = equalize_and_decode_blocks_with_cir_and_rel(
+            &pay_syms,
+            n_pay_blocks,
+            geom.n_data,
+            geom.n_uw,
+            geom.l_pre,
+            geom.l_post,
+            spec.modulation,
+            spec.code_rate,
+            n_cw,
+            1,
+            3,
+            40,
+            20.0,
+            &cir,
+            None,
+        );
+        let with = equalize_and_decode_blocks_with_cir_and_rel(
+            &pay_syms,
+            n_pay_blocks,
+            geom.n_data,
+            geom.n_uw,
+            geom.l_pre,
+            geom.l_post,
+            spec.modulation,
+            spec.code_rate,
+            n_cw,
+            1,
+            3,
+            40,
+            20.0,
+            &cir,
+            Some(&pay_isr),
+        );
+        let conv_without = without.converged.iter().filter(|&&b| b).count();
+        let conv_with = with.converged.iter().filter(|&&b| b).count();
+        assert!(
+            conv_with > conv_without && conv_with == n_cw,
+            "erasure-aware LLRs must rescue zero-blanked 32-APSK codewords (with={conv_with}/{n_cw}, without={conv_without}/{n_cw})"
+        );
+    }
+
+    #[test]
+    fn keyed_cw_erasure_aware_llrs_rescue_32apsk_under_strong_ook_qrm() {
+        // Inject a strong 20 WPM OOK-keyed CW interferer (+420 Hz, amplitude 1.0x signal RMS =
+        // 0 dB SIR) across a G5 (32-APSK R3/4) payload at 18 dB SNR. The Hann-window CW canceller
+        // removes steady key-down energy cleanly, leaving residual keying-edge transients that
+        // `cw_excess_isr` down-weights so LDPC converges cleanly.
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x2026_0701_C0DE_0003);
+        let payload = rng.bytes(520);
+        let tx = modem
+            .encode_harq_burst_default(&payload, GearId::G5, "K7CW", 83, 0)
+            .unwrap();
+
+        let mut rx_iq = channel(&tx.baseband_iq, Some(18.0), None, &mut rng);
+        let pay_bb_start = 1500 + (256 + 32 + 6 * 128) * 8;
+        let dot_samp = (0.060 * 19_200.0) as usize; // 20 WPM dit = 60 ms
+        for (i, slot) in rx_iq.iter_mut().enumerate().skip(pay_bb_start) {
+            let elem = (i - pay_bb_start) / dot_samp;
+            if elem.is_multiple_of(2) {
+                let ph = 2.0 * std::f64::consts::PI * 420.0 * (i as f64) / 19_200.0;
+                *slot += Complex64::new(ph.cos(), ph.sin()) * 1.0;
+            }
+        }
+
+        let mut dec = HarqPhyModem::default();
+        let res = dec.decode_harq_baseband(
+            &rx_iq,
+            DecodeMode::Wide,
+            250.0,
+            None,
+            3,
+            USB_CARRIER_HZ as f64,
+        );
+        assert!(
+            res.detected && res.header_ok && res.cw_notched_bins >= 1,
+            "expected keyed CW notcher to fire (hdr_ok={}, notches={})",
+            res.header_ok,
+            res.cw_notched_bins
+        );
+
+        let geom = mode_geom(false);
+        let mf = fast_matched_filter_bb(&rx_iq, geom.sps, geom.alpha, RRC_SPAN_SYM);
+        let n_pay_blocks = tx.header.n_payload_blocks as usize;
+        let sync = res.sync.as_ref().expect("sync present");
+        let start_bb =
+            sync.payload_start_sample_bb + ((geom.hdr_blocks * geom.n_block()) * geom.sps) as f64;
+        let n_syms = geom.n_uw + n_pay_blocks * geom.n_block();
+        let pay_syms_raw = sample_symbols_fractional(&mf, start_bb, n_syms, geom.sps);
+        let (pay_syms, omegas, cw_isr_opt) =
+            suppress_narrowband_qrm_with_details(&pay_syms_raw, false);
+        assert!(!omegas.is_empty());
+        let cw_isr = cw_isr_opt.expect("keyed OOK CW must emit excess_isr");
+        let cir = estimate_uw_cirs(&pay_syms, n_pay_blocks, geom.n_data, geom.n_uw, geom.l_pre, geom.l_post);
+        let spec = gear_spec(GearId::G5);
+        let harq_codec = get_ir_harq_codec(spec.code_rate);
+        let n_cw = ((payload.len() + 4) * 8).div_ceil(harq_codec.k_bits());
+        let without = equalize_and_decode_blocks_with_cir_and_rel(
+            &pay_syms,
+            n_pay_blocks,
+            geom.n_data,
+            geom.n_uw,
+            geom.l_pre,
+            geom.l_post,
+            spec.modulation,
+            spec.code_rate,
+            n_cw,
+            1,
+            3,
+            40,
+            20.0,
+            &cir,
+            None,
+        );
+        let with = equalize_and_decode_blocks_with_cir_and_rel(
+            &pay_syms,
+            n_pay_blocks,
+            geom.n_data,
+            geom.n_uw,
+            geom.l_pre,
+            geom.l_post,
+            spec.modulation,
+            spec.code_rate,
+            n_cw,
+            1,
+            3,
+            40,
+            20.0,
+            &cir,
+            Some(&cw_isr),
+        );
+        let conv_without = without.converged.iter().filter(|&&b| b).count();
+        let conv_with = with.converged.iter().filter(|&&b| b).count();
+        assert!(
+            conv_with > conv_without && res.payload_ok && res.payload == payload,
+            "keyed CW erasure-aware LLRs must rescue OOK-corrupted 32-APSK codewords (with={conv_with}/{n_cw}, without={conv_without}/{n_cw}, ok={})",
+            res.payload_ok
+        );
+    }
+
+    #[test]
+    fn fading_tv_mmse_dd_cir_and_joint2_harq_turbo_handle_erased_crashes_cleanly() {
+        // Exercise the TV-MMSE + DD-CIR + heteroscedastic `apply_tv_obs_weights` path AND
+        // 3-RV `joint2` (`RV0+RV1+RV2`) Multi-RV Turbo Soft-IC on a fast-fading 2-path channel
+        // (`coh < 0.92`, forcing `use_tv == true` and `allow_dd_cir == true`) plus lightning crashes.
+        let modem = HarqPhyModem::default();
+        let mut rng = TestRng(0x2026_0701_FAD3_0004);
+        let payload = rng.bytes(360);
+        let tx0 = modem
+            .encode_harq_burst_default(&payload, GearId::G3, "NT7S", 62, 0)
+            .unwrap();
+        let tx1 = modem
+            .encode_harq_burst_default(&payload, GearId::G3, "NT7S", 62, 1)
+            .unwrap();
+        let tx2 = modem
+            .encode_harq_burst_default(&payload, GearId::G3, "NT7S", 62, 2)
+            .unwrap();
+
+        let apply_fading_2path = |sig: &[Complex64], f_dop_hz: f64, ph0: f64| -> Vec<Complex64> {
+            let delay = 32usize; // 1.67 ms = 4 symbols
+            let amp = std::f64::consts::FRAC_1_SQRT_2;
+            let mut out = vec![Complex64::new(0.0, 0.0); sig.len() + delay];
+            for (i, &s) in sig.iter().enumerate() {
+                let t = (i as f64) / 19_200.0;
+                let a0 = 2.0 * std::f64::consts::PI * f_dop_hz * t + ph0;
+                let a1 = -2.0 * std::f64::consts::PI * (f_dop_hz * 1.15) * t - 0.7 * ph0;
+                let g0 = Complex64::new(amp * a0.cos(), amp * a0.sin());
+                let g1 = Complex64::new(amp * a1.cos(), amp * a1.sin());
+                out[i] += s * g0;
+                out[i + delay] += s * g1;
+            }
+            out
+        };
+
+        let mut iq0 = channel(&apply_fading_2path(&tx0.baseband_iq, 2.2, 0.3), Some(6.5), None, &mut rng);
+        let iq1 = channel(&apply_fading_2path(&tx1.baseband_iq, 2.2, 1.4), Some(6.5), None, &mut rng);
+        let iq2 = channel(&apply_fading_2path(&tx2.baseband_iq, 2.2, 2.5), Some(6.5), None, &mut rng);
+        // Inject 6 zero-blanked 16-sample lightning crashes inside RV0 payload to trigger TV-MMSE
+        // observation weighting + DD-CIR per-observation weighting.
+        let pay_lo = 1500 + (256 + 32 + 6 * 128) * 8;
+        for c in 0..6 {
+            let p = pay_lo + 400 + c * 1800;
+            for k in 0..16 {
+                if p + k < iq0.len() {
+                    iq0[p + k] += Complex64::new(30.0, -30.0);
+                }
+            }
+        }
+
+        let mut dec = HarqPhyModem::default();
+        let r0 = dec.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r0.header_ok, "RV0 fading header should decode");
+        assert!(
+            !r0.payload_ok,
+            "expected RV0 to fail at 5 dB fading so joint2 RV0+RV1+RV2 is exercised"
+        );
+        assert!(
+            r0.doppler_coherence < 0.95,
+            "expected fading coherence < 0.95, got {:.3}",
+            r0.doppler_coherence
+        );
+        assert!(r0.blanked_fraction > 0.0, "expected lightning crashes to trigger blanker");
+
+        let r1 = dec.decode_harq_baseband(&iq1, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(r1.header_ok, "RV1 fading header should decode");
+        assert!(
+            !r1.payload_ok,
+            "expected RV0+RV1 to fail at 5 dB fading so joint2 RV0+RV1+RV2 is exercised"
+        );
+
+        let r2 = dec.decode_harq_baseband(&iq2, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(
+            r2.header_ok
+                && r2.payload_ok
+                && r2.harq_combined
+                && r2.harq_rv_count == 3
+                && r2.payload == payload,
+            "fading TV-MMSE + joint2 (RV0+RV1+RV2) must decode cleanly (ok={}, combined={}, rv_cnt={}, snr={:.1})",
+            r2.payload_ok,
+            r2.harq_combined,
+            r2.harq_rv_count,
+            r2.est_snr_db
         );
     }
 }
