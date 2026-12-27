@@ -780,6 +780,7 @@ pub struct AppState {
     /// quick restart or double-click cannot fire two CQs back-to-back).
     pub(crate) last_auto_cq_tx_at: Option<Instant>,
     pub ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus,
+    pub ohfd_hop: crate::ohfd_hop::OhfdHopStatus,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
     pub gpu_adapter_info: Option<String>,
@@ -1057,6 +1058,7 @@ impl AppState {
             auto_cq: AutoCqStatus::default(),
             last_auto_cq_tx_at: None,
             ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus::default(),
+            ohfd_hop: crate::ohfd_hop::OhfdHopStatus::default(),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
             gpu_adapter_info: None,
@@ -1369,6 +1371,9 @@ impl AppState {
         if self.ohfd_repeat.active {
             self.ohfd_repeat.stop(reason);
         }
+        if self.ohfd_hop.active {
+            self.ohfd_hop.stop(reason);
+        }
         self.active_tnc_ports = None;
         self.recent_daemon_audio_alerts.clear();
         self.recent_link_audio_alerts.clear();
@@ -1656,6 +1661,17 @@ impl AppState {
                         }
                     }
                 }
+                if self.ohfd_hop.active {
+                    if let Some(d) = st.dial_freq_hz {
+                        if self.ohfd_hop.is_manual_qsy(d, Instant::now()) {
+                            let h = self.ohfd_hop.hop_count;
+                            self.ohfd_hop.stop(format!("Manual VFO tune ({h} hops)"));
+                            self.set_last_notice(
+                                "OHFD band hopping stopped: manual VFO change detected.",
+                            );
+                        }
+                    }
+                }
                 self.link_status = Some(*st);
                 self.narrow_auto_cq_gear_if_needed();
             }
@@ -1694,6 +1710,11 @@ impl AppState {
                     let reason = format!("Link active: {state} ({p})");
                     self.ohfd_repeat.stop(reason.clone());
                     self.set_last_notice(format!("OHFD repeat stopped: {reason}"));
+                }
+                if self.ohfd_hop.active && state != "IDLE" {
+                    let reason = format!("Link active: {state} ({p})");
+                    self.ohfd_hop.stop(reason.clone());
+                    self.set_last_notice(format!("OHFD band hopping stopped: {reason}"));
                 }
                 if let Some(st) = &mut self.link_status {
                     st.state = state;
@@ -2305,6 +2326,20 @@ impl AppState {
                 if self.ohfd_rx_log.len() >= 200 {
                     self.ohfd_rx_log.pop_front();
                 }
+                if self.ohfd_hop.active
+                    && self.ohfd_hop.phase != crate::ohfd_hop::OhfdHopPhase::Settling
+                {
+                    let rx_band = rec
+                        .rf_freq_hz
+                        .map(crate::adif::freq_to_band)
+                        .filter(|b| !b.is_empty());
+                    if let (Some(rb), Some(cb)) = (rx_band, self.ohfd_hop.current_band.as_deref()) {
+                        if rb.eq_ignore_ascii_case(cb) {
+                            self.ohfd_hop.rx_decodes_this_dwell =
+                                self.ohfd_hop.rx_decodes_this_dwell.saturating_add(1);
+                        }
+                    }
+                }
                 self.ohfd_rx_log.push_back(rec);
                 self.set_last_notice(summary);
             }
@@ -2697,6 +2732,7 @@ pub struct AppController {
     stream2_queue: Arc<Stream2RpcQueue>,
     auto_cq_gen: Arc<AtomicU64>,
     ohfd_repeat_gen: Arc<AtomicU64>,
+    ohfd_hop_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
     /// Whether an applied update restarts this program automatically (true for `ohf-gui`).
     /// Terminal frontends turn it off: a detached helper can't hand the user's terminal back.
@@ -2739,6 +2775,7 @@ impl AppController {
             stream2_queue: Arc::new(Stream2RpcQueue::new()),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
             ohfd_repeat_gen: Arc::new(AtomicU64::new(0)),
+            ohfd_hop_gen: Arc::new(AtomicU64::new(0)),
             update_relaunch: AtomicBool::new(true),
             wake_ui,
         }
@@ -3045,6 +3082,7 @@ impl AppController {
     fn stop_or_disconnect_locked(&self) {
         self.stop_auto_cq("Modem disconnected");
         self.stop_ohfd_repeat("Modem disconnected", false);
+        self.stop_ohfd_hop("Modem disconnected", false);
         let is_cal = self
             .state
             .lock()
@@ -3197,6 +3235,7 @@ impl AppController {
     pub fn connect_peer(&self, peer: String, gear: Option<String>, carrier_hz: Option<f32>) {
         self.stop_auto_cq("Connecting to peer");
         self.stop_ohfd_repeat("Connecting to peer", false);
+        self.stop_ohfd_hop("Connecting to peer", false);
         self.send_cmd_async(ControlCmd::Connect {
             peer: peer.trim().to_ascii_uppercase(),
             gear,
@@ -3213,9 +3252,14 @@ impl AppController {
         let send_ohfd_abort = {
             let st = self.state.lock().unwrap();
             st.ohfd_repeat.active
+                || st.ohfd_hop.active
                 || st.link_status.as_ref().is_some_and(|l| l.ohfd_tx_active)
         };
-        self.stop_ohfd_repeat("Aborted by operator", send_ohfd_abort);
+        self.stop_ohfd_repeat("Aborted by operator", false);
+        self.stop_ohfd_hop("Aborted by operator", false);
+        if send_ohfd_abort {
+            self.send_cmd_async(ControlCmd::OhfdAbort);
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Aborted active session / TX queue.");
@@ -3647,6 +3691,7 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
+        self.stop_ohfd_hop("Manual QSY", false);
         self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
         let my_gen = self.qsy_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let qsy_mu = Arc::clone(&self.qsy_mu);
@@ -3753,6 +3798,16 @@ impl AppController {
     pub fn set_tx_hold(&self, enabled: bool) {
         if enabled {
             self.stop_ohfd_repeat("TX Hold active", false);
+            let hop_uses_tx = self
+                .state
+                .lock()
+                .unwrap()
+                .ohfd_hop
+                .config
+                .tx_enabled;
+            if hop_uses_tx {
+                self.stop_ohfd_hop("TX Hold active", false);
+            }
         }
         // Optimistic update, reverted (like Override BUSY) if the modem is offline, errors, or refuses,
         // so the top bar never claims a Hold state the modem isn't in.
@@ -4365,6 +4420,7 @@ impl AppController {
 
     /// Switch the active regional bandplan profile, persist config, and apply live to `ohf-modemd`.
     pub fn set_bandplan_profile(&self, profile_id: &str) -> Result<String, String> {
+        self.stop_ohfd_hop("Bandplan profile changed", false);
         let (profile, enforce) = {
             let mut st = self.state.lock().unwrap();
             let entry = st
@@ -5040,7 +5096,7 @@ impl AppController {
         payload: serde_json::Value,
         offset_hz: Option<f32>,
     ) {
-        let (callsign, grid, pwr_dbm, backoff_db, repeat_active) = {
+        let (callsign, grid, pwr_dbm, backoff_db, repeat_active, hop_active) = {
             let st = self.state.lock().unwrap();
             (
                 st.config.callsign.trim().to_ascii_uppercase(),
@@ -5048,12 +5104,21 @@ impl AppController {
                 st.config.effective_ohfd_tx_power_dbm(),
                 st.config.ohfd_tx_backoff_db_clamped(),
                 st.ohfd_repeat.active,
+                st.ohfd_hop.active,
             )
         };
         if repeat_active {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice(
                 "Stop the active OHFD repeat sequence before sending a single-shot OHFD frame.",
+            );
+            (self.wake_ui)();
+            return;
+        }
+        if hop_active {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(
+                "Stop active OHFD band hopping before sending a single-shot OHFD frame.",
             );
             (self.wake_ui)();
             return;
@@ -5099,6 +5164,7 @@ impl AppController {
     /// without latching global TX Hold.
     pub fn abort_ohfd_tx(&self) {
         self.stop_ohfd_repeat("Aborted by operator", false);
+        self.stop_ohfd_hop("Aborted by operator", false);
         self.send_cmd_async(ControlCmd::OhfdAbort);
     }
 
@@ -5189,8 +5255,9 @@ impl AppController {
             }
         }
 
-        // Prevent Auto-CQ and OHFD Repeat from contending for PTT.
+        // Prevent Auto-CQ, Band Hopping, and OHFD Repeat from contending for PTT / CAT.
         self.stop_auto_cq("OHFD repeat started");
+        self.stop_ohfd_hop("OHFD repeat started", false);
 
         let now = Instant::now();
         let first_tier = cfg.tier_plan.tier_for_step(0).to_owned();
@@ -5736,6 +5803,779 @@ impl AppController {
         }
     }
 
+    /// Update and optionally persist the OHFD Band Hopping configuration.
+    pub fn update_ohfd_hop_config(
+        &self,
+        raw_cfg: crate::ohfd_hop::OhfdHopConfig,
+        persist: bool,
+    ) -> crate::ohfd_hop::OhfdHopConfig {
+        let mut cfg = raw_cfg.sanitized();
+        {
+            let mut st = self.state.lock().unwrap();
+            let profile = st.active_bandplan().profile.clone();
+            cfg.sync_with_profile(&profile);
+            st.config.ohfd_hop = cfg.clone();
+            if !st.ohfd_hop.active {
+                st.ohfd_hop.config = cfg.clone();
+            }
+        }
+        if persist {
+            self.save_config();
+        }
+        (self.wake_ui)();
+        cfg
+    }
+
+    /// Start attended OHFD Band Hopping (`Round-Robin`, `Coordinated UTC`, or `ML Smart Hop`).
+    ///
+    /// Defaults to RX-only (`cfg.tx_enabled == false`) and requires live CAT frequency control.
+    /// Any manual QSY, active L2 link, modem disconnect, or `OHFD_ABORT` immediately stops hopping.
+    pub fn start_ohfd_hop(
+        self: &Arc<Self>,
+        raw_cfg: crate::ohfd_hop::OhfdHopConfig,
+        is_short_text: bool,
+        text: String,
+    ) {
+        use crate::ohfd_hop::{
+            pick_next_hop_band, plan_dwell_tx_delay_sec, resolve_hop_candidates,
+            score_bands_for_ml_hop, OhfdHopMode, OhfdHopPhase, OhfdHopStatus,
+            OHFD_HOP_POST_TX_GUARD_SEC,
+        };
+        use crate::ohfd_seq::{
+            compute_step_drive_and_power, ohfd_tier_duration_sec, seed_jitter_rng,
+            OHFD_REPEAT_BUSY_RETRY_SEC,
+        };
+        use std::collections::HashMap;
+
+        let mut cfg = raw_cfg.sanitized();
+        let is_connected = self.conn.lock().unwrap().is_some();
+
+        let (candidates, profile_snap, ml_inputs) = {
+            let mut st = self.state.lock().unwrap();
+            let profile = st.active_bandplan().profile.clone();
+            cfg.sync_with_profile(&profile);
+            st.config.ohfd_hop = cfg.clone();
+
+            if !is_connected || !matches!(st.conn_state, ConnectionState::Connected { .. }) {
+                st.set_last_notice(
+                    "Modem is offline — start or connect the modem before starting OHFD band hopping.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            let Some(ls) = st.link_status.as_ref() else {
+                st.set_last_notice(
+                    "Waiting for daemon status before starting OHFD band hopping — try again in a moment.",
+                );
+                (self.wake_ui)();
+                return;
+            };
+            if !ls.ohfd_enabled.unwrap_or(st.config.ohfd_enabled) {
+                st.set_last_notice(
+                    "Enable OHFD RX listening before starting OHFD band hopping.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            if !ls.cat_live.unwrap_or(false) {
+                st.set_last_notice(
+                    "OHFD band hopping requires live CAT frequency control (enable rigctld / flrig / Kenwood CAT in Setup).",
+                );
+                (self.wake_ui)();
+                return;
+            }
+            if ls.state != "IDLE" {
+                let state_s = ls.state.clone();
+                st.set_last_notice(format!(
+                    "Cannot start OHFD band hopping while link session is {state_s}."
+                ));
+                (self.wake_ui)();
+                return;
+            }
+            let repeat_in_tx = st.ohfd_repeat.active
+                && matches!(
+                    st.ohfd_repeat.phase,
+                    crate::ohfd_seq::OhfdRepeatPhase::Launching { .. }
+                        | crate::ohfd_seq::OhfdRepeatPhase::Transmitting { .. }
+                );
+            if st.is_tx_active() || ls.ohfd_tx_active || repeat_in_tx {
+                st.set_last_notice("Wait for active TX / calibration to finish before starting band hopping.");
+                (self.wake_ui)();
+                return;
+            }
+
+            let candidates = resolve_hop_candidates(&profile, &cfg);
+            if candidates.is_empty() {
+                st.set_last_notice(
+                    "Enable at least one band for OHFD band hopping before starting.",
+                );
+                (self.wake_ui)();
+                return;
+            }
+
+            let any_tx_band = candidates.iter().any(|c| c.tx_enabled);
+            if cfg.tx_enabled {
+                if !any_tx_band {
+                    st.set_last_notice(
+                        "TX hopping is enabled, but no active band has TX checked — check TX on at least one band or turn TX off for RX-only.",
+                    );
+                    (self.wake_ui)();
+                    return;
+                }
+                let callsign = st.config.callsign.trim().to_ascii_uppercase();
+                if callsign.is_empty() || callsign == "N0CALL" {
+                    st.set_last_notice(
+                        "Set your callsign first (or switch band hopping to RX-only) before enabling TX hopping.",
+                    );
+                    (self.wake_ui)();
+                    return;
+                }
+                if ls.unattended {
+                    st.set_last_notice(
+                        "OHFD band hopping with TX enabled is refused in unattended mode (switch to RX-only).",
+                    );
+                    (self.wake_ui)();
+                    return;
+                }
+                if ls.tx_hold {
+                    st.set_last_notice(
+                        "Release TX Hold (or switch band hopping to RX-only) before starting.",
+                    );
+                    (self.wake_ui)();
+                    return;
+                }
+                let base_bk = st.config.ohfd_tx_backoff_db_clamped();
+                if let Some(msg) =
+                    ohfd_backoff_unsupported_notice(st.link_status.as_ref(), is_connected, base_bk)
+                {
+                    st.set_last_notice(msg);
+                    (self.wake_ui)();
+                    return;
+                }
+            }
+
+            let utc_now = chrono::Utc::now();
+            let my_grid = st.config.grid.clone();
+            let spots = if cfg.mode == OhfdHopMode::MlSmart {
+                crate::advisor::collect_live_spots(&st.heard, &st.ohfd_rx_log, utc_now)
+            } else {
+                Vec::new()
+            };
+            let solar = st.solar_indices.clone();
+            let pwr_dbm = st.config.pwr_dbm as f64;
+            (candidates, profile, (utc_now, my_grid, solar, pwr_dbm, spots))
+        };
+
+        // Run ML GBDT propagation scoring outside `self.state.lock()` so UI/waterfall stay responsive.
+        let (utc_now, my_grid, solar, pwr_dbm, spots) = ml_inputs;
+        let initial_scores = if cfg.mode == OhfdHopMode::MlSmart {
+            score_bands_for_ml_hop(&profile_snap, &my_grid, utc_now, &solar, pwr_dbm, &spots)
+        } else {
+            Vec::new()
+        };
+        let mut init_rng = seed_jitter_rng(self.ohfd_hop_gen.load(Ordering::SeqCst));
+        let Some(first_sel) = pick_next_hop_band(
+            cfg.mode,
+            &candidates,
+            cfg.dwell_sec,
+            utc_now,
+            &my_grid,
+            0,
+            None,
+            &HashMap::new(),
+            &initial_scores,
+            &mut init_rng,
+        ) else {
+            self.state
+                .lock()
+                .unwrap()
+                .set_last_notice("No valid bands available for OHFD band hopping.");
+            (self.wake_ui)();
+            return;
+        };
+
+        self.save_config();
+        // Prevent Auto-CQ, OHFD Repeat, and Band Hopping from contending for CAT / PTT.
+        self.stop_auto_cq("OHFD band hopping started");
+        self.stop_ohfd_repeat("OHFD band hopping started", false);
+
+        let now = Instant::now();
+        let mut init_rng = seed_jitter_rng(self.ohfd_hop_gen.load(Ordering::SeqCst) + 7);
+        let (tx_sched, tx_skip) = if first_sel.candidate.tx_enabled {
+            match plan_dwell_tx_delay_sec(
+                first_sel.dwell_sec,
+                cfg.settle_sec,
+                &cfg.tx_tier,
+                &mut init_rng,
+            ) {
+                Ok(delay_s) => (Some(now + Duration::from_secs(delay_s as u64)), None),
+                Err(reason) => (None, Some(reason)),
+            }
+        } else {
+            (None, None)
+        };
+
+        let my_gen = {
+            let mut st = self.state.lock().unwrap();
+            let gen_id = self.ohfd_hop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            st.ohfd_hop = OhfdHopStatus {
+                active: true,
+                config: cfg.clone(),
+                phase: OhfdHopPhase::Settling,
+                current_band: Some(first_sel.candidate.band.clone()),
+                current_dial_hz: Some(first_sel.candidate.dial_hz),
+                current_mode: Some(first_sel.candidate.mode),
+                current_reason: first_sel.reason.clone(),
+                solar_period: first_sel.solar_period,
+                hop_count: 1,
+                tx_count: 0,
+                rx_decodes_this_dwell: 0,
+                extended_this_dwell: false,
+                qsy_issued_at: Some(now),
+                next_hop_at: Some(now + Duration::from_millis(first_sel.dwell_ms)),
+                tx_scheduled_at: tx_sched,
+                tx_done_this_dwell: false,
+                tx_skipped_reason: tx_skip,
+                last_stop_reason: None,
+                band_scores: initial_scores,
+            };
+            let tx_lbl = if cfg.tx_enabled {
+                format!("RX+TX ({})", cfg.tx_tier)
+            } else {
+                "RX-only".to_owned()
+            };
+            let no_grid_note = if cfg.mode == OhfdHopMode::MlSmart && st.ohfd_hop.band_scores.is_empty() {
+                " (set your Maidenhead grid in Setup for ML propagation scoring)"
+            } else {
+                ""
+            };
+            st.set_last_notice(format!(
+                "OHFD band hopping started: {} · {} dwell · {} · first band {} ({:.3} MHz).{no_grid_note}",
+                cfg.mode.label(),
+                crate::ohfd_hop::format_hop_dwell_label(cfg.dwell_sec),
+                tx_lbl,
+                first_sel.candidate.band,
+                first_sel.candidate.dial_hz / 1e6,
+            ));
+            gen_id
+        };
+        self.select_calling_preset_internal(
+            first_sel.candidate.dial_hz,
+            first_sel.candidate.mode,
+            Some(my_gen),
+        );
+        (self.wake_ui)();
+
+        let ctrl_c = Arc::clone(self);
+        let text_clean = text.trim().to_owned();
+        let first_band = first_sel.candidate.band.clone();
+        let initial_utc_slot = first_sel.utc_slot;
+        let spawn_res = thread::Builder::new()
+            .name("ohf-ohfd-hop".into())
+            .spawn(move || {
+                let mut rng = seed_jitter_rng(my_gen ^ 0x484F_5050);
+                let mut last_ui_tick = Instant::now();
+                let mut last_visit_hop: HashMap<String, u32> = HashMap::new();
+                last_visit_hop.insert(first_band, 1);
+                let mut last_utc_slot: Option<u64> = initial_utc_slot;
+                let mut tx_launch_started_at: Option<Instant> = None;
+                let mut tx_prev_count: u64 = 0;
+
+                loop {
+                    if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+
+                    struct PendingHopSelect {
+                        hop_cfg: crate::ohfd_hop::OhfdHopConfig,
+                        my_grid: String,
+                        solar: crate::advisor::SolarIndices,
+                        pwr_dbm: f64,
+                        spots: Vec<crate::advisor::SpotObservation>,
+                        cur_band: Option<String>,
+                        next_idx: u32,
+                    }
+
+                    let mut hop_qsy: Option<(f64, CallingMode)> = None;
+                    let mut tx_dispatch: Option<(ControlCmd, u64)> = None;
+                    let mut pending_select: Option<PendingHopSelect> = None;
+                    let mut should_exit = false;
+                    let mut wake_now = false;
+
+                    {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if !st.ohfd_hop.active
+                            || ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
+                        {
+                            break;
+                        }
+                        let now = Instant::now();
+                        let conn_ok = matches!(st.conn_state, ConnectionState::Connected { .. });
+                        let ls_opt = st.link_status.clone();
+
+                        if !conn_ok {
+                            let h = st.ohfd_hop.hop_count;
+                            st.ohfd_hop.stop(format!("Modem disconnected ({h} hops)"));
+                            st.set_last_notice("OHFD band hopping stopped: modem disconnected.");
+                            should_exit = true;
+                            wake_now = true;
+                        } else if st.active_bandplan().profile.id != profile_snap.id {
+                            let h = st.ohfd_hop.hop_count;
+                            st.ohfd_hop.stop(format!("Bandplan changed ({h} hops)"));
+                            st.set_last_notice(
+                                "OHFD band hopping stopped: bandplan profile changed.",
+                            );
+                            should_exit = true;
+                            wake_now = true;
+                        } else if ls_opt.as_ref().is_some_and(|l| !l.cat_live.unwrap_or(false)) {
+                            let h = st.ohfd_hop.hop_count;
+                            st.ohfd_hop.stop(format!("CAT lost ({h} hops)"));
+                            st.set_last_notice(
+                                "OHFD band hopping stopped: live CAT connection lost.",
+                            );
+                            should_exit = true;
+                            wake_now = true;
+                        } else if ls_opt.as_ref().is_some_and(|l| l.state != "IDLE") {
+                            let s_name = ls_opt
+                                .as_ref()
+                                .map(|l| l.state.clone())
+                                .unwrap_or_default();
+                            let h = st.ohfd_hop.hop_count;
+                            st.ohfd_hop.stop(format!("Link active ({s_name}, {h} hops)"));
+                            st.set_last_notice(format!(
+                                "OHFD band hopping stopped: link session is {s_name}."
+                            ));
+                            should_exit = true;
+                            wake_now = true;
+                        } else if st.ohfd_hop.config.tx_enabled
+                            && ls_opt.as_ref().is_some_and(|l| l.unattended || l.tx_hold)
+                        {
+                            let why = if ls_opt.as_ref().is_some_and(|l| l.unattended) {
+                                "Unattended mode"
+                            } else {
+                                "TX Hold active"
+                            };
+                            let h = st.ohfd_hop.hop_count;
+                            st.ohfd_hop.stop(format!("{why} ({h} hops)"));
+                            st.set_last_notice(format!("OHFD band hopping stopped: {why}."));
+                            should_exit = true;
+                            wake_now = true;
+                        } else {
+                            let ls_tx_active = ls_opt.as_ref().is_some_and(|l| l.ohfd_tx_active);
+                            let any_tx_active = st.is_tx_active() || ls_tx_active;
+                            let ls_tx_count = ls_opt.as_ref().map(|l| l.ohfd_tx_count).unwrap_or(0);
+                            let settle_dur =
+                                Duration::from_secs(st.ohfd_hop.config.settle_sec as u64);
+
+                            // 1. Settling -> Listening
+                            if st.ohfd_hop.phase == OhfdHopPhase::Settling
+                                && st.ohfd_hop.qsy_issued_at.is_none_or(|t| {
+                                    now.saturating_duration_since(t) >= settle_dur
+                                })
+                            {
+                                st.ohfd_hop.phase = OhfdHopPhase::Listening;
+                                wake_now = true;
+                            }
+
+                            // 2. Transmitting completion tracking
+                            if st.ohfd_hop.phase == OhfdHopPhase::Transmitting {
+                                let elapsed = tx_launch_started_at
+                                    .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                                    .unwrap_or(0.0);
+                                let dur_cap =
+                                    ohfd_tier_duration_sec(&st.ohfd_hop.config.tx_tier) + 30.0;
+                                if (ls_tx_count > tx_prev_count && !ls_tx_active)
+                                    || (!ls_tx_active && elapsed > 10.0)
+                                    || elapsed > dur_cap
+                                {
+                                    st.ohfd_hop.phase = OhfdHopPhase::Listening;
+                                    tx_launch_started_at = None;
+                                    wake_now = true;
+                                }
+                            }
+
+                            // 3. Optional single TX during Listening phase (after listen-in + stagger)
+                            if st.ohfd_hop.phase == OhfdHopPhase::Listening
+                                && !st.ohfd_hop.tx_done_this_dwell
+                                && st.ohfd_hop.tx_scheduled_at.is_some_and(|t| now >= t)
+                                && !any_tx_active
+                            {
+                                let ignore_busy = ls_opt.as_ref().is_some_and(|l| l.ignore_busy);
+                                let wf_mask = if ignore_busy {
+                                    state_flags::PTT | state_flags::RX_SYNC
+                                } else {
+                                    state_flags::PTT | state_flags::BUSY | state_flags::RX_SYNC
+                                };
+                                let busy_now = (st.waterfall.state_flags & wf_mask) != 0
+                                    || ls_opt.as_ref().is_some_and(|l| {
+                                        (l.channel_busy && !l.ignore_busy)
+                                            || l.tx_waiting_busy
+                                            || l.pending_dgrams > 0
+                                            || l.tx_queue_bytes > 0
+                                    });
+                                let tier = st.ohfd_hop.config.tx_tier.clone();
+                                let burst_sec = ohfd_tier_duration_sec(&tier).ceil() as u64;
+                                let rem_sec = st
+                                    .ohfd_hop
+                                    .next_hop_at
+                                    .map(|t| t.saturating_duration_since(now).as_secs())
+                                    .unwrap_or(0);
+                                if rem_sec < burst_sec + (OHFD_HOP_POST_TX_GUARD_SEC as u64) {
+                                    st.ohfd_hop.tx_done_this_dwell = true;
+                                    st.ohfd_hop.tx_scheduled_at = None;
+                                    st.ohfd_hop.tx_skipped_reason =
+                                        Some("Not enough dwell time left for TX".to_owned());
+                                    wake_now = true;
+                                } else if busy_now {
+                                    st.ohfd_hop.tx_scheduled_at = Some(
+                                        now + Duration::from_secs(OHFD_REPEAT_BUSY_RETRY_SEC as u64),
+                                    );
+                                    wake_now = true;
+                                } else {
+                                    let base_bk = st.config.ohfd_tx_backoff_db_clamped();
+                                    let (step_bk, step_pwr) = compute_step_drive_and_power(
+                                        base_bk,
+                                        0.0,
+                                        st.config.pwr_dbm.min(60) as i8,
+                                        st.config.ohfd_tx_power_mode,
+                                        st.config.ohfd_tx_power_dbm.clamp(-30, 60),
+                                    );
+                                    let callsign =
+                                        st.config.callsign.trim().to_ascii_uppercase();
+                                    if !callsign.is_empty()
+                                        && callsign != "N0CALL"
+                                        && ohfd_backoff_unsupported_notice(
+                                            ls_opt.as_ref(),
+                                            true,
+                                            step_bk,
+                                        )
+                                        .is_none()
+                                    {
+                                        let (base_call, ssid) = split_callsign_ssid(&callsign);
+                                        let grid = st.config.grid.trim().to_ascii_uppercase();
+                                        let (schema, payload) = if is_short_text {
+                                            (
+                                                4u8,
+                                                serde_json::json!({
+                                                    "kind": "short_text",
+                                                    "category": 0,
+                                                    "text": text_clean,
+                                                }),
+                                            )
+                                        } else {
+                                            (
+                                                0u8,
+                                                serde_json::json!({
+                                                    "kind": "beacon",
+                                                    "caps": 0,
+                                                    "tag": text_clean.to_ascii_uppercase(),
+                                                }),
+                                            )
+                                        };
+                                        let cmd = ControlCmd::OhfdTx {
+                                            tier,
+                                            callsign: Some(base_call),
+                                            ssid,
+                                            grid: if grid.is_empty() { None } else { Some(grid) },
+                                            power_dbm: step_pwr,
+                                            seq: None,
+                                            schema,
+                                            payload,
+                                            offset_hz: None,
+                                            tx_backoff_db: Some(step_bk),
+                                        };
+                                        tx_dispatch = Some((cmd, ls_tx_count));
+                                    } else {
+                                        st.ohfd_hop.tx_done_this_dwell = true;
+                                        st.ohfd_hop.tx_scheduled_at = None;
+                                    }
+                                }
+                            }
+
+                            // 4. Dwell expiry -> sticky extension (ML) or hop to next band
+                            //    Allow expiry to preempt `Settling` so short initial UTC slots
+                            //    still hop cleanly on the UTC boundary.
+                            if matches!(
+                                st.ohfd_hop.phase,
+                                OhfdHopPhase::Listening | OhfdHopPhase::Settling
+                            ) && !any_tx_active
+                                && st.ohfd_hop.next_hop_at.is_some_and(|t| now >= t)
+                            {
+                                let sticky_extend = st.ohfd_hop.config.mode == OhfdHopMode::MlSmart
+                                    && st.ohfd_hop.config.sticky_on_activity
+                                    && st.ohfd_hop.rx_decodes_this_dwell > 0
+                                    && !st.ohfd_hop.extended_this_dwell;
+                                if sticky_extend {
+                                    let ext = st.ohfd_hop.config.dwell_sec as u64;
+                                    let n_rx = st.ohfd_hop.rx_decodes_this_dwell;
+                                    st.ohfd_hop.extended_this_dwell = true;
+                                    st.ohfd_hop.next_hop_at =
+                                        Some(now + Duration::from_secs(ext));
+                                    st.ohfd_hop.current_reason =
+                                        format!("Sticky +1 slot ({n_rx} RX)");
+                                    wake_now = true;
+                                } else {
+                                    let utc_now = chrono::Utc::now();
+                                    let hop_cfg = st.ohfd_hop.config.clone();
+                                    let spots = if hop_cfg.mode == OhfdHopMode::MlSmart {
+                                        crate::advisor::collect_live_spots(
+                                            &st.heard,
+                                            &st.ohfd_rx_log,
+                                            utc_now,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    pending_select = Some(PendingHopSelect {
+                                        hop_cfg,
+                                        my_grid: st.config.grid.clone(),
+                                        solar: st.solar_indices.clone(),
+                                        pwr_dbm: st.config.pwr_dbm as f64,
+                                        spots,
+                                        cur_band: st.ohfd_hop.current_band.clone(),
+                                        next_idx: st.ohfd_hop.hop_count,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // Run ML scoring + next-band selection outside `self.state.lock()`.
+                    if let Some(ps) = pending_select {
+                        if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        let mut utc_now = chrono::Utc::now();
+                        if ps.hop_cfg.mode == OhfdHopMode::CoordinatedUtc {
+                            if let Some(prev_slot) = last_utc_slot {
+                                let (cur_slot, _) = crate::ohfd_hop::coordinated_utc_slot_ms(
+                                    utc_now,
+                                    ps.hop_cfg.dwell_sec,
+                                );
+                                if cur_slot <= prev_slot {
+                                    // Guard against minor NTP slew / timer jitter: step into next slot.
+                                    utc_now += chrono::Duration::seconds(2);
+                                }
+                            }
+                        }
+                        let candidates = resolve_hop_candidates(&profile_snap, &ps.hop_cfg);
+                        let scores = if ps.hop_cfg.mode == OhfdHopMode::MlSmart {
+                            score_bands_for_ml_hop(
+                                &profile_snap,
+                                &ps.my_grid,
+                                utc_now,
+                                &ps.solar,
+                                ps.pwr_dbm,
+                                &ps.spots,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let sel_opt = pick_next_hop_band(
+                            ps.hop_cfg.mode,
+                            &candidates,
+                            ps.hop_cfg.dwell_sec,
+                            utc_now,
+                            &ps.my_grid,
+                            ps.next_idx,
+                            ps.cur_band.as_deref(),
+                            &last_visit_hop,
+                            &scores,
+                            &mut rng,
+                        );
+                        let now_apply = Instant::now();
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        if !st.ohfd_hop.active
+                            || ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
+                        {
+                            break;
+                        }
+                        if let Some(sel) = sel_opt {
+                            let same_freq = st
+                                .ohfd_hop
+                                .current_dial_hz
+                                .is_some_and(|f| (f - sel.candidate.dial_hz).abs() < 10.0)
+                                && st.ohfd_hop.current_mode == Some(sel.candidate.mode);
+                            let (tx_s, tx_sk) = if sel.candidate.tx_enabled {
+                                match plan_dwell_tx_delay_sec(
+                                    sel.dwell_sec,
+                                    ps.hop_cfg.settle_sec,
+                                    &ps.hop_cfg.tx_tier,
+                                    &mut rng,
+                                ) {
+                                    Ok(d) => (
+                                        Some(now_apply + Duration::from_secs(d as u64)),
+                                        None,
+                                    ),
+                                    Err(r) => (None, Some(r)),
+                                }
+                            } else {
+                                (None, None)
+                            };
+                            st.ohfd_hop.hop_count = st.ohfd_hop.hop_count.saturating_add(1);
+                            last_visit_hop
+                                .insert(sel.candidate.band.clone(), st.ohfd_hop.hop_count);
+                            last_utc_slot = sel.utc_slot;
+                            st.ohfd_hop.current_band = Some(sel.candidate.band.clone());
+                            st.ohfd_hop.current_dial_hz = Some(sel.candidate.dial_hz);
+                            st.ohfd_hop.current_mode = Some(sel.candidate.mode);
+                            st.ohfd_hop.current_reason = sel.reason;
+                            st.ohfd_hop.solar_period = sel.solar_period;
+                            st.ohfd_hop.rx_decodes_this_dwell = 0;
+                            st.ohfd_hop.extended_this_dwell = false;
+                            st.ohfd_hop.tx_done_this_dwell = false;
+                            st.ohfd_hop.tx_scheduled_at = tx_s;
+                            st.ohfd_hop.tx_skipped_reason = tx_sk;
+                            st.ohfd_hop.next_hop_at =
+                                Some(now_apply + Duration::from_millis(sel.dwell_ms));
+                            st.ohfd_hop.band_scores = scores;
+                            if !same_freq {
+                                st.ohfd_hop.phase = OhfdHopPhase::Settling;
+                                st.ohfd_hop.qsy_issued_at = Some(now_apply);
+                                hop_qsy = Some((sel.candidate.dial_hz, sel.candidate.mode));
+                            } else {
+                                st.ohfd_hop.phase = OhfdHopPhase::Listening;
+                            }
+                            wake_now = true;
+                        } else {
+                            st.ohfd_hop.stop("No enabled bands");
+                            should_exit = true;
+                            wake_now = true;
+                        }
+                    }
+
+                    if let Some((dial_hz, mode)) = hop_qsy {
+                        if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        ctrl_c.select_calling_preset_internal(dial_hz, mode, Some(my_gen));
+                    }
+
+                    if let Some((cmd, prev_cnt)) = tx_dispatch {
+                        if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        let conn = ctrl_c.conn.lock().unwrap().clone();
+                        if let Some(c) = conn {
+                            let res = c.send_cmd(&cmd);
+                            let cancelled_in_flight =
+                                ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
+                                    || !ctrl_c.state.lock().unwrap().ohfd_hop.active;
+                            if cancelled_in_flight {
+                                if matches!(&res, Ok(v) if v.ok) {
+                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                }
+                                break;
+                            }
+                            match res {
+                                Ok(v) if v.ok => {
+                                    let mut st = ctrl_c.state.lock().unwrap();
+                                    if st.ohfd_hop.active
+                                        && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
+                                    {
+                                        st.ohfd_hop.tx_count =
+                                            st.ohfd_hop.tx_count.saturating_add(1);
+                                        st.ohfd_hop.tx_done_this_dwell = true;
+                                        st.ohfd_hop.tx_scheduled_at = None;
+                                        st.ohfd_hop.tx_skipped_reason = None;
+                                        st.ohfd_hop.phase = OhfdHopPhase::Transmitting;
+                                        tx_launch_started_at = Some(Instant::now());
+                                        tx_prev_count = prev_cnt;
+                                    }
+                                    wake_now = true;
+                                }
+                                Ok(v) => {
+                                    let err = v
+                                        .error
+                                        .unwrap_or_else(|| "OHFD_TX refused".to_owned());
+                                    let mut st = ctrl_c.state.lock().unwrap();
+                                    if st.ohfd_hop.active
+                                        && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
+                                    {
+                                        if is_transient_ohfd_repeat_error(&err) {
+                                            st.ohfd_hop.tx_scheduled_at = Some(
+                                                Instant::now()
+                                                    + Duration::from_secs(
+                                                        OHFD_REPEAT_BUSY_RETRY_SEC as u64,
+                                                    ),
+                                            );
+                                        } else {
+                                            st.ohfd_hop.tx_done_this_dwell = true;
+                                            st.ohfd_hop.tx_scheduled_at = None;
+                                            st.ohfd_hop.tx_skipped_reason = Some(err.clone());
+                                            st.set_last_notice(format!(
+                                                "OHFD hop TX skipped: {err}"
+                                            ));
+                                        }
+                                    }
+                                    wake_now = true;
+                                }
+                                Err(e) => {
+                                    let mut st = ctrl_c.state.lock().unwrap();
+                                    if st.ohfd_hop.active
+                                        && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
+                                    {
+                                        let es = e.to_string();
+                                        st.ohfd_hop.tx_done_this_dwell = true;
+                                        st.ohfd_hop.tx_scheduled_at = None;
+                                        st.ohfd_hop.tx_skipped_reason = Some(es.clone());
+                                        st.set_last_notice(format!("OHFD hop TX skipped: {es}"));
+                                    }
+                                    wake_now = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if wake_now || last_ui_tick.elapsed() >= Duration::from_secs(1) {
+                        last_ui_tick = Instant::now();
+                        (ctrl_c.wake_ui)();
+                    }
+                    if should_exit {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+
+        if let Err(e) = spawn_res {
+            let mut st = self.state.lock().unwrap();
+            let reason = format!("Failed to start OHFD band hopping thread: {e}");
+            st.ohfd_hop.stop(reason.clone());
+            st.set_last_notice(reason);
+            drop(st);
+            (self.wake_ui)();
+        }
+    }
+
+    /// Stop an active OHFD Band Hopping session cleanly.
+    pub fn stop_ohfd_hop(&self, reason: &str, abort_active_tx: bool) {
+        self.ohfd_hop_gen.fetch_add(1, Ordering::SeqCst);
+        let (was_active, in_tx) = {
+            let mut st = self.state.lock().unwrap();
+            let in_tx = st.link_status.as_ref().is_some_and(|l| l.ohfd_tx_active)
+                || st.ohfd_hop.phase == crate::ohfd_hop::OhfdHopPhase::Transmitting;
+            let was = if st.ohfd_hop.active {
+                let h = st.ohfd_hop.hop_count;
+                let tx = st.ohfd_hop.tx_count;
+                st.ohfd_hop.stop(format!("{reason} ({h} hops, {tx} TX)"));
+                st.set_last_notice(format!(
+                    "OHFD band hopping stopped ({reason}; {h} hops, {tx} TX)."
+                ));
+                true
+            } else {
+                false
+            };
+            (was, in_tx)
+        };
+        if abort_active_tx && in_tx {
+            self.send_cmd_async(ControlCmd::OhfdAbort);
+        }
+        if was_active {
+            (self.wake_ui)();
+        }
+    }
+
     /// Update and optionally persist the OHFD-only TX audio drive backoff (`0..=30 dB`).
     pub fn set_ohfd_tx_backoff_db(&self, backoff_db: f32, persist: bool) -> f32 {
         let raw = if backoff_db.is_finite() {
@@ -6215,6 +7055,15 @@ impl AppController {
     /// going narrow switches first and then tunes (reverting the switch if tuning fails); going
     /// wide tunes first and then switches. A failed QSY also restores the Auto-CQ gear.
     pub fn select_calling_preset(&self, dial_hz: f64, mode: CallingMode) {
+        self.select_calling_preset_internal(dial_hz, mode, None);
+    }
+
+    fn select_calling_preset_internal(
+        &self,
+        dial_hz: f64,
+        mode: CallingMode,
+        expected_hop_gen: Option<u64>,
+    ) {
         if !dial_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&dial_hz) {
             if let Ok(mut s) = self.state.lock() {
                 s.set_last_notice(format!(
@@ -6225,10 +7074,14 @@ impl AppController {
             (self.wake_ui)();
             return;
         }
+        if expected_hop_gen.is_none() {
+            self.stop_ohfd_hop("Manual QSY", false);
+        }
         self.defer_auto_cq_for_qsy(QSY_AUTO_CQ_SETTLE);
         let my_gen = self.qsy_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let qsy_mu = Arc::clone(&self.qsy_mu);
         let qsy_gen = Arc::clone(&self.qsy_gen);
+        let hop_gen_ref = Arc::clone(&self.ohfd_hop_gen);
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -6236,6 +7089,13 @@ impl AppController {
             let _qsy_guard = qsy_mu.lock().unwrap_or_else(|e| e.into_inner());
             if qsy_gen.load(Ordering::SeqCst) != my_gen {
                 return;
+            }
+            if let Some(exp) = expected_hop_gen {
+                if hop_gen_ref.load(Ordering::SeqCst) != exp
+                    || !st_c.lock().unwrap_or_else(|e| e.into_inner()).ohfd_hop.active
+                {
+                    return;
+                }
             }
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
@@ -6314,10 +7174,15 @@ impl AppController {
                 wake();
                 return;
             }
-            // Re-anchor the Auto-CQ settle window to the QSY's completion: a slow CAT QSY can
-            // outlast a window counted from the click.
+            // Re-anchor the Auto-CQ and OHFD-Hop settle windows to the QSY's completion: a slow
+            // CAT QSY can outlast a window counted from the initial click/hop dispatch.
             if let Ok(mut s) = st_c.lock() {
                 defer_auto_cq_locked(&mut s, QSY_AUTO_CQ_SETTLE);
+                if let Some(exp) = expected_hop_gen {
+                    if hop_gen_ref.load(Ordering::SeqCst) == exp && s.ohfd_hop.active {
+                        s.ohfd_hop.qsy_issued_at = Some(Instant::now());
+                    }
+                }
             }
             if switch_to == Some(false) && !send_narrow_only_and_apply(&c, &st_c, false) {
                 if let Ok(mut s) = st_c.lock() {
@@ -6443,6 +7308,9 @@ impl AppController {
             ));
             (path, active, st.config.enforce_bandplan)
         };
+        if is_active {
+            self.stop_ohfd_hop("Bandplan profile updated", false);
+        }
         (self.wake_ui)();
         if is_active {
             self.push_profile_to_daemon(profile, Some(enf));
@@ -6452,6 +7320,7 @@ impl AppController {
 
     /// Reload custom/verified profiles from disk (e.g. after editing a TOML file externally).
     pub fn reload_bandplan_profiles(&self) {
+        self.stop_ohfd_hop("Bandplan profiles reloaded", false);
         let (profile, enf) = {
             let mut st = self.state.lock().unwrap();
             st.bandplan_registry.reload();
@@ -6547,8 +7416,9 @@ impl AppController {
         };
         (self.wake_ui)();
 
-        // Prevent Auto-CQ and OHFD Repeat from contending for PTT.
+        // Prevent Auto-CQ, Band Hopping, and OHFD Repeat from contending for PTT / CAT.
         self.stop_ohfd_repeat("Auto-CQ started", false);
+        self.stop_ohfd_hop("Auto-CQ started", false);
         let ctrl_c = Arc::clone(self);
         thread::Builder::new()
             .name("ohf-auto-cq".into())

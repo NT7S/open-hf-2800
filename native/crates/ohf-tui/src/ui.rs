@@ -1423,7 +1423,8 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     };
 
     let wf_rows_h = (area.height / 3).clamp(5, 10);
-    let ctrl_box_h = if st.ohfd_repeat.active { 6 } else { 5 };
+    let extra_rows = usize::from(st.ohfd_repeat.active) + usize::from(st.ohfd_hop.active);
+    let ctrl_box_h = (5 + extra_rows) as u16;
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1474,7 +1475,7 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         ))
     } else {
         Line::from(Span::styled(
-            "[b]x2 TX [r]x2 Rep [x] Stop TX [-/+] Drv [t] Tier [e] RX | /ohfd repeat",
+            "[b]x2 TX [r]x2 Rep [h] Hop [x] Stop TX [-/+] Drv [t] Tier [e] RX | /ohfd hop",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -1496,6 +1497,22 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
                     Color::LightRed
                 } else {
                     Color::LightGreen
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if st.ohfd_hop.active {
+        let hop_in_tx = tx_active || st.ohfd_hop.phase == ohf_app::OhfdHopPhase::Transmitting;
+        box_lines.push(Line::from(Span::styled(
+            format!(
+                "HOP: {}",
+                st.ohfd_hop.summary_line(std::time::Instant::now())
+            ),
+            Style::default()
+                .fg(if hop_in_tx {
+                    Color::LightRed
+                } else {
+                    Color::LightCyan
                 })
                 .add_modifier(Modifier::BOLD),
         )));

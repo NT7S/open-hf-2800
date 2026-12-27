@@ -981,6 +981,49 @@ impl TuiApp {
                 }
                 true
             }
+            KeyCode::Char('h') => {
+                let (hop_active, mut cfg, seq_before) = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    (
+                        st.ohfd_hop.active,
+                        st.config.ohfd_hop.clone(),
+                        st.last_notice_seq,
+                    )
+                };
+                if hop_active {
+                    self.ctrl.stop_ohfd_hop("Stopped by operator", false);
+                    self.set_command_notice(
+                        "Stopped OHFD band hopping.".to_owned(),
+                        false,
+                        seq_before,
+                    );
+                } else {
+                    let tier = TIERS[self.ohfd_tier_idx % TIERS.len()];
+                    cfg.tx_tier = tier.to_owned();
+                    let label = cfg.mode.label();
+                    let dwell_s = ohf_app::format_hop_dwell_label(cfg.dwell_sec);
+                    let proceed = if cfg.tx_enabled {
+                        self.confirm_or_arm(
+                            'h',
+                            &format!(
+                                "Press h again within 3 s to start TX-enabled OHFD band hopping ({label}, {dwell_s}, {tier})."
+                            ),
+                        )
+                    } else {
+                        true
+                    };
+                    if proceed {
+                        let seq_now = self.ctrl.state.lock().unwrap().last_notice_seq;
+                        self.ctrl.start_ohfd_hop(cfg, false, String::new());
+                        self.set_command_notice(
+                            format!("Starting OHFD band hopping ({label}, {dwell_s} dwell)..."),
+                            false,
+                            seq_now,
+                        );
+                    }
+                }
+                true
+            }
             KeyCode::Char('x') => {
                 let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
                 self.ctrl.abort_ohfd_tx();

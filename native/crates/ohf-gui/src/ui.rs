@@ -7428,6 +7428,9 @@ impl FrontendParity for GuiParity {
             UiFeature::BandAdvisor => FeatureSupport::Supported(
                 "Band Advisor tab (target callsign/grid/preset query, ranked open % / expected SNR / recommended Wide-Narrow-OHFD gear, live spot fusion, optional NOAA SWPC solar fetch, and tune-only QSY buttons)",
             ),
+            UiFeature::OhfdBandHopping => FeatureSupport::Supported(
+                "Deep-SNR tab Band Hopping bar (Round-Robin / Coordinated UTC with solar periods / ML Smart Hop, configurable dwell & settle, per-band RX/TX matrix, sticky-on-activity, and manual-QSY auto-stop)",
+            ),
         }
     }
 }

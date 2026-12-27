@@ -115,6 +115,9 @@ impl FrontendParity for TuiParity {
             UiFeature::BandAdvisor => FeatureSupport::Supported(
                 "/advise [CALL|GRID|local|regional|dx] ranked band table + /solar [status|refresh|set <sfi> <kp>]",
             ),
+            UiFeature::OhfdBandHopping => FeatureSupport::Supported(
+                "Tab 7 (OHFD) [h] Band Hopping toggle & live HOP banner + /ohfd hop [start|stop|status|mode|dwell|settle|tx|sticky|bands|txbands]",
+            ),
         }
     }
 }

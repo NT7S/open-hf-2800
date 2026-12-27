@@ -295,6 +295,9 @@ pub struct ClientConfig {
     /// Explicit `OHFD` payload power in dBm (`-30..=+60`, used when `ohfd_tx_power_mode == Fixed`).
     #[serde(default = "default_ohfd_tx_power_dbm")]
     pub ohfd_tx_power_dbm: i8,
+    /// Persisted OHFD Band Hopping configuration (Round-Robin / Coordinated UTC / ML Smart Hop).
+    #[serde(default)]
+    pub ohfd_hop: crate::ohfd_hop::OhfdHopConfig,
     /// Opt-in APRS-IS iGate upload (requires `OHF_APRS_PASSCODE` env var; never stored on disk).
     #[serde(default)]
     pub aprs_igate_enabled: bool,
@@ -444,6 +447,7 @@ impl Default for ClientConfig {
             ohfd_tx_backoff_db: default_ohfd_tx_backoff_db(),
             ohfd_tx_power_mode: OhfdTxPowerMode::Auto,
             ohfd_tx_power_dbm: default_ohfd_tx_power_dbm(),
+            ohfd_hop: crate::ohfd_hop::OhfdHopConfig::default(),
             aprs_igate_enabled: false,
             aprs_host: default_aprs_host(),
             aprs_port: default_aprs_port(),

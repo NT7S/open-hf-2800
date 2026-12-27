@@ -545,6 +545,12 @@ pub fn execute_input_line(
                             st.ohfd_repeat.summary_line(std::time::Instant::now())
                         ));
                     }
+                    if st.ohfd_hop.active {
+                        msg.push_str(&format!(
+                            " | HOP: {}",
+                            st.ohfd_hop.summary_line(std::time::Instant::now())
+                        ));
+                    }
                     if !recent.is_empty() {
                         msg.push_str(" | ");
                         msg.push_str(&recent.join(" ; "));
@@ -649,6 +655,258 @@ pub fn execute_input_line(
                                 ),
                             }
                         }
+                    }
+                }
+                "hop" => {
+                    let action = rest.get(1).copied().unwrap_or("status").to_ascii_lowercase();
+                    let (mut cfg, hop_running) = {
+                        let st = ctrl.state.lock().unwrap();
+                        let mut c = st.config.ohfd_hop.clone().sanitized();
+                        c.sync_with_profile(&st.active_bandplan().profile);
+                        (c, st.ohfd_hop.active)
+                    };
+                    let restart_note = if hop_running {
+                        " (takes effect on next start)"
+                    } else {
+                        ""
+                    };
+                    match action.as_str() {
+                        "status" => {
+                            let st = ctrl.state.lock().unwrap();
+                            if st.ohfd_hop.active {
+                                CommandOutcome::Notice(format!(
+                                    "OHFD HOP: {}",
+                                    st.ohfd_hop.summary_line(std::time::Instant::now())
+                                ))
+                            } else {
+                                let rx_b: Vec<&str> = cfg
+                                    .bands
+                                    .iter()
+                                    .filter(|b| b.rx_enabled)
+                                    .map(|b| b.band.as_str())
+                                    .collect();
+                                CommandOutcome::Notice(format!(
+                                    "OHFD Hop idle | mode={} dwell={} settle={}s tier={} tx={} sticky={} bands=[{}]",
+                                    cfg.mode.label(),
+                                    ohf_app::format_hop_dwell_label(cfg.dwell_sec),
+                                    cfg.settle_sec,
+                                    cfg.tx_tier,
+                                    if cfg.tx_enabled { "on" } else { "off" },
+                                    if cfg.sticky_on_activity { "on" } else { "off" },
+                                    rx_b.join(",")
+                                ))
+                            }
+                        }
+                        "start" | "on" => {
+                            let dwell_s = ohf_app::format_hop_dwell_label(cfg.dwell_sec);
+                            ctrl.start_ohfd_hop(cfg.clone(), false, String::new());
+                            CommandOutcome::Notice(format!(
+                                "Starting OHFD band hopping ({}, {dwell_s} dwell, {})...",
+                                cfg.mode.label(),
+                                if cfg.tx_enabled {
+                                    format!("RX+TX {}", cfg.tx_tier)
+                                } else {
+                                    "RX-only".to_owned()
+                                }
+                            ))
+                        }
+                        "stop" | "off" => {
+                            ctrl.stop_ohfd_hop("Stopped by operator", false);
+                            CommandOutcome::Notice("Stopped OHFD band hopping.".into())
+                        }
+                        "mode" => {
+                            let Some(m_raw) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop mode <round|utc|ml>".into(),
+                                );
+                            };
+                            let Some(m) = ohf_app::OhfdHopMode::parse_str(m_raw) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop mode <round|utc|ml>".into(),
+                                );
+                            };
+                            cfg.mode = m;
+                            ctrl.update_ohfd_hop_config(cfg, true);
+                            CommandOutcome::Notice(format!(
+                                "OHFD band hopping mode set to {}.{restart_note}",
+                                m.label()
+                            ))
+                        }
+                        "tier" => {
+                            let Some(t_raw) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop tier <30|60|120>".into(),
+                                );
+                            };
+                            let canon = match t_raw.trim().to_ascii_uppercase().as_str() {
+                                "OHFD30" | "D30" | "30" => "OHFD30",
+                                "OHFD60" | "D60" | "60" => "OHFD60",
+                                "OHFD120" | "D120" | "120" => "OHFD120",
+                                _ => {
+                                    return CommandOutcome::Error(
+                                        "Usage: /ohfd hop tier <30|60|120>".into(),
+                                    );
+                                }
+                            };
+                            cfg.tx_tier = canon.to_owned();
+                            ctrl.update_ohfd_hop_config(cfg, true);
+                            CommandOutcome::Notice(format!(
+                                "OHFD band hopping TX tier set to {canon}.{restart_note}"
+                            ))
+                        }
+                        "dwell" => {
+                            let Some(val) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop dwell <1..30> (minutes, or <60..1800>s)"
+                                        .into(),
+                                );
+                            };
+                            let low = val.trim().to_ascii_lowercase();
+                            let secs = if let Some(s) = low.strip_suffix('s') {
+                                s.parse::<u32>().ok()
+                            } else {
+                                low.strip_suffix('m')
+                                    .unwrap_or(&low)
+                                    .parse::<u32>()
+                                    .ok()
+                                    .map(|m| m.saturating_mul(60))
+                            };
+                            match secs {
+                                Some(s)
+                                    if (ohf_app::OHFD_HOP_MIN_DWELL_SEC
+                                        ..=ohf_app::OHFD_HOP_MAX_DWELL_SEC)
+                                        .contains(&s) =>
+                                {
+                                    cfg.dwell_sec = s;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD band hopping dwell set to {} ({s}s).{restart_note}",
+                                        ohf_app::format_hop_dwell_label(s),
+                                    ))
+                                }
+                                _ => CommandOutcome::Error(
+                                    "Usage: /ohfd hop dwell <1..30> (minutes, or <60..1800>s)"
+                                        .into(),
+                                ),
+                            }
+                        }
+                        "settle" => {
+                            let Some(val) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop settle <2..15> (seconds)".into(),
+                                );
+                            };
+                            match val.trim().trim_end_matches('s').parse::<u32>() {
+                                Ok(s)
+                                    if (ohf_app::OHFD_HOP_MIN_SETTLE_SEC
+                                        ..=ohf_app::OHFD_HOP_MAX_SETTLE_SEC)
+                                        .contains(&s) =>
+                                {
+                                    cfg.settle_sec = s;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD band hopping settle delay set to {s}s.{restart_note}"
+                                    ))
+                                }
+                                _ => CommandOutcome::Error(
+                                    "Usage: /ohfd hop settle <2..15> (seconds)".into(),
+                                ),
+                            }
+                        }
+                        "tx" => {
+                            let Some(val) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop tx <on|off>".into(),
+                                );
+                            };
+                            match val.trim().to_ascii_lowercase().as_str() {
+                                "on" | "1" | "true" => {
+                                    cfg.tx_enabled = true;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD band hopping TX enabled (for TX-checked bands).{restart_note}"
+                                    ))
+                                }
+                                "off" | "0" | "false" => {
+                                    cfg.tx_enabled = false;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD band hopping set to RX-only.{restart_note}"
+                                    ))
+                                }
+                                _ => CommandOutcome::Error("Usage: /ohfd hop tx <on|off>".into()),
+                            }
+                        }
+                        "sticky" => {
+                            let Some(val) = rest.get(2) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop sticky <on|off>".into(),
+                                );
+                            };
+                            match val.trim().to_ascii_lowercase().as_str() {
+                                "on" | "1" | "true" => {
+                                    cfg.sticky_on_activity = true;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD ML Smart Hop sticky-on-activity enabled.{restart_note}"
+                                    ))
+                                }
+                                "off" | "0" | "false" => {
+                                    cfg.sticky_on_activity = false;
+                                    ctrl.update_ohfd_hop_config(cfg, true);
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD ML Smart Hop sticky-on-activity disabled.{restart_note}"
+                                    ))
+                                }
+                                _ => CommandOutcome::Error(
+                                    "Usage: /ohfd hop sticky <on|off>".into(),
+                                ),
+                            }
+                        }
+                        "bands" | "txbands" => {
+                            let Some(list_raw) = rest.get(2) else {
+                                return CommandOutcome::Error(format!(
+                                    "Usage: /ohfd hop {action} <40m,30m,20m,...>"
+                                ));
+                            };
+                            let wanted: std::collections::HashSet<String> = list_raw
+                                .split(',')
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if wanted.is_empty() {
+                                return CommandOutcome::Error(format!(
+                                    "Usage: /ohfd hop {action} <40m,30m,20m,...>"
+                                ));
+                            }
+                            let mut matched = Vec::new();
+                            for b in &mut cfg.bands {
+                                let hit = wanted.contains(&b.band);
+                                if action == "bands" {
+                                    b.rx_enabled = hit;
+                                } else {
+                                    b.tx_enabled = hit;
+                                }
+                                if hit {
+                                    matched.push(b.band.clone());
+                                }
+                            }
+                            if matched.is_empty() {
+                                return CommandOutcome::Error(format!(
+                                    "No recognized profile bands in '{list_raw}'."
+                                ));
+                            }
+                            ctrl.update_ohfd_hop_config(cfg, true);
+                            let kind = if action == "bands" { "RX" } else { "TX" };
+                            CommandOutcome::Notice(format!(
+                                "OHFD band hopping {kind} bands set to: {}.{restart_note}",
+                                matched.join(", ")
+                            ))
+                        }
+                        _ => CommandOutcome::Error(
+                            "Usage: /ohfd hop <start|stop|status|mode|tier|dwell|settle|tx|sticky|bands|txbands>"
+                                .into(),
+                        ),
                     }
                 }
                 "repeat" => {
@@ -858,7 +1116,7 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested rolling 800 Hz OHFD IQ capture dump...".into())
                 }
                 _ => CommandOutcome::Error(
-                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|repeat [30|60|120|cycle|60-120|30-60|stop] [gap=120] [jitter=15] [offset=random|spread|Hz] [step=0|-3|-6] [count=10|inf]|abort|dump]".into(),
+                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|repeat [30|60|120|cycle|60-120|30-60|stop] [gap=120] [jitter=15] [offset=random|spread|Hz] [step=0|-3|-6] [count=10|inf]|hop [start|stop|status|mode|tier|dwell|settle|tx|sticky|bands|txbands]|abort|dump]".into(),
                 ),
             }
         }

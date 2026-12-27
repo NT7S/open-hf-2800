@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use ohf_app::{
-    colormap_rgb, config::DEFAULT_OHFD_DIRECTORY_URL, ohfd_tier_max_offset_hz, AppController,
-    ColormapKind, OhfdOffsetPlan, OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord,
-    OhfdTierPlan, OhfdTxPowerMode,
+    colormap_rgb, config::DEFAULT_OHFD_DIRECTORY_URL, format_hop_dwell_label,
+    ohfd_tier_max_offset_hz, AppController, ColormapKind, OhfdHopConfig, OhfdHopMode, OhfdHopPhase,
+    OhfdOffsetPlan, OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord, OhfdTierPlan,
+    OhfdTxPowerMode,
 };
 use ohf_proto::{
     dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
@@ -126,6 +127,9 @@ pub fn show_deep_snr_tab(
     let mut deferred_tx: Option<(String, bool, String, Option<f32>)> = None;
     let mut deferred_repeat_start: Option<OhfdRepeatConfig> = None;
     let mut stop_repeat_clicked = false;
+    let mut deferred_hop_cfg: Option<OhfdHopConfig> = None;
+    let mut deferred_hop_start: Option<(OhfdHopConfig, bool, String)> = None;
+    let mut stop_hop_clicked = false;
     let mut abort_tx_clicked = false;
     let mut deferred_backoff: Option<(f32, bool)> = None;
     let mut deferred_pwr_setting: Option<(OhfdTxPowerMode, Option<i8>)> = None;
@@ -167,6 +171,9 @@ pub fn show_deep_snr_tab(
         auto_pwr_dbm,
         est_tx_watts,
         repeat_snap,
+        hop_snap,
+        mut hop_cfg,
+        has_live_cat,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -178,6 +185,8 @@ pub fn show_deep_snr_tab(
             .unwrap_or(st.config.ohfd_center_hz);
         let recs: Vec<OhfdRxRecord> = st.ohfd_rx_log.iter().rev().cloned().collect();
         let wf = &st.ohfd_waterfall;
+        let mut hcfg = st.config.ohfd_hop.clone().sanitized();
+        hcfg.sync_with_profile(&st.active_bandplan().profile);
         (
             en,
             chz,
@@ -219,6 +228,9 @@ pub fn show_deep_snr_tab(
             st.config.auto_ohfd_tx_power_dbm(),
             st.config.estimated_ohfd_tx_watts(),
             st.ohfd_repeat.clone(),
+            st.ohfd_hop.clone(),
+            hcfg,
+            ls.and_then(|l| l.cat_live).unwrap_or(false),
         )
     };
     let repeat_active = repeat_snap.active;
@@ -227,7 +239,9 @@ pub fn show_deep_snr_tab(
             repeat_snap.phase,
             OhfdRepeatPhase::Launching { .. } | OhfdRepeatPhase::Transmitting { .. }
         );
-    if repeat_active {
+    let hop_active = hop_snap.active;
+    let hop_in_tx = hop_active && hop_snap.phase == OhfdHopPhase::Transmitting;
+    if repeat_active || hop_active {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
@@ -637,7 +651,8 @@ pub fn show_deep_snr_tab(
                 ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 130, 120)));
             }
 
-            let can_tx = is_connected && !tx_active && !repeat_active && tab.tx_offset_err.is_none();
+            let can_tx =
+                is_connected && !tx_active && !repeat_active && !hop_active && tab.tx_offset_err.is_none();
             if ui
                 .add_enabled(can_tx, egui::Button::new("Transmit"))
                 .on_hover_text("Transmit a single asynchronous Deep-SNR frame on the configured sub-band")
@@ -655,7 +670,7 @@ pub fn show_deep_snr_tab(
                 deferred_tx = Some((tab.tx_tier.clone(), is_short_text, tab.tx_text.clone(), off));
             }
 
-            if tx_active || repeat_in_tx {
+            if tx_active || repeat_in_tx || hop_in_tx {
                 let stop_btn = egui::Button::new(
                     RichText::new("Stop TX").strong().color(Color32::WHITE),
                 )
@@ -982,6 +997,229 @@ pub fn show_deep_snr_tab(
                 }
             }
         });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
+        let mut hop_cfg_dirty = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Band Hop:").strong()).on_hover_text(
+                "Automatic CAT band hopping for OHFD (single-rig skimmer or RX+TX). Any manual QSY, VFO spin, or active QSO immediately stops hopping.",
+            );
+
+            ui.add_enabled_ui(!hop_active, |ui| {
+                egui::ComboBox::from_id_salt("ohfd_hop_mode")
+                    .width(126.0)
+                    .selected_text(hop_cfg.mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            OhfdHopMode::RoundRobin,
+                            OhfdHopMode::CoordinatedUtc,
+                            OhfdHopMode::MlSmart,
+                        ] {
+                            if ui
+                                .selectable_value(&mut hop_cfg.mode, m, m.label())
+                                .changed()
+                            {
+                                hop_cfg_dirty = true;
+                            }
+                        }
+                    });
+
+                ui.label("Dwell:");
+                egui::ComboBox::from_id_salt("ohfd_hop_dwell")
+                    .width(54.0)
+                    .selected_text(format_hop_dwell_label(hop_cfg.dwell_sec))
+                    .show_ui(ui, |ui| {
+                        for s in [60u32, 120, 180, 300, 600, 900, 1800] {
+                            if ui
+                                .selectable_value(
+                                    &mut hop_cfg.dwell_sec,
+                                    s,
+                                    format_hop_dwell_label(s),
+                                )
+                                .changed()
+                            {
+                                hop_cfg_dirty = true;
+                            }
+                        }
+                    });
+
+                ui.label("Settle:");
+                egui::ComboBox::from_id_salt("ohfd_hop_settle")
+                    .width(50.0)
+                    .selected_text(format!("{}s", hop_cfg.settle_sec))
+                    .show_ui(ui, |ui| {
+                        for s in [2u32, 3, 5, 10, 15] {
+                            if ui
+                                .selectable_value(&mut hop_cfg.settle_sec, s, format!("{s}s"))
+                                .changed()
+                            {
+                                hop_cfg_dirty = true;
+                            }
+                        }
+                    });
+
+                if ui
+                    .checkbox(&mut hop_cfg.tx_enabled, "TX")
+                    .on_hover_text(
+                        "Off = safe RX-only skimmer. On = transmit once per band dwell (after listen-in + random stagger) only on bands with TX checked below.",
+                    )
+                    .changed()
+                {
+                    hop_cfg_dirty = true;
+                }
+
+                if hop_cfg.mode == OhfdHopMode::MlSmart
+                    && ui
+                        .checkbox(&mut hop_cfg.sticky_on_activity, "Sticky")
+                        .on_hover_text(
+                            "Extend dwell by +1 slot (up to 2x) when fresh OHFD decodes arrive on the active band.",
+                        )
+                        .changed()
+                {
+                    hop_cfg_dirty = true;
+                }
+            });
+
+            if hop_active {
+                let stop_hop_btn = egui::Button::new(
+                    RichText::new("Stop Hop").strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(185, 110, 35));
+                if ui
+                    .add(stop_hop_btn)
+                    .on_hover_text("Stop automatic OHFD band hopping")
+                    .clicked()
+                {
+                    stop_hop_clicked = true;
+                }
+                let summary = hop_snap.summary_line(Instant::now());
+                let col = if tx_active || hop_in_tx {
+                    Color32::from_rgb(255, 130, 120)
+                } else {
+                    Color32::from_rgb(130, 225, 165)
+                };
+                ui.label(RichText::new(summary).monospace().strong().color(col));
+            } else {
+                let rx_cnt_sel = hop_cfg.bands.iter().filter(|b| b.rx_enabled).count();
+                let can_start_hop = is_connected && has_live_cat && rx_cnt_sel > 0 && !tx_active;
+                let hop_hover = if !is_connected {
+                    "Connect or start the modem first."
+                } else if !has_live_cat {
+                    "Requires live CAT frequency control (configure rigctld / flrig / Kenwood CAT in Setup)."
+                } else if rx_cnt_sel == 0 {
+                    "Enable at least one band below."
+                } else {
+                    "Start automatic OHFD band hopping across enabled bands. Manual QSY or VFO change stops hopping immediately."
+                };
+                if ui
+                    .add_enabled(can_start_hop, egui::Button::new("Start Hop"))
+                    .on_hover_text(hop_hover)
+                    .clicked()
+                {
+                    let mut start_cfg = hop_cfg.clone();
+                    start_cfg.tx_tier = tab.tx_tier.clone();
+                    deferred_hop_start = Some((
+                        start_cfg,
+                        tab.tx_schema == OhfdTxSchema::ShortText,
+                        tab.tx_text.clone(),
+                    ));
+                }
+                if !has_live_cat {
+                    ui.label(
+                        RichText::new("CAT required")
+                            .small()
+                            .color(Color32::from_rgb(235, 175, 95)),
+                    );
+                } else if let Some(ref reason) = hop_snap.last_stop_reason {
+                    ui.label(
+                        RichText::new(format!("Last: {reason}"))
+                            .small()
+                            .color(Color32::from_rgb(245, 195, 110)),
+                    );
+                }
+            }
+        });
+
+        let rx_sel = hop_cfg.bands.iter().filter(|b| b.rx_enabled).count();
+        let tx_sel = hop_cfg
+            .bands
+            .iter()
+            .filter(|b| b.rx_enabled && b.tx_enabled)
+            .count();
+        let bands_hdr = if hop_cfg.tx_enabled {
+            format!("Hop Bands ({rx_sel} RX · {tx_sel} TX)")
+        } else {
+            format!("Hop Bands ({rx_sel} RX · RX-only)")
+        };
+        egui::CollapsingHeader::new(RichText::new(bands_hdr).small().strong())
+            .id_salt("ohfd_hop_bands_hdr")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!hop_active, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for b in &mut hop_cfg.bands {
+                            let pill_col = if b.rx_enabled {
+                                Color32::from_rgb(24, 62, 46)
+                            } else {
+                                Color32::from_rgb(36, 40, 48)
+                            };
+                            egui::Frame::NONE
+                                .fill(pill_col)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(5, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut b.rx_enabled, &b.band).changed() {
+                                            hop_cfg_dirty = true;
+                                        }
+                                        if hop_cfg.tx_enabled
+                                            && b.rx_enabled
+                                            && ui
+                                                .checkbox(
+                                                    &mut b.tx_enabled,
+                                                    RichText::new("TX").small(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Allow OHFD TX on {}",
+                                                    b.band
+                                                ))
+                                                .changed()
+                                        {
+                                            hop_cfg_dirty = true;
+                                        }
+                                        if hop_cfg.mode == OhfdHopMode::CoordinatedUtc && b.rx_enabled {
+                                            for (flag, lbl, tip) in [
+                                                (&mut b.sunrise, "Sr", "Sunrise"),
+                                                (&mut b.day, "Dy", "Day"),
+                                                (&mut b.sunset, "Ss", "Sunset"),
+                                                (&mut b.night, "Nt", "Night"),
+                                            ] {
+                                                let txt = RichText::new(lbl).small().color(if *flag {
+                                                    Color32::from_rgb(160, 230, 190)
+                                                } else {
+                                                    Color32::from_rgb(100, 105, 115)
+                                                });
+                                                if ui
+                                                    .selectable_label(*flag, txt)
+                                                    .on_hover_text(format!("{tip} period on {}", b.band))
+                                                    .clicked()
+                                                {
+                                                    *flag = !*flag;
+                                                    hop_cfg_dirty = true;
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+            });
+        if hop_cfg_dirty {
+            deferred_hop_cfg = Some(hop_cfg);
+        }
     });
 
     ui.add_space(4.0);
@@ -1071,6 +1309,15 @@ pub fn show_deep_snr_tab(
     }
     if stop_repeat_clicked {
         ctrl.stop_ohfd_repeat("Stopped by operator", false);
+    }
+    if let Some(cfg) = deferred_hop_cfg {
+        ctrl.update_ohfd_hop_config(cfg, true);
+    }
+    if let Some((cfg, is_short_text, text)) = deferred_hop_start {
+        ctrl.start_ohfd_hop(cfg, is_short_text, text);
+    }
+    if stop_hop_clicked {
+        ctrl.stop_ohfd_hop("Stopped by operator", false);
     }
     if abort_tx_clicked {
         ctrl.abort_ohfd_tx();
