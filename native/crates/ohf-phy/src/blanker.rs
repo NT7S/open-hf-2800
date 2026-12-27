@@ -95,8 +95,25 @@ const MAX_INTERP_RUN: usize = 4;
 
 /// Apply kurtosis-gated time-domain QRN blanker/soft-clipper, returning `(cleaned, blanked_fraction)`.
 pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64>, f64) {
+    let (out, frac, _) = apply_qrn_blanker_with_erasure(x, cfg);
+    (out, frac)
+}
+
+/// Apply kurtosis-gated time-domain QRN blanker/soft-clipper, returning
+/// `(cleaned, blanked_fraction, sample_erasure_severity)`.
+///
+/// `sample_erasure_severity` is `None` whenever no sample was modified (zero overhead on clean
+/// captures). When `Some(e)`, each entry `e[n]` lies in `[0.0, 1.0]`:
+/// - `0.0`: untouched sample
+/// - `0.0..=0.15`: short spike linearly interpolated by `InterpBlank` (most energy preserved)
+/// - `0.0..=1.0`: `SoftClip` attenuation fraction `1 - thresh / |x|`
+/// - `1.0`: zero-blanked sample (long impulsive QRN crash or `ZeroBlank`)
+pub fn apply_qrn_blanker_with_erasure(
+    x: &[Complex64],
+    cfg: &BlankerConfig,
+) -> (Vec<Complex64>, f64, Option<Vec<f64>>) {
     if !cfg.enabled || x.is_empty() {
-        return (x.to_vec(), 0.0);
+        return (x.to_vec(), 0.0, None);
     }
     let has_non_finite = x.iter().any(|v| !v.re.is_finite() || !v.im.is_finite());
     if cfg.adaptive_kurtosis && !has_non_finite {
@@ -113,7 +130,7 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
             false
         };
         if !triggered {
-            return (x.to_vec(), 0.0);
+            return (x.to_vec(), 0.0, None);
         }
     }
 
@@ -154,9 +171,10 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
         }
 
         if count == 0 {
-            return (x.to_vec(), 0.0);
+            return (x.to_vec(), 0.0, None);
         }
         let mut out = x.to_vec();
+        let mut erasure = vec![0.0f64; n];
         let mut i = 0usize;
         while i < n {
             if !flagged[i] {
@@ -180,37 +198,114 @@ pub fn apply_qrn_blanker(x: &[Complex64], cfg: &BlankerConfig) -> (Vec<Complex64
                 let left = x[start - 1];
                 let right = x[end];
                 let denom = (run_len + 1) as f64;
+                let frac = (run_len as f64) / (MAX_INTERP_RUN as f64);
+                let sev = 0.15 * frac * frac;
                 for k in 0..run_len {
                     let t = ((k + 1) as f64) / denom;
                     out[start + k] = left * (1.0 - t) + right * t;
+                    erasure[start + k] = sev;
                 }
             } else {
-                for slot in &mut out[start..end] {
-                    *slot = Complex64::new(0.0, 0.0);
+                for idx in start..end {
+                    out[idx] = Complex64::new(0.0, 0.0);
+                    erasure[idx] = 1.0;
                 }
             }
         }
-        return (out, (count as f64) / (n as f64));
+        return (out, (count as f64) / (n as f64), Some(erasure));
     }
 
     let rms = robust_rms_estimate(x);
     let thresh = cfg.threshold_sigma * rms;
     let mut out = x.to_vec();
+    let mut erasure = vec![0.0f64; x.len()];
     let mut count = 0usize;
-    for v in &mut out {
+    for (idx, v) in out.iter_mut().enumerate() {
         let mag = v.norm();
         if !mag.is_finite() {
             count += 1;
             *v = Complex64::new(0.0, 0.0);
+            erasure[idx] = 1.0;
         } else if mag > thresh {
             count += 1;
             match cfg.mode {
-                BlankerMode::ZeroBlank | BlankerMode::InterpBlank => *v = Complex64::new(0.0, 0.0),
-                BlankerMode::SoftClip => *v *= thresh / mag,
+                BlankerMode::ZeroBlank | BlankerMode::InterpBlank => {
+                    *v = Complex64::new(0.0, 0.0);
+                    erasure[idx] = 1.0;
+                }
+                BlankerMode::SoftClip => {
+                    let att = (thresh / mag).clamp(0.0, 1.0);
+                    *v *= att;
+                    erasure[idx] = 1.0 - att;
+                }
             }
         }
     }
-    (out, (count as f64) / (x.len() as f64))
+    let mask = if count > 0 { Some(erasure) } else { None };
+    (out, (count as f64) / (x.len() as f64), mask)
+}
+
+/// Project baseband per-sample blanker erasure severities (`erasure_mask`, covering
+/// `[mask_offset .. mask_offset + erasure_mask.len())` in the original 19.2 kHz baseband buffer)
+/// onto per-symbol normalized excess interference-to-signal ratio (`excess_isr` in `[0.0, 1.0]`)
+/// at the matched-filter sampling grid.
+///
+/// Accounts for optional SRO resampling (`anchor` + `rate_ratio`) and integrates each symbol's
+/// RRC main-lobe energy window (`+/- 0.75 * sps` raised-cosine weighted). Untouched symbols
+/// evaluate to `0.0` exact; fully zero-blanked symbols evaluate to `1.0` (signal lost).
+#[allow(clippy::too_many_arguments)]
+pub fn project_sample_erasures_to_excess_isr(
+    erasure_mask: &[f64],
+    mask_offset: usize,
+    start_sample: f64,
+    n_syms: usize,
+    sps: usize,
+    rate_ratio: f64,
+    anchor: usize,
+) -> Vec<f64> {
+    let mut isr = vec![0.0f64; n_syms];
+    if erasure_mask.is_empty()
+        || sps == 0
+        || n_syms == 0
+        || !start_sample.is_finite()
+        || !rate_ratio.is_finite()
+        || rate_ratio <= 0.0
+    {
+        return isr;
+    }
+    let half_span = (0.75 * (sps as f64)).max(1.0);
+    let mask_lo = mask_offset as f64;
+    let mask_len = erasure_mask.len() as isize;
+    for (i, slot) in isr.iter_mut().enumerate() {
+        let bb_pos = (anchor as f64) + (start_sample + (i as f64) * (sps as f64)) * rate_ratio;
+        let rel_pos = bb_pos - mask_lo;
+        let full_lo = (rel_pos - half_span).ceil() as isize;
+        let full_hi = (rel_pos + half_span).floor() as isize;
+        if full_hi < 0 || full_lo >= mask_len || full_hi < full_lo {
+            continue;
+        }
+        let mut w_sum = 0.0f64;
+        let mut e_sum = 0.0f64;
+        for idx in full_lo..=full_hi {
+            let d = (idx as f64 - rel_pos) / half_span;
+            if d.abs() >= 1.0 {
+                continue;
+            }
+            let c = (0.5 * std::f64::consts::PI * d).cos();
+            let w = c * c;
+            w_sum += w;
+            if idx >= 0 && idx < mask_len {
+                let e = erasure_mask[idx as usize];
+                if e.is_finite() && e > 0.0 {
+                    e_sum += w * e.min(1.0);
+                }
+            }
+        }
+        if w_sum > 1e-12 && e_sum > 0.0 {
+            *slot = (e_sum / w_sum).clamp(0.0, 1.0);
+        }
+    }
+    isr
 }
 
 /// Local-block-only pre-acquisition QRN blanker for silence-padded captures when initial preamble
@@ -376,5 +471,68 @@ mod tests {
             assert_eq!(frac, 1.0);
             assert!(out.iter().all(|v| v.re == 0.0 && v.im == 0.0));
         }
+    }
+
+    #[test]
+    fn qrn_erasure_mask_and_symbol_projection_track_crashes_and_sro() {
+        // 1. Clean signal produces None erasure mask (zero overhead path).
+        let clean: Vec<Complex64> = (0..2048)
+            .map(|i| {
+                let ang = 2.0 * PI * 0.02 * (i as f64);
+                Complex64::new(ang.cos(), ang.sin())
+            })
+            .collect();
+        let (_, frac0, mask0) = apply_qrn_blanker_with_erasure(&clean, &BlankerConfig::default());
+        assert_eq!(frac0, 0.0);
+        assert!(mask0.is_none());
+
+        // 2. Single interpolated spike gets small partial severity; 8-sample zero-blanked crash gets 1.0.
+        let mut crashed = clean;
+        crashed[200] = Complex64::new(30.0, 0.0);
+        for s in &mut crashed[800..808] {
+            *s = Complex64::new(30.0, -30.0);
+        }
+        let (out, frac, mask_opt) =
+            apply_qrn_blanker_with_erasure(&crashed, &BlankerConfig::default());
+        assert!(frac > 0.0);
+        let mask = mask_opt.expect("expected erasure mask on QRN signal");
+        assert_eq!(mask.len(), crashed.len());
+        assert_eq!(mask[50], 0.0);
+        assert!(mask[200] > 0.0 && mask[200] < 0.05, "1-sample interp severity={}", mask[200]);
+        for idx in 800..808 {
+            assert_eq!(out[idx], Complex64::new(0.0, 0.0));
+            assert_eq!(mask[idx], 1.0);
+        }
+
+        // 3. Project onto symbols at sps=8: symbol 100 (sample 800..808) gets high excess_isr,
+        //    untouched symbols stay exact 0.0, and SRO anchor/rate_ratio shifts projection accurately.
+        let isr = project_sample_erasures_to_excess_isr(&mask, 0, 4.0, 200, 8, 1.0, 0);
+        assert_eq!(isr[5], 0.0);
+        assert!(isr[100] > 0.85, "expected zero-blanked symbol ISR > 0.85, got {}", isr[100]);
+        assert!(isr[25] > 0.0 && isr[25] < 0.05, "expected 1-sample interp symbol ISR < 0.05, got {}", isr[25]);
+
+        // With anchor=96, start_sample=4.0, rate_ratio=1.0, symbol 88 lands at bb_pos=804 (crash center).
+        let isr_sro = project_sample_erasures_to_excess_isr(&mask, 0, 4.0, 200, 8, 1.0, 96);
+        assert!(isr_sro[88] > 0.85, "expected SRO-shifted crash center ISR > 0.85, got {}", isr_sro[88]);
+        assert_eq!(isr_sro[100], 0.0);
+
+        // Non-zero mask_offset + non-unit SRO rate_ratio (+250 ppm):
+        // mask_offset=500 puts the crash at indices 300..308 of a shifted slice.
+        let shifted = &mask[500..1500];
+        let rr = 1.0 + 250e-6;
+        // Choose symbol i=38 at start_sample=0, anchor=500: bb_pos = 500 + 38*8*1.00025 = 804.076 -> crash center!
+        let isr_shift = project_sample_erasures_to_excess_isr(shifted, 500, 0.0, 100, 8, rr, 500);
+        assert!(isr_shift[38] > 0.85, "expected shifted+SRO crash center ISR > 0.85, got {}", isr_shift[38]);
+        assert_eq!(isr_shift[10], 0.0);
+
+        // NaN / non-positive rate_ratio returns clean zeros without hanging.
+        assert_eq!(
+            project_sample_erasures_to_excess_isr(&mask, 0, f64::NAN, 16, 8, 1.0, 0),
+            vec![0.0; 16]
+        );
+        assert_eq!(
+            project_sample_erasures_to_excess_isr(&mask, 0, 0.0, 16, 8, 0.0, 0),
+            vec![0.0; 16]
+        );
     }
 }

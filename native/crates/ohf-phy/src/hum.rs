@@ -273,23 +273,23 @@ pub fn cancel_uw_mains_hum(
 pub const QRM_NOTCH_POLE_R: f64 = 0.86;
 
 /// Subtract one coherent CW/carrier tone at normalized angular frequency `omega_init` (rad/sym),
-/// returning `(cleaned_syms, refined_omega)`.
-fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Complex64>, f64) {
+/// returning `(cleaned_syms, refined_omega, keyed_cw_excess_isr)`.
+fn subtract_single_cw_tone(
+    rx_syms: &[Complex64],
+    omega_init: f64,
+) -> (Vec<Complex64>, f64, Option<Vec<f64>>) {
     let n = rx_syms.len();
     if n < 32 {
-        return (rx_syms.to_vec(), omega_init);
+        return (rx_syms.to_vec(), omega_init, None);
     }
 
-    // Fine-refine frequency around `omega_init` over +/- 1.0 Welch bin (TAU/128) in 17 steps using
-    // non-coherent 64-symbol block correlations (works identically for continuous, OOK-keyed, and
-    // fading CW tones with < 1.2 Hz residual error at 2400 baud).
+    // Fine-refine frequency around `omega_init` in two zoom passes using non-coherent 64-symbol
+    // block correlations (works identically for continuous, OOK-keyed, and fading CW tones,
+    // refining residual error to < 0.15 Hz at 2400 baud so continuous carriers stay coherent).
     let span = TAU / 128.0;
     let seg_len = 64usize.min(n);
     let n_segs = (n / seg_len).max(1);
-    let mut best_omega = omega_init;
-    let mut best_score = -1.0f64;
-    for step in 0..17 {
-        let cand = omega_init + ((step as f64) - 8.0) * (span / 8.0);
+    let score_omega = |cand: f64| -> f64 {
         let rot = Complex64::new((-cand).cos(), (-cand).sin());
         let mut score = 0.0f64;
         for s in 0..n_segs {
@@ -302,10 +302,79 @@ fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Compl
             }
             score += acc.norm_sqr();
         }
+        score
+    };
+    let mut best_omega = omega_init;
+    let mut best_score = -1.0f64;
+    let coarse_step = span / 8.0;
+    for step in 0..17 {
+        let cand = omega_init + ((step as f64) - 8.0) * coarse_step;
+        let score = score_omega(cand);
         if score > best_score {
             best_score = score;
             best_omega = cand;
         }
+    }
+    let center1 = best_omega;
+    let fine_step = coarse_step / 4.0;
+    for step in -4i32..=4 {
+        let cand = center1 + (step as f64) * fine_step;
+        let score = score_omega(cand);
+        if score > best_score {
+            best_score = score;
+            best_omega = cand;
+        }
+    }
+    // Burst-length-adaptive full-burst coherent zoom so continuous unkeyed carriers stay coherent
+    // (`sinc^2 > 0.99`) across arbitrarily long bursts (up to 255 blocks / ~14 s) instead of
+    // phase-wrapping and being misclassified as keyed CW.
+    let center2 = best_omega;
+    let half_search = 1.5 * fine_step;
+    let coh_step = (0.35 * TAU / (n as f64)).min(fine_step / 3.0).max(1e-7);
+    let n_half = ((half_search / coh_step).ceil() as i32).clamp(4, 64);
+    let coh_pwr = |cand: f64| -> f64 {
+        let rot = Complex64::new((-cand).cos(), (-cand).sin());
+        let mut ph = Complex64::new(1.0, 0.0);
+        let mut acc = Complex64::new(0.0, 0.0);
+        for &s in rx_syms {
+            acc += s * ph;
+            ph *= rot;
+        }
+        acc.norm_sqr()
+    };
+    let mut best_coh = -1.0f64;
+    let mut best_k = 0i32;
+    let mut coh_grid = Vec::with_capacity((2 * n_half + 1) as usize);
+    for k in -n_half..=n_half {
+        let cand = center2 + (k as f64) * coh_step;
+        let p = coh_pwr(cand);
+        coh_grid.push(p);
+        if p > best_coh {
+            best_coh = p;
+            best_k = k;
+        }
+    }
+    let mut best_coh_omega = center2 + (best_k as f64) * coh_step;
+    let peak_idx = (best_k + n_half) as usize;
+    if peak_idx > 0 && peak_idx + 1 < coh_grid.len() {
+        let ym = coh_grid[peak_idx - 1].max(1e-30).ln();
+        let y0 = coh_grid[peak_idx].max(1e-30).ln();
+        let yp = coh_grid[peak_idx + 1].max(1e-30).ln();
+        let denom = ym - 2.0 * y0 + yp;
+        if denom < -1e-12 {
+            let delta = (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5);
+            let cand_parab = best_coh_omega + delta * coh_step;
+            let p_parab = coh_pwr(cand_parab);
+            if p_parab > best_coh {
+                best_coh = p_parab;
+                best_coh_omega = cand_parab;
+            }
+        }
+    }
+    let n_f = n as f64;
+    let seg_scale = (n_f * n_f) / ((n_segs as f64) * (seg_len as f64) * (seg_len as f64)).max(1.0);
+    if best_coh > 0.70 * seg_scale * best_score {
+        best_omega = best_coh_omega;
     }
 
     // Mix down to DC at `best_omega`: z[i] = rx[i] * exp(-j * best_omega * i)
@@ -342,7 +411,7 @@ fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Compl
             let ang = best_omega * (i as f64);
             *slot -= mean_z * Complex64::new(ang.cos(), ang.sin());
         }
-        return (out, best_omega);
+        return (out, best_omega, None);
     }
 
     // Keyed OOK / fading CW: zero-phase Hann lowpass envelope (`L = 65` sym = 27 ms at 2400 Bd)
@@ -383,7 +452,10 @@ fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Compl
     env_pwr /= n as f64;
 
     // Background wideband leakage power inside the smoothed envelope
-    let p_bg = (tot_pwr - env_pwr).max(0.05 * tot_pwr).max(1e-18) * enbw_ratio;
+    let p_sig = (tot_pwr - env_pwr).max(0.05 * tot_pwr).max(1e-18);
+    let p_bg = p_sig * enbw_ratio;
+    let mut cw_isr = vec![0.0f64; n];
+    let mut any_excess = false;
     for i in 0..n {
         let p_i = env[i].norm_sqr();
         let gain = if p_i > 1e-18 {
@@ -395,8 +467,25 @@ fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Compl
             let ang = best_omega * (i as f64);
             out[i] -= (env[i] * gain) * Complex64::new(ang.cos(), ang.sin());
         }
+        // Estimate normalized post-subtraction CW residual interference-to-signal ratio:
+        // highest across both sides of sharp OOK keying edges (where the 27 ms Hann window
+        // lags a ~5 ms key-down/key-up step) and during strong key-down intervals. Steady
+        // key-up intervals remain untouched at exact 0.0.
+        let lo_i = i.saturating_sub(14);
+        let hi_i = (i + 14).min(n - 1);
+        let p_near = env[lo_i].norm_sqr().max(env[hi_i].norm_sqr()).max(p_i);
+        if p_near > 2.5 * p_bg {
+            let edge_pwr = (env[hi_i] - env[lo_i]).norm_sqr();
+            let edge_excess = (edge_pwr - 2.5 * p_bg).max(0.0);
+            let resid_pwr = 0.02 * p_i * gain * gain + 0.30 * edge_excess;
+            let isr = (resid_pwr / p_sig).min(4.0);
+            if isr > 1e-3 {
+                cw_isr[i] = isr;
+                any_excess = true;
+            }
+        }
     }
-    (out, best_omega)
+    (out, best_omega, any_excess.then_some(cw_isr))
 }
 
 /// Remove one or more detected narrowband CW/carrier tones at normalized angular frequencies
@@ -404,19 +493,20 @@ fn subtract_single_cw_tone(rx_syms: &[Complex64], omega_init: f64) -> (Vec<Compl
 pub fn apply_narrowband_notches(rx_syms: &[Complex64], omegas: &[f64]) -> Vec<Complex64> {
     let mut cur = rx_syms.to_vec();
     for &omega0 in omegas {
-        let (next, _) = subtract_single_cw_tone(&cur, omega0);
+        let (next, _, _) = subtract_single_cw_tone(&cur, omega0);
         cur = next;
     }
     cur
 }
 
 /// Detect and notch up to 2 narrowband CW/carrier QRM tones in a wide 2400-baud symbol stream,
-/// returning `(filtered_syms, notch_omegas)` so callers can apply the identical transfer function
-/// to an auxiliary preamble buffer.
-pub fn suppress_narrowband_qrm_with_omegas(
+/// returning `(filtered_syms, notch_omegas, keyed_cw_excess_isr)` where `keyed_cw_excess_isr`
+/// gives per-symbol normalized residual interference-to-signal ratio (`>= 0.0`) when keyed/fading
+/// CW required envelope subtraction.
+pub fn suppress_narrowband_qrm_with_details(
     rx_syms: &[Complex64],
     narrow_mode: bool,
-) -> (Vec<Complex64>, Vec<f64>) {
+) -> (Vec<Complex64>, Vec<f64>, Option<Vec<f64>>) {
     // N_FFT = 128 matches the wide block period (n_data=96 + n_uw=32), avoiding periodic UW
     // even/odd comb lines while keeping 18.75 Hz bin resolution at 2400 baud.
     const N_FFT: usize = 128;
@@ -426,7 +516,7 @@ pub fn suppress_narrowband_qrm_with_omegas(
     const MAX_NOTCHES: usize = 2;
 
     if narrow_mode || rx_syms.len() < N_FFT * 4 {
-        return (rx_syms.to_vec(), Vec::new());
+        return (rx_syms.to_vec(), Vec::new(), None);
     }
 
     let hann: Vec<f64> = (0..N_FFT)
@@ -435,6 +525,7 @@ pub fn suppress_narrowband_qrm_with_omegas(
 
     let mut cur = rx_syms.to_vec();
     let mut omegas = Vec::with_capacity(MAX_NOTCHES);
+    let mut isr_acc: Option<Vec<f64>> = None;
 
     for _ in 0..MAX_NOTCHES {
         let mut psd = vec![0.0f64; N_FFT];
@@ -492,11 +583,32 @@ pub fn suppress_narrowband_qrm_with_omegas(
             0.0
         };
         let omega0 = TAU * ((best_bin as f64 + delta) / (N_FFT as f64));
-        let (next_cur, omega_ref) = subtract_single_cw_tone(&cur, omega0);
+        let (next_cur, omega_ref, cw_isr) = subtract_single_cw_tone(&cur, omega0);
         cur = next_cur;
         omegas.push(omega_ref);
+        if let Some(i_new) = cw_isr {
+            match &mut isr_acc {
+                Some(acc) => {
+                    for (a, &b) in acc.iter_mut().zip(i_new.iter()) {
+                        *a = (*a + b).min(4.0);
+                    }
+                }
+                None => isr_acc = Some(i_new),
+            }
+        }
     }
 
+    (cur, omegas, isr_acc)
+}
+
+/// Detect and notch up to 2 narrowband CW/carrier QRM tones in a wide 2400-baud symbol stream,
+/// returning `(filtered_syms, notch_omegas)` so callers can apply the identical transfer function
+/// to an auxiliary preamble buffer.
+pub fn suppress_narrowband_qrm_with_omegas(
+    rx_syms: &[Complex64],
+    narrow_mode: bool,
+) -> (Vec<Complex64>, Vec<f64>) {
+    let (cur, omegas, _) = suppress_narrowband_qrm_with_details(rx_syms, narrow_mode);
     (cur, omegas)
 }
 
@@ -656,5 +768,81 @@ mod tests {
             key_up_mse < 0.01,
             "key-up interior suffered excessive distortion (expected < 0.01, got {key_up_mse:.5})"
         );
+    }
+
+    #[test]
+    fn cw_notcher_details_emit_excess_isr_only_for_keyed_edges_not_continuous_carriers() {
+        let uw = zadoff_chu_sequence(32, ZC_ROOT);
+        let mut rng: u64 = 0x55AA_1234_9988_7766;
+        let mut clean = uw.clone();
+        for _ in 0..24 {
+            for _ in 0..96 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let q = ((rng >> 32) & 3) as usize;
+                let ang = (PI * 0.25) + (q as f64) * (PI * 0.5);
+                clean.push(Complex64::new(ang.cos(), ang.sin()));
+            }
+            clean.extend_from_slice(&uw);
+        }
+
+        let baud = 2400.0;
+        let f_cw = 420.0;
+
+        // 1. Continuous unkeyed carrier at an arbitrary off-bin frequency on a long 96-block
+        //    (5.1 s) burst -> burst-length-adaptive coherent zoom keeps exact phasor subtraction
+        //    and emits None excess_isr (no misclassification as keyed CW).
+        let mut long_clean = uw.clone();
+        for _ in 0..96 {
+            for _ in 0..96 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let q = ((rng >> 32) & 3) as usize;
+                let ang = (PI * 0.25) + (q as f64) * (PI * 0.5);
+                long_clean.push(Complex64::new(ang.cos(), ang.sin()));
+            }
+            long_clean.extend_from_slice(&uw);
+        }
+        for f_off_bin in [420.37_f64, -317.83_f64, 608.19_f64] {
+            let mut cont = long_clean.clone();
+            for (i, s) in cont.iter_mut().enumerate() {
+                let ph = TAU * f_off_bin * (i as f64) / baud;
+                *s += Complex64::new(ph.cos(), ph.sin()) * 1.2;
+            }
+            let (_, omegas_c, isr_c) = suppress_narrowband_qrm_with_details(&cont, false);
+            assert_eq!(
+                omegas_c.len(),
+                1,
+                "expected 1 notch for off-bin continuous carrier at {f_off_bin} Hz"
+            );
+            assert!(
+                isr_c.is_none(),
+                "continuous unkeyed carrier at {f_off_bin} Hz on 96-block burst should emit None excess_isr"
+            );
+        }
+
+        // 2. Keyed OOK CW (256-sym on/off blocks) -> excess_isr peaks at transition edges and is 0.0
+        //    deep inside key-up intervals.
+        let mut keyed = clean;
+        for (i, s) in keyed.iter_mut().enumerate() {
+            if (i / 256) % 2 == 0 {
+                let ph = TAU * f_cw * (i as f64) / baud;
+                *s += Complex64::new(ph.cos(), ph.sin()) * 1.4;
+            }
+        }
+        let (_, omegas_k, isr_k_opt) = suppress_narrowband_qrm_with_details(&keyed, false);
+        assert!(!omegas_k.is_empty());
+        let isr_k = isr_k_opt.expect("keyed OOK CW must emit excess_isr");
+        assert_eq!(isr_k.len(), keyed.len());
+        // Edge around i = 256 (key-down -> key-up) should have substantial excess_isr.
+        let edge_peak = isr_k[240..272]
+            .iter()
+            .copied()
+            .fold(0.0f64, f64::max);
+        // Deep interior of key-up block [256..512] around i = 384 must be exact 0.0.
+        let key_up_mid = isr_k[360..408]
+            .iter()
+            .copied()
+            .fold(0.0f64, f64::max);
+        assert!(edge_peak > 0.10, "expected strong excess_isr at OOK edge, got {edge_peak:.4}");
+        assert_eq!(key_up_mid, 0.0, "deep key-up interior must stay exact 0.0, got {key_up_mid:.4}");
     }
 }

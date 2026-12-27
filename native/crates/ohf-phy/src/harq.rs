@@ -4,10 +4,17 @@
 
 use std::sync::OnceLock;
 
+use num_complex::Complex64;
 use ohf_proto::GearId;
 
-use crate::ldpc::{get_ldpc_code, QcLdpcCode};
-use crate::tables::{CodeRate, IR_EXT_BITS, IR_EXT_MB};
+use crate::constellations::get_constellation;
+use crate::equalizer::{equalize_blocks_soft_ic_llrs, UwCirEstimate};
+use crate::framing::{bits_to_bytes, unpack_payload_with_crc32};
+use crate::ldpc::{get_ldpc_code, LdpcDecodeResult, QcLdpcCode};
+use crate::tables::{
+    closed_form_interleaver, interleaver_tag_for_rv, lfsr_filler_bits, CodeRate, ConstellationId,
+    IR_EXT_BITS, IR_EXT_MB,
+};
 
 fn compile_extended_graph(base: &QcLdpcCode, ext_blocks: &[&[i8]]) -> QcLdpcCode {
     let z = base.z;
@@ -152,6 +159,24 @@ pub fn get_ir_harq_codec(rate: CodeRate) -> &'static IrHarqCodec {
     }
 }
 
+/// Stored per-RV baseband symbol observation enabling joint multi-RV Turbo Soft-IC + BICM-ID
+/// equalization across RV0 + RV1/RV2/RV3 on the extended QC-LDPC graph.
+#[derive(Debug, Clone)]
+pub struct HarqRvObservation {
+    pub rv: u8,
+    pub rx_syms: Vec<Complex64>,
+    pub n_blocks: usize,
+    pub n_data: usize,
+    pub n_uw: usize,
+    pub l_pre: usize,
+    pub l_post: usize,
+    pub modulation: ConstellationId,
+    pub cir: UwCirEstimate,
+    pub excess_isr: Option<Vec<f64>>,
+    /// Pass-0 linear MMSE coded-bit LLRs for this observation, preserved if evicted after > 4 RVs.
+    pub init_llrs: Vec<f64>,
+}
+
 /// Per-frame soft LLR accumulator at the receiver for Type-II IR-HARQ combining.
 #[derive(Debug, Clone)]
 pub struct HarqSoftEntry {
@@ -168,6 +193,10 @@ pub struct HarqSoftEntry {
     pub llr_rv2: Option<Vec<f64>>,
     pub rv_count: usize,
     pub received_rvs: Vec<u8>,
+    /// Bounded (<= 4) raw symbol/CIR observations for joint multi-RV Turbo Soft-IC + BICM-ID.
+    pub observations: Vec<HarqRvObservation>,
+    /// Accumulated Pass-0 LLRs from any observations evicted after > 4 transmissions (slots 0/1/2).
+    evicted_llrs: [Option<Vec<f64>>; 3],
 }
 
 impl HarqSoftEntry {
@@ -183,7 +212,56 @@ impl HarqSoftEntry {
             llr_rv2: None,
             rv_count: 0,
             received_rvs: Vec::new(),
+            observations: Vec::new(),
+            evicted_llrs: [None, None, None],
         }
+    }
+
+    fn rv_slot_index(rv: u8) -> Option<usize> {
+        match rv {
+            0 | 3 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            _ => None,
+        }
+    }
+
+    pub fn add_observation(&mut self, obs: HarqRvObservation) {
+        const MAX_OBS: usize = 4;
+        if self.observations.len() >= MAX_OBS {
+            // Prefer evicting the lowest-SNR observation sharing the same RV slot (preserving RV
+            // diversity), otherwise evict the globally lowest-SNR observation. Preserve its Pass-0
+            // LLRs in `evicted_llrs` so multi-RV turbo passes never lose combining energy.
+            let target_slot = Self::rv_slot_index(obs.rv);
+            let evict_idx = self
+                .observations
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| Self::rv_slot_index(o.rv) == target_slot)
+                .min_by(|(_, a), (_, b)| a.cir.est_snr_db.total_cmp(&b.cir.est_snr_db))
+                .or_else(|| {
+                    self.observations
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| a.cir.est_snr_db.total_cmp(&b.cir.est_snr_db))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let old = self.observations.remove(evict_idx);
+            if !old.init_llrs.is_empty() {
+                if let Some(s_idx) = Self::rv_slot_index(old.rv) {
+                    match &mut self.evicted_llrs[s_idx] {
+                        Some(buf) if buf.len() == old.init_llrs.len() => {
+                            for (a, &b) in buf.iter_mut().zip(old.init_llrs.iter()) {
+                                *a += b;
+                            }
+                        }
+                        slot => *slot = Some(old.init_llrs),
+                    }
+                }
+            }
+        }
+        self.observations.push(obs);
     }
 
     pub fn add_llrs(&mut self, rv: u8, llrs: &[f64]) {
@@ -220,13 +298,18 @@ impl HarqSoftEntry {
         }
     }
 
-    /// Jointly decode all accumulated soft LLRs on the deepest extended QC-LDPC graph.
-    /// Returns `(info_hat [n_cw * K], converged [n_cw])`.
-    pub fn decode_combined(&self, max_iter: usize, llr_clip: f64) -> (Vec<u8>, Vec<bool>) {
+    fn decode_joint_buffers(
+        &self,
+        l0_opt: Option<&[f64]>,
+        l1_opt: Option<&[f64]>,
+        l2_opt: Option<&[f64]>,
+        max_iter: usize,
+        llr_clip: f64,
+    ) -> (LdpcDecodeResult, usize) {
         let codec = get_ir_harq_codec(self.code_rate);
         let n0 = codec.base.n_bits;
         let zeros0;
-        let l0: &[f64] = match &self.llr_rv0 {
+        let l0: &[f64] = match l0_opt {
             Some(v) => v,
             None => {
                 zeros0 = vec![0.0f64; self.n_cw * n0];
@@ -234,9 +317,9 @@ impl HarqSoftEntry {
             }
         };
 
-        if let Some(l2) = &self.llr_rv2 {
+        if let Some(l2) = l2_opt {
             let zeros1;
-            let l1: &[f64] = match &self.llr_rv1 {
+            let l1: &[f64] = match l1_opt {
                 Some(v) => v,
                 None => {
                     zeros1 = vec![0.0f64; self.n_cw * IR_EXT_BITS];
@@ -251,10 +334,10 @@ impl HarqSoftEntry {
                 joint.extend_from_slice(&l2[cw * IR_EXT_BITS..(cw + 1) * IR_EXT_BITS]);
             }
             let res = codec.joint2.decode_batch(&joint, max_iter, 0.75, llr_clip);
-            return (res.info_hat, res.converged);
+            return (res, n_joint);
         }
 
-        if let Some(l1) = &self.llr_rv1 {
+        if let Some(l1) = l1_opt {
             let n_joint = n0 + IR_EXT_BITS;
             let mut joint = Vec::with_capacity(self.n_cw * n_joint);
             for cw in 0..self.n_cw {
@@ -262,10 +345,241 @@ impl HarqSoftEntry {
                 joint.extend_from_slice(&l1[cw * IR_EXT_BITS..(cw + 1) * IR_EXT_BITS]);
             }
             let res = codec.joint1.decode_batch(&joint, max_iter, 0.75, llr_clip);
-            return (res.info_hat, res.converged);
+            return (res, n_joint);
         }
 
         let res = codec.base.decode_batch(l0, max_iter, 0.75, llr_clip);
+        (res, n0)
+    }
+
+    /// Jointly decode all accumulated soft LLRs on the deepest extended QC-LDPC graph, returning
+    /// the full [`LdpcDecodeResult`] (including extrinsic LLRs) and joint codeword length `N_joint`.
+    pub fn decode_combined_full(&self, max_iter: usize, llr_clip: f64) -> (LdpcDecodeResult, usize) {
+        self.decode_joint_buffers(
+            self.llr_rv0.as_deref(),
+            self.llr_rv1.as_deref(),
+            self.llr_rv2.as_deref(),
+            max_iter,
+            llr_clip,
+        )
+    }
+
+    /// Jointly decode all accumulated soft LLRs on the deepest extended QC-LDPC graph.
+    /// Returns `(info_hat [n_cw * K], converged [n_cw])`.
+    pub fn decode_combined(&self, max_iter: usize, llr_clip: f64) -> (Vec<u8>, Vec<bool>) {
+        let (res, _) = self.decode_combined_full(max_iter, llr_clip);
         (res.info_hat, res.converged)
+    }
+
+    /// Jointly decode accumulated HARQ RVs, running up to `turbo_passes` iterations of
+    /// **Joint Multi-RV Turbo Soft-IC + BICM-ID** across all stored RV observations whenever
+    /// Pass 0 fails CRC-32 and `rv_count >= 2`.
+    ///
+    /// Pass 0 uses the stored linear MMSE LLRs directly (zero extra cost when Pass 0 already
+    /// passes CRC-32). Passes `1..turbo_passes` feed the joint extended-LDPC extrinsic LLRs back
+    /// into every stored RV burst's equalizer + BICM-ID demapper to produce fresh pure-extrinsic
+    /// LLRs without positive-feedback self-reinforcement.
+    ///
+    /// Returns `(best_info_hat, best_converged, decoded_payload_if_crc_ok)`.
+    pub fn decode_combined_with_turbo(
+        &self,
+        max_iter: usize,
+        llr_clip: f64,
+        turbo_passes: usize,
+        payload_len: usize,
+    ) -> (Vec<u8>, Vec<bool>, Option<Vec<u8>>) {
+        let (mut dec, n_joint) = self.decode_combined_full(max_iter, llr_clip);
+        let bytes0 = bits_to_bytes(&dec.info_hat);
+        let (pay0, ok0) = unpack_payload_with_crc32(&bytes0, payload_len);
+        if ok0 || turbo_passes <= 1 || self.rv_count < 2 || self.observations.is_empty() {
+            return (dec.info_hat, dec.converged, ok0.then_some(pay0));
+        }
+
+        let codec = get_ir_harq_codec(self.code_rate);
+        let n0 = codec.base.n_bits;
+        let mut best_info = dec.info_hat.clone();
+        let mut best_conv = dec.converged.clone();
+        let mut best_conv_cnt = best_conv.iter().filter(|&&b| b).count();
+
+        let add_into = |slot: &mut Option<Vec<f64>>, llrs: &[f64]| match slot {
+            Some(buf) => {
+                for (a, &b) in buf.iter_mut().zip(llrs.iter()) {
+                    *a += b;
+                }
+            }
+            None => *slot = Some(llrs.to_vec()),
+        };
+
+        for _p_idx in 1..turbo_passes {
+            let mut l0_p: Option<Vec<f64>> = self.evicted_llrs[0].clone();
+            let mut l1_p: Option<Vec<f64>> = self.evicted_llrs[1].clone();
+            let mut l2_p: Option<Vec<f64>> = self.evicted_llrs[2].clone();
+            // If every codeword satisfied its LDPC parity check yet CRC-32 still failed, at least
+            // one converged codeword is a false codeword; do not hard-lock +/-20 onto wrong bits.
+            let all_conv_bad_crc = dec.converged.iter().all(|&b| b);
+
+            for obs in &self.observations {
+                let (bit_off, bits_per_cw) = match obs.rv {
+                    0 | 3 => (0usize, n0),
+                    1 => {
+                        if n_joint < n0 + IR_EXT_BITS {
+                            continue;
+                        }
+                        (n0, IR_EXT_BITS)
+                    }
+                    2 => {
+                        if n_joint < n0 + 2 * IR_EXT_BITS {
+                            continue;
+                        }
+                        (n0 + IR_EXT_BITS, IR_EXT_BITS)
+                    }
+                    _ => continue,
+                };
+                let total_rv_bits = self.n_cw * bits_per_cw;
+                let rv_tag = interleaver_tag_for_rv(obs.rv);
+                let (perm, inv_perm) = closed_form_interleaver(total_rv_bits, rv_tag);
+                let c = get_constellation(obs.modulation);
+                let slot_bits = obs.n_blocks * obs.n_data * c.bits_per_symbol;
+                if slot_bits < total_rv_bits {
+                    continue;
+                }
+
+                let mut ext_ic = vec![0.0f64; slot_bits];
+                let mut apriori = vec![0.0f64; slot_bits];
+                for i in 0..total_rv_bits {
+                    let local_bit = perm[i];
+                    let cw_idx = local_bit / bits_per_cw;
+                    let in_cw = local_bit % bits_per_cw;
+                    let joint_bit = cw_idx * n_joint + bit_off + in_cw;
+                    if dec.converged[cw_idx] && !all_conv_bad_crc {
+                        let hard_llr = if dec.coded_hat[joint_bit] == 0 {
+                            20.0
+                        } else {
+                            -20.0
+                        };
+                        ext_ic[i] = hard_llr;
+                        apriori[i] = hard_llr.clamp(-12.0, 12.0);
+                    } else {
+                        let e = dec.ext_llrs[joint_bit];
+                        ext_ic[i] = 0.85 * e;
+                        apriori[i] = (0.75 * e).clamp(-12.0, 12.0);
+                    }
+                }
+                if slot_bits > total_rv_bits && (1..=4).contains(&rv_tag) {
+                    let filler = lfsr_filler_bits(slot_bits - total_rv_bits, (rv_tag - 1) as u8);
+                    for (j, &fb) in filler.iter().enumerate() {
+                        let hard_llr = if fb == 0 { 20.0 } else { -20.0 };
+                        ext_ic[total_rv_bits + j] = hard_llr;
+                        apriori[total_rv_bits + j] = hard_llr.clamp(-12.0, 12.0);
+                    }
+                }
+
+                let llrs_slot = equalize_blocks_soft_ic_llrs(
+                    &obs.rx_syms,
+                    obs.n_blocks,
+                    obs.n_data,
+                    obs.n_uw,
+                    obs.l_pre,
+                    obs.l_post,
+                    obs.modulation,
+                    llr_clip,
+                    &obs.cir,
+                    obs.excess_isr.as_deref(),
+                    &ext_ic,
+                    &apriori,
+                );
+                let llrs_cw: Vec<f64> = inv_perm.iter().map(|&idx| llrs_slot[idx]).collect();
+                match obs.rv {
+                    0 | 3 => add_into(&mut l0_p, &llrs_cw),
+                    1 => add_into(&mut l1_p, &llrs_cw),
+                    2 => add_into(&mut l2_p, &llrs_cw),
+                    _ => {}
+                }
+            }
+
+            // Preserve any RV slot whose raw observation was evicted after > 4 transmissions.
+            let l0_use = l0_p.as_deref().or(self.llr_rv0.as_deref());
+            let l1_use = l1_p.as_deref().or(self.llr_rv1.as_deref());
+            let l2_use = l2_p.as_deref().or(self.llr_rv2.as_deref());
+            let (next_dec, _) = self.decode_joint_buffers(l0_use, l1_use, l2_use, max_iter, llr_clip);
+            dec = next_dec;
+
+            let bytes = bits_to_bytes(&dec.info_hat);
+            let (pay, ok) = unpack_payload_with_crc32(&bytes, payload_len);
+            if ok {
+                return (dec.info_hat, dec.converged, Some(pay));
+            }
+            let conv_cnt = dec.converged.iter().filter(|&&b| b).count();
+            if conv_cnt >= best_conv_cnt {
+                best_conv_cnt = conv_cnt;
+                best_info = dec.info_hat.clone();
+                best_conv = dec.converged.clone();
+            }
+        }
+
+        (best_info, best_conv, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::equalizer::UwCirEstimate;
+
+    fn dummy_obs(rv: u8) -> HarqRvObservation {
+        HarqRvObservation {
+            rv,
+            rx_syms: vec![Complex64::new(0.0, 0.0); 160],
+            n_blocks: 1,
+            n_data: 96,
+            n_uw: 32,
+            l_pre: 3,
+            l_post: 11,
+            modulation: ConstellationId::Qpsk,
+            cir: UwCirEstimate {
+                h_uws: vec![Complex64::new(1.0, 0.0); 30],
+                n_taps: 15,
+                l_pre: 3,
+                l_post: 11,
+                tap_pdp: vec![1.0; 15],
+                uw_noise_ratio: 0.01,
+                h_blocks: vec![Complex64::new(1.0, 0.0); 128],
+                ch_h_profile_db: vec![0.0; 16],
+                est_noise_var: 0.1,
+                est_snr_db: 10.0,
+                coh: 0.995,
+                n_start: 11,
+                n_obs: 18,
+            },
+            excess_isr: None,
+            init_llrs: vec![0.25f64; if rv == 0 || rv == 3 { 576 } else { IR_EXT_BITS }],
+        }
+    }
+
+    #[test]
+    fn harq_soft_entry_bounds_observations_and_handles_rv1_without_rv0() {
+        let mut entry = HarqSoftEntry::new(7, GearId::G2, 32, CodeRate::R1_2, 1);
+        for (idx, rv) in [0u8, 1, 2, 3, 1, 0].into_iter().enumerate() {
+            let mut obs = dummy_obs(rv);
+            obs.cir.est_snr_db = 5.0 + (idx as f64);
+            entry.add_observation(obs);
+            assert!(
+                entry.observations.len() <= 4,
+                "observations must stay bounded at <= 4, got {}",
+                entry.observations.len()
+            );
+        }
+        // Evicted RV0 and RV1 Pass-0 LLRs must be preserved for turbo passes.
+        assert!(entry.evicted_llrs[0].is_some());
+        assert!(entry.evicted_llrs[1].is_some());
+
+        // RV1 arriving without RV0 (rv_count == 1) must not panic or trigger multi-RV turbo.
+        let mut rv1_only = HarqSoftEntry::new(8, GearId::G2, 32, CodeRate::R1_2, 1);
+        rv1_only.add_llrs(1, &vec![0.1f64; IR_EXT_BITS]);
+        rv1_only.add_observation(dummy_obs(1));
+        let (info, conv, pay) = rv1_only.decode_combined_with_turbo(10, 20.0, 3, 32);
+        assert_eq!(info.len(), 288);
+        assert_eq!(conv.len(), 1);
+        assert!(pay.is_none());
     }
 }
