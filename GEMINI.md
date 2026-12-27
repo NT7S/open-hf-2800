@@ -1841,6 +1841,129 @@ the `e7314ca` notes above. The feature branch was not edited.
   Python tests succeeded on `cf047c9`. The remaining red check is the Linux
   ARM64 smoke-test flake above.
 
+## PR #156 (v0.7 Wave 1 L1/L2 wire freeze: G1H, Short-SACK hysteresis, DGRAM retry): review notes (2026-12-27)
+
+Reviewed `feat/v0.7-wire-freeze-g1h-sack-dgram` at `1338f63` against `main` (`58734cd`).
+Do the fixes on `feat/v0.7-wire-freeze-g1h-sack-dgram`. Every fix gets a regression test
+that fails without the fix. Review only: the feature branch was not edited. The change
+is 47 files, +2005/−184. Live L2 is Python `modem/open_hf_l2` and Rust `ohf-l2`.
+`random` did not resolve from the review host. Checks below ran on `cursor`, which is
+not `ghostwheel`.
+
+**Verified correct:**
+- L1 `G1H` is `(narrow_mode=0, wire_idx=8)`, internal `GearId::G1H = 16`, FFI
+  `OHF_GEAR_G1H = 16`. `from_wire` rejects idx > 15 and mode mismatches. The modem
+  still rejects `spec.narrow_mode != narrow`, so a legacy receiver fails the header
+  rather than decoding `G1H` as `N1`. Compact SACK `G1H` is
+  `(FLAG_NARROW=0, FLAG_NARROW_V2=1, rec_g_i=0)`.
+- Handshake sets `peer_wide_g1h` from `FLAG_WIDE_G1H` or CBOR `wide_g1h`. Session
+  reset clears it. `allow_wide_g1h` requires a bound non-zero session, wide mode,
+  and `peer_wide_g1h`. Stateless DGRAM SACKs downgrade `G1H` to `G1`. Short-SACK
+  maps `G1H` to `G1`. `ml_acm` stays on the 9-rung legacy wide ladder.
+- Narrow Short-SACK hysteresis drops to Robust BPSK below 6.5 dB and, once Robust
+  or after a Legacy G0 SACK, requires ≥ 8.5 dB to return to Fast QPSK. Rust and
+  Python both implement the post-G0 hold.
+- Opt-in DGRAM retry clones bit-identical L2 bytes and sends L1 `rv=3`. The
+  committed test decoded both bursts and matched payloads. `is_retry` re-arms only
+  an existing `pending_ack_dgrams` entry. ABORT, TX_CLEAR, and DGRAM_CANCEL clear
+  the timers. Duplicate `(src, seq)` suppresses a second delivery and re-SACKs
+  with `force_robust`. TX Hold returns from the tick before the retry timer, so a
+  3 s hold did not burn `retries_left`.
+- `g1h_bridges_g1_to_g2_gap_in_virtual_time_qso` reproduced the claimed point:
+  +9.5 dB PEP, +3.3 dB average RX SNR, 736 bps, 70.1% Genie-L2,
+  `gears={"G1": 1, "G1H": 3, "G2": 1}`.
+- Extended scorecard is 27/27 PASS on classic and ml for both `main` and this
+  branch. Classic actual mean is 2464.4 bps on `main` and 2464.3 bps here.
+  `awgn_weak_5db` stays 354 bps and `sub_zero_g0_fallback` stays 126 bps.
+  `weak_500hz_pota_qrp` moved 117 → 116 bps. Genie-L2 ceilings rose on a few
+  scenarios (`awgn_weak_5db` 573 → 719) because the scorer now knows `G1H`;
+  actual goodput on those rows did not change.
+- Local checks: `python3 spec/verify_cleanroom.py` passed (17 gears, 18 L2
+  frames). `cargo test --workspace --release --locked` passed: 736 passed,
+  0 failed, 1 ignored, including the new v0.7 wire-freeze test.
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` exited 0.
+  Python suites `test_skywave_acm_fixes.py`, `test_m3_review_hardening.py`,
+  `test_header_consistency.py`, `test_wave4_l2_v2.py`, `test_phase3.py`,
+  `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`,
+  `test_m2_review_hardening.py`, `test_v062_efficiency_parity.py`, and
+  `test_wide_throughput_v062.py` all passed.
+- CI on `1338f63` at notes time: Linux Native Rust Tests, Clippy, Interop &
+  Resource Budgets; Linux ARM64 NEON tests; Python tests; Linux x86_64, Linux
+  ARM64, Arch, and Windows x64 packages succeeded. macOS ARM64 was cancelled.
+  The macOS log was not available.
+
+**High:**
+- The new OHF-003 text says the DGRAM dedup window is 300 s, but both stacks
+  still default `dgram_dedup_ttl_sec` to 120 s (`engine.rs` line 377,
+  `link_engine.py` lines 488 and 544; spec `OHF-003-l2-link-protocol.md` line
+  178). The API allows `retry_timeout_sec` up to 60 s and `max_retries` up to 3,
+  so four attempts can span about 240 s. Default 6 s / 10 s timeouts stay inside
+  120 s. A Python probe with TTL 1.0 s delivered the same `(src, seq)` twice
+  after the window expired. Fix: set the default TTL to 300 s on both stacks, or
+  change the spec to 120 s and cap the retry span so the last attempt still
+  lands inside the window. Add a conformance check that the spec number and the
+  default match.
+
+**Medium:**
+- QSY and a wide/narrow switch do not clear an armed DGRAM retry timer.
+  `set_dial_freq_hz` (`engine.rs` lines 5228–5250) only re-services the TX
+  queue. The timer path cancels a retry only when the dial moved by more than
+  500 Hz (`engine.rs` lines 8788–8798; `link_engine.py` lines 4063–4073), while
+  queued TX is dropped at ≥ 100 Hz (`engine.rs` lines 14093–14101;
+  `link_engine.py` lines 2296–2301). After a 200 Hz or 600 Hz QSY, Python left
+  `pending_ack_dgrams` armed, put no second burst on air, then cleared the
+  entry with no `on_dgram_ack`. A 600 Hz QSY traced
+  `[DGRAM] Canceled retry seq=44 (dial or mode changed)`. The PR text says QSY
+  and mode change clean the retry timers. Fix: clear pending retry state at QSY
+  and mode change, use the same 100 Hz stale threshold as the TX queue, and emit
+  `on_dgram_ack(ok=false)`. Add a regression for a 200 Hz QSY during an armed
+  retry.
+- `send_datagram` / `send_datagram_with_retry` transmit whatever `gear_id` the
+  caller passes (`engine.rs` lines 4547–4548; `link_engine.py` line 1655). An
+  idle Python send with `gear_id="G1H"` keyed a wide G1H burst while
+  `peer_wide_g1h` was false. A default idle send still used G1. OHF-001 line 53
+  says `G1H` is only transmitted in a connected wide session after
+  `FLAG_WIDE_G1H`. Legacy receivers reject the header, so this fails closed, but
+  the wire-freeze rule is not enforced on the DGRAM path. Fix: refuse or
+  downgrade `G1H` unless the current session negotiated it, and reject an
+  explicit `G1H` DGRAM to a peer whose capability is unknown.
+- Compact SACK decode treats reserved wide+`FLAG_NARROW_V2` codes `1..=7` as
+  `G1`..`G7` (`frames.rs` lines 625–629; `frames.py` lines 425–430). OHF-003
+  line 125 marks those codes reserved. Fix: decode them as unknown and ignore
+  `rec_gear` for ACM.
+
+**Low:**
+- The 16-entry `pending_ack_dgrams` cap evicts the oldest armed retry with no
+  `on_dgram_ack` (`engine.rs` lines 8993–9002; `link_engine.py` lines
+  4200–4206). Emit a failure event for the evicted seq.
+- After TTL retain, the 256-entry dedup map still evicts the oldest live key
+  (`engine.rs` lines 10458–10473). A retry of that evicted `(src, seq)` is
+  delivered again inside the window. Evict only expired keys, or document the
+  re-delivery.
+- A `session_id == 0` SACK whose `ack_seq` matches `recent_ack_req_dgrams`
+  completes the DGRAM ACK without checking that `frame.src` is the datagram
+  destination (`engine.rs` lines 13348–13365; `link_engine.py` lines
+  5497–5512). A Python probe injected a SACK from `K1ABC` for a datagram sent
+  to `W1AW`; the sender reported `ok=true` from `K1ABC` and dropped the retry
+  state. `main` already matched DGRAM SACKs by seq alone. This PR also cancels
+  the new retry timer on that match. Require `frame.src` to equal the pending
+  datagram destination.
+- Chase retry always uses L1 `rv=3` even when the first burst used `rv` 1 or 2
+  (`engine.rs` lines 4573 and 8820). Clamp the first RV to 0 when retries are
+  enabled, or document that auto-retry is RV0-only.
+
+**Residual:**
+- A matching-session `G1H` DATA burst or a SACK `rec_gear=G1H` sets
+  `peer_wide_g1h` without a handshake flag (`engine.rs` lines 13141–13149,
+  13641–13643, and 13790–13792). The committed test requires that promotion
+  after a legacy `CONN_ACK`. This matches the existing Narrow-V2 recovery path:
+  a peer that transmitted `G1H` can receive `G1H`. Keep it only if that recovery
+  is intended; otherwise require the handshake flag before any `G1H` TX.
+- `ml_acm` never recommends `G1H`. The PR documents that until Wave 1 PR 3.
+  `ohf-ml-datagen` now builds the wide bank from the 10-rung `GEAR_LADDER`.
+- macOS ARM64 CI was cancelled on `1338f63`; the other package and test jobs
+  succeeded.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
