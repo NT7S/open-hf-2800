@@ -2433,7 +2433,7 @@ below ran on this review host with cargo/rustc 1.100.1.
 - GitHub CI on `e8b4367`: Linux Native Rust/Clippy/Interop, Linux ARM64
   NEON, Python, Linux x86_64, Arch, Linux ARM64, and macOS ARM64 smoke
   tests succeeded. The macOS ARM64 smoke job finished at 3:43 PM PT.
-  Windows x64 smoke was still in progress at 3:45 PM PT.
+  Windows x64 smoke was still in progress at 3:44 PM PT.
 
 **Still open:**
 - **Medium:** on compact viewports the Heard table does not scroll
