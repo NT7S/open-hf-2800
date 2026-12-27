@@ -2059,17 +2059,16 @@ match rejected a SACK from base call `K5CG` for a DGRAM sent to `K5CG-10`.
   `recent_ack_req_dgrams` without asserting `pending_ack_dgrams`
   (`test_skywave_acm_fixes.py` lines 1022–1026). The Rust alias case does
   clear pending seq 203.
-- Linux ARM64 smoke test on `bb25608` failed in
+- Linux ARM64 smoke test on `bb25608` first failed in
   `ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle`
   (`ohf-app` `sent_count` 4 versus 5 at `lib.rs` line 3074). These wire-freeze
   commits do not touch `ohf-app`. The same test failed on PR #152 ARM64 smoke,
-  Linux ARM64 NEON tests succeeded on `bb25608`, and eight local release
-  reruns of the failing test passed. Treat it as an unrelated flake unless a
-  rerun fails again.
-- At recheck notes time, Linux ARM64 NEON tests had succeeded on `bb25608`.
-  Windows x64, macOS ARM64, Arch, Linux x86_64, Python, and Linux Native Rust
-  Tests were still running or queued. The remaining red check was the Linux
-  ARM64 smoke-test flake above.
+  and eight local release reruns of the failing test passed. The ARM64 smoke
+  rerun on `bb25608` then succeeded.
+- CI on `bb25608` is now green. Linux Native Rust Tests, Clippy, Interop &
+  Resource Budgets; Linux ARM64 NEON tests; Python tests; Linux x86_64, Arch,
+  Windows x64, and the macOS ARM64 rerun all succeeded. The first macOS ARM64
+  job was cancelled.
 
 ## Ground rules that apply to all of the above
 
