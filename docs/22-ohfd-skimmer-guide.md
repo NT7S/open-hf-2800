@@ -159,18 +159,24 @@ sudo ip link set lo multicast on
 radiod -v "$PWD/duo.conf"
 ```
 
-Leave `radiod` running. In a **second terminal**, start the 40 m decoder:
+Leave `radiod` running. The commands below report spots to **PSKReporter**, forward eligible telemetry to **SondeHub Amateur** and log decodes by band. Replace `N0CALL`, `CN85kc` and the antenna description with your own details. For local reception only, omit `--pskreporter --sondehub`.
+
+In a **second terminal**, start the 40 m decoder:
 
 ```bash
 ohfd-decode --udp 239.77.1.40:5004 --rtp --multicast-iface 127.0.0.1 \
-  --rate 12000 --format s16be --dial 7044000 --pretty
+  --rate 12000 --format s16be --dial 7044000 \
+  --rx-call N0CALL --rx-grid CN85kc --antenna "HF dipole" --rig "RSPduo" \
+  --pskreporter --sondehub --pretty --log-dir "$HOME/ohfd/logs/40m"
 ```
 
 In a **third terminal**, start the 30 m decoder:
 
 ```bash
 ohfd-decode --udp 239.77.1.30:5004 --rtp --multicast-iface 127.0.0.1 \
-  --rate 12000 --format s16be --dial 10145000 --pretty
+  --rate 12000 --format s16be --dial 10145000 \
+  --rx-call N0CALL --rx-grid CN85kc --antenna "HF dipole" --rig "RSPduo" \
+  --pskreporter --sondehub --pretty --log-dir "$HOME/ohfd/logs/30m"
 ```
 
 **2. Check both streams.** Look for `locked onto RTP SSRC` in **each** decoder terminal. That confirms packets are arriving even on a quiet band. RTP lock alone doesn’t confirm that an OHFD signal is present. If one decoder stays silent, check that its `--udp` address matches the channel's `data` group on port 5004. If neither locks, check the receiver and preset startup messages in the `radiod` terminal.
@@ -236,12 +242,14 @@ In another terminal, start the 20 m decoder and check for the same RTP lock mess
 
 ```bash
 ohfd-decode --udp 239.77.1.20:5004 --rtp --multicast-iface 127.0.0.1 \
-  --rate 12000 --format s16be --dial 14085000 --pretty
+  --rate 12000 --format s16be --dial 14085000 \
+  --rx-call N0CALL --rx-grid CN85kc --antenna "HF dipole" --rig "RSP1B" \
+  --pskreporter --sondehub --pretty --log-dir "$HOME/ohfd/logs/20m"
 ```
 
-These commands leave public reporting off. Press **Ctrl+C** in each terminal to stop.
+Press **Ctrl+C** in each terminal to stop.
 
-> **Multi-band reporting:** Each `ohfd-decode` instance can report its own spots. The OHFD Skimmer Directory keeps one entry per callsign, so using the same `--rx-call` on all three decoders won't combine their bands into one listing. For separate listings, you can append a different numeric suffix to your callsign in each decoder's `--rx-call` (e.g. `-1` for 40 m, `-2` for 30 m and `-3` for 20 m).
+> **Multi-band reporting:** To also list a decoder in the OHFD Skimmer Directory and upload its spots, add `--directory-url https://ohfd.org` (see Section 5). The directory keeps one entry per callsign, so using the same `--rx-call` on all three decoders won't combine their bands into one listing. For separate listings, you can append a different numeric suffix to your callsign in each decoder's `--rx-call` (e.g. `-1` for 40 m, `-2` for 30 m and `-3` for 20 m).
 
 ---
 
