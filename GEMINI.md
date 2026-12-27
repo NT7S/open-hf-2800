@@ -2396,6 +2396,68 @@ below ran on this review host with cargo/rustc 1.100.1.
   assertion. The engine unit tests also send `FQ\r` on stream 4
   (`engine.rs` line 22265); the Winlink hangup test covers stream 5.
 
+## PR #165 (Deep-SNR tab vertical scroll on compact laptop screens): review notes (2026-12-27)
+
+Reviewed `fix/deep-snr-tab-vertical-scroll` at `e8b4367`
+against `main` (`e286c16`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 1 commit, 1 file, +297/−44. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- `show_deep_snr_tab` now wraps the tab in
+  `ScrollArea::vertical().id_salt("deep_snr_tab_scroll").auto_shrink([false, false])`
+  (`deep_snr_tab.rs` lines 120–154). `viewport_h` is captured before that
+  scroll area, and the waterfall uses `(viewport_h * 0.38).clamp(120.0, 240.0)`
+  (`deep_snr_tab.rs` lines 139, 412). Inside a scroll area the old
+  `ui.available_height()` basis would have pinned the waterfall at 240 px.
+- When `remaining_h >= 180`, Heard / Decodes keeps a both-axis scroll area
+  capped at the leftover height (`deep_snr_tab.rs` lines 1318–1325). A
+  tab-only `1240 × 920` layout with 30 decodes left the outer scroll at the
+  top, and a vertical wheel over the table brought the last decode row into
+  view. The same tall layout scrolled a 1056 px-wide payload row left by
+  363 px on a horizontal trackpad wheel.
+- When `remaining_h < 180`, Heard / Decodes switches to horizontal-only
+  scrolling so the outer tab owns the vertical wheel (`deep_snr_tab.rs`
+  lines 1326–1332). Headless probes with the real top HUD and the default
+  270 px RF deck (`main.rs` lines 391–397, `ui.rs` lines 296 and 5372)
+  painted both the Hop Bands header and the last decode row after vertical
+  scrolling on the minimum `920 × 620` window and the default `1240 × 820`
+  window. The empty-state label also painted on the default window. Opening
+  Hop Bands on the default window still left the last decode row reachable.
+- Local `cargo test -p ohf-gui --release --locked`: **27 passed, 0 failed**.
+  Local `cargo clippy -p ohf-gui --all-targets --locked -- -D warnings`:
+  exit 0. Local `cargo clippy --workspace --all-targets --locked --
+  -D warnings`: exit 0. The only clippy output was the existing `ohf-igate`
+  unused `chrono` dependency warning.
+- GitHub CI on `e8b4367` at review time: Linux Native Rust/Clippy/Interop,
+  Linux ARM64 NEON, Python, Linux x86_64, Arch, and Linux ARM64 smoke tests
+  succeeded. Windows x64 and macOS ARM64 smoke jobs were still in progress.
+  `mergeable_state` was `unstable` while those jobs were unfinished.
+
+**Still open:**
+- **Medium:** on compact viewports the Heard table does not scroll
+  horizontally. The compact branch builds
+  `ScrollArea::new([true, false])` and the PR says wide 10-column rows stay
+  horizontally scrollable at 920 px (`deep_snr_tab.rs` lines 1326–1332).
+  On a `920 × 620` window with the HUD and RF deck, a short-text payload
+  label ran from x=546 to x=1064, past the right edge. A horizontal
+  trackpad wheel over that visible row left its x position unchanged.
+  The same wheel on the tall both-axis Heard scroll moved the row. Keep
+  horizontal scrolling working inside the outer vertical scroll, or wrap
+  the wide columns, and add a regression that a payload wider than a
+  920 px window can be brought fully into view.
+- **Low:** `deep_snr_tab_scrolls_vertically_on_compact_laptop_viewport`
+  renders the tab alone at `1240 × 440` and asserts only that the outer
+  scroll offset reaches the bottom (`deep_snr_tab.rs` lines 1595–1705).
+  It does not assert that Hop Bands or a decode row becomes visible.
+  The tall test likewise renders the tab alone at `1240 × 920`
+  (`deep_snr_tab.rs` lines 1708–1756). The default window is `1240 × 820`
+  and includes the HUD and RF deck, which left about 412 px for the tab
+  and a negative `remaining_h`, so that window uses the compact outer
+  scroll rather than the pinned tall layout. Cover the real window chrome,
+  and assert that a decode row and the Hop Bands header become visible.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
