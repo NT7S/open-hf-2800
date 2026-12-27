@@ -721,12 +721,14 @@ class WinlinkTncShim:
             def _do_disconnect() -> None:
                 with self._lock:
                     has_data_client = bool(self._data_clients)
-                if (
-                    has_data_client
-                    and self.engine.state == "CONNECTED"
-                    and self.engine.stream_tx_unacked_bytes(self.STREAM_ID) == 0
-                ):
-                    time.sleep(0.025)
+                if has_data_client:
+                    for _ in range(10):
+                        if (
+                            self.engine.state != "CONNECTED"
+                            or self.engine.stream_tx_unacked_bytes(self.STREAM_ID) > 0
+                        ):
+                            break
+                        time.sleep(0.005)
                 self.engine.disconnect()
 
             return ("OK", _do_disconnect)

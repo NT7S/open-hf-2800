@@ -1053,15 +1053,18 @@ impl WinlinkTncShim {
                     Some(Box::new(move || {
                         // Close the cross-socket race when Winlink Express writes `FQ\r` on the
                         // data port and `DISCONNECT` on the control port in back-to-back syscalls:
-                        // if a data client is connected and nothing is queued in the engine yet,
-                        // yield briefly so `handle_data_client` can enqueue `FQ\r` before
-                        // `disconnect()` checks for pending stream TX (#154).
+                        // poll in short 5 ms steps (up to 50 ms) so we exit as soon as `FQ\r` lands
+                        // in the engine before `disconnect()` checks for pending stream TX (#154).
                         let has_data_client = !st_d.lock().unwrap().data_clients.is_empty();
-                        if has_data_client
-                            && eng.link_state() == LinkState::Connected
-                            && eng.stream_tx_unacked_bytes(Self::STREAM_ID) == 0
-                        {
-                            thread::sleep(Duration::from_millis(25));
+                        if has_data_client {
+                            for _ in 0..10 {
+                                if eng.link_state() != LinkState::Connected
+                                    || eng.stream_tx_unacked_bytes(Self::STREAM_ID) > 0
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
                         }
                         eng.disconnect();
                     })),

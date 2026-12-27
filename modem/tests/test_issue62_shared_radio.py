@@ -281,8 +281,16 @@ def test_listen_off_and_winlink_ctrl_hangup_and_cwid() -> None:
         seq=4050,
         session_id=0x2222,
     )
+    stale_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=CallsignAddress.parse("K5DAT-7"),
+        dst=CallsignAddress.parse("KG9NI-1"),
+        seq=4051,
+        session_id=0x2222,
+    )
     with eng._lock:
         eng._maybe_reply_stale_disconnect_locked(stale, _make_rx_ok(), _make_pkt())
+        eng._maybe_reply_stale_disconnect_locked(stale_sack, _make_rx_ok(), _make_pkt())
         assert not eng._pending_control_tx
     eng._run_tick()
     assert eng.frames_tx == 0

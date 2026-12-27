@@ -16475,6 +16475,17 @@ mod tests {
                 None,
             );
             assert!(msg.is_none(), "LISTEN OFF must suppress stale-DATA DISCONNECT reply");
+            let mut stale_sack = stale.clone();
+            stale_sack.ftype = FrameType::Sack;
+            let msg_sack = EngineCore::maybe_reply_stale_disconnect_locked(
+                &mut st,
+                clock.now(),
+                &stale_sack,
+                &rx_ok,
+                &pkt,
+                None,
+            );
+            assert!(msg_sack.is_none(), "LISTEN OFF must suppress stale-SACK DISCONNECT reply");
             assert!(st.pending_control_tx.is_empty());
         }
         eng.core.run_tick(Duration::ZERO);
@@ -22262,7 +22273,7 @@ mod tests {
         }
 
         // HB9AUR sends Winlink "FQ\r" and transmits RV0.
-        eng_a.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng_a.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng_a.core.run_tick(Duration::ZERO); // transmits DATA seq=S rv=0
         let fq_seq = eng_a.core.state.lock().unwrap().in_flight.as_ref().unwrap().seq;
 
@@ -22377,7 +22388,7 @@ mod tests {
 
         // 1. Dead peer: flush deadline expires -> DISCONNECT transmits and returns to IDLE.
         arm_connected(&eng, 0x1541);
-        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng.disconnect();
         assert_eq!(eng.link_state(), LinkState::Connected);
         clock.advance(Duration::from_secs_f64(3.5));
@@ -22399,7 +22410,7 @@ mod tests {
 
         // 3. abort() while graceful flush is pending drops immediately to IDLE.
         arm_connected(&eng, 0x1543);
-        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng.disconnect();
         assert_eq!(eng.link_state(), LinkState::Connected);
         eng.abort();
@@ -22455,7 +22466,7 @@ mod tests {
         // 5. TX Hold and post-disconnect bulk writes must never stall graceful disconnect for 15s,
         //    and is_disconnecting() must report true while flushing so Winlink hangup won't abort.
         arm_connected(&eng, 0x1545);
-        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng.disconnect();
         assert!(eng.is_disconnecting(), "is_disconnecting() must be true while flushing FQ\\r");
         // Post-disconnect bulk write cancels flush immediately on next tick.
@@ -22466,7 +22477,7 @@ mod tests {
         // TX Hold already active when disconnect() is called -> immediate Disconnecting (no 15s wait).
         arm_connected(&eng, 0x1546);
         eng.set_tx_hold(true);
-        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng.disconnect();
         assert_eq!(eng.link_state(), LinkState::Disconnecting);
         eng.set_tx_hold(false);
@@ -22475,7 +22486,7 @@ mod tests {
 
         // TX Hold toggled ON after graceful flush armed -> moves to Disconnecting on next tick.
         arm_connected(&eng, 0x1547);
-        eng.send_stream_data(4, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
         eng.disconnect();
         assert_eq!(eng.link_state(), LinkState::Connected);
         eng.set_tx_hold(true);

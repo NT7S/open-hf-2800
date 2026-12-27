@@ -1030,6 +1030,7 @@ def test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry() -> None:
 def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
     """Issue #154 Python parity: graceful disconnect flushes small pending TX (e.g. Winlink FQ\\r)
     before sending DISCONNECT, bypasses flush for large bulk transfers, and re-sends DISCONNECT on stale SACK."""
+    from open_hf_l2.frames import StreamID
     from open_hf_l2.link_engine import GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES
 
     hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.0))
@@ -1048,7 +1049,7 @@ def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
             e.control_gear = "G1"
 
     # 1. Small closing message ("FQ\r") + immediate disconnect(): must flush & get ACK before DISCONNECT.
-    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
     eng_a._run_tick()  # transmits DATA seq=S rv=0
     eng_a.disconnect()
     assert eng_a.state == "CONNECTED", "disconnect() with small unacked FQ\\r must flush first"
@@ -1077,7 +1078,7 @@ def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
             e.peer_addr = CallsignAddress.parse(peer)
             e.session_id = 0x1541
             e.control_gear = "G1"
-    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
     eng_a.disconnect()  # before any tick: FQ\r is still in tx_buf!
     assert eng_a.state == "CONNECTED", "disconnect() with queued tx_buf FQ\\r must flush before DISCONNECT"
     eng_a._run_tick()  # transmits FQ\r
@@ -1125,7 +1126,7 @@ def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
         eng_a.state = "CONNECTED"
         eng_a.peer_addr = CallsignAddress.parse("HB9AK")
         eng_a.session_id = 0x1545
-    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
     eng_a.disconnect()
     assert eng_a.is_disconnecting(), "is_disconnecting() must be True while flushing FQ\\r"
     eng_a.send_stream_data(2, b"X" * (GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES + 256), fin=False, compressible=False)
@@ -1137,7 +1138,7 @@ def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
         eng_a.peer_addr = CallsignAddress.parse("HB9AK")
         eng_a.session_id = 0x1546
     eng_a.set_tx_hold(True)
-    eng_a.send_stream_data(4, b"FQ\r", fin=False, compressible=False)
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
     eng_a.disconnect()
     assert eng_a.state == "DISCONNECTING"
     eng_a.set_tx_hold(False)
