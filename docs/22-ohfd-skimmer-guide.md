@@ -63,7 +63,7 @@ ohfd-decode --rate 12000 --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
 
 ---
 
-## 3. KA9Q-radio (`radiod`) Multi-Band Broadband Skimmer (RX888 MkII / Airspy HF+)
+## 3. KA9Q-radio (`radiod`) Multi-Band Broadband Skimmer
 
 `ohfd-decode` binds multicast sockets with `SO_REUSEADDR`/`SO_REUSEPORT` on the group address, strips RFC 3550 RTP headers (`--rtp`), ignores muxed RTCP packets, locks onto the audio SSRC (or filter explicitly with `--rtp-ssrc 0x...`), and handles big-endian L16 (`s16be`) natively—so you can run one instance per HF band simultaneously:
 
