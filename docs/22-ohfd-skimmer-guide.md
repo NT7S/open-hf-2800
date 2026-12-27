@@ -81,6 +81,168 @@ pcmcat -2 239.1.2.3:5004 | \
 ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-grid CN85kc --pskreporter
 ```
 
+### Example: Skim 40 m and 30 m together, then add 20 m
+
+You can skim several bands at once without dedicating a receiver to each band. If beacons transmit on 40 m and 30 m at the same time, you can copy both and see which paths are open on each band.
+
+The trick is to keep both USB dial frequencies inside one tuner's usable passband. In this example, an RSPduo centered at **8.600 MHz** with **8 MHz** of bandwidth covers both **7.044 MHz** and **10.145 MHz**. KA9Q-radio’s `radiod` tunes a separate USB channel for each band in software and sends each channel’s audio over RTP to its own `ohfd-decode` process.
+
+**1. Set up 40 m and 30 m.** This example assumes Linux with `ohfd-decode`, KA9Q-radio (including the SDRplay driver and USB preset) and the SDRplay API service installed and working. Connect your antenna to the RSPduo's **Tuner 1 SMA** input. Make sure no other program is using the receiver.
+
+Save the following as `duo.conf`, replacing `REPLACE_ME` with your RSPduo's serial number. The hardware `frequency` sets the center of the capture. Each channel's `freq` is the USB dial from the table above. Both channels pass the full 2500–2700 Hz OHFD sub-band as 12 kHz mono audio.
+
+<details>
+<summary>duo.conf — RSPduo, 40 m and 30 m</summary>
+
+```ini
+[global]
+hardware = sdrplay
+status = 239.77.0.1
+data = 239.77.7.1
+iface = lo
+ttl = 0
+advertise = no
+dns = no
+sap = no
+rtcp = no
+blocktime = 0.020
+overlap = 5
+fft-internal-threads = 1
+fft-plan-level = measure
+
+[sdrplay]
+device = sdrplay
+serial = REPLACE_ME
+rspduo-mode = single-tuner
+antenna = tuner1-50ohm
+frequency = 8600000
+samprate = 10000000
+bandwidth = 8000
+if-agc = yes
+bias-t = no
+
+[ohfd30]
+mode = usb
+freq = 10145000
+low = 2200
+high = 3000
+samprate = 12000
+mono = yes
+encoding = s16be
+data = 239.77.1.30
+ttl = 0
+advertise = no
+dns = no
+update = 50
+
+[ohfd40]
+mode = usb
+freq = 7044000
+low = 2200
+high = 3000
+samprate = 12000
+mono = yes
+encoding = s16be
+data = 239.77.1.40
+ttl = 0
+advertise = no
+dns = no
+update = 50
+```
+
+</details>
+
+Run these commands in the directory containing `duo.conf`. The multicast groups use the Linux loopback interface so the decoders can run on the same machine:
+
+```bash
+sudo ip link set lo multicast on
+radiod -v "$PWD/duo.conf"
+```
+
+Leave `radiod` running. In a **second terminal**, start the 40 m decoder:
+
+```bash
+ohfd-decode --udp 239.77.1.40:5004 --rtp --multicast-iface 127.0.0.1 \
+  --rate 12000 --format s16be --dial 7044000 --pretty
+```
+
+In a **third terminal**, start the 30 m decoder:
+
+```bash
+ohfd-decode --udp 239.77.1.30:5004 --rtp --multicast-iface 127.0.0.1 \
+  --rate 12000 --format s16be --dial 10145000 --pretty
+```
+
+**2. Check both streams.** Look for `locked onto RTP SSRC` in **each** decoder terminal. That confirms packets are arriving even on a quiet band. RTP lock alone doesn’t confirm that an OHFD signal is present. If one decoder stays silent, check that its `--udp` address matches the channel's `data` group on port 5004. If neither locks, check the receiver and preset startup messages in the `radiod` terminal.
+
+**3. Add 20 m (optional).** The 8 MHz capture centered at 8.600 MHz extends up to about **12.600 MHz**, well below the **14.085 MHz** dial on 20 m. You could shift the center to fit all three bands, but the [RSPduo datasheet (p. 2)](https://sdrplay.com/wp-content/uploads/2026/06/RSPduo_Datasheet.pdf#page=2) lists separate **2–12 MHz** and **12–30 MHz** band-pass filters for the coax inputs. That puts 20 m across the filter boundary from 40 m and 30 m, so 20 m may be weak.
+
+In a conducted sweep on Tuner 1 (50 Ω), a fixed `14.087600 MHz` tone was stronger at a center frequency of `12.1 MHz` than at `11.9 MHz` in both directions. The level at `11.9 MHz` was still changing and the IF offset also changed, so the test doesn't establish a fixed filter loss.
+
+This example uses a separate RSP1B centered at **14.0376 MHz** so you can tune 20 m independently and leave the RSPduo on 40 m and 30 m. Feed both receivers from an antenna splitter or use separate antennas. Save `one.conf` alongside `duo.conf` and replace `REPLACE_ME` with the **RSP1B** serial number.
+
+<details>
+<summary>one.conf — RSP1B, 20 m</summary>
+
+```ini
+[global]
+hardware = sdrplay
+status = 239.77.0.2
+data = 239.77.7.2
+iface = lo
+ttl = 0
+advertise = no
+dns = no
+sap = no
+rtcp = no
+blocktime = 0.020
+overlap = 5
+fft-internal-threads = 1
+fft-plan-level = measure
+
+[sdrplay]
+device = sdrplay
+serial = REPLACE_ME
+frequency = 14037600
+samprate = 2000000
+bandwidth = 200
+if-agc = yes
+bias-t = no
+
+[ohfd20]
+mode = usb
+freq = 14085000
+low = 2200
+high = 3000
+samprate = 12000
+mono = yes
+encoding = s16be
+data = 239.77.1.20
+ttl = 0
+advertise = no
+dns = no
+update = 50
+```
+
+</details>
+
+Start a second `radiod` in a new terminal from the same directory:
+
+```bash
+radiod -v "$PWD/one.conf"
+```
+
+In another terminal, start the 20 m decoder and check for the same RTP lock message:
+
+```bash
+ohfd-decode --udp 239.77.1.20:5004 --rtp --multicast-iface 127.0.0.1 \
+  --rate 12000 --format s16be --dial 14085000 --pretty
+```
+
+These commands leave public reporting off. Press **Ctrl+C** in each terminal to stop.
+
+> **Multi-band reporting:** Each `ohfd-decode` instance can report its own spots. The OHFD Skimmer Directory keeps one entry per callsign, so using the same `--rx-call` on all three decoders won't combine their bands into one listing. For separate listings, you can append a different numeric suffix to your callsign in each decoder's `--rx-call` (e.g. `-1` for 40 m, `-2` for 30 m and `-3` for 20 m).
+
 ---
 
 ## 4. OpenWebRX+ / `rtl_fm` / GQRX / SDR++
