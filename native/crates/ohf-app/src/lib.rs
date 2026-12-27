@@ -9,6 +9,7 @@ pub mod testkit;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod ohfd_hop;
 pub mod ohfd_seq;
 pub mod parity;
 pub mod profiles_sync;
@@ -52,6 +53,16 @@ pub use diagnostics::{
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
     reports_dir, write_diagnostics_bundle, DiagnosticReportInput, DiagnosticsSnapshot,
     ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
+};
+pub use ohfd_hop::{
+    classify_solar_period, coordinated_utc_slot, coordinated_utc_slot_ms, format_hop_dwell_label,
+    pick_next_hop_band, plan_dwell_tx_delay_sec, resolve_hop_candidates, score_bands_for_ml_hop,
+    HopSelection, OhfdHopBandConfig, OhfdHopCandidate, OhfdHopConfig, OhfdHopMode, OhfdHopPhase,
+    OhfdHopStatus, SolarPeriod, OHFD_HOP_ALL_BANDS, OHFD_HOP_CANONICAL_UTC_BANDS,
+    OHFD_HOP_DEFAULT_DWELL_SEC, OHFD_HOP_DEFAULT_SETTLE_SEC, OHFD_HOP_LISTEN_IN_MIN_SEC,
+    OHFD_HOP_MANUAL_QSY_TOL_HZ, OHFD_HOP_MAX_DWELL_SEC, OHFD_HOP_MAX_SETTLE_SEC,
+    OHFD_HOP_MIN_DWELL_SEC, OHFD_HOP_MIN_SETTLE_SEC, OHFD_HOP_POST_TX_GUARD_SEC,
+    OHFD_HOP_QSY_GRACE_SEC,
 };
 pub use ohfd_seq::{
     compute_step_drive_and_power, next_jitter_sec, ohfd_tier_duration_sec,
@@ -3143,6 +3154,288 @@ winlink_enabled = true
             FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").is_some(),
             "cancelling while OHFD_TX is in flight must send OHFD_ABORT; got {:?}",
             *log.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn ohfd_hop_enforces_cat_gate_qsys_and_stops_on_manual_qsy_or_link() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::ServerEvent;
+
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85".into(),
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let (conn, log) = FakeDaemon::spawn(|_cmd| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+
+        // 1. Refuses without live CAT.
+        let mut ls = blank_link_status();
+        ls.cat_live = Some(false);
+        ctrl.state.lock().unwrap().link_status = Some(ls.clone());
+        ctrl.start_ohfd_hop(OhfdHopConfig::default(), false, String::new());
+        assert!(!ctrl.state.lock().unwrap().ohfd_hop.active);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("live CAT")));
+
+        // 2. Starts cleanly with live CAT in RX-only Round-Robin and tunes to first band via SET_FREQ.
+        ls.cat_live = Some(true);
+        ls.dial_freq_hz = Some(14_145_000.0);
+        ctrl.state.lock().unwrap().link_status = Some(ls.clone());
+        let hop_cfg = OhfdHopConfig {
+            mode: OhfdHopMode::RoundRobin,
+            dwell_sec: 180,
+            settle_sec: 2,
+            tx_enabled: false,
+            sticky_on_activity: true,
+            tx_tier: "OHFD30".into(),
+            tx_is_short_text: false,
+            tx_text: String::new(),
+            bands: vec![
+                OhfdHopBandConfig {
+                    band: "40m".into(),
+                    rx_enabled: true,
+                    tx_enabled: false,
+                    sunrise: true,
+                    day: true,
+                    sunset: true,
+                    night: true,
+                },
+                OhfdHopBandConfig {
+                    band: "20m".into(),
+                    rx_enabled: true,
+                    tx_enabled: false,
+                    sunrise: true,
+                    day: true,
+                    sunset: true,
+                    night: true,
+                },
+            ],
+        };
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(ctrl.state.lock().unwrap().ohfd_hop.active);
+        assert_eq!(
+            ctrl.state.lock().unwrap().ohfd_hop.current_band.as_deref(),
+            Some("40m")
+        );
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some(),
+            "starting band hopping must issue SET_FREQ to first band"
+        );
+
+        // 3. Manual QSY immediately stops band hopping.
+        ctrl.set_freq_hz(14_145_000.0);
+        assert!(
+            !ctrl.state.lock().unwrap().ohfd_hop.active,
+            "manual set_freq_hz must immediately stop band hopping"
+        );
+
+        // 4. Physical VFO spin reported via LinkStatus outside grace window stops hopping.
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(ctrl.state.lock().unwrap().ohfd_hop.active);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_hop.phase = OhfdHopPhase::Listening;
+            st.ohfd_hop.qsy_issued_at =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+        }
+        let mut ls_spun = ls.clone();
+        ls_spun.dial_freq_hz = Some(14_074_000.0);
+        ctrl.state
+            .lock()
+            .unwrap()
+            .apply_event(ServerEvent::LinkStatus(Box::new(ls_spun)));
+        assert!(
+            !ctrl.state.lock().unwrap().ohfd_hop.active,
+            "manual VFO change via LinkStatus must immediately stop band hopping"
+        );
+
+        // 5. Single-shot OHFD_TX is refused while band hopping is active; bandplan change stops hopping.
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(ctrl.state.lock().unwrap().ohfd_hop.active);
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Stop active OHFD band hopping")));
+        ctrl.reload_bandplan_profiles();
+        assert!(
+            !ctrl.state.lock().unwrap().ohfd_hop.active,
+            "bandplan profile reload/change must stop active band hopping"
+        );
+
+        // 6. Already-active start_ohfd_hop is refused; link activation stops band hopping.
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(ctrl.state.lock().unwrap().ohfd_hop.active);
+        let prev_hops = ctrl.state.lock().unwrap().ohfd_hop.hop_count;
+        ctrl.start_ohfd_hop(hop_cfg, false, String::new());
+        assert_eq!(ctrl.state.lock().unwrap().ohfd_hop.hop_count, prev_hops);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("already active")));
+        ctrl.state.lock().unwrap().apply_event(ServerEvent::State {
+            state: "CONNECTING".into(),
+            peer: Some("AA7US".into()),
+        });
+        assert!(!ctrl.state.lock().unwrap().ohfd_hop.active);
+    }
+
+    #[test]
+    fn grok_pr159_hop_tx_abort_on_qsy_vfo_and_failed_hopper_qsy_stop() {
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::ServerEvent;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85".into(),
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let fail_set_freq = std::sync::Arc::new(AtomicBool::new(false));
+        let fail_flag = std::sync::Arc::clone(&fail_set_freq);
+        let (conn, log) = FakeDaemon::spawn(move |cmd| {
+            if cmd["cmd"] == "SET_FREQ" && fail_flag.load(Ordering::SeqCst) {
+                return serde_json::json!({"ok": false, "error": "CAT timeout"});
+            }
+            serde_json::json!({"ok": true})
+        });
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+        let mut ls = blank_link_status();
+        ls.cat_live = Some(true);
+        ls.dial_freq_hz = Some(14_145_000.0);
+        ctrl.state.lock().unwrap().link_status = Some(ls.clone());
+
+        let hop_cfg = OhfdHopConfig {
+            mode: OhfdHopMode::RoundRobin,
+            dwell_sec: 180,
+            settle_sec: 2,
+            tx_enabled: false,
+            sticky_on_activity: true,
+            tx_tier: "OHFD30".into(),
+            tx_is_short_text: false,
+            tx_text: String::new(),
+            bands: vec![
+                OhfdHopBandConfig {
+                    band: "40m".into(),
+                    rx_enabled: true,
+                    tx_enabled: true,
+                    sunrise: true,
+                    day: true,
+                    sunset: true,
+                    night: true,
+                },
+                OhfdHopBandConfig {
+                    band: "20m".into(),
+                    rx_enabled: true,
+                    tx_enabled: true,
+                    sunrise: true,
+                    day: true,
+                    sunset: true,
+                    night: true,
+                },
+            ],
+        };
+
+        // 1. Manual set_freq_hz during hop Transmitting must send OHFD_ABORT and refuse SET_FREQ.
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some());
+        log.lock().unwrap().clear();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_hop.phase = OhfdHopPhase::Transmitting;
+            if let Some(l) = st.link_status.as_mut() {
+                l.ohfd_tx_active = true;
+            }
+        }
+        ctrl.set_freq_hz(14_074_000.0);
+        assert!(!ctrl.state.lock().unwrap().ohfd_hop.active);
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").is_some(),
+            "manual QSY during hop TX must send OHFD_ABORT"
+        );
+        assert!(
+            !log.lock().unwrap().iter().any(|c| c["cmd"] == "SET_FREQ"),
+            "set_freq_hz must refuse SET_FREQ while OHFD TX is active"
+        );
+
+        // 2. Physical VFO spin via LinkStatus during Transmitting stops hop and aborts TX.
+        if let Some(l) = ctrl.state.lock().unwrap().link_status.as_mut() {
+            l.ohfd_tx_active = false;
+        }
+        ctrl.start_ohfd_hop(hop_cfg.clone(), false, String::new());
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some());
+        log.lock().unwrap().clear();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_hop.phase = OhfdHopPhase::Transmitting;
+            st.ohfd_hop.qsy_issued_at =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+        }
+        let mut ls_spun = ls.clone();
+        ls_spun.dial_freq_hz = Some(14_074_000.0);
+        ls_spun.ohfd_tx_active = true;
+        ctrl.state
+            .lock()
+            .unwrap()
+            .apply_event(ServerEvent::LinkStatus(Box::new(ls_spun)));
+        assert!(!ctrl.state.lock().unwrap().ohfd_hop.active);
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").is_some(),
+            "VFO spin during hop TX must send OHFD_ABORT"
+        );
+
+        // 3. Failed hopper SET_FREQ must immediately stop hopping with CAT tune failed reason.
+        if let Some(l) = ctrl.state.lock().unwrap().link_status.as_mut() {
+            l.ohfd_tx_active = false;
+        }
+        fail_set_freq.store(true, Ordering::SeqCst);
+        log.lock().unwrap().clear();
+        ctrl.start_ohfd_hop(hop_cfg, false, String::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ctrl.state.lock().unwrap().ohfd_hop.active && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !ctrl.state.lock().unwrap().ohfd_hop.active,
+            "failed hopper SET_FREQ must immediately stop hopping"
+        );
+        assert!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .ohfd_hop
+                .last_stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CAT tune failed")),
+            "stop reason must report CAT tune failure, got {:?}",
+            ctrl.state.lock().unwrap().ohfd_hop.last_stop_reason
         );
     }
 }
