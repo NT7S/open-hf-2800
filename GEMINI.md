@@ -2260,14 +2260,19 @@ was not edited. The PR is now 2 commits, 12 files, +3722/−90 versus `main`
   1 ignored**. Local `cargo clippy --workspace --all-targets --locked --
   -D warnings`: exit 0. These match the updated PR claim. The only clippy
   output was the existing `ohf-igate` unused `chrono` dependency warning.
-- GitHub CI on `34674af` is not fully green. Linux Native Rust Tests, Clippy,
-  Interop & Resource Budgets; Linux ARM64 NEON tests; Python tests; Linux
-  x86_64, Arch, Windows x64, and Linux ARM64 smoke tests succeeded. The
-  macOS ARM64 smoke job was cancelled at 2026-12-27 10:16 AM PT after waiting
-  15 minutes with no runner assigned (`runner_id` 0, no steps). The release
-  publish job was skipped. No macOS rerun was present when this note was
-  written. The branch CI subscription reported all 9 checks completed without
-  failures; the check-run list is the source of truth.
+- GitHub CI on `34674af` is green after a macOS rerun. Linux Native Rust
+  Tests, Clippy, Interop & Resource Budgets; Linux ARM64 NEON tests; Python
+  tests; Linux x86_64, Arch, Windows x64, and Linux ARM64 smoke tests
+  succeeded. The first macOS ARM64 smoke job was cancelled at 2026-12-27
+  10:16 AM PT after waiting 15 minutes with no runner assigned (`runner_id`
+  0, no steps). The rerun started at 10:17 AM PT on runner
+  `GitHub Actions 1000003166`, ran workspace release tests and the macOS
+  smoke steps, and succeeded at 10:26 AM PT. The release publish job was
+  skipped. The earlier branch CI subscription reported all 9 checks completed
+  without failures while the first macOS job was cancelled; the check-run
+  list is the source of truth.
+- PR #159 was merged by NT7S at 2026-12-27 10:27 AM PT as `8aac64c`. The
+  remaining Medium and Low below were still open at merge.
 
 **Still open:**
 - **Medium:** several stop paths still leave an on-air hop burst keyed.
