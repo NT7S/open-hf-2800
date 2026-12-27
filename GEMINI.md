@@ -2107,8 +2107,14 @@ host with cargo/rustc 1.100.1.
   1 ignored**. The 7 new tests all ran and passed. Local
   `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
   The only clippy output was the existing `ohf-igate` unused `chrono`
-  dependency warning. These match the PR claim. GitHub CI on `01560e7` was
-  still in progress at review time.
+  dependency warning. These match the PR claim.
+- GitHub CI on `01560e7` is not fully green. Linux Native Rust Tests, Clippy,
+  Interop & Resource Budgets; Linux ARM64 NEON tests; Python tests; Linux
+  x86_64, Arch, Windows x64, and Linux ARM64 smoke tests succeeded. The
+  macOS ARM64 smoke job was cancelled at 2026-12-27 9:53 AM PT after waiting
+  15 minutes with no runner assigned (`runner_id` 0, no steps). The release
+  publish job was skipped. No macOS rerun was present when this note was
+  written.
 
 **High:**
 - Coordinated UTC filters the canonical 10-band ring by the local Maidenhead
