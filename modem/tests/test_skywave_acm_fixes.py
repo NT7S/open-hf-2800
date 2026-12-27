@@ -1018,6 +1018,12 @@ def test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry() -> None:
     _send_rx_sack("W1AW", 202)
     assert 202 not in qeng._pending_ack_dgrams
     assert len(qsy_ack_evts) == 1 and qsy_ack_evts[0]["src"] == "W1AW" and qsy_ack_evts[0]["ok"] is True
+    qsy_ack_evts.clear()
+    # MYCALL SSID alias compatibility: DGRAM to K5CG-10 accepts SACK from base call K5CG.
+    qeng.send_datagram("K5CG-10", b"PING ALIAS", gear_id="G1", seq=203, rv=0, ack_req=True, max_retries=1, retry_timeout_sec=5.0)
+    qeng._pending_dgrams_tx.pop()
+    _send_rx_sack("K5CG", 203)
+    assert len(qsy_ack_evts) == 1 and qsy_ack_evts[0]["src"] == "K5CG" and qsy_ack_evts[0]["ok"] is True
     print("[PASS] v0.7 wire-freeze Python parity: G1H, Short-SACK 2 dB hysteresis & DGRAM retry/dedup")
 
 

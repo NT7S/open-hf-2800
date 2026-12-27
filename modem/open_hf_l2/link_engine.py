@@ -5578,7 +5578,7 @@ class OpenHFLinkEngine:
                 and ack_seq in self._recent_ack_req_dgrams
                 and (
                     self._recent_ack_req_dgrams[ack_seq][2].broadcast
-                    or self._recent_ack_req_dgrams[ack_seq][2] == frame.src
+                    or self._recent_ack_req_dgrams[ack_seq][2].callsign == frame.src.callsign
                 )
             ):
                 _, dgram_gear, _ = self._recent_ack_req_dgrams.pop(ack_seq)

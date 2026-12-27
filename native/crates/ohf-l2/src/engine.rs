@@ -13455,7 +13455,7 @@ impl EngineCore {
                         .recent_ack_req_dgrams
                         .get(&seq_u16)
                         .is_some_and(|(_, _, expected_dst)| {
-                            expected_dst.broadcast || *expected_dst == frame.src
+                            expected_dst.broadcast || expected_dst.callsign == frame.src.callsign
                         })
                 {
                     let (_, dgram_gear, _) = st.recent_ack_req_dgrams.remove(&seq_u16).unwrap();
@@ -21952,6 +21952,32 @@ mod tests {
             assert_eq!(evs.len(), 1);
             assert_eq!(evs[0].src, "W1AW");
             assert_eq!(evs[0].ack_seq, 202);
+            assert!(evs[0].ok);
+        }
+        ack_events.lock().unwrap().clear();
+        // MYCALL SSID alias compatibility: DGRAM to K5CG-10 accepts SACK from base call K5CG.
+        eng.send_datagram_with_retry(
+            "K5CG-10",
+            b"PING ALIAS",
+            Some(GearId::G1),
+            10,
+            Some(203),
+            0,
+            true,
+            None,
+            0.0,
+            1,
+            Some(5.0),
+        )
+        .unwrap();
+        eng.core.run_tick(Duration::from_millis(0));
+        eng.core.handle_rx_packet(make_dgram_sack("K5CG", 203));
+        assert!(!eng.core.state.lock().unwrap().pending_ack_dgrams.contains_key(&203));
+        {
+            let evs = ack_events.lock().unwrap();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].src, "K5CG");
+            assert_eq!(evs[0].ack_seq, 203);
             assert!(evs[0].ok);
         }
         ack_events.lock().unwrap().clear();
