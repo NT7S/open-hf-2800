@@ -1931,6 +1931,14 @@ not `ghostwheel`.
   `G1`..`G7` (`frames.rs` lines 625–629; `frames.py` lines 425–430). OHF-003
   line 125 marks those codes reserved. Fix: decode them as unknown and ignore
   `rec_gear` for ACM.
+- Duplicate wide `FLAG_ACK_REQ` DGRAM step-down is indirect. `force_robust`
+  clears `fast_ok`, then the reply gear becomes `control_gear`
+  (`engine.rs` lines 7763–7771 and 7894–7924). The committed test expects G1
+  because the default `control_gear` is G1. A Python probe with
+  `control_gear="G2"` sent the first SACK on G2 and the duplicate re-SACK on
+  G2 again. The PR text says the duplicate steps wide G2 down to G1. Fix: on a
+  wide connectionless duplicate, step the re-SACK down explicitly, independent
+  of `control_gear`.
 
 **Low:**
 - The 16-entry `pending_ack_dgrams` cap evicts the oldest armed retry with no
@@ -1951,6 +1959,19 @@ not `ghostwheel`.
 - Chase retry always uses L1 `rv=3` even when the first burst used `rv` 1 or 2
   (`engine.rs` lines 4573 and 8820). Clamp the first RV to 0 when retries are
   enabled, or document that auto-retry is RV0-only.
+- `spec/verify_cleanroom.py` lines 992–1002 builds Short-SACK `rec_gear` as
+  `gear_index & 0x0F`. `G1H` catalog index is 16, so that mask is 0 (`G0`).
+  Rust and Python packers map `G1H` to nibble 1 (`framing.rs` lines 436–439).
+  Current golden Short-SACK cases use only `N2H` and `N0`, so CI misses this.
+  Use the same `G1H` → 1 rule before adding a `G1H` Short-SACK vector.
+- `GearId::from_wire` has no unit test in `ohf-proto` (`constants.rs` lines
+  257–269; the crate tests only band edges). Coverage is the PHY modem test.
+  Add a table test for the OHF-001 wire pairs.
+- The Short-SACK `G1H` test asserts the unpacked gear is `G1`
+  (`modem.rs` lines 2884–2898) and does not assert that the packed nibble is 1.
+- `docs/15-daemon-ipc-and-telemetry.md` lines 160 and 176 still describe
+  `gear_idx` as `0..=10`. This PR adds FFI/catalog index 16 for `G1H`. Update
+  the telemetry table.
 
 **Residual:**
 - A matching-session `G1H` DATA burst or a SACK `rec_gear=G1H` sets
