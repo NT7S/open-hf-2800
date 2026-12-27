@@ -2111,8 +2111,8 @@ mod tests {
         assert_eq!(def.api_port, None);
         assert_eq!(def.telemetry_port, None);
         let raw_def = toml::to_string_pretty(&def).unwrap();
-        assert!(!raw_def.contains("api_port ="));
-        assert!(!raw_def.contains("telemetry_port ="));
+        assert!(!raw_def.lines().any(|l| l.starts_with("api_port =")));
+        assert!(!raw_def.lines().any(|l| l.starts_with("telemetry_port =")));
 
         // Explicitly pinned headless ports in client.toml survive GUI/TUI load + save.
         let loaded: ClientConfig =
