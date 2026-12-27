@@ -313,7 +313,7 @@ fn main() {
                     let mut cur_probe_idx = if narrow_only {
                         ladder.iter().position(|p| p.gear_id == GearId::N1).unwrap_or(1)
                     } else {
-                        3usize
+                        ladder.iter().position(|p| p.gear_id == GearId::G2).unwrap_or(3)
                     }; // N1 or G2
                     // Fresh decoder per RV0 burst (retained ONLY across RV0 -> RV1 -> RV2 of the
                     // same burst so stale soft LLRs can never leak across steps or trajectories).

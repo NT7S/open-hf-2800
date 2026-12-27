@@ -878,7 +878,7 @@ fn acm_doppler_capped(st: &LinkStatus, snr_db: f32) -> bool {
 }
 
 fn is_wide_gear_str(g: &str) -> bool {
-    matches!(g, "G1" | "G2" | "G3" | "G4" | "G5" | "G6" | "G7")
+    matches!(g, "G1" | "G1H" | "G2" | "G3" | "G4" | "G5" | "G6" | "G7")
 }
 
 #[cfg(test)]

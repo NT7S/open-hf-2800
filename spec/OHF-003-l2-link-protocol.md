@@ -61,7 +61,10 @@ Offset | Size | Field      | Description
 ```text
 Bits   | Mask | Name / Context-Specific Meaning
 -------+------+-----------------------------------------------------------------------
- 1..0  | 0x03 | FLAG_COMP_MASK — payload compression: 0=NONE, 1=ZSTD, 2=ZLIB (3 resv)
+  0    | 0x01 | FLAG_WIDE_G1H (CONNECT / CONN_ACK: advertises v0.7 intermediate wide gear G1H,
+       |      |                2400 Bd QPSK R=1/3, 1,200 bps; unused on handshake frames because
+       |      |                compression is negotiated via CBOR `meta["comp"]`)
+ 1..0  | 0x03 | FLAG_COMP_MASK — payload compression on DATA / SubFrame: 0=NONE, 1=ZSTD, 2=ZLIB (3 resv)
   2    | 0x04 | FLAG_FIN (DATA / SubFrame end-of-stream)
        |      | FLAG_ACK_REQ (DGRAM 1-shot ACK request)
        |      | FLAG_WIDE_N1_BRIDGE (CONNECT / CONN_ACK wide-ladder N1 bridge cap)
@@ -69,8 +72,8 @@ Bits   | Mask | Name / Context-Specific Meaning
   4    | 0x10 | FLAG_URGENT (DATA preemptive chat priority)
        |      | FLAG_STREAM_ABORT_CAP (CONNECT / CONN_ACK file-transfer abort cap)
   5    | 0x20 | FLAG_NARROW_V2 (CONNECT / CONN_ACK: advertises OHF500 Phase B N0..N5 gears +
-       |      |                 Compact Narrow Short-SACK; SACK with FLAG_NARROW: selects Phase B
-       |      |                 rec_gear table in Section 4.1)
+       |      |                 Compact Narrow Short-SACK; SACK with FLAG_NARROW=1: selects Phase B
+       |      |                 rec_gear table; SACK with FLAG_NARROW=0 & rec_gear_num=0: selects wide G1H)
   6    | 0x40 | FLAG_FAST_TURN (CONNECT / CONN_ACK: advertises trimmed TX-tail fast RX->TX
        |      |                 turnaround, progressive long-burst SRO tracking, and support for
        |      |                 the 2-bit reverse-SACK gear hint on DATA / DATA_BURST)
@@ -97,8 +100,8 @@ Every CBOR body in this document (control frames, and the `QSO`, `BULLETIN`, `RE
 
 | Code | Name | Body Encoding |
 | :---: | :--- | :--- |
-| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when backend supports fast turnaround) in `flags`. |
-| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when supported). |
+| `0x01` | `CONNECT` | CBOR map: `gear` (str), `proto` (`"ohf2800-l2-v3.2"`), `comp` (array of `"zstd"`/`"zlib"`), `caps` (array of strings, e.g. `"chat"`, `"file"`, `"stream_abort"`). Sets `FLAG_WIDE_G1H`, `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when backend supports fast turnaround) in `flags`. |
+| `0x02` | `CONN_ACK` | CBOR map: `ack_seq` (int), `snr` (int dB), `evm` (int dB), `rec_gear` (str), `comp` (array), `caps` (array). Sets `FLAG_WIDE_G1H`, `FLAG_EOT_ID`, `FLAG_WIDE_N1_BRIDGE`, `FLAG_STREAM_ABORT_CAP`, `FLAG_NARROW_V2`, and `FLAG_FAST_TURN` (when supported). |
 | `0x03` | `DATA` | `stream_offset` (`u32` big-endian, 4 bytes) followed by stream payload bytes (decompressed according to `flags & 0x03`). |
 | `0x04` | `SACK` | Exact **8-byte compact binary body** (32 bytes total including 24-byte header — fits in 1 `G2`/`N1` codeword). See Section 4.1. |
 | `0x05` | `STREAM_RESUME` | CBOR map: `rx_offset` (int). For mid-session stream abort (only when peer advertised `FLAG_STREAM_ABORT_CAP`), also carries `abort: true`, `side: "tx"\|"rx"`, `epoch: 0\|1`. |
@@ -118,7 +121,8 @@ Byte  4    : packed_bits
                bit  0   : ok (1 = all subframes / frame acknowledged)
                bits 2..1: next_rv (0..=3, requested IR-HARQ RV on NACK)
                bits 5..3: rec_gear_num (0..=7; combined with header FLAG_NARROW and FLAG_NARROW_V2:
-                            FLAG_NARROW=0                       -> G0..G7;
+                            FLAG_NARROW=0, FLAG_NARROW_V2=0     -> G0..G7;
+                            FLAG_NARROW=0, FLAG_NARROW_V2=1     -> 0 -> G1H (1..=7 reserved);
                             FLAG_NARROW=1, FLAG_NARROW_V2=0     -> 0 -> G0, 1..=3 -> N1..N3, 4..=7 invalid;
                             FLAG_NARROW=1, FLAG_NARROW_V2=1     -> 0 -> N0, 1 -> N1H, 2 -> N2H, 3 -> N4, 4 -> N5)
                bit  6   : has_snr
@@ -166,7 +170,13 @@ Bytes 9..11: CRC-24Q over bytes 0..=8 (3 bytes big-endian)
 ```
 **Normative Binding & Step-Down Rules:**
 - Receivers MUST only accept a Short-SACK for the active session when `state == CONNECTED`, `session_id != 0` matches, and the received carrier matches `session_carrier_hz` within `±150 Hz`. Because only a `FLAG_NARROW_V2` 500 Hz peer can emit a session-bound Short-SACK, a bound Short-SACK is accepted even if `CONN_ACK` was missed (implicit promotion, including when the caller initially promoted as wide on an ambiguous `N1` `DATA` frame); its arrival switches the session to 500 Hz `narrow_only` and marks the peer as `peer_narrow_v2`. Any other decoded Short-SACK MUST be ignored for session ACK state (and, on shared-channel MAC implementations, sets a `2.5 s` third-party NAV).
-- Senders MUST step down lost Short-SACKs on repeated duplicate frames: `Fast QPSK (8 blocks) → Robust π/2-BPSK (12 blocks) → Legacy G0 full L2 SACK`, while keeping `DGRAM` (`session_id = 0`) and `sub_count > 8` ACKs on standard L2 `SACK`.
+- Senders MUST step down lost Short-SACKs on repeated duplicate frames: `Fast QPSK (8 blocks) → Robust π/2-BPSK (12 blocks) → Legacy G0 full L2 SACK`, while keeping `DGRAM` (`session_id = 0`) and `sub_count > 8` ACKs on standard L2 `SACK`. Normal positive Short-SACKs use 2.0 dB SNR hysteresis between Fast QPSK and Robust `π/2-BPSK`: drop to Robust `π/2-BPSK` below `6.5 dB` narrow SNR, and once on Robust `π/2-BPSK` require `≥ 8.5 dB` narrow SNR before stepping back up to Fast QPSK.
+
+### 4.4 ACKed Connectionless `DGRAM` Turn-Retry & Deduplication (`FLAG_ACK_REQ`)
+When a sender transmits a unicast `DGRAM` with `FLAG_ACK_REQ = 1` and opt-in automatic retries (`max_retries ∈ 1..=3`):
+- If no matching `SACK(ack_seq = seq)` arrives within `retry_timeout_sec` (default `6.0 s` wide / `10.0 s` narrow, clamped `2.0..=60.0 s`), the sender retransmits the **bit-identical** L2 `DGRAM` bytes with L1 `BurstHeader.rv = 3` (self-decodable Chase combining with the receiver's soft buffer, +3 dB SNR gain).
+- If the receiver already decoded `(src, seq)` within its deduplication window (`300 s`, bounded to at most `256` entries with oldest-first eviction), it suppresses duplicate upper-layer delivery while re-transmitting a `SACK(ack_seq = seq, ok = true)` stepped down (`force_robust = true`) so a lost initial SACK recovers cleanly.
+- If all retries expire without a matching `SACK`, the sender emits a timeout failure event (`ok = false`) and clears pending retry state.
 
 ## 5. Open Lossless Compression (47 CFR § 97.309(a)(4))
 

@@ -792,6 +792,112 @@ def test_k5po_l2_hdr_only_reack_g2_sack_and_connected_busy_hold() -> None:
     print("[PASS] K5PO L2 fixes: HDR_ONLY re-ACK, G2 SACK threshold + sack_reverse protection, connected BUSY hold")
 
 
+def test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry() -> None:
+    """v0.7 wire-freeze Python parity: G1H L1/L2/ACM, Short-SACK 6.5/8.5 dB hysteresis, DGRAM dup force_robust & dedup cap."""
+    import numpy as np
+    from open_hf_bench.framing import BurstHeader, pack_header, unpack_header
+    from open_hf_l2.frames import FLAG_NARROW, FLAG_NARROW_V2, FLAG_WIDE_G1H, pack_l2_frame, unpack_l2_frame
+
+    # 1. G1H L1 header wire disambiguation (narrow=0, wire_idx=8) vs N1 (narrow=1, wire_idx=8).
+    raw_g1h = pack_header(BurstHeader(gear_id="G1H", narrow_mode=False, n_payload_blocks=6, payload_len=64, callsign="NT7S", seq_num=7))
+    assert (raw_g1h[1] & 0x40) == 0 and (raw_g1h[1] & 0x0F) == 8
+    dec_g1h, ok = unpack_header(raw_g1h)
+    assert ok and dec_g1h is not None and dec_g1h.gear_id == "G1H" and not dec_g1h.narrow_mode
+
+    # 2. Compact 32-byte SACK round-trips G1H with (FLAG_NARROW=0, FLAG_NARROW_V2=1, rec_g_i=0).
+    me = CallsignAddress.parse("NT7S")
+    peer = CallsignAddress.parse("W1AW")
+    sf = L2Frame(
+        ftype=FrameType.SACK, src=me, dst=peer, seq=4, session_id=0x4A21,
+        meta={"ack_seq": 3, "ok": True, "sub_count": 3, "ack_bitmap": 7, "next_rv": 0, "rec_gear": "G1H", "snr": 3.0, "evm": -11.5},
+    )
+    sw = pack_l2_frame(sf)
+    assert len(sw) == 32 and (sw[2] & FLAG_NARROW) == 0 and (sw[2] & FLAG_NARROW_V2) != 0
+    assert unpack_l2_frame(sw).meta["rec_gear"] == "G1H"
+
+    # 3. FLAG_WIDE_G1H negotiation & legacy downgrade.
+    hub = SimHFChannelHub()
+    eng = OpenHFLinkEngine("NT7S", hub.register("NT7S"), narrow_only=False)
+    eng.connect("W1AW", initial_gear="G2")
+    assert eng._in_flight.frame.flags & FLAG_WIDE_G1H
+    assert not eng.acm.extended_wide
+    assert eng._rec_gear_for_peer("G1H", False) == "G1"
+    eng.peer_wide_g1h = True
+    eng.acm.set_extended_wide(True)
+    assert eng._rec_gear_for_peer("G1H", False) == "G1H"
+    assert eng.acm.recommend_gear_for_snr(5.0, -12.0, 0.2) == "G1H"
+
+    # 4. Narrow Short-SACK 2.0 dB hysteresis (6.5 / 8.5 dB).
+    neng = OpenHFLinkEngine("NT7S", hub.register("NT7S-N"), narrow_only=True)
+    neng.state = "CONNECTED"
+    neng.peer_addr = peer
+    neng.session_id = 0x5150
+    neng.peer_narrow_v2 = True
+    neng.acm.set_extended_narrow(True)
+    neng._send_sack(peer, 1, True, 0, _make_narrow_rx(7.5, -10.0, 0.2), session_id=0x5150, ack_bitmap=1, sub_count=1)
+    assert not neng._pending_control_tx.pop().short_sack.robust_bpsk
+    neng._send_sack(peer, 2, True, 0, _make_narrow_rx(6.0, -9.0, 0.2), session_id=0x5150, ack_bitmap=1, sub_count=1)
+    assert neng._pending_control_tx.pop().short_sack.robust_bpsk
+    neng._send_sack(peer, 3, True, 0, _make_narrow_rx(7.5, -10.0, 0.2), session_id=0x5150, ack_bitmap=1, sub_count=1)
+    assert neng._pending_control_tx.pop().short_sack.robust_bpsk
+    neng._send_sack(peer, 4, True, 0, _make_narrow_rx(8.6, -11.0, 0.2), session_id=0x5150, ack_bitmap=1, sub_count=1)
+    assert not neng._pending_control_tx.pop().short_sack.robust_bpsk
+
+    # 5. DGRAM duplicate force_robust re-SACK and <= 256 dedup cap (real L1+L2 Chase rv=0 + rv=3).
+    reng = OpenHFLinkEngine("W1AW", hub.register("W1AW"), narrow_only=False)
+    rx_msgs: list[bytes] = []
+    reng.on_dgram_rx = lambda _src, _sid, data, _snr: rx_msgs.append(data)
+    phy = HARQPhyModem()
+    dg = L2Frame(ftype=FrameType.DGRAM, src=me, dst=peer, seq=88, stream_id=10, flags=make_flags(ack_req=True, eot_id=True), payload=b"HI")
+    dg_wire = pack_l2_frame(dg)
+    tx0 = phy.encode_harq_burst(dg_wire, gear_id="G2", callsign="NT7S", seq_num=88, rv=0)
+    tx3 = phy.encode_harq_burst(dg_wire, gear_id="G2", callsign="NT7S", seq_num=88, rv=3)
+    reng._handle_rx_packet(RxBurstPacket(samples=tx0.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=0.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "G2"
+    reng._handle_rx_packet(RxBurstPacket(samples=tx3.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=1.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "G1"
+    assert len(rx_msgs) == 1
+    now_m = time.monotonic()
+    for s in range(1000, 1300):
+        reng._rx_dgram_dedup[("NT7S", s)] = now_m + s * 1e-4
+    dg2 = L2Frame(ftype=FrameType.DGRAM, src=me, dst=peer, seq=999, stream_id=10, flags=0, payload=b"X")
+    tx_cap = phy.encode_harq_burst(pack_l2_frame(dg2), gear_id="G2", callsign="NT7S", seq_num=999, rv=0)
+    reng._handle_rx_packet(RxBurstPacket(samples=tx_cap.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=2.0, carrier_hz=1500.0))
+    assert len(reng._rx_dgram_dedup) <= 256
+
+    # 6. Review P1 regressions in Python parity:
+    # P1 #1: stateless DGRAM SACK downgrades G1H -> G1 even when connected to a v0.7 peer.
+    assert eng._rec_gear_for_peer("G1H", False, allow_wide_g1h=False) == "G1"
+    # P1 #3: duplicate narrow DGRAM when idle steps down directly N1 -> G0.
+    ndg = L2Frame(ftype=FrameType.DGRAM, src=me, dst=peer, seq=888, stream_id=10, flags=make_flags(ack_req=True, eot_id=True), payload=b"POTA")
+    ndg_wire = pack_l2_frame(ndg)
+    ntx0 = phy.encode_harq_burst(ndg_wire, gear_id="N1", callsign="NT7S", seq_num=888, rv=0)
+    ntx3 = phy.encode_harq_burst(ndg_wire, gear_id="N1", callsign="NT7S", seq_num=888, rv=3)
+    reng._handle_rx_packet(RxBurstPacket(samples=ntx0.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=3.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "N1"
+    reng._handle_rx_packet(RxBurstPacket(samples=ntx3.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=4.0, carrier_hz=1500.0))
+    assert reng._pending_control_tx.pop().gear_id == "G0"
+    assert reng._sack_upgrade_blocked_mono is None
+    # P1 #5: ACM set_extended_wide preserves configured max_gear="G1H" across False -> True.
+    g1h_acm = ACMController(initial_gear="G1", min_gear="G0", max_gear="G1H", narrow_only=False)
+    g1h_acm.set_extended_wide(False)
+    assert g1h_acm.ladder[g1h_acm.max_idx].gear_id == "G1"
+    g1h_acm.set_extended_wide(True)
+    assert g1h_acm.ladder[g1h_acm.max_idx].gear_id == "G1H"
+    # P1 #6: Short-SACK hysteresis holds Robust BPSK at 7.5 dB right after Legacy G0.
+    neng._last_sent_sack["short_sack_robust"] = None
+    neng._last_sent_sack["gear_id"] = "G0"
+    neng._last_sent_sack["short_sack_stepped_down"] = False
+    neng._send_sack(peer, 5, True, 0, _make_narrow_rx(7.5, -10.0, 0.2), session_id=0x5150, ack_bitmap=1, sub_count=1)
+    assert neng._pending_control_tx.pop().short_sack.robust_bpsk
+    # P2 #8: gear_id_from_wire rejects out-of-range 4-bit indices (>= 16 or < 0).
+    from open_hf_bench.framing import gear_id_from_wire
+    assert gear_id_from_wire(16, False) is None
+    assert gear_id_from_wire(16, True) is None
+    assert gear_id_from_wire(-1, False) is None
+    print("[PASS] v0.7 wire-freeze Python parity: G1H, Short-SACK 2 dB hysteresis & DGRAM retry/dedup")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
@@ -800,4 +906,5 @@ if __name__ == "__main__":
     test_narrow_500hz_fast_acm_and_adaptive_sack_stepdown()
     test_narrow_500hz_phase_b_short_sack_gears_and_compat()
     test_k5po_l2_hdr_only_reack_g2_sack_and_connected_busy_hold()
+    test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry()
     print("[PASS] All skywave ACM & collision fixes passed!")

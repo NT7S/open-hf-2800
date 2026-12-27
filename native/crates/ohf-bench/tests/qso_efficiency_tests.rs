@@ -1022,3 +1022,37 @@ fn on_air_scorecard_avoids_double_counting_thermal_noise_and_static_ssb_delay() 
         rn[0].scorecard.eta_genie_l2 * 100.0
     );
 }
+
+#[test]
+fn g1h_bridges_g1_to_g2_gap_in_virtual_time_qso() {
+    // +9.5 dB PEP (~+3.0 dB average RX SNR on Class AB PA): dead center in the G1 (-3.8 dB) ->
+    // G2 (+2.7 dB cliff, +6.5 dB upshift) gap where legacy v0.6.2 was trapped on 600 bps G1.
+    let mut sc = scenario_by_name("awgn_weak_5db").unwrap();
+    sc.name = "awgn_g1h_gap_9_5db".to_owned();
+    sc.a_to_b.snr_pep_db = 9.5;
+    sc.b_to_a.snr_pep_db = 9.5;
+    sc.payload_bytes = 3_000;
+
+    let res = run_qso_scenario(&sc);
+    let c = &res.scorecard;
+    eprintln!(
+        "[G1H gap 9.5dB PEP] rx_snr={:+.1} dB actual={:.0} bps genie_l2={:.0} bps eta={:.1}% gears={:?}",
+        c.mean_rx_snr_db,
+        c.actual_goodput_bps,
+        c.genie_l2_bps,
+        c.eta_genie_l2 * 100.0,
+        c.gear_hist
+    );
+    assert!(c.connected && c.completed && c.sha256_ok);
+    let g1h_bursts = c.gear_hist.get("G1H").copied().unwrap_or(0);
+    assert!(
+        g1h_bursts >= 2,
+        "expected v0.7 wide session at +9.5 dB PEP to transmit on G1H, got gear_hist={:?}",
+        c.gear_hist
+    );
+    assert!(
+        c.actual_goodput_bps >= 550.0,
+        "G1H in the G1->G2 gap should exceed G1's ~350 bps ceiling (>= 550 bps), got {:.0} bps",
+        c.actual_goodput_bps
+    );
+}

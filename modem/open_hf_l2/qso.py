@@ -41,6 +41,7 @@ STAGE_ID_TO_NAME: dict[int, str] = {v: k for k, v in STAGE_NAME_TO_ID.items()}
 _GEAR_1CW_BYTES: dict[str, int] = {
     "G0": 0,
     "G1": 0,
+    "G1H": 0,
     "N0": 0,
     "N1": 10,
     "N1H": 28,

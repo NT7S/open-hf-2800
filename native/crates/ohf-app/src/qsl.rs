@@ -195,6 +195,7 @@ fn gear_meta(gear: &str) -> Option<(u32, &'static str, bool)> {
     match gear.trim().to_ascii_uppercase().as_str() {
         "G0" => Some((80, "pi/2-BPSK R1/3", true)),
         "G1" => Some((600, "pi/2-BPSK R1/3", false)),
+        "G1H" => Some((1200, "QPSK R1/3", false)),
         "G2" => Some((1800, "QPSK R1/2", false)),
         "G3" => Some((3600, "8-PSK R2/3", false)),
         "G4" => Some((5400, "16-APSK R3/4", false)),

@@ -36,8 +36,9 @@ HDR_CALL_CHARS = 11
 _CALL_CHAR_TO_VAL = {ch: i for i, ch in enumerate(_CALL_ALPHABET)}
 
 # Wire gear_idx <-> gear_id table:
-#   0..7  : Main ladder G0 (500 Hz BPSK 100 bps) + G1..G7 (Wide 2.76 kHz 600..10,500 bps)
-#   8..10 : High-SNR 500 Hz Narrowband ladder N1..N3 (300 / 600 / 900 bps, 472 Hz OBW)
+#   0..7  : Main ladder G0 (500 Hz BPSK 80 bps) + G1..G7 (Wide 2.76 kHz 600..10,500 bps)
+#   8..15 : With HDR_FLAG_NARROW=1: Narrowband N1..N3 + Phase B N0, N1H, N2H, N4, N5
+#   8     : With HDR_FLAG_NARROW=0: v0.7 intermediate wide gear G1H (2400 Bd QPSK R1/3, 1,200 bps)
 GEAR_ID_TO_IDX: dict[str, int] = {
     "G0": 0,
     "G1": 1,
@@ -55,8 +56,28 @@ GEAR_ID_TO_IDX: dict[str, int] = {
     "N2H": 13,
     "N4": 14,
     "N5": 15,
+    "G1H": 16,
 }
 GEAR_IDX_TO_ID: dict[int, str] = {v: k for k, v in GEAR_ID_TO_IDX.items()}
+
+
+def gear_id_to_wire_idx(gear_id: str) -> int:
+    gid = gear_id.upper()
+    if gid == "G1H":
+        return 8
+    return GEAR_ID_TO_IDX[gid]
+
+
+def gear_id_from_wire(wire_idx: int, narrow: bool) -> str | None:
+    if wire_idx < 0 or wire_idx > 15:
+        return None
+    if not narrow and wire_idx == 8:
+        return "G1H"
+    if not narrow and (wire_idx == 0 or wire_idx > 8):
+        return None
+    if narrow and wire_idx in (1, 2, 3, 4, 5, 6, 7):
+        return None
+    return GEAR_IDX_TO_ID.get(wire_idx)
 _GRID_NONE = 0x1FFFFFF
 
 
@@ -262,7 +283,7 @@ def pack_header(hdr: BurstHeader) -> bytes:
         call = _pack_hdr_callsign(hdr.callsign, spare=bseq >> 6)
         body = struct.pack(_HDR_FMT_NOCRC, magic_ver, gear_flags, call, caps, w_mid, w_lo)
     else:
-        gear_flags = (GEAR_ID_TO_IDX[gid] & HDR_GEAR_MASK) | ((hdr.rv & HDR_RV_MASK) << HDR_RV_SHIFT) | narrow_flag
+        gear_flags = (gear_id_to_wire_idx(gid) & HDR_GEAR_MASK) | ((hdr.rv & HDR_RV_MASK) << HDR_RV_SHIFT) | narrow_flag
         body = struct.pack(
             _HDR_FMT_NOCRC,
             magic_ver,
@@ -307,10 +328,11 @@ def unpack_header(raw: bytes) -> tuple[BurstHeader | None, bool]:
         )
     else:
         gear_idx = gear_flags & HDR_GEAR_MASK
-        if gear_idx not in GEAR_IDX_TO_ID:
+        gid = gear_id_from_wire(gear_idx, narrow)
+        if gid is None:
             return None, False
         hdr = BurstHeader(
-            gear_id=GEAR_IDX_TO_ID[gear_idx],
+            gear_id=gid,
             narrow_mode=narrow,
             n_payload_blocks=n_blk,
             payload_len=plen_field,
@@ -364,7 +386,7 @@ class ShortSack:
 
 def pack_short_sack(ss: ShortSack) -> bytes:
     """Serialize ShortSack into exact 12 bytes (9-byte body + 3-byte big-endian CRC-24Q)."""
-    g_idx = GEAR_ID_TO_IDX[ss.rec_gear]
+    g_idx = GEAR_ID_TO_IDX["G1"] if ss.rec_gear.upper() == "G1H" else GEAR_ID_TO_IDX[ss.rec_gear]
     b0 = (
         SHORT_SACK_MAGIC_NIBBLE
         | (0x08 if ss.ok else 0x00)

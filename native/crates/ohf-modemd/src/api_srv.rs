@@ -569,8 +569,36 @@ impl ApiInner {
                 let ack_req = req_bool!("ack_req", false);
                 let carrier_hz = req_opt_f64!("carrier_hz");
                 let backoff_ms = req_f64!("backoff_ms", 0.0);
-                match self.engine.send_datagram(
-                    dst, &raw, gear, stream_id, seq, rv, ack_req, carrier_hz, backoff_ms,
+                let max_retries = req_u8!("max_retries", 0);
+                if max_retries > 3 {
+                    return json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": format!("'max_retries' must be in 0..=3, got {max_retries}")
+                    });
+                }
+                let retry_timeout_sec = req_opt_f64!("retry_timeout_sec");
+                if let Some(t) = retry_timeout_sec {
+                    if !t.is_finite() || !(2.0..=60.0).contains(&t) {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'retry_timeout_sec' must be in 2.0..=60.0, got {t}")
+                        });
+                    }
+                }
+                match self.engine.send_datagram_with_retry(
+                    dst,
+                    &raw,
+                    gear,
+                    stream_id,
+                    seq,
+                    rv,
+                    ack_req,
+                    carrier_hz,
+                    backoff_ms,
+                    max_retries,
+                    retry_timeout_sec,
                 ) {
                     Ok(assigned_seq) => json!({"ok": true, "cmd": cmd, "seq": assigned_seq}),
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
@@ -2526,6 +2554,11 @@ mod tests {
             (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "seq": 70_000}), "'seq'"),
             (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "rv": 256}), "'rv'"),
             (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "backoff_ms": "10"}), "'backoff_ms'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "max_retries": 4}), "'max_retries'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "max_retries": "1"}), "'max_retries'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "retry_timeout_sec": 1.0}), "'retry_timeout_sec'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "retry_timeout_sec": 90.0}), "'retry_timeout_sec'"),
+            (json!({"cmd": "DGRAM_TX", "data_b64": "QQ==", "retry_timeout_sec": "6.0"}), "'retry_timeout_sec'"),
             (json!({"cmd": "TX_CANCEL", "seq": "12"}), "'seq'"),
             (json!({"cmd": "SET_BUSY_SETTINGS", "extra_offset_db": "2.0"}), "'extra_offset_db'"),
             (json!({"cmd": "SET_BUSY_SETTINGS", "sensitivity": 123}), "'sensitivity'"),

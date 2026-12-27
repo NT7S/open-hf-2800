@@ -569,6 +569,29 @@ struct PendingDatagram {
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
     ctx_narrow: bool,
+    max_retries: u8,
+    retry_timeout_sec: f64,
+    /// `true` when queued by the `3d` Chase retry timer (must only re-arm an existing
+    /// `pending_ack_dgrams` entry post-TX and never resurrect a SACKed/canceled entry).
+    is_retry: bool,
+}
+
+/// Active unacknowledged `FLAG_ACK_REQ` datagram awaiting peer `SACK` with bounded automatic
+/// `rv = 3` Chase turn-retry (used for 2-turn OHF500 POTA / SOTA / Contest Fast-QSO exchanges).
+#[derive(Debug, Clone)]
+struct PendingAckDgram {
+    frame: L2Frame,
+    gear_id: GearId,
+    carrier_hz: f64,
+    retries_left: u8,
+    attempts: u8,
+    retry_timeout_sec: f64,
+    /// Timeout deadline (`None` while a retry is currently queued in `pending_dgrams_tx` awaiting TX).
+    deadline: Option<MonoTime>,
+    created_at: MonoTime,
+    ctx_dial_hz: Option<f64>,
+    ctx_ignore_busy: bool,
+    ctx_narrow: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -647,6 +670,11 @@ pub use crate::frames::FLAG_NARROW_V2;
 /// long-burst SRO tracking (`0x40`, unused RV bit 1 on handshake frames).
 pub const CAP_FAST_TURN: &str = "fast_turn";
 pub use crate::frames::FLAG_FAST_TURN;
+
+/// CONNECT / CONN_ACK capability advertising v0.7 intermediate wide gear `G1H` (1,200 bps QPSK
+/// R=1/3, encoded at L1 `(narrow=0, idx=8)` and wide SACK `(FLAG_NARROW=0, FLAG_NARROW_V2=1, 0)`).
+pub const CAP_WIDE_G1H: &str = "wide_g1h";
+pub use crate::frames::FLAG_WIDE_G1H;
 
 /// Retransmissions of an unacknowledged STREAM_RESUME abort (after the first send).
 const MAX_ABORT_RETRIES: u32 = 3;
@@ -909,6 +937,8 @@ struct EngineState {
     /// Peer set [`FLAG_NARROW_V2`] on its CONNECT / CONN_ACK (Compact Narrow Short-SACK +
     /// extended narrow gears `N0`, `N1H`, `N2H`, `N4`, `N5`).
     peer_narrow_v2: bool,
+    /// Peer set [`FLAG_WIDE_G1H`] on its CONNECT / CONN_ACK (intermediate wide gear `G1H`).
+    peer_wide_g1h: bool,
     /// Gear used for our most recent `CONN_ACK` in the active session so duplicate `CONNECT`s
     /// over asymmetric paths (e.g. 100 W hunter calling 5 W QRP POTA) step `CONN_ACK` down
     /// (`N1 -> N0 -> G0` for Phase B, `N1 -> G0` for legacy, `G1 -> N1 -> G0` in wide mode).
@@ -1066,6 +1096,7 @@ struct EngineState {
     cal_mode: Option<String>,
 
     recent_ack_req_dgrams: HashMap<u16, (MonoTime, GearId)>,
+    pending_ack_dgrams: HashMap<u16, PendingAckDgram>,
     rx_dgram_dedup: HashMap<(String, u16), MonoTime>,
     heard: HashMap<String, HeardStation>,
     beacon_cfg: BeaconConfig,
@@ -1443,8 +1474,10 @@ impl EngineState {
         self.peer_capabilities.clear();
         self.peer_wide_n1_bridge = false;
         self.peer_narrow_v2 = false;
+        self.peer_wide_g1h = false;
         self.last_conn_ack_gear = None;
         self.acm.set_extended_narrow(false);
+        self.acm.set_extended_wide(false);
         let init_g = if self.acm.index_of(self.init_initial_gear).is_some() {
             self.init_initial_gear
         } else if self.narrow_only {
@@ -1736,6 +1769,7 @@ impl EngineState {
             0.35,
         )
         .with_mode(self.acm_mode);
+        self.acm.set_extended_wide(self.peer_wide_g1h);
         // Only the 500 Hz `N*` gears are invalid on the wide ladder. G0 is a valid wide control
         // gear (startup and Python keep it), even though `GearId::is_narrow()` counts it as narrow.
         self.control_gear =
@@ -2630,9 +2664,19 @@ impl EngineState {
 
     /// A wide-session `rec_gear` of N1 means nothing to a peer without the N1 bridge (its wide
     /// ladder has no N1, so it would hold its current gear): recommend G0 as before instead.
-    fn rec_gear_for_peer_locked(&self, rec: GearId, use_narrow: bool, allow_narrow_v2: bool) -> GearId {
+    /// Likewise, downgrade v0.7 `G1H` to `G1` whenever `!allow_wide_g1h` (legacy peers or
+    /// stateless `session_id == 0` `DGRAM` SACKs whose caller capabilities are unknown).
+    fn rec_gear_for_peer_locked(
+        &self,
+        rec: GearId,
+        use_narrow: bool,
+        allow_narrow_v2: bool,
+        allow_wide_g1h: bool,
+    ) -> GearId {
         if rec == GearId::N1 && !use_narrow && !self.narrow_only && !self.peer_wide_n1_bridge {
             GearId::G0
+        } else if rec == GearId::G1H && !allow_wide_g1h {
+            GearId::G1
         } else if rec.is_narrow_v2_ext() && !allow_narrow_v2 {
             match rec {
                 GearId::N0 => GearId::G0,
@@ -2879,6 +2923,7 @@ impl EngineState {
         let hist = hist.expect("observed above for non-narrow-in-wide");
         let (lo, hi) = if use_narrow == self.acm.narrow_only
             && (!use_narrow || allow_nv2 == self.acm.extended_narrow)
+            && (use_narrow || !self.acm.extended_wide)
         {
             (self.acm.min_idx, self.acm.max_idx)
         } else if use_narrow {
@@ -2888,7 +2933,22 @@ impl EngineState {
                 (0, crate::acm::NARROW_GEAR_LADDER_LEGACY.len() - 1)
             }
         } else {
-            (0, crate::acm::GEAR_LADDER.len() - 1)
+            let legacy = &crate::acm::GEAR_LADDER_LEGACY;
+            let min_g = self.acm.ladder()[self.acm.min_idx].gear_id;
+            let max_g = self.acm.ladder()[self.acm.max_idx].gear_id;
+            let map_to_legacy = |g: GearId| -> usize {
+                if let Some(i) = legacy.iter().position(|p| p.gear_id == g) {
+                    return i;
+                }
+                let target_snr = crate::acm::gear_profile_for_mode(g, false).min_snr_db;
+                legacy
+                    .iter()
+                    .rposition(|p| p.min_snr_db <= target_snr)
+                    .unwrap_or(0)
+            };
+            let lo_l = map_to_legacy(min_g);
+            let hi_l = map_to_legacy(max_g).max(lo_l);
+            (lo_l, hi_l)
         };
         let ml_dec = ml_recommend_gear_ext(rx, &hist, use_narrow, allow_nv2, lo, hi);
         self.last_ml_decision = Some(ml_dec);
@@ -3204,6 +3264,7 @@ impl OpenHFLinkEngine {
             peer_capabilities: Vec::new(),
             peer_wide_n1_bridge: false,
             peer_narrow_v2: false,
+            peer_wide_g1h: false,
             last_conn_ack_gear: None,
             narrow_only,
             base_narrow_only: narrow_only,
@@ -3326,6 +3387,7 @@ impl OpenHFLinkEngine {
             cal_mode: None,
 
             recent_ack_req_dgrams: HashMap::new(),
+            pending_ack_dgrams: HashMap::new(),
             rx_dgram_dedup: HashMap::new(),
             heard: HashMap::new(),
             beacon_cfg: BeaconConfig::default(),
@@ -3403,6 +3465,11 @@ impl OpenHFLinkEngine {
         }
         for d in &st.pending_dgrams_tx {
             consider(d.ready_at);
+        }
+        for pd in st.pending_ack_dgrams.values() {
+            if let Some(dl) = pd.deadline {
+                consider(dl);
+            }
         }
         if let Some(nt) = st.mac.nav_until() {
             if nt > self.core.clock.now() {
@@ -3730,10 +3797,11 @@ impl OpenHFLinkEngine {
                 };
                 st.acm = AcmController::new(ig, min_g, max_g, true, st.narrow_only, 0.35)
                     .with_mode(st.acm_mode);
-                // Keep legacy 4-rung ladder until CONN_ACK confirms FLAG_NARROW_V2 so an
-                // explicit Phase B initial_gear + lost CONN_ACK + implicit promotion (#110)
-                // can never transmit Phase B gears to a legacy v0.5/v0.6 peer.
+                // Keep legacy 4-rung narrow / 9-rung wide ladder until CONN_ACK confirms capabilities
+                // so a lost CONN_ACK + implicit promotion (#110) can never transmit v2 gears to a
+                // legacy v0.4–v0.6.2 peer.
                 st.acm.set_extended_narrow(false);
+                st.acm.set_extended_wide(false);
             }
             let seq = st.alloc_seq();
             let comp_vals: Vec<CborValue> = supported_comp_names()
@@ -3760,7 +3828,8 @@ impl OpenHFLinkEngine {
                 cbor_kv("comp", CborValue::Array(comp_vals)),
                 cbor_kv("caps", CborValue::Array(cap_vals)),
             ];
-            frame.flags |= FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2;
+            frame.flags |=
+                FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | FLAG_WIDE_G1H;
             if self.core.backend.supports_fast_turn() {
                 frame.flags |= FLAG_FAST_TURN;
             }
@@ -3843,6 +3912,10 @@ impl OpenHFLinkEngine {
             let mut st = self.core.state.lock().unwrap();
             st.pending_control_tx.clear();
             st.pending_dgrams_tx.clear();
+            for sq in st.pending_ack_dgrams.keys().copied().collect::<Vec<_>>() {
+                st.recent_ack_req_dgrams.remove(&sq);
+            }
+            st.pending_ack_dgrams.clear();
             st.pending_beacons_tx.clear();
             st.pending_auto_relays.clear();
             st.pending_cw_id = None;
@@ -4432,6 +4505,38 @@ impl OpenHFLinkEngine {
         carrier_hz: Option<f64>,
         backoff_ms: f64,
     ) -> Result<u16, EngineError> {
+        self.send_datagram_with_retry(
+            dst_callsign,
+            payload,
+            gear_id,
+            stream_id,
+            seq,
+            rv,
+            ack_req,
+            carrier_hz,
+            backoff_ms,
+            0,
+            None,
+        )
+    }
+
+    /// Queue a connectionless `DGRAM`, with optional automatic `rv = 3` Chase turn-retry when
+    /// `ack_req` is true and `max_retries > 0` (capped at `3`, unicast destinations only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_datagram_with_retry(
+        &self,
+        dst_callsign: &str,
+        payload: &[u8],
+        gear_id: Option<GearId>,
+        stream_id: u8,
+        seq: Option<u16>,
+        rv: u8,
+        ack_req: bool,
+        carrier_hz: Option<f64>,
+        backoff_ms: f64,
+        max_retries: u8,
+        retry_timeout_sec: Option<f64>,
+    ) -> Result<u16, EngineError> {
         let dial_hz = self.core.backend.get_dial_freq_hz();
         let cached_dial = self.core.backend.cached_dial_freq_hz();
         let has_live_cat = self.core.backend.has_live_cat_freq();
@@ -4466,6 +4571,16 @@ impl OpenHFLinkEngine {
             } else {
                 let use_seq = seq.unwrap_or_else(|| st.alloc_seq());
                 let use_rv = rv.min(3);
+                let eff_retries = if ack_req && !dst.broadcast {
+                    max_retries.min(3)
+                } else {
+                    0
+                };
+                let default_retry_sec = if g.is_narrow() { 10.0 } else { 6.0 };
+                let eff_timeout_sec = retry_timeout_sec
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(2.0, 60.0))
+                    .unwrap_or(default_retry_sec);
                 let mut frame = L2Frame::new(FrameType::Dgram, st.local_addr.clone(), dst);
                 frame.seq = use_seq;
                 frame.stream_id = stream_id;
@@ -4481,6 +4596,7 @@ impl OpenHFLinkEngine {
                 let id = st.alloc_item_id();
                 let ctx_ignore = st.ignore_busy;
                 let ctx_narrow = st.narrow_only;
+                st.pending_ack_dgrams.remove(&use_seq);
                 st.pending_dgrams_tx.push(PendingDatagram {
                     id,
                     frame,
@@ -4492,9 +4608,35 @@ impl OpenHFLinkEngine {
                     ctx_dial_hz: cached_dial,
                     ctx_ignore_busy: ctx_ignore,
                     ctx_narrow,
+                    max_retries: eff_retries,
+                    retry_timeout_sec: eff_timeout_sec,
+                    is_retry: false,
                 });
                 if ack_req {
-                    st.recent_ack_req_dgrams.insert(use_seq, (self.core.clock.now(), g));
+                    let now_a = self.core.clock.now();
+                    st.recent_ack_req_dgrams.insert(use_seq, (now_a, g));
+                    if st.recent_ack_req_dgrams.len() > 64 {
+                        let ttl = st.dgram_dedup_ttl_sec;
+                        let active_retry_seqs: BTreeSet<u16> =
+                            st.pending_ack_dgrams.keys().copied().collect();
+                        st.recent_ack_req_dgrams.retain(|k, (ts, _)| {
+                            active_retry_seqs.contains(k)
+                                || now_a.saturating_duration_since(*ts).as_secs_f64() <= ttl
+                        });
+                        while st.recent_ack_req_dgrams.len() > 64 {
+                            if let Some(oldest_k) = st
+                                .recent_ack_req_dgrams
+                                .iter()
+                                .filter(|(k, _)| !active_retry_seqs.contains(k))
+                                .min_by_key(|(_, (ts, _))| *ts)
+                                .map(|(&k, _)| k)
+                            {
+                                st.recent_ack_req_dgrams.remove(&oldest_k);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
                 let kind = format!("DGRAM/{}", port_name(stream_id));
                 let rec = st.record_tx_item_locked("queued", &kind, use_seq, g, payload.len(), "", 0.0, None);
@@ -4511,15 +4653,26 @@ impl OpenHFLinkEngine {
 
     pub fn cancel_pending_dgrams(&self) -> usize {
         let now = self.core.clock.now();
-        let removed: Vec<DroppedItem> = {
+        let (removed, extra_timers): (Vec<DroppedItem>, usize) = {
             let mut st = self.core.state.lock().unwrap();
             st.pending_auto_relays.clear();
-            st.pending_dgrams_tx
+            let queued_seqs: BTreeSet<u16> = st.pending_dgrams_tx.iter().map(|d| d.frame.seq).collect();
+            let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
+            let mut extra = 0usize;
+            for sq in pending_seqs {
+                st.recent_ack_req_dgrams.remove(&sq);
+                if !queued_seqs.contains(&sq) {
+                    extra += 1;
+                }
+            }
+            let r = st
+                .pending_dgrams_tx
                 .drain(..)
                 .map(DroppedItem::Datagram)
-                .collect()
+                .collect();
+            (r, extra)
         };
-        let n = removed.len();
+        let n = removed.len() + extra_timers;
         for item in removed {
             self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
         }
@@ -4862,6 +5015,7 @@ impl OpenHFLinkEngine {
         let now = self.core.clock.now();
         let norm_kind = kind.map(|k| k.trim().to_ascii_uppercase());
         let mut removed = Vec::new();
+        let mut extra_timers = 0usize;
         {
             let mut st = self.core.state.lock().unwrap();
             if let Some(target) = seq {
@@ -4879,6 +5033,19 @@ impl OpenHFLinkEngine {
                         }
                     }
                     st.pending_dgrams_tx = keep;
+                    if let Some(pd) = st.pending_ack_dgrams.get(&target) {
+                        let pd_kind = format!("DGRAM/{}", port_name(pd.frame.stream_id)).to_ascii_uppercase();
+                        let kind_ok = norm_kind
+                            .as_deref()
+                            .is_none_or(|k| k == "DGRAM" || k == pd_kind);
+                        if kind_ok {
+                            st.pending_ack_dgrams.remove(&target);
+                            st.recent_ack_req_dgrams.remove(&target);
+                            if removed.is_empty() {
+                                extra_timers += 1;
+                            }
+                        }
+                    }
                 }
                 if (norm_kind.is_none() && removed.is_empty())
                     || norm_kind.as_deref() == Some("BEACON")
@@ -4911,12 +5078,20 @@ impl OpenHFLinkEngine {
                     st.pending_control_tx = keep;
                 }
             } else {
+                let queued_seqs: BTreeSet<u16> = st.pending_dgrams_tx.iter().map(|d| d.frame.seq).collect();
+                let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
+                for sq in pending_seqs {
+                    st.recent_ack_req_dgrams.remove(&sq);
+                    if !queued_seqs.contains(&sq) {
+                        extra_timers += 1;
+                    }
+                }
                 removed.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
                 removed.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
                 removed.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
             }
         }
-        let n = removed.len();
+        let n = removed.len() + extra_timers;
         for item in removed {
             self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
         }
@@ -6728,6 +6903,11 @@ impl EngineCore {
                     .held_since
                     .map(|t| now.saturating_duration_since(t).as_secs_f64())
                     .unwrap_or(0.0);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.pending_ack_dgrams.remove(&d.frame.seq);
+                    st.recent_ack_req_dgrams.remove(&d.frame.seq);
+                }
                 (
                     format!("DGRAM/{}", port_name(d.frame.stream_id)),
                     d.frame.seq,
@@ -6804,6 +6984,10 @@ impl EngineCore {
         let removed: Vec<DroppedItem> = {
             let mut st = self.state.lock().unwrap();
             let mut r = Vec::new();
+            let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
+            for sq in pending_seqs {
+                st.recent_ack_req_dgrams.remove(&sq);
+            }
             r.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
             r.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
             r.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
@@ -7605,6 +7789,8 @@ impl EngineCore {
                 || (ack_bitmap.is_some() && (sub_count as usize) >= heard_max_subs));
         let allow_narrow_v2 =
             session_id != 0 && sess_bound && use_narrow && st.narrow_only && st.peer_narrow_v2;
+        let allow_wide_g1h =
+            session_id != 0 && sess_bound && !use_narrow && !st.narrow_only && st.peer_wide_g1h;
         let now_sec = self.clock.now().as_secs_f64();
         let (mut ack_gear, raw_rec_gear) = if ml_observe_ok {
             st.reply_and_rec_gear_for_session_locked(
@@ -7618,7 +7804,8 @@ impl EngineCore {
         } else {
             st.reply_and_rec_gear_ext_locked(rx_res, use_narrow, wide_reply, allow_narrow_v2)
         };
-        let rec_gear = st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow, allow_narrow_v2);
+        let rec_gear =
+            st.rec_gear_for_peer_locked(raw_rec_gear, use_narrow, allow_narrow_v2, allow_wide_g1h);
         if ml_observe_ok {
             if let (Some(l), Some(ml_dec)) = (self.logger.as_deref(), st.last_ml_decision) {
                 if st.acm_mode != AcmMode::Classic {
@@ -7705,28 +7892,35 @@ impl EngineCore {
                 }
             }
         } else if force_robust {
-            // Peer re-sent a duplicate frame (our previous SACK was lost): block SACK upgrades
-            // (including wide G2 SACKs) until a newer outbound report succeeds, and on narrow
-            // bursts step strictly down from whatever faster SACK gear we tried last.
-            if let Some(prev_g) = st.last_sent_sack.as_ref().map(|ls| ls.gear_id) {
-                if prev_g != GearId::G0 {
-                    st.sack_upgrade_blocked_at = Some(now);
-                }
-                if heard_narrow {
-                    if (prev_g.is_wide() && ack_gear.is_wide())
-                        || matches!(prev_g, GearId::N2 | GearId::N3)
-                    {
-                        ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
-                            GearId::N1
-                        } else {
-                            GearId::G0
-                        };
-                    } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
-                        || prev_g == GearId::G0
-                    {
-                        ack_gear = GearId::G0;
+            if sess_bound && session_id != 0 {
+                // Peer re-sent a duplicate session frame (our previous SACK was lost): block SACK
+                // upgrades until a newer outbound report succeeds, and on narrow bursts step
+                // strictly down from whatever faster SACK gear we tried last.
+                if let Some(prev_g) = st.last_sent_sack.as_ref().map(|ls| ls.gear_id) {
+                    if prev_g != GearId::G0 {
+                        st.sack_upgrade_blocked_at = Some(now);
+                    }
+                    if heard_narrow {
+                        if (prev_g.is_wide() && ack_gear.is_wide())
+                            || matches!(prev_g, GearId::N2 | GearId::N3)
+                        {
+                            ack_gear = if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB {
+                                GearId::N1
+                            } else {
+                                GearId::G0
+                            };
+                        } else if (prev_g == GearId::N1 && ack_gear == GearId::N1)
+                            || prev_g == GearId::G0
+                        {
+                            ack_gear = GearId::G0;
+                        }
                     }
                 }
+            } else if use_narrow || heard_narrow {
+                // Connectionless duplicate FLAG_ACK_REQ narrow DGRAM (session_id == 0):
+                // step directly down to rugged G0 without touching any unrelated session's
+                // `sack_upgrade_blocked_at` state.
+                ack_gear = GearId::G0;
             }
         }
 
@@ -7802,7 +7996,16 @@ impl EngineCore {
                 ack_gear = GearId::G0;
                 short_sack_tx = None;
             } else {
-                let robust_bpsk = !ok || force_robust || rx_res.est_snr_db < 6.5;
+                // 2.0 dB hysteresis around the Fast QPSK (1.48 s) <-> Robust BPSK (1.88 s) switch:
+                // drop to Robust BPSK below 6.5 dB narrow SNR (~-1.3 dB in 2.5 kHz); once on Robust
+                // BPSK, require >= 8.5 dB narrow SNR (~+0.7 dB in 2.5 kHz) to upgrade back to Fast
+                // QPSK, avoiding SACK chatter on marginal Park-to-Park QRP links.
+                let prev_robust = st
+                    .last_sent_sack
+                    .as_ref()
+                    .and_then(|ls| ls.short_sack_robust);
+                let snr_thresh = if prev_robust == Some(true) || prev_legacy_g0 { 8.5 } else { 6.5 };
+                let robust_bpsk = !ok || force_robust || rx_res.est_snr_db < snr_thresh;
                 short_sack_stepped_down = force_robust;
                 short_sack_tx = Some(ShortSack {
                     session_id,
@@ -8517,6 +8720,9 @@ impl EngineCore {
                                 ctx_dial_hz: cached_dial,
                                 ctx_ignore_busy: ctx_ignore,
                                 ctx_narrow,
+                                max_retries: 0,
+                                retry_timeout_sec: 10.0,
+                                is_retry: false,
                             });
                             st.relay_tx_count += 1;
                             st.last_auto_relay_mono = Some(now);
@@ -8557,6 +8763,107 @@ impl EngineCore {
         }
 
         // 4. Drain connectionless FEC-only datagrams (gated by Virtual Carrier Sense NAV + CSMA/CA)
+        // 3d. Service automatic 2-turn ACKed DGRAM turn-retry timers (Chase `rv = 3` retry on
+        //     missing peer SACK, or emit timeout `on_dgram_ack(ok=false)` after final attempt).
+        {
+            let now = self.clock.now();
+            let cached_dial = self.backend.cached_dial_freq_hz();
+            let mut timed_out_evts: Vec<DgramAckInfo> = Vec::new();
+            let mut retry_traces: Vec<String> = Vec::new();
+            {
+                let mut st = self.state.lock().unwrap();
+                let expired_seqs: Vec<u16> = st
+                    .pending_ack_dgrams
+                    .iter()
+                    .filter_map(|(&seq, pd)| pd.deadline.filter(|&dl| now >= dl).map(|_| seq))
+                    .collect();
+                for seq in expired_seqs {
+                    let Some(mut pd) = st.pending_ack_dgrams.remove(&seq) else {
+                        continue;
+                    };
+                    if pd.retries_left > 0 {
+                        // Drop retry cleanly if the operator QSY'd or switched narrow/wide mode
+                        // since the original datagram was sent (never transmit a stale retry on a
+                        // new band/frequency).
+                        let dial_moved = match (pd.ctx_dial_hz, cached_dial) {
+                            (Some(orig_f), Some(cur_f)) => (cur_f - orig_f).abs() > 500.0,
+                            _ => false,
+                        };
+                        let mode_changed = pd.ctx_narrow != st.narrow_only;
+                        if dial_moved || mode_changed {
+                            st.recent_ack_req_dgrams.remove(&seq);
+                            retry_traces.push(format!(
+                                "[DGRAM] Canceled retry seq={seq} (dial or mode changed)"
+                            ));
+                            continue;
+                        }
+                        pd.retries_left -= 1;
+                        pd.attempts = pd.attempts.saturating_add(1);
+                        pd.deadline = None; // re-armed once the retry burst actually finishes TX
+                        // Keep L2 frame bytes bit-identical to attempt 1 so the L1 `rv = 3`
+                        // Chase retry soft-combines cleanly with any prior RV0 soft buffer.
+                        let retry_frame = pd.frame.clone();
+                        let id = st.alloc_item_id();
+                        let g = pd.gear_id;
+                        let c_hz = pd.carrier_hz;
+                        let rem = pd.retries_left;
+                        let rt_sec = pd.retry_timeout_sec;
+                        let att = pd.attempts;
+                        let orig_dial = pd.ctx_dial_hz.or(cached_dial);
+                        let orig_ignore = pd.ctx_ignore_busy;
+                        let orig_narrow = pd.ctx_narrow;
+                        let dst_s = retry_frame.dst.format_call();
+                        st.pending_dgrams_tx.push(PendingDatagram {
+                            id,
+                            frame: retry_frame,
+                            gear_id: g,
+                            rv: 3,
+                            carrier_hz: c_hz,
+                            ready_at: now,
+                            held_since: None,
+                            ctx_dial_hz: orig_dial,
+                            ctx_ignore_busy: orig_ignore,
+                            ctx_narrow: orig_narrow,
+                            max_retries: rem,
+                            retry_timeout_sec: rt_sec,
+                            is_retry: true,
+                        });
+                        st.pending_ack_dgrams.insert(seq, pd);
+                        retry_traces.push(format!(
+                            "[DGRAM] Retry seq={seq} to {dst_s} via {} rv=3 (attempt {att}, {rem} retries left)",
+                            g.as_str()
+                        ));
+                    } else {
+                        st.recent_ack_req_dgrams.remove(&seq);
+                        let dst_s = pd.frame.dst.format_call();
+                        retry_traces.push(format!(
+                            "[DGRAM] ACK timeout seq={seq} to {dst_s} after {} attempt(s)",
+                            pd.attempts
+                        ));
+                        timed_out_evts.push(DgramAckInfo {
+                            src: dst_s,
+                            ack_seq: seq,
+                            ok: false,
+                            snr_db: None,
+                            evm_db: None,
+                            rec_gear: None,
+                        });
+                    }
+                }
+            }
+            for m in retry_traces {
+                self.trace(&m);
+            }
+            if !timed_out_evts.is_empty() {
+                let cb = self.callbacks.lock().unwrap().on_dgram_ack.clone();
+                if let Some(f) = cb {
+                    for ev in timed_out_evts {
+                        f(ev);
+                    }
+                }
+            }
+        }
+
         let dgram_cand = if lbt_held {
             None
         } else {
@@ -8669,7 +8976,49 @@ impl EngineCore {
                     self.trace(&format!("[TX] {kind} seq={seq} FAILED: TX audio error: {err}"));
                     ("failed", format!("TX audio error: {err}"))
                 } else if sent && !aborted {
-                    self.state.lock().unwrap().mac.on_shared_tx_completed();
+                    let now_done = self.clock.now();
+                    let mut st = self.state.lock().unwrap();
+                    st.mac.on_shared_tx_completed();
+                    if dgram_item.frame.is_ack_req() && !dgram_item.frame.dst.broadcast {
+                        let dl = now_done + Duration::from_secs_f64(dgram_item.retry_timeout_sec);
+                        if dgram_item.is_retry {
+                            // Retries ONLY re-arm an existing entry: if a SACK or cancel cleared
+                            // it while `transmit()` was in flight, never resurrect a zombie timer!
+                            if let Some(pd) = st.pending_ack_dgrams.get_mut(&seq) {
+                                pd.deadline = Some(dl);
+                            }
+                        } else if dgram_item.max_retries > 0
+                            && st.recent_ack_req_dgrams.contains_key(&seq)
+                        {
+                            if st.pending_ack_dgrams.len() >= 16 {
+                                if let Some(oldest_k) = st
+                                    .pending_ack_dgrams
+                                    .iter()
+                                    .min_by_key(|(_, v)| v.created_at)
+                                    .map(|(&k, _)| k)
+                                {
+                                    st.pending_ack_dgrams.remove(&oldest_k);
+                                    st.recent_ack_req_dgrams.remove(&oldest_k);
+                                }
+                            }
+                            st.pending_ack_dgrams.insert(
+                                seq,
+                                PendingAckDgram {
+                                    frame: dgram_item.frame.clone(),
+                                    gear_id: gear,
+                                    carrier_hz: dgram_item.carrier_hz,
+                                    retries_left: dgram_item.max_retries,
+                                    attempts: 1,
+                                    retry_timeout_sec: dgram_item.retry_timeout_sec,
+                                    deadline: Some(dl),
+                                    created_at: now_done,
+                                    ctx_dial_hz: dgram_item.ctx_dial_hz,
+                                    ctx_ignore_busy: dgram_item.ctx_ignore_busy,
+                                    ctx_narrow: dgram_item.ctx_narrow,
+                                },
+                            );
+                        }
+                    }
                     ("sent", String::new())
                 } else {
                     (
@@ -8691,6 +9040,10 @@ impl EngineCore {
                     .as_secs_f64();
                 let (rec, exp) = {
                     let mut st = self.state.lock().unwrap();
+                    if end_state != "sent" {
+                        st.pending_ack_dgrams.remove(&seq);
+                        st.recent_ack_req_dgrams.remove(&seq);
+                    }
                     let rec = st.record_tx_item_locked(
                         end_state,
                         &kind,
@@ -8716,6 +9069,8 @@ impl EngineCore {
                         .position(|d| d.id == item_id)
                         .map(|pos| {
                             let d = st.pending_dgrams_tx.remove(pos);
+                            st.pending_ack_dgrams.remove(&seq);
+                            st.recent_ack_req_dgrams.remove(&seq);
                             let held_sec = d
                                 .held_since
                                 .map(|t| self.clock.now().saturating_duration_since(t).as_secs_f64())
@@ -10096,15 +10451,27 @@ impl EngineCore {
             let (is_dup, should_ack, force_n) = {
                 let mut st = self.state.lock().unwrap();
                 st.frames_rx += 1;
-                if st.rx_dgram_dedup.len() > 256 {
-                    let ttl = st.dgram_dedup_ttl_sec;
-                    st.rx_dgram_dedup
-                        .retain(|_, ts| now_mono.saturating_duration_since(*ts).as_secs_f64() <= ttl);
-                }
                 let prev_ts = st.rx_dgram_dedup.get(&dedup_key).copied();
                 let is_dup = prev_ts
                     .is_some_and(|t| now_mono.saturating_duration_since(t).as_secs_f64() <= st.dgram_dedup_ttl_sec);
                 st.rx_dgram_dedup.insert(dedup_key, now_mono);
+                if st.rx_dgram_dedup.len() > 256 {
+                    let ttl = st.dgram_dedup_ttl_sec;
+                    st.rx_dgram_dedup
+                        .retain(|_, ts| now_mono.saturating_duration_since(*ts).as_secs_f64() <= ttl);
+                    while st.rx_dgram_dedup.len() > 256 {
+                        if let Some(oldest_k) = st
+                            .rx_dgram_dedup
+                            .iter()
+                            .min_by_key(|(_, &ts)| ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            st.rx_dgram_dedup.remove(&oldest_k);
+                        } else {
+                            break;
+                        }
+                    }
+                }
 
                 let want_ack = frame.is_ack_req()
                     && !st.tx_hold
@@ -10128,6 +10495,8 @@ impl EngineCore {
             };
 
             if should_ack {
+                // On a duplicate ACK_REQ DGRAM, the sender retried because our previous SACK was
+                // not heard: set `force_robust = is_dup` so the re-SACK steps down to G0 / G1.
                 self.send_sack(
                     frame.src.clone(),
                     frame.seq,
@@ -10139,7 +10508,7 @@ impl EngineCore {
                     0,
                     None,
                     0,
-                    false,
+                    is_dup,
                     false,
                 );
             }
@@ -12019,9 +12388,14 @@ impl EngineCore {
                     st.peer_capabilities = peer_caps_with_flags(frame);
                     st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
                     let nv2 = frame.flags & FLAG_NARROW_V2 != 0;
+                    let wg1h = frame.flags & FLAG_WIDE_G1H != 0
+                        || st.peer_capabilities.iter().any(|c| c == CAP_WIDE_G1H);
                     st.peer_narrow_v2 = nv2;
+                    st.peer_wide_g1h = wg1h;
                     if st.narrow_only {
                         st.acm.set_extended_narrow(nv2);
+                    } else {
+                        st.acm.set_extended_wide(wg1h);
                     }
 
                     let (narrow_c, ctrl_c) = (st.narrow_only, st.control_gear);
@@ -12056,6 +12430,7 @@ impl EngineCore {
                         rec_gear,
                         st.narrow_only,
                         st.narrow_only && st.peer_narrow_v2,
+                        !st.narrow_only && st.peer_wide_g1h,
                     );
                     let prev_gear = st.acm.current_gear().gear_id;
                     let next_gear = st
@@ -12110,7 +12485,8 @@ impl EngineCore {
                     ];
                     reply.flags |= FLAG_WIDE_N1_BRIDGE
                         | FLAG_STREAM_ABORT_CAP
-                        | FLAG_NARROW_V2;
+                        | FLAG_NARROW_V2
+                        | FLAG_WIDE_G1H;
                     if self.backend.supports_fast_turn() {
                         reply.flags |= FLAG_FAST_TURN;
                     }
@@ -12246,12 +12622,17 @@ impl EngineCore {
                 st.peer_wide_n1_bridge = frame.flags & FLAG_WIDE_N1_BRIDGE != 0;
                 let prev_nv2 = st.peer_narrow_v2;
                 let nv2 = frame.flags & FLAG_NARROW_V2 != 0;
+                let wg1h = frame.flags & FLAG_WIDE_G1H != 0
+                    || st.peer_capabilities.iter().any(|c| c == CAP_WIDE_G1H);
                 st.peer_narrow_v2 = nv2;
+                st.peer_wide_g1h = wg1h;
                 if st.narrow_only {
                     st.acm.set_extended_narrow(nv2);
                     if nv2 != prev_nv2 {
                         st.last_ml_decision = None;
                     }
+                } else {
+                    st.acm.set_extended_wide(wg1h);
                 }
                 let snr = frame.meta_get("snr").and_then(cbor_as_f64);
                 let evm = frame.meta_get("evm").and_then(cbor_as_f64);
@@ -12757,6 +13138,15 @@ impl EngineCore {
                 {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
+                } else if st.link_state == LinkState::Connected
+                    && st.session_id != 0
+                    && frame.session_id == st.session_id
+                    && !st.narrow_only
+                    && rec_gear == Some(GearId::G1H)
+                    && !st.peer_wide_g1h
+                {
+                    st.peer_wide_g1h = true;
+                    st.acm.set_extended_wide(true);
                 }
             }
             let matches_inf = st.in_flight.as_ref().is_some_and(|inf| {
@@ -12955,7 +13345,13 @@ impl EngineCore {
                             self.backend.cached_dial_freq_hz(),
                         );
                     }
-                } else if let Some((_, dgram_gear)) = st.recent_ack_req_dgrams.remove(&seq_u16) {
+                } else if frame.session_id == 0
+                    && st.recent_ack_req_dgrams.contains_key(&seq_u16)
+                {
+                    let (_, dgram_gear) = st.recent_ack_req_dgrams.remove(&seq_u16).unwrap();
+                    st.pending_ack_dgrams.remove(&seq_u16);
+                    st.pending_dgrams_tx
+                        .retain(|d| !(d.frame.seq == seq_u16 && d.frame.is_ack_req()));
                     if ok {
                         tx_check_gear = Some(dgram_gear);
                     }
@@ -13134,7 +13530,7 @@ impl EngineCore {
                 st.last_conn_ack_reemit_at = Some(now);
                 let (reply_gear, rec_gear) =
                     st.reply_and_rec_gear_ext_locked(rx, true, GearId::N1, st.peer_narrow_v2);
-                let peer_rec = st.rec_gear_for_peer_locked(rec_gear, true, st.peer_narrow_v2);
+                let peer_rec = st.rec_gear_for_peer_locked(rec_gear, true, st.peer_narrow_v2, false);
                 let comp_vals: Vec<CborValue> = supported_comp_names()
                     .into_iter()
                     .map(|s| CborValue::Text(s.to_owned()))
@@ -13159,6 +13555,7 @@ impl EngineCore {
                     | FLAG_WIDE_N1_BRIDGE
                     | FLAG_STREAM_ABORT_CAP
                     | FLAG_NARROW_V2
+                    | FLAG_WIDE_G1H
                     | if self.backend.supports_fast_turn() {
                         FLAG_FAST_TURN
                     } else {
@@ -13241,6 +13638,9 @@ impl EngineCore {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
                     st.last_ml_decision = None;
+                } else if !st.narrow_only && rx_gear == Some(GearId::G1H) && !st.peer_wide_g1h {
+                    st.peer_wide_g1h = true;
+                    st.acm.set_extended_wide(true);
                 } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
                     st.acm.set_extended_narrow(false);
                 }
@@ -13387,6 +13787,9 @@ impl EngineCore {
                     st.peer_narrow_v2 = true;
                     st.acm.set_extended_narrow(true);
                     st.last_ml_decision = None;
+                } else if !st.narrow_only && rx_gear == Some(GearId::G1H) && !st.peer_wide_g1h {
+                    st.peer_wide_g1h = true;
+                    st.acm.set_extended_wide(true);
                 } else if can_promote && st.narrow_only && !st.peer_narrow_v2 {
                     st.acm.set_extended_narrow(false);
                 }
@@ -13795,6 +14198,9 @@ fn peer_caps_with_flags(frame: &L2Frame) -> Vec<String> {
     }
     if frame.flags & FLAG_FAST_TURN != 0 && !caps.iter().any(|c| c == CAP_FAST_TURN) {
         caps.push(CAP_FAST_TURN.to_owned());
+    }
+    if frame.flags & FLAG_WIDE_G1H != 0 && !caps.iter().any(|c| c == CAP_WIDE_G1H) {
+        caps.push(CAP_WIDE_G1H.to_owned());
     }
     caps
 }
@@ -20770,6 +21176,452 @@ mod tests {
         assert!(
             eng.core.state.lock().unwrap().busy_hold_started.is_some(),
             "ready-to-TX in_flight deferred by incoming session burst must record busy_hold"
+        );
+    }
+
+    #[test]
+    fn v07_wire_freeze_g1h_cap_narrow_short_sack_hysteresis_and_dgram_retry() {
+        use crate::clock::SimClock;
+        use crate::frames::{FLAG_EOT_ID, FLAG_WIDE_G1H};
+        use num_complex::Complex64;
+        use std::sync::Mutex;
+
+        let make_rx = |gear: GearId, snr: f64, evm: f64, tau: f64| HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: gear,
+                narrow_mode: gear.is_narrow(),
+                n_payload_blocks: 4,
+                payload_len: 32,
+                callsign: "W1AW".to_owned(),
+                seq_num: 1,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: snr,
+            evm_db: evm,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: tau,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
+            cw_notched_bins: 0,
+            carrier_hz: USB_CARRIER_HZ as f64,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+            short_sack: None,
+        };
+        let wide_pkt = RxBurstPacket::from_baseband(vec![], USB_CARRIER_HZ as f64, ohf_phy::DecodeMode::Wide);
+
+        // 1. Wide G1H capability negotiation, legacy downgrade, and implicit promotion.
+        let (eng, _rig) = make_engine("NT7S", false);
+        let peer = CallsignAddress::parse("W1AW").unwrap();
+        let me = CallsignAddress::parse("NT7S").unwrap();
+
+        eng.connect("W1AW", Some(GearId::G2), None).unwrap();
+        let conn_flags = eng
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .unwrap()
+            .frame
+            .flags;
+        assert_ne!(conn_flags & FLAG_WIDE_G1H, 0, "CONNECT must advertise FLAG_WIDE_G1H");
+        assert!(
+            !eng.core.state.lock().unwrap().acm.extended_wide,
+            "outbound CONNECT must stay on legacy 9-rung ladder until CONN_ACK confirms FLAG_WIDE_G1H"
+        );
+
+        // Legacy CONN_ACK (no FLAG_WIDE_G1H): peer_wide_g1h=false, rec_gear G1H downgrades to G1.
+        let sid = eng.core.state.lock().unwrap().session_id;
+        let conn_seq = eng.core.state.lock().unwrap().in_flight.as_ref().unwrap().seq;
+        let mut legacy_ca = L2Frame::new(FrameType::ConnAck, peer.clone(), me.clone());
+        legacy_ca.seq = 10;
+        legacy_ca.session_id = sid;
+        legacy_ca.flags = FLAG_EOT_ID | FLAG_WIDE_N1_BRIDGE;
+        legacy_ca.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(conn_seq.into())),
+            cbor_kv("snr", CborValue::Integer(4.into())),
+            cbor_kv("evm", CborValue::Integer((-12).into())),
+            cbor_kv("rec_gear", CborValue::Text("G1".into())),
+            cbor_kv("comp", CborValue::Array(vec![CborValue::Text("zlib".into())])),
+            cbor_kv("caps", CborValue::Array(vec![CborValue::Text("chat".into())])),
+        ];
+        eng.core.handle_conn_ack(&legacy_ca);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(!st.peer_wide_g1h);
+            assert!(!st.acm.extended_wide);
+            assert_eq!(st.rec_gear_for_peer_locked(GearId::G1H, false, false, false), GearId::G1);
+            assert_eq!(
+                st.acm.recommend_gear_for_channel(5.0, Some(-12.0), 0.2, 0.99),
+                GearId::G1,
+                "legacy wide peer must never be recommended G1H"
+            );
+        }
+
+        // Implicit promotion: receiving a matching-session G1H DATA burst promotes peer_wide_g1h.
+        let mut g1h_data = L2Frame::new(FrameType::Data, peer.clone(), me.clone());
+        g1h_data.seq = 11;
+        g1h_data.session_id = sid;
+        g1h_data.stream_id = 1;
+        g1h_data.payload = b"hello G1H".to_vec();
+        eng.core
+            .handle_data(&g1h_data, &make_rx(GearId::G1H, 5.0, -12.0, 0.2), &wide_pkt);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.peer_wide_g1h, "receiving G1H DATA must implicitly enable peer_wide_g1h");
+            assert!(st.acm.extended_wide);
+            assert_eq!(st.rec_gear_for_peer_locked(GearId::G1H, false, false, true), GearId::G1H);
+            assert_eq!(
+                st.rec_gear_for_peer_locked(GearId::G1H, false, false, false),
+                GearId::G1,
+                "stateless DGRAM SACK (allow_wide_g1h=false) must downgrade G1H even when connected to a v0.7 peer"
+            );
+            assert_eq!(
+                st.acm.recommend_gear_for_channel(5.0, Some(-12.0), 0.2, 0.99),
+                GearId::G1H,
+                "v0.7 peer at 5.0 dB SNR must select G1H in the G1..G2 gap"
+            );
+        }
+
+        // 2. Narrow Short-SACK 2.0 dB hysteresis (drop < 6.5 dB -> Robust BPSK, require >= 8.5 dB to return Fast QPSK).
+        let nhub = SimChannelHub::new();
+        let nrig = nhub.attach("NT7S");
+        nrig.set_cat_freq(Some(14_105_000.0), true);
+        let mut ncfg = EngineConfig::new("NT7S");
+        ncfg.narrow_only = true;
+        ncfg.cw_id_enabled = false;
+        let neng = OpenHFLinkEngine::new(ncfg, nrig, None, None).unwrap();
+        {
+            let mut st = neng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(peer.clone());
+            st.session_id = 0x5150;
+            st.peer_narrow_v2 = true;
+            st.acm.set_extended_narrow(true);
+        }
+        let send_and_pop_robust = |seq: u16, snr: f64| -> bool {
+            let rx = make_rx(GearId::N1, snr, -snr - 2.0, 0.2);
+            neng.core.send_sack(
+                peer.clone(),
+                seq,
+                true,
+                0,
+                &rx,
+                Some(true),
+                1500.0,
+                0x5150,
+                Some(1),
+                1,
+                false,
+                false,
+            );
+            let ctrl = neng
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .pending_control_tx
+                .pop()
+                .expect("Short-SACK queued");
+            ctrl.short_sack.expect("must emit ShortSack").robust_bpsk
+        };
+        assert!(!send_and_pop_robust(1, 7.5), "7.5 dB from initial state uses Fast QPSK");
+        assert!(send_and_pop_robust(2, 6.0), "< 6.5 dB drops to Robust BPSK");
+        assert!(
+            send_and_pop_robust(3, 7.5),
+            "7.5 dB after Robust BPSK must HOLD Robust BPSK (< 8.5 dB hysteresis)"
+        );
+        assert!(
+            !send_and_pop_robust(4, 8.6),
+            ">= 8.5 dB upgrades back to Fast QPSK"
+        );
+
+        // 3. Automatic 2-turn ACKed DGRAM Chase rv=3 retry, bit-exact L2 bytes, timeout, duplicate force_robust re-SACK & dedup cap.
+        struct RecordRig {
+            tx_bb: Mutex<Vec<Vec<Complex64>>>,
+        }
+        impl L2RigBackend for RecordRig {
+            fn transmit(&self, baseband_iq: &[Complex64], _usb_audio: &[f64]) {
+                self.tx_bb.lock().unwrap().push(baseband_iq.to_vec());
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_channel_busy(&self) -> bool {
+                false
+            }
+            fn is_tx_active(&self) -> bool {
+                false
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_115_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+        let clock = Arc::new(SimClock::new());
+        let tx_rig = Arc::new(RecordRig {
+            tx_bb: Mutex::new(Vec::new()),
+        });
+        let ack_events: Arc<Mutex<Vec<DgramAckInfo>>> = Arc::new(Mutex::new(Vec::new()));
+        let ack_cb_buf = Arc::clone(&ack_events);
+        let mut dcfg = EngineConfig::new("NT7S");
+        dcfg.ignore_busy = true;
+        dcfg.cw_id_enabled = false;
+        let deng = OpenHFLinkEngine::new_with_clock(
+            dcfg,
+            Arc::clone(&tx_rig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        deng.set_callbacks(EngineCallbacks {
+            on_dgram_ack: Some(Arc::new(move |ev| {
+                ack_cb_buf.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        });
+
+        let seq_a = deng
+            .send_datagram_with_retry(
+                "W1AW",
+                b"POTA K-1234 599",
+                Some(GearId::G1),
+                10,
+                Some(500),
+                0,
+                true,
+                None,
+                0.0,
+                1,
+                Some(3.0),
+            )
+            .unwrap();
+        assert_eq!(seq_a, 500);
+        // Tick 1 transmits initial rv=0 burst.
+        deng.core.run_tick(Duration::from_millis(0));
+        assert_eq!(tx_rig.tx_bb.lock().unwrap().len(), 1);
+
+        // Advance clock past 3.0 s with no SACK -> tick queues and sends rv=3 with BIT-IDENTICAL L2 wire bytes.
+        clock.advance(Duration::from_millis(3100));
+        deng.core.run_tick(Duration::from_millis(0));
+        assert_eq!(tx_rig.tx_bb.lock().unwrap().len(), 2, "must auto-transmit rv=3 Chase retry");
+        {
+            let log = tx_rig.tx_bb.lock().unwrap();
+            let mut d0 = HarqPhyModem::default();
+            let mut d1 = HarqPhyModem::default();
+            let r0 = d0.decode_harq_baseband(&log[0], ohf_phy::DecodeMode::Wide, 250.0, None, 3, 1500.0);
+            let r1 = d1.decode_harq_baseband(&log[1], ohf_phy::DecodeMode::Wide, 250.0, None, 3, 1500.0);
+            assert!(r0.payload_ok && r1.payload_ok);
+            assert_eq!(r0.header.as_ref().unwrap().rv, 0);
+            assert_eq!(r1.header.as_ref().unwrap().rv, 3, "retry must use L1 Chase rv=3");
+            assert_eq!(r1.header.as_ref().unwrap().seq_num, 500);
+            assert_eq!(
+                r0.payload, r1.payload,
+                "Chase retry L2 wire bytes MUST be bit-identical to attempt 1"
+            );
+        }
+
+        // Advance clock past second 3.0 s timeout -> emits timeout on_dgram_ack(ok=false) and clears state.
+        clock.advance(Duration::from_millis(3100));
+        deng.core.run_tick(Duration::from_millis(0));
+        {
+            let evs = ack_events.lock().unwrap();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].ack_seq, 500);
+            assert!(!evs[0].ok, "exhausted retries must report ok=false timeout");
+        }
+        assert!(deng.core.state.lock().unwrap().pending_ack_dgrams.is_empty());
+
+        // Receiver duplicate ACK_REQ DGRAM: suppresses second delivery, re-SACKs with force_robust=true,
+        // and enforces <= 256 cap on rx_dgram_dedup.
+        let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let del_cb = Arc::clone(&delivered);
+        let (reng, _rrig) = make_engine("W1AW", false);
+        reng.set_callbacks(EngineCallbacks {
+            on_dgram_rx: Some(Arc::new(move |_src, _sid, data, _snr| {
+                del_cb.lock().unwrap().push(data);
+            })),
+            ..Default::default()
+        });
+        let phy = HarqPhyModem::default();
+        let mut dg = L2Frame::new(FrameType::Dgram, me.clone(), peer.clone());
+        dg.seq = 777;
+        dg.stream_id = 10;
+        dg.flags = FrameFlags {
+            ack_req: true,
+            eot_id: true,
+            ..Default::default()
+        }
+        .to_u8();
+        dg.payload = b"DUP TEST".to_vec();
+        let dg_wire = pack_l2_frame(&dg).unwrap();
+        let tx_dg0 = phy
+            .encode_harq_burst(&dg_wire, GearId::G2, "NT7S", 777, 0, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        let tx_dg3 = phy
+            .encode_harq_burst(&dg_wire, GearId::G2, "NT7S", 777, 3, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        reng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_dg0.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        let first_sack = reng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert_eq!(first_sack.gear_id, GearId::G2, "first clean DGRAM ACK uses fast G2 SACK");
+        // Duplicate Chase rv=3 arrival: must NOT re-deliver payload AND must step SACK down via force_robust=true.
+        reng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_dg3.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        let dup_sack = reng.core.state.lock().unwrap().pending_control_tx.pop().unwrap();
+        assert_eq!(
+            dup_sack.gear_id,
+            GearId::G1,
+            "duplicate ACK_REQ DGRAM must step down re-SACK to robust G1"
+        );
+        assert_eq!(delivered.lock().unwrap().len(), 1, "duplicate DGRAM must be deduplicated");
+
+        // Flood 300 distinct DGRAM dedup keys -> rx_dgram_dedup stays <= 256.
+        {
+            let now_d = reng.core.clock.now();
+            let mut st = reng.core.state.lock().unwrap();
+            for s in 0..300u16 {
+                st.rx_dgram_dedup.insert(("NT7S".to_owned(), s), now_d + Duration::from_millis(s as u64));
+            }
+        }
+        // Trigger one more real DGRAM arrival to invoke bounded eviction.
+        dg.seq = 999;
+        dg.flags = 0;
+        let dg_wire2 = pack_l2_frame(&dg).unwrap();
+        let tx_dg_cap = phy
+            .encode_harq_burst(&dg_wire2, GearId::G2, "NT7S", 999, 0, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        reng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_dg_cap.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        let dedup_len = reng.core.state.lock().unwrap().rx_dgram_dedup.len();
+        assert!(dedup_len <= 256, "rx_dgram_dedup must stay capped at <= 256, got {dedup_len}");
+
+        // 4. Review P1 regressions:
+        // P1 #3: Idle duplicate narrow FLAG_ACK_REQ DGRAM steps down N1 -> G0 without poisoning session state.
+        let mut ndg = L2Frame::new(FrameType::Dgram, me.clone(), peer.clone());
+        ndg.seq = 888;
+        ndg.stream_id = 10;
+        ndg.flags = FrameFlags {
+            ack_req: true,
+            eot_id: true,
+            ..Default::default()
+        }
+        .to_u8();
+        ndg.payload = b"POTA 599".to_vec();
+        let ndg_wire = pack_l2_frame(&ndg).unwrap();
+        let ntx0 = phy
+            .encode_harq_burst(&ndg_wire, GearId::N1, "NT7S", 888, 0, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        let ntx3 = phy
+            .encode_harq_burst(&ndg_wire, GearId::N1, "NT7S", 888, 3, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        reng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            ntx0.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        assert_eq!(
+            reng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::N1,
+            "first clean narrow DGRAM ACK uses N1"
+        );
+        reng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            ntx3.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        assert_eq!(
+            reng.core.state.lock().unwrap().pending_control_tx.pop().unwrap().gear_id,
+            GearId::G0,
+            "duplicate narrow DGRAM when idle must step down directly N1 -> G0 (P1 #3)"
+        );
+        assert!(
+            reng.core.state.lock().unwrap().sack_upgrade_blocked_at.is_none(),
+            "connectionless DGRAM duplicate must never poison session sack_upgrade_blocked_at"
+        );
+
+        // P1 #4: clear_tx_queue / cancel_pending_tx clears armed pending_ack_dgrams.
+        let seq_b = deng
+            .send_datagram_with_retry(
+                "W1AW",
+                b"CANCEL TEST",
+                Some(GearId::G1),
+                10,
+                Some(600),
+                0,
+                true,
+                None,
+                0.0,
+                2,
+                Some(3.0),
+            )
+            .unwrap();
+        assert_eq!(seq_b, 600);
+        deng.core.run_tick(Duration::from_millis(0));
+        assert!(deng.core.state.lock().unwrap().pending_ack_dgrams.contains_key(&600));
+        assert_eq!(deng.cancel_pending_tx(Some(600), Some("DGRAM")), 1);
+        assert!(deng.core.state.lock().unwrap().pending_ack_dgrams.is_empty());
+
+        // P1 #5: AcmController::set_extended_wide preserves configured_max_gear = G1H across false -> true.
+        let mut g1h_acm = AcmController::new(GearId::G1, GearId::G0, GearId::G1H, true, false, 0.35);
+        g1h_acm.set_extended_wide(false);
+        assert_eq!(g1h_acm.ladder()[g1h_acm.max_idx].gear_id, GearId::G1);
+        g1h_acm.set_extended_wide(true);
+        assert_eq!(
+            g1h_acm.ladder()[g1h_acm.max_idx].gear_id,
+            GearId::G1H,
+            "set_extended_wide(true) must restore configured_max_gear = G1H (P1 #5)"
+        );
+
+        // P1 #6: Narrow Short-SACK hysteresis holds Robust BPSK at 7.5 dB right after Legacy G0 step-down.
+        {
+            let mut st = neng.core.state.lock().unwrap();
+            if let Some(ls) = st.last_sent_sack.as_mut() {
+                ls.short_sack_robust = None;
+                ls.gear_id = GearId::G0;
+                ls.short_sack_stepped_down = false;
+            }
+        }
+        assert!(
+            send_and_pop_robust(5, 7.5),
+            "7.5 dB immediately after Legacy G0 must hold Robust BPSK (< 8.5 dB hysteresis, P1 #6)"
+        );
+        assert!(
+            !send_and_pop_robust(6, 8.6),
+            ">= 8.5 dB after Legacy G0 upgrades back to Fast QPSK"
         );
     }
 }

@@ -210,6 +210,13 @@ pub fn gear_spec(gear: GearId) -> GearSpec {
             code_rate: CodeRate::R1_3,
             narrow_mode: false,
         },
+        GearId::G1H => GearSpec {
+            gear_id: GearId::G1H,
+            label: "Wide 2400Bd QPSK R1/3",
+            modulation: ConstellationId::Qpsk,
+            code_rate: CodeRate::R1_3,
+            narrow_mode: false,
+        },
         GearId::G2 => GearSpec {
             gear_id: GearId::G2,
             label: "Wide 2400Bd QPSK R1/2",

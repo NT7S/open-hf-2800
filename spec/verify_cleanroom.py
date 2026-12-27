@@ -627,7 +627,7 @@ def verify_ohf_001() -> None:
             geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
             exp_blk = expected_payload_blocks(g, geom, h["payload_len"], h["rv"], tbl)
             assert exp_blk == h["n_payload_blocks"], f"header block count mismatch: {h['name']} ({exp_blk} vs {h['n_payload_blocks']})"
-            gidx = g["index"]
+            gidx = g.get("wire_index", g["index"])
             body[1] = (gidx & 0x0F) | ((h["rv"] & 0x03) << 4) | narrow_flag
             body[2:10] = pack_hdr_callsign(h["callsign"], 0, alpha)
             body[10] = h["n_payload_blocks"]
@@ -674,10 +674,12 @@ def verify_ohf_001() -> None:
         geom = tbl["geometries"]["narrow" if g["narrow_mode"] else "wide"]
         exp_blocks = expected_payload_blocks(g, geom, len(pay), b["rv"], tbl)
         assert exp_blocks == b["n_payload_blocks"] == raw_hdr[10], b["gear"]
-        # Verify split-geometry narrow audio length on Phase B gear N5 as well as G1
-        if b["gear"] == "N5":
-            n5_audio = synthesize_burst_audio(tbl, g, raw_hdr, pay, b["carrier_hz"], b["peak_dbfs"])
-            assert len(n5_audio) == b["usb_audio_samples_48000hz"], f"N5 audio length {len(n5_audio)} != {b['usb_audio_samples_48000hz']}"
+        # Verify split-geometry narrow audio length on Phase B gear N5 and wide gear G1H
+        if b["gear"] in ("N5", "G1H"):
+            g_audio = synthesize_burst_audio(tbl, g, raw_hdr, pay, b["carrier_hz"], b["peak_dbfs"])
+            assert len(g_audio) == b["usb_audio_samples_48000hz"], f"{b['gear']} audio length {len(g_audio)} != {b['usb_audio_samples_48000hz']}"
+            if b["gear"] == "G1H":
+                assert (raw_hdr[1] & 0x40) == 0 and (raw_hdr[1] & 0x0F) == 8, "G1H must encode as (narrow=0, wire_idx=8)"
 
     # 8b. OHF-001 Section 7.4 filters and a complete G1 burst synthesized from the spec
     taps = vec["filter_taps"]
@@ -934,14 +936,16 @@ def verify_ohf_003() -> None:
         n_cbor += 1
     assert n_cbor >= 12, n_cbor
 
-    # Verify compact 32-byte SACK binary decoding (wide & narrow)
-    for name, exp_ok, exp_sub, exp_bm, exp_rv, exp_narrow, exp_gnum, exp_snr2, exp_evm2 in [
-        ("sack_compact_wide", 1, 2, 0b11, 0, 0, 5, 23, -45),
-        ("sack_compact_narrow_partial", 0, 2, 0b01, 1, 1, 2, -3, -24),
+    # Verify compact 32-byte SACK binary decoding (wide, wide G1H, & narrow)
+    for name, exp_ok, exp_sub, exp_bm, exp_rv, exp_narrow, exp_nv2, exp_gnum, exp_snr2, exp_evm2 in [
+        ("sack_compact_wide", 1, 2, 0b11, 0, 0, 0, 5, 23, -45),
+        ("sack_compact_wide_g1h", 1, 3, 0b111, 0, 0, 1, 0, 6, -23),
+        ("sack_compact_narrow_partial", 0, 2, 0b01, 1, 1, 0, 2, -3, -24),
     ]:
         raw = bytes.fromhex(frames_by_name[name]["wire_hex"])
         assert len(raw) == 32
         narrow_flag = (raw[2] >> 7) & 1
+        nv2_flag = (raw[2] >> 5) & 1
         ack_seq, ack_bm, bits, sub_cnt, snr_q2, evm_q2 = struct.unpack(">HHBBbb", raw[24:32])
         assert ack_seq == 3
         assert ack_bm == exp_bm
@@ -950,6 +954,7 @@ def verify_ohf_003() -> None:
         assert ((bits >> 3) & 7) == exp_gnum
         assert ((bits >> 6) & 1) == 1 and ((bits >> 7) & 1) == 1
         assert narrow_flag == exp_narrow
+        assert nv2_flag == exp_nv2
         assert sub_cnt == exp_sub
         assert snr_q2 == exp_snr2 and evm_q2 == exp_evm2
 

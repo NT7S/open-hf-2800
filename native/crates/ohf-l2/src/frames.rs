@@ -20,6 +20,11 @@ pub const SUBFRAME_HDR_BYTES: usize = 6;
 pub const MAX_BURST_SUBFRAMES: usize = 16;
 
 pub const FLAG_COMP_MASK: u8 = 0x03;
+/// Bit 0 (`0x01`): on `CONNECT`/`CONN_ACK`, advertises v0.7 intermediate wide gear `G1H`
+/// (2400 Bd QPSK R=1/3, 1,200 bps, encoded at L1 `(narrow=0, idx=8)` and wide SACK
+/// `(FLAG_NARROW=0, FLAG_NARROW_V2=1, rec_g_i=0)`). Unused on handshake frames because
+/// compression is negotiated via CBOR `meta["comp"]`.
+pub const FLAG_WIDE_G1H: u8 = 0x01;
 pub const FLAG_FIN: u8 = 0x04;
 pub const FLAG_ACK_REQ: u8 = 0x04;
 pub const FLAG_EOT_ID: u8 = 0x08;
@@ -284,6 +289,11 @@ pub fn pack_l2_frame(frame: &L2Frame) -> Result<Vec<u8>, FrameError> {
             .to_ascii_uppercase();
         let rec_g_b = rec_g_s.as_bytes();
         let rec_g_i: u8 = match rec_g_s.as_str() {
+            "G1H" => {
+                flags_out &= !FLAG_NARROW;
+                flags_out |= FLAG_NARROW_V2;
+                0
+            }
             "N0" => {
                 flags_out |= FLAG_NARROW | FLAG_NARROW_V2;
                 0
@@ -612,6 +622,11 @@ pub fn unpack_l2_frame(raw: &[u8]) -> Result<L2Frame, FrameError> {
                     4 => "N5".to_owned(),
                     _ => format!("G{rec_g_i}"),
                 }
+            } else if (flags & FLAG_NARROW) == 0 && (flags & FLAG_NARROW_V2) != 0 {
+                match rec_g_i {
+                    0 => "G1H".to_owned(),
+                    _ => format!("G{rec_g_i}"),
+                }
             } else if (flags & FLAG_NARROW) != 0 && rec_g_i > 0 {
                 format!("N{rec_g_i}")
             } else {
@@ -669,6 +684,48 @@ pub fn unpack_l2_frame(raw: &[u8]) -> Result<L2Frame, FrameError> {
                 subframes: Vec::new(),
                 meta,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_sack_roundtrips_g1h_and_preserves_legacy_wide_narrow_codes() {
+        let src = CallsignAddress::parse("NT7S").unwrap();
+        let dst = CallsignAddress::parse("W1AW").unwrap();
+        for g in [
+            "G0", "G1", "G1H", "G2", "G3", "G4", "G5", "G6", "G7",
+            "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5",
+        ] {
+            let mut f = L2Frame::new(FrameType::Sack, src.clone(), dst.clone());
+            f.seq = 42;
+            f.session_id = 0x1234;
+            f.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer(99.into())),
+                cbor_kv("ok", CborValue::Bool(true)),
+                cbor_kv("sub_count", CborValue::Integer(3.into())),
+                cbor_kv("ack_bitmap", CborValue::Integer(0b111.into())),
+                cbor_kv("next_rv", CborValue::Integer(0.into())),
+                cbor_kv("rec_gear", CborValue::Text(g.into())),
+                cbor_kv("snr", CborValue::Float(2.5)),
+                cbor_kv("evm", CborValue::Float(-11.0)),
+            ];
+            let wire = pack_l2_frame(&f).unwrap();
+            assert_eq!(wire.len(), L2_HDR_BYTES + SACK_BIN_BYTES, "compact SACK must be 32 B for {g}");
+            if g == "G1H" {
+                assert_eq!(wire[2] & FLAG_NARROW, 0, "G1H SACK must keep FLAG_NARROW=0");
+                assert_ne!(wire[2] & FLAG_NARROW_V2, 0, "G1H SACK must set FLAG_NARROW_V2=1");
+                assert_eq!((wire[24 + 4] >> 3) & 0x07, 0, "G1H SACK must use rec_g_i=0");
+            }
+            let dec = unpack_l2_frame(&wire).unwrap();
+            assert_eq!(
+                dec.meta_get("rec_gear").and_then(cbor_as_str),
+                Some(g),
+                "compact SACK roundtrip failed for {g}"
+            );
         }
     }
 }

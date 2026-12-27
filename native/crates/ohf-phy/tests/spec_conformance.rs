@@ -111,6 +111,7 @@ fn build_phy_v2_tables() -> Value {
                 * (geom.n_data as f64 / geom.n_block() as f64);
             json!({
                 "index": g as u8,
+                "wire_index": g.wire_idx(),
                 "id": g.as_str(),
                 "label": s.label,
                 "narrow_mode": s.narrow_mode,

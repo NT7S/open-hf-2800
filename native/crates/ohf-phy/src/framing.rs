@@ -297,7 +297,7 @@ pub fn pack_header(hdr: &BurstHeader) -> Result<[u8; L1_HEADER_BYTES], FramingEr
         body[11..13].copy_from_slice(&w_mid.to_be_bytes());
         body[13..15].copy_from_slice(&w_lo.to_be_bytes());
     } else {
-        body[1] = ((hdr.gear_id as u8) & HDR_GEAR_MASK)
+        body[1] = (hdr.gear_id.wire_idx() & HDR_GEAR_MASK)
             | ((hdr.rv & HDR_RV_MASK) << HDR_RV_SHIFT)
             | narrow_flag;
         let call = pack_hdr_callsign(&hdr.callsign, 0)?;
@@ -355,7 +355,7 @@ pub fn unpack_header(raw: &[u8]) -> Option<BurstHeader> {
             beacon: Some(binfo),
         })
     } else {
-        let gear_id = GearId::from_idx(gear_flags & HDR_GEAR_MASK)?;
+        let gear_id = GearId::from_wire(gear_flags & HDR_GEAR_MASK, narrow)?;
         Some(BurstHeader {
             gear_id,
             narrow_mode: narrow,
@@ -431,7 +431,14 @@ pub fn pack_short_sack(ss: &ShortSack) -> [u8; SHORT_SACK_BYTES] {
         | (ss.next_rv & 0x03);
     body[1..3].copy_from_slice(&ss.session_id.to_be_bytes());
     body[3..5].copy_from_slice(&ss.ack_seq.to_be_bytes());
-    body[5] = ((ss.sub_count & 0x0F) << 4) | ((ss.rec_gear as u8) & 0x0F);
+    // Compact Narrow Short-SACK carries a 4-bit rec_gear index (`0..=15`); wide-only `G1H`
+    // is never valid in a 500 Hz narrow session and falls back defensively to `G1` (1).
+    let rec_idx = if ss.rec_gear == GearId::G1H {
+        GearId::G1 as u8
+    } else {
+        (ss.rec_gear as u8) & 0x0F
+    };
+    body[5] = ((ss.sub_count & 0x0F) << 4) | rec_idx;
     body[6] = ss.ack_bitmap;
     body[7] = match ss.snr_db {
         Some(v) if v.is_finite() => ((v + 30.0) * 2.0).round().clamp(0.0, 254.0) as u8,

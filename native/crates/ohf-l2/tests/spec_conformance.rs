@@ -254,6 +254,22 @@ fn build_l2_v2_vectors() -> Value {
     }
     {
         let mut f = L2Frame::new(FrameType::Sack, dst.clone(), src.clone());
+        f.seq = 4;
+        f.session_id = 0x4A21;
+        f.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(3.into())),
+            cbor_kv("ok", CborValue::Bool(true)),
+            cbor_kv("sub_count", CborValue::Integer(3.into())),
+            cbor_kv("ack_bitmap", CborValue::Integer(0b111.into())),
+            cbor_kv("next_rv", CborValue::Integer(0.into())),
+            cbor_kv("rec_gear", CborValue::Text("G1H".into())),
+            cbor_kv("snr", CborValue::Float(3.0)),
+            cbor_kv("evm", CborValue::Float(-11.5)),
+        ];
+        push_frame("sack_compact_wide_g1h", f);
+    }
+    {
+        let mut f = L2Frame::new(FrameType::Sack, dst.clone(), src.clone());
         f.seq = 5;
         f.session_id = 0x4A21;
         f.meta = vec![

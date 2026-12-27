@@ -69,6 +69,7 @@ pub enum OhfGear {
     N2H = 13,
     N4 = 14,
     N5 = 15,
+    G1H = 16,
 }
 
 impl OhfGear {
@@ -90,6 +91,7 @@ impl OhfGear {
             13 => Some(GearId::N2H),
             14 => Some(GearId::N4),
             15 => Some(GearId::N5),
+            16 => Some(GearId::G1H),
             _ => None,
         }
     }
@@ -112,6 +114,7 @@ impl OhfGear {
             GearId::N2H => 13,
             GearId::N4 => 14,
             GearId::N5 => 15,
+            GearId::G1H => 16,
         }
     }
 }

@@ -25,7 +25,7 @@ Independent third-party implementations MAY claim conformance to any subset of t
 ### `tables/ohf_phy_v2_tables.json`
 Contains all frozen Layer 1 Wire v2 (`0x42`) constants and matrices:
 - `geometries.wide` / `geometries.narrow` — baud rates, RRC roll-off/span, UW & data block lengths, preamble LFSR polynomials/seeds, default carrier frequencies.
-- `gears` — all 11 operational gears (`0..=10`: `G0`–`G7`, `N1`–`N3`).
+- `gears` — all 17 operational gears (`G0`–`G7`, wide `G1H`, narrow `N0`, `N1`–`N5`, `N1H`, `N2H`).
 - `constellations` — exact unit-average-energy `[re, im]` points (rounded to 12 decimal places) and MSB-first bit strings for `pi2_bpsk`, `qpsk`, `8psk`, `16apsk`, `32apsk`, `64apsk`, and `128apsk`.
 - `ldpc_codes` — all 6 `Z = 24` QC-LDPC base matrices (`1/4`..`5/6`, `r_mid`, `base_hd`), plus `harq_ext1` and `harq_ext2` (`12 × k_b`) for payload rates `1/3`..`5/6`.
 - `sequences` — closed-form 256-symbol LFSR preambles (Wide & Narrow) and Zadoff-Chu UWs (`32` & `16` symbols).
@@ -39,9 +39,9 @@ Contains all frozen Deep-SNR (`OHFD30`/`OHFD60`/`OHFD120`) constants and matrice
 
 ## 3. Golden Conformance Vectors (`spec/vectors/`)
 
-- **`vectors/l1_v2_vectors.json`:** CRC-16/24Q/32 check values, 8-byte L1 header callsigns, 25-bit Maidenhead grids, 3 full `BurstHeader` vectors (including narrow micro-beacon with 48-bit beacon words, `LDPC(576,144)`, and interleaved bits), all 6 QC-LDPC codes + IR-HARQ `RV1`/`RV2`, interleaver & LFSR filler samples, CW ID timing, reference RRC and Kaiser `filter_taps`, and all 11 operational gear bursts (each with a 64-sample `usb_audio_excerpt` tolerance reference and informative `usb_audio_q1e9_sha256`).
+- **`vectors/l1_v2_vectors.json`:** CRC-16/24Q/32 check values, 8-byte L1 header callsigns, 25-bit Maidenhead grids, 3 full `BurstHeader` vectors (including narrow micro-beacon with 48-bit beacon words, `LDPC(576,144)`, and interleaved bits), all 6 QC-LDPC codes + IR-HARQ `RV1`/`RV2`, interleaver & LFSR filler samples, CW ID timing, reference RRC and Kaiser `filter_taps`, and all 17 operational gear bursts (each with a 64-sample `usb_audio_excerpt` tolerance reference and informative `usb_audio_q1e9_sha256`).
 - **`vectors/ohfd_vectors.json`:** All 8 payload schemas (`0..=7`) across all 3 tiers (`OHFD30`/`60`/`120`) with intermediate hex outputs (`info_15b_hex`, `crc24q_3b_hex`, `msg_18b_hex`, `codeword_54b_hex`, `whitened_interleaved_54b_hex`, and final `symbols_172`).
-- **`vectors/l2_v2_vectors.json`:** 8-byte L2 unicast/anycast/`#TALKGROUP` addresses, wire hex for all 12 L2 `FrameType`s (including 32-byte compact wide/narrow `SACK`, 2-subframe `DATA_BURST`, `STREAM_RESUME` abort, `QSY_REQ`/`QSY_ACK`, `QSO`, `APRS`, `BULLETIN`, `RELAY`), `FILE` framing, and raw `zstd` / `zlib` compression vectors.
+- **`vectors/l2_v2_vectors.json`:** 8-byte L2 unicast/anycast/`#TALKGROUP` addresses, wire hex for all 12 L2 `FrameType`s (including 32-byte compact wide, `G1H`, and narrow `SACK`, 2-subframe `DATA_BURST`, `STREAM_RESUME` abort, `QSY_REQ`/`QSY_ACK`, `QSO`, `APRS`, `BULLETIN`, `RELAY`), `FILE` framing, and raw `zstd` / `zlib` compression vectors.
 
 ## 4. Automated Drift Detection & Clean-Room Verification
 

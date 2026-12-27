@@ -15,7 +15,7 @@ use ohf_phy::HarqRxResult;
 use ohf_proto::GearId;
 use serde::{Deserialize, Serialize};
 
-use crate::acm::{GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
+use crate::acm::{GearProfile, GEAR_LADDER_LEGACY, NARROW_GEAR_LADDER, NARROW_GEAR_LADDER_LEGACY};
 use crate::engine::NARROW_SNR_OFFSET_DB;
 
 /// Number of causal input features fed into the compiled GBDT models.
@@ -544,6 +544,7 @@ fn expected_cycle_sec(gear: GearId, narrow_session: bool, extended_narrow: bool)
         GearId::N4 => (1920.0, 18.6),
         GearId::N5 => (2880.0, 18.6),
         GearId::G1 => (256.0, 4.9),
+        GearId::G1H => (576.0, 5.2),
         GearId::G2 => (1024.0, 5.9),
         GearId::G3 => (1792.0, 5.3),
         GearId::G4 => (3200.0, 6.0),
@@ -616,7 +617,9 @@ pub(crate) fn ml_recommend_gear_with_models(
             &NARROW_GEAR_LADDER_LEGACY
         }
     } else {
-        &GEAR_LADDER
+        // gbdt-v2 was trained on the 9-rung legacy wide ladder (`cand_gear_idx` 0..=8);
+        // keep indexing aligned until Wave 1 PR 3 retrains `gbdt-v3` with `G1H`.
+        &GEAR_LADDER_LEGACY
     };
     let lo = min_idx.min(ladder.len() - 1);
     let hi = max_idx.min(ladder.len() - 1).max(lo);
@@ -730,7 +733,7 @@ mod tests {
         let mut tr_hi = RxChannelTracker::new();
         let rx_hi = make_rx(28.0, -28.0, 0.0, 1.0, 0.0, 0, vec![0.0; 16]);
         let h_hi = tr_hi.observe(1.0, &rx_hi, false);
-        let d_hi = ml_recommend_gear(&rx_hi, &h_hi, false, 0, GEAR_LADDER.len() - 1);
+        let d_hi = ml_recommend_gear(&rx_hi, &h_hi, false, 0, GEAR_LADDER_LEGACY.len() - 1);
         assert!(
             matches!(d_hi.rec_gear, GearId::G6 | GearId::G7),
             "expected G6/G7 at +28 dB clean, got {:?}",
@@ -745,7 +748,7 @@ mod tests {
         let mut tr_lo = RxChannelTracker::new();
         let rx_lo = make_rx(-4.0, 2.0, 0.5, 0.95, 0.0, 0, vec![0.0; 16]);
         let h_lo = tr_lo.observe(1.0, &rx_lo, false);
-        let d_lo = ml_recommend_gear(&rx_lo, &h_lo, false, 0, GEAR_LADDER.len() - 1);
+        let d_lo = ml_recommend_gear(&rx_lo, &h_lo, false, 0, GEAR_LADDER_LEGACY.len() - 1);
         assert!(
             matches!(d_lo.rec_gear, GearId::G0 | GearId::N1),
             "expected G0/N1 at -4 dB, got {:?}",
@@ -756,7 +759,7 @@ mod tests {
         let mut tr_lp = RxChannelTracker::new();
         let rx_lp = make_rx(20.0, -14.0, 3.5, 0.96, 0.0, 0, vec![0.0; 16]);
         let h_lp = tr_lp.observe(1.0, &rx_lp, false);
-        let d_lp = ml_recommend_gear(&rx_lp, &h_lp, false, 0, GEAR_LADDER.len() - 1);
+        let d_lp = ml_recommend_gear(&rx_lp, &h_lp, false, 0, GEAR_LADDER_LEGACY.len() - 1);
         assert!(
             matches!(d_lp.rec_gear, GearId::G0 | GearId::N1),
             "long-path 3.5 ms echo must hold G0/N1, got {:?}",
@@ -927,7 +930,7 @@ mod tests {
             false,
             false,
             0,
-            GEAR_LADDER.len() - 1,
+            GEAR_LADDER_LEGACY.len() - 1,
         );
         assert_eq!(d_low_p01.rec_gear, GearId::G0);
 
@@ -940,7 +943,7 @@ mod tests {
             false,
             false,
             2,
-            GEAR_LADDER.len() - 1,
+            GEAR_LADDER_LEGACY.len() - 1,
         );
         assert_eq!(d_low_p0.rec_gear, GearId::G1);
 
@@ -953,7 +956,7 @@ mod tests {
             false,
             false,
             0,
-            GEAR_LADDER.len() - 1,
+            GEAR_LADDER_LEGACY.len() - 1,
         );
         assert_eq!(d_ok.rec_gear, GearId::G7);
 
@@ -975,8 +978,8 @@ mod tests {
         for dt in [0.2f32, 8.0, 20.0] {
             let mut h = hist;
             h.dt_since_prev_sec = dt;
-            let d = ml_recommend_gear(&rx, &h, false, 0, GEAR_LADDER.len() - 1);
-            let idx = GEAR_LADDER
+            let d = ml_recommend_gear(&rx, &h, false, 0, GEAR_LADDER_LEGACY.len() - 1);
+            let idx = GEAR_LADDER_LEGACY
                 .iter()
                 .position(|g| g.gear_id == d.rec_gear)
                 .unwrap();

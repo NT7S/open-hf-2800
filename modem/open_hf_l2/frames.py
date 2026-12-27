@@ -120,6 +120,7 @@ class StreamID(IntEnum):
 #              bit 6=FLAG_FAST_TURN.
 #   bit  7:    NARROW (on SACK/CONNECT/CONN_ACK/CONN_BUSY) / TX_EPOCH (on DATA/SubFrame: 1-bit alternating transfer toggle)
 FLAG_COMP_MASK = 0x03
+FLAG_WIDE_G1H = 0x01  # On CONNECT/CONN_ACK: v0.7 wide G1H cap (2400 Bd QPSK R1/3, 1,200 bps)
 FLAG_FIN = 0x04
 FLAG_ACK_REQ = 0x04
 FLAG_EOT_ID = 0x08
@@ -245,7 +246,11 @@ def pack_l2_frame(frame: L2Frame) -> bytes:
         ack_bitmap = int(frame.meta.get("ack_bitmap", default_bm)) & 0xFFFF
         next_rv = int(frame.meta.get("next_rv", 0)) & 0x03
         rec_g_s = str(frame.meta.get("rec_gear", "G2")).upper()
-        if rec_g_s in _SACK_PHASE_B_REC_TO_CODE:
+        if rec_g_s == "G1H":
+            flags_out &= ~FLAG_NARROW
+            flags_out |= FLAG_NARROW_V2
+            rec_g_i = 0
+        elif rec_g_s in _SACK_PHASE_B_REC_TO_CODE:
             flags_out |= FLAG_NARROW | FLAG_NARROW_V2
             rec_g_i = _SACK_PHASE_B_REC_TO_CODE[rec_g_s]
         elif len(rec_g_s) == 2 and rec_g_s[0] == "N" and rec_g_s[1].isdigit():
@@ -417,6 +422,8 @@ def unpack_l2_frame(raw: bytes) -> L2Frame:
         rec_g_i = (bits >> 3) & 0x07
         if (flags & FLAG_NARROW) and (flags & FLAG_NARROW_V2):
             rec_g_str = _SACK_PHASE_B_CODE_TO_REC.get(rec_g_i, f"G{rec_g_i}")
+        elif (not (flags & FLAG_NARROW)) and (flags & FLAG_NARROW_V2) and rec_g_i == 0:
+            rec_g_str = "G1H"
         elif (flags & FLAG_NARROW) and rec_g_i > 0:
             rec_g_str = f"N{rec_g_i}"
         else:
