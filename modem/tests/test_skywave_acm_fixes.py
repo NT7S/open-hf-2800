@@ -1027,6 +1027,126 @@ def test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry() -> None:
     print("[PASS] v0.7 wire-freeze Python parity: G1H, Short-SACK 2 dB hysteresis & DGRAM retry/dedup")
 
 
+def test_graceful_disconnect_flush_and_stale_sack_issue_154() -> None:
+    """Issue #154 Python parity: graceful disconnect flushes small pending TX (e.g. Winlink FQ\\r)
+    before sending DISCONNECT, bypasses flush for large bulk transfers, and re-sends DISCONNECT on stale SACK."""
+    from open_hf_l2.frames import StreamID
+    from open_hf_l2.link_engine import GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES
+
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.0))
+    rig_a = hub.register("HB9AUR")
+    rig_b = hub.register("HB9AK")
+    eng_a = OpenHFLinkEngine("HB9AUR", rig_a, ack_timeout_sec=1.0, cw_id_enabled=False)
+    eng_b = OpenHFLinkEngine("HB9AK", rig_b, ack_timeout_sec=1.0, cw_id_enabled=False)
+    rx_b = bytearray()
+    eng_b.on_stream_data = lambda _sid, _off, data, _fin: rx_b.extend(data)
+
+    for e, peer in ((eng_a, "HB9AK"), (eng_b, "HB9AUR")):
+        with e._lock:
+            e.state = "CONNECTED"
+            e.peer_addr = CallsignAddress.parse(peer)
+            e.session_id = 0x1540
+            e.control_gear = "G1"
+
+    # 1. Small closing message ("FQ\r") + immediate disconnect(): must flush & get ACK before DISCONNECT.
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
+    eng_a._run_tick()  # transmits DATA seq=S rv=0
+    eng_a.disconnect()
+    assert eng_a.state == "CONNECTED", "disconnect() with small unacked FQ\\r must flush first"
+    assert eng_a._in_flight is not None
+    assert eng_a._pending_graceful_disconnect_deadline is not None
+
+    # HB9AK receives FQ\r and transmits positive SACK.
+    eng_b._run_tick()
+    assert bytes(rx_b) == b"FQ\r"
+
+    # HB9AUR receives SACK -> flush finishes -> transmits DISCONNECT -> IDLE.
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+
+    # HB9AK receives DISCONNECT -> IDLE cleanly.
+    eng_b._run_tick()
+    if eng_b.state == "DISCONNECTING":
+        eng_b._run_tick()
+    assert eng_b.state == "IDLE"
+
+    # 1b. Calling disconnect() while "FQ\r" is still queued in tx_buf (before first tick) also flushes cleanly.
+    rx_b.clear()
+    for e, peer in ((eng_a, "HB9AK"), (eng_b, "HB9AUR")):
+        with e._lock:
+            e.state = "CONNECTED"
+            e.peer_addr = CallsignAddress.parse(peer)
+            e.session_id = 0x1541
+            e.control_gear = "G1"
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
+    eng_a.disconnect()  # before any tick: FQ\r is still in tx_buf!
+    assert eng_a.state == "CONNECTED", "disconnect() with queued tx_buf FQ\\r must flush before DISCONNECT"
+    eng_a._run_tick()  # transmits FQ\r
+    eng_b._run_tick()  # decodes FQ\r and sends positive SACK
+    assert bytes(rx_b) == b"FQ\r"
+    eng_a._run_tick()  # receives SACK -> sends DISCONNECT -> IDLE
+    assert eng_a.state == "IDLE"
+    eng_b._run_tick()  # receives DISCONNECT -> IDLE
+    if eng_b.state == "DISCONNECTING":
+        eng_b._run_tick()
+    assert eng_b.state == "IDLE"
+
+    # 2. Large bulk transfer (> GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES) tears down immediately.
+    with eng_a._lock:
+        eng_a.state = "CONNECTED"
+        eng_a.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_a.session_id = 0x1542
+    eng_a.send_stream_data(2, b"X" * (GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES + 256), fin=False, compressible=False)
+    eng_a.disconnect()
+    assert eng_a.state == "DISCONNECTING"
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+
+    # 3. Stale SACK from recently disconnected peer while IDLE re-queues DISCONNECT
+    #    preserving the session alias SSID (`MYCALL HB9AUR HB9AUR-10`).
+    eng_a.set_registered_callsigns(["HB9AUR", "HB9AUR-10"])
+    phy = HARQPhyModem()
+    stale_sack = L2Frame(
+        ftype=FrameType.SACK,
+        src=CallsignAddress.parse("HB9AK"),
+        dst=CallsignAddress.parse("HB9AUR-10"),
+        seq=200,
+        session_id=0x1542,
+        meta={"ack_seq": 55, "ok": False, "next_rv": 1, "rec_gear": "G1"},
+    )
+    tx_s = phy.encode_harq_burst(pack_l2_frame(stale_sack), gear_id="G1", callsign="HB9AK", seq_num=200, rv=0)
+    eng_a._handle_rx_packet(RxBurstPacket(samples=tx_s.baseband_iq, is_baseband=True, fs_hz=19200.0, timestamp=time.monotonic(), carrier_hz=1500.0))
+    disc_ctrl = [c for c in eng_a._pending_control_tx if c.frame.ftype == FrameType.DISCONNECT and c.frame.session_id == 0x1542]
+    assert disc_ctrl and disc_ctrl[0].frame.src.format() == "HB9AUR-10"
+    eng_a._pending_control_tx.clear()
+
+    # 4. TX Hold and post-disconnect bulk writes must never stall graceful disconnect, and
+    #    is_disconnecting() must stay true while flushing so Winlink hangup won't abort.
+    with eng_a._lock:
+        eng_a.state = "CONNECTED"
+        eng_a.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_a.session_id = 0x1545
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
+    eng_a.disconnect()
+    assert eng_a.is_disconnecting(), "is_disconnecting() must be True while flushing FQ\\r"
+    eng_a.send_stream_data(2, b"X" * (GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES + 256), fin=False, compressible=False)
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+
+    with eng_a._lock:
+        eng_a.state = "CONNECTED"
+        eng_a.peer_addr = CallsignAddress.parse("HB9AK")
+        eng_a.session_id = 0x1546
+    eng_a.set_tx_hold(True)
+    eng_a.send_stream_data(int(StreamID.WINLINK), b"FQ\r", fin=False, compressible=False)
+    eng_a.disconnect()
+    assert eng_a.state == "DISCONNECTING"
+    eng_a.set_tx_hold(False)
+    eng_a._run_tick()
+    assert eng_a.state == "IDLE"
+    print("[PASS] Issue #154 Python parity: graceful DISCONNECT TX flush, bulk/tx_hold bypass & multi-SSID stale-SACK re-DISCONNECT")
+
+
 if __name__ == "__main__":
     test_wide_acm_n1_bridge_and_no_narrow_fallback()
     test_loss_cascade_skips_n1_bridge()
@@ -1036,4 +1156,5 @@ if __name__ == "__main__":
     test_narrow_500hz_phase_b_short_sack_gears_and_compat()
     test_k5po_l2_hdr_only_reack_g2_sack_and_connected_busy_hold()
     test_v07_wire_freeze_g1h_short_sack_hysteresis_and_dgram_retry()
+    test_graceful_disconnect_flush_and_stale_sack_issue_154()
     print("[PASS] All skywave ACM & collision fixes passed!")

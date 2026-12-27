@@ -585,9 +585,14 @@ class WinlinkTncShim:
                         self.listen_enabled = True
                 if restore_listen:
                     self.engine.set_accept_inbound_connects(True)
-                # A DISCONNECT already under way is allowed to finish (bounded by DISCONNECT_MAX_HOLD_SEC / CW TTL):
-                # aborting it would leave the peer repeating DATA and skip the § 97.119 end-of-communication ID.
-                if should_abort and self.engine.state in ("CONNECTING", "CONNECTED"):
+                # A DISCONNECT already under way (including graceful TX flush of FQ\r or an EOT ID)
+                # is allowed to finish (bounded by flush timeout / DISCONNECT_MAX_HOLD_SEC / CW TTL):
+                # aborting it would drop FQ\r, leave the peer connected, and skip § 97.119 EOT ID.
+                if (
+                    should_abort
+                    and not self.engine.is_disconnecting()
+                    and self.engine.state in ("CONNECTING", "CONNECTED")
+                ):
                     self.engine.abort()
 
     def _exec_tnc_command(self, line: str) -> tuple[str, object]:
@@ -713,7 +718,20 @@ class WinlinkTncShim:
 
             return ("OK", _do_connect)
         if cmd == "DISCONNECT":
-            return ("OK", self.engine.disconnect)
+            def _do_disconnect() -> None:
+                with self._lock:
+                    has_data_client = bool(self._data_clients)
+                if has_data_client:
+                    for _ in range(10):
+                        if (
+                            self.engine.state != "CONNECTED"
+                            or self.engine.stream_tx_unacked_bytes(self.STREAM_ID) > 0
+                        ):
+                            break
+                        time.sleep(0.005)
+                self.engine.disconnect()
+
+            return ("OK", _do_disconnect)
         if cmd == "ABORT":
             return ("OK", self.engine.abort)
         if cmd == "ID":

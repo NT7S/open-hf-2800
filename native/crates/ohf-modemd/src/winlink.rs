@@ -839,10 +839,14 @@ impl WinlinkTncShim {
         if restore_listen {
             engine.set_accept_inbound_connects(true);
         }
-        // A DISCONNECT already under way (frame or EOT ID waiting for a clear channel, bounded by
-        // DISCONNECT_MAX_HOLD_SEC / the CW TTL) is allowed to finish: aborting it would leave the peer
-        // repeating DATA and skip the § 97.119 end-of-communication ID.
-        if abort && matches!(engine.link_state(), LinkState::Connecting | LinkState::Connected) {
+        // A DISCONNECT already under way (including graceful TX flush of `FQ\r` or an EOT ID
+        // waiting for a clear channel, bounded by flush timeout / DISCONNECT_MAX_HOLD_SEC / CW TTL)
+        // is allowed to finish: aborting it would drop `FQ\r`, leave the peer connected, and skip
+        // the § 97.119 end-of-communication ID (#62, #154).
+        if abort
+            && !engine.is_disconnecting()
+            && matches!(engine.link_state(), LinkState::Connecting | LinkState::Connected)
+        {
             engine.abort();
         }
     }
@@ -1043,7 +1047,28 @@ impl WinlinkTncShim {
             }
             "DISCONNECT" => {
                 let eng = Arc::clone(engine);
-                ("OK".into(), Some(Box::new(move || eng.disconnect())))
+                let st_d = Arc::clone(state);
+                (
+                    "OK".into(),
+                    Some(Box::new(move || {
+                        // Close the cross-socket race when Winlink Express writes `FQ\r` on the
+                        // data port and `DISCONNECT` on the control port in back-to-back syscalls:
+                        // poll in short 5 ms steps (up to 50 ms) so we exit as soon as `FQ\r` lands
+                        // in the engine before `disconnect()` checks for pending stream TX (#154).
+                        let has_data_client = !st_d.lock().unwrap().data_clients.is_empty();
+                        if has_data_client {
+                            for _ in 0..10 {
+                                if eng.link_state() != LinkState::Connected
+                                    || eng.stream_tx_unacked_bytes(Self::STREAM_ID) > 0
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        eng.disconnect();
+                    })),
+                )
             }
             "ABORT" => {
                 let eng = Arc::clone(engine);
@@ -1967,6 +1992,71 @@ mod tests {
         assert_eq!(eng.link_state(), LinkState::Idle);
         assert!(eng.get_status().frames_tx > tx_before, "the held DISCONNECT must actually be sent");
         eng.stop();
+
+        // 9. Issue #154: Winlink host writes `FQ\r` on data + `DISCONNECT\r` on ctrl and closes
+        //    the control socket immediately while `FQ\r` is still flushing -> hangup must NOT
+        //    call `engine.abort()`; `FQ\r` must deliver to the peer and both ends must reach IDLE.
+        {
+            let hub_fq = SimChannelHub::new();
+            let rig_a = hub_fq.attach("HB9AUR");
+            let rig_b = hub_fq.attach("HB9AK");
+            let mut cfg_a = EngineConfig::new("HB9AUR");
+            cfg_a.cw_id_enabled = false;
+            cfg_a.ack_timeout_sec = 1.5;
+            let mut cfg_b = EngineConfig::new("HB9AK");
+            cfg_b.cw_id_enabled = false;
+            cfg_b.ack_timeout_sec = 1.5;
+            let eng_a = Arc::new(OpenHFLinkEngine::new(cfg_a, rig_a, None, None).unwrap());
+            let eng_b = Arc::new(OpenHFLinkEngine::new(cfg_b, rig_b, None, None).unwrap());
+            let rx_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let rx_b_cb = Arc::clone(&rx_b);
+            eng_b.update_callbacks(|cbs| {
+                cbs.on_stream_data = Some(Arc::new(move |_sid, _off, data, _fin| {
+                    rx_b_cb.lock().unwrap().extend_from_slice(&data);
+                }));
+            });
+            let tnc_a = WinlinkTncShim::start(Arc::clone(&eng_a), "127.0.0.1", 0, 0).unwrap();
+            eng_a.start();
+            eng_b.start();
+
+            {
+                let mut c = TcpStream::connect(("127.0.0.1", tnc_a.bound_ctrl_port())).unwrap();
+                let mut d = TcpStream::connect(("127.0.0.1", tnc_a.bound_data_port())).unwrap();
+                c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                c.write_all(b"CONNECT HB9AUR HB9AK\r").unwrap();
+                let mut b = Vec::new();
+                let lines = read_ctrl_lines_until(&mut c, &mut b, Duration::from_secs(8), |l| {
+                    l.iter().any(|x| x.starts_with("CONNECTED "))
+                });
+                assert!(lines.iter().any(|x| x.starts_with("CONNECTED ")), "expected CONNECTED, got {lines:?}");
+
+                // Write FQ\r on data socket + DISCONNECT on ctrl socket, wait for OK, then hang up immediately!
+                d.write_all(b"FQ\r").unwrap();
+                c.write_all(b"DISCONNECT\r").unwrap();
+                let ok_lines = read_ctrl_lines_until(&mut c, &mut b, Duration::from_secs(2), |l| {
+                    l.iter().any(|x| x == "OK")
+                });
+                assert!(ok_lines.iter().any(|x| x == "OK"));
+                // Drop both sockets immediately while FQ\r is still flushing over RF!
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline
+                && (eng_a.link_state() != LinkState::Idle || eng_b.link_state() != LinkState::Idle)
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                rx_b.lock().unwrap().as_slice(),
+                b"FQ\r",
+                "hangup during graceful DISCONNECT must not abort in-flight FQ\\r"
+            );
+            assert_eq!(eng_a.link_state(), LinkState::Idle);
+            assert_eq!(eng_b.link_state(), LinkState::Idle);
+            tnc_a.stop();
+            eng_a.stop();
+            eng_b.stop();
+        }
 
         // 7. Outbound CONNECT timeout with CW ID enabled transitions CONNECTING -> DISCONNECTING -> IDLE
         //    and must still emit CANCELPENDING followed by DISCONNECTED.

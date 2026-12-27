@@ -107,6 +107,13 @@ pub const ID_DROP_RETRY_SEC: f64 = 15.0;
 /// Maximum time an active session teardown (`DISCONNECT` or EOT `ID_FRAME` / CW ID) may stay held
 /// (e.g. under `tx_hold`, continuous incoming burst, or `Connecting` busy channel) before closing locally.
 pub const DISCONNECT_MAX_HOLD_SEC: f64 = 5.0;
+/// Minimum/maximum flush window when `disconnect()` is called while a small stream message (such as
+/// Winlink `FQ\r` or a final chat line) is still queued or unacked in-flight (#154).
+pub const GRACEFUL_DISCONNECT_MIN_FLUSH_SEC: f64 = 2.0;
+pub const GRACEFUL_DISCONNECT_MAX_FLUSH_SEC: f64 = 15.0;
+/// Maximum pending stream TX bytes to flush before sending `DISCONNECT` (larger bulk transfers
+/// tear down immediately when the operator requests disconnect; small closing messages flush cleanly).
+pub const GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES: u64 = 2048;
 
 /// Gears that occur exclusively in 500 Hz narrow sessions (excludes `G0` and `N1`, which also
 /// appear on the wide ladder's weak-signal survival fallback).
@@ -1037,6 +1044,9 @@ struct EngineState {
     busy_reply_sent: HashMap<String, MonoTime>,
     last_disconnected_session: Option<(String, u16, MonoTime)>,
     stale_disc_reply_mono: Option<MonoTime>,
+    /// Deadline for graceful `disconnect()` to finish flushing a small pending stream TX (e.g. Winlink `FQ\r`)
+    /// before transmitting `DISCONNECT` (#154).
+    pending_graceful_disconnect: Option<MonoTime>,
     consecutive_link_timeouts: u32,
     streams: BTreeMap<u8, StreamState>,
     rx_delivered_seqs: VecDeque<(u16, i16)>,
@@ -1465,6 +1475,7 @@ impl EngineState {
         self.in_flight = None;
         self.retry_subframes.clear();
         self.recent_rechunked_seqs.clear();
+        self.pending_graceful_disconnect = None;
         self.rx_delivered_seqs.clear();
         self.consecutive_link_timeouts = 0;
         self.busy_tx_wait_since = None;
@@ -1600,6 +1611,89 @@ impl EngineState {
             self.session_had_tx || self.id_tracker.id_due_eot()
         } else {
             self.id_tracker.id_due_eot()
+        }
+    }
+
+    /// Pending non-probe stream DATA bytes currently unacked in-flight or queued for TX (#154).
+    fn pending_data_tx_bytes_locked(&self) -> u64 {
+        let mut total = 0u64;
+        if let Some(inf) = &self.in_flight {
+            if !inf.is_probe && matches!(inf.frame.ftype, FrameType::Data | FrameType::DataBurst) {
+                if !inf.subframes.is_empty() {
+                    total = total.saturating_add(
+                        inf.subframes.iter().map(|s| s.raw_data.len() as u64).sum(),
+                    );
+                } else {
+                    total = total.saturating_add((inf.raw_payload_len.max(1)) as u64);
+                }
+            }
+        }
+        total = total.saturating_add(
+            self.retry_subframes
+                .iter()
+                .map(|s| s.raw_data.len() as u64)
+                .sum(),
+        );
+        total = total.saturating_add(
+            self.streams
+                .values()
+                .map(StreamState::total_queued_tx_bytes)
+                .sum(),
+        );
+        total
+    }
+
+    /// Begin transmitting `FrameType::Disconnect` and move to `LinkState::Disconnecting` (or `Idle`
+    /// if no peer is set). Returns `(emit_state, old_peers_to_clear)`.
+    fn begin_disconnect_tx_locked(
+        &mut self,
+        now: MonoTime,
+        dial_hz: Option<f64>,
+    ) -> (bool, Vec<String>) {
+        self.pending_graceful_disconnect = None;
+        if let Some(peer) = self.peer_addr.clone() {
+            let was_connected = self.link_state == LinkState::Connected;
+            self.purge_session_control_tx_locked();
+            self.link_state = LinkState::Disconnecting;
+            if self.session_id != 0 {
+                self.last_disconnected_session = Some((peer.format_call(), self.session_id, now));
+            }
+            let seq = self.alloc_seq();
+            let mut frame = L2Frame::new(FrameType::Disconnect, self.session_local_addr(), peer);
+            frame.seq = seq;
+            frame.session_id = self.session_id;
+            frame.flags = FrameFlags {
+                eot_id: true,
+                ..Default::default()
+            }
+            .to_u8();
+            frame.meta = vec![cbor_kv(
+                "id",
+                CborValue::Text(format!("DE {} SK", self.local_addr.format_call())),
+            )];
+            let ctrl_g = self.control_gear;
+            let c_hz = self.session_carrier_hz;
+            // When tearing down a live Connected session, transmit DISCONNECT immediately
+            // (bypassing passive passband BUSY, waiting only for any active OHF burst);
+            // when canceling an unestablished Connecting attempt, keep LBT BUSY active.
+            let id = self.queue_control_tx_with_reply_locked(
+                frame,
+                ctrl_g,
+                c_hz,
+                was_connected,
+                false,
+                dial_hz,
+            );
+            if let Some(item) = self.pending_control_tx.iter_mut().find(|c| c.id == id) {
+                item.ends_disconnect = true;
+            }
+            self.in_flight = None;
+            (false, Vec::new())
+        } else if self.link_state != LinkState::Idle {
+            let op = self.finish_disconnect_to_idle_locked();
+            (true, op)
+        } else {
+            (false, Vec::new())
         }
     }
 
@@ -3343,6 +3437,7 @@ impl OpenHFLinkEngine {
             busy_reply_sent: HashMap::new(),
             last_disconnected_session: None,
             stale_disc_reply_mono: None,
+            pending_graceful_disconnect: None,
             consecutive_link_timeouts: 0,
             streams: BTreeMap::new(),
             rx_delivered_seqs: VecDeque::new(),
@@ -3843,59 +3938,54 @@ impl OpenHFLinkEngine {
     }
 
     pub fn disconnect(&self) {
+        let now = self.core.clock.now();
         let dial_hz = self.core.backend.cached_dial_freq_hz();
-        let (emit_s, old_peer) = {
+        let (trace_msg, emit_s, old_peer) = {
             let mut st = self.core.state.lock().unwrap();
             if st.link_state == LinkState::Disconnecting {
                 // Already tearing down (queued DISCONNECT or EOT ID in flight): ignore duplicate call.
                 return;
             }
-            if let Some(peer) = st.peer_addr.clone() {
-                let was_connected = st.link_state == LinkState::Connected;
-                st.purge_session_control_tx_locked();
-                st.link_state = LinkState::Disconnecting;
-                if st.session_id != 0 {
-                    st.last_disconnected_session = Some((peer.format_call(), st.session_id, self.core.clock.now()));
+            if st.link_state == LinkState::Connected
+                && st.peer_addr.is_some()
+                && !st.tx_hold
+                && !st.calibrating_tx
+            {
+                let pending_bytes = st.pending_data_tx_bytes_locked();
+                if pending_bytes > 0 && pending_bytes <= GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES {
+                    // Issue #154: allow a small closing message (e.g. Winlink `FQ\r` or final
+                    // chat line) to complete HARQ delivery and receive its peer SACK before
+                    // sending DISCONNECT, avoiding half-duplex collision with the peer's SACK.
+                    if st.pending_graceful_disconnect.is_none() {
+                        let flush_sec = (3.0 * st.ack_timeout_sec).clamp(
+                            GRACEFUL_DISCONNECT_MIN_FLUSH_SEC,
+                            GRACEFUL_DISCONNECT_MAX_FLUSH_SEC,
+                        );
+                        st.pending_graceful_disconnect =
+                            Some(now + Duration::from_secs_f64(flush_sec));
+                        (
+                            Some(format!(
+                                "[L2] Graceful DISCONNECT queued: flushing {pending_bytes} B pending TX before teardown (max {flush_sec:.1}s)"
+                            )),
+                            false,
+                            Vec::new(),
+                        )
+                    } else {
+                        return;
+                    }
+                } else {
+                    let (e, op) = st.begin_disconnect_tx_locked(now, dial_hz);
+                    (None, e, op)
                 }
-                let seq = st.alloc_seq();
-                let mut frame = L2Frame::new(FrameType::Disconnect, st.session_local_addr(), peer);
-                frame.seq = seq;
-                frame.session_id = st.session_id;
-                frame.flags = FrameFlags {
-                    eot_id: true,
-                    ..Default::default()
-                }
-                .to_u8();
-                frame.meta = vec![cbor_kv(
-                    "id",
-                    CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
-                )];
-                let ctrl_g = st.control_gear;
-                let c_hz = st.session_carrier_hz;
-                // When tearing down a live Connected session, transmit DISCONNECT immediately
-                // (bypassing passive passband BUSY, waiting only for any active OHF burst);
-                // when canceling an unestablished Connecting attempt, keep LBT BUSY active.
-                let id = st.queue_control_tx_with_reply_locked(
-                    frame,
-                    ctrl_g,
-                    c_hz,
-                    was_connected,
-                    false,
-                    dial_hz,
-                );
-                if let Some(item) = st.pending_control_tx.iter_mut().find(|c| c.id == id) {
-                    item.ends_disconnect = true;
-                }
-                st.in_flight = None;
-                (false, Vec::new())
-            } else if st.link_state != LinkState::Idle {
-                let op = st.finish_disconnect_to_idle_locked();
-                (true, op)
             } else {
-                (false, Vec::new())
+                let (e, op) = st.begin_disconnect_tx_locked(now, dial_hz);
+                (None, e, op)
             }
         };
         self.core.clear_phy_peers(&old_peer);
+        if let Some(m) = trace_msg {
+            self.core.trace(&m);
+        }
         if emit_s {
             self.core.emit_state();
         }
@@ -6190,6 +6280,13 @@ impl OpenHFLinkEngine {
         self.core.state.lock().unwrap().link_state
     }
 
+    /// True when the session is actively tearing down (`LinkState::Disconnecting`) or flushing a
+    /// small closing message before transmitting `DISCONNECT` (`pending_graceful_disconnect`, #154).
+    pub fn is_disconnecting(&self) -> bool {
+        let st = self.core.state.lock().unwrap();
+        st.link_state == LinkState::Disconnecting || st.pending_graceful_disconnect.is_some()
+    }
+
     /// Test helper: expose current ACM TX gear.
     pub fn current_tx_gear(&self) -> GearId {
         self.core.state.lock().unwrap().acm.current_gear().gear_id
@@ -8161,7 +8258,12 @@ impl EngineCore {
             USB_CARRIER_HZ as f64
         };
         let seq = st.alloc_seq();
-        let mut disc = L2Frame::new(FrameType::Disconnect, st.local_addr.clone(), frame.src.clone());
+        let reply_src = if !frame.dst.broadcast && !frame.dst.callsign.is_empty() {
+            frame.dst.clone()
+        } else {
+            st.local_addr.clone()
+        };
+        let mut disc = L2Frame::new(FrameType::Disconnect, reply_src, frame.src.clone());
         disc.seq = seq;
         disc.session_id = disc_sid;
         disc.flags = FrameFlags {
@@ -8175,8 +8277,13 @@ impl EngineCore {
             CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
         )];
         st.queue_control_tx_with_reply_locked(disc, reply_gear, reply_slot, false, true, dial_hz);
+        let what = if frame.ftype == FrameType::Sack {
+            "SACK"
+        } else {
+            "DATA"
+        };
         Some(format!(
-            "[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({})",
+            "[L2] Stale {what} from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({})",
             reply_gear.as_str()
         ))
     }
@@ -8370,6 +8477,7 @@ impl EngineCore {
         self.service_tx_queue(self.clock.now(), self.is_tx_held());
         self.service_qsy_timers(self.clock.now());
         self.service_abort_retries(self.clock.now());
+        self.service_graceful_disconnect(self.clock.now());
 
         // Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
         {
@@ -10889,6 +10997,22 @@ impl EngineCore {
                 }
                 self.maybe_reemit_narrow_conn_ack_on_wide_rx(&frame, &rx);
                 self.handle_sack(&frame);
+                if frame.session_id != 0 {
+                    let stale_msg = {
+                        let mut st = self.state.lock().unwrap();
+                        Self::maybe_reply_stale_disconnect_locked(
+                            &mut st,
+                            self.clock.now(),
+                            &frame,
+                            &rx,
+                            &pkt,
+                            self.backend.cached_dial_freq_hz(),
+                        )
+                    };
+                    if let Some(m) = stale_msg {
+                        self.trace(&m);
+                    }
+                }
             }
             FrameType::Data => {
                 if !addressed_to_us {
@@ -12778,6 +12902,48 @@ impl EngineCore {
             self.emit_state();
         } else if emit_status_only {
             self.emit_status();
+        }
+    }
+
+    fn service_graceful_disconnect(&self, now: MonoTime) {
+        let dial_hz = self.backend.cached_dial_freq_hz();
+        let (trace_msg, emit_s, old_peer) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(deadline) = st.pending_graceful_disconnect else {
+                return;
+            };
+            if st.link_state != LinkState::Connected {
+                st.pending_graceful_disconnect = None;
+                return;
+            }
+            let pending_bytes = st.pending_data_tx_bytes_locked();
+            let drained = pending_bytes == 0;
+            let timed_out = now >= deadline;
+            let hold_or_bulk = st.tx_hold
+                || st.calibrating_tx
+                || pending_bytes > GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES;
+            if !drained && !timed_out && !hold_or_bulk {
+                return;
+            }
+            let msg = if timed_out && !drained {
+                Some("[L2] Graceful DISCONNECT flush timed out — sending DISCONNECT now".to_owned())
+            } else if hold_or_bulk && !drained {
+                Some(
+                    "[L2] Graceful DISCONNECT flush canceled (TX hold/cal or bulk TX queued) — sending DISCONNECT now"
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let (e, op) = st.begin_disconnect_tx_locked(now, dial_hz);
+            (msg, e, op)
+        };
+        self.clear_phy_peers(&old_peer);
+        if let Some(m) = trace_msg {
+            self.trace(&m);
+        }
+        if emit_s {
+            self.emit_state();
         }
     }
 
@@ -16309,6 +16475,17 @@ mod tests {
                 None,
             );
             assert!(msg.is_none(), "LISTEN OFF must suppress stale-DATA DISCONNECT reply");
+            let mut stale_sack = stale.clone();
+            stale_sack.ftype = FrameType::Sack;
+            let msg_sack = EngineCore::maybe_reply_stale_disconnect_locked(
+                &mut st,
+                clock.now(),
+                &stale_sack,
+                &rx_ok,
+                &pkt,
+                None,
+            );
+            assert!(msg_sack.is_none(), "LISTEN OFF must suppress stale-SACK DISCONNECT reply");
             assert!(st.pending_control_tx.is_empty());
         }
         eng.core.run_tick(Duration::ZERO);
@@ -22054,5 +22231,269 @@ mod tests {
             GearId::G1,
             "duplicate wide DGRAM must step down re-SACK to G1 even when control_gear == G2"
         );
+    }
+
+    #[test]
+    fn graceful_disconnect_flushes_small_stream_tx_including_harq_retry_issue_154() {
+        // Reproduces Issue #154 (HB9AUR <-> HB9AK Winlink FQ\r + immediate DISCONNECT):
+        // Calling disconnect() while a small closing message ("FQ\r") is unacked in-flight must
+        // finish delivering & ACKing "FQ\r" (even across a first-burst CRC fail + HARQ RV1 retry)
+        // before transmitting DISCONNECT, so both ends finish cleanly in IDLE.
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig_a = hub.attach("HB9AUR");
+        let rig_b = hub.attach("HB9AK");
+
+        let mut cfg_a = EngineConfig::new("HB9AUR");
+        cfg_a.ack_timeout_sec = 2.0;
+        cfg_a.cw_id_enabled = false;
+        let mut cfg_b = EngineConfig::new("HB9AK");
+        cfg_b.ack_timeout_sec = 2.0;
+        cfg_b.cw_id_enabled = false;
+
+        let eng_a = OpenHFLinkEngine::new_with_clock(cfg_a, rig_a, None, None, clock.clone()).unwrap();
+        let eng_b = OpenHFLinkEngine::new_with_clock(cfg_b, rig_b, None, None, clock.clone()).unwrap();
+
+        let rx_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let rx_b_cb = Arc::clone(&rx_b);
+        eng_b.update_callbacks(|cbs| {
+            cbs.on_stream_data = Some(Arc::new(move |_sid, _off, data, _fin| {
+                rx_b_cb.lock().unwrap().extend_from_slice(&data);
+            }));
+        });
+
+        // Establish Connected session at sid=0x1540.
+        for (e, peer) in [(&eng_a, "HB9AK"), (&eng_b, "HB9AUR")] {
+            let mut st = e.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse(peer).unwrap());
+            st.session_id = 0x1540;
+            st.control_gear = GearId::G1;
+            st.acm.reset_to(GearId::G3);
+        }
+
+        // HB9AUR sends Winlink "FQ\r" and transmits RV0.
+        eng_a.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng_a.core.run_tick(Duration::ZERO); // transmits DATA seq=S rv=0
+        let fq_seq = eng_a.core.state.lock().unwrap().in_flight.as_ref().unwrap().seq;
+
+        // Winlink Express immediately sends DISCONNECT before HB9AK has decoded/SACKed FQ\r!
+        eng_a.disconnect();
+        assert_eq!(
+            eng_a.link_state(),
+            LinkState::Connected,
+            "disconnect() with small unacked FQ\\r must flush first instead of dropping in_flight"
+        );
+        assert!(
+            eng_a.core.state.lock().unwrap().in_flight.is_some(),
+            "in_flight FQ\\r must remain active while flushing"
+        );
+        assert!(
+            eng_a.core.state.lock().unwrap().pending_graceful_disconnect.is_some(),
+            "pending_graceful_disconnect must be armed"
+        );
+
+        // Simulate HB9AK failing CRC on RV0 (HDR_ONLY -> NACK next_rv=1) by injecting a NACK SACK
+        // back to HB9AUR (and dropping the RV0 packet from HB9AK's queue after priming HARQ, or
+        // simply letting HB9AK receive RV0, failing it via NACK, and then receiving RV1).
+        let _rv0_pkt = eng_b.core.backend.receive(Duration::ZERO).expect("HB9AK received RV0");
+        let nack = {
+            let mut f = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("HB9AK").unwrap(),
+                CallsignAddress::parse("HB9AUR").unwrap(),
+            );
+            f.seq = 100;
+            f.session_id = 0x1540;
+            f.meta = vec![
+                cbor_kv("ack_seq", CborValue::Integer((fq_seq as i64).into())),
+                cbor_kv("ok", CborValue::Bool(false)),
+                cbor_kv("next_rv", CborValue::Integer(1.into())),
+                cbor_kv("snr", CborValue::Float(10.3)),
+                cbor_kv("evm", CborValue::Float(-6.9)),
+                cbor_kv("rec_gear", CborValue::Text("G3".into())),
+            ];
+            f
+        };
+        let phy = HarqPhyModem::default();
+        let nack_tx = phy
+            .encode_harq_burst(&pack_l2_frame(&nack).unwrap(), GearId::G1, "HB9AK", 100, 0, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        eng_a.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            nack_tx.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        // Duplicate disconnect() while flushing must stay a no-op and preserve in_flight.
+        eng_a.disconnect();
+        assert_eq!(eng_a.link_state(), LinkState::Connected);
+
+        // Next tick: HB9AUR transmits RV1 of FQ\r (still NOT DISCONNECT!).
+        eng_a.core.run_tick(Duration::ZERO);
+        assert_eq!(eng_a.link_state(), LinkState::Connected);
+        assert_eq!(
+            eng_a.core.state.lock().unwrap().in_flight.as_ref().unwrap().rv,
+            1
+        );
+
+        // Now deliver RV0 + RV1 to HB9AK so HB9AK decodes FQ\r and transmits positive SACK.
+        eng_b.core.handle_rx_packet(_rv0_pkt); // delivers FQ\r cleanly and queues positive SACK
+        eng_b.core.run_tick(Duration::ZERO); // consumes RV1 (duplicate) + transmits positive SACK
+        assert_eq!(
+            rx_b.lock().unwrap().as_slice(),
+            b"FQ\r",
+            "HB9AK must receive FQ\\r before DISCONNECT"
+        );
+
+        // HB9AUR receives positive SACK -> flush completes -> queues & transmits DISCONNECT!
+        eng_a.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng_a.link_state(),
+            LinkState::Idle,
+            "HB9AUR must transition to IDLE once FQ\\r is ACKed and DISCONNECT is transmitted"
+        );
+
+        // HB9AK receives DISCONNECT cleanly (no collision!) and transitions to IDLE.
+        eng_b.core.run_tick(Duration::ZERO);
+        if eng_b.link_state() == LinkState::Disconnecting {
+            eng_b.core.run_tick(Duration::ZERO); // EOT ID if owed
+        }
+        assert_eq!(
+            eng_b.link_state(),
+            LinkState::Idle,
+            "HB9AK gateway must disconnect cleanly to IDLE after receiving DISCONNECT"
+        );
+    }
+
+    #[test]
+    fn graceful_disconnect_timeout_bulk_bypass_abort_and_stale_sack_issue_154() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("HB9AUR");
+        let mut cfg = EngineConfig::new("HB9AUR");
+        cfg.ack_timeout_sec = 1.0; // flush_sec = clamp(3.0, 2.0, 15.0) = 3.0s
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+
+        let arm_connected = |e: &OpenHFLinkEngine, sid: u16| {
+            let mut st = e.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("HB9AK").unwrap());
+            st.session_id = sid;
+            st.control_gear = GearId::G1;
+            st.in_flight = None;
+            st.pending_graceful_disconnect = None;
+            st.streams.clear();
+        };
+
+        // 1. Dead peer: flush deadline expires -> DISCONNECT transmits and returns to IDLE.
+        arm_connected(&eng, 0x1541);
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        clock.advance(Duration::from_secs_f64(3.5));
+        eng.core.run_tick(Duration::ZERO); // flush times out -> queues & sends DISCONNECT -> IDLE
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // 2. Large bulk transfer (> GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES): immediate teardown.
+        arm_connected(&eng, 0x1542);
+        let bulk = vec![0x42u8; (GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES as usize) + 512];
+        eng.send_stream_data(2, &bulk, false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Disconnecting,
+            "disconnect() during a large bulk transfer must tear down immediately without 15s flush"
+        );
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // 3. abort() while graceful flush is pending drops immediately to IDLE.
+        arm_connected(&eng, 0x1543);
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        eng.abort();
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(eng.core.state.lock().unwrap().pending_graceful_disconnect.is_none());
+
+        // 4. Stale SACK from recently disconnected session while IDLE re-sends DISCONNECT
+        //    preserving the multi-SSID destination callsign (`MYCALL HB9AUR HB9AUR-10`, #154).
+        arm_connected(&eng, 0x1544);
+        eng.set_registered_callsigns(&["HB9AUR", "HB9AUR-10"]);
+        eng.disconnect(); // idle of data -> immediate DISCONNECT
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        let tx_before = eng.get_status().frames_tx;
+        let mut stale_sack = L2Frame::new(
+            FrameType::Sack,
+            CallsignAddress::parse("HB9AK").unwrap(),
+            CallsignAddress::parse("HB9AUR-10").unwrap(),
+        );
+        stale_sack.seq = 200;
+        stale_sack.session_id = 0x1544;
+        stale_sack.meta = vec![
+            cbor_kv("ack_seq", CborValue::Integer(55.into())),
+            cbor_kv("ok", CborValue::Bool(false)),
+            cbor_kv("next_rv", CborValue::Integer(1.into())),
+            cbor_kv("rec_gear", CborValue::Text("G1".into())),
+        ];
+        let phy = HarqPhyModem::default();
+        let tx_s = phy
+            .encode_harq_burst(&pack_l2_frame(&stale_sack).unwrap(), GearId::G1, "HB9AK", 200, 0, USB_CARRIER_HZ as f64, -1.5)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_s.baseband_iq,
+            USB_CARRIER_HZ as f64,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        {
+            let st = eng.core.state.lock().unwrap();
+            let disc = st
+                .pending_control_tx
+                .iter()
+                .find(|c| c.frame.ftype == FrameType::Disconnect && c.frame.session_id == 0x1544)
+                .expect("stale SACK from recently disconnected peer must queue a DISCONNECT re-reply");
+            assert_eq!(
+                disc.frame.src.format_call(),
+                "HB9AUR-10",
+                "stale DISCONNECT re-reply must preserve the session alias SSID"
+            );
+        }
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.get_status().frames_tx, tx_before + 1);
+
+        // 5. TX Hold and post-disconnect bulk writes must never stall graceful disconnect for 15s,
+        //    and is_disconnecting() must report true while flushing so Winlink hangup won't abort.
+        arm_connected(&eng, 0x1545);
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert!(eng.is_disconnecting(), "is_disconnecting() must be true while flushing FQ\\r");
+        // Post-disconnect bulk write cancels flush immediately on next tick.
+        eng.send_stream_data(2, &bulk, false, None, Some(false)).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // TX Hold already active when disconnect() is called -> immediate Disconnecting (no 15s wait).
+        arm_connected(&eng, 0x1546);
+        eng.set_tx_hold(true);
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.set_tx_hold(false);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        // TX Hold toggled ON after graceful flush armed -> moves to Disconnecting on next tick.
+        arm_connected(&eng, 0x1547);
+        eng.send_stream_data(StreamId::Winlink as u8, b"FQ\r", false, None, Some(false)).unwrap();
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Connected);
+        eng.set_tx_hold(true);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.set_tx_hold(false);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
     }
 }
