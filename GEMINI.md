@@ -2197,6 +2197,94 @@ host with cargo/rustc 1.100.1.
   5833–6020). `/ohfd hop start` can restart a running hop. Refuse or document
   restart.
 
+## PR #159 recheck (`feat/ohfd-band-hopping` @ `34674af`)
+
+Rechecked follow-up commit `34674af` (`fix(ohfd-hop): address all 13 Grok PR
+#159 review findings`) against the `01560e7` notes above. The feature branch
+was not edited. The PR is now 2 commits, 12 files, +3722/−90 versus `main`
+(`75d562f`). Checks below ran on this review host with cargo/rustc 1.100.1.
+
+**Addressed:**
+- Coordinated UTC now documents a per-station local solar mask. Stations land
+  on the canonical band only when that station’s own mask enables it; otherwise
+  the station falls back to its active bands (`ohfd_hop.rs` lines 53–57,
+  560–598). The PR body uses the same qualified claim. The two-grid regression
+  puts `CN85` in Day and `JO62` in Night at 2026-12-21 18:00Z, requires both
+  on 40m for a shared slot, and requires the Night station to stay on 40m or
+  30m during a 20m slot (`ohfd_hop.rs` lines 1057–1127). That test passed.
+- Manual `set_freq_hz` stops hopping with abort, then refuses `SET_FREQ` while
+  TX is active or the hop phase is `Transmitting` (`state.rs` lines 3727–3742).
+  LinkStatus VFO detection sets `pending_ohfd_hop_abort` when hop TX is active,
+  and the event pump sends `OHFD_ABORT` (`state.rs` lines 1672–1687, 2909–2927).
+  GUI Stop Hop, TUI `[h]`, and `/ohfd hop stop` now pass abort true
+  (`deep_snr_tab.rs` line 1355; `ohf-tui/src/app.rs` line 994; `commands.rs`
+  line 731). `grok_pr159_hop_tx_abort_on_qsy_vfo_and_failed_hopper_qsy_stop`
+  requires `OHFD_ABORT` and no `SET_FREQ` on typed QSY during hop TX, and
+  `OHFD_ABORT` on a VFO spin during hop TX (`lib.rs` lines 3303–3412). That
+  test passed.
+- The OHFD worker writes `last_dial_hz` on every sub-threshold block
+  (`ohfd.rs` lines 901–905). `freq_jumped` now requires both dials to be
+  `Some` (`ohfd.rs` lines 608–610). A `None` streak shorter than 5 s keeps
+  the ring (`ohfd.rs` lines 34–35, 843–857). The new modemd test walks 40 Hz
+  steps totaling +160 Hz and a 2 s `None` blip, and still decodes the OHFD30
+  burst (`ohfd.rs` lines 1726–1816). That test passed.
+- After an accepted hop `OHFD_TX`, the hopper stays in `Transmitting` until
+  the daemon reports TX completion or a hard cap of tier duration + 30 s
+  (`state.rs` lines 6248–6268). Dwell expiry still requires Listening or
+  Settling and no active TX (`state.rs` lines 6372–6376). Hopper QSY still
+  refuses while TX is active or the phase is `Transmitting` (`state.rs` lines
+  7214–7218).
+- A failed hopper `SET_FREQ` stops hopping and records `CAT tune failed`
+  (`state.rs` lines 7270–7289). The controller regression waits for that stop
+  (`lib.rs` lines 3414–3439).
+- GUI Start Hop with TX enabled requires a second click within 4 s
+  (`deep_snr_tab.rs` lines 1119–1152). `/ohfd hop start` with TX enabled
+  requires `confirm` (`commands.rs` lines 700–715). The TUI command test
+  asserts the unconfirmed start is refused (`commands.rs` lines 2687–2698).
+- TUI `[h]` and `/ohfd hop start` pass `tx_is_short_text` and `tx_text`
+  (`app.rs` lines 1017–1019; `commands.rs` lines 717–719). `/ohfd hop text`
+  persists them (`commands.rs` lines 923–950, 2705–2712).
+- The Coordinated UTC ring is now 11 bands, `160m..6m` (`ohfd_hop.rs` lines
+  56–57). The alignment test enables 6m and requires the 6m slot to select
+  6m (`ohfd_hop.rs` lines 1034–1055).
+- `/ohfd hop periods` edits Sunrise/Day/Sunset/Night (`commands.rs` lines
+  952–997, 2714–2729).
+- `stop_ohfd_hop` always bumps `ohfd_hop_gen` (`state.rs` line 6640). VFO and
+  link-active stops set `pending_ohfd_hop_gen_bump`, and the event pump bumps
+  the generation (`state.rs` lines 1679, 1733, 2913–2920). Hop-thread stop
+  paths bump the generation directly (`state.rs` lines 6182, 6189, 6198,
+  6211, 6227).
+- `start_ohfd_hop` refuses an already-active hop (`state.rs` lines 5928–5933).
+  The controller test asserts that refusal (`lib.rs` lines 3287–3295).
+- Local `cargo test --workspace --release --locked`: **749 passed, 0 failed,
+  1 ignored**. Local `cargo clippy --workspace --all-targets --locked --
+  -D warnings`: exit 0. These match the updated PR claim. The only clippy
+  output was the existing `ohf-igate` unused `chrono` dependency warning.
+- GitHub CI on `34674af` is not finished. Linux Native Rust Tests, Clippy,
+  Interop & Resource Budgets; Linux ARM64 NEON tests; Linux x86_64, Arch, and
+  Linux ARM64 smoke tests succeeded. Windows x64 smoke and Python tests were
+  still in progress, and macOS ARM64 smoke was still queued, when this note
+  was written.
+
+**Still open:**
+- **Medium:** several stop paths still leave an on-air hop burst keyed.
+  `connect_peer` calls `stop_ohfd_hop(..., false)` and then sends `CONNECT`
+  (`state.rs` lines 3268–3274). `Engine::connect` does not refuse or abort
+  while the backend TX is active (`engine.rs` lines 3750–3789). A LinkStatus
+  or State transition out of IDLE stops hopping without setting
+  `pending_ohfd_hop_abort` (`state.rs` lines 1730–1734). The hop thread also
+  stops on CAT loss or a non-IDLE link without aborting TX (`state.rs` lines
+  6195–6216). Bandplan change, Auto-CQ start, and OHFD repeat start likewise
+  pass abort false (`state.rs` lines 4471, 5308, 7539). TX Hold is different:
+  enabling it sets the backend abort flag, and the OHFD beacon playback
+  watches that flag (`engine.rs` lines 5205–5210; `audio.rs` lines 2826–2828,
+  3305–3310). Abort hop TX on every stop that can leave a burst on air,
+  including connect and link activation, and add a regression that fails
+  while those paths pass `false`.
+- **Low:** `set_freq_hz` now refuses the tune whenever any TX is active, even
+  when hopping is not running (`state.rs` lines 3727–3742). That is safer
+  than retuning under PTT, and it is broader than the hop abort fix.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
