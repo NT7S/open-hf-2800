@@ -50,6 +50,7 @@ pub struct DeepSnrTabState {
     pub rep_offset: RepeatOffsetChoice,
     pub rep_power_step: OhfdPowerStep,
     pub rep_max_tx: Option<u32>,
+    pub hop_tx_confirm_until: Option<Instant>,
     pub wf_tex: Option<TextureHandle>,
     last_uploaded_seq: u64,
     last_colormap: Option<ColormapKind>,
@@ -75,6 +76,7 @@ impl Default for DeepSnrTabState {
             rep_offset: RepeatOffsetChoice::Random,
             rep_power_step: OhfdPowerStep::Constant,
             rep_max_tx: Some(10),
+            hop_tx_confirm_until: None,
             wf_tex: None,
             last_uploaded_seq: u64::MAX,
             last_colormap: None,
@@ -1083,13 +1085,14 @@ pub fn show_deep_snr_tab(
             });
 
             if hop_active {
+                tab.hop_tx_confirm_until = None;
                 let stop_hop_btn = egui::Button::new(
                     RichText::new("Stop Hop").strong().color(Color32::WHITE),
                 )
                 .fill(Color32::from_rgb(185, 110, 35));
                 if ui
                     .add(stop_hop_btn)
-                    .on_hover_text("Stop automatic OHFD band hopping")
+                    .on_hover_text("Stop automatic OHFD band hopping (aborts any active hop TX)")
                     .clicked()
                 {
                     stop_hop_clicked = true;
@@ -1104,27 +1107,59 @@ pub fn show_deep_snr_tab(
             } else {
                 let rx_cnt_sel = hop_cfg.bands.iter().filter(|b| b.rx_enabled).count();
                 let can_start_hop = is_connected && has_live_cat && rx_cnt_sel > 0 && !tx_active;
+                let now_btn = Instant::now();
+                if !hop_cfg.tx_enabled
+                    || !can_start_hop
+                    || tab
+                        .hop_tx_confirm_until
+                        .is_some_and(|until| now_btn >= until)
+                {
+                    tab.hop_tx_confirm_until = None;
+                }
+                let tx_armed = hop_cfg.tx_enabled && tab.hop_tx_confirm_until.is_some();
+                if tx_armed {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
                 let hop_hover = if !is_connected {
                     "Connect or start the modem first."
                 } else if !has_live_cat {
                     "Requires live CAT frequency control (configure rigctld / flrig / Kenwood CAT in Setup)."
                 } else if rx_cnt_sel == 0 {
                     "Enable at least one band below."
+                } else if tx_armed {
+                    "Click again within 4 s to confirm automated multi-band RF transmissions."
+                } else if hop_cfg.tx_enabled {
+                    "Start TX-enabled OHFD band hopping (requires second click to confirm RF transmission)."
                 } else {
-                    "Start automatic OHFD band hopping across enabled bands. Manual QSY or VFO change stops hopping immediately."
+                    "Start RX-only automatic OHFD band hopping across enabled bands. Manual QSY or VFO change stops hopping immediately."
+                };
+                let start_btn = if tx_armed {
+                    egui::Button::new(
+                        RichText::new("Confirm TX Hop").strong().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(195, 115, 25))
+                } else {
+                    egui::Button::new("Start Hop")
                 };
                 if ui
-                    .add_enabled(can_start_hop, egui::Button::new("Start Hop"))
+                    .add_enabled(can_start_hop, start_btn)
                     .on_hover_text(hop_hover)
                     .clicked()
                 {
-                    let mut start_cfg = hop_cfg.clone();
-                    start_cfg.tx_tier = tab.tx_tier.clone();
-                    deferred_hop_start = Some((
-                        start_cfg,
-                        tab.tx_schema == OhfdTxSchema::ShortText,
-                        tab.tx_text.clone(),
-                    ));
+                    if hop_cfg.tx_enabled && !tx_armed {
+                        tab.hop_tx_confirm_until = Some(now_btn + Duration::from_secs(4));
+                    } else {
+                        tab.hop_tx_confirm_until = None;
+                        let mut start_cfg = hop_cfg.clone();
+                        start_cfg.tx_tier = tab.tx_tier.clone();
+                        start_cfg.tx_is_short_text = tab.tx_schema == OhfdTxSchema::ShortText;
+                        start_cfg.tx_text = tab.tx_text.clone();
+                        deferred_hop_start = Some((
+                            start_cfg,
+                            tab.tx_schema == OhfdTxSchema::ShortText,
+                            tab.tx_text.clone(),
+                        ));
+                    }
                 }
                 if !has_live_cat {
                     ui.label(
@@ -1317,7 +1352,7 @@ pub fn show_deep_snr_tab(
         ctrl.start_ohfd_hop(cfg, is_short_text, text);
     }
     if stop_hop_clicked {
-        ctrl.stop_ohfd_hop("Stopped by operator", false);
+        ctrl.stop_ohfd_hop("Stopped by operator", true);
     }
     if abort_tx_clicked {
         ctrl.abort_ohfd_tx();

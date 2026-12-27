@@ -991,7 +991,7 @@ impl TuiApp {
                     )
                 };
                 if hop_active {
-                    self.ctrl.stop_ohfd_hop("Stopped by operator", false);
+                    self.ctrl.stop_ohfd_hop("Stopped by operator", true);
                     self.set_command_notice(
                         "Stopped OHFD band hopping.".to_owned(),
                         false,
@@ -1014,7 +1014,9 @@ impl TuiApp {
                     };
                     if proceed {
                         let seq_now = self.ctrl.state.lock().unwrap().last_notice_seq;
-                        self.ctrl.start_ohfd_hop(cfg, false, String::new());
+                        let is_short = cfg.tx_is_short_text;
+                        let tx_txt = cfg.tx_text.clone();
+                        self.ctrl.start_ohfd_hop(cfg, is_short, tx_txt);
                         self.set_command_notice(
                             format!("Starting OHFD band hopping ({label}, {dwell_s} dwell)..."),
                             false,

@@ -698,8 +698,25 @@ pub fn execute_input_line(
                             }
                         }
                         "start" | "on" => {
+                            let confirmed = rest
+                                .get(2)
+                                .map(|s| {
+                                    matches!(
+                                        s.trim().to_ascii_lowercase().as_str(),
+                                        "confirm" | "--confirm" | "yes"
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if cfg.tx_enabled && !confirmed {
+                                return CommandOutcome::Error(
+                                    "TX hopping is enabled — run '/ohfd hop start confirm' to start automated RF transmissions (or '/ohfd hop tx off' for RX-only)."
+                                        .into(),
+                                );
+                            }
                             let dwell_s = ohf_app::format_hop_dwell_label(cfg.dwell_sec);
-                            ctrl.start_ohfd_hop(cfg.clone(), false, String::new());
+                            let is_short = cfg.tx_is_short_text;
+                            let tx_txt = cfg.tx_text.clone();
+                            ctrl.start_ohfd_hop(cfg.clone(), is_short, tx_txt);
                             CommandOutcome::Notice(format!(
                                 "Starting OHFD band hopping ({}, {dwell_s} dwell, {})...",
                                 cfg.mode.label(),
@@ -711,7 +728,7 @@ pub fn execute_input_line(
                             ))
                         }
                         "stop" | "off" => {
-                            ctrl.stop_ohfd_hop("Stopped by operator", false);
+                            ctrl.stop_ohfd_hop("Stopped by operator", true);
                             CommandOutcome::Notice("Stopped OHFD band hopping.".into())
                         }
                         "mode" => {
@@ -903,8 +920,84 @@ pub fn execute_input_line(
                                 matched.join(", ")
                             ))
                         }
+                        "text" | "msg" => {
+                            let Some(arg1) = rest.get(2) else {
+                                cfg.tx_is_short_text = false;
+                                cfg.tx_text.clear();
+                                ctrl.update_ohfd_hop_config(cfg, true);
+                                return CommandOutcome::Notice(format!(
+                                    "OHFD band hopping TX text cleared (beacon).{restart_note}"
+                                ));
+                            };
+                            let low1 = arg1.trim().to_ascii_lowercase();
+                            let (is_short, start_i) = match low1.as_str() {
+                                "short" | "text" => (true, 3usize),
+                                "beacon" | "tag" => (false, 3usize),
+                                _ => (false, 2usize),
+                            };
+                            let msg = if rest.len() > start_i {
+                                rest[start_i..].join(" ")
+                            } else {
+                                String::new()
+                            };
+                            cfg.tx_is_short_text = is_short;
+                            cfg.tx_text = msg.trim().to_owned();
+                            let kind = if is_short { "short_text" } else { "beacon" };
+                            let shown = cfg.tx_text.clone();
+                            ctrl.update_ohfd_hop_config(cfg, true);
+                            CommandOutcome::Notice(format!(
+                                "OHFD band hopping TX payload set to {kind} '{shown}'.{restart_note}"
+                            ))
+                        }
+                        "periods" => {
+                            let (Some(band_raw), Some(spec_raw)) = (rest.get(2), rest.get(3)) else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd hop periods <band> <sr,dy,ss,nt|all|day|night>"
+                                        .into(),
+                                );
+                            };
+                            let band_k = band_raw.trim().to_ascii_lowercase();
+                            let Some(entry) = cfg.bands.iter_mut().find(|b| b.band == band_k)
+                            else {
+                                return CommandOutcome::Error(format!(
+                                    "Unknown band '{band_raw}' in active profile."
+                                ));
+                            };
+                            let spec_l = spec_raw.trim().to_ascii_lowercase();
+                            let (sr, dy, ss, nt) = match spec_l.as_str() {
+                                "all" => (true, true, true, true),
+                                "day" => (true, true, true, false),
+                                "night" => (true, false, true, true),
+                                _ => {
+                                    let toks: std::collections::HashSet<&str> = spec_l
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    let sr = toks.contains("sr") || toks.contains("sunrise");
+                                    let dy = toks.contains("dy") || toks.contains("day");
+                                    let ss = toks.contains("ss") || toks.contains("sunset");
+                                    let nt = toks.contains("nt") || toks.contains("night");
+                                    if !(sr || dy || ss || nt) {
+                                        return CommandOutcome::Error(
+                                            "Usage: /ohfd hop periods <band> <sr,dy,ss,nt|all|day|night>"
+                                                .into(),
+                                        );
+                                    }
+                                    (sr, dy, ss, nt)
+                                }
+                            };
+                            entry.sunrise = sr;
+                            entry.day = dy;
+                            entry.sunset = ss;
+                            entry.night = nt;
+                            ctrl.update_ohfd_hop_config(cfg, true);
+                            CommandOutcome::Notice(format!(
+                                "OHFD hop periods for {band_k}: Sr={sr} Dy={dy} Ss={ss} Nt={nt}.{restart_note}"
+                            ))
+                        }
                         _ => CommandOutcome::Error(
-                            "Usage: /ohfd hop <start|stop|status|mode|tier|dwell|settle|tx|sticky|bands|txbands>"
+                            "Usage: /ohfd hop <start|stop|status|mode|tier|dwell|settle|tx|sticky|text|bands|txbands|periods>"
                                 .into(),
                         ),
                     }
@@ -1116,7 +1209,7 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested rolling 800 Hz OHFD IQ capture dump...".into())
                 }
                 _ => CommandOutcome::Error(
-                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|repeat [30|60|120|cycle|60-120|30-60|stop] [gap=120] [jitter=15] [offset=random|spread|Hz] [step=0|-3|-6] [count=10|inf]|hop [start|stop|status|mode|tier|dwell|settle|tx|sticky|bands|txbands]|abort|dump]".into(),
+                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|repeat [30|60|120|cycle|60-120|30-60|stop] [gap=120] [jitter=15] [offset=random|spread|Hz] [step=0|-3|-6] [count=10|inf]|hop [start|stop|status|mode|tier|dwell|settle|tx|sticky|text|bands|txbands|periods]|abort|dump]".into(),
                 ),
             }
         }
@@ -2590,6 +2683,51 @@ mod tests {
             execute_input_line("/ohfd repeat count=0", &ctrl, 1500.0),
             CommandOutcome::Error(_)
         ));
+
+        // /ohfd hop TX confirmation gate, text, tier, and periods subcommands
+        assert!(matches!(
+            execute_input_line("/ohfd hop tx on", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(
+            matches!(
+                execute_input_line("/ohfd hop start", &ctrl, 1500.0),
+                CommandOutcome::Error(ref e) if e.contains("start confirm")
+            ),
+            "/ohfd hop start with TX enabled must require explicit confirm"
+        );
+        assert!(matches!(
+            execute_input_line("/ohfd hop tier 60", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert_eq!(ctrl.state.lock().unwrap().config.ohfd_hop.tx_tier, "OHFD60");
+        assert!(matches!(
+            execute_input_line("/ohfd hop text short POTA CN85", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        {
+            let h = &ctrl.state.lock().unwrap().config.ohfd_hop;
+            assert!(h.tx_is_short_text);
+            assert_eq!(h.tx_text, "POTA CN85");
+        }
+        assert!(matches!(
+            execute_input_line("/ohfd hop periods 20m sr,dy,ss,nt", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        {
+            let b20 = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .config
+                .ohfd_hop
+                .bands
+                .iter()
+                .find(|b| b.band == "20m")
+                .cloned()
+                .unwrap();
+            assert!(b20.sunrise && b20.day && b20.sunset && b20.night);
+        }
         assert!(matches!(
             execute_input_line("/ohfd repeat gap=120sss", &ctrl, 1500.0),
             CommandOutcome::Error(_)

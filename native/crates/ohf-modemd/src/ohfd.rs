@@ -31,6 +31,8 @@ const SCAN_INTERVAL_SEC: f64 = 15.0;
 const QSY_FLUSH_THRESHOLD_HZ: f64 = 100.0;
 /// Discard 2 seconds of 48 kHz audio immediately after a QSY to skip CAT/relay/ATU transients.
 const POST_QSY_DISCARD_SAMPLES_48K: usize = 48_000 * 2;
+/// Ignore brief CAT `None` blips shorter than 5 seconds before treating CAT as lost.
+const CAT_NONE_BLIP_TOLERANCE_SAMPLES_48K: usize = 48_000 * 5;
 const DEDUP_TTL_SEC: f64 = 180.0;
 /// Rescans of the same frame jitter by a few tenths of a Hz; distinct stations sharing a call,
 /// seq and tier inside one TTL window are far rarer than that jitter crossing a fixed bucket edge.
@@ -601,13 +603,10 @@ impl OhfdService {
                 let mut last_dial_hz: Option<f64> = dial_freq_fn();
                 let mut last_sample_time: SystemTime = SystemTime::now();
                 let mut post_qsy_discard_left: usize = 0;
+                let mut none_dial_streak_samples: usize = 0;
 
-                let dial_changed = |prev: Option<f64>, now_d: Option<f64>| -> bool {
-                    match (prev, now_d) {
-                        (Some(a), Some(b)) => (b - a).abs() >= QSY_FLUSH_THRESHOLD_HZ,
-                        (None, None) => false,
-                        (Some(_), None) | (None, Some(_)) => true,
-                    }
+                let freq_jumped = |prev: Option<f64>, now_d: Option<f64>| -> bool {
+                    matches!((prev, now_d), (Some(a), Some(b)) if (b - a).abs() >= QSY_FLUSH_THRESHOLD_HZ)
                 };
 
                 let scan_and_emit = |ring_buf: &VecDeque<Complex64>,
@@ -777,10 +776,15 @@ impl OhfdService {
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             // Even during RX silence or TX pauses, detect CAT QSY promptly so the
                             // previous band's ring is flushed with its true `last_dial_hz` and
-                            // `last_sample_time` before new audio arrives.
+                            // `last_sample_time` before new audio arrives. Transient `None` blips
+                            // are ignored unless CAT stays lost across blocks.
                             if en {
                                 let live_dial = dial_freq_fn();
-                                if dial_changed(last_dial_hz, live_dial) {
+                                let should_flush = freq_jumped(last_dial_hz, live_dial)
+                                    || (last_dial_hz.is_none()
+                                        && live_dial.is_some()
+                                        && !ring.is_empty());
+                                if should_flush {
                                     if !audio_accum.is_empty() {
                                         let tail = std::mem::take(&mut audio_accum);
                                         let bb = decim.push_chunk(&tail);
@@ -808,8 +812,11 @@ impl OhfdService {
                                     decim.reset(cur_center);
                                     dedup.seen.clear();
                                     last_dial_hz = live_dial;
+                                    none_dial_streak_samples = 0;
                                     post_qsy_discard_left = POST_QSY_DISCARD_SAMPLES_48K;
                                     last_scan = Instant::now();
+                                } else if last_dial_hz.is_none() && live_dial.is_some() {
+                                    last_dial_hz = live_dial;
                                 }
                             }
                             continue;
@@ -822,6 +829,7 @@ impl OhfdService {
                         ring.clear();
                         decim.reset(cur_center);
                         post_qsy_discard_left = 0;
+                        none_dial_streak_samples = 0;
                         last_dial_hz = blk_dial;
                         continue;
                     }
@@ -832,7 +840,27 @@ impl OhfdService {
                         last_center = cur_center;
                     }
 
-                    if dial_changed(last_dial_hz, blk_dial) {
+                    // Track sustained CAT loss vs transient `None` blips: ignore brief `None`
+                    // readings (< 5 s) while preserving `last_dial_hz`; only flush on a genuine
+                    // >= 100 Hz dial jump, sustained CAT loss (>= 5 s), or untagged -> tagged
+                    // transition with buffered audio.
+                    let sustained_cat_loss = match (last_dial_hz, blk_dial) {
+                        (Some(_), None) => {
+                            none_dial_streak_samples =
+                                none_dial_streak_samples.saturating_add(blk.len());
+                            none_dial_streak_samples >= CAT_NONE_BLIP_TOLERANCE_SAMPLES_48K
+                        }
+                        _ => {
+                            none_dial_streak_samples = 0;
+                            false
+                        }
+                    };
+                    let untagged_to_tagged =
+                        last_dial_hz.is_none() && blk_dial.is_some() && !ring.is_empty();
+                    if freq_jumped(last_dial_hz, blk_dial)
+                        || sustained_cat_loss
+                        || untagged_to_tagged
+                    {
                         // Decimate any remaining pre-QSY tail in `audio_accum` into `ring`, run a
                         // final flush-scan tagged with the OLD band (`last_dial_hz`) and its true
                         // `last_sample_time`, then clear ring + dedup so Band B decodes are never
@@ -862,6 +890,7 @@ impl OhfdService {
                         decim.reset(cur_center);
                         dedup.seen.clear();
                         last_dial_hz = blk_dial;
+                        none_dial_streak_samples = 0;
                         last_sample_time = blk_time;
                         post_qsy_discard_left =
                             POST_QSY_DISCARD_SAMPLES_48K.saturating_sub(blk.len());
@@ -869,6 +898,12 @@ impl OhfdService {
                         continue;
                     }
 
+                    // Update `last_dial_hz` on every sub-threshold block so gradual fine tuning
+                    // (< 100 Hz steps) tracks smoothly without accumulating to a false QSY flush.
+                    if let Some(d) = blk_dial {
+                        last_dial_hz = Some(d);
+                    }
+                    let effective_dial = blk_dial.or(last_dial_hz);
                     last_sample_time = blk_time;
                     if post_qsy_discard_left > 0 {
                         if blk.len() <= post_qsy_discard_left {
@@ -909,7 +944,7 @@ impl OhfdService {
 
                     scan_and_emit(
                         &ring,
-                        blk_dial,
+                        effective_dial,
                         last_sample_time,
                         cur_center,
                         save_captures,
@@ -1686,5 +1721,97 @@ mod tests {
             (rf - 14_147_610.0).abs() < 500.0,
             "pre-QSY flush must tag decode on OLD 20m band (~14.1476 MHz), NEVER new 40m band (got {rf:.1} Hz)"
         );
+    }
+
+    #[test]
+    fn sub_threshold_dial_steps_and_brief_cat_none_blip_do_not_flush_ring() {
+        let dial_state: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(Some(14_145_000.0)));
+        let dial_cb = Arc::clone(&dial_state);
+        let events: Arc<Mutex<Vec<ServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let tmp = std::env::temp_dir().join(format!(
+            "ohfd_blip_drift_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = OhfdService::start(
+            true,
+            2600.0,
+            false,
+            &tmp,
+            "K7ABC".to_owned(),
+            "CN85".to_owned(),
+            Arc::new(move || *dial_cb.lock().unwrap()),
+            Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            }),
+            None,
+        )
+        .expect("start OhfdService");
+        svc.shared.lock().unwrap().scan_interval_sec = 0.0;
+
+        let frame = OhfdFrame {
+            callsign: "W7TEST".to_owned(),
+            ssid: 0,
+            grid: Some("CN85".to_owned()),
+            power_dbm: Some(30),
+            seq: 5,
+            payload: OhfdPayload::Beacon {
+                caps: 0,
+                tag: "DRIFT".to_owned(),
+            },
+        };
+        let (tx_audio, _, _) =
+            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(0.0), 0.0)
+                .expect("build OHFD30 audio");
+        let mut buf = vec![0.0_f64; 48_000 * 2];
+        buf.extend_from_slice(&tx_audio);
+        buf.extend(std::iter::repeat_n(0.0_f64, 48_000 * 2));
+
+        // Walk 40 Hz sub-threshold steps totaling +160 Hz (> 100 Hz cumulative) and inject a brief
+        // 2 s `None` CAT blip mid-burst: neither should flush the ring or discard audio.
+        for (sec_idx, chunk) in buf.chunks(48_000).enumerate() {
+            match sec_idx {
+                5 => *dial_state.lock().unwrap() = Some(14_145_040.0),
+                10 => *dial_state.lock().unwrap() = Some(14_145_080.0),
+                14 | 15 => *dial_state.lock().unwrap() = None, // 2 s transient CAT blip
+                16 => *dial_state.lock().unwrap() = Some(14_145_120.0),
+                20 => *dial_state.lock().unwrap() = Some(14_145_160.0),
+                _ => {}
+            }
+            svc.push_audio(chunk, false);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut rx_evts = Vec::new();
+        while Instant::now() < deadline {
+            rx_evts = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    ServerEvent::OhfdRx {
+                        full_callsign,
+                        rf_freq_hz,
+                        ..
+                    } => Some((full_callsign.clone(), *rf_freq_hz)),
+                    _ => None,
+                })
+                .collect();
+            if !rx_evts.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(svc);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(
+            rx_evts.len(),
+            1,
+            "sub-threshold 40 Hz steps and 2 s CAT None blip must NOT flush/lose the OHFD30 burst (got {rx_evts:?})"
+        );
+        assert_eq!(rx_evts[0].0, "W7TEST");
     }
 }

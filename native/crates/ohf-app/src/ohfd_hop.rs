@@ -50,9 +50,11 @@ pub const OHFD_HOP_MANUAL_QSY_TOL_HZ: f64 = 150.0;
 /// Grace window (seconds) after issuing a hopper QSY before checking for manual VFO spins.
 pub const OHFD_HOP_QSY_GRACE_SEC: f64 = 4.0;
 
-/// Canonical 10-band HF coordinated UTC ring (matches WSPR band order from 160m to 10m).
-pub const OHFD_HOP_CANONICAL_UTC_BANDS: [&str; 10] = [
-    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m",
+/// Canonical 11-band HF+6m coordinated UTC ring (`160m..6m`). Every station whose own local
+/// solar-period mask enables the canonical band for the current UTC slot lands on that exact band
+/// together; bands disabled in a station's local solar mask fall back to its active bands.
+pub const OHFD_HOP_CANONICAL_UTC_BANDS: [&str; 11] = [
+    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m",
 ];
 
 /// Supported HF/6m band order for UI presentation.
@@ -235,6 +237,12 @@ pub struct OhfdHopConfig {
     /// OHFD TX tier used when `tx_enabled` is true (`"OHFD30"`, `"OHFD60"`, `"OHFD120"`).
     #[serde(default = "default_hop_tx_tier")]
     pub tx_tier: String,
+    /// When `true`, transmit schema 4 (`short_text`) instead of schema 0 (`beacon`) during TX hops.
+    #[serde(default)]
+    pub tx_is_short_text: bool,
+    /// Optional beacon tag or short-text payload transmitted during TX hops (shared by GUI & TUI).
+    #[serde(default)]
+    pub tx_text: String,
     /// Per-band RX/TX/solar-period matrix (auto-filled from `BandplanProfile` if empty).
     #[serde(default)]
     pub bands: Vec<OhfdHopBandConfig>,
@@ -259,6 +267,8 @@ impl Default for OhfdHopConfig {
             tx_enabled: false,
             sticky_on_activity: true,
             tx_tier: "OHFD30".to_owned(),
+            tx_is_short_text: false,
+            tx_text: String::new(),
             bands: OHFD_HOP_ALL_BANDS
                 .iter()
                 .map(|b| OhfdHopBandConfig::default_for_band(b))
@@ -280,6 +290,7 @@ impl OhfdHopConfig {
             "OHFD120" | "D120" | "120" => "OHFD120".to_owned(),
             _ => "OHFD30".to_owned(),
         };
+        self.tx_text = self.tx_text.trim().to_owned();
         if self.bands.is_empty() {
             self.bands = OHFD_HOP_ALL_BANDS
                 .iter()
@@ -561,8 +572,8 @@ pub fn pick_next_hop_band(
                 }
                 None => candidates.iter().collect(),
             };
-            let canonical_band = OHFD_HOP_CANONICAL_UTC_BANDS
-                [(slot_idx as usize) % OHFD_HOP_CANONICAL_UTC_BANDS.len()];
+            let n_ring = OHFD_HOP_CANONICAL_UTC_BANDS.len() as u64;
+            let canonical_band = OHFD_HOP_CANONICAL_UTC_BANDS[(slot_idx % n_ring) as usize];
             let (chosen, synced) = if let Some(exact) = active
                 .iter()
                 .find(|c| c.band.eq_ignore_ascii_case(canonical_band))
@@ -579,11 +590,11 @@ pub fn pick_next_hop_band(
                 (active[fb_idx].clone(), false)
             };
             let p_str = solar_period.map(|p| p.label()).unwrap_or("All");
-            let slot_num = (slot_idx % 10) + 1;
+            let slot_num = (slot_idx % n_ring) + 1;
             let reason = if synced {
-                format!("UTC slot {slot_num}/10 ({p_str})")
+                format!("UTC slot {slot_num}/{n_ring} ({p_str})")
             } else {
-                format!("UTC slot {slot_num}/10 -> {} ({p_str})", chosen.band)
+                format!("UTC slot {slot_num}/{n_ring} -> {} ({p_str})", chosen.band)
             };
             Some(HopSelection {
                 candidate: chosen,
@@ -943,10 +954,19 @@ mod tests {
             b.rx_enabled = matches!(b.band.as_str(), "40m" | "20m");
         }
         let cands_b = resolve_hop_candidates(&profile, &cfg_b);
-        // 19:00Z -> Day in CN85; slot 3 (index 3 = 40m) is at t = 19:09:00Z for 180s dwell,
-        // slot 5 (index 5 = 20m) is at t = 19:15:00Z.
-        let t_40m = Utc.with_ymd_and_hms(2026, 6, 21, 19, 9, 5).unwrap();
-        let t_20m = Utc.with_ymd_and_hms(2026, 6, 21, 19, 15, 5).unwrap();
+        // Helper: find a UTC timestamp near `base` whose 180s canonical 11-band slot equals `band_idx` (+5 s into slot).
+        let slot_time = |base: DateTime<Utc>, target_mod: u64| -> DateTime<Utc> {
+            let n = OHFD_HOP_CANONICAL_UTC_BANDS.len() as u64;
+            let base_slot = (base.timestamp().max(0) as u64) / 180;
+            let delta = (target_mod + n - (base_slot % n)) % n;
+            let ts = ((base_slot + delta) * 180 + 5) as i64;
+            Utc.timestamp_opt(ts, 0).unwrap()
+        };
+
+        let base_day = Utc.with_ymd_and_hms(2026, 6, 21, 19, 0, 0).unwrap();
+        let t_40m = slot_time(base_day, 3); // index 3 = 40m
+        let t_20m = slot_time(base_day, 5); // index 5 = 20m
+        let t_6m = slot_time(base_day, 10); // index 10 = 6m
         let mut rng_a = 1u64;
         let mut rng_b = 999u64;
         let empty = HashMap::new();
@@ -1010,6 +1030,101 @@ mod tests {
         .unwrap();
         assert_eq!(sel_a20.candidate.band, "20m");
         assert_eq!(sel_b20.candidate.band, "20m");
+
+        // 6m has its own first-class canonical UTC slot when enabled.
+        let mut cfg_6m = cfg_a.clone();
+        for b in &mut cfg_6m.bands {
+            if b.band == "6m" {
+                b.rx_enabled = true;
+            }
+        }
+        let cands_6m = resolve_hop_candidates(&profile, &cfg_6m);
+        let sel_6m = pick_next_hop_band(
+            OhfdHopMode::CoordinatedUtc,
+            &cands_6m,
+            180,
+            t_6m,
+            "CN85",
+            2,
+            Some("20m"),
+            &empty,
+            &[],
+            &mut rng_a,
+        )
+        .unwrap();
+        assert_eq!(sel_6m.candidate.band, "6m");
+
+        // Two-grid check (CN85 Day vs JO62 Night at 2026-12-21 ~18:00Z):
+        // - On canonical 40m slot (active in BOTH Day and Night masks), both stations align on 40m.
+        // - On canonical 20m slot (Day-only by default), CN85 lands on 20m while JO62 follows its
+        //   own Night solar mask (40m or 30m) instead of listening on a night-disabled band.
+        let dec_base = Utc.with_ymd_and_hms(2026, 12, 21, 18, 0, 0).unwrap();
+        let dec_40m = slot_time(dec_base, 3);
+        let dec_20m = slot_time(dec_base, 5);
+        assert_eq!(classify_solar_period("CN85", dec_40m), Some(SolarPeriod::Day));
+        assert_eq!(classify_solar_period("JO62", dec_40m), Some(SolarPeriod::Night));
+
+        let us_40 = pick_next_hop_band(
+            OhfdHopMode::CoordinatedUtc,
+            &cands_a,
+            180,
+            dec_40m,
+            "CN85",
+            0,
+            None,
+            &empty,
+            &[],
+            &mut rng_a,
+        )
+        .unwrap();
+        let eu_40 = pick_next_hop_band(
+            OhfdHopMode::CoordinatedUtc,
+            &cands_a,
+            180,
+            dec_40m,
+            "JO62",
+            0,
+            None,
+            &empty,
+            &[],
+            &mut rng_b,
+        )
+        .unwrap();
+        assert_eq!(us_40.candidate.band, "40m");
+        assert_eq!(eu_40.candidate.band, "40m");
+
+        let us_20 = pick_next_hop_band(
+            OhfdHopMode::CoordinatedUtc,
+            &cands_a,
+            180,
+            dec_20m,
+            "CN85",
+            1,
+            Some("40m"),
+            &empty,
+            &[],
+            &mut rng_a,
+        )
+        .unwrap();
+        let eu_20 = pick_next_hop_band(
+            OhfdHopMode::CoordinatedUtc,
+            &cands_a,
+            180,
+            dec_20m,
+            "JO62",
+            1,
+            Some("40m"),
+            &empty,
+            &[],
+            &mut rng_b,
+        )
+        .unwrap();
+        assert_eq!(us_20.candidate.band, "20m");
+        assert!(
+            matches!(eu_20.candidate.band.as_str(), "40m" | "30m"),
+            "Night station must follow its local Night solar mask, got {}",
+            eu_20.candidate.band
+        );
     }
 
     #[test]
