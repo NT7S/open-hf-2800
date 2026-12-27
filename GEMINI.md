@@ -2430,10 +2430,10 @@ below ran on this review host with cargo/rustc 1.100.1.
   exit 0. Local `cargo clippy --workspace --all-targets --locked --
   -D warnings`: exit 0. The only clippy output was the existing `ohf-igate`
   unused `chrono` dependency warning.
-- GitHub CI on `e8b4367` at review time: Linux Native Rust/Clippy/Interop,
-  Linux ARM64 NEON, Python, Linux x86_64, Arch, and Linux ARM64 smoke tests
-  succeeded. Windows x64 and macOS ARM64 smoke jobs were still in progress.
-  `mergeable_state` was `unstable` while those jobs were unfinished.
+- GitHub CI on `e8b4367`: Linux Native Rust/Clippy/Interop, Linux ARM64
+  NEON, Python, Linux x86_64, Arch, Linux ARM64, and macOS ARM64 smoke
+  tests succeeded. The macOS ARM64 smoke job finished at 3:43 PM PT.
+  Windows x64 smoke was still in progress at 3:45 PM PT.
 
 **Still open:**
 - **Medium:** on compact viewports the Heard table does not scroll
