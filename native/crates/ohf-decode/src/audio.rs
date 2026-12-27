@@ -182,11 +182,20 @@ impl SincResampler {
         let pad = vec![0.0; self.half_taps + 2];
         self.process(&pad)
     }
+
+    /// Reset resampler history and rational phase state (e.g. after a large stream discontinuity).
+    pub fn reset(&mut self) {
+        self.hist.clear();
+        self.hist.resize(self.half_taps, 0.0);
+        self.hist_idx = self.half_taps;
+        self.phase_num = 0;
+    }
 }
 
 /// Converts arbitrary-rate real USB audio into `800 Hz` complex baseband samples ready for
 /// `ohf_phy::decode_ohfd_baseband`.
 pub struct BasebandFrontend {
+    center_hz: f64,
     resampler: Option<SincResampler>,
     decimator: OhfdStreamingDecimator,
 }
@@ -199,6 +208,7 @@ impl BasebandFrontend {
             Some(SincResampler::new(fs_in, TARGET_AUDIO_FS))
         };
         Self {
+            center_hz,
             resampler,
             decimator: OhfdStreamingDecimator::new(center_hz),
         }
@@ -211,6 +221,32 @@ impl BasebandFrontend {
         } else {
             self.decimator.push_chunk(samples)
         }
+    }
+
+    /// Push `n_samples` of silence (`0.0`) at the input rate to preserve exact sample timing and
+    /// local-oscillator phase across a bounded packet gap without silently splicing audio.
+    pub fn push_silence(&mut self, n_samples: usize) -> Vec<Complex64> {
+        if n_samples == 0 {
+            return Vec::new();
+        }
+        const CHUNK: usize = 4096;
+        let zeros = [0.0f64; CHUNK];
+        let mut out = Vec::new();
+        let mut rem = n_samples;
+        while rem > 0 {
+            let take = rem.min(CHUNK);
+            out.extend(self.push_real(&zeros[..take]));
+            rem -= take;
+        }
+        out
+    }
+
+    /// Reset resampler and decimator state after an unrecoverable discontinuity or SSRC switch.
+    pub fn reset(&mut self) {
+        if let Some(ref mut r) = self.resampler {
+            r.reset();
+        }
+        self.decimator.reset(self.center_hz);
     }
 
     /// Flush filter group delay at end-of-file so a burst ending near EOF decodes completely.
@@ -235,6 +271,9 @@ pub struct SampleByteAccumulator {
     fmt: SampleFormat,
     frame_bytes: usize,
     carry: Vec<u8>,
+    /// Leading bytes to discard from incoming raw UDP packets after an unaligned byte drop so
+    /// sample boundaries stay aligned rather than byte-swapping all subsequent audio.
+    skip_bytes: usize,
     fe: Option<BasebandFrontend>,
 }
 
@@ -246,13 +285,22 @@ impl SampleByteAccumulator {
             fmt,
             frame_bytes,
             carry: Vec::with_capacity(frame_bytes * 2),
+            skip_bytes: 0,
             fe,
         }
     }
 
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Complex64> {
+    pub fn push_bytes(&mut self, mut bytes: &[u8]) -> Vec<Complex64> {
         if bytes.is_empty() {
             return Vec::new();
+        }
+        if self.skip_bytes > 0 {
+            let drop_n = self.skip_bytes.min(bytes.len());
+            bytes = &bytes[drop_n..];
+            self.skip_bytes -= drop_n;
+            if bytes.is_empty() {
+                return Vec::new();
+            }
         }
         self.carry.extend_from_slice(bytes);
         let usable = (self.carry.len() / self.frame_bytes) * self.frame_bytes;
@@ -267,6 +315,50 @@ impl SampleByteAccumulator {
         };
         self.carry.drain(0..usable);
         bb
+    }
+
+    /// Account for `dropped_bytes` lost from an unframed raw UDP byte stream (which may split
+    /// multi-byte samples across packet boundaries). Clears partial `carry` bytes, schedules
+    /// skipping the remaining trailing fragment of the split sample at the start of the next
+    /// packet, and returns the exact number of missing whole samples to zero-fill.
+    pub fn handle_raw_byte_drop(&mut self, dropped_bytes: u64) -> usize {
+        let total_bytes = (self.carry.len() as u64)
+            .saturating_add(dropped_bytes)
+            .saturating_add(self.skip_bytes as u64);
+        self.carry.clear();
+        if total_bytes == 0 {
+            self.skip_bytes = 0;
+            return 0;
+        }
+        let fb = self.frame_bytes as u64;
+        let rem = (total_bytes % fb) as usize;
+        self.skip_bytes = (self.frame_bytes - rem) % self.frame_bytes;
+        usize::try_from(total_bytes.div_ceil(fb)).unwrap_or(usize::MAX)
+    }
+
+    /// Clear any partial-sample carry bytes and inject `n_samples` of zero silence at the input
+    /// sample rate so surrounding frames keep exact timing and carrier phase across a gap.
+    /// Preserves `skip_bytes` scheduled by `handle_raw_byte_drop` for the next raw UDP packet.
+    pub fn push_silence_samples(&mut self, n_samples: usize) -> Vec<Complex64> {
+        self.carry.clear();
+        if n_samples == 0 {
+            return Vec::new();
+        }
+        if let Some(ref mut f) = self.fe {
+            f.push_silence(n_samples)
+        } else {
+            vec![Complex64::new(0.0, 0.0); n_samples]
+        }
+    }
+
+    /// Clear partial-sample carry bytes and reset the baseband frontend after a large discontinuity
+    /// or RTP SSRC switch.
+    pub fn reset(&mut self) {
+        self.carry.clear();
+        self.skip_bytes = 0;
+        if let Some(ref mut f) = self.fe {
+            f.reset();
+        }
     }
 
     pub fn flush(&mut self) -> Vec<Complex64> {
@@ -333,6 +425,8 @@ pub fn decode_cf32_bytes(bytes: &[u8]) -> Vec<Complex64> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RtpPacket<'a> {
     pub payload_type: u8,
+    pub sequence_number: u16,
+    pub timestamp: u32,
     pub ssrc: u32,
     pub payload: &'a [u8],
 }
@@ -355,6 +449,8 @@ pub fn parse_rtp_packet(pkt: &[u8]) -> Option<RtpPacket<'_>> {
     let has_padding = (pkt[0] & 0x20) != 0;
     let has_ext = (pkt[0] & 0x10) != 0;
     let cc = (pkt[0] & 0x0F) as usize;
+    let sequence_number = u16::from_be_bytes([pkt[2], pkt[3]]);
+    let timestamp = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
     let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
     let mut off = 12 + cc * 4;
     if off > pkt.len() {
@@ -380,6 +476,8 @@ pub fn parse_rtp_packet(pkt: &[u8]) -> Option<RtpPacket<'_>> {
     }
     Some(RtpPacket {
         payload_type,
+        sequence_number,
+        timestamp,
         ssrc,
         payload: &pkt[off..end],
     })
@@ -581,6 +679,8 @@ mod tests {
         ];
         let parsed = parse_rtp_packet(&pkt).expect("valid RTP");
         assert_eq!(parsed.payload_type, 96);
+        assert_eq!(parsed.sequence_number, 1);
+        assert_eq!(parsed.timestamp, 10);
         assert_eq!(parsed.ssrc, 0x1234_5678);
         assert_eq!(parsed.payload, &[0xAA, 0xBB, 0xCC, 0xDD]);
 
@@ -604,6 +704,8 @@ mod tests {
             0xAA, 0xBB, 0x00, 0x02,
         ];
         let p2 = parse_rtp_packet(&pkt2).expect("valid ext+pad RTP");
+        assert_eq!(p2.sequence_number, 2);
+        assert_eq!(p2.timestamp, 10);
         assert_eq!(p2.ssrc, 42);
         assert_eq!(p2.payload, &[0xAA, 0xBB]);
     }
@@ -680,6 +782,44 @@ mod tests {
             "expected clean SNR > -5 dB, got {} dB",
             decoded[0].snr_2500_db
         );
+    }
+
+    #[test]
+    fn handle_raw_byte_drop_preserves_sample_alignment_on_odd_packets() {
+        // 800 Hz cf32 = 8 bytes/sample; send 3 samples (24 B) split into odd chunks of 5 B,
+        // drop chunk #1 (5 B, spanning sample 0's tail + sample 1's head), and verify sample 2
+        // still decodes identically without byte misalignment.
+        let s0 = Complex64::new(1.0, -1.0);
+        let s1 = Complex64::new(2.0, -2.0);
+        let s2 = Complex64::new(3.5, -4.25);
+        let mut raw = Vec::new();
+        for s in [s0, s1, s2] {
+            raw.extend_from_slice(&(s.re as f32).to_le_bytes());
+            raw.extend_from_slice(&(s.im as f32).to_le_bytes());
+        }
+
+        let mut acc = SampleByteAccumulator::new(800, 2_600.0, SampleFormat::Cf32);
+        // Push first 5 bytes (partial sample 0 held in carry)
+        assert!(acc.push_bytes(&raw[0..5]).is_empty());
+        // Drop next 5 bytes (raw[5..10]): total 10 bytes dropped/partial -> covers samples 0 & 1
+        // (2 whole samples) and requires skipping 6 bytes (raw[10..16]) to reach sample 2 cleanly!
+        let missing = acc.handle_raw_byte_drop(5);
+        assert_eq!(missing, 2);
+        let pad = acc.push_silence_samples(missing);
+        assert_eq!(pad, vec![Complex64::new(0.0, 0.0); 2]);
+
+        // Feed remaining raw[10..24] in 3-byte chunks; sample 2 must decode exact (3.5, -4.25).
+        let mut out = Vec::new();
+        for chunk in raw[10..24].chunks(3) {
+            out.extend(acc.push_bytes(chunk));
+        }
+        assert_eq!(out, vec![s2]);
+
+        // Also test a 1-byte drop on s16be (frame_bytes=2): must return 1 missing sample (not 0)
+        // and skip 1 trailing byte so the subsequent sample isn't byte-swapped.
+        let mut acc16 = SampleByteAccumulator::new(12_000, 2_600.0, SampleFormat::S16Be);
+        assert_eq!(acc16.handle_raw_byte_drop(1), 1);
+        assert_eq!(acc16.skip_bytes, 1);
     }
 
     #[test]
