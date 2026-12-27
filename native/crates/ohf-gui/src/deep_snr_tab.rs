@@ -125,6 +125,44 @@ pub fn show_deep_snr_tab(
     center_err: &mut Option<String>,
     is_connected: bool,
 ) {
+    let _ = show_deep_snr_tab_inner(ui, ctrl, tab, center_input, center_err, is_connected);
+}
+
+fn show_deep_snr_tab_inner(
+    ui: &mut egui::Ui,
+    ctrl: &Arc<AppController>,
+    tab: &mut DeepSnrTabState,
+    center_input: &mut String,
+    center_err: &mut Option<String>,
+    is_connected: bool,
+) -> egui::scroll_area::ScrollAreaOutput<f32> {
+    let viewport_h = ui.available_height().max(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt("deep_snr_tab_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            show_deep_snr_tab_contents(
+                ui,
+                viewport_h,
+                ctrl,
+                tab,
+                center_input,
+                center_err,
+                is_connected,
+            )
+        })
+}
+
+fn show_deep_snr_tab_contents(
+    ui: &mut egui::Ui,
+    viewport_h: f32,
+    ctrl: &Arc<AppController>,
+    tab: &mut DeepSnrTabState,
+    center_input: &mut String,
+    center_err: &mut Option<String>,
+    is_connected: bool,
+) -> f32 {
+    let content_top = ui.cursor().top();
     let mut deferred_cfg: Option<(Option<bool>, Option<f32>)> = None;
     let mut deferred_tx: Option<(String, bool, String, Option<f32>)> = None;
     let mut deferred_repeat_start: Option<OhfdRepeatConfig> = None;
@@ -371,7 +409,7 @@ pub fn show_deep_snr_tab(
     // 2. Zoomed Slow-Scroll OHFD Waterfall & Fine Spectrum Scope
     let avail_w = ui.available_width().max(320.0);
     let spec_h = 68.0;
-    let wf_h = (ui.available_height() * 0.42).clamp(120.0, 240.0);
+    let wf_h = (viewport_h * 0.38).clamp(120.0, 240.0);
 
     // Fine Spectrum
     let (spec_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, spec_h), Sense::hover());
@@ -1277,50 +1315,77 @@ pub fn show_deep_snr_tab(
         });
     });
 
-    egui::ScrollArea::vertical()
-        .id_salt("ohfd_heard_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if records.is_empty() {
-                ui.label(
-                    RichText::new("No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...")
-                        .color(Color32::from_rgb(145, 160, 180)),
-                );
-                return;
-            }
-            egui::Grid::new("ohfd_heard_table")
-                .num_columns(10)
-                .striped(true)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    for h in [
-                        "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
-                        "Audio Hz", "Payload",
-                    ] {
-                        ui.label(RichText::new(h).strong().monospace().size(10.5));
-                    }
-                    ui.end_row();
+    let remaining_h =
+        viewport_h - (ui.cursor().top() - content_top) - ui.spacing().item_spacing.y;
+    let heard_scroll = if remaining_h >= 180.0 {
+        // Tall/desktop viewport: keep controls pinned and let the table fill all remaining height.
+        egui::ScrollArea::new([true, true])
+            .id_salt("ohfd_heard_scroll")
+            .max_height(remaining_h)
+            .auto_shrink([false, true])
+    } else {
+        // Compact laptop viewport: avoid nested vertical ScrollArea fighting trackpad/wheel scroll
+        // with the outer tab ScrollArea; keep horizontal scrolling for narrow window widths.
+        egui::ScrollArea::new([true, false])
+            .id_salt("ohfd_heard_scroll")
+            .auto_shrink([false, true])
+    };
+    let heard_out = heard_scroll.show(ui, |ui| {
+        if records.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...",
+                )
+                .color(Color32::from_rgb(145, 160, 180)),
+            );
+            return;
+        }
+        egui::Grid::new("ohfd_heard_table")
+            .num_columns(10)
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for h in [
+                    "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
+                    "Audio Hz", "Payload",
+                ] {
+                    ui.label(RichText::new(h).strong().monospace().size(10.5));
+                }
+                ui.end_row();
 
-                    for r in &records {
-                        let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
-                        let pwr = r
-                            .power_dbm
-                            .map(|p| format!("{p:+} dBm"))
-                            .unwrap_or_else(|| "N/A".to_owned());
-                        ui.label(RichText::new(ts).monospace().size(10.5));
-                        ui.label(RichText::new(&r.tier).monospace().size(10.5).color(Color32::from_rgb(245, 195, 85)));
-                        ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
-                        ui.label(RichText::new(r.grid.as_deref().unwrap_or("NO_FIX")).monospace().size(10.5));
-                        ui.label(RichText::new(pwr).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:+.1} dB", r.snr_2500_db)).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min)).monospace().size(10.5));
-                        ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:.1}", r.carrier_hz)).monospace().size(10.5));
-                        ui.label(RichText::new(r.payload_summary()).monospace().size(10.5));
-                        ui.end_row();
-                    }
-                });
-        });
+                for r in &records {
+                    let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
+                    let pwr = r
+                        .power_dbm
+                        .map(|p| format!("{p:+} dBm"))
+                        .unwrap_or_else(|| "N/A".to_owned());
+                    ui.label(RichText::new(ts).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(&r.tier)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(245, 195, 85)),
+                    );
+                    ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
+                    ui.label(
+                        RichText::new(r.grid.as_deref().unwrap_or("NO_FIX"))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(pwr).monospace().size(10.5));
+                    ui.label(RichText::new(format!("{:+.1} dB", r.snr_2500_db)).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
+                    ui.label(RichText::new(format!("{:.1}", r.carrier_hz)).monospace().size(10.5));
+                    ui.label(RichText::new(r.payload_summary()).monospace().size(10.5));
+                    ui.end_row();
+                }
+            });
+    });
 
     // Apply deferred actions outside locks
     if let Some(fac) = set_slow_factor {
@@ -1366,6 +1431,7 @@ pub fn show_deep_snr_tab(
     if dump_clicked {
         ctrl.dump_ohfd_capture();
     }
+    heard_out.inner_rect.height()
 }
 
 #[cfg(test)]
@@ -1501,5 +1567,192 @@ mod tests {
                 "win_w={win_w}: Deep-SNR tab content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
             );
         }
+    }
+
+    fn seed_ohfd_records(ctrl: &AppController, count: usize) {
+        let mut st = ctrl.state.lock().unwrap();
+        for i in 0..count {
+            st.ohfd_rx_log.push_back(OhfdRxRecord {
+                ts_utc: format!("2026-12-27T23:{:02}:{:02}.000Z", (i / 60) % 60, i % 60),
+                tier: "OHFD30".to_owned(),
+                full_callsign: format!("NT7S-{i}"),
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(10),
+                seq: (i % 8) as u8,
+                schema: 0,
+                payload: Default::default(),
+                carrier_hz: 2600.0 + (i as f32 * 0.5),
+                rf_freq_hz: Some(14_087_600.0),
+                snr_2500_db: -18.5,
+                drift_hz_per_min: 0.12,
+                decoder_stage: "BP".to_owned(),
+                raw_hex: "00".to_owned(),
+            });
+        }
+    }
+
+    #[test]
+    fn deep_snr_tab_scrolls_vertically_on_compact_laptop_viewport() {
+        // Simulate a 14" MacBook Air tab area below the RF deck (~1240 x 440 pt) with populated
+        // decodes where waterfall + TX controls + Band Hop + Heard table exceed viewport height.
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        seed_ohfd_records(&ctrl, 25);
+        let mut tab = DeepSnrTabState::default();
+        let mut center_input = "2600".to_owned();
+        let mut center_err = None;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 440.0));
+        let mut t = 0.0_f64;
+
+        let mut content_h = 0.0_f32;
+        let mut viewport_h = 0.0_f32;
+        // Stabilize layout over 2 frames.
+        for _ in 0..2 {
+            t += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let so = show_deep_snr_tab_inner(
+                        ui,
+                        &ctrl,
+                        &mut tab,
+                        &mut center_input,
+                        &mut center_err,
+                        true,
+                    );
+                    content_h = so.content_size.y;
+                    viewport_h = so.inner_rect.height();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        assert!(
+            max_scroll > 200.0,
+            "expected populated Deep-SNR tab content ({content_h:.1} px) to substantially exceed compact laptop viewport ({viewport_h:.1} px)"
+        );
+
+        // Scroll downward with trackpad wheel over the lower half of the tab (ensuring the inner
+        // Heard table does not hijack vertical scroll on compact viewports).
+        t += 0.016;
+        let mut scroll_input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(t),
+            ..Default::default()
+        };
+        scroll_input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(620.0, 380.0)));
+        scroll_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -(max_scroll + 100.0)),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        let mut scrolled_y = 0.0_f32;
+        let mut out = ctx.run_ui(scroll_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let so = show_deep_snr_tab_inner(
+                    ui,
+                    &ctrl,
+                    &mut tab,
+                    &mut center_input,
+                    &mut center_err,
+                    true,
+                );
+                scrolled_y = so.state.clamped_offset().y;
+            });
+        });
+        out.textures_delta.clear();
+
+        for _ in 0..12 {
+            t += 0.016;
+            let settle_input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out2 = ctx.run_ui(settle_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let so = show_deep_snr_tab_inner(
+                        ui,
+                        &ctrl,
+                        &mut tab,
+                        &mut center_input,
+                        &mut center_err,
+                        true,
+                    );
+                    scrolled_y = so.state.clamped_offset().y;
+                });
+            });
+            out2.textures_delta.clear();
+        }
+
+        assert!(
+            scrolled_y >= max_scroll - 1.0,
+            "expected Deep-SNR tab outer ScrollArea to scroll all the way to bottom on 440 px laptop viewport (content={content_h:.1}, viewport={viewport_h:.1}, max_scroll={max_scroll:.1}), got offset.y={scrolled_y:.1}"
+        );
+    }
+
+    #[test]
+    fn deep_snr_tab_fills_remaining_height_without_outer_scroll_on_tall_desktop() {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        seed_ohfd_records(&ctrl, 30);
+        let mut tab = DeepSnrTabState::default();
+        let mut center_input = "2600".to_owned();
+        let mut center_err = None;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 920.0));
+
+        let mut content_h = 0.0_f32;
+        let mut viewport_h = 0.0_f32;
+        let mut heard_h = 0.0_f32;
+        for i in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(i as f64 * 0.016),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let so = show_deep_snr_tab_inner(
+                        ui,
+                        &ctrl,
+                        &mut tab,
+                        &mut center_input,
+                        &mut center_err,
+                        true,
+                    );
+                    content_h = so.content_size.y;
+                    viewport_h = so.inner_rect.height();
+                    heard_h = so.inner;
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            content_h <= viewport_h + 2.0,
+            "tall desktop viewport ({viewport_h:.1} px) should not overflow outer Deep-SNR ScrollArea (content={content_h:.1} px)"
+        );
+        assert!(
+            heard_h > 300.0,
+            "Heard / Decodes table should expand into remaining tall desktop height (>300 px), got {heard_h:.1} px"
+        );
     }
 }
