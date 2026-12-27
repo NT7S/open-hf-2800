@@ -650,14 +650,22 @@ fn main() -> ExitCode {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let loaded_config_path =
+    let applied_cfg =
         match config_file::apply_config_and_port_defaults(&mut cli, &matches, exe_dir.as_deref()) {
-            Ok(p) => p,
+            Ok(a) => a,
             Err(e) => {
                 eprintln!("[ohf-modemd] {e}");
                 return ExitCode::from(2);
             }
         };
+    if cli.telemetry_port > i32::from(u16::MAX) {
+        eprintln!(
+            "[ohf-modemd] Invalid --telemetry-port {}: expected -1 to disable, 0 for ephemeral, or 1..=65535",
+            cli.telemetry_port
+        );
+        return ExitCode::from(2);
+    }
+    let loaded_config_path = applied_cfg.path;
 
     if let Some(ref wav) = cli.busy_replay {
         return run_busy_replay(wav, &cli);
@@ -1297,7 +1305,7 @@ fn main() -> ExitCode {
     let telemetry: Option<Arc<OhftTelemetryServer>> = if cli.telemetry_port >= 0 {
         let be_flags = Arc::clone(&backend);
         let eng_flags = Arc::clone(&engine);
-        let flags_fn = Arc::new(move || -> u8 {
+        let flags_fn: telemetry_srv::StateFlagsFn = Arc::new(move || -> u8 {
             let mut f = 0u8;
             if be_flags.is_tx_active() {
                 f |= state_flags::PTT;
@@ -1316,12 +1324,29 @@ fn main() -> ExitCode {
             }
             f
         });
-        match OhftTelemetryServer::start(
+        let telem_res = match OhftTelemetryServer::start(
             &cli.host,
             cli.telemetry_port as u16,
             cli.waterfall_fps,
-            Some(flags_fn),
+            Some(Arc::clone(&flags_fn)),
         ) {
+            Ok(srv) => Ok(srv),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && !applied_cfg.telemetry_port_explicit
+                    && cli.telemetry_port > 0 =>
+            {
+                // Issue #155: allow multiple headless `--portable` / default-port daemons to
+                // coexist cleanly when the caller did not explicitly pin `--telemetry-port`.
+                eprintln!(
+                    "[ohf-modemd] Default OHFT telemetry port {} is already in use; binding an ephemeral port instead (pass --telemetry-port <PORT> or -1 to override).",
+                    cli.telemetry_port
+                );
+                OhftTelemetryServer::start(&cli.host, 0, cli.waterfall_fps, Some(flags_fn))
+            }
+            Err(e) => Err(e),
+        };
+        match telem_res {
             Ok(srv) => Some(Arc::new(srv)),
             Err(e) => {
                 eprintln!("[ohf-modemd] Failed to bind OHFT telemetry server: {e}");
@@ -1407,7 +1432,7 @@ fn main() -> ExitCode {
     });
 
     let rx_dir = (!cli.rx_dir.trim().is_empty()).then(|| PathBuf::from(cli.rx_dir.trim()));
-    let api = Arc::new(match L2ApiServer::start(
+    let api_res = match L2ApiServer::start(
         Arc::clone(&engine),
         &cli.host,
         cli.api_port,
@@ -1415,6 +1440,30 @@ fn main() -> ExitCode {
         telemetry.clone(),
         Some(Arc::clone(&request_stop)),
     ) {
+        Ok(a) => Ok(a),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrInUse
+                && !applied_cfg.api_port_explicit
+                && cli.api_port > 0 =>
+        {
+            // Issue #155: allow multiple headless `--portable` / default-port daemons to
+            // coexist cleanly when the caller did not explicitly pin `--api-port`.
+            eprintln!(
+                "[ohf-modemd] Default L2 API port {} is already in use; binding an ephemeral port instead (pass --api-port <PORT> to override).",
+                cli.api_port
+            );
+            L2ApiServer::start(
+                Arc::clone(&engine),
+                &cli.host,
+                0,
+                rx_dir.clone(),
+                telemetry.clone(),
+                Some(Arc::clone(&request_stop)),
+            )
+        }
+        Err(e) => Err(e),
+    };
+    let api = Arc::new(match api_res {
         Ok(a) => a,
         Err(e) => {
             eprintln!("[ohf-modemd] Failed to bind L2 API server: {e}");

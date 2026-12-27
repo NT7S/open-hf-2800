@@ -1043,7 +1043,25 @@ impl WinlinkTncShim {
             }
             "DISCONNECT" => {
                 let eng = Arc::clone(engine);
-                ("OK".into(), Some(Box::new(move || eng.disconnect())))
+                let st_d = Arc::clone(state);
+                (
+                    "OK".into(),
+                    Some(Box::new(move || {
+                        // Close the cross-socket race when Winlink Express writes `FQ\r` on the
+                        // data port and `DISCONNECT` on the control port in back-to-back syscalls:
+                        // if a data client is connected and nothing is queued in the engine yet,
+                        // yield briefly so `handle_data_client` can enqueue `FQ\r` before
+                        // `disconnect()` checks for pending stream TX (#154).
+                        let has_data_client = !st_d.lock().unwrap().data_clients.is_empty();
+                        if has_data_client
+                            && eng.link_state() == LinkState::Connected
+                            && eng.stream_tx_unacked_bytes(Self::STREAM_ID) == 0
+                        {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        eng.disconnect();
+                    })),
+                )
             }
             "ABORT" => {
                 let eng = Arc::clone(engine);

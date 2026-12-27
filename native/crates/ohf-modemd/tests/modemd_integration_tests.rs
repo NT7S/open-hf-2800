@@ -1253,3 +1253,152 @@ fn modemd_session_log_writes_startup_and_shutdown_calibration_summary() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn two_headless_config_daemons_coexist_via_ephemeral_api_telemetry_fallback_issue_155() {
+    let bin = env!("CARGO_BIN_EXE_ohf-modemd");
+    let tmp = std::env::temp_dir().join(format!(
+        "ohf_issue155_headless_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let d1 = tmp.join("d1");
+    let d2 = tmp.join("d2");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+
+    let pick_adjacent_ports = |exclude: Option<u16>| -> (u16, u16) {
+        for base in (28310u16..28500u16).step_by(2) {
+            if exclude == Some(base) {
+                continue;
+            }
+            if let (Ok(l1), Ok(l2)) = (
+                std::net::TcpListener::bind(("127.0.0.1", base)),
+                std::net::TcpListener::bind(("127.0.0.1", base + 1)),
+            ) {
+                drop(l2);
+                drop(l1);
+                return (base, base + 1);
+            }
+        }
+        panic!("could not find two adjacent free TCP ports");
+    };
+    let (w1_ctrl, _w1_data) = pick_adjacent_ports(None);
+    let (w2_ctrl, _w2_data) = pick_adjacent_ports(Some(w1_ctrl));
+    let (u1_bind, u1_peer) = pick_adjacent_ports(Some(w2_ctrl));
+    let (u2_bind, u2_peer) = pick_adjacent_ports(Some(u1_bind));
+
+    let cfg1 = d1.join("client.toml");
+    let cfg2 = d2.join("client.toml");
+    std::fs::write(
+        &cfg1,
+        format!(
+            "callsign = \"HB9AK-1\"\naudio_backend = \"udp\"\nwinlink_enabled = true\nwinlink_ctrl_port = {w1_ctrl}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg2,
+        format!(
+            "callsign = \"HB9AK-2\"\naudio_backend = \"udp\"\nwinlink_enabled = true\nwinlink_ctrl_port = {w2_ctrl}\n"
+        ),
+    )
+    .unwrap();
+
+    let spawn_headless = |cfg: &std::path::Path, udp_bind: u16, udp_peer: u16| {
+        let mut child = Command::new(bin)
+            .args([
+                "--supervised",
+                "--config",
+                &cfg.to_string_lossy(),
+                "--udp-bind",
+                &format!("127.0.0.1:{udp_bind}"),
+                "--udp-peer",
+                &format!("127.0.0.1:{udp_peer}"),
+                "--no-ohfd",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn headless ohf-modemd");
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut ready: Option<Value> = None;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.strip_prefix("OHF_READY ") {
+                ready = serde_json::from_str(rest.trim()).ok();
+                break;
+            }
+            line.clear();
+        }
+        (child, ready.expect("headless ohf-modemd must emit OHF_READY"))
+    };
+
+    let (mut c1, r1) = spawn_headless(&cfg1, u1_bind, u1_peer);
+    let (mut c2, r2) = spawn_headless(&cfg2, u2_bind, u2_peer);
+
+    let api1 = r1["api_port"].as_u64().unwrap() as u16;
+    let api2 = r2["api_port"].as_u64().unwrap() as u16;
+    let tel1 = r1["telemetry_port"].as_u64().unwrap() as u16;
+    let tel2 = r2["telemetry_port"].as_u64().unwrap() as u16;
+    assert_ne!(api1, 0);
+    assert_ne!(api2, 0);
+    assert_ne!(api1, api2, "second headless daemon must fall back to a distinct API port");
+    assert_ne!(tel1, 0);
+    assert_ne!(tel2, 0);
+    assert_ne!(
+        tel1, tel2,
+        "second headless daemon must fall back to a distinct telemetry port"
+    );
+
+    // Both Winlink control ports must be live and answer VERSION simultaneously (BPQ32 scenario).
+    for port in [w1_ctrl, w2_ctrl] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect Winlink ctrl port");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"VERSION\r").unwrap();
+        let mut br = BufReader::new(s);
+        let mut raw = Vec::new();
+        br.read_until(b'\r', &mut raw).unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(
+            resp.starts_with("VERSION VARA HF"),
+            "unexpected Winlink VERSION reply on port {port}: {resp:?}"
+        );
+    }
+
+    // Explicit --api-port colliding with a busy port must still fail fast (never silently remapped).
+    let explicit_fail = Command::new(bin)
+        .args([
+            "--callsign",
+            "HB9AK-3",
+            "--backend",
+            "udp",
+            "--api-port",
+            &api1.to_string(),
+            "--telemetry-port",
+            "-1",
+            "--tnc-ctrl-port",
+            "0",
+            "--no-ohfd",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run explicit-port collision check");
+    assert!(
+        !explicit_fail.status.success(),
+        "explicit --api-port on an occupied port must fail fast"
+    );
+
+    drop(c1.stdin.take());
+    drop(c2.stdin.take());
+    let _ = c1.wait();
+    let _ = c2.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -170,6 +170,7 @@ See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the f
   ohf-modemd --config C:\OHF\client.toml --tnc-ctrl-port 8310
   ohf-modemd --portable
   ```
+- **Running multiple headless instances simultaneously (multi-band BPQ32 / Winlink gateways):** Give each portable folder its own `winlink_ctrl_port` (e.g., `8300` and `8310` — data ports automatically follow at `8301` and `8311`) and launch `d1\ohf-modemd.exe --portable` and `d2\ohf-modemd.exe --portable`. If default internal API/telemetry ports (`7350`/`7351`) are already bound by the first instance and were not pinned via CLI or `client.toml`, additional instances automatically fall back to free ephemeral ports. To pin specific remote-GUI ports per instance, set `api_port` / `telemetry_port` in `client.toml` or pass `--api-port <PORT> --telemetry-port <PORT>` (or `--telemetry-port -1` to disable telemetry).
 - **Optional KISS-over-TCP (`127.0.0.1:8100`):** Enable in the GUI's **Winlink / Pat** tab or pass `--kiss-port 8100` for APRS / AX.25 UI / BPQ32 KISS clients (mapped 1:1 onto FEC-only `DGRAM`s with automatic § 97.119 ID and LBT; prefer `:8300/:8301` for connected bulk sessions to avoid AX.25 double-ARQ).
 
 ```cmd

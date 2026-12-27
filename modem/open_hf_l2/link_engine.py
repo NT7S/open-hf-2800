@@ -109,6 +109,11 @@ CONNECT_RETRY_WIDE_SEC = 2.0
 CONNECT_RETRY_NARROW_OR_ROBUST_SEC = 3.0
 #: Maximum queued RX bursts drained per engine tick before committing timeouts/TX (matches Rust).
 MAX_RX_DRAIN_PER_TICK = 8
+#: Minimum/maximum flush window when `disconnect()` is called while a small stream message (such as
+#: Winlink `FQ\r` or a final chat line) is still queued or unacked in-flight (#154, matches Rust).
+GRACEFUL_DISCONNECT_MIN_FLUSH_SEC = 2.0
+GRACEFUL_DISCONNECT_MAX_FLUSH_SEC = 15.0
+GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES = 2048
 
 
 class LinkBusyError(RuntimeError):
@@ -584,6 +589,7 @@ class OpenHFLinkEngine:
         self._busy_reply_sent: dict[str, float] = {}  # caller -> last CONN_BUSY mono timestamp (#3)
         self._last_disconnected_session: tuple[str, int, float] | None = None  # (peer, sid, mono) for lost-DISCONNECT re-reply (#39)
         self._stale_disc_reply_mono: float = -1e9
+        self._pending_graceful_disconnect_deadline: float | None = None
         self._consecutive_link_timeouts: int = 0
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
@@ -797,6 +803,7 @@ class OpenHFLinkEngine:
         self._in_flight = None
         self._retry_subframes.clear()
         self._recent_rechunked_seqs.clear()
+        self._pending_graceful_disconnect_deadline = None
         self._rx_delivered_seqs.clear()
         self._consecutive_link_timeouts = 0
         self._busy_tx_wait_since = 0.0
@@ -1206,39 +1213,101 @@ class OpenHFLinkEngine:
             pending = st.pending_tx_bytes() if st is not None else 0
             return self._active_stream_tx_unacked_bytes_locked(stream_id) + pending
 
+    def _pending_data_tx_bytes_locked(self) -> int:
+        """Pending non-probe stream DATA bytes currently unacked in-flight or queued for TX (#154)."""
+        total = 0
+        inf = self._in_flight
+        if inf is not None and (not inf.is_probe) and inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST):
+            if inf.subframes:
+                total += sum(len(sf.raw_data) for sf in inf.subframes)
+            else:
+                total += max(1, int(inf.raw_payload_len))
+        total += sum(len(sf.raw_data) for sf in self._retry_subframes)
+        total += sum(st.total_queued_tx_bytes() for st in self._streams.values())
+        return total
+
+    def _begin_disconnect_tx_locked(self) -> bool:
+        """Queue FrameType.DISCONNECT and move to DISCONNECTING (or IDLE if no peer). Returns emit_idle."""
+        self._pending_graceful_disconnect_deadline = None
+        if self.peer_addr is None:
+            if self.state != "IDLE":
+                self._finish_disconnect_to_idle_locked()
+                return True
+            return False
+        was_connected = self.state == "CONNECTED"
+        self._purge_session_control_tx_locked()
+        self.state = "DISCONNECTING"
+        if self.session_id != 0:
+            self._last_disconnected_session = (self.peer_addr.format(), int(self.session_id), time.monotonic())
+        seq = self._alloc_seq()
+        frame = L2Frame(
+            ftype=FrameType.DISCONNECT,
+            src=self._session_local_addr(),
+            dst=self.peer_addr,
+            seq=seq,
+            session_id=self.session_id,
+            flags=make_flags(eot_id=True),
+            meta={"id": f"DE {self.local_addr.format()} SK"},
+        )
+        self._queue_control_tx(
+            frame,
+            self.control_gear,
+            self.session_carrier_hz,
+            session_bound=was_connected,
+            ends_disconnect=True,
+        )
+        self._in_flight = None
+        return False
+
+    def _service_graceful_disconnect(self, now: float) -> None:
+        trace_msg: str | None = None
+        emit_idle = False
+        with self._lock:
+            dl = self._pending_graceful_disconnect_deadline
+            if dl is None:
+                return
+            if self.state != "CONNECTED":
+                self._pending_graceful_disconnect_deadline = None
+                return
+            drained = self._pending_data_tx_bytes_locked() == 0
+            timed_out = now >= dl
+            if not drained and not timed_out:
+                return
+            if timed_out and not drained:
+                trace_msg = "[L2] Graceful DISCONNECT flush timed out — sending DISCONNECT now"
+            emit_idle = self._begin_disconnect_tx_locked()
+        if trace_msg is not None:
+            self._trace(trace_msg)
+        if emit_idle:
+            self._emit_state()
+
     def disconnect(self) -> None:
         emit_idle = False
+        trace_msg: str | None = None
         with self._lock:
             if self.state == "DISCONNECTING":
                 return
-            if self.peer_addr is None:
-                if self.state != "IDLE":
-                    self._finish_disconnect_to_idle_locked()
-                    emit_idle = True
+            if self.state == "CONNECTED" and self.peer_addr is not None:
+                pending_bytes = self._pending_data_tx_bytes_locked()
+                if 0 < pending_bytes <= GRACEFUL_DISCONNECT_MAX_FLUSH_BYTES:
+                    if self._pending_graceful_disconnect_deadline is None:
+                        flush_sec = max(
+                            GRACEFUL_DISCONNECT_MIN_FLUSH_SEC,
+                            min(GRACEFUL_DISCONNECT_MAX_FLUSH_SEC, 3.0 * float(self.ack_timeout_sec)),
+                        )
+                        self._pending_graceful_disconnect_deadline = time.monotonic() + flush_sec
+                        trace_msg = (
+                            f"[L2] Graceful DISCONNECT queued: flushing {pending_bytes} B pending TX "
+                            f"before teardown (max {flush_sec:.1f}s)"
+                        )
+                    else:
+                        return
+                else:
+                    emit_idle = self._begin_disconnect_tx_locked()
             else:
-                was_connected = self.state == "CONNECTED"
-                self._purge_session_control_tx_locked()
-                self.state = "DISCONNECTING"
-                if self.session_id != 0:
-                    self._last_disconnected_session = (self.peer_addr.format(), int(self.session_id), time.monotonic())
-                seq = self._alloc_seq()
-                frame = L2Frame(
-                    ftype=FrameType.DISCONNECT,
-                    src=self._session_local_addr(),
-                    dst=self.peer_addr,
-                    seq=seq,
-                    session_id=self.session_id,
-                    flags=make_flags(eot_id=True),
-                    meta={"id": f"DE {self.local_addr.format()} SK"},
-                )
-                self._queue_control_tx(
-                    frame,
-                    self.control_gear,
-                    self.session_carrier_hz,
-                    session_bound=was_connected,
-                    ends_disconnect=True,
-                )
-                self._in_flight = None
+                emit_idle = self._begin_disconnect_tx_locked()
+        if trace_msg is not None:
+            self._trace(trace_msg)
         if emit_idle:
             self._emit_state()
 
@@ -3873,6 +3942,7 @@ class OpenHFLinkEngine:
             # Re-service queue after receive/decode so items that expired or became stale during RX never key.
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
             self._service_abort_retries(time.monotonic())
+            self._service_graceful_disconnect(time.monotonic())
 
             # Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
             if self.tx_hold or self._calibrating_tx:
@@ -5127,8 +5197,9 @@ class OpenHFLinkEngine:
             flags=make_flags(eot_id=True, narrow=use_narrow),
             meta={"id": f"DE {self.local_addr.format()} SK"},
         )
+        what = "SACK" if frame.ftype == FrameType.SACK else "DATA"
         self._trace(
-            f"[L2] Stale DATA from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({reply_gear})"
+            f"[L2] Stale {what} from recently disconnected {peer_str} (sid=0x{disc_sid:04x}) — re-sending DISCONNECT ({reply_gear})"
         )
         self._queue_control_tx(
             disc,
@@ -6838,6 +6909,9 @@ class OpenHFLinkEngine:
                 return
             self._maybe_reemit_narrow_conn_ack_on_wide_rx(frame, rx)
             self._handle_sack_frame(frame)
+            if frame.session_id != 0:
+                with self._lock:
+                    self._maybe_reply_stale_disconnect_locked(frame, rx, pkt)
             return
 
         if frame.ftype == FrameType.DATA:

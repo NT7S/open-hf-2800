@@ -70,7 +70,9 @@ pub(crate) struct DaemonFileConfig {
     pub qsy_auto_same_band: Option<bool>,
     pub qsy_auto_bands: Option<Vec<String>>,
 
-    // Winlink / KISS / Inbox / Logs / Display
+    // Winlink / KISS / Daemon IPC / Inbox / Logs / Display
+    pub api_port: Option<u16>,
+    pub telemetry_port: Option<i32>,
     pub winlink_enabled: Option<bool>,
     pub winlink_ctrl_port: Option<u16>,
     pub winlink_data_port: Option<u16>,
@@ -178,6 +180,16 @@ pub(crate) fn resolve_config_path(
     Ok(None)
 }
 
+/// Result of applying `--config` / `--portable` and port defaults.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AppliedConfig {
+    pub path: Option<PathBuf>,
+    /// True when `--api-port` was explicitly passed on the CLI or `api_port` was set in `client.toml`.
+    pub api_port_explicit: bool,
+    /// True when `--telemetry-port` was explicitly passed on the CLI or `telemetry_port` was set in `client.toml`.
+    pub telemetry_port_explicit: bool,
+}
+
 /// Apply `--config` / `--portable` settings (with explicit CLI flags winning) and resolve
 /// `--tnc-data-port` auto-default (`tnc_ctrl_port + 1` when `--tnc-ctrl-port` is explicitly set
 /// without `--tnc-data-port`, Issue #150).
@@ -185,10 +197,12 @@ pub(crate) fn apply_config_and_port_defaults(
     cli: &mut Cli,
     matches: &ArgMatches,
     exe_dir: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<AppliedConfig, String> {
     let cfg_path = resolve_config_path(cli.config.as_deref(), cli.portable, exe_dir)?;
     let portable_mode = cli.config.is_none() && cli.portable;
     let mut cfg_set_ctrl_without_data = false;
+    let mut api_port_explicit = is_cli_set(matches, "api_port");
+    let mut telemetry_port_explicit = is_cli_set(matches, "telemetry_port");
 
     if let Some(ref path) = cfg_path {
         let raw = fs::read_to_string(path).map_err(|e| {
@@ -198,6 +212,12 @@ pub(crate) fn apply_config_and_port_defaults(
             format!("Failed to parse TOML config file {}: {e}", path.display())
         })?;
         let cfg_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if cfg.api_port.is_some() {
+            api_port_explicit = true;
+        }
+        if cfg.telemetry_port.is_some() {
+            telemetry_port_explicit = true;
+        }
         apply_file_config(
             cli,
             matches,
@@ -221,7 +241,11 @@ pub(crate) fn apply_config_and_port_defaults(
         })?;
     }
 
-    Ok(cfg_path)
+    Ok(AppliedConfig {
+        path: cfg_path,
+        api_port_explicit,
+        telemetry_port_explicit,
+    })
 }
 
 fn apply_file_config(
@@ -501,6 +525,23 @@ fn apply_file_config(
         }
     }
 
+    // Daemon API / Telemetry ports (optional headless overrides in client.toml, Issue #155)
+    if !is_cli_set(matches, "api_port") {
+        if let Some(p) = cfg.api_port {
+            cli.api_port = p;
+        }
+    }
+    if !is_cli_set(matches, "telemetry_port") {
+        if let Some(p) = cfg.telemetry_port {
+            if !(-1..=65535).contains(&p) {
+                return Err(format!(
+                    "Invalid telemetry_port {p} in config file (expected -1 to disable, 0 for ephemeral, or 1..=65535)"
+                ));
+            }
+            cli.telemetry_port = p;
+        }
+    }
+
     // Winlink TNC & KISS
     let winlink_on = cfg.winlink_enabled.unwrap_or(true);
     if !winlink_on {
@@ -750,12 +791,20 @@ mod tests {
     use clap::{CommandFactory, FromArgMatches};
 
     fn parse_for_test(args: &[&str], exe_dir: Option<&Path>) -> Result<(Cli, Option<PathBuf>), String> {
+        let (cli, applied) = parse_and_apply_for_test(args, exe_dir)?;
+        Ok((cli, applied.path))
+    }
+
+    fn parse_and_apply_for_test(
+        args: &[&str],
+        exe_dir: Option<&Path>,
+    ) -> Result<(Cli, AppliedConfig), String> {
         let matches = Cli::command()
             .try_get_matches_from(args)
             .map_err(|e| e.to_string())?;
         let mut cli = Cli::from_arg_matches(&matches).map_err(|e| e.to_string())?;
-        let path = apply_config_and_port_defaults(&mut cli, &matches, exe_dir)?;
-        Ok((cli, path))
+        let applied = apply_config_and_port_defaults(&mut cli, &matches, exe_dir)?;
+        Ok((cli, applied))
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1043,6 +1092,68 @@ save_failed_wavs = true
         fs::write(&cfg_path, "callsign = \"NT7S\"\nptt_kind = \"hamlib\"\n").unwrap();
         let err = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap_err();
         assert!(err.contains("Invalid ptt_kind"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_and_telemetry_ports_load_from_config_and_track_explicitness_issue_155() {
+        let dir = temp_dir("issue155_ports");
+        let cfg_path = dir.join("client.toml");
+        let cfg_str = cfg_path.to_string_lossy().into_owned();
+
+        // 1. Neither CLI nor client.toml specifies api_port / telemetry_port -> not explicit
+        //    (allows second headless instance to fall back to ephemeral ports cleanly).
+        fs::write(&cfg_path, "callsign = \"HB9AK-1\"\nwinlink_ctrl_port = 8310\n").unwrap();
+        let (def, applied_def) =
+            parse_and_apply_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap();
+        assert_eq!(def.api_port, 7350);
+        assert_eq!(def.telemetry_port, 7351);
+        assert!(!applied_def.api_port_explicit);
+        assert!(!applied_def.telemetry_port_explicit);
+
+        // 2. Setting api_port / telemetry_port in client.toml applies them and marks them explicit.
+        fs::write(
+            &cfg_path,
+            "callsign = \"HB9AK-1\"\napi_port = 7360\ntelemetry_port = 7361\n",
+        )
+        .unwrap();
+        let (pinned, applied_pin) =
+            parse_and_apply_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap();
+        assert_eq!(pinned.api_port, 7360);
+        assert_eq!(pinned.telemetry_port, 7361);
+        assert!(applied_pin.api_port_explicit);
+        assert!(applied_pin.telemetry_port_explicit);
+
+        // 3. CLI overrides client.toml (including telemetry_port = -1 to disable).
+        let (over, applied_over) = parse_and_apply_for_test(
+            &[
+                "ohf-modemd",
+                "--config",
+                &cfg_str,
+                "--api-port",
+                "0",
+                "--telemetry-port",
+                "-1",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(over.api_port, 0);
+        assert_eq!(over.telemetry_port, -1);
+        assert!(applied_over.api_port_explicit);
+        assert!(applied_over.telemetry_port_explicit);
+
+        // 4. Out-of-range telemetry_port in client.toml is rejected cleanly.
+        fs::write(&cfg_path, "callsign = \"HB9AK-1\"\ntelemetry_port = 70000\n").unwrap();
+        let err_hi = parse_and_apply_for_test(&["ohf-modemd", "--config", &cfg_str], None)
+            .unwrap_err();
+        assert!(err_hi.contains("Invalid telemetry_port"), "{err_hi}");
+
+        fs::write(&cfg_path, "callsign = \"HB9AK-1\"\ntelemetry_port = -2\n").unwrap();
+        let err_lo = parse_and_apply_for_test(&["ohf-modemd", "--config", &cfg_str], None)
+            .unwrap_err();
+        assert!(err_lo.contains("Invalid telemetry_port"), "{err_lo}");
 
         let _ = fs::remove_dir_all(&dir);
     }
