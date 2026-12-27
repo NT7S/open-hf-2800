@@ -97,14 +97,14 @@ impl PaPreset {
         let base_ibo = match self {
             Self::LinearBypass => match g {
                 GearId::G0 | GearId::N0 | GearId::N1 | GearId::N1H => 3.9,
-                GearId::G1 | GearId::G2 | GearId::N2 | GearId::N2H | GearId::N3 => 4.8,
+                GearId::G1 | GearId::G1H | GearId::G2 | GearId::N2 | GearId::N2H | GearId::N3 => 4.8,
                 GearId::G3 | GearId::G4 => 5.4,
                 GearId::G5 | GearId::G6 | GearId::N4 | GearId::N5 => 5.6,
                 GearId::G7 => 5.9,
             },
             Self::Tier1ClassAb | Self::OverdrivenAlc => match g {
                 GearId::G0 | GearId::N0 | GearId::N1 | GearId::N1H => 5.78,
-                GearId::G1 | GearId::G2 | GearId::N2 => 6.52,
+                GearId::G1 | GearId::G1H | GearId::G2 | GearId::N2 => 6.52,
                 GearId::G3 | GearId::N2H | GearId::N3 => 6.80,
                 GearId::G4 => 6.99,
                 GearId::G5 | GearId::N4 => 7.10,
@@ -113,7 +113,7 @@ impl PaPreset {
             },
             Self::Tier2Dpd => match g {
                 GearId::G0 | GearId::N0 | GearId::N1 | GearId::N1H => 3.12,
-                GearId::G1 | GearId::G2 | GearId::N2 => 3.59,
+                GearId::G1 | GearId::G1H | GearId::G2 | GearId::N2 => 3.59,
                 GearId::G3 | GearId::N2H | GearId::N3 => 3.95,
                 GearId::G4 => 4.22,
                 GearId::G5 | GearId::N4 => 4.38,

@@ -61,6 +61,7 @@ GEAR_INFO: dict[str, tuple[int, str, bool]] = {
     # gear_id: (net_bps, modulation_label, is_narrow)
     "G0": (80, "pi/2-BPSK R1/3", True),
     "G1": (600, "pi/2-BPSK R1/3", False),
+    "G1H": (1200, "QPSK R1/3", False),
     "G2": (1800, "QPSK R1/2", False),
     "G3": (3600, "8-PSK R2/3", False),
     "G4": (5400, "16-APSK R3/4", False),

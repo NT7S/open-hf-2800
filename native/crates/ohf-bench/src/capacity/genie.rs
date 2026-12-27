@@ -132,6 +132,7 @@ fn frozen_phy_cliff_50_db(gear: GearId, narrow_session: bool) -> f64 {
         GearId::N4 => 13.4,
         GearId::N5 => 18.7,
         GearId::G1 => -3.8,
+        GearId::G1H => -0.8,
         GearId::G2 => 2.7,
         GearId::G3 => 8.2,
         GearId::G4 => 12.0,

@@ -36,6 +36,7 @@ from .frames import (
     FLAG_FIN,
     FLAG_NARROW_V2,
     FLAG_URGENT,
+    FLAG_WIDE_G1H,
     MAX_BURST_SUBFRAMES,
     FrameType,
     L2Frame,
@@ -125,6 +126,26 @@ class PendingDatagram:
     ready_at: float = 0.0
     # Busy-hold bookkeeping (safety: held items expire instead of keying minutes later)
     held_since: float | None = None
+    ctx_dial_hz: float | None = None
+    ctx_ignore_busy: bool = False
+    ctx_narrow: bool = False
+    max_retries: int = 0
+    retry_timeout_sec: float = 6.0
+    is_retry: bool = False
+
+
+@dataclass
+class _PendingAckDgram:
+    """In-flight unicast `FLAG_ACK_REQ` datagram awaiting peer SACK for automatic Chase `rv=3` retry."""
+
+    frame: L2Frame
+    gear_id: str
+    carrier_hz: float
+    retries_left: int
+    attempts: int
+    retry_timeout_sec: float
+    deadline: float | None
+    created_at: float
     ctx_dial_hz: float | None = None
     ctx_ignore_busy: bool = False
     ctx_narrow: bool = False
@@ -272,6 +293,9 @@ CAP_NARROW_V2 = "narrow_v2"
 # CONNECT / CONN_ACK capability advertising trimmed TX-tail fast turnaround and progressive
 # long-burst SRO tracking (0x40, unused RV bit 1 on handshake frames). Matches Rust CAP_FAST_TURN.
 CAP_FAST_TURN = "fast_turn"
+# CONNECT / CONN_ACK capability advertising v0.7 intermediate wide gear G1H (2400 Bd QPSK R1/3, 1,200 bps).
+# Uses unused bit 0 (0x01) on CONNECT / CONN_ACK. Matches Rust CAP_WIDE_G1H / FLAG_WIDE_G1H.
+CAP_WIDE_G1H = "wide_g1h"
 # Re-sends of an unacknowledged STREAM_RESUME abort (after the first). Matches Rust MAX_ABORT_RETRIES.
 MAX_ABORT_RETRIES = 3
 # STREAM_RESUME handler marker for a re-sent abort (same seq) already applied, or a peer RX abort that
@@ -299,9 +323,11 @@ def _peer_caps_with_flags(frame: L2Frame) -> list[str]:
         caps.append(CAP_NARROW_V2)
     if frame.flags & FLAG_FAST_TURN and CAP_FAST_TURN not in caps:
         caps.append(CAP_FAST_TURN)
+    if frame.flags & FLAG_WIDE_G1H and CAP_WIDE_G1H not in caps:
+        caps.append(CAP_WIDE_G1H)
     return caps
 _VALID_GEAR_IDS = frozenset({
-    "G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7",
+    "G0", "G1", "G1H", "G2", "G3", "G4", "G5", "G6", "G7",
     "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5",
 })
 
@@ -459,7 +485,7 @@ class OpenHFLinkEngine:
         monitor_dgrams: bool = False,
         ignore_busy: bool = False,
         auto_ack_anycast_dgrams: bool = False,
-        dgram_dedup_ttl_sec: float = 120.0,
+        dgram_dedup_ttl_sec: float = 300.0,
         tx_expire_sec: float = 0.0,
         cw_id_enabled: bool = True,
         cw_id_wpm: float = CW_ID_DEFAULT_WPM,
@@ -475,6 +501,7 @@ class OpenHFLinkEngine:
         self.peer_capabilities: list[str] = []
         self.peer_wide_n1_bridge = False  # peer set FLAG_WIDE_N1_BRIDGE on its CONNECT / CONN_ACK
         self.peer_narrow_v2 = False  # peer set FLAG_NARROW_V2 on its CONNECT / CONN_ACK
+        self.peer_wide_g1h = False   # peer set FLAG_WIDE_G1H on its CONNECT / CONN_ACK
         self._last_conn_ack_gear: str | None = None
         self.narrow_only = bool(narrow_only)
         self._base_narrow_only: bool = bool(narrow_only)
@@ -586,7 +613,8 @@ class OpenHFLinkEngine:
         self._cal_mode: str | None = None
         self._cal_thread: threading.Thread | None = None
         self._pending_beacons_tx: list[PendingBeacon] = []
-        self._recent_ack_req_dgrams: dict[int, tuple[float, str]] = {}  # seq -> (tx_mono, gear_id)
+        self._recent_ack_req_dgrams: dict[int, tuple[float, str, CallsignAddress]] = {}  # seq -> (tx_mono, gear_id, dst)
+        self._pending_ack_dgrams: dict[int, _PendingAckDgram] = {}  # seq -> retry state
         self.tx_quality = TxQualityMonitor()
         self._rx_dgram_dedup: dict[tuple[str, int], float] = {}  # (src, seq) -> rx_mono
         self._heard: dict[str, HeardStation] = {}
@@ -779,8 +807,10 @@ class OpenHFLinkEngine:
         self.peer_supports_zstd = False
         self.peer_wide_n1_bridge = False
         self.peer_narrow_v2 = False
+        self.peer_wide_g1h = False
         self._last_conn_ack_gear = None
         self.acm.set_extended_narrow(False)
+        self.acm.set_extended_wide(False)
         init_g = (
             self._init_initial_gear
             if self._init_initial_gear in self.acm.index_map
@@ -933,8 +963,9 @@ class OpenHFLinkEngine:
                     max_gear=self._configured_narrow_max_gear() if self.narrow_only else self.acm.ladder[self.acm.max_idx].gear_id,
                     narrow_only=self.narrow_only,
                 )
-                # Keep legacy 4-rung ladder until CONN_ACK confirms FLAG_NARROW_V2 (matches Rust).
+                # Keep legacy ladders until CONN_ACK confirms FLAG_NARROW_V2 / FLAG_WIDE_G1H (matches Rust).
                 self.acm.set_extended_narrow(False)
+                self.acm.set_extended_wide(False)
             seq = self._alloc_seq()
             fast_flag = FLAG_FAST_TURN if bool(getattr(self.backend, "supports_fast_turn", lambda: True)()) else 0
             frame = L2Frame(
@@ -943,7 +974,7 @@ class OpenHFLinkEngine:
                 dst=self.peer_addr,
                 seq=seq,
                 session_id=self.session_id,
-                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag,
+                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag | FLAG_WIDE_G1H,
                 meta={
                     "gear": self.acm.current_gear.gear_id,
                     "proto": "ohf2800-l2-v3.2",
@@ -970,6 +1001,9 @@ class OpenHFLinkEngine:
         with self._lock:
             self._pending_control_tx.clear()
             self._pending_dgrams_tx.clear()
+            for sq in list(self._pending_ack_dgrams.keys()):
+                self._recent_ack_req_dgrams.pop(sq, None)
+            self._pending_ack_dgrams.clear()
             self._pending_beacons_tx.clear()
             self._pending_cw_id = None
             self._last_disconnected_session = None
@@ -1068,7 +1102,8 @@ class OpenHFLinkEngine:
                         if (self._init_control_gear != "G0" and is_narrow_gear(self._init_control_gear))
                         else self._init_control_gear
                     )
-            return True
+        self._cancel_stale_ack_dgrams_on_context_change(self._dial_cached_hz())
+        return True
 
     def _configured_narrow_max_gear(self) -> str:
         return self._init_max_gear if is_narrow_gear(self._init_max_gear) else "N3"
@@ -1605,6 +1640,8 @@ class OpenHFLinkEngine:
         ack_req: bool = False,
         carrier_hz: float | None = None,
         backoff_ms: float = 0.0,
+        max_retries: int = 0,
+        retry_timeout_sec: float | None = None,
     ) -> int:
         """Send a connectionless FEC-only datagram (CQ, QSO, APRS, telemetry, Codec2).
 
@@ -1617,6 +1654,8 @@ class OpenHFLinkEngine:
         """
         with self._lock:
             g = (gear_id or self.control_gear).upper()
+            if g == "G1H":
+                raise ValueError("G1H is only allowed in connected wide sessions after FLAG_WIDE_G1H negotiation")
             # Wide 2.8 kHz gears (G1..G7) must always be centered at 1500 Hz; only narrow 500 Hz gears
             # (G0, N1..N3) may transmit on off-center narrow slots (#16).
             c_hz = float(carrier_hz) if (carrier_hz is not None and is_narrow_gear(g)) else USB_CARRIER_HZ
@@ -1637,7 +1676,14 @@ class OpenHFLinkEngine:
                 raise ValueError(dec.reason)
             dst = CallsignAddress.parse(dst_callsign)
             use_seq = int(seq) & 0xFFFF if seq is not None else self._alloc_seq()
-            use_rv = max(0, min(3, int(rv)))
+            eff_retries = max(0, min(3, int(max_retries))) if (ack_req and not dst.broadcast) else 0
+            # Auto-retry DGRAMs always start at self-decodable RV0 before Chase `rv = 3` retries.
+            use_rv = 0 if eff_retries > 0 else max(0, min(3, int(rv)))
+            default_retry_sec = 10.0 if is_narrow_gear(g) else 6.0
+            if retry_timeout_sec is not None and math.isfinite(float(retry_timeout_sec)):
+                eff_timeout_sec = max(2.0, min(60.0, float(retry_timeout_sec)))
+            else:
+                eff_timeout_sec = default_retry_sec
             frame = L2Frame(
                 ftype=FrameType.DGRAM,
                 src=self.local_addr,
@@ -1649,6 +1695,7 @@ class OpenHFLinkEngine:
             )
             ready_at = time.monotonic() + max(0.0, float(backoff_ms)) / 1000.0
             ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
+            self._pending_ack_dgrams.pop(use_seq, None)
             self._pending_dgrams_tx.append(
                 PendingDatagram(
                     frame=frame,
@@ -1659,6 +1706,9 @@ class OpenHFLinkEngine:
                     ctx_dial_hz=ctx_dial,
                     ctx_ignore_busy=ctx_ignore,
                     ctx_narrow=ctx_narrow,
+                    max_retries=eff_retries,
+                    retry_timeout_sec=eff_timeout_sec,
+                    is_retry=False,
                 )
             )
         self._record_tx_item(
@@ -1670,15 +1720,36 @@ class OpenHFLinkEngine:
         )
         with self._lock:
             if ack_req:
-                self._recent_ack_req_dgrams[use_seq] = (time.monotonic(), g)
+                now_a = time.monotonic()
+                self._recent_ack_req_dgrams[use_seq] = (now_a, g, dst)
+                if len(self._recent_ack_req_dgrams) > 64:
+                    cutoff = now_a - self.dgram_dedup_ttl_sec
+                    self._recent_ack_req_dgrams = {
+                        k: v
+                        for k, v in self._recent_ack_req_dgrams.items()
+                        if k in self._pending_ack_dgrams or v[0] >= cutoff
+                    }
+                    while len(self._recent_ack_req_dgrams) > 64:
+                        evictable = [k for k in self._recent_ack_req_dgrams if k not in self._pending_ack_dgrams]
+                        if not evictable:
+                            break
+                        oldest_k = min(evictable, key=lambda k: self._recent_ack_req_dgrams[k][0])
+                        self._recent_ack_req_dgrams.pop(oldest_k, None)
             return use_seq
 
     def cancel_pending_dgrams(self) -> int:
         """Immediately cancel all queued (not-yet-transmitted) datagrams (e.g. Escape key in QSO/contest)."""
         with self._lock:
             removed = list(self._pending_dgrams_tx)
-            n = len(removed)
+            queued_seqs = {d.frame.seq for d in removed}
+            extra = 0
+            for sq in list(self._pending_ack_dgrams.keys()):
+                self._recent_ack_req_dgrams.pop(sq, None)
+                if sq not in queued_seqs:
+                    extra += 1
+            n = len(removed) + extra
             self._pending_dgrams_tx.clear()
+            self._pending_ack_dgrams.clear()
         for d in removed:
             self._drop_pending_item(d, "canceled", "canceled by operator", time.monotonic())
         return n
@@ -2028,6 +2099,45 @@ class OpenHFLinkEngine:
                 except Exception:
                     pass
 
+    def _cancel_stale_ack_dgrams_on_context_change(self, cur_dial: float | None) -> None:
+        canceled_evts: list[dict[str, Any]] = []
+        traces: list[str] = []
+        with self._lock:
+            cur_narrow = bool(self.narrow_only)
+            stale_seqs = [
+                sq
+                for sq, pd in list(self._pending_ack_dgrams.items())
+                if (
+                    (pd.ctx_dial_hz is not None and cur_dial is not None and abs(cur_dial - pd.ctx_dial_hz) >= 100.0)
+                    or (pd.ctx_narrow != cur_narrow)
+                )
+            ]
+            for sq in stale_seqs:
+                pd = self._pending_ack_dgrams.pop(sq, None)
+                if pd is None:
+                    continue
+                self._recent_ack_req_dgrams.pop(sq, None)
+                self._pending_dgrams_tx = [
+                    d for d in self._pending_dgrams_tx if not (d.frame.seq == sq and d.frame.is_ack_req)
+                ]
+                dst_s = pd.frame.dst.format()
+                traces.append(f"[DGRAM] Canceled retry seq={sq} to {dst_s} (dial or mode changed)")
+                canceled_evts.append(
+                    {
+                        "src": dst_s,
+                        "ack_seq": sq,
+                        "ok": False,
+                        "snr_db": None,
+                        "evm_db": None,
+                        "rec_gear": None,
+                    }
+                )
+        for tr in traces:
+            self._trace(tr)
+        if canceled_evts and self.on_dgram_ack is not None:
+            for ev in canceled_evts:
+                self.on_dgram_ack(ev)
+
     def _tx_context(self) -> tuple[float | None, bool, bool]:
         return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
 
@@ -2130,6 +2240,9 @@ class OpenHFLinkEngine:
     ) -> None:
         held = (now - item.held_since) if item.held_since is not None else 0.0
         if isinstance(item, PendingDatagram):
+            with self._lock:
+                self._pending_ack_dgrams.pop(item.frame.seq, None)
+                self._recent_ack_req_dgrams.pop(item.frame.seq, None)
             kind, seq, gear, size = (
                 f"DGRAM/{self._port_name(item.frame.stream_id)}",
                 item.frame.seq,
@@ -2299,6 +2412,9 @@ class OpenHFLinkEngine:
         if ok:
             self._check_busy_context()
             self._service_tx_queue(time.monotonic(), busy_held=False)
+            self._cancel_stale_ack_dgrams_on_context_change(
+                actual if actual is not None else self._dial_cached_hz()
+            )
             shown = actual if actual is not None else float(freq_hz)
             self._trace(f"[QSY] Tuned to {shown / 1e6:.4f} MHz ({detail})")
             if self.logger is not None:
@@ -2442,9 +2558,16 @@ class OpenHFLinkEngine:
         """Cancel one queued transmission (by seq and optional kind) or every pending transmission."""
         now = time.monotonic()
         removed: list[PendingDatagram | PendingBeacon | PendingControl] = []
+        extra_timers = 0
         norm_kind = kind.strip().upper() if kind else None
         with self._lock:
             if seq is None:
+                queued_seqs = {d.frame.seq for d in self._pending_dgrams_tx}
+                for sq in list(self._pending_ack_dgrams.keys()):
+                    self._recent_ack_req_dgrams.pop(sq, None)
+                    if sq not in queued_seqs:
+                        extra_timers += 1
+                self._pending_ack_dgrams.clear()
                 removed.extend(self._pending_dgrams_tx)
                 removed.extend(self._pending_beacons_tx)
                 removed.extend(self._pending_control_tx)
@@ -2463,6 +2586,14 @@ class OpenHFLinkEngine:
                         else:
                             keep_d.append(d)
                     self._pending_dgrams_tx[:] = keep_d
+                    pd = self._pending_ack_dgrams.get(target)
+                    if pd is not None:
+                        pd_kind = f"DGRAM/{self._port_name(pd.frame.stream_id)}".upper()
+                        if norm_kind is None or norm_kind in ("DGRAM", pd_kind):
+                            self._pending_ack_dgrams.pop(target, None)
+                            self._recent_ack_req_dgrams.pop(target, None)
+                            if not removed:
+                                extra_timers += 1
                 if (norm_kind is None and not removed) or norm_kind == "BEACON":
                     keep_b = []
                     for b in self._pending_beacons_tx:
@@ -2485,9 +2616,9 @@ class OpenHFLinkEngine:
                     self._pending_control_tx[:] = keep_c
         for item in removed:
             self._drop_pending_item(item, "canceled", "canceled by operator", now)
-        if removed:
+        if removed or extra_timers:
             self._emit_status()
-        return len(removed)
+        return len(removed) + extra_timers
 
     def clear_tx_queue(self, reason: str) -> int:
         return self._clear_tx_queue_reason(reason)
@@ -2495,6 +2626,9 @@ class OpenHFLinkEngine:
     def _clear_tx_queue_reason(self, reason: str) -> int:
         now = time.monotonic()
         with self._lock:
+            for sq in list(self._pending_ack_dgrams.keys()):
+                self._recent_ack_req_dgrams.pop(sq, None)
+            self._pending_ack_dgrams.clear()
             removed: list[PendingDatagram | PendingBeacon | PendingControl] = (
                 list(self._pending_dgrams_tx) + list(self._pending_beacons_tx) + list(self._pending_control_tx)
             )
@@ -2951,10 +3085,23 @@ class OpenHFLinkEngine:
             retry_timeout_sec=init_retry_timeout,
         )
 
-    def _rec_gear_for_peer(self, rec: str, use_narrow: bool, allow_narrow_v2: bool | None = None) -> str:
-        """Clamp rec_gear to gears the peer understands (wide N1 bridge + Phase B FLAG_NARROW_V2). Matches Rust."""
+    def _rec_gear_for_peer(
+        self,
+        rec: str,
+        use_narrow: bool,
+        allow_narrow_v2: bool | None = None,
+        allow_wide_g1h: bool | None = None,
+    ) -> str:
+        """Clamp rec_gear to gears the peer understands (wide N1 bridge + wide G1H + Phase B FLAG_NARROW_V2). Matches Rust."""
         if rec == "N1" and not use_narrow and not self.narrow_only and not self.peer_wide_n1_bridge:
             return "G0"
+        allow_g1h = (
+            bool((not use_narrow) and (not self.narrow_only) and self.peer_wide_g1h)
+            if allow_wide_g1h is None
+            else bool(allow_wide_g1h)
+        )
+        if rec == "G1H" and not allow_g1h:
+            return "G1"
         allow_nv2 = bool(use_narrow and self.narrow_only and self.peer_narrow_v2) if allow_narrow_v2 is None else bool(allow_narrow_v2)
         if not allow_nv2:
             legacy_map = {"N0": "G0", "N1H": "N1", "N2H": "N2", "N4": "N3", "N5": "N3"}
@@ -3942,6 +4089,91 @@ class OpenHFLinkEngine:
             # Connected ARQ session DATA (Wide or Narrow) below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62, #140).
             lbt_held = self.is_tx_held()
 
+            # 3d. Service automatic 2-turn ACKed DGRAM turn-retry timers (Chase `rv = 3` retry on
+            #     missing peer SACK, or emit timeout `on_dgram_ack(ok=False)` after final attempt).
+            self._cancel_stale_ack_dgrams_on_context_change(self._dial_cached_hz())
+            dgram_timeout_evts: list[dict[str, Any]] = []
+            dgram_retry_traces: list[str] = []
+            with self._lock:
+                now_d = time.monotonic()
+                expired_seqs = [
+                    sq
+                    for sq, pd in list(self._pending_ack_dgrams.items())
+                    if pd.deadline is not None and now_d >= pd.deadline
+                ]
+                for sq in expired_seqs:
+                    pd = self._pending_ack_dgrams.pop(sq, None)
+                    if pd is None:
+                        continue
+                    if pd.retries_left > 0:
+                        cur_dial, _, cur_narrow = self._tx_context()
+                        dial_moved = (
+                            pd.ctx_dial_hz is not None
+                            and cur_dial is not None
+                            and abs(cur_dial - pd.ctx_dial_hz) >= 100.0
+                        )
+                        if dial_moved or (pd.ctx_narrow != cur_narrow):
+                            self._recent_ack_req_dgrams.pop(sq, None)
+                            dst_s = pd.frame.dst.format()
+                            dgram_retry_traces.append(
+                                f"[DGRAM] Canceled retry seq={sq} (dial or mode changed)"
+                            )
+                            dgram_timeout_evts.append(
+                                {
+                                    "src": dst_s,
+                                    "ack_seq": sq,
+                                    "ok": False,
+                                    "snr_db": None,
+                                    "evm_db": None,
+                                    "rec_gear": None,
+                                }
+                            )
+                            continue
+                        pd.retries_left -= 1
+                        pd.attempts += 1
+                        pd.deadline = None
+                        self._pending_dgrams_tx.append(
+                            PendingDatagram(
+                                frame=pd.frame,
+                                gear_id=pd.gear_id,
+                                rv=3,
+                                carrier_hz=pd.carrier_hz,
+                                ready_at=now_d,
+                                ctx_dial_hz=pd.ctx_dial_hz if pd.ctx_dial_hz is not None else cur_dial,
+                                ctx_ignore_busy=pd.ctx_ignore_busy,
+                                ctx_narrow=pd.ctx_narrow,
+                                max_retries=pd.retries_left,
+                                retry_timeout_sec=pd.retry_timeout_sec,
+                                is_retry=True,
+                            )
+                        )
+                        self._pending_ack_dgrams[sq] = pd
+                        dgram_retry_traces.append(
+                            f"[DGRAM] Retry seq={sq} to {pd.frame.dst.format()} via {pd.gear_id} "
+                            f"rv=3 (attempt {pd.attempts}, {pd.retries_left} retries left)"
+                        )
+                    else:
+                        self._recent_ack_req_dgrams.pop(sq, None)
+                        dst_s = pd.frame.dst.format()
+                        dgram_retry_traces.append(
+                            f"[DGRAM] ACK timeout seq={sq} to {dst_s} after {pd.attempts} attempt(s)"
+                        )
+                        dgram_timeout_evts.append(
+                            {
+                                "src": dst_s,
+                                "ack_seq": sq,
+                                "ok": False,
+                                "snr_db": None,
+                                "evm_db": None,
+                                "rec_gear": None,
+                            }
+                        )
+            for tr in dgram_retry_traces:
+                self._trace(tr)
+            if dgram_timeout_evts and self.on_dgram_ack is not None:
+                for ev in dgram_timeout_evts:
+                    self.on_dgram_ack(ev)
+
             # 4. Drain connectionless FEC-only datagrams (with LBT + optional contention backoff + Chase RV)
             dgram_item: PendingDatagram | None = None
             if not lbt_held:
@@ -4014,9 +4246,59 @@ class OpenHFLinkEngine:
                     elif sent and not aborted:
                         end_state = "sent"
                         end_reason = ""
+                        evicted_ack_evt: dict[str, Any] | None = None
+                        if dgram_item.frame.is_ack_req and not dgram_item.frame.dst.broadcast:
+                            now_done = time.monotonic()
+                            dl = now_done + float(dgram_item.retry_timeout_sec)
+                            with self._lock:
+                                sq = int(dgram_item.frame.seq)
+                                if dgram_item.is_retry:
+                                    if sq in self._pending_ack_dgrams:
+                                        self._pending_ack_dgrams[sq].deadline = dl
+                                elif dgram_item.max_retries > 0 and sq in self._recent_ack_req_dgrams:
+                                    if len(self._pending_ack_dgrams) >= 16:
+                                        oldest_k = min(
+                                            self._pending_ack_dgrams,
+                                            key=lambda k: self._pending_ack_dgrams[k].created_at,
+                                        )
+                                        evicted = self._pending_ack_dgrams.pop(oldest_k, None)
+                                        self._recent_ack_req_dgrams.pop(oldest_k, None)
+                                        if evicted is not None:
+                                            evicted_ack_evt = {
+                                                "src": evicted.frame.dst.format(),
+                                                "ack_seq": oldest_k,
+                                                "ok": False,
+                                                "snr_db": None,
+                                                "evm_db": None,
+                                                "rec_gear": None,
+                                            }
+                                    self._pending_ack_dgrams[sq] = _PendingAckDgram(
+                                        frame=dgram_item.frame,
+                                        gear_id=dgram_item.gear_id,
+                                        carrier_hz=dgram_item.carrier_hz,
+                                        retries_left=dgram_item.max_retries,
+                                        attempts=1,
+                                        retry_timeout_sec=dgram_item.retry_timeout_sec,
+                                        deadline=dl,
+                                        created_at=now_done,
+                                        ctx_dial_hz=dgram_item.ctx_dial_hz,
+                                        ctx_ignore_busy=dgram_item.ctx_ignore_busy,
+                                        ctx_narrow=dgram_item.ctx_narrow,
+                                    )
+                        if evicted_ack_evt is not None:
+                            self._trace(
+                                f"[DGRAM] Evicted oldest pending ACK seq={evicted_ack_evt['ack_seq']} "
+                                f"to {evicted_ack_evt['src']} (16-entry cap)"
+                            )
+                            if self.on_dgram_ack is not None:
+                                self.on_dgram_ack(evicted_ack_evt)
                     else:
                         end_state = "canceled"
                         end_reason = "aborted by TX Hold" if self.tx_hold else ("modem stopped" if self._stopping else "TX aborted")
+                    if end_state != "sent":
+                        with self._lock:
+                            self._pending_ack_dgrams.pop(int(dgram_item.frame.seq), None)
+                            self._recent_ack_req_dgrams.pop(int(dgram_item.frame.seq), None)
                     self._record_tx_item(
                         end_state,
                         kind=kind,
@@ -4033,6 +4315,8 @@ class OpenHFLinkEngine:
                     with self._lock:
                         if dgram_item in self._pending_dgrams_tx:
                             self._pending_dgrams_tx.remove(dgram_item)
+                            self._pending_ack_dgrams.pop(int(dgram_item.frame.seq), None)
+                            self._recent_ack_req_dgrams.pop(int(dgram_item.frame.seq), None)
                             held = (time.monotonic() - dgram_item.held_since) if dgram_item.held_since is not None else 0.0
                             removed_reg = True
                     if removed_reg:
@@ -4621,6 +4905,7 @@ class OpenHFLinkEngine:
         )
         sess_bound = bool(session_id != 0 or (self.state == "CONNECTED" and self.peer_addr == dst))
         allow_narrow_v2 = bool(session_id != 0 and sess_bound and use_narrow and self.narrow_only and self.peer_narrow_v2)
+        allow_wide_g1h = bool(session_id != 0 and sess_bound and (not use_narrow) and (not self.narrow_only) and self.peer_wide_g1h)
         ack_gear, rec_gear = self._reply_and_rec_gear(
             rx_res,
             use_narrow,
@@ -4628,7 +4913,9 @@ class OpenHFLinkEngine:
             allow_narrow_v2=allow_narrow_v2,
             record_steady_obs=sess_bound and not use_narrow,
         )
-        rec_gear = self._rec_gear_for_peer(rec_gear, use_narrow, allow_narrow_v2=allow_narrow_v2)
+        rec_gear = self._rec_gear_for_peer(
+            rec_gear, use_narrow, allow_narrow_v2=allow_narrow_v2, allow_wide_g1h=allow_wide_g1h
+        )
         # Asymmetric HF path optimization (wide G1/N1 upgrade and narrow N2/N3 upgrade):
         # requires a fresh outbound SNR report not invalidated by a prior lost SACK.
         now_m = time.monotonic()
@@ -4676,19 +4963,29 @@ class OpenHFLinkEngine:
                     ack_gear = self.control_gear
                 elif ack_gear == "G0" and out_gear == "N1" and out_snr >= -1.5:
                     ack_gear = "N1"
-        elif force_robust and self._last_sent_sack is not None:
-            # Our previous SACK was lost: stop upgrading SACKs (wide G2 and narrow N2/N3) until
-            # a newer outbound report succeeds, and step down narrow SACK gears strictly.
-            prev_g = str(self._last_sent_sack.get("gear_id", ""))
-            if prev_g != "G0":
-                self._sack_upgrade_blocked_mono = now_m
-            if heard_narrow:
-                prev_is_wide = bool(prev_g) and not is_narrow_gear(prev_g)
-                ack_is_wide = not is_narrow_gear(ack_gear)
-                if (prev_is_wide and ack_is_wide) or prev_g in ("N2", "N3"):
-                    ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
-                elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
-                    ack_gear = "G0"
+        elif force_robust:
+            if sess_bound and session_id != 0:
+                # Our previous session SACK was lost: stop upgrading SACKs until a newer outbound
+                # report succeeds, and step down narrow SACK gears strictly.
+                if self._last_sent_sack is not None:
+                    prev_g = str(self._last_sent_sack.get("gear_id", ""))
+                    if prev_g != "G0":
+                        self._sack_upgrade_blocked_mono = now_m
+                    if heard_narrow:
+                        prev_is_wide = bool(prev_g) and not is_narrow_gear(prev_g)
+                        ack_is_wide = not is_narrow_gear(ack_gear)
+                        if (prev_is_wide and ack_is_wide) or prev_g in ("N2", "N3"):
+                            ack_gear = "N1" if rx_res.est_snr_db >= NARROW_EST_SNR_FOR_N1_DB else "G0"
+                        elif (prev_g == "N1" and ack_gear == "N1") or prev_g == "G0":
+                            ack_gear = "G0"
+            elif use_narrow or heard_narrow:
+                # Connectionless duplicate FLAG_ACK_REQ narrow DGRAM (session_id == 0):
+                # step directly down to rugged G0 without touching any unrelated session state.
+                ack_gear = "G0"
+            elif ack_gear not in ("G0", "N1", "G1"):
+                # Connectionless duplicate FLAG_ACK_REQ wide DGRAM (session_id == 0):
+                # step explicitly down to rugged wide G1 (independent of control_gear).
+                ack_gear = "G1"
         # Apply zero-byte 2-bit reverse-SACK gear hint from FLAG_FAST_TURN peer on wide positive SACKs (matches Rust).
         if (
             sess_bound
@@ -4752,7 +5049,16 @@ class OpenHFLinkEngine:
                 ack_gear = "G0"
                 short_sack_tx = None
             else:
-                robust_bpsk = (not ok) or force_robust or rx_res.est_snr_db < 6.5
+                # 2.0 dB hysteresis between Fast QPSK (1.54 s) and Robust pi/2-BPSK (1.94 s):
+                # drop to Robust BPSK below 6.5 dB narrow SNR, and require >= 8.5 dB before
+                # stepping back up to Fast QPSK (eliminates SACK chatter on weak QRP links).
+                prev_robust = (
+                    self._last_sent_sack.get("short_sack_robust")
+                    if self._last_sent_sack is not None
+                    else None
+                )
+                snr_thresh = 8.5 if (prev_robust is True or prev_legacy_g0) else 6.5
+                robust_bpsk = (not ok) or force_robust or rx_res.est_snr_db < snr_thresh
                 short_sack_stepped_down = bool(force_robust)
                 short_sack_tx = ShortSack(
                     session_id=int(session_id) & 0xFFFF,
@@ -5077,13 +5383,14 @@ class OpenHFLinkEngine:
                     | FLAG_WIDE_N1_BRIDGE
                     | FLAG_STREAM_ABORT_CAP
                     | FLAG_NARROW_V2
-                    | fast_flag,
+                    | fast_flag
+                    | FLAG_WIDE_G1H,
                     meta={
                         "ack_seq": int(self._last_connect_seq or 0),
                         "snr": int(round(float(rx.est_snr_db))),
                         "evm": int(round(float(rx.evm_db))),
                         "rec_gear": self._rec_gear_for_peer(
-                            rec_gear, True, allow_narrow_v2=bool(self.peer_narrow_v2)
+                            rec_gear, True, allow_narrow_v2=bool(self.peer_narrow_v2), allow_wide_g1h=False
                         ),
                         "comp": supported_comp_names(),
                         "caps": list(self.capabilities),
@@ -5153,6 +5460,16 @@ class OpenHFLinkEngine:
                 ):
                     self.peer_narrow_v2 = True
                     self.acm.set_extended_narrow(True)
+                elif (
+                    self.state == "CONNECTED"
+                    and self.session_id != 0
+                    and frame.session_id == self.session_id
+                    and not self.narrow_only
+                    and rec_gear == "G1H"
+                    and not self.peer_wide_g1h
+                ):
+                    self.peer_wide_g1h = True
+                    self.acm.set_extended_wide(True)
             if (
                 inf is not None
                 and inf.seq == ack_seq
@@ -5256,8 +5573,19 @@ class OpenHFLinkEngine:
                         acked=True,
                         rv_used=1,
                     )
-            elif ack_seq in self._recent_ack_req_dgrams:
-                _, dgram_gear = self._recent_ack_req_dgrams.pop(ack_seq)
+            elif (
+                frame.session_id == 0
+                and ack_seq in self._recent_ack_req_dgrams
+                and (
+                    self._recent_ack_req_dgrams[ack_seq][2].broadcast
+                    or self._recent_ack_req_dgrams[ack_seq][2].callsign == frame.src.callsign
+                )
+            ):
+                _, dgram_gear, _ = self._recent_ack_req_dgrams.pop(ack_seq)
+                self._pending_ack_dgrams.pop(ack_seq, None)
+                self._pending_dgrams_tx = [
+                    d for d in self._pending_dgrams_tx if not (d.frame.seq == ack_seq and d.frame.is_ack_req)
+                ]
                 if ok:
                     tx_check_gear = dgram_gear
                 dgram_ack_evt = {
@@ -5892,15 +6220,19 @@ class OpenHFLinkEngine:
             dedup_key = (frame.src.format(), frame.seq)
             with self._lock:
                 self.frames_rx += 1
-                # Evict stale dedup entries
-                if len(self._rx_dgram_dedup) > 256:
-                    cutoff = now_mono - self.dgram_dedup_ttl_sec
-                    self._rx_dgram_dedup = {k: ts for k, ts in self._rx_dgram_dedup.items() if ts >= cutoff}
                 prev_ts = self._rx_dgram_dedup.get(dedup_key)
                 is_dup = (prev_ts is not None) and ((now_mono - prev_ts) <= self.dgram_dedup_ttl_sec)
                 self._rx_dgram_dedup[dedup_key] = now_mono
+                # Evict expired entries and enforce hard <= 256 cap (oldest first).
+                if len(self._rx_dgram_dedup) > 256:
+                    cutoff = now_mono - self.dgram_dedup_ttl_sec
+                    self._rx_dgram_dedup = {k: ts for k, ts in self._rx_dgram_dedup.items() if ts >= cutoff}
+                    while len(self._rx_dgram_dedup) > 256:
+                        oldest_k = min(self._rx_dgram_dedup, key=self._rx_dgram_dedup.get)
+                        self._rx_dgram_dedup.pop(oldest_k, None)
 
-            # Stateless 1-shot ACK for FLAG_ACK_REQ datagrams (re-ACK even on Chase retry duplicate!)
+            # Stateless 1-shot ACK for FLAG_ACK_REQ datagrams (re-ACK even on Chase retry duplicate,
+            # stepping down to a more robust SACK gear when the peer is repeating the same seq!)
             if (
                 frame.is_ack_req
                 and not self.tx_hold
@@ -5923,6 +6255,7 @@ class OpenHFLinkEngine:
                     rx_res=rx,
                     reply_narrow=force_n,
                     carrier_hz=pkt.carrier_hz,
+                    force_robust=is_dup,
                 )
 
             if not is_dup:
@@ -6133,9 +6466,13 @@ class OpenHFLinkEngine:
                 self.peer_capabilities = _peer_caps_with_flags(frame)
                 self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                 nv2 = bool(frame.flags & FLAG_NARROW_V2)
+                wg1h = bool(frame.flags & FLAG_WIDE_G1H) or (CAP_WIDE_G1H in self.peer_capabilities)
                 self.peer_narrow_v2 = nv2
+                self.peer_wide_g1h = wg1h
                 if self.narrow_only:
                     self.acm.set_extended_narrow(nv2)
+                else:
+                    self.acm.set_extended_wide(wg1h)
                 reply_gear, rec_gear = self._reply_and_rec_gear(
                     rx,
                     self.narrow_only,
@@ -6160,13 +6497,16 @@ class OpenHFLinkEngine:
                     dst=frame.src,
                     seq=self._alloc_seq(),
                     session_id=self.session_id,
-                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag,
+                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP | FLAG_NARROW_V2 | fast_flag | FLAG_WIDE_G1H,
                     meta={
                         "ack_seq": frame.seq,
                         "snr": int(round(float(rx.est_snr_db))),
                         "evm": int(round(float(rx.evm_db))),
                         "rec_gear": self._rec_gear_for_peer(
-                            rec_gear, self.narrow_only, allow_narrow_v2=bool(self.narrow_only and self.peer_narrow_v2)
+                            rec_gear,
+                            self.narrow_only,
+                            allow_narrow_v2=bool(self.narrow_only and self.peer_narrow_v2),
+                            allow_wide_g1h=bool((not self.narrow_only) and self.peer_wide_g1h),
                         ),
                         "comp": supported_comp_names(),
                         "caps": list(self.capabilities),
@@ -6264,9 +6604,13 @@ class OpenHFLinkEngine:
                     self.peer_capabilities = _peer_caps_with_flags(frame)
                     self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                     nv2 = bool(frame.flags & FLAG_NARROW_V2)
+                    wg1h = bool(frame.flags & FLAG_WIDE_G1H) or (CAP_WIDE_G1H in self.peer_capabilities)
                     self.peer_narrow_v2 = nv2
+                    self.peer_wide_g1h = wg1h
                     if self.narrow_only:
                         self.acm.set_extended_narrow(nv2)
+                    else:
+                        self.acm.set_extended_wide(wg1h)
                     ca_snr = frame.meta.get("snr")
                     if ca_snr is not None:
                         self._outbound_report_mono = time.monotonic()
@@ -6544,6 +6888,9 @@ class OpenHFLinkEngine:
                 elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
                     self.peer_narrow_v2 = True
                     self.acm.set_extended_narrow(True)
+                elif (not self.narrow_only) and rx_gear == "G1H" and not self.peer_wide_g1h:
+                    self.peer_wide_g1h = True
+                    self.acm.set_extended_wide(True)
                 elif can_promote and self.narrow_only and not self.peer_narrow_v2:
                     self.acm.set_extended_narrow(False)
                 reply_slot = self.session_carrier_hz
@@ -6665,6 +7012,9 @@ class OpenHFLinkEngine:
                 elif self.narrow_only and nv2_from_gear and not self.peer_narrow_v2:
                     self.peer_narrow_v2 = True
                     self.acm.set_extended_narrow(True)
+                elif (not self.narrow_only) and rx_gear == "G1H" and not self.peer_wide_g1h:
+                    self.peer_wide_g1h = True
+                    self.acm.set_extended_wide(True)
                 elif can_promote and self.narrow_only and not self.peer_narrow_v2:
                     self.acm.set_extended_narrow(False)
                 reply_slot = self.session_carrier_hz

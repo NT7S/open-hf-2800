@@ -256,13 +256,13 @@ def export_all() -> dict:
             "points": [[float(p.real), float(p.imag)] for p in c.points],
         }
 
-    # 5. All 16 gears (G0..G7, N0..N5) end-to-end L1 bursts (rv=0 + rv=1)
+    # 5. All 17 gears (G0..G7, G1H, N0..N5) end-to-end L1 bursts (rv=0 + rv=1)
     phy = HARQPhyModem()
     sample_msg = b"CQ CQ DE NT7S OPEN-HF-2800 L1 V2 GOLDEN VECTOR 73"
     out["bursts"] = {}
-    usb_check_keys = {"G0_rv0", "G4_rv0", "N2_rv0", "N2H_rv0", "N5_rv0"}
+    usb_check_keys = {"G0_rv0", "G1H_rv0", "G4_rv0", "N2_rv0", "N2H_rv0", "N5_rv0"}
     for gid in (
-        "G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7",
+        "G0", "G1", "G1H", "G2", "G3", "G4", "G5", "G6", "G7",
         "N0", "N1", "N1H", "N2", "N2H", "N3", "N4", "N5",
     ):
         for rv in (0, 1):

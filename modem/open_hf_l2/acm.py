@@ -29,6 +29,7 @@ class GearProfile:
         if self.narrow_mode:
             return self.min_snr_db
         return {
+            "G1H": 1.5,
             "G2": 4.5,
             "G3": 9.5,
             "G4": 13.0,
@@ -42,6 +43,7 @@ class GearProfile:
         if self.narrow_mode:
             return self.upshift_snr_db
         return {
+            "G1H": 3.2,
             "G2": 5.5,
             "G3": 10.5,
             "G4": 13.8,
@@ -56,6 +58,7 @@ class GearProfile:
             return self.max_subframes
         return {
             "G1": 4,
+            "G1H": 5,
             "G2": 6,
             "G3": 8,
             "G4": 9,
@@ -65,11 +68,9 @@ class GearProfile:
         }.get(self.gear_id, self.max_subframes)
 
 
-# Calibrated from Phase 1 Monte Carlo (Watterson + PA) and Phase 2 real IC-7300 -> IC-705 bench!
-# Includes 500 Hz N1 (240 bps) between G0 (80 bps) and G1 (600 bps) to bridge the 9x weak-skywave cliff.
-# Wide sessions keep short G0 (48 B) and 128x2 N1 survival bridges so brief fades recover fast;
-# dedicated 500 Hz narrow sessions use NARROW_GEAR_LADDER's larger multi-subframe bursts below.
-GEAR_LADDER: tuple[GearProfile, ...] = (
+# Legacy 9-rung Wide ACM ladder (v0.4..v0.6.2, no G1H) used when talking to peers that
+# do not advertise FLAG_WIDE_G1H (0x01).
+GEAR_LADDER_LEGACY: tuple[GearProfile, ...] = (
     GearProfile("G0", True,   80,   -10.0, -99.0,   48, 1),
     GearProfile("N1", True,  240,    -2.8,  -1.3,  128, 2),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
     GearProfile("G1", False, 600,    -2.0,   0.0,  128, 2),
@@ -79,6 +80,22 @@ GEAR_LADDER: tuple[GearProfile, ...] = (
     GearProfile("G5", False, 6750,   17.2,  18.8,  832, 5),
     GearProfile("G6", False, 9000,   21.5,  23.0,  960, 5),
     GearProfile("G7", False, 10500,  24.0,  25.5, 1080, 6),
+)
+GEAR_INDEX_LEGACY = {g.gear_id: i for i, g in enumerate(GEAR_LADDER_LEGACY)}
+
+# Full 10-rung Wide ACM ladder (v0.7+, unlocked when both peers negotiate FLAG_WIDE_G1H):
+# adds G1H (2400 Bd QPSK R=1/3, 1,200 bps) dead center between G1 (600 bps) and G2 (1,800 bps).
+GEAR_LADDER: tuple[GearProfile, ...] = (
+    GearProfile("G0",  True,    80,  -10.0, -99.0,   48, 1),
+    GearProfile("N1",  True,   240,   -2.8,  -1.3,  128, 2),  # narrow-ladder N1 (+5.0/+6.5 dB) less 7.8 dB
+    GearProfile("G1",  False,  600,   -2.0,   0.0,  128, 2),
+    GearProfile("G1H", False, 1200,    2.0,   4.8,  192, 3),
+    GearProfile("G2",  False, 1800,    4.5,   6.5,  256, 4),
+    GearProfile("G3",  False, 3600,   10.0,  12.0,  448, 4),
+    GearProfile("G4",  False, 5400,   13.2,  14.6,  640, 5),
+    GearProfile("G5",  False, 6750,   17.2,  18.8,  832, 5),
+    GearProfile("G6",  False, 9000,   21.5,  23.0,  960, 5),
+    GearProfile("G7",  False, 10500,  24.0,  25.5, 1080, 6),
 )
 GEAR_INDEX = {g.gear_id: i for i, g in enumerate(GEAR_LADDER)}
 
@@ -163,6 +180,10 @@ class ACMController:
                 or max_gear in NARROW_V2_EXT_GEARS
             )
         )
+        self.extended_wide = bool(
+            (not self.narrow_only)
+            and ("G1H" in (initial_gear, min_gear, max_gear))
+        )
         if self.narrow_only:
             self.ladder: tuple[GearProfile, ...] = (
                 NARROW_GEAR_LADDER if self.extended_narrow else NARROW_GEAR_LADDER_LEGACY
@@ -177,8 +198,8 @@ class ACMController:
             self.max_idx = max(self.min_idx, self.index_map[max_g])
             self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[init_g]))
         else:
-            self.ladder = GEAR_LADDER
-            self.index_map = GEAR_INDEX
+            self.ladder = GEAR_LADDER if self.extended_wide else GEAR_LADDER_LEGACY
+            self.index_map = GEAR_INDEX if self.extended_wide else GEAR_INDEX_LEGACY
             g1_i = self.index_map["G1"]
             g2_i = self.index_map["G2"]
             raw_min = self.index_map.get(min_gear, 0)
@@ -222,6 +243,32 @@ class ACMController:
 
         self.min_idx = _find_or_below(min_g)
         self.max_idx = (len(self.ladder) - 1) if uncapped_narrow_top else max(self.min_idx, _find_or_below(self._configured_max_gear))
+        self.current_idx = max(self.min_idx, min(self.max_idx, _find_or_below(cur_g)))
+
+    def set_extended_wide(self, enabled: bool) -> None:
+        """Switch a wide controller between legacy 9-rung and v0.7 10-rung (with G1H) ladders (matches Rust)."""
+        en = bool(enabled)
+        if self.narrow_only or self.extended_wide == en:
+            return
+        old_ladder = self.ladder
+        cur_g = old_ladder[self.current_idx].gear_id
+        min_g = old_ladder[self.min_idx].gear_id
+
+        self.extended_wide = en
+        self.ladder = GEAR_LADDER if en else GEAR_LADDER_LEGACY
+        self.index_map = GEAR_INDEX if en else GEAR_INDEX_LEGACY
+
+        def _find_or_below(g: str) -> int:
+            if g in self.index_map:
+                return self.index_map[g]
+            target_snr = ALL_GEARS_BY_ID[g].min_snr_db if g in ALL_GEARS_BY_ID else float("-inf")
+            for i in range(len(self.ladder) - 1, -1, -1):
+                if self.ladder[i].min_snr_db <= target_snr:
+                    return i
+            return 0
+
+        self.min_idx = _find_or_below(min_g)
+        self.max_idx = max(self.min_idx, _find_or_below(self._configured_max_gear))
         self.current_idx = max(self.min_idx, min(self.max_idx, _find_or_below(cur_g)))
 
     @property

@@ -18,7 +18,9 @@ pub struct GearProfile {
     pub max_subframes: usize,
 }
 
-pub const GEAR_LADDER: [GearProfile; 9] = [
+/// Legacy 9-rung wide ladder (`G0`, `N1`, `G1`–`G7`) used when talking to v0.4–v0.6.2 peers
+/// that do not advertise `FLAG_WIDE_G1H` (`0x01`).
+pub const GEAR_LADDER_LEGACY: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G0, narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
     // N1 bridge: NARROW_GEAR_LADDER's N1 thresholds (+5.0 / +6.5 dB in 400 Hz) less NARROW_SNR_OFFSET_DB.
     // Wide sessions keep short survival bridge bursts (48 B G0 / 128x2 B N1) so fades recover fast;
@@ -31,6 +33,22 @@ pub const GEAR_LADDER: [GearProfile; 9] = [
     GearProfile { gear_id: GearId::G5, narrow_mode: false, net_bps: 6750,  min_snr_db: 17.2,  upshift_snr_db: 18.8,  max_chunk_bytes: 832,  max_subframes: 5 },
     GearProfile { gear_id: GearId::G6, narrow_mode: false, net_bps: 9000,  min_snr_db: 21.5,  upshift_snr_db: 23.0,  max_chunk_bytes: 960,  max_subframes: 5 },
     GearProfile { gear_id: GearId::G7, narrow_mode: false, net_bps: 10500, min_snr_db: 24.0,  upshift_snr_db: 25.5,  max_chunk_bytes: 1080, max_subframes: 6 },
+];
+
+/// Full 10-rung v0.7 wide ladder (`G0`, `N1`, `G1`, `G1H`, `G2`–`G7`), unlocked automatically when
+/// both stations negotiate `FLAG_WIDE_G1H` (`0x01`). `G1H` (2400 Bd QPSK R=1/3, 1,200 bps) bridges
+/// the 3x `G1` (600 bps) -> `G2` (1,800 bps) weak-signal gap.
+pub const GEAR_LADDER: [GearProfile; 10] = [
+    GearProfile { gear_id: GearId::G0,  narrow_mode: true,  net_bps: 80,    min_snr_db: -10.0, upshift_snr_db: -99.0, max_chunk_bytes: 48,   max_subframes: 1 },
+    GearProfile { gear_id: GearId::N1,  narrow_mode: true,  net_bps: 240,   min_snr_db: -2.8,  upshift_snr_db: -1.3,  max_chunk_bytes: 128,  max_subframes: 2 },
+    GearProfile { gear_id: GearId::G1,  narrow_mode: false, net_bps: 600,   min_snr_db: -2.0,  upshift_snr_db: 0.0,   max_chunk_bytes: 128,  max_subframes: 2 },
+    GearProfile { gear_id: GearId::G1H, narrow_mode: false, net_bps: 1200,  min_snr_db: 2.0,   upshift_snr_db: 4.8,   max_chunk_bytes: 192,  max_subframes: 3 },
+    GearProfile { gear_id: GearId::G2,  narrow_mode: false, net_bps: 1800,  min_snr_db: 4.5,   upshift_snr_db: 6.5,   max_chunk_bytes: 256,  max_subframes: 4 },
+    GearProfile { gear_id: GearId::G3,  narrow_mode: false, net_bps: 3600,  min_snr_db: 10.0,  upshift_snr_db: 12.0,  max_chunk_bytes: 448,  max_subframes: 4 },
+    GearProfile { gear_id: GearId::G4,  narrow_mode: false, net_bps: 5400,  min_snr_db: 13.2,  upshift_snr_db: 14.6,  max_chunk_bytes: 640,  max_subframes: 5 },
+    GearProfile { gear_id: GearId::G5,  narrow_mode: false, net_bps: 6750,  min_snr_db: 17.2,  upshift_snr_db: 18.8,  max_chunk_bytes: 832,  max_subframes: 5 },
+    GearProfile { gear_id: GearId::G6,  narrow_mode: false, net_bps: 9000,  min_snr_db: 21.5,  upshift_snr_db: 23.0,  max_chunk_bytes: 960,  max_subframes: 5 },
+    GearProfile { gear_id: GearId::G7,  narrow_mode: false, net_bps: 10500, min_snr_db: 24.0,  upshift_snr_db: 25.5,  max_chunk_bytes: 1080, max_subframes: 6 },
 ];
 
 /// Legacy 4-rung 500 Hz Narrowband ladder (`G0`, `N1`–`N3`) used when talking to v0.5/v0.6 peers
@@ -69,6 +87,7 @@ impl GearProfile {
             return self.min_snr_db;
         }
         match self.gear_id {
+            GearId::G1H => 1.5,
             GearId::G2 => 4.5,
             GearId::G3 => 9.5,
             GearId::G4 => 13.0,
@@ -85,6 +104,7 @@ impl GearProfile {
             return self.upshift_snr_db;
         }
         match self.gear_id {
+            GearId::G1H => 3.2,
             GearId::G2 => 5.5,
             GearId::G3 => 10.5,
             GearId::G4 => 13.8,
@@ -104,6 +124,7 @@ impl GearProfile {
         }
         match self.gear_id {
             GearId::G1 => 4,
+            GearId::G1H => 5,
             GearId::G2 => 6,
             GearId::G3 => 8,
             GearId::G4 => 9,
@@ -119,12 +140,13 @@ pub fn gear_profile_for_mode(gear: GearId, narrow_session: bool) -> GearProfile 
     match gear {
         GearId::G0 => if narrow_session { NARROW_GEAR_LADDER[0] } else { GEAR_LADDER[0] },
         GearId::G1 => GEAR_LADDER[2],
-        GearId::G2 => GEAR_LADDER[3],
-        GearId::G3 => GEAR_LADDER[4],
-        GearId::G4 => GEAR_LADDER[5],
-        GearId::G5 => GEAR_LADDER[6],
-        GearId::G6 => GEAR_LADDER[7],
-        GearId::G7 => GEAR_LADDER[8],
+        GearId::G1H => GEAR_LADDER[3],
+        GearId::G2 => GEAR_LADDER[4],
+        GearId::G3 => GEAR_LADDER[5],
+        GearId::G4 => GEAR_LADDER[6],
+        GearId::G5 => GEAR_LADDER[7],
+        GearId::G6 => GEAR_LADDER[8],
+        GearId::G7 => GEAR_LADDER[9],
         GearId::N0 => NARROW_GEAR_LADDER[1],
         GearId::N1 => if narrow_session { NARROW_GEAR_LADDER[2] } else { GEAR_LADDER[1] },
         GearId::N1H => NARROW_GEAR_LADDER[3],
@@ -212,6 +234,11 @@ pub struct AcmController {
     /// When `false`, narrow sessions stay strictly on [`NARROW_GEAR_LADDER_LEGACY`] (`G0`, `N1`–`N3`)
     /// for 100% compatibility with v0.5/v0.6 stations.
     pub extended_narrow: bool,
+    /// When `true` (after `FLAG_WIDE_G1H` negotiation), wide sessions use the full 10-rung
+    /// [`GEAR_LADDER`] including intermediate `G1H` (1,200 bps QPSK R=1/3).
+    /// When `false`, wide sessions stay strictly on [`GEAR_LADDER_LEGACY`] (`G0`, `N1`, `G1`–`G7`)
+    /// for 100% compatibility with v0.4–v0.6.2 stations.
+    pub extended_wide: bool,
     configured_max_gear: GearId,
     pub min_idx: usize,
     pub max_idx: usize,
@@ -248,14 +275,20 @@ impl AcmController {
             && (initial_gear.is_narrow_v2_ext()
                 || min_gear.is_narrow_v2_ext()
                 || max_gear.is_narrow_v2_ext());
+        let extended_wide = !narrow_only
+            && (initial_gear.is_wide_v2_ext()
+                || min_gear.is_wide_v2_ext()
+                || max_gear.is_wide_v2_ext());
         let ladder: &[GearProfile] = if narrow_only {
             if extended_narrow {
                 &NARROW_GEAR_LADDER
             } else {
                 &NARROW_GEAR_LADDER_LEGACY
             }
-        } else {
+        } else if extended_wide {
             &GEAR_LADDER
+        } else {
+            &GEAR_LADDER_LEGACY
         };
         let find_idx = |g: GearId| ladder.iter().position(|p| p.gear_id == g);
 
@@ -274,7 +307,7 @@ impl AcmController {
             } else {
                 raw_min.max(g1_i)
             };
-            let max_i = find_idx(max_gear).unwrap_or(GEAR_LADDER.len() - 1).max(min_i);
+            let max_i = find_idx(max_gear).unwrap_or(ladder.len() - 1).max(min_i);
             let init_i = find_idx(initial_gear).unwrap_or(g2_i).clamp(min_i, max_i);
             (min_i, max_i, init_i)
         };
@@ -282,6 +315,7 @@ impl AcmController {
         Self {
             narrow_only,
             extended_narrow,
+            extended_wide,
             configured_max_gear: max_gear,
             min_idx,
             max_idx,
@@ -340,6 +374,33 @@ impl AcmController {
         self.current_idx = find_or_below(cur_g).clamp(self.min_idx, self.max_idx);
     }
 
+    /// Switch a wide controller between legacy 9-rung (`G0`, `N1`, `G1`–`G7`) and v0.7 10-rung
+    /// (`G0`, `N1`, `G1`, `G1H`, `G2`–`G7`) ladders while preserving active gear and bounds.
+    pub fn set_extended_wide(&mut self, enabled: bool) {
+        if self.narrow_only || self.extended_wide == enabled {
+            return;
+        }
+        let old_ladder = self.ladder();
+        let cur_g = old_ladder[self.current_idx].gear_id;
+        let min_g = old_ladder[self.min_idx].gear_id;
+
+        self.extended_wide = enabled;
+        let new_ladder = self.ladder();
+        let find_or_below = |g: GearId| -> usize {
+            if let Some(i) = new_ladder.iter().position(|p| p.gear_id == g) {
+                return i;
+            }
+            let target_snr = gear_profile_for_mode(g, false).min_snr_db;
+            new_ladder
+                .iter()
+                .rposition(|p| p.min_snr_db <= target_snr)
+                .unwrap_or(0)
+        };
+        self.min_idx = find_or_below(min_g);
+        self.max_idx = find_or_below(self.configured_max_gear).max(self.min_idx);
+        self.current_idx = find_or_below(cur_g).clamp(self.min_idx, self.max_idx);
+    }
+
     pub fn ladder(&self) -> &'static [GearProfile] {
         if self.narrow_only {
             if self.extended_narrow {
@@ -347,8 +408,10 @@ impl AcmController {
             } else {
                 &NARROW_GEAR_LADDER_LEGACY
             }
-        } else {
+        } else if self.extended_wide {
             &GEAR_LADDER
+        } else {
+            &GEAR_LADDER_LEGACY
         }
     }
 

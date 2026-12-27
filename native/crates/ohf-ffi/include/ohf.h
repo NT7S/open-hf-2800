@@ -93,7 +93,8 @@ enum {
     OHF_GEAR_N1H = 12,
     OHF_GEAR_N2H = 13,
     OHF_GEAR_N4  = 14,
-    OHF_GEAR_N5  = 15
+    OHF_GEAR_N5  = 15,
+    OHF_GEAR_G1H = 16
 };
 
 /** Receiver decode mode hint. */

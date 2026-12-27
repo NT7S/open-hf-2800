@@ -574,6 +574,14 @@ class L2ApiServer:
                 return {"ok": True, "cmd": cmd, "stream_id": stream_id, "side": side, "aborted": aborted}
             if cmd == "DGRAM_TX":
                 raw = base64.b64decode(req["data_b64"])
+                max_retries = _req_uint(req, "max_retries", 0, _U8_MAX)
+                if max_retries > 3:
+                    raise ValueError(f"'max_retries' must be in 0..=3, got {max_retries}")
+                retry_timeout_sec = _req_float(req, "retry_timeout_sec", None)
+                if retry_timeout_sec is not None and (
+                    not math.isfinite(retry_timeout_sec) or retry_timeout_sec < 2.0 or retry_timeout_sec > 60.0
+                ):
+                    raise ValueError(f"'retry_timeout_sec' must be in 2.0..=60.0, got {retry_timeout_sec}")
                 seq = self.engine.send_datagram(
                     dst_callsign=str(req.get("dst", "CQ")),
                     payload=raw,
@@ -584,6 +592,8 @@ class L2ApiServer:
                     ack_req=_req_bool(req, "ack_req", False),
                     carrier_hz=_req_float(req, "carrier_hz", None),
                     backoff_ms=_req_float(req, "backoff_ms", 0.0),
+                    max_retries=max_retries,
+                    retry_timeout_sec=retry_timeout_sec,
                 )
                 return {"ok": True, "cmd": cmd, "seq": seq}
             if cmd == "DGRAM_CANCEL":

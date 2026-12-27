@@ -2217,8 +2217,9 @@ mod tests {
         let mut dec = HarqPhyModem::default();
         let mut rng = TestRng(0x55AA_1234_9876_CAFE);
 
-        // 1. Pack / unpack round-trip across all 16 GearIds + CRC-24Q corruption rejection.
-        for (i, &g) in GearId::ALL.iter().enumerate() {
+        // 1. Pack / unpack round-trip across all 16 4-bit ShortSack GearIds + CRC-24Q corruption rejection.
+        //    (Wide-only v0.7 `G1H` is never valid in a 500 Hz narrow Short-SACK and maps defensively to `G1`.)
+        for (i, g) in GearId::ALL.iter().copied().filter(|&g| g != GearId::G1H).enumerate() {
             let ss = ShortSack {
                 session_id: 0x1234 ^ (i as u16 * 37),
                 ack_seq: 0x0555 + i as u16,
@@ -2820,5 +2821,86 @@ mod tests {
             r2.harq_rv_count,
             r2.est_snr_db
         );
+    }
+
+    #[test]
+    fn g1h_wide_qpsk_r13_encodes_decodes_harq_and_header_wire_code() {
+        let modem = HarqPhyModem::default();
+        let payload = b"v0.7 wire-freeze intermediate wide gear G1H (2400Bd QPSK R1/3 1200bps) payload test!";
+
+        // 1. L1 Wire v2 header code disambiguation: (narrow=0, wire_idx=8) = G1H vs (narrow=1, wire_idx=8) = N1.
+        let tx0 = modem
+            .encode_harq_burst(payload, GearId::G1H, "NT7S", 701, 0, USB_CARRIER_HZ as f64, -1.5)
+            .expect("G1H RV0 encode");
+        assert!(!tx0.header.narrow_mode);
+        assert_eq!(tx0.header.gear_id, GearId::G1H);
+        let raw_hdr = pack_header(&tx0.header).expect("pack G1H header");
+        assert_eq!(raw_hdr[0], 0x42);
+        assert_eq!(raw_hdr[1] & 0x40, 0x00, "G1H must keep HDR_FLAG_NARROW=0");
+        assert_eq!(raw_hdr[1] & 0x0F, 8, "G1H must occupy unused wide wire_idx=8");
+        let unpacked = unpack_header(&raw_hdr).expect("unpack G1H header");
+        assert_eq!(unpacked.gear_id, GearId::G1H);
+        assert!(!unpacked.narrow_mode);
+        assert_eq!(GearId::from_wire(8, true), Some(GearId::N1));
+        assert_eq!(GearId::from_wire(8, false), Some(GearId::G1H));
+        assert_eq!(GearId::from_wire(9, false), None);
+        assert_eq!(GearId::from_wire(1, true), None);
+        assert_eq!(GearId::from_wire(16, false), None);
+        assert_eq!(GearId::from_wire(16, true), None);
+
+        // 2. Clean +1.5 dB AWGN RV0 decode (well below G2's +2.7 dB cliff!).
+        let mut rng = TestRng(0x6148_2026_0001);
+        let iq0 = channel(&tx0.baseband_iq, Some(1.5), None, &mut rng);
+        let mut dec = HarqPhyModem::default();
+        let r0 = dec.decode_harq_baseband(&iq0, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(
+            r0.header_ok && r0.payload_ok && r0.payload == payload && r0.header.as_ref().unwrap().gear_id == GearId::G1H,
+            "G1H must decode cleanly at +1.5 dB AWGN (hdr={}, ok={}, snr={:.1})",
+            r0.header_ok,
+            r0.payload_ok,
+            r0.est_snr_db
+        );
+
+        // 3. IR-HARQ RV0+RV1 soft combining at -1.0 dB AWGN (right below G1H RV0 cliff).
+        let tx1 = modem
+            .encode_harq_burst(payload, GearId::G1H, "NT7S", 702, 1, USB_CARRIER_HZ as f64, -1.5)
+            .expect("G1H RV1 encode");
+        let tx0b = modem
+            .encode_harq_burst(payload, GearId::G1H, "NT7S", 702, 0, USB_CARRIER_HZ as f64, -1.5)
+            .expect("G1H RV0b encode");
+        let mut dec_h = HarqPhyModem::default();
+        let iq_a = channel(&tx0b.baseband_iq, Some(-1.0), None, &mut rng);
+        let iq_b = channel(&tx1.baseband_iq, Some(-1.0), None, &mut rng);
+        let ra = dec_h.decode_harq_baseband(&iq_a, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(ra.header_ok, "G1H RV0 header must decode at -1.0 dB AWGN");
+        let rb = dec_h.decode_harq_baseband(&iq_b, DecodeMode::Wide, 250.0, None, 3, USB_CARRIER_HZ as f64);
+        assert!(
+            rb.header_ok && rb.payload_ok && rb.payload == payload,
+            "G1H RV0+RV1 must decode at -1.0 dB AWGN (hdr={}, ok={})",
+            rb.header_ok,
+            rb.payload_ok
+        );
+
+        // 4. Short-SACK defensive mapping: wide G1H falls back to G1 (never wraps 16 & 0xF -> G0).
+        let ss = ShortSack {
+            session_id: 0x1234,
+            ack_seq: 10,
+            ok: true,
+            next_rv: 0,
+            sub_count: 1,
+            ack_bitmap: 1,
+            rec_gear: GearId::G1H,
+            snr_db: Some(2.0),
+            evm_db: Some(-10.0),
+            robust_bpsk: false,
+        };
+        let packed = pack_short_sack(&ss);
+        assert_eq!(
+            packed[5] & 0x0F,
+            1,
+            "ShortSack must encode G1H as G1 nibble 1 (never wrap 16 & 0x0F -> 0)"
+        );
+        let up = unpack_short_sack(&packed).expect("ShortSack unpack");
+        assert_eq!(up.rec_gear, GearId::G1);
     }
 }

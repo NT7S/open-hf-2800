@@ -195,7 +195,10 @@ impl StreamId {
     }
 }
 
-/// Wire gear index (`0..=15`) matching L1 Wire v2 (`0x42`).
+/// Wire gear index (`0..=15` in L1 Wire v2 `0x42`, qualified by `HDR_FLAG_NARROW`).
+///
+/// Note: `G1H` uses enum discriminant `16` (preserving existing FFI/ABI values `0..=15`), and
+/// encodes on the L1 wire as `(narrow_mode = false, wire_idx = 8)` (an unused wide-mode index).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GearId {
@@ -215,12 +218,14 @@ pub enum GearId {
     N2H = 13,
     N4 = 14,
     N5 = 15,
+    G1H = 16,
 }
 
 impl GearId {
-    pub const ALL: [GearId; 16] = [
+    pub const ALL: [GearId; 17] = [
         Self::G0,
         Self::G1,
+        Self::G1H,
         Self::G2,
         Self::G3,
         Self::G4,
@@ -236,6 +241,33 @@ impl GearId {
         Self::N4,
         Self::N5,
     ];
+
+    /// 4-bit L1 Wire v2 (`0x42`) gear index (`0..=15`), qualified on air by `HDR_FLAG_NARROW`.
+    /// `G1H` shares wire index `8` with `N1` under `narrow_mode = false` (disjoint from `N1`'s
+    /// `narrow_mode = true`).
+    pub const fn wire_idx(self) -> u8 {
+        match self {
+            Self::G1H => 8,
+            _ => self as u8,
+        }
+    }
+
+    /// Decode a 4-bit L1 Wire v2 (`0x42`) gear index combined with `narrow_mode`.
+    /// Enforces 4-bit range (`0..=15`) and `OHF-001` Section 4.1 mode consistency (`narrow == g.is_narrow()`).
+    pub fn from_wire(idx: u8, narrow: bool) -> Option<Self> {
+        if idx > 15 {
+            return None;
+        }
+        if !narrow && idx == 8 {
+            return Some(Self::G1H);
+        }
+        let g = Self::from_idx(idx)?;
+        if g.is_narrow() == narrow {
+            Some(g)
+        } else {
+            None
+        }
+    }
 
     pub fn from_idx(idx: u8) -> Option<Self> {
         match idx {
@@ -255,6 +287,7 @@ impl GearId {
             13 => Some(Self::N2H),
             14 => Some(Self::N4),
             15 => Some(Self::N5),
+            16 => Some(Self::G1H),
             _ => None,
         }
     }
@@ -263,6 +296,7 @@ impl GearId {
         match s.trim().to_ascii_uppercase().as_str() {
             "G0" => Some(Self::G0),
             "G1" => Some(Self::G1),
+            "G1H" => Some(Self::G1H),
             "G2" => Some(Self::G2),
             "G3" => Some(Self::G3),
             "G4" => Some(Self::G4),
@@ -285,6 +319,7 @@ impl GearId {
         match self {
             Self::G0 => "G0",
             Self::G1 => "G1",
+            Self::G1H => "G1H",
             Self::G2 => "G2",
             Self::G3 => "G3",
             Self::G4 => "G4",
@@ -324,6 +359,12 @@ impl GearId {
             self,
             Self::N0 | Self::N1H | Self::N2H | Self::N4 | Self::N5
         )
+    }
+
+    /// True for v0.7 extended wide gears (`G1H`) that require peer `FLAG_WIDE_G1H` capability
+    /// negotiation (legacy v0.4–v0.6.2 stations only know wide `G1`–`G7`).
+    pub fn is_wide_v2_ext(self) -> bool {
+        matches!(self, Self::G1H)
     }
 
     pub fn is_wide(self) -> bool {
@@ -374,7 +415,7 @@ pub fn amateur_band_for_freq_hz(freq_hz: f64) -> Option<&'static str> {
 
 #[cfg(test)]
 mod band_tests {
-    use super::amateur_band_for_freq_hz;
+    use super::{amateur_band_for_freq_hz, GearId};
 
     #[test]
     fn adif_band_edges() {
@@ -384,5 +425,65 @@ mod band_tests {
         assert_eq!(amateur_band_for_freq_hz(14_115_000.0), Some("20m"));
         assert_eq!(amateur_band_for_freq_hz(10_000_000.0), None);
         assert_eq!(amateur_band_for_freq_hz(f64::NAN), None);
+    }
+
+    #[test]
+    fn gear_id_from_wire_matches_ohf_001_table() {
+        // Exhaustive check of all (0..=16) x (wide/narrow) L1 Wire v2 header codes per OHF-001.
+        let expected_wide: [Option<GearId>; 17] = [
+            None,             // 0 = G0 (narrow only)
+            Some(GearId::G1), // 1
+            Some(GearId::G2), // 2
+            Some(GearId::G3), // 3
+            Some(GearId::G4), // 4
+            Some(GearId::G5), // 5
+            Some(GearId::G6), // 6
+            Some(GearId::G7), // 7
+            Some(GearId::G1H),// 8 (wide disambiguation)
+            None,             // 9 = N2
+            None,             // 10 = N3
+            None,             // 11 = N0
+            None,             // 12 = N1H
+            None,             // 13 = N2H
+            None,             // 14 = N4
+            None,             // 15 = N5
+            None,             // 16 out of 4-bit wire range
+        ];
+        let expected_narrow: [Option<GearId>; 17] = [
+            Some(GearId::G0),  // 0
+            None,              // 1 = G1
+            None,              // 2 = G2
+            None,              // 3 = G3
+            None,              // 4 = G4
+            None,              // 5 = G5
+            None,              // 6 = G6
+            None,              // 7 = G7
+            Some(GearId::N1),  // 8 (narrow disambiguation)
+            Some(GearId::N2),  // 9
+            Some(GearId::N3),  // 10
+            Some(GearId::N0),  // 11
+            Some(GearId::N1H), // 12
+            Some(GearId::N2H), // 13
+            Some(GearId::N4),  // 14
+            Some(GearId::N5),  // 15
+            None,              // 16 out of 4-bit wire range
+        ];
+        for idx in 0u8..=16u8 {
+            assert_eq!(
+                GearId::from_wire(idx, false),
+                expected_wide[idx as usize],
+                "wide from_wire({idx}, false)"
+            );
+            assert_eq!(
+                GearId::from_wire(idx, true),
+                expected_narrow[idx as usize],
+                "narrow from_wire({idx}, true)"
+            );
+        }
+        // Round-trip every GearId through wire_idx() + is_narrow().
+        for idx in 0u8..=16u8 {
+            let g = GearId::from_idx(idx).expect("valid GearId index");
+            assert_eq!(GearId::from_wire(g.wire_idx(), g.is_narrow()), Some(g));
+        }
     }
 }

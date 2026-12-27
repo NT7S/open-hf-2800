@@ -157,7 +157,7 @@ Produced from a 48,000 Hz sliding overlapped **4096-point Blackman-Harris real F
 | Offset | Size | Type | Field | Description |
 | :---: | :---: | :--- | :--- | :--- |
 | `0` | 8 | `u64` | `ts_us` | Decode timestamp (µs) |
-| `8` | 1 | `u8` | `gear_idx` | Wire gear index (`0..=10`: `G0..G7`, `N1..N3`) |
+| `8` | 1 | `u8` | `gear_idx` | Internal gear index (`0..=16`: `G0..G7`, `N1..N3`, Phase B `N0`/`N1H`/`N2H`/`N4`/`N5`, v0.7 `G1H = 16`) |
 | `9` | 1 | `u8` | `rv` | HARQ redundancy version (`0..=3`) |
 | `10` | 2 | `u16` | `n_pts` | Number of `(I, Q)` pairs following (capped at `512`) |
 | `12` | 4 | `f32` | `carrier_hz` | Burst audio carrier frequency (Hz) |
@@ -173,7 +173,7 @@ Produced from a 48,000 Hz sliding overlapped **4096-point Blackman-Harris real F
 | `16` | 4 | `f32` | `carrier_hz` | Audio center frequency (Hz) |
 | `20` | 4 | `f32` | `bw_hz` | Occupied bandwidth (`2600.0` Wide or `450.0` Narrow) |
 | `24` | 4 | `f32` | `snr_db` | Estimated SNR (dB) |
-| `28` | 1 | `u8` | `gear_idx` | Wire gear index (`0..=10`) |
+| `28` | 1 | `u8` | `gear_idx` | Internal gear index (`0..=16`: `G0..G7`, `N1..N3`, Phase B `N0`/`N1H`/`N2H`/`N4`/`N5`, v0.7 `G1H = 16`) |
 | `29` | 1 | `u8` | `tag_flags` | `bit0=BEACON`, `bit1=CRC_OK`, `bit2=NARROW`, `bit3=TO_US` |
 | `30` | 1 | `u8` | `callsign_len` | UTF-8 byte length of `callsign` |
 | `31` | 1 | `u8` | `label_len` | UTF-8 byte length of short annotation (`label`, e.g. `"CQ CN85"` or `"G4 +18dB"`) |

@@ -77,6 +77,7 @@ class UWSCFDEWaveform(WaveformBase):
         return [
             GearSpec("G0", "Narrow 400Bd pi/2-BPSK R1/3", "pi2_bpsk", 1.0 / 3.0, narrow_mode=True),
             GearSpec("G1", "Wide 2400Bd pi/2-BPSK R1/3", "pi2_bpsk", 1.0 / 3.0, narrow_mode=False),
+            GearSpec("G1H", "Wide 2400Bd QPSK R1/3", "qpsk", 1.0 / 3.0, narrow_mode=False),
             GearSpec("G2", "Wide 2400Bd QPSK R1/2", "qpsk", 1.0 / 2.0, narrow_mode=False),
             GearSpec("G3", "Wide 2400Bd 8-PSK R2/3", "8psk", 2.0 / 3.0, narrow_mode=False),
             GearSpec("G4", "Wide 2400Bd 16-APSK R3/4", "16apsk", 3.0 / 4.0, narrow_mode=False),

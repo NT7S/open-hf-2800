@@ -477,6 +477,7 @@ pub fn gen_ohf_burst_signal(
         GearId::N1 => 96,
         GearId::N2 => 160,
         GearId::G1 => 256,
+        GearId::G1H => 384,
         GearId::G2 => 512,
         _ => 768,
     };

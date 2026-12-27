@@ -9,7 +9,7 @@
 
 `open-hf-2800` Layer 1 Wire v2 (`0x42`) is a single-carrier **Unique-Word Single-Carrier Frequency-Domain Equalization (UW-SC-FDE)** waveform designed for HF SSB audio passbands (300–3000 Hz) and SDR I/Q transceivers under 47 CFR § 97.307(f)(3) (≤ 2.8 kHz wide) and § 97.221(c)(2) (≤ 500 Hz narrow).
 
-| Parameter | Wide Mode (`G1`–`G7`) | Narrow Mode (`G0`, `N0`, `N1`–`N5`, `N1H`, `N2H`) |
+| Parameter | Wide Mode (`G1`, `G1H`, `G2`–`G7`) | Narrow Mode (`G0`, `N0`, `N1`–`N5`, `N1H`, `N2H`) |
 | :--- | :---: | :---: |
 | Audio Sample Rate (`AUDIO_FS_HZ`) | `48,000 Hz` (real) | `48,000 Hz` (real) |
 | Complex Baseband Rate (`BASEBAND_FS_HZ`) | `19,200 Hz` | `19,200 Hz` |
@@ -26,21 +26,22 @@
 | Header Blocks (`hdr_blocks`, exact `576` symbols) | `6` | `24` |
 | Preamble Length (`preamble_symbols`) | `256` | `256` |
 
-## 2. Operational Gear Table (`0..=15`)
+## 2. Operational Gear Table (`0..=15` Wire Index + Wide `G1H`)
 
-Each burst carries a 4-bit gear index in its `BurstHeader`. Narrow gears `11..=15` (OHF500 Phase B) keep the fixed `24/16` narrow header geometry so all receivers acquire the preamble and header identically, and switch to per-gear `payload_n_data` blocks immediately after the 24th header block:
+Each burst carries a 4-bit wire gear index (`bits 3..0`) qualified by `narrow_mode` (`bit 6`) in its `BurstHeader`. Narrow gears `11..=15` (OHF500 Phase B) keep the fixed `24/16` narrow header geometry so all receivers acquire the preamble and header identically, and switch to per-gear `payload_n_data` blocks immediately after the 24th header block. Wide gear `G1H` (v0.7, 2400 Bd QPSK `R = 1/3`, 1,200 bps) occupies the unused wide-mode wire code `(narrow_mode = 0, wire_idx = 8)` (internal catalog index `16`):
 
-| Index | Gear | Mode | Baud | `payload_n_data` | Modulation | Bits/Sym (`m`) | LDPC Rate | `K` (bits) | `N` (RV0/3) | Ext Bits (RV1/2) |
+| Wire Index | Gear | Mode | Baud | `payload_n_data` | Modulation | Bits/Sym (`m`) | LDPC Rate | `K` (bits) | `N` (RV0/3) | Ext Bits (RV1/2) |
 | :---: | :---: | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
 | `0` | `G0` | Narrow | 400 | `24` | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
 | `1` | `G1` | Wide | 2400 | `96` | `π/2-BPSK` | 1 | `1/3` | 192 | 576 | 288 |
+| `8` *(wide)* | `G1H` | Wide | 2400 | `96` | `QPSK` | 2 | `1/3` | 192 | 576 | 288 |
 | `2` | `G2` | Wide | 2400 | `96` | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
 | `3` | `G3` | Wide | 2400 | `96` | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
 | `4` | `G4` | Wide | 2400 | `96` | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
 | `5` | `G5` | Wide | 2400 | `96` | `32-APSK` | 5 | `3/4` | 432 | 576 | 288 |
 | `6` | `G6` | Wide | 2400 | `96` | `64-APSK` | 6 | `5/6` | 480 | 576 | 288 |
 | `7` | `G7` | Wide | 2400 | `96` | `128-APSK` | 7 | `5/6` | 480 | 576 | 288 |
-| `8` | `N1` | Narrow | 400 | `24` | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
+| `8` *(narrow)* | `N1` | Narrow | 400 | `24` | `QPSK` | 2 | `1/2` | 288 | 576 | 288 |
 | `9` | `N2` | Narrow | 400 | `24` | `8-PSK` | 3 | `2/3` | 384 | 576 | 288 |
 | `10` | `N3` | Narrow | 400 | `24` | `16-APSK` | 4 | `3/4` | 432 | 576 | 288 |
 | `11` | `N0` | Narrow | 400 | `32` | `QPSK` | 2 | `1/3` | 192 | 576 | 288 |
@@ -49,7 +50,7 @@ Each burst carries a 4-bit gear index in its `BurstHeader`. Narrow gears `11..=1
 | `14` | `N4` | Narrow | 400 | `48` | `32-APSK` | 5 | `2/3` | 384 | 576 | 288 |
 | `15` | `N5` | Narrow | 400 | `48` | `64-APSK` | 6 | `5/6` | 480 | 576 | 288 |
 
-Gears `11..=15` are only transmitted in connected narrow sessions after both peers negotiate `FLAG_NARROW_V2` (`OHF-003` Section 3.3). Legacy v0.5/v0.6 receivers reject indices `11..=15` and remain on `G0`, `N1`–`N3`.
+Gears `11..=15` are only transmitted in connected narrow sessions after both peers negotiate `FLAG_NARROW_V2` (`OHF-003` Section 3.3). Legacy v0.5/v0.6 receivers reject indices `11..=15` and remain on `G0`, `N1`–`N3`. Wide gear `G1H` (`narrow_mode = 0, wire_idx = 8`) is only transmitted in connected wide sessions after both peers negotiate `FLAG_WIDE_G1H` (`0x01`, `OHF-003` Section 3.3); legacy v0.4–v0.6.2 receivers reject `(narrow_mode = 0, wire_idx = 8)` as inconsistent with `N1` and remain on `G1`–`G7`.
 
 ## 3. Checksums & Primitive Encodings
 
@@ -93,7 +94,9 @@ Byte  1     : gear_flags
                 bit 7   : 0 (data burst)
                 bit 6   : narrow_mode (1 = Narrow 400 Bd, 0 = Wide 2400 Bd)
                 bits 5..4: rv (redundancy version 0..=3)
-                bits 3..0: gear_id (0..=15)
+                bits 3..0: wire_gear_idx (0..=15; decoded together with bit 6 `narrow_mode`:
+                           `narrow_mode = 0, wire_gear_idx = 8` selects `G1H`; `0` and `9..=15` with
+                           `narrow_mode = 0` and `1..=7` with `narrow_mode = 1` are invalid)
 Bytes 2..9  : src callsign (8 bytes, Section 3.2, spare = 0)
 Byte  10    : n_payload_blocks (1..=255)
 Bytes 11..12: payload_len (u16 big-endian, uncompressed/L2 byte length BEFORE 4-byte CRC-32)
