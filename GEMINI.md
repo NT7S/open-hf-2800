@@ -2586,6 +2586,16 @@ below ran on this review host with cargo/rustc 1.100.1.
   that window. The updated test now asserts the marker starts past the clip
   and then scrolls it into view (`deep_snr_tab.rs` lines 2512–2546), because
   the Heard pane is the left 58% of the tab.
+- **Low:** a legacy `OHFD_TX` reply with no `tx_id` is stored as
+  `tx_id == 0`. `upsert_ohfd_tx` merges an existing row only when
+  `tx_id != 0` (`state.rs` lines 1597–1598), so each such reply appends
+  another row. A probe on this head recorded two successful replies with
+  empty `extra`: the log became two rows, both
+  `(tx_id=0, state=sending)`. The legacy status fallback then closes only
+  the newest `tx_id == 0` sending row (`state.rs` lines 2050–2057), so an
+  earlier legacy row can stay `SENDING`. The current daemon assigns
+  `tx_id` from 1 (`ohfd.rs` lines 1041–1042). This path is the legacy
+  reply the PR says the log supports.
 - GitHub CI packaging on `7113240`: macOS ARM64 smoke was cancelled at
   6:41 PM PT with no runner assigned (`runner_id` 0, no steps).
 
