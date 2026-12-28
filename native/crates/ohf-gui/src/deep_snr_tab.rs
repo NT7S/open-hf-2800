@@ -125,6 +125,49 @@ pub fn show_deep_snr_tab(
     center_err: &mut Option<String>,
     is_connected: bool,
 ) {
+    let _ = show_deep_snr_tab_inner(ui, ctrl, tab, center_input, center_err, is_connected);
+}
+
+fn show_deep_snr_tab_inner(
+    ui: &mut egui::Ui,
+    ctrl: &Arc<AppController>,
+    tab: &mut DeepSnrTabState,
+    center_input: &mut String,
+    center_err: &mut Option<String>,
+    is_connected: bool,
+) -> egui::scroll_area::ScrollAreaOutput<f32> {
+    let viewport_size = egui::vec2(
+        ui.available_width().max(320.0),
+        ui.available_height().max(0.0),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("deep_snr_tab_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            show_deep_snr_tab_contents(
+                ui,
+                viewport_size,
+                ctrl,
+                tab,
+                center_input,
+                center_err,
+                is_connected,
+            )
+        })
+}
+
+fn show_deep_snr_tab_contents(
+    ui: &mut egui::Ui,
+    viewport_size: egui::Vec2,
+    ctrl: &Arc<AppController>,
+    tab: &mut DeepSnrTabState,
+    center_input: &mut String,
+    center_err: &mut Option<String>,
+    is_connected: bool,
+) -> f32 {
+    let viewport_w = viewport_size.x;
+    let viewport_h = viewport_size.y;
+    let content_top = ui.cursor().top();
     let mut deferred_cfg: Option<(Option<bool>, Option<f32>)> = None;
     let mut deferred_tx: Option<(String, bool, String, Option<f32>)> = None;
     let mut deferred_repeat_start: Option<OhfdRepeatConfig> = None;
@@ -371,7 +414,7 @@ pub fn show_deep_snr_tab(
     // 2. Zoomed Slow-Scroll OHFD Waterfall & Fine Spectrum Scope
     let avail_w = ui.available_width().max(320.0);
     let spec_h = 68.0;
-    let wf_h = (ui.available_height() * 0.42).clamp(120.0, 240.0);
+    let wf_h = (viewport_h * 0.38).clamp(120.0, 240.0);
 
     // Fine Spectrum
     let (spec_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, spec_h), Sense::hover());
@@ -1277,50 +1320,91 @@ pub fn show_deep_snr_tab(
         });
     });
 
-    egui::ScrollArea::vertical()
-        .id_salt("ohfd_heard_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if records.is_empty() {
-                ui.label(
-                    RichText::new("No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...")
-                        .color(Color32::from_rgb(145, 160, 180)),
-                );
-                return;
-            }
-            egui::Grid::new("ohfd_heard_table")
-                .num_columns(10)
-                .striped(true)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    for h in [
-                        "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
-                        "Audio Hz", "Payload",
-                    ] {
-                        ui.label(RichText::new(h).strong().monospace().size(10.5));
-                    }
-                    ui.end_row();
+    let remaining_h =
+        viewport_h - (ui.cursor().top() - content_top) - ui.spacing().item_spacing.y;
+    let heard_max_w = ui.available_width().min(viewport_w).max(320.0);
+    // The 9 fixed metadata columns + Grid spacing occupy ~565 px; give Payload the remaining width
+    // (minimum 220 px) and wrap long telemetry strings so 920 px windows never clip payloads.
+    let payload_wrap_w = (heard_max_w - 575.0).max(220.0);
+    let heard_scroll = if remaining_h >= 180.0 {
+        // Tall/desktop viewport: keep controls pinned and let the table fill all remaining height.
+        egui::ScrollArea::new([true, true])
+            .id_salt("ohfd_heard_scroll")
+            .max_width(heard_max_w)
+            .max_height(remaining_h)
+            .auto_shrink([false, true])
+    } else {
+        // Compact laptop viewport: avoid nested vertical ScrollArea fighting trackpad/wheel scroll
+        // with the outer tab ScrollArea; keep horizontal scrolling bounded to viewport width.
+        egui::ScrollArea::new([true, false])
+            .id_salt("ohfd_heard_scroll")
+            .max_width(heard_max_w)
+            .auto_shrink([false, true])
+    };
+    let heard_out = heard_scroll.show(ui, |ui| {
+        if records.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...",
+                )
+                .color(Color32::from_rgb(145, 160, 180)),
+            );
+            return;
+        }
+        egui::Grid::new("ohfd_heard_table")
+            .num_columns(10)
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for h in [
+                    "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
+                    "Audio Hz", "Payload",
+                ] {
+                    ui.label(RichText::new(h).strong().monospace().size(10.5));
+                }
+                ui.end_row();
 
-                    for r in &records {
-                        let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
-                        let pwr = r
-                            .power_dbm
-                            .map(|p| format!("{p:+} dBm"))
-                            .unwrap_or_else(|| "N/A".to_owned());
-                        ui.label(RichText::new(ts).monospace().size(10.5));
-                        ui.label(RichText::new(&r.tier).monospace().size(10.5).color(Color32::from_rgb(245, 195, 85)));
-                        ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
-                        ui.label(RichText::new(r.grid.as_deref().unwrap_or("NO_FIX")).monospace().size(10.5));
-                        ui.label(RichText::new(pwr).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:+.1} dB", r.snr_2500_db)).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min)).monospace().size(10.5));
-                        ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
-                        ui.label(RichText::new(format!("{:.1}", r.carrier_hz)).monospace().size(10.5));
-                        ui.label(RichText::new(r.payload_summary()).monospace().size(10.5));
-                        ui.end_row();
-                    }
-                });
-        });
+                for r in &records {
+                    let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
+                    let pwr = r
+                        .power_dbm
+                        .map(|p| format!("{p:+} dBm"))
+                        .unwrap_or_else(|| "N/A".to_owned());
+                    ui.label(RichText::new(ts).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(&r.tier)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(245, 195, 85)),
+                    );
+                    ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
+                    ui.label(
+                        RichText::new(r.grid.as_deref().unwrap_or("NO_FIX"))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(pwr).monospace().size(10.5));
+                    ui.label(RichText::new(format!("{:+.1} dB", r.snr_2500_db)).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
+                    ui.label(RichText::new(format!("{:.1}", r.carrier_hz)).monospace().size(10.5));
+                    ui.scope(|ui| {
+                        ui.set_max_width(payload_wrap_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(r.payload_summary()).monospace().size(10.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.end_row();
+                }
+            });
+    });
 
     // Apply deferred actions outside locks
     if let Some(fac) = set_slow_factor {
@@ -1366,6 +1450,7 @@ pub fn show_deep_snr_tab(
     if dump_clicked {
         ctrl.dump_ohfd_capture();
     }
+    heard_out.inner_rect.height()
 }
 
 #[cfg(test)]
@@ -1499,6 +1584,389 @@ mod tests {
             assert!(
                 max_right <= panel_right + 0.5,
                 "win_w={win_w}: Deep-SNR tab content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
+            );
+        }
+    }
+
+    fn seed_ohfd_records(ctrl: &AppController, count: usize) {
+        let mut st = ctrl.state.lock().unwrap();
+        for i in 0..count {
+            st.ohfd_rx_log.push_back(OhfdRxRecord {
+                ts_utc: format!("2026-12-27T23:{:02}:{:02}.000Z", (i / 60) % 60, i % 60),
+                tier: "OHFD30".to_owned(),
+                full_callsign: format!("NT7S-{i}"),
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(10),
+                seq: (i % 8) as u8,
+                schema: 0,
+                payload: Default::default(),
+                carrier_hz: 2600.0 + (i as f32 * 0.5),
+                rf_freq_hz: Some(14_087_600.0),
+                snr_2500_db: -18.5,
+                drift_hz_per_min: 0.12,
+                decoder_stage: "BP".to_owned(),
+                raw_hex: "00".to_owned(),
+            });
+        }
+    }
+
+    fn find_painted_text_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Vec<(egui::Rect, egui::Rect)> {
+        fn walk(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            needle: &str,
+            out: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        out.push((ts.visual_bounding_rect(), clip));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, clip, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, needle, &mut out);
+        }
+        out
+    }
+
+    struct DeepSnrTestHarness {
+        ctx: egui::Context,
+        screen: egui::Rect,
+        t: f64,
+        ctrl: Arc<AppController>,
+        tab: DeepSnrTabState,
+        center_input: String,
+        center_err: Option<String>,
+    }
+
+    impl DeepSnrTestHarness {
+        fn new(ctrl: Arc<AppController>, width: f32, height: f32) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
+                t: 0.0,
+                ctrl,
+                tab: DeepSnrTabState::default(),
+                center_input: "2600".to_owned(),
+                center_err: None,
+            }
+        }
+
+        fn run_frame(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (
+            Vec<egui::epaint::ClippedShape>,
+            egui::scroll_area::ScrollAreaOutput<f32>,
+            egui::Rect,
+        ) {
+            self.t += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.t),
+                events,
+                ..Default::default()
+            };
+            let mut outer_so = None;
+            let mut tab_rect = egui::Rect::NOTHING;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // Realistic window chrome matching OhfGuiApp: top HUD (~56 px) + default 270 px
+                    // RF deck + splitter + tab bar.
+                    ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 56.0 + 270.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Deep-SNR (OHFD)");
+                    });
+                    ui.separator();
+                    tab_rect = ui.available_rect_before_wrap();
+                    outer_so = Some(show_deep_snr_tab_inner(
+                        ui,
+                        &self.ctrl,
+                        &mut self.tab,
+                        &mut self.center_input,
+                        &mut self.center_err,
+                        true,
+                    ));
+                });
+            });
+            out.textures_delta.clear();
+            (out.shapes, outer_so.unwrap(), tab_rect)
+        }
+    }
+
+    #[test]
+    fn deep_snr_tab_default_1240x820_with_chrome_reveals_hop_bands_and_last_decode() {
+        // Default 1240 x 820 window with top HUD + 270 px RF deck + tab bar (~440 px tab viewport)
+        // and 25 populated decodes ("NT7S-0" is the oldest / bottom-most row).
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        seed_ohfd_records(&ctrl, 25);
+        let mut h = DeepSnrTestHarness::new(ctrl, 1240.0, 820.0);
+
+        let (_, _, tab_rect) = h.run_frame(vec![]);
+        let (_, so1, _) = h.run_frame(vec![]);
+        let max_scroll = (so1.content_size.y - so1.inner_rect.height()).max(0.0);
+        assert!(
+            max_scroll > 200.0,
+            "expected populated default 1240x820 window to overflow tab viewport (content={:.1}, viewport={:.1})",
+            so1.content_size.y,
+            so1.inner_rect.height()
+        );
+
+        // Scroll downward in steps hovering the lower half of the tab so we verify:
+        // (1) Hop Bands becomes fully visible inside tab_rect,
+        // (2) nested Heard table does not hijack vertical scroll on compact viewports, and
+        // (3) the bottom-most decode row ("NT7S-0") becomes visibly painted inside tab_rect.
+        let hover_lower = egui::pos2(tab_rect.center().x, tab_rect.bottom() - 36.0);
+        let mut hop_bands_visible = false;
+        let mut shapes = Vec::new();
+        let mut scrolled_y = 0.0_f32;
+        for _ in 0..10 {
+            let _ = h.run_frame(vec![
+                egui::Event::PointerMoved(hover_lower),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -(max_scroll / 6.0 + 40.0)),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ]);
+            for _ in 0..4 {
+                let (s, so, _) = h.run_frame(vec![]);
+                shapes = s;
+                scrolled_y = so.state.clamped_offset().y;
+                if find_painted_text_rects(&shapes, "Hop Bands").iter().any(|(r, c)| {
+                    r.intersects(*c)
+                        && r.top() >= tab_rect.top() - 1.0
+                        && r.bottom() <= tab_rect.bottom() + 1.0
+                }) {
+                    hop_bands_visible = true;
+                }
+            }
+        }
+        assert!(
+            hop_bands_visible,
+            "Hop Bands header must become fully visible inside tab_rect ({tab_rect:?}) on default 1240x820 window"
+        );
+        assert!(
+            scrolled_y >= max_scroll - 1.0,
+            "expected outer ScrollArea to reach bottom (max_scroll={max_scroll:.1}), got offset.y={scrolled_y:.1}"
+        );
+        let last_row_hits = find_painted_text_rects(&shapes, "NT7S-0");
+        assert!(
+            last_row_hits.iter().any(|(r, c)| {
+                r.intersects(*c)
+                    && r.top() >= tab_rect.top() - 1.0
+                    && r.bottom() <= tab_rect.bottom() + 2.0
+            }),
+            "bottom-most decode row NT7S-0 must be visibly painted inside tab_rect ({tab_rect:?}); hits={last_row_hits:?}"
+        );
+    }
+
+    #[test]
+    fn deep_snr_tab_fills_remaining_height_without_outer_scroll_on_tall_desktop() {
+        // Tall 1440p desktop window with realistic HUD + 270 px RF deck + tab bar (~880 px tab area).
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        seed_ohfd_records(&ctrl, 30);
+        let mut h = DeepSnrTestHarness::new(ctrl, 1440.0, 1260.0);
+
+        let mut content_h = 0.0_f32;
+        let mut viewport_h = 0.0_f32;
+        let mut heard_h = 0.0_f32;
+        for _ in 0..3 {
+            let (_, so, _) = h.run_frame(vec![]);
+            content_h = so.content_size.y;
+            viewport_h = so.inner_rect.height();
+            heard_h = so.inner;
+        }
+
+        assert!(
+            content_h <= viewport_h + 2.0,
+            "tall desktop viewport ({viewport_h:.1} px) should not overflow outer Deep-SNR ScrollArea (content={content_h:.1} px)"
+        );
+        assert!(
+            heard_h > 300.0,
+            "Heard / Decodes table should expand into remaining tall desktop height (>300 px), got {heard_h:.1} px"
+        );
+    }
+
+    #[test]
+    fn deep_snr_tab_min_920x620_with_chrome_keeps_wide_payload_visible_and_scrolls_when_narrower() {
+        let wide_marker = "WIDE_PAYLOAD_END_MARKER";
+        let long_text = format!(
+            "LONG_TELEMETRY_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_{wide_marker}"
+        );
+        let make_ctrl = || {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            seed_ohfd_records(&ctrl, 5);
+            let wide_payload = ohf_app::serde_json::from_str(&format!(
+                r#"{{"kind": "short_text", "text": "{long_text}"}}"#
+            ))
+            .unwrap();
+            ctrl.state.lock().unwrap().ohfd_rx_log.push_back(OhfdRxRecord {
+                ts_utc: "2026-12-27T23:59:59.000Z".to_owned(),
+                tier: "OHFD120".to_owned(),
+                full_callsign: "NT7S-WIDE".to_owned(),
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(30),
+                seq: 7,
+                schema: 4,
+                payload: wide_payload,
+                carrier_hz: 2600.0,
+                rf_freq_hz: Some(14_087_600.0),
+                snr_2500_db: -22.9,
+                drift_hz_per_min: 0.05,
+                decoder_stage: "OSD1".to_owned(),
+                raw_hex: "00".to_owned(),
+            });
+            ctrl
+        };
+
+        // 1. Minimum supported window (920 x 620) with HUD + 270 px RF deck + tab bar:
+        //    Hop Bands becomes visible on vertical scroll, and the wide payload wraps cleanly
+        //    inside the 920 px viewport with zero right-edge clipping.
+        {
+            let mut h = DeepSnrTestHarness::new(make_ctrl(), 920.0, 620.0);
+            let (_, _, tab_rect) = h.run_frame(vec![]);
+            let _ = h.run_frame(vec![]);
+
+            let mut hop_bands_visible = false;
+            let mut shapes = Vec::new();
+            for _ in 0..8 {
+                let _ = h.run_frame(vec![
+                    egui::Event::PointerMoved(tab_rect.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -90.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Trackpad,
+                    },
+                ]);
+                for _ in 0..4 {
+                    let (s, _, _) = h.run_frame(vec![]);
+                    shapes = s;
+                    if find_painted_text_rects(&shapes, "Hop Bands").iter().any(|(r, c)| {
+                        r.intersects(*c)
+                            && r.top() >= tab_rect.top() - 1.0
+                            && r.bottom() <= tab_rect.bottom() + 1.0
+                    }) {
+                        hop_bands_visible = true;
+                    }
+                }
+            }
+            assert!(
+                hop_bands_visible,
+                "Hop Bands header must become visible inside 920x620 tab_rect ({tab_rect:?})"
+            );
+            let (p_rect, p_clip) = find_painted_text_rects(&shapes, wide_marker)
+                .into_iter()
+                .find(|(r, c)| r.intersects(*c))
+                .expect("wrapped wide payload must be visibly painted at 920x620");
+            assert!(
+                p_rect.right() <= p_clip.right() + 2.0 && p_rect.right() <= tab_rect.right() + 2.0,
+                "wrapped wide payload right edge ({:.1}) must fit completely inside 920 px viewport ({:.1})",
+                p_rect.right(),
+                tab_rect.right()
+            );
+        }
+
+        // 2. Sub-minimum narrow width (700 x 620, narrower than 9 fixed columns + min payload):
+        //    Verify horizontal trackpad wheel over the visible row scrolls the overflowed right
+        //    edge cleanly inside the clip rect.
+        {
+            let mut h = DeepSnrTestHarness::new(make_ctrl(), 700.0, 620.0);
+            let (_, _, tab_rect) = h.run_frame(vec![]);
+            let _ = h.run_frame(vec![]);
+
+            let _ = h.run_frame(vec![
+                egui::Event::PointerMoved(tab_rect.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -600.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ]);
+            let mut shapes = Vec::new();
+            for _ in 0..15 {
+                let (s, _, _) = h.run_frame(vec![]);
+                shapes = s;
+            }
+            let (p_before, c_before) = find_painted_text_rects(&shapes, wide_marker)
+                .first()
+                .copied()
+                .expect("wide payload painted at 700x620");
+            assert!(
+                p_before.right() > c_before.right() + 20.0,
+                "expected 700 px viewport to overflow payload right edge ({:.1} > {:.1})",
+                p_before.right(),
+                c_before.right()
+            );
+
+            let hover = egui::pos2(
+                c_before.center().x,
+                p_before
+                    .center()
+                    .y
+                    .clamp(c_before.top() + 4.0, c_before.bottom() - 4.0),
+            );
+            let needed_dx = (p_before.right() - c_before.right()) + 80.0;
+            let _ = h.run_frame(vec![
+                egui::Event::PointerMoved(hover),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-needed_dx, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ]);
+            for _ in 0..15 {
+                let (s, _, _) = h.run_frame(vec![]);
+                shapes = s;
+            }
+            let (p_after, c_after) = find_painted_text_rects(&shapes, wide_marker)
+                .first()
+                .copied()
+                .expect("wide payload painted after horizontal scroll at 700x620");
+            assert!(
+                p_after.right() <= c_after.right() + 2.0,
+                "horizontal scroll on compact 700x620 viewport must bring wide payload ({:.1}, was {:.1}) inside clip ({:.1})",
+                p_after.right(),
+                p_before.right(),
+                c_after.right()
             );
         }
     }
