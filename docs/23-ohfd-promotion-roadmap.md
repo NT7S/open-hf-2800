@@ -79,10 +79,13 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
   - **CSV Export (`GET /api/v1/spots.csv`) & Atom/RSS Feed (`GET /feed/<CALL>.xml`):** Flattened sensor columns for Grafana/Pandas/Excel and zero-auth push notifications via RSS readers, `ntfy`, IFTTT, Home Assistant Feedreader, or Discord/Slack bots.
   - **Live Embeddable SVG Status Badge (`GET /badge/<CALL>.svg`):** Dark-mode dynamic SVG showing live temp/pressure/voltage/tag + latest SNR & skimmer — embeddable on QRZ.com, blogs, and GitHub READMEs.
 
-### Stage 4 — Ecosystem Bridges (`ohfd.org`) *(Planned)*
-- [ ] **POTA / SOTA Self-Spotting Bridge (`ohfd.org` → `pota.app` & SOTAwatch):**
-  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `POTA` / `SOTA` capability bits (Schema 0 `caps` + park/summit reference or Schema 4 `ShortText` e.g. `US-1234` / summit code + operating mode/frequency) and posts a deduplicated self-spot to the **POTA (`pota.app`)** and **SOTAwatch** spotting APIs.
-  - Lets backcountry portable activators (using either a portable rig or a pocket 10 mW Si5351 / Sundial beacon) self-spot over HF with zero cell service or satellite messenger, with abuse/rate-limit safeguards and explicit opt-in verification.
+### Stage 4 — Ecosystem Bridges & Offline Field Tools (`ohfd.org`) *(Planned)*
+- [ ] **Offline PWA Mode for `ohfd.org/tx` (Phone-to-Mic Field Self-Spotter):**
+  - Add a tiny Service Worker + Web App Manifest to `ohfd.org/tx/` so activators can "Add to Home Screen" and generate live `OHFD30` WebAudio self-spot bursts **100% offline with zero cell service** — hold phone speaker to the portable rig's mic for 27 s (zero cables, zero GPS/NTP clock sync, zero pre-registration!).
+  - Add a dedicated **Quick Self-Spot** tab/preset in `/tx/` (callsign, park/summit ref, operating frequency & mode) once the Spot/Rendezvous schema is finalized.
+- [ ] **POTA / SOTA Self-Spotting Bridge (`ohfd.org` → `pota.app`, SOTAwatch & DXCluster):**
+  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `POTA` / `SOTA` capability bits or the dedicated Spot/Rendezvous payload (frequency + mode + park/summit ref) and posts a deduplicated self-spot to **POTA (`pota.app`)**, **SOTAwatch**, and/or DXCluster.
+  - Lets backcountry portable activators (using a phone browser held up to a portable rig mic, a direct rig/laptop, or a pocket 10 mW Si5351 / Sundial beacon) self-spot over HF with zero cell service or satellite messenger, with abuse/rate-limit safeguards and explicit opt-in verification.
 
 ---
 
@@ -115,10 +118,12 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 - [ ] **Live QRZ.com / Blog SVG Telemetry Badge:** Embed `https://ohfd.org/badge/NT7S.svg` on QRZ.com and blog/GitHub pages so every visitor sees live HF-delivered weather/SNR stats.
 - [ ] **Backyard Porch Stunt — Sundial Solar Edition (Amity, OR `CN85kc`):** Run the solar ATtiny3226 + BME280 Sundial PCB at 10 mW for a week once JLCPCB boards arrive; share live `ohfd.org/s/NT7S`, `aprs.fi`, and PSKReporter charts on X, Substack, and Hackaday.
 - [ ] **"The No-Clock & Sub-Milliwatt Experiment Weekend":** Coordinated 48-hour on-air event on **20m (`14.085 MHz`)**, **30m (`10.145 MHz`)**, and **40m (`7.044 MHz`)** with 10–15 confirmed skimmers; issue custom numbered QSL cards & **"Founding Skimmer"** / **"Sub-Milliwatt Club"** certificates.
-- [ ] **POTA / SOTA + OHFD Crossover (Zero-Cell Activator Readiness & `pota.app` Hook):** Support two field workflows for signaling that an activator is ready on the air at a park or summit with zero cell service:
-  1. **Portable rig:** transmit `OHFD30` (`27 s` frames) directly from a portable rig (advertising `QRP`/`POTA`/`SOTA` in Schema 0 `caps` + park/summit tag or operating frequency, or Schema 4 `US-xxxx`), and optionally remain right on the same Narrow USB passband (`350–2500 Hz`) to work Narrow-slot `open-hf-2800` QSOs with zero QSY.
-  2. **Small dedicated beacon:** fire off a pocket 10 mW Si5351 / Sundial OHFD beacon alongside a CW/SSB/portable QRP setup to announce readiness at the park or summit.
-  - Longer-term (once OHFD user base and skimmer density grow): build an opt-in **`ohfd.org` → `pota.app` (and SOTAwatch) spotter hook** so backcountry activators can self-spot onto the official POTA/SOTA activation pages over HF with no cell coverage or satellite messenger.
+- [ ] **Phone-to-Mic Off-Grid POTA Self-Spot Demo Video (High-Impact YouTube / X / Substack Promo):**
+  - Film a real Oregon park POTA activation with zero cell service (or Airplane Mode): open the offline `ohfd.org/tx` PWA on a phone, enter callsign + park + frequency + mode, hold the phone speaker to the QRP rig's mic for one 27-second `OHFD30` burst (zero cables, zero clock sync, zero pre-registration), and show the spot landing live on `ohfd.org` and `pota.app` seconds later followed by hunters answering CQ.
+- [ ] **POTA / SOTA + OHFD Crossover (Zero-Cell Activator Readiness & `pota.app` Hook):** Support three zero-cell field workflows for signaling that an activator is ready on the air at a park or summit:
+  1. **Zero-cable phone-to-mic (`ohfd.org/tx` offline PWA):** play a 27 s `OHFD30` Spot/Rendezvous burst from a phone speaker straight into any SSB/CW portable rig's mic to self-spot on `pota.app` / SOTAwatch.
+  2. **Direct portable rig (`open-hf-2800` Narrow+OHFD):** transmit `OHFD30` directly from the rig and remain right on the same Narrow USB passband (`350–2500 Hz`) to work rapid `OHF500` QSOs with zero QSY.
+  3. **Small dedicated beacon:** fire off a pocket 10 mW Si5351 / Sundial OHFD beacon alongside a CW/SSB/portable QRP setup to announce readiness at the park or summit.
 - [ ] **Schema 0 Calling Layer Demo:** Showcase an `open-hf-2800` station advertising `WIDE` / `BBS` / `WINLINK` / `QRP` via Schema 0 `caps` bits at −25 dB so listeners know who is actively available for full ARQ data QSOs.
 
 ### Outreach Channels
