@@ -3138,6 +3138,105 @@ host with cargo/rustc 1.100.1.
 - No remaining finding from the `ccb3c81` review, and no new defect
   in this follow-up.
 
+## PR #173 (OHFD BUSY lockout removal and quiet tone0 selection): review notes (2026-12-28)
+
+Reviewed `fix/ohfd-tx-busy-and-quiet-tone0` at `9abba8b`
+against `main` (`72827fc`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 1 commit, 5 files, +313/−34. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- Passband BUSY defaults are `f_lo_hz=300` and `f_hi_hz=2700`
+  (`busy.rs` lines 95–96). Narrow mode excludes `ohfd_center ± 120 Hz`,
+  so default Narrow BUSY is `300–2480 Hz`. Wide BUSY is `300–2700 Hz`.
+  The engine comment at `engine.rs` lines 6314–6317 matches those
+  ranges. The PR body Wide range `300–2800 Hz` is wrong and is not a
+  code defect.
+- `check_ohfd_tx_allowed` no longer reads `is_channel_busy()`. Remaining
+  refusals are unattended, `tx_hold`, stopping, `calibrating_tx` or
+  `is_tx_active()`, non-`Idle` link state, `busy_hold_started`, and
+  bandplan (`engine.rs` lines 6318–6362). A live probe with an
+  always-busy rig allowed `2600 Hz` and still refused TX Hold, TX
+  active, calibrate, Connected, queued busy-hold, stop, unattended, and
+  a phone-band dial. The same probe queued an L2 datagram and confirmed
+  L2 still holds TX while `is_channel_busy()` is true. Auto-CQ still
+  defers on `channel_busy && !ignore_busy` (`state.rs` lines 8174).
+- Repeat and Band-Hop no longer defer on `state_flags::BUSY` or
+  `channel_busy` (`state.rs` lines 6087 and 6824). Repeat still defers
+  on PTT, RX_SYNC, and queued L2 TX. A FakeDaemon probe transmitted
+  Repeat and Band-Hop with BUSY asserted, and Repeat still held off
+  for PTT and RX_SYNC. Restoring the old BUSY check made
+  `check_ohfd_tx_allowed_permits_tx_when_channel_is_busy_and_still_enforces_safety_guards`
+  fail. Restoring the old Repeat BUSY mask made
+  `ohfd_repeat_transmits_while_channel_busy_is_asserted` fail.
+- GUI blank Offset Hz, TUI `/ohfd tx`, Repeat `Random`, and Band-Hop
+  send `offset_hz: None` (`deep_snr_tab.rs` lines 810–811;
+  `ohfd_seq.rs` line 167; `state.rs` line 6899). An explicit offset
+  bypasses the quiet picker: offset `12` landed at `2612 Hz`. Missing
+  or >10 s stale spectrum falls back to a uniform offset in
+  `[-80, +80-bw]` and does not refuse TX. Disable and `center_hz`
+  change clear the EMA. Waterfall bin 0 is `-100 Hz` and bin 128 is
+  `0 Hz`. A peak at `0 Hz` kept every OHFD30 pick off that tone. The
+  occupied `[-80, +5]` case picked `10–30`, matching the new unit test.
+- `shared` and `shared_bg` are the same `Arc<Mutex<SharedState>>`.
+  Python has no `OHFD_TX` path. `ignore_busy` still does not change
+  `check_ohfd_tx_allowed`.
+- `cargo test -p ohf-l2 -p ohf-modemd -p ohf-app --release --locked`
+  passed 457 tests (`ohf-app` 188, `ohf-l2` 114+4+34+2+13,
+  `ohf-modemd` 92+10). Workspace clippy `--all-targets --locked --
+  -D warnings` exited 0. Cargo still prints the pre-existing unused
+  `chrono` manifest warning on `ohf-igate`. Python suites
+  `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`,
+  `test_wave4_l2_v2.py`, `test_header_consistency.py`,
+  `test_m2_review_hardening.py`, and `test_m3_review_hardening.py`
+  passed. `test_phase3.py` passed on rerun after a `cursor-port-probe`
+  Winlink collision and a later dead-peer `CONNECTING` timeout. This
+  PR does not touch those Python files. GitHub CI on `9abba8b`: Linux
+  native, ARM64 NEON, Python, Windows x64, Linux x86_64, Arch, Linux
+  ARM64 Pi, and macOS ARM64 succeeded. macOS ARM64 finished at
+  1:43 PM PT. `Publish Multi-Platform GitHub Release` was skipped.
+  PR #173 is still open and `mergeable_state` is `clean`.
+
+**Findings:**
+- **High:** `OHFD_TX` still refuses while the channel is busy.
+  `api_srv.rs` lines 1403–1404 return early when
+  `engine.is_tx_held()`. `is_tx_held()` is L2 LBT, not the operator
+  TX Hold flag: with `ignore_busy` false it is
+  `is_channel_busy() || is_burst_active()` (`engine.rs` lines
+  6463–6469 and 6156–6157; `backend.rs` lines 186–187). A live
+  `OHFD_TX` probe with an always-busy rig, `ignore_busy=false`, and
+  TX Hold off returned
+  `{"ok":false,"error":"TX Hold is active"}` and keyed 0 times.
+  `check_ohfd_tx_allowed(2600)` was already `Ok` on that same engine.
+  The same probe with `ignore_busy=true` returned `ok:true` and keyed
+  once, so Override BUSY is the remaining way through. GUI Transmit,
+  TUI `/ohfd tx`, Repeat, and Band-Hop all send this API command.
+  Repeat treats `"TX Hold is active"` as fatal (`state.rs` lines
+  565 and 6309–6318), so a busy-channel Repeat stops instead of
+  retrying. The new tests call `check_ohfd_tx_allowed` or a
+  FakeDaemon and never exercise this API gate (`engine.rs` line
+  22503; `lib.rs` line 3769). Drop the `is_tx_held()` early refusal
+  for `OHFD_TX`, or replace it with `is_tx_hold()` plus the remaining
+  `check_ohfd_tx_allowed` guards. Add an API regression that keys
+  `OHFD_TX` while `is_channel_busy()` is true and `ignore_busy` is
+  false.
+- **Low:** Auto `tone0` never selects the top of the advertised
+  `[-80, +80-bw]` span for OHFD60 and OHFD120. The 2 Hz scan uses
+  `n_steps = floor(span/2)+1` (`ohfd.rs` lines 486–491). OHFD30
+  reaches `+30`. OHFD60 candidates stop at `+54` (max `+55`).
+  OHFD120 candidates stop at `+66` (max `+67.5`). A spectrum that
+  was quiet only at `>= +55 Hz` made OHFD60 pick `48–54`, whose
+  25 Hz slices still overlap the loud region below `+55`. Include
+  `max_off` as the last candidate.
+- **Low:** Operator docs still say OHFD TX needs a clear channel /
+  `BUSY` off, and the GUI guide still calls blank Offset Hz
+  "automatic random spread" (`docs/21-ohfd-deep-snr-and-igate-guide.md`
+  line 101; `docs/16-gui-operator-guide.md` line 275;
+  `docs/15-daemon-ipc-and-telemetry.md` line 86). After the High
+  gate is fixed, update those lines to the new idle-link rule and
+  quiet-slice auto offset.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
