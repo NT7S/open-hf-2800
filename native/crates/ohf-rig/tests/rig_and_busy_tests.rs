@@ -718,8 +718,10 @@ fn rigctld_ptt_cat_poller_and_flrig_xmlrpc_work_against_mock_servers() {
                             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                                 let line = String::from_utf8_lossy(&buf[..pos]).trim().to_owned();
                                 buf.drain(..=pos);
-                                if line == "T 1" || line == "T 0" {
+                                if line == "T 1" || line == "T 3" || line == "T 0" {
                                     let _ = s.write_all(b"RPRT 0\n");
+                                } else if line.starts_with("T ") {
+                                    let _ = s.write_all(b"RPRT -1\n");
                                 } else if line == "+\\dump_caps" {
                                     let _ = s.write_all(
                                         b"Caps dump for model: 3073\nModel name: IC-7300\nMfg name: Icom\nRPRT 0\n",

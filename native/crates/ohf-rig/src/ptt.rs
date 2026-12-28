@@ -491,12 +491,16 @@ struct RigctldPollConn {
     rig_name: Option<String>,
 }
 
-/// Hamlib `rigctld` TCP PTT (`T 1`/`T 0`) & extended-mode CAT (`+f`, `+F`, `+\dump_caps`).
+/// Hamlib `rigctld` TCP PTT (`T 3` DATA PTT with automatic `T 1` fallback, `T 0` unkey) &
+/// extended-mode CAT (`+f`, `+F`, `+\dump_caps`).
 pub struct RigctldPtt {
     host: String,
     port: u16,
     timeout: Duration,
     possibly_keyed: AtomicBool,
+    /// Prefer Hamlib `RIG_PTT_ON_DATA` (`T 3`, which sends `TX1;` DATA SEND on Kenwood
+    /// TS-590S/SG/TS-890S) and fall back transparently to `T 1` if a backend rejects `T 3`.
+    data_ptt_supported: AtomicBool,
     ptt_conn: Mutex<Option<TcpStream>>,
     poll: Mutex<RigctldPollConn>,
 }
@@ -508,6 +512,7 @@ impl RigctldPtt {
             port,
             timeout: Duration::from_secs_f64(timeout_sec.max(0.2)),
             possibly_keyed: AtomicBool::new(false),
+            data_ptt_supported: AtomicBool::new(true),
             ptt_conn: Mutex::new(None),
             poll: Mutex::new(RigctldPollConn {
                 stream: None,
@@ -518,10 +523,11 @@ impl RigctldPtt {
         }
     }
 
-    /// Send a single `T 1\n` or `T 0\n` PTT command over a persistent TCP socket, reading a
-    /// complete `\n`-terminated `RPRT <code>` reply and reconnecting once transparently if the
-    /// cached socket was closed or desynced by `rigctld`.
-    fn send_ptt_cmd(&self, cmd: &[u8]) -> Result<bool, std::io::Error> {
+    /// Send a single PTT command (`T 3\n`, `T 1\n`, or `T 0\n`) over a persistent TCP socket,
+    /// reading a complete `\n`-terminated `RPRT <code>` reply and returning its integer Hamlib
+    /// status code (`0` = `RIG_OK`), reconnecting once transparently if the cached socket was
+    /// closed or desynced by `rigctld`.
+    fn send_ptt_cmd(&self, cmd: &[u8]) -> Result<i32, std::io::Error> {
         let mut guard = lock_tolerant(&self.ptt_conn);
         for attempt in 0..2 {
             if guard.is_none() {
@@ -530,7 +536,7 @@ impl RigctldPtt {
                 *guard = Some(s);
             }
             if let Some(ref mut s) = *guard {
-                let res = (|| -> Result<bool, std::io::Error> {
+                let res = (|| -> Result<i32, std::io::Error> {
                     s.write_all(cmd)?;
                     let mut buf = Vec::with_capacity(64);
                     let mut chunk = [0u8; 64];
@@ -560,7 +566,7 @@ impl RigctldPtt {
                                         format!("malformed rigctld PTT reply: {line}"),
                                     )
                                 })?;
-                                return Ok(code == 0);
+                                return Ok(code);
                             }
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -576,7 +582,7 @@ impl RigctldPtt {
                     }
                 })();
                 match res {
-                    Ok(ok) => return Ok(ok),
+                    Ok(code) => return Ok(code),
                     Err(e) => {
                         *guard = None;
                         if attempt == 1 {
@@ -590,6 +596,14 @@ impl RigctldPtt {
             std::io::ErrorKind::NotConnected,
             "rigctld PTT socket unavailable",
         ))
+    }
+
+    /// Hamlib `rig_errcode_e` codes indicating `T 3` (`RIG_PTT_ON_DATA`) is permanently
+    /// unsupported or rejected by the rig/backend (rather than a transient timeout/IO/bus error
+    /// like `-5` `RIG_ETIMEOUT`): `-1` (`RIG_EINVAL`), `-4` (`RIG_ENIMPL`), `-9` (`RIG_ERJCTED`),
+    /// `-11` (`RIG_ENAVAIL`).
+    fn is_permanent_data_ptt_rejection(code: i32) -> bool {
+        matches!(code, -1 | -4 | -9 | -11)
     }
 
     fn find_rprt(buf: &[u8]) -> Option<(usize, usize, i32)> {
@@ -652,6 +666,7 @@ impl RigctldPtt {
         conn.buf.clear();
         conn.rig_model = None;
         conn.rig_name = None;
+        self.data_ptt_supported.store(true, Ordering::Relaxed);
         if let Ok(lines) = Self::extended_locked(conn, "\\dump_caps") {
             let (m, n) = parse_rigctld_caps(&lines);
             conn.rig_model = m;
@@ -669,7 +684,29 @@ impl PttDriver for RigctldPtt {
     fn set_ptt(&self, on: bool) -> Result<bool, PttError> {
         if on {
             self.possibly_keyed.store(true, Ordering::SeqCst);
-            let ok = self.send_ptt_cmd(b"T 1\n")?;
+            let ok = if self.data_ptt_supported.load(Ordering::Relaxed) {
+                match self.send_ptt_cmd(b"T 3\n") {
+                    Ok(0) => true,
+                    Ok(code) => {
+                        let fallback_ok = self.send_ptt_cmd(b"T 1\n")? == 0;
+                        if fallback_ok && Self::is_permanent_data_ptt_rejection(code) {
+                            // Latch T 3 unsupported only on permanent Hamlib rejection codes
+                            // (-1/-4/-9/-11) when T 1 succeeds, so a transient timeout (e.g.
+                            // RPRT -5) followed by a successful T 1 still retries T 3 next TX.
+                            self.data_ptt_supported.store(false, Ordering::Relaxed);
+                        }
+                        fallback_ok
+                    }
+                    Err(e) => {
+                        // Keep possibly_keyed = true on transport errors: the command may have
+                        // reached rigctld before the reply dropped/timed out, so unkey keeps
+                        // its 3 retries and close() still sends T 0.
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                self.send_ptt_cmd(b"T 1\n")? == 0
+            };
             if !ok {
                 self.possibly_keyed.store(false, Ordering::SeqCst);
             }
@@ -684,11 +721,11 @@ impl PttDriver for RigctldPtt {
         let mut last_err = None;
         for attempt in 0..attempts {
             match self.send_ptt_cmd(b"T 0\n") {
-                Ok(true) => {
+                Ok(0) => {
                     self.possibly_keyed.store(false, Ordering::SeqCst);
                     return Ok(true);
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(e) => last_err = Some(e),
             }
             if attempt + 1 < attempts {
@@ -773,6 +810,7 @@ impl PttDriver for RigctldPtt {
             let _ = self.set_ptt(false);
         }
         *lock_tolerant(&self.ptt_conn) = None;
+        self.data_ptt_supported.store(true, Ordering::Relaxed);
         let mut conn = self.poll.lock().unwrap();
         conn.stream = None;
         conn.buf.clear();
@@ -988,11 +1026,73 @@ impl PttDriver for FlrigPtt {
 // Serial helpers & hardware RTS/DTR PTT
 // ---------------------------------------------------------------------------
 
+/// Append an actionable operator hint when opening a serial port fails with access/permission
+/// denied or resource busy (e.g., Windows `Access is denied.` when another app holds the COM port).
+pub fn format_serial_open_hint(port: &str, err_text: &str, is_windows: bool) -> String {
+    format_serial_open_hint_inner(port, err_text, false, is_windows)
+}
+
+/// Like [`format_serial_open_hint`], but also checks structured `serialport::ErrorKind` so
+/// localized OS error messages (e.g. non-English Windows `PermissionDenied`) still get the hint.
+pub fn format_serial_open_hint_with_kind(
+    port: &str,
+    err_text: &str,
+    kind: &serialport::ErrorKind,
+    is_windows: bool,
+) -> String {
+    let kind_denied = matches!(
+        kind,
+        serialport::ErrorKind::Io(
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
+        )
+    );
+    format_serial_open_hint_inner(port, err_text, kind_denied, is_windows)
+}
+
+fn format_serial_open_hint_inner(
+    port: &str,
+    err_text: &str,
+    kind_denied: bool,
+    is_windows: bool,
+) -> String {
+    let low = err_text.to_ascii_lowercase();
+    let is_denied = kind_denied
+        || low.contains("access is denied")
+        || low.contains("permission denied")
+        || low.contains("resource busy")
+        || low.contains("device or resource busy");
+    if is_denied {
+        if is_windows || low.contains("access is denied") {
+            format!(
+                "{err_text} — {port} is likely already open in another app (e.g., FLRIG, WSJT-X, \
+                 HRD, OmniRig, ARCP-590, or logging software). Close the other app or share CAT \
+                 via FLRIG / rigctld."
+            )
+        } else {
+            format!(
+                "{err_text} — verify your user is in the dialout/uucp group and no other app \
+                 holds {port} open."
+            )
+        }
+    } else {
+        err_text.to_owned()
+    }
+}
+
 fn open_serial_lines_low(port: &str, baud: u32, timeout_ms: u64) -> Result<Box<dyn SerialPort>, PttError> {
     let mut ser = serialport::new(port, baud)
         .timeout(Duration::from_millis(timeout_ms))
         .flow_control(serialport::FlowControl::None)
-        .open()?;
+        .open()
+        .map_err(|e| {
+            let raw = e.to_string();
+            let msg = format_serial_open_hint_with_kind(port, &raw, &e.kind, cfg!(windows));
+            if msg != raw {
+                PttError::Serial(serialport::Error::new(e.kind, msg))
+            } else {
+                PttError::Serial(e)
+            }
+        })?;
     let _ = ser.write_data_terminal_ready(false);
     let _ = ser.write_request_to_send(false);
     Ok(ser)
@@ -1269,9 +1369,38 @@ pub fn parse_kenwood_fa_response(text: &str) -> Option<f64> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KenwoodPttMode {
+    /// Standard CAT PTT (`TX;` / `RX;`).
     Cat,
+    /// Kenwood DATA SEND CAT PTT (`TX1;` / `RX;`) — mutes front mic and routes rear USB/DATA
+    /// audio on Kenwood TS-590S, TS-590SG, and TS-890S (Menu #63 / #69 = USB).
+    CatData,
     Rts,
     Dtr,
+}
+
+impl KenwoodPttMode {
+    /// Parse a Kenwood PTT mode from CLI/config (`cat`, `cat_data`, `tx1`, `rts`, `dtr`).
+    /// Unknown values return an error instead of silently falling back to `TX;` (MIC SEND).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cat" => Ok(Self::Cat),
+            "cat_data" | "tx1" => Ok(Self::CatData),
+            "rts" => Ok(Self::Rts),
+            "dtr" => Ok(Self::Dtr),
+            _ => Err(format!(
+                "invalid kenwood_ptt_mode {raw:?} (expected one of: cat, cat_data, tx1, rts, dtr)"
+            )),
+        }
+    }
+
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Cat => "cat",
+            Self::CatData => "cat_data",
+            Self::Rts => "rts",
+            Self::Dtr => "dtr",
+        }
+    }
 }
 
 pub struct KenwoodCatPtt {
@@ -1310,9 +1439,21 @@ impl KenwoodCatPtt {
         match mode {
             KenwoodPttMode::Rts => ser.write_request_to_send(on)?,
             KenwoodPttMode::Dtr => ser.write_data_terminal_ready(on)?,
-            KenwoodPttMode::Cat => return Ok(false),
+            KenwoodPttMode::Cat | KenwoodPttMode::CatData => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Return the ASCII CAT bytes sent for `set_ptt(on)` in CAT modes (`TX;` vs `TX1;` / `RX;`).
+    pub fn cat_ptt_bytes(mode: KenwoodPttMode, on: bool) -> &'static [u8] {
+        if on {
+            match mode {
+                KenwoodPttMode::CatData => b"TX1;",
+                _ => b"TX;",
+            }
+        } else {
+            b"RX;"
+        }
     }
 }
 
@@ -1338,7 +1479,7 @@ impl PttDriver for KenwoodCatPtt {
                 None => Ok(false),
             };
         }
-        let cmd: &[u8] = if on { b"TX;" } else { b"RX;" };
+        let cmd: &[u8] = Self::cat_ptt_bytes(self.ptt_mode, on);
         let attempts = if on { 1 } else { 2 };
         for _ in 0..attempts {
             let res = {
@@ -1779,5 +1920,215 @@ mod tests {
         );
         rig.close();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn rigctld_prefers_data_ptt_t3_and_falls_back_to_t1_when_rejected_issue_171() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        // 1. Backend accepting T 3 (RIG_PTT_ON_DATA, e.g., Kenwood TS-590S/SG TX1;):
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let seen1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen1_srv = Arc::clone(&seen1);
+        let srv1 = thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for _ in 0..2 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim().to_owned();
+                seen1_srv.lock().unwrap().push(t);
+                stream.write_all(b"RPRT 0\n").unwrap();
+            }
+        });
+        let rig1 = RigctldPtt::new("127.0.0.1", port1, 1.5);
+        assert!(rig1.set_ptt(true).unwrap());
+        assert!(rig1.set_ptt(false).unwrap());
+        rig1.close();
+        srv1.join().unwrap();
+        assert_eq!(*seen1.lock().unwrap(), vec!["T 3", "T 0"]);
+
+        // 2. Backend rejecting T 3 (RPRT -1) and accepting T 1: falls back on first TX and
+        //    remembers to send T 1 directly on subsequent TXs.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let seen2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen2_srv = Arc::clone(&seen2);
+        let srv2 = thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for _ in 0..5 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim().to_owned();
+                seen2_srv.lock().unwrap().push(t.clone());
+                if t == "T 3" {
+                    stream.write_all(b"RPRT -1\n").unwrap();
+                } else {
+                    stream.write_all(b"RPRT 0\n").unwrap();
+                }
+            }
+        });
+        let rig2 = RigctldPtt::new("127.0.0.1", port2, 1.5);
+        assert!(rig2.set_ptt(true).unwrap());
+        assert!(rig2.set_ptt(false).unwrap());
+        assert!(rig2.set_ptt(true).unwrap());
+        assert!(rig2.set_ptt(false).unwrap());
+        rig2.close();
+        srv2.join().unwrap();
+        assert_eq!(*seen2.lock().unwrap(), vec!["T 3", "T 1", "T 0", "T 1", "T 0"]);
+
+        // 3. Transient error (e.g. radio off: RPRT -5 on both T 3 and T 1) must NOT latch
+        //    data_ptt_supported = false, so the next TX still retries T 3 when the rig returns.
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let seen3 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen3_srv = Arc::clone(&seen3);
+        let srv3 = thread::spawn(move || {
+            let (mut stream, _) = listener3.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for idx in 0..4 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim().to_owned();
+                seen3_srv.lock().unwrap().push(t);
+                if idx < 2 {
+                    stream.write_all(b"RPRT -5\n").unwrap();
+                } else {
+                    stream.write_all(b"RPRT 0\n").unwrap();
+                }
+            }
+        });
+        let rig3 = RigctldPtt::new("127.0.0.1", port3, 1.5);
+        assert!(!rig3.set_ptt(true).unwrap());
+        assert!(!rig3.possibly_keyed.load(Ordering::SeqCst));
+        assert!(rig3.data_ptt_supported.load(Ordering::Relaxed));
+        assert!(rig3.set_ptt(true).unwrap());
+        assert!(rig3.set_ptt(false).unwrap());
+        rig3.close();
+        srv3.join().unwrap();
+        assert_eq!(*seen3.lock().unwrap(), vec!["T 3", "T 1", "T 3", "T 0"]);
+
+        // 4. Transport error on T 3 (EOF before reply on both attempts) must keep
+        //    possibly_keyed = true so close() still reconnects and sends T 0, and must keep
+        //    data_ptt_supported = true.
+        let listener4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port4 = listener4.local_addr().unwrap().port();
+        let seen4 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen4_srv = Arc::clone(&seen4);
+        let srv4 = thread::spawn(move || {
+            // First two connections drop immediately after reading T 3 (exhausts 2 attempts).
+            for _ in 0..2 {
+                let (stream, _) = listener4.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    seen4_srv.lock().unwrap().push(line.trim().to_owned());
+                }
+            }
+            // Third connection receives close()'s safety T 0.
+            let (mut stream, _) = listener4.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                seen4_srv.lock().unwrap().push(line.trim().to_owned());
+                stream.write_all(b"RPRT 0\n").unwrap();
+            }
+        });
+        let rig4 = RigctldPtt::new("127.0.0.1", port4, 1.5);
+        assert!(rig4.set_ptt(true).is_err());
+        assert!(
+            rig4.possibly_keyed.load(Ordering::SeqCst),
+            "transport error on PTT-on must keep possibly_keyed = true for safety unkey"
+        );
+        assert!(
+            rig4.data_ptt_supported.load(Ordering::Relaxed),
+            "transport error on T 3 must not disable DATA PTT"
+        );
+        rig4.close();
+        srv4.join().unwrap();
+        assert_eq!(*seen4.lock().unwrap(), vec!["T 3", "T 3", "T 0"]);
+
+        // 5. Mixed transient error: T 3 returns RPRT -5 (RIG_ETIMEOUT) while fallback T 1
+        //    returns RPRT 0. Must key via T 1 for this burst without latching DATA PTT off, so
+        //    the following TX still retries T 3.
+        let listener5 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port5 = listener5.local_addr().unwrap().port();
+        let seen5 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen5_srv = Arc::clone(&seen5);
+        let srv5 = thread::spawn(move || {
+            let (mut stream, _) = listener5.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for idx in 0..5 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                seen5_srv.lock().unwrap().push(line.trim().to_owned());
+                if idx == 0 {
+                    stream.write_all(b"RPRT -5\n").unwrap();
+                } else {
+                    stream.write_all(b"RPRT 0\n").unwrap();
+                }
+            }
+        });
+        let rig5 = RigctldPtt::new("127.0.0.1", port5, 1.5);
+        assert!(rig5.set_ptt(true).unwrap());
+        assert!(
+            rig5.data_ptt_supported.load(Ordering::Relaxed),
+            "transient RPRT -5 on T 3 followed by T 1 RPRT 0 must not latch DATA PTT off"
+        );
+        assert!(rig5.set_ptt(false).unwrap());
+        assert!(rig5.set_ptt(true).unwrap());
+        assert!(rig5.set_ptt(false).unwrap());
+        rig5.close();
+        srv5.join().unwrap();
+        assert_eq!(*seen5.lock().unwrap(), vec!["T 3", "T 1", "T 0", "T 3", "T 0"]);
+    }
+
+    #[test]
+    fn kenwood_cat_data_ptt_bytes_and_serial_open_hint_issue_171() {
+        assert_eq!(KenwoodPttMode::parse("cat"), Ok(KenwoodPttMode::Cat));
+        assert_eq!(KenwoodPttMode::parse("cat_data"), Ok(KenwoodPttMode::CatData));
+        assert_eq!(KenwoodPttMode::parse(" TX1 "), Ok(KenwoodPttMode::CatData));
+        assert_eq!(KenwoodPttMode::parse(" CAT_DATA "), Ok(KenwoodPttMode::CatData));
+        assert_eq!(KenwoodPttMode::parse("rts"), Ok(KenwoodPttMode::Rts));
+        assert_eq!(KenwoodPttMode::parse("dtr"), Ok(KenwoodPttMode::Dtr));
+        assert!(KenwoodPttMode::parse("cat-data").is_err());
+        assert!(KenwoodPttMode::parse("").is_err());
+        assert!(KenwoodPttMode::parse("vox").is_err());
+
+        assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, true), b"TX;");
+        assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, false), b"RX;");
+        assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::CatData, true), b"TX1;");
+        assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::CatData, false), b"RX;");
+
+        let win_hint = format_serial_open_hint("COM5", "Access is denied.", true);
+        assert!(win_hint.contains("COM5") && win_hint.contains("already open in another app"), "{win_hint}");
+        let unix_hint = format_serial_open_hint("/dev/ttyUSB0", "Permission denied", false);
+        assert!(unix_hint.contains("/dev/ttyUSB0") && unix_hint.contains("dialout/uucp"), "{unix_hint}");
+        let other = format_serial_open_hint("COM5", "The system cannot find the file specified.", true);
+        assert_eq!(other, "The system cannot find the file specified.");
+
+        // Non-English Windows PermissionDenied must still trigger the hint via ErrorKind,
+        // and wrapping back into PttError::Serial must not duplicate "serial port error:".
+        let de_kind = serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied);
+        let de_hint = format_serial_open_hint_with_kind("COM5", "Zugriff verweigert.", &de_kind, true);
+        assert!(de_hint.contains("COM5") && de_hint.contains("already open in another app"), "{de_hint}");
+        let wrapped = PttError::Serial(serialport::Error::new(de_kind, de_hint));
+        let rendered = wrapped.to_string();
+        assert_eq!(
+            rendered.matches("serial port error:").count(),
+            1,
+            "PttError::Serial must not double-prefix: {rendered}"
+        );
     }
 }

@@ -68,7 +68,7 @@ Click **Refresh Devices**, then pick your radio's audio input and output in the 
 
 You can also type into the **or type a name** field under each drop-down: any part of the device name works (case doesn't matter; every word must match), for example `USB Audio CODEC` or `DAX Audio RX 1`. If the text matches more than one device, Setup says so; make it more specific.
 
-- **Built-in transceiver USB codecs** *(Icom IC-7300 / IC-705 / IC-7610, Yaesu FT-710 / FT-DX10 / FT-991A, Kenwood TS-590SG, etc.)*
+- **Built-in transceiver USB codecs** *(Icom IC-7300 / IC-705 / IC-7610, Yaesu FT-710 / FT-DX10 / FT-991A, Kenwood TS-590S / TS-590SG / TS-890S, etc.)*
   - Look for entries such as `Microphone (USB Audio CODEC)` for **RX Audio Input** and `Speakers (USB Audio CODEC)` for **TX Audio Output** (or type `USB Audio CODEC`).
 - **External USB sound-card interfaces** *(SignaLink USB, Digirig Mobile, Yaesu SCU-17, RigBlaster)*
   - Pick the interface's USB audio device (e.g., `USB Audio CODEC` for SignaLink, `USB PnP Sound Device` for Digirig) — not your PC's built-in speakers or webcam microphone.
@@ -85,7 +85,7 @@ You can also type into the **or type a name** field under each drop-down: any pa
 
 `rigctld.exe` is bundled in the `hamlib\` folder inside your install directory. It provides both PTT keying and live dial-frequency readout, and allows multiple ham apps to share CAT cleanly. `rigctld` needs your radio's model number and CAT port on its command line; started with no arguments it runs Hamlib's **Dummy** test rig, so don't double-click `rigctld.exe`.
 
-**Easiest: let `ohf-gui` start it.** Select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, then pick a **Radio preset** or enter your rig's Hamlib **Model**, **Rig Path** (`COM3` or `host:port`), and **Baud** (`0` = Hamlib default). The modem starts `rigctld` on `127.0.0.1` at the **Listen Port** (default `4532`), restarts it if it exits, and stops it when the modem stops. If something is already listening on that port (for example a `rigctld` you started), the modem uses it instead of starting a second copy.
+**Easiest: let `ohf-gui` start it.** Select **PTT Driver → Hamlib rigctld**, tick **Start rigctld for me**, then pick a **Radio preset** (including FlexRadio SmartSDR, Kenwood TS-590S `2031` / TS-590SG `2037` / TS-890S `2041`, Icom IC-7300 `3073` / IC-705 `3085`, and Yaesu FT-710 `1049` / FT-DX10 `1042` / FT-991A `1035`) or enter your rig's Hamlib **Model**, pick your COM port from **Detected...** (or type `COM3` / `host:port`), and set **Baud** (`0` = Hamlib default). The modem starts `rigctld` on `127.0.0.1` at the **Listen Port** (default `4532`), keys with Hamlib DATA PTT (`T 3`, falling back automatically to `T 1`), restarts `rigctld` if it exits, and stops it when the modem stops. If something is already listening on that port (for example a `rigctld` you started), the modem uses it instead of starting a second copy.
 
 **Or run it yourself** (leave **Start rigctld for me** unticked):
 
@@ -127,10 +127,11 @@ After the modem connects it asks `rigctld` which rig it is driving. The top bar 
 - **Important:** Turn **USB SEND** and **USB Keying** **OFF** in your Icom's connector settings so opening the COM port never keys TX unintentionally.
 
 #### Option D — Direct Kenwood / Flex / Elecraft CAT (with optional split RTS/DTR PTT)
-- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port from **Detected...** and the baud rate (commonly `38400` on Flex SmartSDR CAT / Kenwood / Elecraft), and pick **CAT (`TX;`/`RX;`)** or **Serial RTS / DTR**, with an optional separate COM port for RTS/DTR PTT (no `rigctld` or FLRIG required). The modem reads the dial with `FA;` and, with **PTT Method → CAT**, keys with `TX;` / `RX;`.
-- **FlexRadio SmartSDR:** in **SmartSDR CAT** add a serial (virtual COM) port for your slice and choose it here. If you prefer hardware-style PTT, create a separate SmartSDR CAT PTT port and pick **PTT Method → Serial RTS** (or DTR) with that port as the separate PTT port.
+- Select **Kenwood / Flex / Elecraft CAT**, pick the CAT COM port from **Detected...** and the baud rate (commonly `115200` on Kenwood TS-590S/SG/TS-890S USB CAT — match TS-590S **Menu #62** / TS-590SG **Menu #68** — or `38400` on Flex SmartSDR CAT / Elecraft), and pick **CAT DATA (`TX1;/RX;`)**, **CAT (`TX;/RX;`)**, or **Serial RTS / DTR**, with an optional separate COM port for RTS/DTR PTT (no `rigctld` or FLRIG required). The modem reads the dial with `FA;`.
+- **Kenwood TS-590S / TS-590SG / TS-890S (USB Audio CODEC):** choose **PTT Method → CAT DATA (`TX1;/RX;`)** and set your rig's DATA audio input line to **`USB`** (**Menu #63** on TS-590S, **Menu #69** on TS-590SG). `TX1;` mutes the front microphone and routes transmit audio from the rear USB port.
+- **FlexRadio SmartSDR:** in **SmartSDR CAT** add a serial (virtual COM) port for your slice and choose it here with **CAT (`TX;/RX;`)**. If you prefer hardware-style PTT, create a separate SmartSDR CAT PTT port and pick **PTT Method → Serial RTS** (or DTR) with that port as the separate PTT port.
 - The top bar shows **CAT disconnected** if the radio stops answering `FA;`.
-- Use either this or **Option A** for a given radio and COM port, not both: only one program can open a serial port at a time.
+- Use either this or **Option A** / **Option B** for a given radio and COM port, not both: Windows only allows one program to open a COM port at a time (`Access is denied.` means another app such as FLRIG, WSJT-X, HRD, OmniRig, or logging software already holds the port).
 
 #### Option E — Serial RTS or DTR
 - For Digirig, SCU-17, or dedicated serial PTT interfaces, select **Serial RTS** or **Serial DTR** and pick the interface COM port from **Detected...**.

@@ -74,16 +74,92 @@ pub struct RigctldPreset {
     pub serial_speed: u32,
 }
 
-pub const RIGCTLD_PRESETS: [RigctldPreset; 1] = [RigctldPreset {
-    label: "FlexRadio SmartSDR CAT (TCP)",
-    model: 2036,
-    rig_path: "127.0.0.1:60000",
-    serial_speed: 0,
-}];
+pub const RIGCTLD_PRESETS: [RigctldPreset; 9] = [
+    RigctldPreset {
+        label: "FlexRadio SmartSDR CAT (TCP)",
+        model: 2036,
+        rig_path: "127.0.0.1:60000",
+        serial_speed: 0,
+    },
+    RigctldPreset {
+        label: "Kenwood TS-590S (USB CAT)",
+        model: 2031,
+        rig_path: "",
+        serial_speed: 115200,
+    },
+    RigctldPreset {
+        label: "Kenwood TS-590SG (USB CAT)",
+        model: 2037,
+        rig_path: "",
+        serial_speed: 115200,
+    },
+    RigctldPreset {
+        label: "Kenwood TS-890S (USB CAT)",
+        model: 2041,
+        rig_path: "",
+        serial_speed: 115200,
+    },
+    RigctldPreset {
+        label: "Icom IC-7300 (USB CAT)",
+        model: 3073,
+        rig_path: "",
+        serial_speed: 115200,
+    },
+    RigctldPreset {
+        label: "Icom IC-705 (USB CAT)",
+        model: 3085,
+        rig_path: "",
+        serial_speed: 115200,
+    },
+    RigctldPreset {
+        label: "Yaesu FT-710 (USB CAT)",
+        model: 1049,
+        rig_path: "",
+        serial_speed: 38400,
+    },
+    RigctldPreset {
+        label: "Yaesu FT-DX10 (USB CAT)",
+        model: 1042,
+        rig_path: "",
+        serial_speed: 38400,
+    },
+    RigctldPreset {
+        label: "Yaesu FT-991 / FT-991A (USB CAT)",
+        model: 1035,
+        rig_path: "",
+        serial_speed: 38400,
+    },
+];
 
 /// Hamlib's built-in test rigs (1 = Dummy, 6 = Dummy without VFO). Neither is a real radio.
 pub fn is_hamlib_dummy_model(model: i64) -> bool {
     model == 1 || model == 6
+}
+
+/// True when `path` looks like a Hamlib TCP `host:port` rig address (e.g. `127.0.0.1:60000`,
+/// `localhost:60000`, `[::1]:60000`) rather than a serial device path such as `COM5`,
+/// `/dev/ttyUSB0`, or `/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0`.
+pub fn is_tcp_rig_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() || p.starts_with('/') || p.starts_with('\\') {
+        return false;
+    }
+    p.rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+}
+
+/// Validate and canonicalize `kenwood_ptt_mode` (`cat`, `cat_data` / `tx1`, `rts`, `dtr`).
+/// Rejects unknown strings so a typo such as `cat-data` never silently keys MIC SEND (`TX;`).
+pub fn parse_kenwood_ptt_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cat" => Ok("cat"),
+        "cat_data" | "tx1" => Ok("cat_data"),
+        "rts" => Ok("rts"),
+        "dtr" => Ok("dtr"),
+        _ => Err(format!(
+            "invalid kenwood_ptt_mode {raw:?} (expected one of: cat, cat_data, tx1, rts, dtr)"
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,8 +1143,10 @@ impl ClientConfig {
 
     /// Display name of the radio preset the operator actually selected.
     ///
-    /// Matches only while PTT is managed `rigctld` and the model, rig path, and baud
-    /// equal a [`RIGCTLD_PRESETS`] entry. Default model numbers on a VOX config are not a selection.
+    /// Matches only while PTT is managed `rigctld` and the model, baud, and rig path match a
+    /// [`RIGCTLD_PRESETS`] entry (TCP presets require an exact `rig_path`; USB serial presets
+    /// with an empty template `rig_path` match any non-TCP path). Default model numbers on a VOX
+    /// config are not a selection.
     pub fn selected_rigctld_preset_label(&self) -> Option<&'static str> {
         if self.ptt_kind != PttKind::Rigctld || !self.rigctld_managed {
             return None;
@@ -1078,8 +1156,12 @@ impl ClientConfig {
             .iter()
             .find(|p| {
                 p.model == self.rigctld_model
-                    && p.rig_path == path
                     && p.serial_speed == self.rigctld_serial_speed
+                    && if p.rig_path.is_empty() {
+                        !is_tcp_rig_path(path)
+                    } else {
+                        p.rig_path == path
+                    }
             })
             .map(|p| p.label)
     }
@@ -1681,6 +1763,27 @@ mod tests {
         assert!(selected.selected_rigctld_preset_label().is_none());
         assert_eq!(selected.effective_pskreporter_rig(), "IC-7300");
 
+        // USB serial rig presets (e.g. Kenwood TS-590S model 2031 vs TS-590SG 2037) match
+        // serial paths and baud while rejecting TCP host:port paths (#171).
+        let ts590s = RIGCTLD_PRESETS
+            .iter()
+            .find(|p| p.model == 2031)
+            .expect("Kenwood TS-590S preset (model 2031) must exist");
+        let ts590sg = RIGCTLD_PRESETS
+            .iter()
+            .find(|p| p.model == 2037)
+            .expect("Kenwood TS-590SG preset (model 2037) must exist");
+        assert_ne!(ts590s.label, ts590sg.label);
+        selected.rigctld_model = 2031;
+        selected.rigctld_serial_speed = 115200;
+        selected.rigctld_rig_path = "COM5".into();
+        assert_eq!(
+            selected.selected_rigctld_preset_label(),
+            Some("Kenwood TS-590S (USB CAT)")
+        );
+        selected.rigctld_rig_path = "127.0.0.1:60000".into();
+        assert!(selected.selected_rigctld_preset_label().is_none());
+
         // Existing client.toml without pskreporter_* keys must remain opted out
         let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\nqsl_ant = \"Dipole\"\nqsl_rig = \"IC-7300\"\n").unwrap();
         assert!(!old.pskreporter_enabled);
@@ -2124,5 +2227,42 @@ mod tests {
         let reloaded: ClientConfig = toml::from_str(&saved).unwrap();
         assert_eq!(reloaded.api_port, Some(7360));
         assert_eq!(reloaded.telemetry_port, Some(-1));
+    }
+
+    #[test]
+    fn is_tcp_rig_path_distinguishes_tcp_from_linux_by_path_serial_issue_171() {
+        assert!(is_tcp_rig_path("127.0.0.1:60000"));
+        assert!(is_tcp_rig_path("localhost:4532"));
+        assert!(is_tcp_rig_path("[::1]:60000"));
+        assert!(!is_tcp_rig_path(""));
+        assert!(!is_tcp_rig_path("COM5"));
+        assert!(!is_tcp_rig_path(r"\\.\COM12"));
+        assert!(!is_tcp_rig_path("/dev/ttyUSB0"));
+        assert!(!is_tcp_rig_path(
+            "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0"
+        ));
+
+        let mut cfg = ClientConfig {
+            ptt_kind: PttKind::Rigctld,
+            rigctld_managed: true,
+            rigctld_model: 2031,
+            rigctld_serial_speed: 115200,
+            rigctld_rig_path: "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.selected_rigctld_preset_label(),
+            Some("Kenwood TS-590S (USB CAT)")
+        );
+
+        cfg.rigctld_rig_path = "127.0.0.1:60000".into();
+        assert_eq!(cfg.selected_rigctld_preset_label(), None);
+
+        assert_eq!(parse_kenwood_ptt_mode("cat"), Ok("cat"));
+        assert_eq!(parse_kenwood_ptt_mode(" CAT_DATA "), Ok("cat_data"));
+        assert_eq!(parse_kenwood_ptt_mode("TX1"), Ok("cat_data"));
+        assert_eq!(parse_kenwood_ptt_mode("rts"), Ok("rts"));
+        assert_eq!(parse_kenwood_ptt_mode("dtr"), Ok("dtr"));
+        assert!(parse_kenwood_ptt_mode("cat-data").is_err());
     }
 }

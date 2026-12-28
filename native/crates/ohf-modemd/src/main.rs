@@ -144,6 +144,7 @@ struct Cli {
     kenwood_port: String,
     #[arg(long, default_value_t = 38400)]
     kenwood_baud: u32,
+    /// Kenwood/Flex/Elecraft PTT method: `cat` (`TX;/RX;`), `cat_data` / `tx1` (`TX1;/RX;`), `rts`, or `dtr`.
     #[arg(long, default_value = "cat")]
     kenwood_ptt_mode: String,
     #[arg(long, default_value = "")]
@@ -448,11 +449,7 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
                 .map_err(|e| format!("CI-V open failed: {e}"))
         }
         "kenwood" => {
-            let mode = match cli.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
-                "rts" => KenwoodPttMode::Rts,
-                "dtr" => KenwoodPttMode::Dtr,
-                _ => KenwoodPttMode::Cat,
-            };
+            let mode = KenwoodPttMode::parse(&cli.kenwood_ptt_mode)?;
             KenwoodCatPtt::open(&cli.kenwood_port, cli.kenwood_baud, mode, &cli.kenwood_ptt_port)
                 .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
                 .map_err(|e| format!("Kenwood CAT open failed: {e}"))
@@ -752,6 +749,10 @@ fn main() -> ExitCode {
 
     if cli.callsign.trim().is_empty() {
         eprintln!("--callsign is required (e.g. --callsign NT7S)");
+        return ExitCode::from(2);
+    }
+    if let Err(err) = KenwoodPttMode::parse(&cli.kenwood_ptt_mode) {
+        eprintln!("--kenwood-ptt-mode: {err}");
         return ExitCode::from(2);
     }
     if let Some(ref p) = loaded_config_path {
@@ -2657,5 +2658,21 @@ mod tests {
         assert_eq!(on.directory_url, "https://ohfd.org");
         assert_eq!(on.directory_web_url, "https://nt7s.com");
         assert!(on.directory_no_spots);
+    }
+
+    #[test]
+    fn build_ptt_rejects_unknown_kenwood_ptt_mode_issue_172() {
+        use clap::Parser;
+        let bad = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--ptt",
+            "kenwood",
+            "--kenwood-ptt-mode",
+            "cat-data",
+        ]);
+        let err = super::build_ptt(&bad, "127.0.0.1").err().expect("unknown mode must fail");
+        assert!(err.contains("invalid kenwood_ptt_mode"), "{err}");
     }
 }

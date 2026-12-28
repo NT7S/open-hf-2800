@@ -235,6 +235,18 @@ def test_kenwood_cat_fa_parser_and_cli_flags() -> None:
     assert args.kenwood_ptt_mode == "rts"
     assert args.kenwood_ptt_port == "COM6"
 
+    for raw_mode in ("cat_data", "tx1", "TX1", " CAT_DATA "):
+        args_data = build_daemon_parser().parse_args(
+            ["--ptt", "kenwood", "--kenwood-port", "COM5", "--kenwood-ptt-mode", raw_mode]
+        )
+        assert args_data.kenwood_ptt_mode == "cat_data", (raw_mode, args_data.kenwood_ptt_mode)
+
+    try:
+        build_daemon_parser().parse_args(["--ptt", "kenwood", "--kenwood-ptt-mode", "cat-data"])
+        raise AssertionError("expected invalid --kenwood-ptt-mode cat-data to fail")
+    except SystemExit as exc:
+        assert exc.code == 2
+
     args2 = build_daemon_parser().parse_args(["--list-audio-json", "--list-serial-json", "--kiss-port", "8100"])
     assert args2.list_audio_json is True
     assert args2.list_serial_json is True
@@ -430,6 +442,18 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
         assert b"RX;" in ser_cat.writes  # type: ignore[attr-defined]
         cat.close()
         assert ser_cat.closed is True  # type: ignore[attr-defined]
+
+        # 1b. Kenwood DATA SEND (TX1;/RX;) for TS-590S/SG/TS-890S USB audio (#171)
+        opened.clear()
+        cat_data = KenwoodCatPtt(port="COM10", baud=115200, ptt_mode="cat_data")
+        ser_data = opened[-1]
+        assert cat_data.set_ptt(True) is True
+        assert b"TX1;" in ser_data.writes  # type: ignore[attr-defined]
+        assert b"TX;" not in ser_data.writes  # type: ignore[attr-defined]
+        assert cat_data.set_ptt(False) is True
+        assert b"RX;" in ser_data.writes  # type: ignore[attr-defined]
+        cat_data.close()
+        assert ser_data.closed is True  # type: ignore[attr-defined]
 
         # 2. Split-port Flex SmartSDR mode: CAT on COM10, RTS PTT on COM11
         opened.clear()
@@ -809,6 +833,194 @@ def test_python_daemon_accepts_supervisor_ml_telemetry_flags():
     assert build_daemon_parser().parse_args([]).busy_ml_mode == "classic"
 
 
+def test_rigctld_ptt_t3_fallback_and_transport_error_safety() -> None:
+    """Issue #171: RigctldPtt prefers T 3 (DATA PTT), latches T 1 only when T 1 succeeds,
+    does not latch on transient RPRT -5, and preserves _possibly_keyed on transport OSError."""
+    import threading
+    from open_hf_l2.rig_io import RigctldPtt
+
+    def _run_mock(handler):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        t = threading.Thread(target=handler, args=(srv,), daemon=True)
+        t.start()
+        return srv, port, t
+
+    # 1. Backend accepting T 3 directly:
+    seen1: list[str] = []
+
+    def h1(srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        with conn, srv:
+            f = conn.makefile("rwb", buffering=0)
+            for _ in range(2):
+                line = f.readline()
+                if not line:
+                    break
+                seen1.append(line.decode().strip())
+                conn.sendall(b"RPRT 0\n")
+
+    _, p1, t1 = _run_mock(h1)
+    rig1 = RigctldPtt("127.0.0.1", p1, timeout=1.5)
+    assert rig1.set_ptt(True) is True
+    assert rig1.set_ptt(False) is True
+    rig1.close()
+    t1.join(timeout=2.0)
+    assert seen1 == ["T 3", "T 0"], seen1
+
+    # 2. Backend rejecting T 3 (RPRT -1) and accepting T 1: falls back and remembers T 1:
+    seen2: list[str] = []
+
+    def h2(srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        with conn, srv:
+            f = conn.makefile("rwb", buffering=0)
+            for _ in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                cmd = line.decode().strip()
+                seen2.append(cmd)
+                conn.sendall(b"RPRT -1\n" if cmd == "T 3" else b"RPRT 0\n")
+
+    _, p2, t2 = _run_mock(h2)
+    rig2 = RigctldPtt("127.0.0.1", p2, timeout=1.5)
+    assert rig2.set_ptt(True) is True
+    assert rig2.set_ptt(False) is True
+    assert rig2.set_ptt(True) is True
+    assert rig2.set_ptt(False) is True
+    rig2.close()
+    t2.join(timeout=2.0)
+    assert seen2 == ["T 3", "T 1", "T 0", "T 1", "T 0"], seen2
+
+    # 3. Transient RPRT -5 on both T 3 and T 1 must NOT latch _data_ptt_supported = False:
+    seen3: list[str] = []
+
+    def h3(srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        with conn, srv:
+            f = conn.makefile("rwb", buffering=0)
+            for idx in range(4):
+                line = f.readline()
+                if not line:
+                    break
+                seen3.append(line.decode().strip())
+                conn.sendall(b"RPRT -5\n" if idx < 2 else b"RPRT 0\n")
+
+    _, p3, t3 = _run_mock(h3)
+    rig3 = RigctldPtt("127.0.0.1", p3, timeout=1.5)
+    assert rig3.set_ptt(True) is False
+    assert rig3._possibly_keyed is False
+    assert rig3._data_ptt_supported is True
+    assert rig3.set_ptt(True) is True
+    assert rig3.set_ptt(False) is True
+    rig3.close()
+    t3.join(timeout=2.0)
+    assert seen3 == ["T 3", "T 1", "T 3", "T 0"], seen3
+
+    # 4. Transport OSError on T 3 keeps _possibly_keyed = True so close() still sends T 0:
+    seen4: list[str] = []
+
+    def h4(srv: socket.socket) -> None:
+        with srv:
+            for _ in range(2):
+                conn, _ = srv.accept()
+                with conn:
+                    line = conn.makefile("rb", buffering=0).readline()
+                    if line:
+                        seen4.append(line.decode().strip())
+            conn, _ = srv.accept()
+            with conn:
+                line = conn.makefile("rb", buffering=0).readline()
+                if line:
+                    seen4.append(line.decode().strip())
+                    conn.sendall(b"RPRT 0\n")
+
+    _, p4, t4 = _run_mock(h4)
+    rig4 = RigctldPtt("127.0.0.1", p4, timeout=1.5)
+    try:
+        rig4.set_ptt(True)
+        raise AssertionError("expected OSError on dropped PTT socket")
+    except OSError:
+        pass
+    assert rig4._possibly_keyed is True
+    assert rig4._data_ptt_supported is True
+    rig4.close()
+    t4.join(timeout=2.0)
+    assert seen4 == ["T 3", "T 3", "T 0"], seen4
+
+    # 5. Mixed transient RPRT -5 on T 3 followed by RPRT 0 on T 1 must NOT latch DATA PTT off:
+    seen5: list[str] = []
+
+    def h5(srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        with conn, srv:
+            f = conn.makefile("rwb", buffering=0)
+            for idx in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                seen5.append(line.decode().strip())
+                conn.sendall(b"RPRT -5\n" if idx == 0 else b"RPRT 0\n")
+
+    _, p5, t5 = _run_mock(h5)
+    rig5 = RigctldPtt("127.0.0.1", p5, timeout=1.5)
+    assert rig5.set_ptt(True) is True
+    assert rig5._data_ptt_supported is True
+    assert rig5.set_ptt(False) is True
+    assert rig5.set_ptt(True) is True
+    assert rig5.set_ptt(False) is True
+    rig5.close()
+    t5.join(timeout=2.0)
+    assert seen5 == ["T 3", "T 1", "T 0", "T 3", "T 0"], seen5
+
+    # 6. Python _open_serial_lines_low appends actionable busy/permission hint like Rust ohf-rig:
+    import errno as _errno
+    from open_hf_l2.rig_io import _open_serial_lines_low, format_serial_open_hint
+
+    win_hint = format_serial_open_hint("COM5", "Access is denied.", is_windows=True)
+    assert "COM5" in win_hint and "already open in another app" in win_hint, win_hint
+    unix_hint = format_serial_open_hint("/dev/ttyUSB0", "Permission denied", is_windows=False)
+    assert "/dev/ttyUSB0" in unix_hint and "dialout/uucp" in unix_hint, unix_hint
+
+    class _FakeSerialException(Exception):
+        pass
+
+    class _DeniedSerial:
+        def open(self) -> None:
+            raise _FakeSerialException("could not open port '/dev/ttyUSB0': [Errno 13] Permission denied")
+
+    class _DeniedSerialMod:
+        SerialException = _FakeSerialException
+        Serial = _DeniedSerial
+
+    try:
+        _open_serial_lines_low(_DeniedSerialMod, "/dev/ttyUSB0", 115200)
+        raise AssertionError("expected _FakeSerialException")
+    except _FakeSerialException as exc:
+        msg = str(exc)
+        assert "/dev/ttyUSB0" in msg and ("dialout/uucp" in msg or "already open in another app" in msg), msg
+
+    class _BusySerial:
+        def open(self) -> None:
+            err = PermissionError(_errno.EACCES, "Zugriff verweigert.")
+            raise _FakeSerialException("Zugriff verweigert.") from err
+
+    class _BusySerialMod:
+        SerialException = _FakeSerialException
+        Serial = _BusySerial
+
+    try:
+        _open_serial_lines_low(_BusySerialMod, "COM5", 115200)
+        raise AssertionError("expected _FakeSerialException")
+    except _FakeSerialException as exc:
+        msg = str(exc)
+        assert "COM5" in msg and ("dialout/uucp" in msg or "already open in another app" in msg), msg
+
+
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
     print("[PASS] Override BUSY broadcasts LINK_STATUS")
@@ -822,6 +1034,8 @@ if __name__ == "__main__":
     print("[PASS] Kenwood/Flex CAT FA; parser and split-PTT CLI flags (#17)")
     test_kenwood_cat_mock_serial_and_split_ptt()
     print("[PASS] Kenwood/Flex CAT mock serial TX;/RX;/FA; & split COM RTS PTT (#17)")
+    test_rigctld_ptt_t3_fallback_and_transport_error_safety()
+    print("[PASS] rigctld T 3 DATA PTT fallback & transport-error unkey safety (#171)")
     test_audio_dev_parser_and_isolated_probe_cli()
     print("[PASS] Audio device parser & isolated --list-serial-json probe (#18, #21)")
     test_python_daemon_accepts_supervisor_pskreporter_flags()
