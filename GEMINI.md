@@ -2959,6 +2959,101 @@ Checks below ran on this review host with cargo/rustc 1.100.1.
 - No new defect in this follow-up. The two-signal `+10 dB` bias of about
   1.2 dB from the `0040e09` notes is unchanged.
 
+## PR #172 (Kenwood CAT DATA PTT, rigctld T 3 fallback, and USB rig presets): review notes (2026-12-28)
+
+Reviewed `fix/kenwood-ts590s-cat-data-ptt` at `ccb3c81`
+against `main` (`72827fc`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 1 commit, 13 files, +653/−53. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- Kenwood PC Control manuals match the new CAT DATA bytes. TS-590S/SG `TX`
+  with no P1 is MIC SEND; `TX1;` is DATA SEND (ACC2/USB); `RX;` returns to
+  receive. TS-890S `TX1;` is DATA SEND/PKS and `RX;` is the same unkey.
+  TS-590S Menu #62 is USB CAT baud and #63 is DATA modulation line
+  (`ACC2`/`USB`, default `ACC2`). TS-590SG uses #68/#69 the same way.
+  `KenwoodCatPtt::cat_ptt_bytes` sends `TX1;` / `RX;` for `CatData` and
+  keeps `TX;` / `RX;` for the default `Cat` mode (`ptt.rs` lines
+  1413–1421). Direct Kenwood default stays `kenwood_ptt_mode = "cat"` and
+  `kenwood_baud = 38400` (`config.rs` lines 456–457).
+- Hamlib `rigctl -l` on this host (4.5.5) lists the new preset IDs:
+  TS-590S `2031`, TS-590SG `2037`, TS-890S `2041`, IC-7300 `3073`,
+  IC-705 `3085`, FT-710 `1049`, FT-DX10 `1042`, FT-991 `1035`, Flex
+  `2036`. Hamlib 4.7.0 model pages match. Kenwood `kenwood_set_ptt`
+  maps `RIG_PTT_ON_DATA` to `TX1` and `RIG_PTT_OFF` to `RX`. Host
+  Hamlib is 4.5.5; the Windows bundle documented in `WINDOWS.md` is
+  4.7.2.
+- `is_tcp_rig_path()` treats `/dev/...` and `\...` as serial, so
+  `/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0` is not TCP
+  (`config.rs` lines 142–149). USB presets match any non-TCP path with
+  the preset model and baud (`config.rs` lines 1146–1148). Applying a
+  USB preset clears a leftover TCP `rig_path` (`ui.rs` lines 4543–4548).
+- GUI Setup loaded `kenwood_ptt_mode=cat_data` and baud `115200`, showed
+  **CAT DATA (TX1;/RX;)**, listed all four PTT methods, and the CAT DATA
+  hover named Menu #63/#69 = USB. Managed `rigctld` showed **Detected...**
+  and all nine radio presets, including FT-991/A after scrolling.
+- Supervisor maps `cat_data`/`tx1` to `--kenwood-ptt-mode cat_data`
+  (`supervisor.rs` lines 905–911). Native `ohf-modemd` accepts `tx1`,
+  `TX1`, and ` CAT_DATA `. Transient `RPRT -5` on both `T 3` and `T 1`
+  does not latch DATA PTT off; poll reconnect and `close()` reset the
+  latch (`ptt.rs` lines 660 and 803; `rig_io.py` lines 3034 and 3097).
+  Transport errors keep `possibly_keyed` so unkey still retries.
+- `cargo test --workspace --release --locked`: all passed (`ohf-app` 188,
+  `ohf-gui` 34, `ohf-modemd` 91+10, `ohf-rig` 53+14, `ohf-tui` 36 with 1
+  ignored, plus the rest of the workspace). Workspace clippy
+  `--all-targets --locked -- -D warnings` exited 0. Cargo still prints
+  the pre-existing unused `chrono` manifest warning on `ohf-igate`.
+  Python suites `test_gui_telemetry_and_cat.py`, `test_cat_qsy.py`,
+  `test_tx_queue_safety.py`, `test_phase3.py`,
+  `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`,
+  `test_wave4_l2_v2.py`, `test_header_consistency.py`,
+  `test_m2_review_hardening.py`, and `test_m3_review_hardening.py`
+  passed. GitHub CI on `ccb3c81`: Linux native, ARM64 NEON, Python,
+  Windows x64, Linux x86_64, Arch, Linux ARM64 Pi, and macOS ARM64
+  succeeded. macOS ARM64 finished at 1:34 PM PT. `Publish Multi-Platform
+  GitHub Release` was skipped. PR #172 is still open and
+  `mergeable_state` is `clean`.
+
+**Findings:**
+- **Medium:** `T 3` is latched unsupported whenever `T 3` returns
+  `RPRT != 0` and fallback `T 1` returns `RPRT 0` (`ptt.rs` lines
+  681–686; `rig_io.py` lines 2974–2979). The comment only excludes the
+  case where both commands fail, such as radio-off `RPRT -5`. A mock
+  that answered `T 3` with `RPRT -5` and `T 1` with `RPRT 0` keyed, then
+  latched DATA PTT off. The next TX sent `T 1` only. Seen commands:
+  `T 3`, `T 1`, `T 0`, `T 1`, `T 0`. The existing tests cover `T 3`
+  `RPRT -1` then `T 1` `RPRT 0`, and `RPRT -5` on both, and miss this
+  mixed case (`test_gui_telemetry_and_cat.py` lines 867–910; `ptt.rs`
+  lines 1920–1983). Latch only on a permanent `T 3` rejection such as
+  `RPRT -1` / `RPRT -11`, or retry `T 3` after a later successful
+  unkey. Add a regression where `T 3` returns `-5`, `T 1` returns `0`,
+  and the following TX still sends `T 3`.
+- **Low:** Python `--kenwood-ptt-mode` choices are `cat`, `cat_data`,
+  `rts`, `dtr` (`cli.py` lines 234–238). `tx1`, `CAT_DATA`, `TX1`, and
+  ` cat_data` exit 2. Native modemd and the supervisor accept `tx1` and
+  trim/lowercase. Accept the same aliases in the Python CLI, or stop
+  documenting `tx1` as a shared config value.
+- **Low:** `ohf-tui` Setup has `PttKind` and Kenwood port, and never
+  reads or writes `kenwood_ptt_mode`. A TUI operator cannot select
+  **CAT DATA**. Saving from TUI keeps a value already in `client.toml`,
+  but a fresh TUI setup stays on `TX;`. Add a Kenwood PTT method field
+  next to the existing Kenwood port row.
+- **Low:** Python serial open still raises the raw pyserial error. A
+  chmod-000 path produced
+  `could not open port ... Permission denied` with no FLRIG/WSJT-X or
+  `dialout`/`uucp` hint. Native `open_serial_lines_low` appends that
+  hint (`ptt.rs` lines 1072–1084). Mirror the hint in
+  `_open_serial_lines_low`.
+- **Low:** `docs/16-gui-operator-guide.md` Step 3 names
+  **CAT DATA (TX1;/RX;)** and omits TS-590S Menu #62/#63 and TS-590SG
+  Menu #68/#69. `WINDOWS.md` lines 130–131 document those menus. Put
+  the same menu numbers in the GUI operator guide.
+- **Low:** Native Kenwood mode parsing maps any unknown string to
+  `Cat` (`main.rs` lines 452–456; `config_file.rs` lines 413–417;
+  `supervisor.rs` lines 905–909). A typo such as `cat-data` silently
+  keys MIC SEND. Reject unknown modes at config load and daemon start.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
