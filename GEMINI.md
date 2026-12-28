@@ -2658,15 +2658,29 @@ was not edited. Checks below ran on this review host with cargo/rustc
   `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`,
   `test_header_consistency.py`, `test_m2_review_hardening.py`, and
   `test_m3_review_hardening.py`. This follow-up does not change Python.
-- GitHub CI on `d19d383` at 7:13 PM PT: Linux ARM64 smoke and Linux ARM64
-  NEON succeeded. Linux native, Python, Linux x86_64, Arch, Windows x64,
-  and macOS ARM64 were still running.
+- GitHub CI on `d19d383`: Linux native finished at 7:15 PM PT. Its GUI
+  idle sample was 0.0% CPU on `llvmpipe` (`software CPU`). Linux x86_64,
+  Arch, Linux ARM64, Linux ARM64 NEON, and macOS ARM64 succeeded. macOS
+  finished at 7:16 PM PT. The release-publish job was skipped. Python was
+  still running at 7:17 PM PT.
+- Windows x64 failed at 7:14 PM PT during `cargo test --locked --workspace
+  --release`, before the portable smoke and idle-CPU sample.
+  `file_stream_abort_tx_and_rx_keep_session_connected_and_allow_next_file`
+  panicked at `l2_engine_tests.rs` line 2563: `sender A must observe
+  outgoing (TX) abort notification when receiver B aborts RX`. The job
+  reported 33 passed and 1 failed in `ohf-l2` engine tests. This PR does
+  not change `ohf-l2`. The same test passed on Linux native CI for this
+  head, and five local reruns on this review host passed. The Windows
+  job on `7113240` reached the idle-CPU check, so that earlier Windows
+  run got past this test.
 
 **Still open at `d19d383`:**
 - **High, pending Windows smoke:** the idle CPU fix is in the software
-  clock path, and the failed Windows job used that software adapter. The
-  Windows x64 smoke on `d19d383` had not finished at 7:13 PM PT. Keep the
-  PR unready until that job reports idle CPU at or under 20%.
+  clock path. Linux idle CPU on this head is 0.0% on the software
+  adapter. Windows x64 failed before the idle sample, so the 20% budget
+  is still unmeasured on Windows. Keep the PR unready until a Windows
+  run reports idle CPU at or under 20%. The L2 abort timeout above needs
+  a Windows rerun; it is not evidence that the clock fix failed.
 - **Low:** at `920 × 620` the wide Heard payload is still clipped until a
   horizontal scroll, as recorded above.
 - **Low:** a newer legacy reply marks the earlier `tx_id == 0` row `sent`
