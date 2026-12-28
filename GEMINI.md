@@ -2846,9 +2846,9 @@ cargo/rustc 1.100.1.
   clippy `--all-targets --locked -- -D warnings` exited 0. Cargo still
   prints the pre-existing unused `chrono` manifest warning on `ohf-igate`.
   Python suites were not re-run; this follow-up changes only the two Rust
-  files. GitHub CI on `eaa313c` was still in progress at the last check:
-  Linux native, ARM64 NEON, Windows x64, Linux x86_64, Arch, Linux ARM64
-  Pi, and Python running; macOS ARM64 queued.
+  files. GitHub CI on `eaa313c`: Linux native, ARM64 NEON, Linux x86_64,
+  Arch, and Linux ARM64 Pi succeeded. Windows x64 and Python were still
+  running, and macOS ARM64 was still queued.
 
 **Findings:**
 - **Low:** skipped or incomplete ka9q RTP packets `continue` without
