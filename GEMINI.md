@@ -2640,8 +2640,8 @@ was not edited. Checks below ran on this review host with cargo/rustc
   `Microsoft Basic Render Driver (Dx12, software CPU)`.
   `utc_clock_software_renderer_sleeps_when_idle_and_ticks_minute_when_connected`
   checks that idle software path (`ui.rs` lines 7631–7738). Hardware GPUs
-  still tick `HH:MM:SS UTC` at 1 Hz. This host cannot run the Windows GUI,
-  so the 20% idle budget is not remeasured here.
+  still tick `HH:MM:SS UTC` at 1 Hz. This host cannot run the Windows GUI.
+  The Windows rerun on this head later measured idle CPU at 0.0%.
 - At `920 × 620` the wide Heard payload is still clipped until a horizontal
   scroll. The follow-up does not change `deep_snr_tab.rs`. The test still
   expects that clip and then scrolls the marker into view
@@ -2661,8 +2661,8 @@ was not edited. Checks below ran on this review host with cargo/rustc
 - GitHub CI on `d19d383`: Linux native finished at 7:15 PM PT. Its GUI
   idle sample was 0.0% CPU on `llvmpipe` (`software CPU`). Linux x86_64,
   Arch, Linux ARM64, Linux ARM64 NEON, and macOS ARM64 succeeded. macOS
-  finished at 7:16 PM PT. The release-publish job was skipped. Python was
-  still running at 7:17 PM PT.
+  finished at 7:16 PM PT. Python succeeded at 7:19 PM PT. The
+  release-publish job was skipped.
 - Windows x64 failed at 7:14 PM PT during `cargo test --locked --workspace
   --release`, before the portable smoke and idle-CPU sample.
   `file_stream_abort_tx_and_rx_keep_session_connected_and_allow_next_file`
@@ -2673,14 +2673,18 @@ was not edited. Checks below ran on this review host with cargo/rustc
   head, and five local reruns on this review host passed. The Windows
   job on `7113240` reached the idle-CPU check, so that earlier Windows
   run got past this test.
+- A Windows x64 rerun on the same head started at 7:21 PM PT and
+  succeeded at 7:35 PM PT. The portable smoke used
+  `Microsoft Basic Render Driver (Dx12, software CPU)`. Idle GUI CPU was
+  0.0% (peak 0.0%, limit 20%). Daemon CPU was 0.0%. The live WARP sample
+  was 337.7% CPU at 4.7 fps; that sample has no CPU limit on WARP. The
+  silent install smoke passed. The first Windows failure did not repeat.
 
-**Still open at `d19d383`:**
-- **High, pending Windows smoke:** the idle CPU fix is in the software
-  clock path. Linux idle CPU on this head is 0.0% on the software
-  adapter. Windows x64 failed before the idle sample, so the 20% budget
-  is still unmeasured on Windows. Keep the PR unready until a Windows
-  run reports idle CPU at or under 20%. The L2 abort timeout above needs
-  a Windows rerun; it is not evidence that the clock fix failed.
+**Closed after the Windows rerun:**
+- **High:** Windows idle CPU on `d19d383` is 0.0% on the software
+  adapter, under the 20% budget. The `7113240` failure was 80.3%.
+
+**Still open after merge:**
 - **Low:** at `920 × 620` the wide Heard payload is still clipped until a
   horizontal scroll, as recorded above.
 - **Low:** a newer legacy reply marks the earlier `tx_id == 0` row `sent`
@@ -2701,6 +2705,8 @@ was not edited. Checks below ran on this review host with cargo/rustc
   (`ohf-tui/src/ui.rs` lines 1699–1700). The new TUI test seeds a sent row,
   so it does not cover the empty `80×24` layout. The PR text does describe
   the empty-log exception.
+- PR #167 was merged by NT7S at 7:35 PM PT as `ef149af`. Head was
+  `d19d383`. The four Low items above merged with it.
 
 ## Ground rules that apply to all of the above
 
