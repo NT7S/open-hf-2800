@@ -1631,8 +1631,8 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     );
     frame.render_widget(wf_widget, sections[1]);
 
-    // 3. OHFD Heard / Decodes table (newest first)
-    let header = Row::new(vec![
+    // 3. OHFD Heard / Decodes + Transmissions Sent tables (newest first)
+    let heard_header = Row::new(vec![
         "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage", "Hz", "Payload",
     ])
     .style(
@@ -1640,7 +1640,7 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
     );
-    let rows: Vec<Row> = st
+    let heard_rows: Vec<Row> = st
         .ohfd_rx_log
         .iter()
         .rev()
@@ -1674,8 +1674,8 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         })
         .collect();
 
-    let table = Table::new(
-        rows,
+    let heard_table = Table::new(
+        heard_rows,
         [
             Constraint::Length(8),
             Constraint::Length(7),
@@ -1689,13 +1689,131 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
             Constraint::Min(10),
         ],
     )
-    .header(header)
+    .header(heard_header)
     .block(
         Block::default()
             .borders(Borders::ALL)
             .title(format!(" OHFD Heard / Decodes ({}) ", st.ohfd_rx_log.len())),
     );
-    frame.render_widget(table, sections[2]);
+
+    let sent_area = if sections[2].width >= 100
+        || (sections[2].width >= 76 && !st.ohfd_tx_log.is_empty())
+    {
+        let (heard_pct, sent_pct) = if sections[2].width >= 100 {
+            (58, 42)
+        } else {
+            (52, 48)
+        };
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(heard_pct),
+                Constraint::Percentage(sent_pct),
+            ])
+            .split(sections[2]);
+        frame.render_widget(heard_table, panes[0]);
+        Some(panes[1])
+    } else if !st.ohfd_tx_log.is_empty() && sections[2].height >= 8 {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(sections[2]);
+        frame.render_widget(heard_table, panes[0]);
+        Some(panes[1])
+    } else {
+        frame.render_widget(heard_table, sections[2]);
+        None
+    };
+
+    if let Some(s_rect) = sent_area {
+        let wide_sent = s_rect.width >= 50;
+        let sent_header = if wide_sent {
+            Row::new(vec!["UTC", "Tier", "State", "Src", "Pwr", "Hz", "Payload"])
+        } else {
+            Row::new(vec!["UTC", "Tier", "State", "Src", "Pwr"])
+        }
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        let sent_rows: Vec<Row> = st
+            .ohfd_tx_log
+            .iter()
+            .rev()
+            .map(|r| {
+                let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc).to_owned();
+                let (st_lbl, st_col) = match r.state.as_str() {
+                    "sending" => ("SENDING", Color::Yellow),
+                    "sent" => ("SENT", Color::Green),
+                    "aborted" => ("ABORTED", Color::Magenta),
+                    _ => ("FAILED", Color::Red),
+                };
+                let src = r.source.as_deref().unwrap_or("Daemon");
+                let pwr = r
+                    .power_dbm
+                    .map(|p| format!("{p:+}"))
+                    .unwrap_or_else(|| "N/A".into());
+                let mut cells = vec![
+                    Cell::from(ts),
+                    Cell::from(r.tier.clone()),
+                    Cell::from(Span::styled(
+                        st_lbl,
+                        Style::default().fg(st_col).add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(src.to_owned()),
+                    Cell::from(pwr),
+                ];
+                if wide_sent {
+                    let hz = if r.tone0_hz > 0.0 {
+                        format!("{:.0}", r.tone0_hz)
+                    } else {
+                        "--".into()
+                    };
+                    let mut info = r.payload_summary();
+                    if let Some(reason) = r.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if info.is_empty() {
+                            info = reason.to_owned();
+                        } else {
+                            info = format!("{info} ({reason})");
+                        }
+                    }
+                    cells.push(Cell::from(hz));
+                    cells.push(Cell::from(info));
+                }
+                Row::new(cells)
+            })
+            .collect();
+
+        let sent_widths: Vec<Constraint> = if wide_sent {
+            vec![
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Length(4),
+                Constraint::Length(5),
+                Constraint::Min(8),
+            ]
+        } else {
+            vec![
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Min(4),
+            ]
+        };
+
+        let sent_table = Table::new(sent_rows, sent_widths)
+            .header(sent_header)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" OHFD Sent ({}) ", st.ohfd_tx_log.len())),
+            );
+        frame.render_widget(sent_table, s_rect);
+    }
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
@@ -2913,5 +3031,47 @@ mod tests {
         let backend = TestBackend::new(20, 10);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn tui_deep_snr_tab_renders_sent_list_at_80x24_and_120x40() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::DeepSnr;
+        app.show_rf_deck = false;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.ohfd_tx_log.push_back(ohf_app::OhfdTxRecord {
+                conn_epoch: 1,
+                tx_id: 1,
+                state: "sent".into(),
+                ts_utc: "2026-12-28T01:05:00Z".into(),
+                completed_utc: Some("2026-12-28T01:05:27Z".into()),
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: -6.0,
+                seq: 1,
+                schema: 0,
+                payload: serde_json::json!({"kind": "beacon", "tag": "CQ"}),
+                tone0_hz: 2600.0,
+                dial_freq_hz: Some(14_085_000.0),
+                rf_freq_hz: Some(14_087_600.0),
+                duration_sec: 27.5,
+                source: Some("Repeat".into()),
+                reason: None,
+            });
+        }
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let out = render_to_string(&app, w, h);
+            assert!(
+                out.contains("OHFD Sent (1)"),
+                "{w}x{h}: Deep-SNR tab must show OHFD Sent panel; got:\n{out}"
+            );
+            assert!(
+                out.contains("SENT") && out.contains("Repeat"),
+                "{w}x{h}: Deep-SNR tab must render sent row state and source; got:\n{out}"
+            );
+        }
     }
 }

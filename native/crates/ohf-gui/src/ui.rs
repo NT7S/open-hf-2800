@@ -399,6 +399,7 @@ impl OhfGuiApp {
             update_state,
             coaching,
             active_bandplan,
+            gpu_is_software,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -413,8 +414,10 @@ impl OhfGuiApp {
                 st.update_state.clone(),
                 st.coaching.snapshot(std::time::Instant::now()),
                 st.active_bandplan().profile.clone(),
+                st.gpu_is_software,
             )
         };
+        let daemon_connected = matches!(conn_state, ConnectionState::Connected { .. });
 
         egui::Panel::top("top_hud").show(ui, |ui| {
             ui.add_space(2.0);
@@ -706,7 +709,7 @@ impl OhfGuiApp {
                     {
                         open_report_local = true;
                     }
-                    show_utc_clock_pill(ui);
+                    show_utc_clock_pill(ui, gpu_is_software, daemon_connected);
                 },
             );
             self.show_logs_drawer = show_logs_local;
@@ -6893,17 +6896,67 @@ fn open_in_file_manager(path: &str) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
-/// Prominent, compact live UTC clock badge for the top HUD bar (`HH:MM:SS UTC`).
-/// Schedules a 1 Hz repaint aligned to the next whole UTC second so it ticks cleanly even when
-/// the modem is idle or offline.
-fn show_utc_clock_pill(ui: &mut egui::Ui) -> egui::Response {
-    let now_utc = chrono::Utc::now();
-    let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
-    let ms_to_next_sec = (1000 - subsec_ms).clamp(50, 1000);
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(ms_to_next_sec));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UtcClockPlan {
+    show_seconds: bool,
+    repaint_after: Option<std::time::Duration>,
+}
 
-    let label = now_utc.format("%H:%M:%S UTC").to_string();
+/// Decide the UTC HUD clock precision and background repaint cadence.
+///
+/// Hardware GPUs tick `HH:MM:SS UTC` at 1 Hz aligned to whole UTC seconds.
+/// Software CPU rasterizers (Windows WARP / Linux llvmpipe / RDP) burn ~0.75–0.80 CPU-s per
+/// rendered frame on WARP's multi-threaded spinpool, so they render `HH:MM UTC` and only
+/// schedule a minute-aligned wake while connected to a daemon (staying completely asleep at
+/// 0% CPU when idle/disconnected).
+fn utc_clock_plan(
+    now_utc: chrono::DateTime<chrono::Utc>,
+    gpu_is_software: bool,
+    daemon_connected: bool,
+) -> UtcClockPlan {
+    if !gpu_is_software {
+        let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
+        let ms_to_next_sec = (1000 - subsec_ms).clamp(50, 1000);
+        UtcClockPlan {
+            show_seconds: true,
+            repaint_after: Some(std::time::Duration::from_millis(ms_to_next_sec)),
+        }
+    } else if daemon_connected {
+        let sec = now_utc.timestamp().rem_euclid(60) as u64;
+        let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
+        let ms_to_next_min = ((60 - sec) * 1000)
+            .saturating_sub(subsec_ms)
+            .clamp(1000, 60_000);
+        UtcClockPlan {
+            show_seconds: false,
+            repaint_after: Some(std::time::Duration::from_millis(ms_to_next_min)),
+        }
+    } else {
+        UtcClockPlan {
+            show_seconds: false,
+            repaint_after: None,
+        }
+    }
+}
+
+/// Prominent, compact live UTC clock badge for the top HUD bar (`HH:MM:SS UTC` on hardware GPUs,
+/// `HH:MM UTC` on software CPU rasterizers to keep idle CPU near 0% on Windows WARP / RDP).
+fn show_utc_clock_pill(
+    ui: &mut egui::Ui,
+    gpu_is_software: bool,
+    daemon_connected: bool,
+) -> egui::Response {
+    let now_utc = chrono::Utc::now();
+    let plan = utc_clock_plan(now_utc, gpu_is_software, daemon_connected);
+    if let Some(wait) = plan.repaint_after {
+        ui.ctx().request_repaint_after(wait);
+    }
+
+    let label = if plan.show_seconds {
+        now_utc.format("%H:%M:%S UTC").to_string()
+    } else {
+        now_utc.format("%H:%M UTC").to_string()
+    };
     egui::Frame::new()
         .fill(Color32::from_rgb(16, 38, 58))
         .stroke(egui::Stroke::new(1.0, Color32::from_rgb(72, 152, 215)))
@@ -7573,6 +7626,116 @@ mod pending_tx_ui_tests {
             );
         }
     }
+
+    #[test]
+    fn utc_clock_software_renderer_sleeps_when_idle_and_ticks_minute_when_connected() {
+        use chrono::TimeZone;
+
+        // Pure cadence planner checks (hardware 1 Hz, software+connected 1/min, software+idle asleep).
+        let t = chrono::Utc.with_ymd_and_hms(2026, 12, 28, 2, 35, 17).unwrap();
+        let hw = utc_clock_plan(t, false, false);
+        assert!(hw.show_seconds);
+        assert_eq!(hw.repaint_after, Some(std::time::Duration::from_millis(1000)));
+
+        let sw_idle = utc_clock_plan(t, true, false);
+        assert!(!sw_idle.show_seconds);
+        assert_eq!(sw_idle.repaint_after, None);
+
+        let sw_conn = utc_clock_plan(t, true, true);
+        assert!(!sw_conn.show_seconds);
+        assert_eq!(sw_conn.repaint_after, Some(std::time::Duration::from_secs(43)));
+
+        // Live egui render regression: idle Setup screen on a software CPU renderer (Windows WARP /
+        // Linux llvmpipe) must render `HH:MM UTC` and schedule NO background repaint (`Duration::MAX`).
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.gpu_is_software = true;
+            st.conn_state = ConnectionState::Disconnected;
+        }
+        let mut app = OhfGuiApp::new(Arc::clone(&ctrl), Some(PathBuf::from("/tmp/ohf-test-capture")));
+        app.tab = ActiveTab::Setup;
+        let ctx = egui::Context::default();
+        let mut idle_delay = std::time::Duration::ZERO;
+        let mut last_shapes = Vec::new();
+        for i in 0..5 {
+            let input = egui::RawInput {
+                time: Some(i as f64 * 0.5),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.show_top_hud(ui);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::rf_deck::show_rf_deck(ui, &app.ctrl, app.deck_height);
+                    ui.separator();
+                    app.show_setup_tab(ui);
+                });
+            });
+            out.textures_delta.clear();
+            idle_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::ZERO);
+            last_shapes = out.shapes;
+        }
+        assert_eq!(
+            idle_delay,
+            std::time::Duration::MAX,
+            "idle software-CPU GUI must stay asleep (got repaint_delay={idle_delay:?}; Windows WARP burns ~80% CPU at 1 Hz)"
+        );
+        let saw_hhmm_utc = last_shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(ts) if {
+                let s = ts.galley.text();
+                s.len() == 9 && s.as_bytes()[2] == b':' && s.ends_with(" UTC")
+            })
+        });
+        assert!(saw_hhmm_utc, "software-CPU HUD must render HH:MM UTC");
+
+        // Once connected on software CPU, HUD schedules a minute-aligned wake (1..=60 s).
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: false,
+            };
+        }
+        let mut conn_delay = std::time::Duration::ZERO;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.show_top_hud(ui);
+            });
+            out.textures_delta.clear();
+            conn_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::ZERO);
+        }
+        assert!(
+            conn_delay >= std::time::Duration::from_secs(1)
+                && conn_delay <= std::time::Duration::from_secs(60),
+            "connected software-CPU HUD should schedule minute-aligned repaint, got {conn_delay:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7913,6 +8076,12 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::OhfdBandHopping => FeatureSupport::Supported(
                 "Deep-SNR tab Band Hopping bar (Round-Robin / Coordinated UTC with solar periods / ML Smart Hop, configurable dwell & settle, per-band RX/TX matrix, sticky-on-activity, and manual-QSY auto-stop)",
+            ),
+            UiFeature::HudUtcClock => FeatureSupport::Supported(
+                "Top HUD right-aligned live UTC clock pill (HH:MM:SS UTC at 1 Hz on hardware GPUs, HH:MM UTC on software CPU renderers, with UTC + local hover tooltip)",
+            ),
+            UiFeature::OhfdTxHistory => FeatureSupport::Supported(
+                "Deep-SNR tab Transmissions Sent table beside Heard / Decodes (side-by-side >= 720 px, stacked below) with full OHFD TX lifecycle and Clear button",
             ),
         }
     }

@@ -1649,6 +1649,20 @@ impl AppState {
                 }
                 return;
             }
+        } else if rec.state == "sending" {
+            // Legacy daemons without `tx_id` (tx_id == 0) have a single OHFD TX slot; if a new
+            // legacy `sending` reply arrives while an earlier `tx_id == 0` row is still open in
+            // the same epoch (e.g., missed LinkStatus between transmissions), finalize the older
+            // row so it cannot stay stuck in `SENDING`.
+            for prev in self.ohfd_tx_log.iter_mut() {
+                if prev.conn_epoch == rec.conn_epoch
+                    && prev.tx_id == 0
+                    && prev.state == "sending"
+                {
+                    prev.state = "sent".to_owned();
+                    prev.completed_utc.get_or_insert_with(|| rec.ts_utc.clone());
+                }
+            }
         }
         if self.ohfd_tx_log.len() >= 200 {
             self.ohfd_tx_log.pop_front();
@@ -1667,6 +1681,31 @@ impl AppState {
         record_rejection: bool,
         conn_epoch: u64,
     ) {
+        if conn_epoch != self.conn_epoch {
+            // Late RPC reply from a retired daemon connection: never insert a new `sending` or
+            // `failed` row after disconnect (only backfill `source` on `resp.ok` if a row for
+            // `(conn_epoch, tx_id)` was already recorded before the disconnect).
+            if resp.ok {
+                if let Some(tx_id) = resp
+                    .extra
+                    .get("tx_id")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&id| id != 0)
+                {
+                    if let Some(existing) = self
+                        .ohfd_tx_log
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.conn_epoch == conn_epoch && e.tx_id == tx_id)
+                    {
+                        if existing.source.is_none() {
+                            existing.source = Some(source.to_owned());
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let ControlCmd::OhfdTx {
             tier,
             callsign,
@@ -2041,33 +2080,31 @@ impl AppState {
                         }
                     }
                 }
-                // Legacy daemon fallback: reconcile any local `tx_id == 0` sending entry when
-                // `ohfd_tx_count` advances or `ohfd_tx_active` clears relative to a prior status.
+                // Legacy daemon fallback: reconcile any open local `tx_id == 0` sending entries
+                // when `ohfd_tx_count` advances or `ohfd_tx_active` clears relative to prior status.
                 if let Some(prev) = self.link_status.as_ref() {
                     if st.ohfd_tx_count > prev.ohfd_tx_count
                         || (prev.ohfd_tx_active && !st.ohfd_tx_active)
                     {
                         let epoch_now = self.conn_epoch;
-                        if let Some(rec) = self
-                            .ohfd_tx_log
-                            .iter_mut()
-                            .rev()
-                            .find(|r| {
-                                r.conn_epoch == epoch_now && r.tx_id == 0 && r.state == "sending"
-                            })
-                        {
-                            rec.completed_utc = Some(
-                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                            );
-                            if st.ohfd_tx_count > prev.ohfd_tx_count {
-                                rec.state = "sent".to_owned();
-                            } else {
-                                let err = st.ohfd_last_error.clone();
-                                let is_abort = err
-                                    .as_deref()
-                                    .is_some_and(|e| e.to_ascii_lowercase().contains("abort"));
-                                rec.state = if is_abort { "aborted" } else { "failed" }.to_owned();
-                                rec.reason = err;
+                        let done_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        for rec in self.ohfd_tx_log.iter_mut() {
+                            if rec.conn_epoch == epoch_now
+                                && rec.tx_id == 0
+                                && rec.state == "sending"
+                            {
+                                rec.completed_utc = Some(done_utc.clone());
+                                if st.ohfd_tx_count > prev.ohfd_tx_count {
+                                    rec.state = "sent".to_owned();
+                                } else {
+                                    let err = st.ohfd_last_error.clone();
+                                    let is_abort = err
+                                        .as_deref()
+                                        .is_some_and(|e| e.to_ascii_lowercase().contains("abort"));
+                                    rec.state =
+                                        if is_abort { "aborted" } else { "failed" }.to_owned();
+                                    rec.reason = err;
+                                }
                             }
                         }
                     }
@@ -5642,8 +5679,8 @@ impl AppController {
             offset_hz,
             tx_backoff_db: Some(backoff_db),
         };
-        let conn = self.conn.lock().unwrap().clone();
         let captured_epoch = self.state.lock().unwrap().conn_epoch;
+        let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
         thread::spawn(move || {
@@ -6189,8 +6226,8 @@ impl AppController {
                         if ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
-                        let conn = ctrl_c.conn.lock().unwrap().clone();
                         let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
+                        let conn = ctrl_c.conn.lock().unwrap().clone();
                         let send_res = match conn.as_ref() {
                             Some(c) => c.send_cmd(&cmd),
                             None => Err(crate::client::ClientError::Disconnected),
@@ -7054,8 +7091,8 @@ impl AppController {
                         if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
-                        let conn = ctrl_c.conn.lock().unwrap().clone();
                         let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
+                        let conn = ctrl_c.conn.lock().unwrap().clone();
                         if let Some(c) = conn {
                             let res = c.send_cmd(&cmd);
                             let cancelled_in_flight =

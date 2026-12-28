@@ -3622,12 +3622,35 @@ winlink_enabled = true
             st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
             ls.ohfd_tx_active = false;
             ls.ohfd_last_error = Some("OHFD TX aborted by operator".into());
-            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls)));
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
             assert_eq!(st.ohfd_tx_log[idx_leg_ab].state, "aborted");
 
-            // 3. Disconnect marks active `sending` row as `aborted`, and a new daemon session
-            //    reusing `tx_id = 42` in a higher `conn_epoch` inserts a fresh row without
-            //    corrupting Session 1's `tx_id = 42` entry.
+            // Consecutive legacy replies without an intervening LinkStatus must not leave the
+            // earlier tx_id == 0 row stuck in `sending`.
+            st.record_ohfd_tx_reply(&cmd, &legacy_resp, "Repeat", false, ep1);
+            let idx_dup1 = st.ohfd_tx_log.len() - 1;
+            st.record_ohfd_tx_reply(&cmd, &legacy_resp, "Repeat", false, ep1);
+            let idx_dup2 = st.ohfd_tx_log.len() - 1;
+            assert_eq!(
+                st.ohfd_tx_log[idx_dup1].state, "sent",
+                "a newer legacy tx_id==0 reply must finalize any earlier open legacy row"
+            );
+            assert_eq!(st.ohfd_tx_log[idx_dup2].state, "sending");
+            ls.ohfd_tx_active = true;
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
+            ls.ohfd_tx_active = false;
+            ls.ohfd_tx_count = 7;
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls)));
+            assert_eq!(st.ohfd_tx_log[idx_dup2].state, "sent");
+            assert!(
+                !st.ohfd_tx_log.iter().any(|r| r.tx_id == 0 && r.state == "sending"),
+                "no legacy tx_id==0 row may remain stuck in sending"
+            );
+
+            // 3. Disconnect marks active `sending` row as `aborted`, ignores a late successful
+            //    `OHFD_TX` RPC reply for the retired epoch (instead of inserting a stuck `sending`
+            //    row), and a new daemon session reusing `tx_id = 42` in a higher `conn_epoch`
+            //    inserts a fresh row without corrupting Session 1's `tx_id = 42` entry.
             st.apply_event(ohf_proto::ServerEvent::OhfdTx {
                 tx_id: 99,
                 phase: "sending".into(),
@@ -3650,6 +3673,35 @@ winlink_enabled = true
             let idx_disc = st.ohfd_tx_log.len() - 1;
             st.on_modem_disconnected("dropped", false);
             assert_eq!(st.ohfd_tx_log[idx_disc].state, "aborted");
+            let count_after_disc = st.ohfd_tx_log.len();
+            // Late Ok RPC reply for retired epoch `ep1` with unseen tx_id=777 must be ignored.
+            let mut late_extra = std::collections::BTreeMap::new();
+            late_extra.insert("tx_id".into(), serde_json::json!(777));
+            let late_ok_resp = ohf_proto::ControlResp {
+                ok: true,
+                cmd: Some("OHFD_TX".into()),
+                error: None,
+                extra: late_extra,
+            };
+            st.record_ohfd_tx_reply(&cmd, &late_ok_resp, "Single", true, ep1);
+            assert_eq!(
+                st.ohfd_tx_log.len(),
+                count_after_disc,
+                "late successful OHFD_TX reply from retired epoch must not insert a stuck sending row"
+            );
+            // Late Ok RPC reply for retired epoch matching existing tx_id=99 backfills `source`
+            // without reverting its `aborted` state.
+            let mut late_99_extra = std::collections::BTreeMap::new();
+            late_99_extra.insert("tx_id".into(), serde_json::json!(99));
+            let late_99_resp = ohf_proto::ControlResp {
+                ok: true,
+                cmd: Some("OHFD_TX".into()),
+                error: None,
+                extra: late_99_extra,
+            };
+            st.record_ohfd_tx_reply(&cmd, &late_99_resp, "Hop", false, ep1);
+            assert_eq!(st.ohfd_tx_log[idx_disc].state, "aborted");
+            assert_eq!(st.ohfd_tx_log[idx_disc].source.as_deref(), Some("Hop"));
             assert!(st.ohfd_tx_log[idx_disc]
                 .reason
                 .as_deref()

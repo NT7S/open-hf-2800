@@ -118,6 +118,12 @@ impl FrontendParity for TuiParity {
             UiFeature::OhfdBandHopping => FeatureSupport::Supported(
                 "Tab 7 (OHFD) [h] Band Hopping toggle & live HOP banner + /ohfd hop [start|stop|status|mode|dwell|settle|tx|sticky|bands|txbands]",
             ),
+            UiFeature::HudUtcClock => FeatureSupport::Supported(
+                "Header bar right-pinned live HH:MM:SS UTC clock pill with 1 Hz redraw tick",
+            ),
+            UiFeature::OhfdTxHistory => FeatureSupport::Supported(
+                "Tab 7 (OHFD) Transmissions Sent table beside Heard / Decodes (side-by-side >= 76 cols, stacked on narrower terminals)",
+            ),
         }
     }
 }
