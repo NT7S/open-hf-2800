@@ -3129,10 +3129,9 @@ host with cargo/rustc 1.100.1.
   succeeded. Windows finished at 2:15 PM PT. Attempt 1 of
   `Build & Smoke-Test macOS ARM64` was cancelled at 2:17 PM PT with
   `runner_id` 0 and no steps. `Publish Multi-Platform GitHub Release`
-  was skipped. Attempt 2 of the cross-platform workflow started at
-  2:18 PM PT, and macOS ARM64 was still queued when these notes were
-  written. That is not an all-green result. PR #172 is still open
-  and `mergeable_state` is `unstable`.
+  was skipped. Attempt 2 of `Build & Smoke-Test macOS ARM64` was also
+  cancelled at 2:33 PM PT with `runner_id` 0 and no steps. That is not
+  an all-green result. PR #172 merged at 2:35 PM PT as `754b8cf`.
 
 **Findings:**
 - No remaining finding from the `ccb3c81` review, and no new defect
