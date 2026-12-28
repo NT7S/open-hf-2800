@@ -43,21 +43,20 @@ Best run against your **own KiwiSDR (`localhost:8073`)** for 24/7 monitoring, or
 
 ```bash
 kiwirecorder.py -s localhost -p 8073 \
-  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw \
-  --stdout | \
+  -f 14085.0 -m usb -L 2300 -H 2900 --ncomp --nc | \
 ohfd-decode --rate 12000 --format s16le \
   --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
   --antenna "End-fed half-wave" --rig "KiwiSDR" \
   --pskreporter --pretty --log-dir /var/lib/ohfd/logs
 ```
-*(Note: `--raw` omits the 44-byte WAV header on stdout; without `--raw` those 22 samples are harmlessly discarded during startup warm-up.)*
+*(Note: `--ncomp` disables KiwiSDR's lossy audio compression so weak signals aren't degraded, and `--nc` streams headerless raw `s16le` PCM straight to stdout. You can run one `kiwirecorder.py | ohfd-decode` pipeline per band with the same `--rx-call` — `ohfd.org` automatically merges all active bands into one skimmer entry.)*
 
 To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** and **SondeHub Amateur**, pass your APRS passcode strictly via the environment (never on the command line):
 
 ```bash
 export OHF_APRS_PASSCODE=12345
-kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --stdout | \
-ohfd-decode --rate 12000 --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
+kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --ncomp --nc | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
   --pskreporter --aprs --sondehub --pretty
 ```
 
@@ -278,7 +277,7 @@ Press **Ctrl+C** in each terminal to stop.
 Both `ohfd-decode` and `ohf-modemd` can optionally list your monitoring station as **online** on [ohfd.org](https://ohfd.org) (sending a lightweight heartbeat every 10 minutes) and forward decoded OHFD spots and telemetry (including Sub-Milliwatt Club entries). Directory reporting is **disabled by default** and only runs when you explicitly pass `--directory-url`:
 
 ```bash
-kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+kiwirecorder.py -s localhost -p 8073 -f 14085.0 -m usb -L 2300 -H 2900 --ncomp --nc | \
 ohfd-decode --rate 12000 --format s16le \
   --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
   --antenna "End-fed half-wave" --rig "KiwiSDR" \
