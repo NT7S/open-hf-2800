@@ -248,7 +248,28 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         ));
     }
 
-    frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
+    let utc_clock_txt = format!(" {} ", chrono::Utc::now().format("%H:%M:%S UTC"));
+    let utc_clock_w = utc_clock_txt.len() as u16 + 1; // leading 1-cell spacer + pill
+    if rows[0].width >= utc_clock_w + 12 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(utc_clock_w)])
+            .split(rows[0]);
+        frame.render_widget(Paragraph::new(Line::from(top_spans)), cols[0]);
+        let utc_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                utc_clock_txt,
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(utc_line), cols[1]);
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
+    }
 
     // Row 2: Tab strip (plus right-aligned urgent audio health badges when active so they
     // stay visible even when Row 1 is full during a connected QSO).
@@ -2856,5 +2877,41 @@ mod tests {
                 "{w}x{h}: empty peer must not render empty parens '()'; got:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn tui_header_shows_live_utc_clock_at_80x24_and_120x40() {
+        let app = seeded_app();
+        if let Some(ls) = app.ctrl.state.lock().unwrap().link_status.as_mut() {
+            ls.tx_hold = true;
+            ls.channel_busy = true;
+        }
+
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let row0: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
+            let trimmed = row0.trim_end();
+            assert!(
+                trimmed.ends_with(" UTC"),
+                "{w}x{h}: Row 1 must end with right-pinned UTC clock pill; got: {row0:?}"
+            );
+            let clock_start = trimmed.len().saturating_sub(12);
+            let clock_slice = &trimmed[clock_start..];
+            assert!(
+                clock_slice.len() == 12
+                    && clock_slice.as_bytes()[2] == b':'
+                    && clock_slice.as_bytes()[5] == b':'
+                    && clock_slice.ends_with(" UTC"),
+                "{w}x{h}: expected HH:MM:SS UTC at right edge of Row 1, got: {clock_slice:?} in {row0:?}"
+            );
+        }
+
+        // Tiny terminal width must degrade gracefully without panicking.
+        let backend = TestBackend::new(20, 10);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
     }
 }
