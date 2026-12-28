@@ -79,6 +79,11 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
   - **CSV Export (`GET /api/v1/spots.csv`) & Atom/RSS Feed (`GET /feed/<CALL>.xml`):** Flattened sensor columns for Grafana/Pandas/Excel and zero-auth push notifications via RSS readers, `ntfy`, IFTTT, Home Assistant Feedreader, or Discord/Slack bots.
   - **Live Embeddable SVG Status Badge (`GET /badge/<CALL>.svg`):** Dark-mode dynamic SVG showing live temp/pressure/voltage/tag + latest SNR & skimmer — embeddable on QRZ.com, blogs, and GitHub READMEs.
 
+### Stage 4 — Ecosystem Bridges (`ohfd.org`) *(Planned)*
+- [ ] **POTA / SOTA Self-Spotting Bridge (`ohfd.org` → `pota.app` & SOTAwatch):**
+  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `POTA` / `SOTA` capability bits (Schema 0 `caps` + park/summit reference or Schema 4 `ShortText` e.g. `US-1234` / summit code + operating mode/frequency) and posts a deduplicated self-spot to the **POTA (`pota.app`)** and **SOTAwatch** spotting APIs.
+  - Lets backcountry portable activators (using either a portable rig or a pocket 10 mW Si5351 / Sundial beacon) self-spot over HF with zero cell service or satellite messenger, with abuse/rate-limit safeguards and explicit opt-in verification.
+
 ---
 
 ## Workstream C: Hardware & Transmitter Builds (`JTEncode` + Reference PCB)
