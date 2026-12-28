@@ -1526,14 +1526,12 @@ impl ApiInner {
                     seq,
                     payload,
                 };
-                let center_hz = svc.center_hz();
-                // Encode symbols & resolve tone frequency synchronously (< 1 ms), then synthesize
-                // the full 48 kHz waveform (up to 5.28M samples for OHFD120) on the background TX
-                // thread so `OHFD_TX` never stalls the API server or trips the client RPC timeout.
-                let (syms, tone0_hz, dur_sec) = match crate::ohfd::OhfdService::prepare_tx_symbols(
+                // Encode symbols & resolve tone frequency synchronously (< 1 ms), steering auto
+                // `tone0` into the quietest open slice of the 200 Hz OHFD sub-band, then
+                // synthesize the full 48 kHz waveform on the background TX thread.
+                let (syms, tone0_hz, dur_sec) = match svc.prepare_tx_symbols_for_service(
                     &frame,
                     tier,
-                    center_hz,
                     offset_hz,
                 ) {
                     Ok(t) => t,

@@ -41,6 +41,15 @@ const MAX_DEBUG_CAPTURES: usize = 3;
 const OHFD_WF_FFT_SIZE: usize = 1024;
 const OHFD_WF_OUT_BINS: usize = 256; // [-100 Hz, +99.22 Hz] @ 0.78125 Hz/bin
 
+/// Maximum age of the smoothed OHFD waterfall spectrum used for quiet-slice `tone0` selection.
+const OHFD_WF_QUIET_MAX_AGE: Duration = Duration::from_secs(10);
+/// EMA smoothing factor for per-bin OHFD waterfall energy (~3 s time constant at 1 row/s).
+const OHFD_WF_EMA_ALPHA: f32 = 0.35;
+/// Extra guard skirt (Hz) added on each side of a candidate OHFD TX slice when scoring occupancy.
+const OHFD_QUIET_SLICE_GUARD_HZ: f64 = 4.0;
+/// Candidates within this many quantized `u8` units (~3 dB) of the quietest slice share random spread.
+const OHFD_QUIET_SLICE_BAND_U8: f32 = 6.0;
+
 /// Half-width (Hz) around `ohfd_center_hz` excluded from BUSY detection in Narrow QSO mode
 /// (±100 Hz 8-FSK span plus ±20 Hz filter skirt margin → `2480..=2720 Hz` at default `2600 Hz`).
 pub const OHFD_GUARD_HALF_BW_HZ: f64 = 120.0;
@@ -454,6 +463,68 @@ pub struct OhfdStatusSnapshot {
     pub log_path: Option<String>,
 }
 
+/// Choose an auto `tone0` offset (Hz relative to `center_hz`, inside `[-80, +80 - bw_hz]`).
+///
+/// When a fresh 256-bin (`±100 Hz`, `0.78125 Hz/bin`) OHFD waterfall spectrum is available,
+/// scores candidate slices across `[-80, +80 - bw_hz]` (including a `±4 Hz` edge guard) and
+/// chooses randomly among all slices within `~3 dB` of the quietest slice so beacons spread
+/// evenly on an empty band and automatically tuck into open gaps on a busy sub-band.
+fn pick_quiet_offset_hz(
+    spectrum: Option<&[f32; OHFD_WF_OUT_BINS]>,
+    bw_hz: f64,
+    rng_unit: f64,
+) -> f64 {
+    let u = rng_unit.clamp(0.0, 0.999_999_999);
+    let max_off = (80.0 - bw_hz).max(-70.0);
+    let span = (max_off - (-80.0)).max(1.0);
+    let Some(spec) = spectrum else {
+        return -80.0 + u * span;
+    };
+
+    const BIN_HZ: f64 = 200.0 / (OHFD_WF_OUT_BINS as f64); // 0.78125 Hz/bin
+    let step_hz = 2.0_f64;
+    let n_steps = ((span / step_hz).floor() as usize).max(1) + 1;
+    let mut scores: Vec<(f64, f32)> = Vec::with_capacity(n_steps);
+    let mut min_score = f32::INFINITY;
+
+    for k in 0..n_steps {
+        let off = (-80.0 + (k as f64) * step_hz).min(max_off);
+        let lo_hz = (off - OHFD_QUIET_SLICE_GUARD_HZ).clamp(-100.0, 99.0);
+        let hi_hz = (off + bw_hz + OHFD_QUIET_SLICE_GUARD_HZ).clamp(lo_hz + BIN_HZ, 100.0);
+        let b0 = (((lo_hz + 100.0) / BIN_HZ).floor() as usize).min(OHFD_WF_OUT_BINS - 1);
+        let b1 = (((hi_hz + 100.0) / BIN_HZ).ceil() as usize).clamp(b0 + 1, OHFD_WF_OUT_BINS);
+        let mut max_v = 0.0_f32;
+        let mut sum_v = 0.0_f32;
+        for &v in &spec[b0..b1] {
+            if v > max_v {
+                max_v = v;
+            }
+            sum_v += v;
+        }
+        let mean_v = sum_v / ((b1 - b0) as f32);
+        let score = 0.6 * max_v + 0.4 * mean_v;
+        if score < min_score {
+            min_score = score;
+        }
+        scores.push((off, score));
+    }
+
+    if !min_score.is_finite() {
+        return -80.0 + u * span;
+    }
+
+    let quiet: Vec<f64> = scores
+        .into_iter()
+        .filter(|&(_, sc)| sc <= min_score + OHFD_QUIET_SLICE_BAND_U8)
+        .map(|(off, _)| off)
+        .collect();
+    if quiet.is_empty() {
+        return -80.0 + u * span;
+    }
+    let idx = ((u * (quiet.len() as f64)).floor() as usize).min(quiet.len() - 1);
+    quiet[idx]
+}
+
 struct SharedState {
     enabled: bool,
     center_hz: f64,
@@ -462,6 +533,7 @@ struct SharedState {
     last_error: Option<String>,
     last_log_path: Option<String>,
     ring_snapshot: Vec<Complex64>,
+    wf_ema: Option<([f32; OHFD_WF_OUT_BINS], Instant)>,
     last_dial_hz: Option<f64>,
     tx_seq: u8,
     scan_interval_sec: f64,
@@ -574,6 +646,7 @@ impl OhfdService {
             last_error: None,
             last_log_path: None,
             ring_snapshot: Vec::new(),
+            wf_ema: None,
             last_dial_hz: None,
             tx_seq: 0,
             scan_interval_sec: SCAN_INTERVAL_SEC,
@@ -814,6 +887,7 @@ impl OhfdService {
                                     ring.clear();
                                     decim.reset(cur_center);
                                     dedup.seen.clear();
+                                    shared_bg.lock().unwrap().wf_ema = None;
                                     last_dial_hz = live_dial;
                                     none_dial_streak_samples = 0;
                                     post_qsy_discard_left = POST_QSY_DISCARD_SAMPLES_48K;
@@ -831,6 +905,7 @@ impl OhfdService {
                         audio_accum.clear();
                         ring.clear();
                         decim.reset(cur_center);
+                        shared_bg.lock().unwrap().wf_ema = None;
                         post_qsy_discard_left = 0;
                         none_dial_streak_samples = 0;
                         last_dial_hz = blk_dial;
@@ -840,6 +915,7 @@ impl OhfdService {
                         audio_accum.clear();
                         ring.clear();
                         decim.reset(cur_center);
+                        shared_bg.lock().unwrap().wf_ema = None;
                         last_center = cur_center;
                     }
 
@@ -892,6 +968,7 @@ impl OhfdService {
                         ring.clear();
                         decim.reset(cur_center);
                         dedup.seen.clear();
+                        shared_bg.lock().unwrap().wf_ema = None;
                         last_dial_hz = blk_dial;
                         none_dial_streak_samples = 0;
                         last_sample_time = blk_time;
@@ -927,8 +1004,29 @@ impl OhfdService {
                             ring.drain(..drop_n.min(ring.len()));
                         }
                         ring.extend(bb);
-                        // Emit a fine 0.78 Hz/bin zoomed waterfall row (1 s/row) for the Deep-SNR tab.
+                        // Emit a fine 0.78 Hz/bin zoomed waterfall row (1 s/row) for the Deep-SNR tab
+                        // and update the smoothed spectrum used by quiet-slice auto `tone0` selection.
                         let bins_u8 = compute_ohfd_waterfall_row(&ring);
+                        if bins_u8.len() == OHFD_WF_OUT_BINS {
+                            let mut st = shared_bg.lock().unwrap();
+                            let now_wf = Instant::now();
+                            match st.wf_ema {
+                                Some((ref mut ema, ref mut ts)) => {
+                                    for (e, &b) in ema.iter_mut().zip(bins_u8.iter()) {
+                                        *e = OHFD_WF_EMA_ALPHA * (b as f32)
+                                            + (1.0 - OHFD_WF_EMA_ALPHA) * *e;
+                                    }
+                                    *ts = now_wf;
+                                }
+                                None => {
+                                    let mut arr = [0.0_f32; OHFD_WF_OUT_BINS];
+                                    for (e, &b) in arr.iter_mut().zip(bins_u8.iter()) {
+                                        *e = b as f32;
+                                    }
+                                    st.wf_ema = Some((arr, now_wf));
+                                }
+                            }
+                        }
                         event_sink(ServerEvent::OhfdWaterfallRow {
                             center_hz: cur_center as f32,
                             span_hz: 200.0,
@@ -1001,6 +1099,7 @@ impl OhfdService {
         if let Some(e) = enabled {
             if !e && st.enabled {
                 st.ring_snapshot.clear();
+                st.wf_ema = None;
             }
             st.enabled = e;
             self.enabled_flag.store(e, Ordering::Relaxed);
@@ -1010,6 +1109,7 @@ impl OhfdService {
                 let clamped = (hz as f64).clamp(400.0, 3_200.0);
                 if (clamped - st.center_hz).abs() > 0.5 {
                     st.ring_snapshot.clear();
+                    st.wf_ema = None;
                 }
                 st.center_hz = clamped;
             }
@@ -1018,10 +1118,6 @@ impl OhfdService {
             st.save_captures = sc;
         }
         st.last_error = None;
-    }
-
-    pub fn center_hz(&self) -> f64 {
-        self.shared.lock().unwrap().center_hz
     }
 
     pub fn set_pause_scans_fn(
@@ -1143,6 +1239,36 @@ impl OhfdService {
             "tx_count": self.tx_count.load(Ordering::Relaxed),
         });
         write_ohfd_capture(&self.log_dir, &buf, meta)
+    }
+
+    /// Encode an `OHFD` frame into its 172 MFSK symbols and resolve `(tone0_hz, duration_sec)`,
+    /// using this service's recent smoothed OHFD waterfall spectrum to steer auto `tone0` into
+    /// the quietest open slice when `offset_hz` is `None`.
+    pub fn prepare_tx_symbols_for_service(
+        &self,
+        frame: &OhfdFrame,
+        tier: OhfdTier,
+        offset_hz: Option<f32>,
+    ) -> Result<([u8; ohf_phy::deep_snr::OHFD_TOTAL_SYMBOLS], f64, f64), String> {
+        let (center_hz, fresh_wf) = {
+            let st = self.shared.lock().unwrap();
+            let wf = st
+                .wf_ema
+                .as_ref()
+                .filter(|(_, ts)| ts.elapsed() <= OHFD_WF_QUIET_MAX_AGE)
+                .map(|(arr, _)| *arr);
+            (st.center_hz, wf)
+        };
+        let resolved_off = match offset_hz {
+            Some(o) => Some(o),
+            None => {
+                let nanos = now_utc_parts().7 as u64;
+                let u = ((nanos.wrapping_mul(6364136223846793005)) >> 33) as f64
+                    / ((1u64 << 31) as f64);
+                Some(pick_quiet_offset_hz(fresh_wf.as_ref(), tier.bandwidth_hz(), u) as f32)
+            }
+        };
+        Self::prepare_tx_symbols(frame, tier, center_hz, resolved_off)
     }
 
     /// Encode an `OHFD` frame into its 172 MFSK symbols and resolve `(tone0_hz, duration_sec)`.
@@ -1826,5 +1952,50 @@ mod tests {
             "sub-threshold 40 Hz steps and 2 s CAT None blip must NOT flush/lose the OHFD30 burst (got {rx_evts:?})"
         );
         assert_eq!(rx_evts[0].0, "W7TEST");
+    }
+
+    #[test]
+    fn pick_quiet_offset_avoids_occupied_slice_and_spreads_on_flat_floor() {
+        // 1. Flat noise floor -> spreads across the full [-80, +80 - bw] span
+        let flat = [40.0_f32; OHFD_WF_OUT_BINS];
+        let bw30 = OhfdTier::Ohfd30.bandwidth_hz(); // 50 Hz -> valid [-80, +30]
+        let lo = pick_quiet_offset_hz(Some(&flat), bw30, 0.0);
+        let hi = pick_quiet_offset_hz(Some(&flat), bw30, 0.99);
+        assert!(lo <= -75.0, "expected low end near -80 Hz, got {lo}");
+        assert!(hi >= 25.0, "expected high end near +30 Hz, got {hi}");
+
+        // 2. Strong OHFD beacon occupying [-80, +5] Hz -> OHFD30 must pick cleanly in quiet upper slice
+        let mut occupied = [40.0_f32; OHFD_WF_OUT_BINS];
+        for (i, v) in occupied.iter_mut().enumerate() {
+            let hz = -100.0 + (i as f64) * (200.0 / (OHFD_WF_OUT_BINS as f64));
+            if (-80.0..=5.0).contains(&hz) {
+                *v = 180.0;
+            }
+        }
+        for u in [0.0, 0.25, 0.5, 0.75, 0.99] {
+            let off = pick_quiet_offset_hz(Some(&occupied), bw30, u);
+            assert!(
+                (8.0..=30.0).contains(&off),
+                "OHFD30 must avoid occupied [-80, +5] Hz region (got {off} Hz for u={u})"
+            );
+        }
+
+        // 3. Even when entire sub-band is busy (left louder than right), still returns valid offset
+        //    in the quieter right half rather than locking out.
+        let mut crowded = [120.0_f32; OHFD_WF_OUT_BINS];
+        for (i, v) in crowded.iter_mut().enumerate() {
+            let hz = -100.0 + (i as f64) * (200.0 / (OHFD_WF_OUT_BINS as f64));
+            if hz < 0.0 {
+                *v = 200.0;
+            }
+        }
+        let bw120 = OhfdTier::Ohfd120.bandwidth_hz(); // 12.5 Hz
+        for u in [0.0, 0.5, 0.99] {
+            let off = pick_quiet_offset_hz(Some(&crowded), bw120, u);
+            assert!(
+                (0.0..=(80.0 - bw120)).contains(&off),
+                "crowded band must still pick quieter right half (got {off} Hz)"
+            );
+        }
     }
 }

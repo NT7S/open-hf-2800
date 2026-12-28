@@ -6308,8 +6308,13 @@ impl OpenHFLinkEngine {
 
     /// Gate for a Deep-SNR `OHFD` beacon, which is keyed outside the ARQ engine's own TX path.
     /// Applies the same refusals as other operator-initiated TX (unattended, TX Hold, transmitter
-    /// busy), requires an idle link and a clear channel, and evaluates the bandplan policy for a
+    /// busy), requires an idle link with no queued L2 TX, and evaluates the bandplan policy for a
     /// narrow emission at `carrier_hz`.
+    ///
+    /// Intentionally does NOT refuse on `is_channel_busy()`: the passband BUSY detector monitors
+    /// `300–2480 Hz` (Narrow) / `300–2700 Hz` (Wide), so blocking on it wrongly locks out `OHFD`
+    /// beacons at `2500–2700 Hz` whenever an `OHF500` QSO is active lower in the passband or
+    /// another asynchronous `OHFD` signal occupies a different slice of the 200 Hz OHFD sub-band.
     pub fn check_ohfd_tx_allowed(&self, carrier_hz: f64) -> Result<(), String> {
         let (narrow_locked, profile, enforce_bandplan) = {
             let st = self.core.state.lock().unwrap();
@@ -6336,9 +6341,6 @@ impl OpenHFLinkEngine {
             }
             (st.narrow_locked, st.profile.clone(), st.enforce_bandplan)
         };
-        if self.core.backend.is_channel_busy() {
-            return Err("OHFD_TX refused: channel is busy".to_owned());
-        }
         let dec = evaluate_tx_policy_with_profile(
             &profile,
             enforce_bandplan,
@@ -22495,5 +22497,67 @@ mod tests {
         eng.set_tx_hold(false);
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(eng.link_state(), LinkState::Idle);
+    }
+
+    #[test]
+    fn check_ohfd_tx_allowed_permits_tx_when_channel_is_busy_and_still_enforces_safety_guards() {
+        use crate::clock::SimClock;
+        use num_complex::Complex64;
+
+        struct AlwaysBusyRig {
+            tx_active: AtomicBool,
+        }
+        impl L2RigBackend for AlwaysBusyRig {
+            fn transmit(&self, _baseband_iq: &[Complex64], _usb_audio: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_channel_busy(&self) -> bool {
+                true
+            }
+            fn is_tx_active(&self) -> bool {
+                self.tx_active.load(Ordering::Relaxed)
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_085_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let rig = Arc::new(AlwaysBusyRig {
+            tx_active: AtomicBool::new(false),
+        });
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.ignore_busy = false;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(
+            cfg,
+            Arc::clone(&rig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("engine");
+
+        // Passband BUSY (e.g. OHF500 QSO at 600 Hz or another OHFD beacon at 2540 Hz) must NOT
+        // lock out OHFD_TX at 2600 Hz.
+        assert!(
+            eng.check_ohfd_tx_allowed(2600.0).is_ok(),
+            "OHFD_TX must be allowed even while passband is_channel_busy() is true"
+        );
+
+        // Genuine safety guards must still refuse OHFD_TX.
+        eng.set_tx_hold(true);
+        assert!(eng.check_ohfd_tx_allowed(2600.0).is_err());
+        eng.set_tx_hold(false);
+
+        rig.tx_active.store(true, Ordering::Relaxed);
+        assert!(eng.check_ohfd_tx_allowed(2600.0).is_err());
+        rig.tx_active.store(false, Ordering::Relaxed);
+
+        assert!(eng.check_ohfd_tx_allowed(2600.0).is_ok());
     }
 }

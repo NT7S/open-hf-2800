@@ -3764,4 +3764,59 @@ winlink_enabled = true
         ctrl.clear_ohfd_tx_log();
         assert!(ctrl.state.lock().unwrap().ohfd_tx_log.is_empty());
     }
+
+    #[test]
+    fn ohfd_repeat_transmits_while_channel_busy_is_asserted() {
+        use crate::testkit::FakeDaemon;
+
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85kc".into(),
+            ohfd_tx_backoff_db: 0.0,
+            ..Default::default()
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let (conn, log) = FakeDaemon::spawn(move |_cmd| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        ctrl.state.lock().unwrap().conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 1,
+            telemetry_port: 0,
+            managed: false,
+        };
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let mut ls = blank_link_status();
+            ls.channel_busy = true;
+            ls.ignore_busy = false;
+            ls.ohfd_tx_backoff_supported = true;
+            st.link_status = Some(ls);
+            st.waterfall.state_flags = ohf_proto::state_flags::BUSY;
+        }
+
+        ctrl.start_ohfd_repeat(OhfdRepeatConfig {
+            tier_plan: OhfdTierPlan::Single("OHFD30".into()),
+            is_short_text: false,
+            text: "BUSY".into(),
+            offset_plan: OhfdOffsetPlan::Random,
+            power_step: OhfdPowerStep::Constant,
+            gap_sec: 15,
+            jitter_max_sec: 0,
+            max_tx: Some(1),
+        });
+
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            if log.lock().unwrap().iter().any(|c| c["cmd"] == "OHFD_TX") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sent_ohfd = log.lock().unwrap().iter().any(|c| c["cmd"] == "OHFD_TX");
+        ctrl.stop_ohfd_repeat("Done", false);
+        assert!(
+            sent_ohfd,
+            "OHFD repeat must transmit even when channel_busy and state_flags::BUSY are asserted"
+        );
+    }
 }
