@@ -3237,6 +3237,91 @@ below ran on this review host with cargo/rustc 1.100.1.
   gate is fixed, update those lines to the new idle-link rule and
   quiet-slice auto offset.
 
+## PR #173 recheck at `902e69d` (2026-12-28)
+
+Rechecked `fix/ohfd-tx-busy-and-quiet-tone0` at `902e69d`
+against `main` (`72827fc`) and the follow-up diff `9abba8b..902e69d`.
+Review only: the feature branch was not edited. The follow-up is 5
+files, +119/−9. Full PR is 2 commits, 8 files, +428/−39. Checks below
+ran on this review host with cargo/rustc 1.100.1.
+
+**Verdict: ready** on the three prior findings. All three are closed
+in code, tests, and the three operator docs. No new code defect was
+found. GitHub CI on `902e69d` is not fully green: Linux ARM64 NEON
+failed. That failure is a known timing flake, not a follow-up
+regression. Treat CI as unsettled until that job is rerun.
+
+**Prior findings:**
+- **High: closed.** `OHFD_TX` now refuses on `engine.is_tx_hold()`
+  (`api_srv.rs` lines 1403–1404). `is_tx_hold()` reads the operator
+  `tx_hold` flag (`engine.rs` lines 6414–6416). `is_tx_held()` remains
+  L2 LBT: `is_rx_active()` when `ignore_busy` is false, which is
+  `is_channel_busy() || is_burst_active()` (`engine.rs` lines
+  6463–6469; `backend.rs` lines 186–187). No remaining `OHFD_TX`
+  caller uses `is_tx_held()`. `check_ohfd_tx_allowed` still refuses
+  unattended, `tx_hold`, stopping, calibrate/TX active, non-`Idle`
+  link, `busy_hold_started`, and bandplan, and still does not read
+  `is_channel_busy()` (`engine.rs` lines 6318–6362). Repeat still
+  treats `"TX Hold is active"` as fatal (`state.rs` lines 564–565),
+  which is now the operator flag rather than a busy-channel LBT
+  refusal. GUI Transmit, TUI `/ohfd tx`, Repeat, and Band-Hop still
+  send `OHFD_TX` and no longer defer on `state_flags::BUSY` or
+  `channel_busy` (`state.rs` lines 6087 and 6824; `deep_snr_tab.rs`
+  lines 796–817; `commands.rs` lines 1192–1205). Auto-CQ still
+  defers on BUSY (`state.rs` lines 8166–8174).
+  `ohfd_tx_succeeds_while_channel_busy_is_true_and_refuses_tx_hold`
+  keys `OHFD_TX` with an always-busy rig, `ignore_busy=false`, and
+  TX Hold off, then refuses after `set_tx_hold(true)`. Restoring
+  `is_tx_held()` made that test fail with
+  `{"ok":false,"error":"TX Hold is active"}`. A remaining-guards
+  probe on the same busy rig still refused unattended, TX Hold,
+  calibrate, Connected, queued busy-hold, stop, and an enforced
+  14.250 MHz phone-band dial.
+- **Low: closed.** `pick_quiet_offset_hz()` now appends exact
+  `max_off` after the 2 Hz scan (`ohfd.rs` lines 486–492). OHFD30
+  candidates are `-80..=+30`, OHFD60 `-80,-78,..,+54,+55`, OHFD120
+  `-80,-78,..,+66,+67.5`. No candidate overshoots `max_off`. The
+  top-edge cases pick `+55.0` and `+67.5`. Restoring the old
+  `n_steps = floor(span/2)+1` loop made the OHFD60 case pick `+54`.
+- **Low: closed.** `docs/21` lines 99 and 101, `docs/16` line 275,
+  and `docs/15` line 86 now say idle link, TX Hold, quiet-slice auto
+  offset, and that passive passband BUSY does not block OHFD TX.
+  No remaining operator-doc line requires a clear channel or calls
+  blank Offset Hz "automatic random spread".
+
+**ARM64 NEON CI failure:**
+- Job `Linux ARM64 (NEON) Rust Tests & Clippy` on `902e69d` failed
+  at 2:41 PM PT:
+  https://github.com/NT7S/open-hf-2800/actions/runs/52400692291/job/162088065035
+  Clippy on aarch64 succeeded. Workspace tests failed in
+  `tests::ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle`
+  (`ohf-app` `lib.rs` line 3091, `sent_count` 4 versus 5). `ohf-app`
+  lib result: 188 passed, 1 failed.
+- The follow-up `902e69d` does not touch `ohf-app`. The first PR
+  commit `9abba8b` added a BUSY Repeat test and did not change this
+  cycle test. The same job succeeded on `9abba8b` and on base
+  `72827fc`. The identical `sent_count` 4 versus 5 failure already
+  appeared as an ARM64 flake on PR #152 (`cf047c9`) and PR #156
+  (`bb25608`). Linux Native CI on `902e69d` ran the same `ohf-app`
+  tests and succeeded. Ten local release reruns of the failing test
+  passed. This is a timing flake, not a defect introduced by the
+  follow-up. The job has not been rerun.
+
+**Tests and CI:**
+- `cargo test -p ohf-l2 -p ohf-modemd -p ohf-app --release --locked`
+  passed 458 tests (`ohf-app` 188, `ohf-l2` 114+4+34+2+13,
+  `ohf-modemd` 93+10). Workspace clippy `--all-targets --locked --
+  -D warnings` exited 0. Cargo still prints the pre-existing unused
+  `chrono` manifest warning on `ohf-igate`. The follow-up does not
+  touch Python; local Python suites were not rerun. GitHub CI on
+  `902e69d`: Linux native succeeded at 2:46 PM PT; Python succeeded
+  at 2:49 PM PT; Linux ARM64 Pi succeeded at 2:43 PM PT; macOS ARM64
+  succeeded at 2:44 PM PT; Linux x86_64 succeeded at 2:45 PM PT; Arch
+  succeeded at 2:45 PM PT; Windows x64 succeeded at 2:50 PM PT.
+  Linux ARM64 NEON failed at 2:41 PM PT. `Publish Multi-Platform
+  GitHub Release` was skipped at 2:50 PM PT. PR #173 is still open
+  and `mergeable_state` is `unstable`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
