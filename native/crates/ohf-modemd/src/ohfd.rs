@@ -483,12 +483,18 @@ fn pick_quiet_offset_hz(
 
     const BIN_HZ: f64 = 200.0 / (OHFD_WF_OUT_BINS as f64); // 0.78125 Hz/bin
     let step_hz = 2.0_f64;
-    let n_steps = ((span / step_hz).floor() as usize).max(1) + 1;
-    let mut scores: Vec<(f64, f32)> = Vec::with_capacity(n_steps);
+    let mut candidates: Vec<f64> = Vec::with_capacity(((span / step_hz).floor() as usize) + 2);
+    let mut off = -80.0_f64;
+    while off < max_off - 1e-6 {
+        candidates.push(off);
+        off += step_hz;
+    }
+    candidates.push(max_off);
+
+    let mut scores: Vec<(f64, f32)> = Vec::with_capacity(candidates.len());
     let mut min_score = f32::INFINITY;
 
-    for k in 0..n_steps {
-        let off = (-80.0 + (k as f64) * step_hz).min(max_off);
+    for off in candidates {
         let lo_hz = (off - OHFD_QUIET_SLICE_GUARD_HZ).clamp(-100.0, 99.0);
         let hi_hz = (off + bw_hz + OHFD_QUIET_SLICE_GUARD_HZ).clamp(lo_hz + BIN_HZ, 100.0);
         let b0 = (((lo_hz + 100.0) / BIN_HZ).floor() as usize).min(OHFD_WF_OUT_BINS - 1);
@@ -1997,5 +2003,34 @@ mod tests {
                 "crowded band must still pick quieter right half (got {off} Hz)"
             );
         }
+
+        // 4. Non-even max_off endpoints (+55.0 for OHFD60, +67.5 for OHFD120) must be included
+        //    as candidates when only the very top edge of [-80, +80 - bw] is quiet.
+        let bw60 = OhfdTier::Ohfd60.bandwidth_hz(); // 25 Hz -> max_off = +55.0
+        let mut top_only_60 = [40.0_f32; OHFD_WF_OUT_BINS];
+        for (i, v) in top_only_60.iter_mut().enumerate() {
+            let hz = -100.0 + (i as f64) * (200.0 / (OHFD_WF_OUT_BINS as f64));
+            if hz <= 50.5 {
+                *v = 200.0;
+            }
+        }
+        let off60 = pick_quiet_offset_hz(Some(&top_only_60), bw60, 0.5);
+        assert!(
+            (off60 - 55.0).abs() < 1e-6,
+            "OHFD60 must include exact max_off +55.0 Hz when lower offsets overlap QRM (got {off60})"
+        );
+
+        let mut top_only_120 = [40.0_f32; OHFD_WF_OUT_BINS];
+        for (i, v) in top_only_120.iter_mut().enumerate() {
+            let hz = -100.0 + (i as f64) * (200.0 / (OHFD_WF_OUT_BINS as f64));
+            if hz <= 63.0 {
+                *v = 200.0;
+            }
+        }
+        let off120 = pick_quiet_offset_hz(Some(&top_only_120), bw120, 0.5);
+        assert!(
+            (off120 - 67.5).abs() < 1e-6,
+            "OHFD120 must include exact max_off +67.5 Hz when lower offsets overlap QRM (got {off120})"
+        );
     }
 }
