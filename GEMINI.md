@@ -2708,6 +2708,94 @@ was not edited. Checks below ran on this review host with cargo/rustc
 - PR #167 was merged by NT7S at 7:35 PM PT as `ef149af`. Head was
   `d19d383`. The four Low items above merged with it.
 
+## PR #170 (high-SNR estimator and native ka9q-radio ingestion): review notes (2026-12-28)
+
+Reviewed `feat/ka9q-native-and-snr-fix` at `0040e09`
+against `main` (`0cdda94`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 1 commit, 8 files, +1404/−47. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- `estimate_snr_2500_db()` measures noise on Hann-windowed bins inside the
+  flat `[-96, +96] Hz` passband, outside the `[-3, +10]` tone guard, and
+  falls back to the legacy z-score when fewer than 4 such bins remain
+  (`deep_snr.rs` lines 2414–2519). Hann Parseval scaling
+  `1 / (N * sum(w^2))` matches the rectangular `1/N` correlator noise floor
+  of `sigma^2/N`. On GFSK `BT=1.0` probes the reports were `+19.69 dB` at
+  `+20`, `+9.66 dB` at `+10`, `−18.10 dB` at `−18`, and `−20.58 dB` at
+  `−20`. Carriers at `−80 Hz`, `0 Hz`, and `+50 Hz` reported within 0.8 dB
+  of `+10`. A same-amplitude CW interferer 40 Hz above tone 0 still reported
+  `+10.19 dB`. VK5QI's `test_14085_12000_s16le.bin` decoded as
+  `VK5QI PF95ig +10 dBm snr=+8.9 dB 14.087575 MHz (BP)`, matching the PR.
+- `ka9q.rs` tag IDs match current `ka9q/ka9q-radio` `status.h`:
+  `OUTPUT_SSRC=18`, `OUTPUT_SAMPRATE=20`, `RADIO_FREQUENCY=33`,
+  `LOW_EDGE=39`, `HIGH_EDGE=40`, `DEMOD_TYPE=48`, `OUTPUT_CHANNELS=49`,
+  `PRESET=85`, `RTP_PT=105`, `OUTPUT_ENCODING=107`. Compressed big-endian
+  integers and IEEE float/double bit patterns decode the same way as
+  `decode_int64` / `decode_double` / `decode_float`. Status listens on port
+  `5006` and RTP on `5004`, matching `pcmrecord.c` and `DEFAULT_STAT_PORT`.
+  RTP CSRC, extension, padding, and the marker bit are handled by the
+  existing `parse_rtp_packet`. A stereo status followed by mono status
+  recovered and decoded; `skipped_ssrcs` only suppresses the repeat log.
+- `--ka9q` auto-discovers dial, rate, and encoding, and the multi-SSRC
+  loopback test decodes both bands. Dedup keys on `dial_hz + carrier_hz`
+  when a dial is set (`main.rs` lines 515–516). Directory heartbeats read
+  `dials_source` (`directory.rs` lines 719–725). Multicast bind sets
+  `SO_REUSEADDR` and, on Linux/macOS, `SO_REUSEPORT`.
+- `cargo test -p ohf-phy -p ohf-igate -p ohf-decode --release --locked`:
+  130/130 passed. Workspace clippy `--all-targets --locked -- -D warnings`:
+  clean. Python suites `test_phase3.py`, `test_wave1_safety_compliance.py`,
+  `test_wave4_l2_v2.py`, `test_header_consistency.py`,
+  `test_m2_review_hardening.py`, and `test_m3_review_hardening.py` passed.
+  `test_wave2_l2_reliability.py` failed on this host in three attempts, each
+  on a different timing assertion (`test_issue4_deep_fade_rechunks_and_reaches_g0`,
+  `test_issue4_deep_fade_completes_both_ways`,
+  `test_issue6_narrow_slots_hears_1500hz_and_slot_connects`). This PR does
+  not change those Python files. GitHub CI on `0040e09`: Linux native,
+  Python, Windows x64, Linux x86_64, Arch, Linux ARM64 Pi, and Linux ARM64
+  NEON succeeded. `Build & Smoke-Test macOS ARM64` was cancelled at
+  7:39 AM PT with `runner_id` 0 and no steps.
+
+**Findings:**
+- **Medium:** `--ka9q` RTP gap fill is short by one packet. `last_ts` is
+  stored as `timestamp + pkt_samples` (`main.rs` line 2989), so
+  `pkt.timestamp - prev_ts` is already the missing-sample count. The code
+  then subtracts the current packet length again
+  (`main.rs` lines 2961–2962). A one-packet loss of 240 samples at 12 kHz
+  computes `missing = 0`, inserts no silence, and logs nothing. A probe that
+  dropped one lead-in packet still decoded the strong burst and printed no
+  gap line. The existing `--udp --rtp` tracker uses
+  `missing_samples = ts - (prev_ts + prev_samples)` (`main.rs` lines
+  1264–1265 and 1349). Repeated loss walks the sample timeline earlier and
+  can break symbol timing. Fill `missing` from the timestamp delta alone,
+  and add a regression that fails when one packet is dropped.
+- **Medium:** `--ka9q` has no RTP reorder buffer. A late packet is dropped
+  as stale when `seq_delta > 32768` (`main.rs` lines 2956–2958), and the
+  earlier forward jump is treated as a gap. The existing `--udp --rtp` path
+  holds swapped packets in `RtpReorderBuffer` (`main.rs` lines 1374–1378
+  and 2158) and has
+  `udp_rtp_reorders_swapped_packets_without_gap_and_drops_late_after_window`.
+  A probe that swapped two lead-in packets still decoded and printed no gap
+  line, because the fill bug above turns that one-packet jump into
+  `missing = 0`. Reuse the reorder buffer on the ka9q path, and add a
+  swapped-packet regression.
+- **Low:** `--ka9q` accepts `--dial`, `--rate`, and `--format` and ignores
+  them. `ohfd-decode --ka9q 127.0.0.1 --dial 14.085M --rate 48000 --format s16be`
+  started and subscribed with no error. Reject those flags in `--ka9q` mode,
+  or say on stderr that radiod status overrides them.
+- **Low:** `status_map` and `workers` never expire (`main.rs` lines 2673
+  and 2834). A channel that stops sending stays in the directory heartbeat,
+  and each new mono linear SSRC keeps a `ring_sec` scanner. Drop idle SSRCs
+  after a timeout, and cap the worker count.
+- **Low:** `snr_2500_estimator_is_accurate_at_high_and_low_snr` modulates
+  with the default rectangular pulse (`deep_snr.rs` lines 3604–3610). The
+  PR attributes the old ceiling to GFSK `BT=1.0` sidelobes. The GFSK probes
+  above were accurate; the committed test should use that pulse too.
+- Two simultaneous OHFD30 signals 60 Hz apart, each at `+10 dB`, reported
+  `+8.85 dB` and `+8.71 dB`. The median noise floor held, with about 1.2 dB
+  of bias from the other signal's energy in the quiet bins.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
