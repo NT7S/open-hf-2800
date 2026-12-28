@@ -2921,6 +2921,43 @@ cargo/rustc 1.100.1.
 - The two-signal `+10 dB` bias of about 1.2 dB from the `0040e09` notes is
   unchanged.
 
+### Recheck at `23bfce5` (2026-12-28)
+
+Head moved from `5a9ff5a` to `23bfce5` (`fix(ohf-decode): protect
+live-worker SSRCs from status-map eviction`). The follow-up is 1 commit,
+1 file, +33/−9. The PR is now 4 commits, 8 files, +2445/−227 versus
+`main` (`0cdda94`). Review only: the feature branch was not edited.
+Checks below ran on this review host with cargo/rustc 1.100.1.
+
+**Closed from the `5a9ff5a` review:**
+- Status entries now carry `has_active_worker` (`main.rs` lines
+  2581–2584). Eviction skips any entry with that flag set
+  (`main.rs` lines 2763–2769). Worker creation sets the flag
+  (`main.rs` lines 3206–3209), status updates preserve it
+  (`main.rs` lines 2776–2818), and housekeeping refreshes it from the
+  live worker map (`main.rs` lines 3082–3086).
+  `ka9q_status_map_evicts_oldest_idle_entry_when_full` now marks SSRC 1
+  active after its status goes idle, asserts a new SSRC is refused, then
+  clears the flag and asserts SSRC 1 is evicted. That test passed.
+
+**Still true on this head:**
+- Housekeeping still runs on every ka9q loop iteration, including skipped
+  RTP. Gap fill, reorder, CLI rejection, and the GFSK SNR test are
+  unchanged. VK5QI's clip still reports `snr=+8.9 dB`.
+- `cargo test -p ohf-phy -p ohf-igate -p ohf-decode --release --locked -- --test-threads=1`:
+  136 passed (ohf-decode 40, ohf-igate 24, ohf-phy 61+9+1+1). Workspace
+  clippy `--all-targets --locked -- -D warnings` exited 0. Cargo still
+  prints the pre-existing unused `chrono` manifest warning on `ohf-igate`.
+  Python suites were not re-run; this follow-up changes only
+  `ohf-decode/src/main.rs`. GitHub CI on `23bfce5` was still in progress
+  at the start of this recheck: Linux native, ARM64 NEON, Windows x64,
+  Linux x86_64, Arch, Linux ARM64 Pi, and Python running; macOS ARM64
+  queued.
+
+**Findings:**
+- No new defect in this follow-up. The two-signal `+10 dB` bias of about
+  1.2 dB from the `0040e09` notes is unchanged.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
