@@ -67,6 +67,10 @@ const RTP_OOO_RESYNC_THRESHOLD: u32 = 16;
 const RTP_REORDER_MAX_PACKETS: usize = 8;
 /// Maximum time to hold future RTP packets before declaring the missing sequence lost.
 const RTP_REORDER_HOLD_TIMEOUT: Duration = Duration::from_millis(100);
+/// Default idle timeout before expiring an inactive SSRC from `--ka9q` workers and status map.
+const KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default hard cap on concurrent per-SSRC decode workers in `--ka9q` mode.
+const KA9Q_DEFAULT_MAX_WORKERS: usize = 32;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
@@ -138,8 +142,8 @@ struct Cli {
     udp_queue_sec: f64,
 
     /// Input sample rate in Hz for stdin/UDP streams (8000..=384000, default 12000; or 800 for --format cf32).
-    #[arg(long = "rate", default_value_t = 12_000)]
-    rate: u32,
+    #[arg(long = "rate")]
+    rate: Option<u32>,
 
     /// Input sample format for stdin/UDP streams (default: s16le, or s16be when --rtp is set).
     #[arg(long = "format", value_enum)]
@@ -2554,14 +2558,38 @@ struct Ka9qRxOpts<'a> {
     queue_sec: f64,
     public_directory: bool,
     live_dials_hz: Arc<Mutex<Vec<u64>>>,
+    idle_ssrc_timeout: Duration,
+    max_workers: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Ka9qPipelineStats {
+    rtp_gaps: u64,
+    rtp_lost_packets: u64,
+    zero_filled_samples: u64,
+    ring_resets: u64,
+    rtp_duplicates: u64,
+    rtp_out_of_order: u64,
+    rtp_resyncs: u64,
+    expired_workers: u64,
+    expired_statuses: u64,
+    capped_ssrcs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedKa9qStatus {
+    status: Ka9qChannelStatus,
+    last_seen: Instant,
 }
 
 struct Ka9qQueuedRtp {
     ssrc: u32,
+    payload_type: u8,
     seq: u16,
     timestamp: u32,
     payload: Vec<u8>,
     arrived_at: SystemTime,
+    rx_inst: Instant,
 }
 
 struct Ka9qQueueInner {
@@ -2580,14 +2608,22 @@ struct Ka9qChannelWorker {
     fmt: SampleFormat,
     acc: SampleByteAccumulator,
     scanner: StreamScanner,
-    last_seq: Option<u16>,
-    last_ts: Option<u32>,
+    reorder: RtpReorderBuffer,
+    continuity: RtpContinuityTracker,
     last_window_end: Option<SystemTime>,
+    last_activity: Instant,
     disc_log: DiscontinuityLogger,
 }
 
 impl Ka9qChannelWorker {
-    fn new(ssrc: u32, dial_hz: f64, rate: u32, fmt: SampleFormat, opts: &Ka9qRxOpts<'_>) -> Self {
+    fn new(
+        ssrc: u32,
+        dial_hz: f64,
+        rate: u32,
+        fmt: SampleFormat,
+        opts: &Ka9qRxOpts<'_>,
+        now: Instant,
+    ) -> Self {
         Self {
             ssrc,
             dial_hz,
@@ -2595,10 +2631,109 @@ impl Ka9qChannelWorker {
             fmt,
             acc: SampleByteAccumulator::new(rate, opts.center_hz, fmt),
             scanner: StreamScanner::new(opts.ring_sec, opts.scan_interval, opts.rx_cfg.clone()),
-            last_seq: None,
-            last_ts: None,
+            reorder: RtpReorderBuffer::new(),
+            continuity: RtpContinuityTracker::new(rate),
             last_window_end: None,
+            last_activity: now,
             disc_log: DiscontinuityLogger::new(),
+        }
+    }
+
+    fn process_ordered_rtp(
+        &mut self,
+        pkt: BufferedRtpPacket,
+        out: &mut OutputPipeline,
+        stats: &mut Ka9qPipelineStats,
+    ) {
+        let frame_bytes = self.fmt.bytes_per_frame();
+        let pkt_samples = pkt.payload.len() / frame_bytes;
+        match self
+            .continuity
+            .observe(pkt.seq, pkt.timestamp, pkt_samples, pkt.rx_inst)
+        {
+            RtpContinuityEvent::Contiguous => {}
+            RtpContinuityEvent::Duplicate => {
+                stats.rtp_duplicates += 1;
+                return;
+            }
+            RtpContinuityEvent::OutOfOrder => {
+                stats.rtp_out_of_order += 1;
+                return;
+            }
+            RtpContinuityEvent::Gap {
+                lost_packets,
+                missing_samples,
+                prev_seq,
+                curr_seq,
+                ts_delta,
+            } => {
+                stats.rtp_gaps += 1;
+                stats.rtp_lost_packets += lost_packets;
+                let max_fill = (self.rate as usize).saturating_mul(MAX_ZERO_FILL_SEC as usize);
+                if missing_samples >= max_fill {
+                    self.flush_scan(out);
+                    self.acc.reset();
+                    self.scanner.reset();
+                    stats.ring_resets += 1;
+                    self.disc_log.log(&format!(
+                        "ka9q SSRC={} RTP gap seq {}->{} ({} lost pkts, ts_delta={}, {} samples); reset ring",
+                        self.ssrc, prev_seq, curr_seq, lost_packets, ts_delta, missing_samples
+                    ));
+                } else if missing_samples > 0 {
+                    let pad = self.acc.push_silence_samples(missing_samples);
+                    if !pad.is_empty() {
+                        self.scanner.push_samples(&pad);
+                    }
+                    stats.zero_filled_samples += missing_samples as u64;
+                    self.disc_log.log(&format!(
+                        "ka9q SSRC={} RTP gap seq {}->{} ({} lost pkts, ts_delta={}); zero-filled {} samples",
+                        self.ssrc, prev_seq, curr_seq, lost_packets, ts_delta, missing_samples
+                    ));
+                }
+            }
+            RtpContinuityEvent::Resync { prev_seq, curr_seq } => {
+                self.reorder.sync_after_resync(curr_seq);
+                self.flush_scan(out);
+                self.acc.reset();
+                self.scanner.reset();
+                stats.rtp_resyncs += 1;
+                stats.ring_resets += 1;
+                self.disc_log.log(&format!(
+                    "ka9q SSRC={} RTP stream resync seq {}->{}; reset ring",
+                    self.ssrc, prev_seq, curr_seq
+                ));
+            }
+        }
+
+        if pkt.payload.is_empty() {
+            return;
+        }
+        self.last_window_end = Some(pkt.received_at);
+        let bb = self.acc.push_bytes(&pkt.payload);
+        if !bb.is_empty() {
+            self.scanner.push_samples(&bb);
+            if self.scanner.should_scan() {
+                self.scanner.since_scan = 0;
+                out.dial_hz = Some(self.dial_hz);
+                self.scanner.run_scan_at(out, pkt.received_at);
+            }
+        }
+    }
+
+    fn drain_reorder_expired(
+        &mut self,
+        now: Instant,
+        out: &mut OutputPipeline,
+        stats: &mut Ka9qPipelineStats,
+    ) {
+        for expired in self.reorder.flush_expired(now) {
+            self.process_ordered_rtp(expired, out, stats);
+        }
+    }
+
+    fn drain_reorder_all(&mut self, out: &mut OutputPipeline, stats: &mut Ka9qPipelineStats) {
+        for pkt in self.reorder.flush_all() {
+            self.process_ordered_rtp(pkt, out, stats);
         }
     }
 
@@ -2617,13 +2752,14 @@ impl Ka9qChannelWorker {
 }
 
 fn update_live_ka9q_dials(
-    status_map: &HashMap<u32, Ka9qChannelStatus>,
+    status_map: &HashMap<u32, TrackedKa9qStatus>,
     center_hz: f64,
     public_directory: bool,
     live_dials_hz: &Arc<Mutex<Vec<u64>>>,
 ) {
     let mut dials = Vec::new();
-    for st in status_map.values() {
+    for tracked in status_map.values() {
+        let st = &tracked.status;
         if st.channels.unwrap_or(1) != 1 || st.demod_type.unwrap_or(KA9Q_DEMOD_LINEAR) != KA9Q_DEMOD_LINEAR {
             continue;
         }
@@ -2653,7 +2789,7 @@ fn run_ka9q_sockets_pipeline(
     opts: &Ka9qRxOpts<'_>,
     out: &mut OutputPipeline,
     stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<Ka9qPipelineStats, String> {
     let (eff_rcvbuf, rcvbuf_warn) = configure_udp_rcvbuf(&data_sock, opts.rcvbuf_bytes);
     if let Some(w) = rcvbuf_warn {
         eprintln!("[ohfd-decode] {w}");
@@ -2670,8 +2806,9 @@ fn run_ka9q_sockets_pipeline(
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| format!("ka9q status socket timeout: {e}"))?;
 
-    let status_map: Arc<Mutex<HashMap<u32, Ka9qChannelStatus>>> =
+    let status_map: Arc<Mutex<HashMap<u32, TrackedKa9qStatus>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let max_status_entries = opts.max_workers.saturating_mul(8).max(64);
     let max_queue_bytes = ((opts.queue_sec * 12_000.0 * 2.0 * 4.0).round() as usize)
         .clamp(65_536, MAX_UDP_APP_QUEUE_BYTES);
     let queue = Arc::new((
@@ -2707,8 +2844,13 @@ fn run_ka9q_sockets_pipeline(
                         if pinned_ssrc.is_some_and(|want| want != st.ssrc) {
                             continue;
                         }
+                        let now = Instant::now();
                         let mut g = status_map_bg.lock().unwrap();
-                        let prev = g.get(&st.ssrc).cloned();
+                        let is_new = !g.contains_key(&st.ssrc);
+                        if is_new && g.len() >= max_status_entries {
+                            continue;
+                        }
+                        let prev = g.get(&st.ssrc).map(|t| t.status.clone());
                         let merged = match prev {
                             Some(mut p) => {
                                 if st.radio_freq_hz.is_some() {
@@ -2742,7 +2884,6 @@ fn run_ka9q_sockets_pipeline(
                             }
                             None => st,
                         };
-                        let is_new = !g.contains_key(&merged.ssrc);
                         if is_new && pretty {
                             eprintln!(
                                 "[ohfd-decode] ka9q status SSRC={} freq={:.4} MHz rate={} ch={} fmt={:?} preset={}",
@@ -2754,7 +2895,13 @@ fn run_ka9q_sockets_pipeline(
                                 merged.preset.as_deref().unwrap_or("-")
                             );
                         }
-                        g.insert(merged.ssrc, merged);
+                        g.insert(
+                            merged.ssrc,
+                            TrackedKa9qStatus {
+                                status: merged,
+                                last_seen: now,
+                            },
+                        );
                         update_live_ka9q_dials(&g, center_hz, public_directory, &live_dials_bg);
                     }
                     Err(ref e)
@@ -2792,10 +2939,12 @@ fn run_ka9q_sockets_pipeline(
                         }
                         let pkt = Ka9qQueuedRtp {
                             ssrc: rtp.ssrc,
+                            payload_type: rtp.payload_type,
                             seq: rtp.sequence_number,
                             timestamp: rtp.timestamp,
                             payload: rtp.payload.to_vec(),
                             arrived_at: SystemTime::now(),
+                            rx_inst: Instant::now(),
                         };
                         let mut g = lock.lock().unwrap();
                         let plen = pkt.payload.len();
@@ -2830,33 +2979,112 @@ fn run_ka9q_sockets_pipeline(
         })
         .map_err(|e| format!("failed to spawn ka9q RTP thread: {e}"))?;
 
-    // Main worker loop: per-SSRC downconversion and OHFD scanning
+    // Main worker loop: per-SSRC downconversion, RTP reorder/gap handling, idle expiry, and OHFD scanning
     let mut workers: HashMap<u32, Ka9qChannelWorker> = HashMap::new();
     let mut skipped_ssrcs: HashSet<u32> = HashSet::new();
+    let mut capped_ssrcs_warned: HashSet<u32> = HashSet::new();
+    let mut stats = Ka9qPipelineStats::default();
     let mut waiting_status_warned = false;
     let started = Instant::now();
+    let prune_interval = (opts.idle_ssrc_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(5));
+    let mut last_prune = started;
     let (lock, cv) = &*queue;
+
+    let mut run_housekeeping = |now: Instant,
+                                workers: &mut HashMap<u32, Ka9qChannelWorker>,
+                                skipped_ssrcs: &mut HashSet<u32>,
+                                capped_ssrcs_warned: &mut HashSet<u32>,
+                                out: &mut OutputPipeline,
+                                stats: &mut Ka9qPipelineStats| {
+        for w in workers.values_mut() {
+            w.drain_reorder_expired(now, out, stats);
+        }
+        if now.duration_since(last_prune) < prune_interval {
+            return;
+        }
+        last_prune = now;
+
+        // 1. Expire idle workers (flushing any buffered tail before removal)
+        let expired_worker_ssrcs: Vec<u32> = workers
+            .iter()
+            .filter(|(_, w)| now.duration_since(w.last_activity) >= opts.idle_ssrc_timeout)
+            .map(|(&ssrc, _)| ssrc)
+            .collect();
+        for ssrc in expired_worker_ssrcs {
+            if let Some(mut w) = workers.remove(&ssrc) {
+                w.drain_reorder_all(out, stats);
+                w.flush_scan(out);
+                w.disc_log.flush();
+                stats.expired_workers += 1;
+                if opts.pretty {
+                    eprintln!(
+                        "[ohfd-decode] ka9q expired idle worker SSRC={} (dial={:.4} MHz)",
+                        ssrc,
+                        w.dial_hz / 1e6
+                    );
+                }
+            }
+        }
+
+        // 2. Expire stale status entries that have no active worker and refresh live dials
+        let mut g = status_map.lock().unwrap();
+        let before = g.len();
+        g.retain(|&ssrc, tracked| {
+            let keep = workers.contains_key(&ssrc)
+                || now.duration_since(tracked.last_seen) < opts.idle_ssrc_timeout;
+            if !keep {
+                skipped_ssrcs.remove(&ssrc);
+                capped_ssrcs_warned.remove(&ssrc);
+            }
+            keep
+        });
+        let removed = before - g.len();
+        if removed > 0 {
+            stats.expired_statuses += removed as u64;
+            update_live_ka9q_dials(
+                &g,
+                opts.center_hz,
+                opts.public_directory,
+                &opts.live_dials_hz,
+            );
+        }
+    };
 
     loop {
         let pkt = {
             let mut g = lock.lock().unwrap();
-            loop {
-                if let Some(item) = g.items.pop_front() {
-                    g.queued_bytes = g.queued_bytes.saturating_sub(item.payload.len());
-                    break Some(item);
+            if let Some(item) = g.items.pop_front() {
+                g.queued_bytes = g.queued_bytes.saturating_sub(item.payload.len());
+                Some(item)
+            } else if g.closed {
+                break;
+            } else {
+                let (mut ng, _) = cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+                if let Some(item) = ng.items.pop_front() {
+                    ng.queued_bytes = ng.queued_bytes.saturating_sub(item.payload.len());
+                    Some(item)
+                } else if ng.closed {
+                    break;
+                } else {
+                    None
                 }
-                if g.closed {
-                    break None;
-                }
-                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(200)).unwrap();
-                g = ng;
             }
         };
+
+        let now = Instant::now();
         let Some(pkt) = pkt else {
-            break;
+            run_housekeeping(
+                now,
+                &mut workers,
+                &mut skipped_ssrcs,
+                &mut capped_ssrcs_warned,
+                out,
+                &mut stats,
+            );
+            continue;
         };
 
-        let status = { status_map.lock().unwrap().get(&pkt.ssrc).cloned() };
+        let status = { status_map.lock().unwrap().get(&pkt.ssrc).map(|t| t.status.clone()) };
         let Some(st) = status else {
             if !waiting_status_warned && started.elapsed() >= Duration::from_secs(5) {
                 waiting_status_warned = true;
@@ -2865,6 +3093,14 @@ fn run_ka9q_sockets_pipeline(
                     pkt.ssrc, opts.status_port
                 );
             }
+            run_housekeeping(
+                now,
+                &mut workers,
+                &mut skipped_ssrcs,
+                &mut capped_ssrcs_warned,
+                out,
+                &mut stats,
+            );
             continue;
         };
 
@@ -2909,6 +3145,28 @@ fn run_ka9q_sockets_pipeline(
             continue;
         }
 
+        if !workers.contains_key(&pkt.ssrc) {
+            // Reap any idle workers before enforcing the worker cap so a freshly freed slot can be reused.
+            run_housekeeping(
+                now,
+                &mut workers,
+                &mut skipped_ssrcs,
+                &mut capped_ssrcs_warned,
+                out,
+                &mut stats,
+            );
+            if workers.len() >= opts.max_workers {
+                stats.capped_ssrcs += 1;
+                if capped_ssrcs_warned.insert(pkt.ssrc) {
+                    eprintln!(
+                        "[ohfd-decode] ka9q warning: max concurrent workers ({}) reached; ignoring new SSRC={} (use --rtp-ssrc to pin one channel)",
+                        opts.max_workers, pkt.ssrc
+                    );
+                }
+                continue;
+            }
+        }
+
         let worker = workers.entry(pkt.ssrc).or_insert_with(|| {
             eprintln!(
                 "[ohfd-decode] ka9q active channel SSRC={} dial={:.4} MHz rate={} fmt={:?}",
@@ -2927,11 +3185,14 @@ fn run_ka9q_sockets_pipeline(
                     );
                 }
             }
-            Ka9qChannelWorker::new(pkt.ssrc, dial_hz, rate, fmt, opts)
+            Ka9qChannelWorker::new(pkt.ssrc, dial_hz, rate, fmt, opts, pkt.rx_inst)
         });
+
+        worker.last_activity = pkt.rx_inst;
 
         // Handle live retune or rate/format change from radiod cleanly
         if worker.rate != rate || worker.fmt != fmt || (worker.dial_hz - dial_hz).abs() > 1.0 {
+            worker.drain_reorder_all(out, &mut stats);
             worker.flush_scan(out);
             eprintln!(
                 "[ohfd-decode] ka9q SSRC={} updated: dial={:.4} MHz rate={} fmt={:?}",
@@ -2945,70 +3206,47 @@ fn run_ka9q_sockets_pipeline(
             worker.fmt = fmt;
             worker.acc = SampleByteAccumulator::new(rate, opts.center_hz, fmt);
             worker.scanner.reset();
-            worker.last_seq = None;
-            worker.last_ts = None;
+            worker.reorder.reset();
+            worker.continuity = RtpContinuityTracker::new(rate);
         }
 
-        let frame_bytes = fmt.bytes_per_frame();
-        let pkt_samples = pkt.payload.len() / frame_bytes;
-        if let (Some(prev_seq), Some(prev_ts)) = (worker.last_seq, worker.last_ts) {
-            let seq_delta = pkt.seq.wrapping_sub(prev_seq);
-            if seq_delta == 0 || seq_delta > 32_768 {
-                // Duplicate or stale out-of-order packet: skip cleanly
-                continue;
-            }
-            if seq_delta > 1 {
-                let ts_delta = pkt.timestamp.wrapping_sub(prev_ts) as usize;
-                let missing = ts_delta.saturating_sub(pkt_samples);
-                let max_fill = (worker.rate as usize).saturating_mul(MAX_ZERO_FILL_SEC as usize);
-                if missing >= max_fill {
-                    worker.flush_scan(out);
-                    worker.acc.reset();
-                    worker.scanner.reset();
-                    worker.disc_log.log(&format!(
-                        "ka9q SSRC={} RTP gap {} pkts ({} samples); reset ring",
-                        worker.ssrc,
-                        seq_delta - 1,
-                        missing
-                    ));
-                } else if missing > 0 {
-                    let pad = worker.acc.push_silence_samples(missing);
-                    if !pad.is_empty() {
-                        worker.scanner.push_samples(&pad);
-                    }
-                    worker.disc_log.log(&format!(
-                        "ka9q SSRC={} RTP gap {} pkts; zero-filled {} samples",
-                        worker.ssrc,
-                        seq_delta - 1,
-                        missing
-                    ));
-                }
-            }
+        let (ready, dropped_dup) = worker.reorder.push(BufferedRtpPacket {
+            seq: pkt.seq,
+            timestamp: pkt.timestamp,
+            ssrc: pkt.ssrc,
+            payload_type: pkt.payload_type,
+            payload: pkt.payload,
+            received_at: pkt.arrived_at,
+            rx_inst: pkt.rx_inst,
+        });
+        if dropped_dup {
+            stats.rtp_duplicates += 1;
         }
-        worker.last_seq = Some(pkt.seq);
-        worker.last_ts = Some(pkt.timestamp.wrapping_add(pkt_samples as u32));
-        worker.last_window_end = Some(pkt.arrived_at);
+        for ordered in ready {
+            worker.process_ordered_rtp(ordered, out, &mut stats);
+        }
+        worker.drain_reorder_expired(pkt.rx_inst, out, &mut stats);
 
-        let bb = worker.acc.push_bytes(&pkt.payload);
-        if !bb.is_empty() {
-            worker.scanner.push_samples(&bb);
-            if worker.scanner.should_scan() {
-                worker.scanner.since_scan = 0;
-                out.dial_hz = Some(worker.dial_hz);
-                worker.scanner.run_scan_at(out, pkt.arrived_at);
-            }
-        }
+        run_housekeeping(
+            now,
+            &mut workers,
+            &mut skipped_ssrcs,
+            &mut capped_ssrcs_warned,
+            out,
+            &mut stats,
+        );
     }
 
     stop.store(true, Ordering::Release);
     let _ = rtp_handle.join();
     let _ = status_handle.join();
 
-    // Final flush scan across all active SSRCs
+    // Final reorder drain and flush scan across all active SSRCs
     let mut keys: Vec<u32> = workers.keys().copied().collect();
     keys.sort_unstable();
     for ssrc in keys {
         if let Some(w) = workers.get_mut(&ssrc) {
+            w.drain_reorder_all(out, &mut stats);
             w.flush_scan(out);
             w.disc_log.flush();
         }
@@ -3024,7 +3262,7 @@ fn run_ka9q_sockets_pipeline(
     if let Some(err) = fatal {
         return Err(err);
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn run_ka9q_mode(
@@ -3049,19 +3287,45 @@ fn run_ka9q_mode(
         other => UdpSocket::bind(other).map_err(|e| format!("ka9q status bind {other}: {e}"))?,
     };
 
-    run_ka9q_sockets_pipeline(data_sock, status_sock, opts, out, stop)
+    let _stats = run_ka9q_sockets_pipeline(data_sock, status_sock, opts, out, stop)?;
+    Ok(())
 }
 
-fn run() -> Result<(), String> {
-    let cli = Cli::parse();
-    let wav_path = cli.wav.or(cli.positional_wav);
-    let input_modes = usize::from(wav_path.is_some())
+fn validate_cli_input_flags(cli: &Cli) -> Result<(), String> {
+    let wav_present = cli.wav.is_some() || cli.positional_wav.is_some();
+    let input_modes = usize::from(wav_present)
         + usize::from(cli.udp.is_some())
         + usize::from(cli.ka9q.is_some());
     if input_modes > 1 {
         return Err("specify at most one of --wav, --udp, or --ka9q".to_owned());
     }
+    if cli.ka9q.is_some() {
+        let mut bad = Vec::new();
+        if cli.dial.is_some() {
+            bad.push("--dial");
+        }
+        if cli.rate.is_some() {
+            bad.push("--rate");
+        }
+        if cli.format.is_some() {
+            bad.push("--format");
+        }
+        if !bad.is_empty() {
+            return Err(format!(
+                "do not pass {} with --ka9q (radiod status packets supply dial, sample rate, and PCM format automatically per SSRC)",
+                bad.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    validate_cli_input_flags(&cli)?;
+    let wav_path = cli.wav.or(cli.positional_wav);
     let ka9q_mode = cli.ka9q.is_some();
+    let rate = cli.rate.unwrap_or(12_000);
 
     let dial_hz = match cli.dial.as_deref() {
         Some(s) => Some(parse_freq_hz(s)?),
@@ -3261,6 +3525,8 @@ fn run() -> Result<(), String> {
             queue_sec: cli.udp_queue_sec,
             public_directory,
             live_dials_hz: ka9q_live_dials,
+            idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
+            max_workers: KA9Q_DEFAULT_MAX_WORKERS,
         };
         run_ka9q_mode(&opts, &mut out, &stop)
     } else {
@@ -3272,7 +3538,7 @@ fn run() -> Result<(), String> {
                 rtp: cli.rtp,
                 rtp_ssrc,
                 enforce_l16_pt,
-                rate: cli.rate,
+                rate,
                 fmt,
                 center_hz: out.center_hz,
                 pretty: out.pretty,
@@ -3281,7 +3547,7 @@ fn run() -> Result<(), String> {
             };
             run_udp_mode(&opts, &mut scanner, &mut out, &stop)
         } else {
-            run_stdin_mode(cli.rate, fmt, &mut scanner, &mut out, &stop)
+            run_stdin_mode(rate, fmt, &mut scanner, &mut out, &stop)
         }
     };
 
@@ -4501,6 +4767,8 @@ mod tests {
             queue_sec: 30.0,
             public_directory: true,
             live_dials_hz,
+            idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
+            max_workers: KA9Q_DEFAULT_MAX_WORKERS,
         };
 
         let sender = thread::spawn(move || {
@@ -4588,5 +4856,371 @@ mod tests {
             .expect("K7TWENTY logged");
         assert!((f40["rf_freq_hz"].as_f64().unwrap() - 7_046_600.0).abs() < 25.0);
         assert!((f20["rf_freq_hz"].as_f64().unwrap() - 14_087_600.0).abs() < 25.0);
+    }
+
+    #[test]
+    fn ka9q_single_dropped_rtp_packet_zero_fills_exact_sample_count() {
+        use crate::ka9q::encode_test_status_packet;
+        use ohf_phy::{encode_ohfd_symbols, modulate_ohfd_complex, OhfdFrame, OhfdModConfig};
+
+        let data_sock = UdpSocket::bind("127.0.0.1:0").expect("bind data");
+        let status_sock = UdpSocket::bind("127.0.0.1:0").expect("bind status");
+        let data_addr = data_sock.local_addr().unwrap();
+        let status_addr = status_sock.local_addr().unwrap();
+
+        let frame = OhfdFrame {
+            callsign: "K7GAP1".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 1,
+            payload: OhfdPayload::ShortText {
+                category: 3,
+                text: "GAP1".to_owned(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
+        let mod_cfg = OhfdModConfig {
+            fs_hz: 12_000.0,
+            carrier_hz: OHFD_DEFAULT_CENTER_HZ,
+            ..OhfdModConfig::default()
+        };
+        let mut pcm = Vec::new();
+        pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+        for c in modulate_ohfd_complex(&syms, OhfdTier::Ohfd30, &mod_cfg) {
+            let s = (c.re.clamp(-1.0, 1.0) * 16_000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let opts = Ka9qRxOpts {
+            group: "127.0.0.1",
+            status_port: status_addr.port(),
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            pinned_ssrc: None,
+            ring_sec: 40,
+            scan_interval: 60.0,
+            rx_cfg: OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd30],
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            },
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 30.0,
+            public_directory: true,
+            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
+            idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
+            max_workers: KA9Q_DEFAULT_MAX_WORKERS,
+        };
+
+        let sender = thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            let st = encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
+            for _ in 0..3 {
+                tx.send_to(&st, status_addr).unwrap();
+                thread::sleep(Duration::from_millis(15));
+            }
+            thread::sleep(Duration::from_millis(60));
+
+            let chunk_bytes = 480usize; // 240 samples (20 ms @ 12 kHz)
+            let n_chunks = pcm.len().div_ceil(chunk_bytes);
+            for i in 0..n_chunks {
+                // Drop exactly one lead-in packet (i == 5, 240 samples)
+                if i == 5 {
+                    continue;
+                }
+                let seq = 100u16.wrapping_add(i as u16);
+                let ts = (i as u32) * 240;
+                let end = ((i + 1) * chunk_bytes).min(pcm.len());
+                let pkt = build_rtp_l16_packet(122, seq, ts, 14_085, &pcm[i * chunk_bytes..end]);
+                tx.send_to(&pkt, data_addr).unwrap();
+                if i % 32 == 31 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            thread::sleep(Duration::from_millis(180));
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let mut out = OutputPipeline {
+            dial_hz: None,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            rx_call: "VK5ARG".to_owned(),
+            rx_grid: "PF95ht".to_owned(),
+            pretty: false,
+            quiet: true,
+            log_dir: None,
+            psk: None,
+            igate: None,
+            directory: None,
+            dedup: DedupCache::new(),
+            total_decodes: 0,
+        };
+
+        let stats = run_ka9q_sockets_pipeline(data_sock, status_sock, &opts, &mut out, &stop)
+            .expect("ka9q pipeline ok");
+        sender.join().expect("sender join");
+
+        assert_eq!(stats.rtp_gaps, 1, "expected exactly 1 RTP gap event");
+        assert_eq!(stats.rtp_lost_packets, 1, "expected 1 lost RTP packet");
+        assert_eq!(
+            stats.zero_filled_samples, 240,
+            "single dropped 240-sample packet must zero-fill exactly 240 samples"
+        );
+        assert_eq!(out.total_decodes, 1, "burst should still decode cleanly");
+    }
+
+    #[test]
+    fn ka9q_reorders_swapped_rtp_packets_without_gap() {
+        use crate::ka9q::encode_test_status_packet;
+        use ohf_phy::{encode_ohfd_symbols, modulate_ohfd_complex, OhfdFrame, OhfdModConfig};
+
+        let data_sock = UdpSocket::bind("127.0.0.1:0").expect("bind data");
+        let status_sock = UdpSocket::bind("127.0.0.1:0").expect("bind status");
+        let data_addr = data_sock.local_addr().unwrap();
+        let status_addr = status_sock.local_addr().unwrap();
+
+        let frame = OhfdFrame {
+            callsign: "K7SWAP".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 2,
+            payload: OhfdPayload::ShortText {
+                category: 3,
+                text: "SWAP".to_owned(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
+        let mod_cfg = OhfdModConfig {
+            fs_hz: 12_000.0,
+            carrier_hz: OHFD_DEFAULT_CENTER_HZ,
+            ..OhfdModConfig::default()
+        };
+        let mut pcm = Vec::new();
+        pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+        for c in modulate_ohfd_complex(&syms, OhfdTier::Ohfd30, &mod_cfg) {
+            let s = (c.re.clamp(-1.0, 1.0) * 16_000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let opts = Ka9qRxOpts {
+            group: "127.0.0.1",
+            status_port: status_addr.port(),
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            pinned_ssrc: None,
+            ring_sec: 40,
+            scan_interval: 60.0,
+            rx_cfg: OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd30],
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            },
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 30.0,
+            public_directory: true,
+            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
+            idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
+            max_workers: KA9Q_DEFAULT_MAX_WORKERS,
+        };
+
+        let sender = thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            let st = encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
+            for _ in 0..3 {
+                tx.send_to(&st, status_addr).unwrap();
+                thread::sleep(Duration::from_millis(15));
+            }
+            thread::sleep(Duration::from_millis(60));
+
+            let chunk_bytes = 480usize;
+            let n_chunks = pcm.len().div_ceil(chunk_bytes);
+            let mut order: Vec<usize> = (0..n_chunks).collect();
+            // Swap packets 5 and 6, and packets 200 and 202 (mid-burst)
+            order.swap(5, 6);
+            order.swap(200, 202);
+            for (sent_idx, i) in order.into_iter().enumerate() {
+                let seq = 100u16.wrapping_add(i as u16);
+                let ts = (i as u32) * 240;
+                let end = ((i + 1) * chunk_bytes).min(pcm.len());
+                let pkt = build_rtp_l16_packet(122, seq, ts, 14_085, &pcm[i * chunk_bytes..end]);
+                tx.send_to(&pkt, data_addr).unwrap();
+                if sent_idx % 32 == 31 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            thread::sleep(Duration::from_millis(180));
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let mut out = OutputPipeline {
+            dial_hz: None,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            rx_call: "VK5ARG".to_owned(),
+            rx_grid: "PF95ht".to_owned(),
+            pretty: false,
+            quiet: true,
+            log_dir: None,
+            psk: None,
+            igate: None,
+            directory: None,
+            dedup: DedupCache::new(),
+            total_decodes: 0,
+        };
+
+        let stats = run_ka9q_sockets_pipeline(data_sock, status_sock, &opts, &mut out, &stop)
+            .expect("ka9q pipeline ok");
+        sender.join().expect("sender join");
+
+        assert_eq!(stats.rtp_gaps, 0, "swapped packets must not trigger a gap");
+        assert_eq!(
+            stats.zero_filled_samples, 0,
+            "swapped packets must not inject silence"
+        );
+        assert_eq!(
+            stats.rtp_out_of_order, 0,
+            "swapped packets inside reorder window must not be dropped as stale"
+        );
+        assert_eq!(out.total_decodes, 1, "burst should decode cleanly");
+    }
+
+    #[test]
+    fn ka9q_expires_idle_ssrcs_and_caps_max_workers() {
+        use crate::ka9q::encode_test_status_packet;
+
+        let data_sock = UdpSocket::bind("127.0.0.1:0").expect("bind data");
+        let status_sock = UdpSocket::bind("127.0.0.1:0").expect("bind status");
+        let data_addr = data_sock.local_addr().unwrap();
+        let status_addr = status_sock.local_addr().unwrap();
+
+        let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_check = Arc::clone(&live_dials_hz);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+
+        let opts = Ka9qRxOpts {
+            group: "127.0.0.1",
+            status_port: status_addr.port(),
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            pinned_ssrc: None,
+            ring_sec: 40,
+            scan_interval: 60.0,
+            rx_cfg: OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd30],
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            },
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 30.0,
+            public_directory: true,
+            live_dials_hz,
+            idle_ssrc_timeout: Duration::from_millis(250),
+            max_workers: 1,
+        };
+
+        let sender = thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            let st40 = encode_test_status_packet(7_044, 7_044_000.0, 12_000, 1, 1, 0, Some("usb"));
+            let st20 =
+                encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
+            for _ in 0..2 {
+                tx.send_to(&st40, status_addr).unwrap();
+                tx.send_to(&st20, status_addr).unwrap();
+                thread::sleep(Duration::from_millis(15));
+            }
+            thread::sleep(Duration::from_millis(40));
+
+            // Send RTP on SSRC 7044 (occupies the single worker slot) and SSRC 14085 (must be capped)
+            let silence = vec![0u8; 480];
+            let p40 = build_rtp_l16_packet(122, 1, 0, 7_044, &silence);
+            let p20 = build_rtp_l16_packet(122, 1, 0, 14_085, &silence);
+            tx.send_to(&p40, data_addr).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            tx.send_to(&p20, data_addr).unwrap();
+
+            // Wait past idle_ssrc_timeout so both worker and stale status entries expire
+            thread::sleep(Duration::from_millis(450));
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let mut out = OutputPipeline {
+            dial_hz: None,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            rx_call: "VK5ARG".to_owned(),
+            rx_grid: "PF95ht".to_owned(),
+            pretty: false,
+            quiet: true,
+            log_dir: None,
+            psk: None,
+            igate: None,
+            directory: None,
+            dedup: DedupCache::new(),
+            total_decodes: 0,
+        };
+
+        let stats = run_ka9q_sockets_pipeline(data_sock, status_sock, &opts, &mut out, &stop)
+            .expect("ka9q pipeline ok");
+        sender.join().expect("sender join");
+
+        assert!(
+            stats.capped_ssrcs >= 1,
+            "second SSRC must be refused when max_workers=1"
+        );
+        assert!(
+            stats.expired_workers >= 1,
+            "idle worker must expire after idle_ssrc_timeout"
+        );
+        assert!(
+            stats.expired_statuses >= 2,
+            "idle status entries must expire after idle_ssrc_timeout"
+        );
+        assert!(
+            live_dials_check.lock().unwrap().is_empty(),
+            "expired SSRCs must be removed from live directory dials"
+        );
+    }
+
+    #[test]
+    fn cli_rejects_dial_rate_and_format_with_ka9q() {
+        let ok_cli = Cli::try_parse_from(["ohfd-decode", "--ka9q", "127.0.0.1"]).unwrap();
+        assert!(validate_cli_input_flags(&ok_cli).is_ok());
+
+        for bad_args in [
+            vec!["ohfd-decode", "--ka9q", "127.0.0.1", "--dial", "14.085M"],
+            vec!["ohfd-decode", "--ka9q", "127.0.0.1", "--rate", "48000"],
+            vec!["ohfd-decode", "--ka9q", "127.0.0.1", "--format", "s16be"],
+            vec![
+                "ohfd-decode",
+                "--ka9q",
+                "127.0.0.1",
+                "--dial",
+                "14.085M",
+                "--rate",
+                "12000",
+                "--format",
+                "s16le",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(bad_args.clone()).unwrap();
+            let err = validate_cli_input_flags(&cli).expect_err(&format!(
+                "expected {:?} to be rejected in --ka9q mode",
+                bad_args
+            ));
+            assert!(
+                err.contains("--ka9q"),
+                "error should mention --ka9q, got: {err}"
+            );
+        }
     }
 }

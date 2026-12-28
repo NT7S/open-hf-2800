@@ -3601,14 +3601,6 @@ mod tests {
             },
         };
         let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).unwrap();
-        let tx = modulate_ohfd_complex(
-            &syms,
-            OhfdTier::Ohfd30,
-            &OhfdModConfig {
-                carrier_hz: -10.0,
-                ..OhfdModConfig::default()
-            },
-        );
 
         let next_u = |state: &mut u64| -> f64 {
             *state = state
@@ -3622,41 +3614,57 @@ mod tests {
             (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
         };
 
-        for &(target_snr_db, tol_db) in &[(20.0f64, 2.0f64), (10.0, 2.0), (-18.0, 2.0)] {
-            // Complex AWGN variance for target SNR in 2500 Hz ref BW at fs = 800 Hz:
-            // P_sig = 1.0, N0 = 1 / (2500 * 10^(SNR/10)), sigma^2_total = N0 * 800,
-            // per real/imag component: sigma = sqrt(N0 * 800 / 2).
-            let snr_lin = 10.0f64.powf(target_snr_db / 10.0);
-            let n0 = 1.0 / (2500.0 * snr_lin);
-            let noise_std = (0.5 * n0 * OHFD_BASEBAND_FS_HZ).sqrt();
-            let mut rng = 0x5EED_0168_0000_0001u64 ^ (target_snr_db.to_bits());
-            let pad = 1600usize;
-            let mut rx = Vec::with_capacity(tx.len() + 2 * pad);
-            for n in 0..(tx.len() + 2 * pad) {
-                let mut v = Complex64::new(noise_std * next_g(&mut rng), noise_std * next_g(&mut rng));
-                if n >= pad && n < pad + tx.len() {
-                    v += tx[n - pad];
-                }
-                rx.push(v);
-            }
-            let cfg = OhfdRxConfig {
-                tiers: vec![OhfdTier::Ohfd30],
-                search_bw_hz: 220.0,
-                max_drift_hz_per_min: 4.0,
-                time_window_sec: Some((0.0, 4.0)),
-                enable_qrm_mitigation: false,
-                ..OhfdRxConfig::default()
-            };
-            let decs = decode_ohfd_baseband(&rx, &cfg);
-            let hit = decs
-                .iter()
-                .find(|d| d.frame == frame)
-                .unwrap_or_else(|| panic!("expected decode at {target_snr_db:+.1} dB"));
-            assert!(
-                (hit.snr_2500_db - target_snr_db).abs() <= tol_db,
-                "expected SNR near {target_snr_db:+.1} dB (±{tol_db:.1} dB), got {:+.2} dB",
-                hit.snr_2500_db
+        // Test both rectangular CP-8FSK (Si5351) and GFSK BT=1.0 (audio TX / real-world off-tone sidelobes).
+        for &(label, gfsk_bt) in &[("rect", None), ("gfsk-bt1.0", Some(1.0))] {
+            let tx = modulate_ohfd_complex(
+                &syms,
+                OhfdTier::Ohfd30,
+                &OhfdModConfig {
+                    carrier_hz: -10.0,
+                    gfsk_bt,
+                    ..OhfdModConfig::default()
+                },
             );
+
+            for &(target_snr_db, tol_db) in &[(20.0f64, 2.0f64), (10.0, 2.0), (-18.0, 2.0)] {
+                // Complex AWGN variance for target SNR in 2500 Hz ref BW at fs = 800 Hz:
+                // P_sig = 1.0, N0 = 1 / (2500 * 10^(SNR/10)), sigma^2_total = N0 * 800,
+                // per real/imag component: sigma = sqrt(N0 * 800 / 2).
+                let snr_lin = 10.0f64.powf(target_snr_db / 10.0);
+                let n0 = 1.0 / (2500.0 * snr_lin);
+                let noise_std = (0.5 * n0 * OHFD_BASEBAND_FS_HZ).sqrt();
+                let mut rng = 0x5EED_0168_0000_0001u64
+                    ^ (target_snr_db.to_bits())
+                    ^ (gfsk_bt.map_or(0u64, f64::to_bits).rotate_left(17));
+                let pad = 1600usize;
+                let mut rx = Vec::with_capacity(tx.len() + 2 * pad);
+                for n in 0..(tx.len() + 2 * pad) {
+                    let mut v =
+                        Complex64::new(noise_std * next_g(&mut rng), noise_std * next_g(&mut rng));
+                    if n >= pad && n < pad + tx.len() {
+                        v += tx[n - pad];
+                    }
+                    rx.push(v);
+                }
+                let cfg = OhfdRxConfig {
+                    tiers: vec![OhfdTier::Ohfd30],
+                    search_bw_hz: 220.0,
+                    max_drift_hz_per_min: 4.0,
+                    time_window_sec: Some((0.0, 4.0)),
+                    enable_qrm_mitigation: false,
+                    ..OhfdRxConfig::default()
+                };
+                let decs = decode_ohfd_baseband(&rx, &cfg);
+                let hit = decs
+                    .iter()
+                    .find(|d| d.frame == frame)
+                    .unwrap_or_else(|| panic!("[{label}] expected decode at {target_snr_db:+.1} dB"));
+                assert!(
+                    (hit.snr_2500_db - target_snr_db).abs() <= tol_db,
+                    "[{label}] expected SNR near {target_snr_db:+.1} dB (±{tol_db:.1} dB), got {:+.2} dB",
+                    hit.snr_2500_db
+                );
+            }
         }
     }
 }
