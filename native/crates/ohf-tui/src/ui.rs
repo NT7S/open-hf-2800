@@ -496,6 +496,7 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
     frame.render_widget(chat_widget, chat_area);
 
     if let Some(f_rect) = files_area {
+        let now_utc = chrono::Utc::now();
         let items: Vec<ListItem> = st
             .transfers
             .iter()
@@ -523,6 +524,12 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 } else {
                     format!("{pct}% ({}/{})", t.bytes_done, t.size)
                 };
+                let ts_age = t.format_timestamp_and_age(now_utc);
+                let peer_part = if t.peer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", t.peer)
+                };
                 let color = if t.error.is_some() || t.sha_ok == Some(false) {
                     Color::Red
                 } else if t.done {
@@ -530,10 +537,28 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 } else {
                     Color::Yellow
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
-                    Span::raw(format!("{} ({}) — {status}", t.name, t.peer)),
-                ]))
+                if show_files_side {
+                    // Side pane is 29–49 cols wide with ample height; put UTC timestamp + age
+                    // on its own second line so Ratatui's right-edge truncation never clips it.
+                    ListItem::new(vec![
+                        Line::from(vec![
+                            Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
+                            Span::raw(format!("{}{peer_part} — {status}", t.name)),
+                        ]),
+                        Line::from(Span::styled(
+                            format!("     {ts_age}"),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                    ])
+                } else {
+                    // Compact stacked strip (3 inner rows, ~78 cols): place timestamp/age before
+                    // filename/error so it stays visible even for long filenames or error messages.
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
+                        Span::styled(format!("{ts_age} · "), Style::default().fg(Color::DarkGray)),
+                        Span::raw(format!("{}{peer_part} — {status}", t.name)),
+                    ]))
+                }
             })
             .collect();
         let files_widget = List::new(items).block(
@@ -2404,6 +2429,7 @@ mod tests {
             st.push_chat("FILE", "Received 'wx_chart_pnw.png' (SHA-256 PASS)", false, true);
             st.push_chat("NT7S-1", "Got the weather chart cleanly, sending field report now.", true, false);
 
+            let now = Utc::now();
             st.transfers.push(FileTransferItem {
                 id: 1,
                 dir: TransferDir::Incoming,
@@ -2416,6 +2442,8 @@ mod tests {
                 path: Some("/home/jason/.local/share/open-hf-2800/inbox/wx_chart_pnw.png".into()),
                 done: true,
                 error: None,
+                started_utc: now - chrono::Duration::seconds(275),
+                completed_utc: Some(now - chrono::Duration::seconds(240)),
             });
             st.transfers.push(FileTransferItem {
                 id: 2,
@@ -2429,9 +2457,10 @@ mod tests {
                 path: Some("/home/jason/Documents/report.pdf".into()),
                 done: false,
                 error: None,
+                started_utc: now - chrono::Duration::seconds(42),
+                completed_utc: None,
             });
 
-            let now = Utc::now();
             for (call, age_s, snr, evm, slot, gear, grid, rx_n) in [
                 ("K7POTA", 18, 14.2, -23.1, 600.0, "N2", "CN85", 4),
                 ("N7SOTA", 37, 8.6, -18.4, 1700.0, "G0", "DN06", 2),
@@ -2760,5 +2789,72 @@ mod tests {
             text2.contains("CONFLICT:") && text2.contains("KISS port :8310 collides"),
             "TUI TNC bar must display the full conflict reason; got:\n{text2}"
         );
+    }
+
+    #[test]
+    fn tui_chat_files_renders_transfer_utc_timestamps_at_80x24_and_120x40() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let now = chrono::Utc::now();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.transfers.push(ohf_app::FileTransferItem {
+                id: 1,
+                dir: TransferDir::Incoming,
+                name: "20261227_very_long_synoptic_weather_chart_filename.png".into(),
+                peer: "AA7US".into(),
+                size: 18_420,
+                bytes_done: 18_420,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: Some("/tmp/wx.png".into()),
+                done: true,
+                error: None,
+                started_utc: now
+                    - chrono::Duration::minutes(5)
+                    - chrono::Duration::seconds(15),
+                completed_utc: Some(
+                    now - chrono::Duration::minutes(4) - chrono::Duration::seconds(15),
+                ),
+            });
+            st.transfers.push(ohf_app::FileTransferItem {
+                id: 2,
+                dir: TransferDir::Outgoing,
+                name: "field_report.pdf".into(),
+                peer: String::new(),
+                size: 10_000,
+                bytes_done: 4_000,
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+                started_utc: now - chrono::Duration::seconds(42),
+                completed_utc: None,
+            });
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), true);
+        app.active_tab = TuiTab::ChatFiles;
+        app.show_rf_deck = false;
+
+        for (w, h) in [(80u16, 24u16), (96, 30), (120, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("UTC · 4m ago"),
+                "{w}x{h}: received file UTC timestamp + 4m ago must remain visible; got:\n{text}"
+            );
+            assert!(
+                !text.contains("()"),
+                "{w}x{h}: empty peer must not render empty parens '()'; got:\n{text}"
+            );
+        }
     }
 }

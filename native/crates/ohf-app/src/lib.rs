@@ -77,12 +77,12 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz, sync_auto_cq_text,
-    pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
-    ActiveTncPorts, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
-    ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord, OhfdTxRecord, PendingQsyConfirm,
-    PendingQsyPrompt, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
-    SOFTWARE_RENDERER_MAX_WAKE_FPS,
+    dgram_state_from_link_status, format_compact_age_secs, format_rapid_qso_cq, format_rf_freq_mhz,
+    pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, sync_auto_cq_text,
+    telemetry_wake_interval, ActiveTncPorts, AppController, AppState, AutoCqStatus, BulletinItem,
+    ChatMessage, ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord,
+    OhfdTxRecord, PendingQsyConfirm, PendingQsyPrompt, QsoFeedItem, TalkgroupMessage,
+    TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR, SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
@@ -1907,6 +1907,8 @@ winlink_enabled = true
                 path: None,
                 done: false,
                 error: None,
+                started_utc: chrono::Utc::now(),
+                completed_utc: None,
             });
             st.transfers.push(FileTransferItem {
                 id: 2,
@@ -1920,6 +1922,8 @@ winlink_enabled = true
                 path: None,
                 done: false,
                 error: None,
+                started_utc: chrono::Utc::now(),
+                completed_utc: None,
             });
         }
 
@@ -1976,6 +1980,8 @@ winlink_enabled = true
                 path: None,
                 done: false,
                 error: None,
+                started_utc: chrono::Utc::now(),
+                completed_utc: None,
             });
         }
         // The daemon drops the whole Stream #2 queue, so the file on the air (a.zip, the OLDEST

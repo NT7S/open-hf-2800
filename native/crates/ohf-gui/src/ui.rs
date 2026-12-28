@@ -1882,123 +1882,163 @@ impl OhfGuiApp {
                                     .color(Color32::from_rgb(115, 130, 145)),
                             );
                         }
+                        let now_utc = chrono::Utc::now();
                         for t in transfers.iter().rev() {
-                            let card_resp = egui::Frame::group(ui.style())
-                                .fill(Color32::from_rgb(18, 24, 34))
-                                .show(ui, |ui| {
-                                    let dir_lbl = match t.dir {
-                                        TransferDir::Outgoing => "TX",
-                                        TransferDir::Incoming => "RX",
-                                    };
-                                    ui.horizontal(|ui| {
-                                        pill(
-                                            ui,
-                                            dir_lbl,
-                                            if t.dir == TransferDir::Outgoing {
-                                                Color32::from_rgb(35, 65, 95)
-                                            } else {
-                                                Color32::from_rgb(28, 78, 56)
-                                            },
-                                            Color32::WHITE,
-                                        );
-                                        let name_resp = ui.add(
-                                            egui::Label::new(RichText::new(&t.name).strong())
-                                                .sense(egui::Sense::click()),
-                                        );
-                                        if t.done {
-                                            if let Some(p) = &t.path {
-                                                if name_resp.double_clicked() {
-                                                    open_in_file_manager(p);
-                                                }
-                                                name_resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(format!("Double-click to open {p}"));
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
+                            let ts_label = t.format_timestamp_and_age(now_utc);
+                            let ts_hover = t.format_timestamp_tooltip(now_utc);
+                            let open_path = if t.done { t.path.as_deref() } else { None };
+                            let card_sense = if open_path.is_some() {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            };
+                            // Register the card background interaction *behind* inner buttons/labels
+                            // via `scope_builder` so `"Open"` / `"Abort"` clicks are never swallowed
+                            // and hover tooltips stay unified without stacking.
+                            let card_resp = ui
+                                .scope_builder(
+                                    egui::UiBuilder::new()
+                                        .id_salt(("xfer_card", t.id))
+                                        .sense(card_sense),
+                                    |ui| {
+                                        egui::Frame::group(ui.style())
+                                            .fill(Color32::from_rgb(18, 24, 34))
+                                            .show(ui, |ui| {
+                                                let dir_lbl = match t.dir {
+                                                    TransferDir::Outgoing => "TX",
+                                                    TransferDir::Incoming => "RX",
+                                                };
+                                                egui::Sides::new().shrink_left().show(
+                                                    ui,
                                                     |ui| {
-                                                        if ui.small_button("Open").clicked() {
-                                                            open_in_file_manager(p);
+                                                        pill(
+                                                            ui,
+                                                            dir_lbl,
+                                                            if t.dir == TransferDir::Outgoing {
+                                                                Color32::from_rgb(35, 65, 95)
+                                                            } else {
+                                                                Color32::from_rgb(28, 78, 56)
+                                                            },
+                                                            Color32::WHITE,
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&t.name).strong(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                    |ui| {
+                                                        if let Some(p) = open_path {
+                                                            if ui.small_button("Open").clicked() {
+                                                                open_in_file_manager(p);
+                                                            }
+                                                        } else if !t.done {
+                                                            let abort_btn = egui::Button::new(
+                                                                RichText::new("Abort")
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        255, 195, 195,
+                                                                    )),
+                                                            )
+                                                            .fill(Color32::from_rgb(120, 32, 36));
+                                                            if ui
+                                                                .add(abort_btn)
+                                                                .on_hover_text(
+                                                                    "Abort this file transfer without disconnecting the QSO",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.ctrl.abort_file_transfer(
+                                                                    t.dir.clone(),
+                                                                );
+                                                            }
                                                         }
                                                     },
                                                 );
-                                            }
-                                        } else {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let abort_btn = egui::Button::new(
-                                                        RichText::new("Abort")
-                                                            .small()
-                                                            .strong()
-                                                            .color(Color32::from_rgb(255, 195, 195)),
-                                                    )
-                                                    .fill(Color32::from_rgb(120, 32, 36));
-                                                    if ui
-                                                        .add(abort_btn)
-                                                        .on_hover_text(
-                                                            "Abort this file transfer without disconnecting the QSO",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.ctrl.abort_file_transfer(t.dir.clone());
+                                                let frac = if t.size == 0 {
+                                                    1.0
+                                                } else {
+                                                    (t.bytes_done as f32 / t.size as f32)
+                                                        .clamp(0.0, 1.0)
+                                                };
+                                                ui.add(
+                                                    egui::ProgressBar::new(frac)
+                                                        .text(format!(
+                                                            "{} / {} B ({:.0}%)",
+                                                            t.bytes_done,
+                                                            t.size,
+                                                            frac * 100.0
+                                                        ))
+                                                        .desired_height(14.0),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if let Some(err) = &t.error {
+                                                        ui.label(
+                                                            RichText::new(err)
+                                                                .size(10.5)
+                                                                .color(Color32::from_rgb(
+                                                                    245, 120, 110,
+                                                                )),
+                                                        );
+                                                    } else if let Some(ok) = t.sha_ok {
+                                                        let col = if ok {
+                                                            Color32::from_rgb(115, 240, 165)
+                                                        } else {
+                                                            Color32::from_rgb(245, 100, 100)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(if ok {
+                                                                "SHA-256 PASS"
+                                                            } else {
+                                                                "SHA-256 FAIL"
+                                                            })
+                                                            .size(10.5)
+                                                            .color(col),
+                                                        );
                                                     }
-                                                },
-                                            );
-                                        }
-                                    });
-                                    let frac = if t.size == 0 {
-                                        1.0
-                                    } else {
-                                        (t.bytes_done as f32 / t.size as f32).clamp(0.0, 1.0)
-                                    };
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .text(format!(
-                                                "{} / {} B ({:.0}%)",
-                                                t.bytes_done,
-                                                t.size,
-                                                frac * 100.0
-                                            ))
-                                            .desired_height(14.0),
-                                    );
-                                    if let Some(err) = &t.error {
-                                        ui.label(
-                                            RichText::new(err)
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(245, 120, 110)),
-                                        );
-                                    } else if let Some(ok) = t.sha_ok {
-                                        let col = if ok {
-                                            Color32::from_rgb(115, 240, 165)
-                                        } else {
-                                            Color32::from_rgb(245, 100, 100)
-                                        };
-                                        ui.label(
-                                            RichText::new(if ok {
-                                                "SHA-256 PASS"
-                                            } else {
-                                                "SHA-256 FAIL"
-                                            })
-                                            .size(10.5)
-                                            .color(col),
-                                        );
-                                    }
-                                })
+                                                    if !t.peer.is_empty() {
+                                                        let prep = match t.dir {
+                                                            TransferDir::Incoming => "from",
+                                                            TransferDir::Outgoing => "to",
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{prep} {}",
+                                                                t.peer
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(
+                                                                145, 162, 182,
+                                                            )),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&ts_label)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(
+                                                                175, 195, 215,
+                                                            )),
+                                                    );
+                                                });
+                                            });
+                                    },
+                                )
                                 .response;
-                            if t.done {
-                                if let Some(p) = &t.path {
-                                    let click_resp = ui.interact(
-                                        card_resp.rect,
-                                        ui.scope_id().with(("xfer_card", t.id)),
-                                        egui::Sense::click(),
-                                    );
-                                    if click_resp.double_clicked() {
-                                        open_in_file_manager(p);
-                                    }
-                                    click_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Double-click to open {p}"));
+                            if let Some(p) = open_path {
+                                if card_resp.double_clicked() {
+                                    open_in_file_manager(p);
                                 }
+                                card_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "{}\n{ts_hover}\nDouble-click to open {p}",
+                                        t.name
+                                    ));
+                            } else {
+                                card_resp.on_hover_text(format!("{}\n{ts_hover}", t.name));
                             }
                             ui.add_space(3.0);
                         }
@@ -7311,6 +7351,225 @@ mod pending_tx_ui_tests {
             assert!(
                 texts.iter().any(|(t, _, r, _)| t.starts_with("STOP AUTO-CQ") && r.right() <= win_w + 0.5),
                 "win_w={win_w}: STOP AUTO-CQ button must be visible inside win_w"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_files_cards_show_utc_timestamp_and_age_without_overflow() {
+        fn collect_texts(
+            shapes: &[egui::epaint::ClippedShape],
+        ) -> Vec<(String, egui::Rect, egui::Rect)> {
+            fn walk(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        out.push((ts.galley.text().to_owned(), ts.visual_bounding_rect(), clip));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, cs.clip_rect, &mut out);
+            }
+            out
+        }
+
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            let now = chrono::Utc::now();
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 1,
+                    dir: TransferDir::Incoming,
+                    name: "overnight_synoptic_weather_chart_v2.png".into(),
+                    peer: "AA7US".into(),
+                    size: 18_420,
+                    bytes_done: 18_420,
+                    sha256: String::new(),
+                    sha_ok: Some(true),
+                    path: Some("/tmp/overnight_synoptic_weather_chart_v2.png".into()),
+                    done: true,
+                    error: None,
+                    started_utc: now
+                        - chrono::Duration::hours(26)
+                        - chrono::Duration::minutes(17),
+                    completed_utc: Some(
+                        now - chrono::Duration::hours(26) - chrono::Duration::minutes(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 2,
+                    dir: TransferDir::Incoming,
+                    name: "20261227_pacific_northwest_synoptic_weather_chart_very_long_filename.png".into(),
+                    peer: "W7AW".into(),
+                    size: 12_800,
+                    bytes_done: 12_800,
+                    sha256: String::new(),
+                    sha_ok: Some(true),
+                    path: Some("/tmp/long.png".into()),
+                    done: true,
+                    error: None,
+                    started_utc: now
+                        - chrono::Duration::minutes(5)
+                        - chrono::Duration::seconds(15),
+                    completed_utc: Some(
+                        now - chrono::Duration::minutes(4) - chrono::Duration::seconds(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 3,
+                    dir: TransferDir::Incoming,
+                    name: "errored_transfer.bin".into(),
+                    peer: "K5PO".into(),
+                    size: 8_000,
+                    bytes_done: 2_000,
+                    sha256: String::new(),
+                    sha_ok: None,
+                    path: None,
+                    done: true,
+                    error: Some("Transfer aborted after link dropped mid-session".into()),
+                    started_utc: now
+                        - chrono::Duration::minutes(12)
+                        - chrono::Duration::seconds(30),
+                    completed_utc: Some(
+                        now - chrono::Duration::minutes(11) - chrono::Duration::seconds(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 4,
+                    dir: TransferDir::Outgoing,
+                    name: "field_report.pdf".into(),
+                    peer: "W7AW".into(),
+                    size: 24_800,
+                    bytes_done: 10_000,
+                    sha256: String::new(),
+                    sha_ok: None,
+                    path: Some("/tmp/field_report.pdf".into()),
+                    done: false,
+                    error: None,
+                    started_utc: now - chrono::Duration::seconds(42),
+                    completed_utc: None,
+                });
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            let mut last_shapes = Vec::new();
+            let mut max_right = 0.0_f32;
+            let mut panel_right = win_w;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let resp = egui::CentralPanel::default().show(ui, |ui| {
+                        let avail_right = ui.max_rect().right();
+                        app.show_chat_files_tab(ui);
+                        (ui.min_rect().right(), avail_right)
+                    });
+                    max_right = resp.inner.0;
+                    panel_right = resp.inner.1;
+                });
+                out.textures_delta.clear();
+                last_shapes = out.shapes;
+            }
+            assert!(
+                max_right <= panel_right + 0.5,
+                "win_w={win_w}: Chat & Files overflowed right margin ({max_right:.1} > {panel_right:.1})"
+            );
+            let texts = collect_texts(&last_shapes);
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 4m ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected recent received file UTC timestamp + 4m ago, got: {:?}",
+                texts.iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 1d 2h ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected overnight received file UTC timestamp + 1d 2h ago"
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 11m ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected errored pathless card UTC timestamp + 11m ago"
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.starts_with("Started ")
+                        && t.contains("UTC · ")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected active transfer Started UTC + elapsed time"
+            );
+            let open_btns: Vec<_> = texts.iter().filter(|(t, _, _)| t == "Open").collect();
+            assert_eq!(open_btns.len(), 2, "win_w={win_w}: both completed cards must show Open button");
+            for (_, r, c) in &open_btns {
+                assert!(
+                    r.right() <= panel_right + 0.5 && r.right() <= c.right() + 0.5,
+                    "win_w={win_w}: Open button clipped or overflowed by long filename ({r:?} vs {c:?})"
+                );
+            }
+            // Hovering the `"Open"` button must hit the button itself (never be shadowed by
+            // the enclosing `xfer_card` background interaction).
+            let open_center = open_btns[0].1.center();
+            let mut hover_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(open_center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.show_chat_files_tab(ui);
+                    });
+                },
+            );
+            hover_out.textures_delta.clear();
+            let hovered_texts = collect_texts(&hover_out.shapes);
+            assert!(
+                !hovered_texts.iter().any(|(t, _, _)| t.contains("Double-click to open")),
+                "win_w={win_w}: hovering the Open button must hit the Open button, not the card click overlay"
+            );
+            let abort_btn = texts
+                .iter()
+                .find(|(t, _, _)| t == "Abort")
+                .expect("active transfer must show Abort button");
+            assert!(
+                abort_btn.1.right() <= panel_right + 0.5 && abort_btn.1.right() <= abort_btn.2.right() + 0.5,
+                "win_w={win_w}: Abort button clipped or overflowed"
             );
         }
     }

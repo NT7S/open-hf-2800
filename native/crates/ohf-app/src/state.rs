@@ -203,6 +203,114 @@ pub struct FileTransferItem {
     pub path: Option<String>,
     pub done: bool,
     pub error: Option<String>,
+    /// UTC timestamp when this file transfer started (or was queued).
+    pub started_utc: DateTime<Utc>,
+    /// UTC timestamp when this file transfer reached a terminal state (complete, error, or abort).
+    pub completed_utc: Option<DateTime<Utc>>,
+}
+
+/// Compact human-readable age/duration string: `0s`..`59s`, `1m`..`59m`,
+/// `1h` / `1h 15m`, `1d` / `1d 3h`. Negative deltas (clock skew) clamp to `0s`.
+pub fn format_compact_age_secs(secs: i64) -> String {
+    let s = secs.max(0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        let h = s / 3_600;
+        let m = (s % 3_600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        let d = s / 86_400;
+        let h = (s % 86_400) / 3_600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d {h}h")
+        }
+    }
+}
+
+fn format_exact_duration_secs(secs: i64) -> String {
+    let s = secs.max(0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m {:02}s", s / 3_600, (s % 3_600) / 60, s % 60)
+    }
+}
+
+impl FileTransferItem {
+    /// Reference UTC timestamp for display: completion time once finished, else start time.
+    pub fn display_utc(&self) -> DateTime<Utc> {
+        if self.done {
+            self.completed_utc.unwrap_or(self.started_utc)
+        } else {
+            self.started_utc
+        }
+    }
+
+    /// Compact UTC timestamp + relative age for file cards:
+    /// - Completed (same UTC day): `"17:28:04 UTC · 4m ago"`
+    /// - Completed (different UTC day): `"12-26 23:45 UTC · 18h 12m ago"`
+    /// - In progress: `"Started 17:29:10 UTC · 42s"`
+    pub fn format_timestamp_and_age(&self, now_utc: DateTime<Utc>) -> String {
+        let ts = self.display_utc();
+        let age = format_compact_age_secs((now_utc - ts).num_seconds());
+        let ts_str = if ts.date_naive() == now_utc.date_naive() {
+            ts.format("%H:%M:%S UTC").to_string()
+        } else {
+            ts.format("%m-%d %H:%M UTC").to_string()
+        };
+        if self.done {
+            format!("{ts_str} · {age} ago")
+        } else {
+            format!("Started {ts_str} · {age}")
+        }
+    }
+
+    /// Detailed multi-line hover text with full UTC/local timestamps, duration, and peer.
+    pub fn format_timestamp_tooltip(&self, now_utc: DateTime<Utc>) -> String {
+        let ts = self.display_utc();
+        let age = format_compact_age_secs((now_utc - ts).num_seconds());
+        let local = ts.with_timezone(&chrono::Local);
+        let (done_verb, peer_prep) = match self.dir {
+            TransferDir::Incoming => ("Received", "From"),
+            TransferDir::Outgoing => ("Sent", "To"),
+        };
+        let mut lines = Vec::with_capacity(4);
+        if self.done {
+            let verb = if self.error.is_some() { "Ended" } else { done_verb };
+            lines.push(format!(
+                "{verb}: {} ({age} ago)",
+                ts.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
+            lines.push(format!("Local: {}", local.format("%Y-%m-%d %H:%M:%S %:z")));
+            if let Some(done_ts) = self.completed_utc {
+                let dur_s = (done_ts - self.started_utc).num_seconds();
+                if dur_s >= 0 {
+                    lines.push(format!("Duration: {}", format_exact_duration_secs(dur_s)));
+                }
+            }
+        } else {
+            lines.push(format!(
+                "Started: {} ({age} elapsed)",
+                ts.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
+            lines.push(format!("Local: {}", local.format("%Y-%m-%d %H:%M:%S %:z")));
+        }
+        if !self.peer.is_empty() {
+            lines.push(format!("{peer_prep}: {}", self.peer));
+        }
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1002,6 +1110,7 @@ where
                     Err(err) => {
                         if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
                             tx.done = true;
+                            tx.completed_utc.get_or_insert_with(Utc::now);
                             tx.sha_ok = None;
                             tx.error = Some(err.clone());
                         }
@@ -1397,6 +1506,7 @@ impl AppState {
             }
             if !item.done && item.error.is_none() {
                 item.done = true;
+                item.completed_utc.get_or_insert_with(Utc::now);
                 item.sha_ok = None;
                 item.error = Some(reason.to_owned());
             }
@@ -1731,6 +1841,7 @@ impl AppState {
                             let done_id = self.transfers[idx].id;
                             self.transfers[idx].bytes_done = self.transfers[idx].size;
                             self.transfers[idx].done = true;
+                            self.transfers[idx].completed_utc.get_or_insert_with(Utc::now);
                             self.stream2_daemon_tids.retain(|_, &mut v| v != done_id);
                             continue;
                         }
@@ -2207,6 +2318,7 @@ impl AppState {
                         .filter(|t| t.dir == TransferDir::Incoming && !t.done)
                     {
                         prev.done = true;
+                        prev.completed_utc.get_or_insert_with(Utc::now);
                         prev.sha_ok = None;
                         prev.error = Some("Replaced by new transfer".into());
                     }
@@ -2224,6 +2336,8 @@ impl AppState {
                         path: None,
                         done: false,
                         error: None,
+                        started_utc: Utc::now(),
+                        completed_utc: None,
                     });
                     self.push_chat(
                         "FILE",
@@ -2243,6 +2357,7 @@ impl AppState {
                     if phase == "complete" {
                         item.bytes_done = item.size;
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = sha_ok;
                         item.path = path.clone();
                         let tag = if sha_ok.unwrap_or(false) { "SHA-256 PASS" } else { "SHA-256 FAIL" };
@@ -2254,16 +2369,19 @@ impl AppState {
                         );
                     } else if phase == "error" {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
-                        item.error = error.clone();
+                        let reason = error.unwrap_or_else(|| "File RX error".into());
+                        item.error = Some(reason.clone());
                         self.push_chat(
                             "FILE",
-                            format!("File RX error: {}", error.unwrap_or_default()),
+                            format!("File RX error: {reason}"),
                             false,
                             true,
                         );
                     } else if phase == "aborted" {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
                         let reason = error.unwrap_or_else(|| "Aborted".into());
                         item.error = Some(reason.clone());
@@ -2332,6 +2450,7 @@ impl AppState {
                         {
                             tx.bytes_done = tx.size;
                             tx.done = true;
+                            tx.completed_utc.get_or_insert_with(Utc::now);
                         }
                     }
                 }
@@ -2365,6 +2484,7 @@ impl AppState {
                         .filter(|t| t.dir == target_dir && !t.done)
                     {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
                         item.error = Some(reason.to_owned());
                         names.push(item.name.clone());
@@ -3960,6 +4080,8 @@ impl AppController {
                         path: path_str,
                         done: false,
                         error: None,
+                        started_utc: Utc::now(),
+                        completed_utc: None,
                     });
                     st.stream2_unsubmitted_bytes =
                         st.stream2_unsubmitted_bytes.saturating_add(wire_len);
@@ -9133,6 +9255,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         st.transfers.push(FileTransferItem {
             id: 2,
@@ -9146,6 +9270,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
 
         let mut ls = make_test_link_status(false, false);
@@ -9191,6 +9317,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         let mut idle_ls = make_test_link_status(false, false);
         idle_ls.state = "IDLE".into();
@@ -9220,6 +9348,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         st2.stream2_unsubmitted_bytes = 400;
         let mut stale_ls = make_test_link_status(false, false);
@@ -9246,6 +9376,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
         }
         let mut race_ls = make_test_link_status(false, false);
@@ -9280,6 +9412,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 500;
             (s.conn_epoch, s.stream2_gen)
@@ -9307,6 +9441,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 300;
         }
@@ -9368,6 +9504,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 250;
         }
@@ -9540,6 +9678,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 500;
             s.transfers.push(FileTransferItem {
@@ -9554,6 +9694,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             (ep, gen)
         };
@@ -9581,6 +9723,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 300;
             let mut ls = make_test_link_status(false, false);
@@ -9690,5 +9834,395 @@ mod lifecycle_tests {
         );
         ctrl.stop_auto_cq("test done");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_transfer_age_and_timestamp_formatting() {
+        use chrono::TimeZone;
+
+        assert_eq!(format_compact_age_secs(i64::MIN), "0s");
+        assert_eq!(format_compact_age_secs(-15), "0s");
+        assert_eq!(format_compact_age_secs(0), "0s");
+        assert_eq!(format_compact_age_secs(42), "42s");
+        assert_eq!(format_compact_age_secs(59), "59s");
+        assert_eq!(format_compact_age_secs(60), "1m");
+        assert_eq!(format_compact_age_secs(240), "4m");
+        assert_eq!(format_compact_age_secs(3_599), "59m");
+        assert_eq!(format_compact_age_secs(3_600), "1h");
+        assert_eq!(format_compact_age_secs(4_500), "1h 15m");
+        assert_eq!(format_compact_age_secs(86_400), "1d");
+        assert_eq!(format_compact_age_secs(97_200), "1d 3h");
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 17, 32, 4).unwrap();
+
+        // Completed RX transfer on the same UTC day
+        let rx_done = FileTransferItem {
+            id: 1,
+            dir: TransferDir::Incoming,
+            name: "wx.png".into(),
+            peer: "AA7US".into(),
+            size: 12_000,
+            bytes_done: 12_000,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: Some("/tmp/wx.png".into()),
+            done: true,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 26, 46).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 28, 4).unwrap()),
+        };
+        assert_eq!(
+            rx_done.format_timestamp_and_age(now),
+            "17:28:04 UTC · 4m ago"
+        );
+        let tip = rx_done.format_timestamp_tooltip(now);
+        assert!(tip.contains("Received: 2026-12-27 17:28:04 UTC (4m ago)"), "{tip}");
+        assert!(tip.contains("Local:"), "{tip}");
+        assert!(tip.contains("Duration: 1m 18s"), "{tip}");
+        assert!(tip.contains("From: AA7US"), "{tip}");
+
+        // Completed RX transfer from a prior UTC day shows MM-DD HH:MM UTC (including across midnight)
+        let rx_old = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 26, 23, 44, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 26, 23, 45, 0).unwrap()),
+            ..rx_done.clone()
+        };
+        assert_eq!(
+            rx_old.format_timestamp_and_age(now),
+            "12-26 23:45 UTC · 17h 47m ago"
+        );
+        let midnight_now = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 5).unwrap();
+        let rx_before_midnight = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 23, 59, 40).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 23, 59, 50).unwrap()),
+            ..rx_done.clone()
+        };
+        assert_eq!(
+            rx_before_midnight.format_timestamp_and_age(midnight_now),
+            "12-27 23:59 UTC · 15s ago"
+        );
+        assert!(
+            rx_before_midnight
+                .format_timestamp_tooltip(midnight_now)
+                .contains("Duration: 10s")
+        );
+
+        // Completed Outgoing transfer with >1h duration and empty peer
+        let tx_long = FileTransferItem {
+            id: 2,
+            dir: TransferDir::Outgoing,
+            name: "archive.bin".into(),
+            peer: String::new(),
+            size: 100_000,
+            bytes_done: 100_000,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: true,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 16, 0, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 2, 5).unwrap()),
+        };
+        let tx_long_tip = tx_long.format_timestamp_tooltip(now);
+        assert!(tx_long_tip.contains("Sent: 2026-12-27 17:02:05 UTC (29m ago)"), "{tx_long_tip}");
+        assert!(tx_long_tip.contains("Duration: 1h 02m 05s"), "{tx_long_tip}");
+        assert!(!tx_long_tip.contains("To:"), "{tx_long_tip}");
+
+        // Negative duration (clock stepped backward between start and complete) omits Duration line
+        let rx_skew = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 30, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 29, 0).unwrap()),
+            ..rx_done.clone()
+        };
+        assert!(!rx_skew.format_timestamp_tooltip(now).contains("Duration:"));
+
+        // Active outgoing transfer displays start timestamp + live elapsed time
+        let tx_active = FileTransferItem {
+            id: 3,
+            dir: TransferDir::Outgoing,
+            name: "qsl.txt".into(),
+            peer: "W7AW".into(),
+            size: 4_000,
+            bytes_done: 1_500,
+            sha256: String::new(),
+            sha_ok: None,
+            path: None,
+            done: false,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 31, 22).unwrap(),
+            completed_utc: None,
+        };
+        assert_eq!(
+            tx_active.format_timestamp_and_age(now),
+            "Started 17:31:22 UTC · 42s"
+        );
+        let tx_tip = tx_active.format_timestamp_tooltip(now);
+        assert!(tx_tip.contains("Started: 2026-12-27 17:31:22 UTC (42s elapsed)"), "{tx_tip}");
+        assert!(tx_tip.contains("To: W7AW"), "{tx_tip}");
+
+        // Failed transfer tooltip uses "Ended:" verb and completed_utc fallback works if None
+        let rx_err = FileTransferItem {
+            done: true,
+            error: Some("Aborted by peer".into()),
+            completed_utc: None,
+            ..rx_done
+        };
+        assert_eq!(
+            rx_err.format_timestamp_and_age(now),
+            "17:26:46 UTC · 5m ago"
+        );
+        let err_tip = rx_err.format_timestamp_tooltip(now);
+        assert!(err_tip.contains("Ended: 2026-12-27 17:26:46 UTC"), "{err_tip}");
+    }
+
+    #[test]
+    fn file_transfer_lifecycle_sets_started_and_completed_utc() {
+        use chrono::TimeZone;
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+
+        // 1. Incoming start -> complete
+        let before = Utc::now();
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("chart.png".into()),
+            size: Some(4096),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: Some("abc".into()),
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert_eq!(st.transfers.len(), 1);
+        assert!(st.transfers[0].started_utc >= before);
+        assert!(st.transfers[0].completed_utc.is_none());
+
+        st.apply_event(ServerEvent::FileRx {
+            phase: "complete".into(),
+            name: Some("chart.png".into()),
+            size: Some(4096),
+            bytes_rx: Some(4096),
+            pct: Some(100.0),
+            path: Some("/tmp/chart.png".into()),
+            sha256: Some("abc".into()),
+            sha_ok: Some(true),
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[0].done);
+        let done_ts = st.transfers[0]
+            .completed_utc
+            .expect("completed incoming transfer must record completed_utc");
+        assert!(done_ts >= st.transfers[0].started_utc);
+
+        // Existing completed_utc must not be overwritten by later retire/disconnect
+        let pinned_done = Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+        st.transfers[0].completed_utc = Some(pinned_done);
+
+        // 2. Incoming error (even with error: None) and incoming aborted both set completed_utc
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("err.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "error".into(),
+            name: Some("err.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(200),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[1].done && st.transfers[1].completed_utc.is_some());
+        assert!(st.transfers[1].error.is_some());
+
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("abort_rx.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "aborted".into(),
+            name: Some("abort_rx.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(100),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: Some("Peer aborted".into()),
+        });
+        assert!(st.transfers[2].done && st.transfers[2].completed_utc.is_some());
+
+        // 3. Incoming replaced by a new transfer sets completed_utc on the replaced item
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("first.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("second.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[3].done && st.transfers[3].completed_utc.is_some());
+        assert!(!st.transfers[4].done && st.transfers[4].completed_utc.is_none());
+
+        // 4. ServerEvent::State -> IDLE retires unfinished Outgoing transfers with completed_utc
+        //    (leaving Incoming transfers active until FileRx or modem disconnect).
+        st.transfers.push(FileTransferItem {
+            id: 98,
+            dir: TransferDir::Outgoing,
+            name: "state_idle_out.bin".into(),
+            peer: "AA7US".into(),
+            size: 512,
+            bytes_done: 100,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
+        });
+        st.apply_event(ServerEvent::State {
+            state: "IDLE".into(),
+            peer: None,
+        });
+        assert!(!st.transfers[4].done && st.transfers[4].completed_utc.is_none());
+        assert!(st.transfers[5].done && st.transfers[5].completed_utc.is_some());
+        assert_eq!(st.transfers[0].completed_utc, Some(pinned_done));
+
+        // 5. Outgoing StreamTxDone, LinkStatus FIFO ACK, and StreamAbort all set completed_utc
+        for (id, name, sz) in [(99, "out_done.bin", 512), (100, "out_ls.bin", 300), (101, "out_abort.bin", 400)] {
+            st.transfers.push(FileTransferItem {
+                id,
+                dir: TransferDir::Outgoing,
+                name: name.into(),
+                peer: "AA7US".into(),
+                size: sz,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
+            });
+        }
+        st.stream2_daemon_tids.insert(7, 99);
+        st.apply_event(ServerEvent::StreamTxDone {
+            stream_id: StreamId::File as u8,
+            transfer_id: 7,
+            bytes: 512,
+        });
+        assert!(st.transfers[6].done && st.transfers[6].completed_utc.is_some());
+
+        let mut ls = make_test_link_status(false, false);
+        ls.state = "CONNECTED".into();
+        ls.stream_tx_acked.insert("2".into(), 300);
+        ls.stream_tx_unacked.insert("2".into(), 400);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+        assert!(st.transfers[7].done && st.transfers[7].completed_utc.is_some());
+        assert!(!st.transfers[8].done && st.transfers[8].completed_utc.is_none());
+
+        st.apply_event(ServerEvent::StreamAbort {
+            stream_id: StreamId::File as u8,
+            side: "tx".into(),
+            by: "local".into(),
+        });
+        assert!(st.transfers[8].done && st.transfers[8].completed_utc.is_some());
+
+        // 6. execute_stream2_job_with RPC failure sets completed_utc
+        let shared = Arc::new(Mutex::new(st));
+        let (ep, gen) = {
+            let mut s = shared.lock().unwrap();
+            s.transfers.push(FileTransferItem {
+                id: 102,
+                dir: TransferDir::Outgoing,
+                name: "rpc_fail.bin".into(),
+                peer: "AA7US".into(),
+                size: 200,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
+            });
+            s.stream2_unsubmitted_bytes = 200;
+            (s.conn_epoch, s.stream2_gen)
+        };
+        execute_stream2_job_with(
+            &shared,
+            Stream2RpcJob::SendFile {
+                conn_epoch: ep,
+                stream2_gen: gen,
+                transfer_id: 102,
+                wire_len: 200,
+                stream_bytes: vec![b'X'; 200],
+                conn: None,
+            },
+            |_| Err("daemon rejected".into()),
+        );
+        {
+            let s = shared.lock().unwrap();
+            assert!(s.transfers[9].done && s.transfers[9].completed_utc.is_some());
+            assert_eq!(s.transfers[9].error.as_deref(), Some("daemon rejected"));
+        }
+
+        // 7. on_modem_disconnected sets completed_utc on remaining incoming transfer without overwriting earlier completed_utc
+        {
+            let mut s = shared.lock().unwrap();
+            s.on_modem_disconnected("disconnect", false);
+            assert!(s.transfers[4].done && s.transfers[4].completed_utc.is_some());
+            assert_eq!(s.transfers[0].completed_utc, Some(pinned_done));
+        }
     }
 }

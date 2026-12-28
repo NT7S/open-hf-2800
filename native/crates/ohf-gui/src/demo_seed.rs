@@ -387,6 +387,7 @@ pub fn seed_demo_state(st: &mut AppState) {
     }
 
     // Seed File Transfers (1 completed RX + 1 active TX)
+    let now = Utc::now();
     st.transfers.push(FileTransferItem {
         id: 1,
         dir: TransferDir::Incoming,
@@ -399,6 +400,8 @@ pub fn seed_demo_state(st: &mut AppState) {
         path: Some("/home/jason/.local/share/open-hf-2800/inbox/wx_chart_pnw.png".into()),
         done: true,
         error: None,
+        started_utc: now - Duration::seconds(275),
+        completed_utc: Some(now - Duration::seconds(240)),
     });
     st.transfers.push(FileTransferItem {
         id: 2,
@@ -412,10 +415,11 @@ pub fn seed_demo_state(st: &mut AppState) {
         path: Some("/home/jason/Documents/field_report.pdf".into()),
         done: false,
         error: None,
+        started_utc: now - Duration::seconds(42),
+        completed_utc: None,
     });
 
     // Seed Heard Stations + 4-Slot Activity Feed + ADIF Log
-    let now = Utc::now();
     for (call, age_s, snr, evm, slot, gear, grid, caps, kind) in [
         ("W7AW", 4, 19.4, -27.2, 1500.0, "G4", "CN87", vec!["WIDE", "WINLINK"], "DATA"),
         ("K7POTA", 18, 14.2, -23.1, 600.0, "N2", "CN85", vec!["POTA", "QRP"], "DGRAM"),
