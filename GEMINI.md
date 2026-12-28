@@ -2489,6 +2489,106 @@ below ran on this review host with cargo/rustc 1.100.1.
 - PR #165 merged at 4:14 PM PT by NT7S. Head `d96c90b`, merge commit
   `3560a8e`. macOS ARM64 smoke on that head was still cancelled.
 
+## PR #167 (Deep-SNR overflow, UTC clock, Sent list, file timestamps): review notes (2026-12-27)
+
+Reviewed `fix/deep-snr-horizontal-overflow` at `7113240`
+against `main` (`e365e4c`). Do the fixes on that feature branch. Every fix
+gets a regression test that fails without the fix. Review only: the feature
+branch was not edited. The change is 4 commits, 12 files, +4523/−802. Checks
+below ran on this review host with cargo/rustc 1.100.1.
+
+**Verified correct:**
+- Hop Bands pills are packed into explicit rows from cached
+  `(band, shape)` widths, the cache resets when `pixels_per_point` changes,
+  and measured widths only grow (`deep_snr_tab.rs` lines 1382–1531).
+  `deep_snr_tab_narrow_and_half_screen_never_overflows_horizontally` asserts
+  the outer scroll content width stays within the viewport on the frame that
+  opens Hop Bands and after the widths settle, including `920 × 620`,
+  `768 × 800`, and `560 × 700`.
+- TX, Drive, Repeat, and Band Hop combos use `wrapping_combo_box`, which
+  stays in the parent `horizontal_wrapped` layout (`deep_snr_tab.rs` lines
+  104–123).
+- `ServerEvent::OhfdTx` is emitted as `sending` before the TX thread starts
+  (`api_srv.rs` lines 1588–1590). The thread guard emits one terminal
+  `sent` / `aborted` / `failed` and releases the TX slot on drop
+  (`api_srv.rs` lines 1617–1655). `ohfd_tx_emits_lifecycle_events_and_tx_id`
+  covers sent, failed, aborted, and panic paths. `tx_id` starts at 1
+  (`ohfd.rs` lines 968 and 1041–1042).
+- `upsert_ohfd_tx` matches `(conn_epoch, tx_id)`, keeps a terminal state
+  from falling back to `sending`, and caps the log at 200 (`state.rs` lines
+  1597–1656). Disconnect marks in-flight `sending` rows `aborted`
+  (`state.rs` lines 1581–1590). If that row already exists, a late Ok RPC
+  reply leaves it `aborted`.
+- File transfer creation and terminal paths set `started_utc` /
+  `completed_utc` (`state.rs` lines 2327–2384 and 4071–4084). GUI and TUI
+  both render the compact UTC timestamp and age. The GUI Open-button hover
+  test checks that the card overlay does not cover Open (`ui.rs` lines
+  7542–7564).
+- GUI HUD clock test keeps `HH:MM:SS UTC`, Report, and Logs inside
+  `920` and `1240` px with Update and STOP AUTO-CQ visible (`ui.rs` lines
+  7208–7354). TUI header clock stays at the right edge at `80×24` and
+  `120×40` (`ohf-tui/src/ui.rs` lines 2882–2910). TUI redraws when the UTC
+  second changes (`ohf-tui/src/main.rs` lines 152–155).
+- Local `cargo test -p ohf-proto -p ohf-app -p ohf-gui -p ohf-modemd -p ohf-tui --release --locked`:
+  **378 passed, 0 failed, 1 ignored**, matching the PR counts (`ohf-app`
+  187, `ohf-gui` 33, `ohf-modemd` 91+10, `ohf-proto` 21+1, `ohf-tui` 35
+  passed and 1 ignored). Local `cargo test --workspace --release --locked`:
+  exit 0. Local `cargo clippy --workspace --all-targets --locked --
+  -D warnings`: exit 0. The only clippy output was the existing `ohf-igate`
+  unused `chrono` dependency warning.
+- Python suites passed: `test_phase3.py`, `test_wave1_safety_compliance.py`,
+  `test_wave4_l2_v2.py`, `test_header_consistency.py`,
+  `test_m2_review_hardening.py`, and `test_m3_review_hardening.py`.
+  `test_wave2_l2_reliability.py` failed once on the unchanged G7→−5 dB fade
+  case, then passed on rerun. This PR does not change Python.
+- GitHub CI on `7113240`: Linux native, Linux ARM64 NEON, Python, Linux
+  x86_64, Arch, and Linux ARM64 succeeded. Linux native finished at
+  6:36 PM PT. Its GUI idle sample was 2.6% CPU. The release-publish job was
+  skipped.
+
+**Still open at `7113240`:**
+- **High:** Windows x64 smoke failed at 6:37 PM PT. Portable ZIP smoke
+  stopped in the resource-budget check: `ohf-gui IDLE CPU regression:
+  80.3% > 20.0% limit` (peak 250.0%, RSS 72.4 MiB). The same Windows job on
+  PR #165 head `d96c90b` reported idle CPU 0.0%. The idle sample launches
+  the GUI on Setup, disconnected (`test_resource_budget.py` lines 705–716).
+  The new HUD clock calls `request_repaint_after` on every HUD frame
+  (`ui.rs` lines 6899–6904), so that idle Setup screen no longer stays
+  asleep. Linux idle CPU on this head stayed at 2.6%, so the Windows jump
+  from 0.0% to 80.3% is the open failure. This host cannot run the Windows
+  GUI. Bring Windows idle CPU back under 20% and add a regression that fails
+  without the fix.
+- **Medium:** a successful `OHFD_TX` reply that arrives after disconnect,
+  when no log row exists yet, inserts a `sending` row for the retired epoch.
+  The Ok path records the reply with the captured epoch and does not compare
+  it with the current epoch (`state.rs` lines 5660–5662). The Err path does
+  skip recording after an epoch change (`state.rs` lines 5676–5684). A probe
+  on this head called `on_modem_disconnected` and then
+  `record_ohfd_tx_reply` with the old epoch: the log became
+  `(conn_epoch=1, tx_id=7, state=sending)` while `conn_epoch` was 2. The GUI
+  paints every log row (`deep_snr_tab.rs` line 275), so that row stays
+  `SENDING`. Legacy daemons depend on this RPC reply because they emit no
+  `OhfdTx` event. Repeat and Hop Ok replies use the same unchecked record
+  call. Ignore a successful reply whose captured epoch is no longer current,
+  and add a regression that fails without that check.
+- **Medium:** Transmissions Sent is a new operator list in the GUI only.
+  TUI Tab 7 still shows Heard / Decodes and has no sent list
+  (`ohf-tui/src/ui.rs` lines 1634–1696). `UiFeature` was not extended
+  (`ohf-app/src/parity.rs` lines 11–54). Add the list to the TUI, or add a
+  `UiFeature` variant with a `GuiOnly` rationale.
+- **Low:** the PR says Heard and Transmissions Sent use synchronized
+  vertical scrolling. The panes use separate scroll ids,
+  `ohfd_heard_scroll` and `ohfd_sent_scroll` (`deep_snr_tab.rs` lines
+  1746 and 1879), and the committed test describes the Sent scroll as
+  independent (`deep_snr_tab.rs` line 3271).
+- **Low:** at `920 × 620` the wide Heard payload is clipped until a
+  horizontal scroll. PR #165 required that payload to be fully visible at
+  that window. The updated test now asserts the marker starts past the clip
+  and then scrolls it into view (`deep_snr_tab.rs` lines 2512–2546), because
+  the Heard pane is the left 58% of the tab.
+- GitHub CI packaging on `7113240`: macOS ARM64 smoke was cancelled at
+  6:41 PM PT with no runner assigned (`runner_id` 0, no steps).
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
