@@ -3054,6 +3054,90 @@ below ran on this review host with cargo/rustc 1.100.1.
   `supervisor.rs` lines 905–909). A typo such as `cat-data` silently
   keys MIC SEND. Reject unknown modes at config load and daemon start.
 
+## PR #172 recheck (`fix/kenwood-ts590s-cat-data-ptt` @ `344dc3b`)
+
+Head moved from `ccb3c81` to `344dc3b` (`Address PR #172 review
+findings: T 3 rejection codes, TUI mode, strict parsing, Python
+hints`). The follow-up is 1 commit, 10 files, +405/−55. The PR is now
+2 commits, 14 files, +1031/−81 versus `main` (`72827fc`). Review only:
+the feature branch was not edited. Checks below ran on this review
+host with cargo/rustc 1.100.1.
+
+**Closed from the `ccb3c81` review:**
+- Mixed `T 3` `RPRT -5` then `T 1` `RPRT 0` no longer latches DATA PTT
+  off. Latch now requires a successful `T 1` and a permanent Hamlib
+  code: `-1` `RIG_EINVAL`, `-4` `RIG_ENIMPL`, `-9` `RIG_ERJCTED`, or
+  `-11` `RIG_ENAVAIL` (`ptt.rs` lines 601–606 and 687–697;
+  `rig_io.py` lines 2886–2890 and 2977–2987). Live Rust and Python
+  probes both saw `T 3`, `T 1`, `T 0`, `T 3`, `T 0` and kept DATA PTT
+  enabled. Permanent `-1` still fell back and latched: next TX sent
+  `T 1` only. Both-fail `RPRT -5` left DATA PTT enabled and the next
+  TX sent `T 3` and keyed. The new mixed-case regressions are
+  `ptt.rs` lines 2060–2094 and
+  `test_gui_telemetry_and_cat.py` lines 955–978.
+- Python `--kenwood-ptt-mode` now trims, lowercases, and accepts
+  `tx1` / `CAT_DATA` / whitespace, canonicalizing to `cat_data`
+  (`cli.py` lines 180–188). `cat-data` still exits 2.
+- `ohf-tui` Setup now has **Kenwood PTT Method** after the Kenwood
+  port row (`app.rs` lines 160 and 1389–1397). A portable TUI session
+  showed `CAT (TX;/RX;)`, Enter cycled to `CAT DATA (TX1;/RX;)`, and
+  Save wrote `kenwood_ptt_mode = "cat_data"`.
+- Python serial open now appends the same busy/denied hint as native
+  (`rig_io.py` lines 3425–3502). A chmod-000 path included
+  `dialout`/`uucp`.
+- `docs/16-gui-operator-guide.md` line 142 now names TS-590S Menu
+  #62/#63 and TS-590SG Menu #68/#69.
+- Unknown native `kenwood_ptt_mode` is rejected instead of becoming
+  `cat`. `KenwoodPttMode::parse` errors (`ptt.rs` lines 1384–1393),
+  `config_file.rs` lines 411–418 reject a file typo, `main.rs` lines
+  754–757 exit 2, and supervisor start fails for Kenwood
+  (`supervisor.rs` lines 948–951). Live `ohf-modemd --ptt kenwood
+  --kenwood-ptt-mode cat-data` exited 2. ` TX1 ` still opened far
+  enough to fail later on `/dev/null`.
+
+**Latch codes and a real Kenwood rejection:**
+- Hamlib `rig_errcode_e` matches the four latch codes. Dummy
+  `rigctld` `T 3` still returns `RPRT -1`, which is permanent and
+  still falls back. Host Hamlib 4.5.5 reports TS-590S PTT as
+  `Rig capable (Mic/Data)`, so `T 3` is not remapped to `T 1`.
+  `kenwood_set_ptt` sends `TX1` for `RIG_PTT_ON_DATA`. A Kenwood
+  `?;` reply becomes `-RIG_ERJCTED` (`-9`) after Hamlib retries.
+  TS-590S/SG `TX1;` is DATA SEND, so a radio that rejects DATA PTT
+  still falls back to `T 1` on that same TX. Live probes of `-9`
+  then `T 1` `RPRT 0` keyed and latched, so the next TX sent `T 1`
+  only. Kenwood also uses `?;` when a valid command is not executed
+  in the current radio state; Hamlib retries that reply before
+  returning `-9`.
+
+**Still true on this head:**
+- Direct Kenwood default remains `kenwood_ptt_mode = "cat"`. Transient
+  `RPRT -5` or `-6` on `T 3` with `T 1` `RPRT 0` retries `T 3` next
+  TX. Transport errors still keep DATA PTT enabled.
+- `cargo test -p ohf-app -p ohf-gui -p ohf-modemd -p ohf-rig -p ohf-tui --release --locked`:
+  all passed (`ohf-app` 188, `ohf-gui` 34, `ohf-modemd` 92+10,
+  `ohf-rig` 53+14, `ohf-tui` 36 with 1 ignored). Workspace clippy
+  `--all-targets --locked -- -D warnings` exited 0. Cargo still
+  prints the pre-existing unused `chrono` manifest warning on
+  `ohf-igate`. Python suites `test_gui_telemetry_and_cat.py`,
+  `test_cat_qsy.py`, `test_tx_queue_safety.py`, `test_phase3.py`,
+  `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`,
+  `test_wave4_l2_v2.py`, `test_header_consistency.py`,
+  `test_m2_review_hardening.py`, and `test_m3_review_hardening.py`
+  passed on rerun after host-load and `cursor-port-probe` collisions
+  on the first pass. GitHub CI on `344dc3b`: Linux native, ARM64
+  NEON, Python, Windows x64, Linux x86_64, Arch, and Linux ARM64 Pi
+  succeeded. Windows finished at 2:15 PM PT. Attempt 1 of
+  `Build & Smoke-Test macOS ARM64` was cancelled at 2:17 PM PT with
+  `runner_id` 0 and no steps. `Publish Multi-Platform GitHub Release`
+  was skipped. Attempt 2 of the cross-platform workflow started at
+  2:18 PM PT, and macOS ARM64 was still queued when these notes were
+  written. That is not an all-green result. PR #172 is still open
+  and `mergeable_state` is `unstable`.
+
+**Findings:**
+- No remaining finding from the `ccb3c81` review, and no new defect
+  in this follow-up.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
