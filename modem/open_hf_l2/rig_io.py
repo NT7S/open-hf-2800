@@ -2884,6 +2884,11 @@ class RigctldError(Exception):
 
 _RPRT_LINE = re.compile(rb"(?:^|\n)RPRT (-?\d+)\r?\n")
 
+# Hamlib rig_errcode_e codes indicating T 3 (RIG_PTT_ON_DATA) is permanently unsupported or
+# rejected by the rig/backend (rather than a transient timeout/IO/bus error like -5 RIG_ETIMEOUT):
+# -1 (RIG_EINVAL), -4 (RIG_ENIMPL), -9 (RIG_ERJCTED), -11 (RIG_ENAVAIL).
+_PERMANENT_DATA_PTT_REJECTIONS = frozenset((-1, -4, -9, -11))
+
 
 def _set_tcp_nodelay(sock: socket.socket) -> None:
     try:
@@ -2926,9 +2931,10 @@ class RigctldPtt(BasePttDriver):
                 pass
         self._ptt_sock = None
 
-    def _send_ptt_cmd(self, cmd: bytes) -> bool:
+    def _send_ptt_cmd(self, cmd: bytes) -> int:
         """Send a single PTT command (`T 3`, `T 1`, or `T 0`) over a persistent TCP socket, reading a
-        complete newline-terminated `RPRT <code>` reply and reconnecting once on EOF, timeout, or framing desync."""
+        complete newline-terminated `RPRT <code>` reply and returning the integer Hamlib status code
+        (`0` = `RIG_OK`), reconnecting once on EOF, timeout, or framing desync."""
         with self._ptt_lock:
             for attempt in range(2):
                 try:
@@ -2951,17 +2957,16 @@ class RigctldPtt(BasePttDriver):
                             if not line.startswith("RPRT "):
                                 raise OSError(f"unexpected rigctld PTT reply: {line!r}")
                             try:
-                                code = int(line[5:].strip())
+                                return int(line[5:].strip())
                             except ValueError as exc:
                                 raise OSError(f"malformed rigctld PTT reply: {line!r}") from exc
-                            return code == 0
                         if len(buf) > 256:
                             raise OSError("rigctld PTT reply exceeded 256 bytes without newline")
                 except OSError:
                     self._close_ptt()
                     if attempt == 1:
                         raise
-            return False
+            raise OSError("rigctld PTT socket unavailable")
 
     def set_ptt(self, on: bool) -> bool:
         if on:
@@ -2970,15 +2975,18 @@ class RigctldPtt(BasePttDriver):
             # reached rigctld before reply dropped/timed out), so set_ptt(False) keeps its
             # 3 retry attempts and close() still sends T 0.
             if self._data_ptt_supported:
-                ok = self._send_ptt_cmd(b"T 3\n")
-                if not ok:
-                    ok = self._send_ptt_cmd(b"T 1\n")
-                    if ok:
-                        # Only latch T 3 unsupported when T 1 succeeds, so a transient
-                        # radio-off error (e.g. RPRT -5) does not permanently disable DATA PTT.
+                code = self._send_ptt_cmd(b"T 3\n")
+                if code == 0:
+                    ok = True
+                else:
+                    ok = self._send_ptt_cmd(b"T 1\n") == 0
+                    if ok and code in _PERMANENT_DATA_PTT_REJECTIONS:
+                        # Latch T 3 unsupported only on permanent Hamlib rejection codes
+                        # (-1/-4/-9/-11) when T 1 succeeds, so a transient timeout (e.g.
+                        # RPRT -5) followed by a successful T 1 still retries T 3 next TX.
                         self._data_ptt_supported = False
             else:
-                ok = self._send_ptt_cmd(b"T 1\n")
+                ok = self._send_ptt_cmd(b"T 1\n") == 0
             if not ok:
                 self._possibly_keyed = False
             return ok
@@ -2987,7 +2995,7 @@ class RigctldPtt(BasePttDriver):
         last_err: OSError | None = None
         for attempt in range(attempts):
             try:
-                if self._send_ptt_cmd(b"T 0\n"):
+                if self._send_ptt_cmd(b"T 0\n") == 0:
                     self._possibly_keyed = False
                     return True
             except OSError as exc:
@@ -3414,6 +3422,53 @@ class FlrigPtt(BasePttDriver):
                 pass
 
 
+def format_serial_open_hint(
+    port: str,
+    err_text: str,
+    is_windows: bool | None = None,
+    is_denied_errno: bool = False,
+) -> str:
+    """Append an actionable operator hint when opening a serial port fails with access/permission
+    denied or resource busy (mirroring `ohf_rig::format_serial_open_hint_with_kind`)."""
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    low = err_text.lower()
+    is_denied = (
+        is_denied_errno
+        or "access is denied" in low
+        or "permission denied" in low
+        or "resource busy" in low
+        or "device or resource busy" in low
+    )
+    if not is_denied:
+        return err_text
+    if win or "access is denied" in low:
+        return (
+            f"{err_text} — {port} is likely already open in another app (e.g., FLRIG, WSJT-X, "
+            "HRD, OmniRig, ARCP-590, or logging software). Close the other app or share CAT "
+            "via FLRIG / rigctld."
+        )
+    return (
+        f"{err_text} — verify your user is in the dialout/uucp group and no other app "
+        f"holds {port} open."
+    )
+
+
+def _is_denied_or_busy_exc(exc: BaseException) -> bool:
+    import errno as _errno
+
+    denied_errnos = {_errno.EACCES, _errno.EPERM, _errno.EBUSY}
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        if getattr(cur, "errno", None) in denied_errnos:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
     """Open a pyserial port with DTR and RTS low from the start.
 
@@ -3430,7 +3485,21 @@ def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float
     ser.dsrdtr = False
     ser.dtr = False
     ser.rts = False
-    ser.open()
+    try:
+        ser.open()
+    except Exception as exc:
+        raw = str(exc)
+        hint = format_serial_open_hint(
+            port, raw, is_windows=(sys.platform == "win32"), is_denied_errno=_is_denied_or_busy_exc(exc)
+        )
+        if hint != raw:
+            serial_exc_cls = getattr(serial_mod, "SerialException", None)
+            if isinstance(serial_exc_cls, type) and issubclass(serial_exc_cls, Exception) and isinstance(exc, serial_exc_cls):
+                raise serial_exc_cls(hint) from exc
+            if isinstance(exc, PermissionError):
+                raise PermissionError(exc.errno, hint) from exc
+            raise OSError(hint) from exc
+        raise
     return ser
 
 

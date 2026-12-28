@@ -148,6 +148,20 @@ pub fn is_tcp_rig_path(path: &str) -> bool {
         .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
 }
 
+/// Validate and canonicalize `kenwood_ptt_mode` (`cat`, `cat_data` / `tx1`, `rts`, `dtr`).
+/// Rejects unknown strings so a typo such as `cat-data` never silently keys MIC SEND (`TX;`).
+pub fn parse_kenwood_ptt_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cat" => Ok("cat"),
+        "cat_data" | "tx1" => Ok("cat_data"),
+        "rts" => Ok("rts"),
+        "dtr" => Ok("dtr"),
+        _ => Err(format!(
+            "invalid kenwood_ptt_mode {raw:?} (expected one of: cat, cat_data, tx1, rts, dtr)"
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColormapKind {
@@ -2243,5 +2257,12 @@ mod tests {
 
         cfg.rigctld_rig_path = "127.0.0.1:60000".into();
         assert_eq!(cfg.selected_rigctld_preset_label(), None);
+
+        assert_eq!(parse_kenwood_ptt_mode("cat"), Ok("cat"));
+        assert_eq!(parse_kenwood_ptt_mode(" CAT_DATA "), Ok("cat_data"));
+        assert_eq!(parse_kenwood_ptt_mode("TX1"), Ok("cat_data"));
+        assert_eq!(parse_kenwood_ptt_mode("rts"), Ok("rts"));
+        assert_eq!(parse_kenwood_ptt_mode("dtr"), Ok("dtr"));
+        assert!(parse_kenwood_ptt_mode("cat-data").is_err());
     }
 }

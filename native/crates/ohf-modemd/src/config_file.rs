@@ -410,13 +410,12 @@ fn apply_file_config(
     }
     if !is_cli_set(matches, "kenwood_ptt_mode") {
         if let Some(ref v) = cfg.kenwood_ptt_mode {
-            let mode = match v.trim().to_ascii_lowercase().as_str() {
-                "cat_data" | "tx1" => "cat_data",
-                "rts" => "rts",
-                "dtr" => "dtr",
-                _ => "cat",
-            };
-            cli.kenwood_ptt_mode = mode.to_owned();
+            if !v.trim().is_empty() {
+                let mode = ohf_rig::KenwoodPttMode::parse(v).map_err(|e| {
+                    format!("Invalid kenwood_ptt_mode in config file: {e}")
+                })?;
+                cli.kenwood_ptt_mode = mode.as_cli_str().to_owned();
+            }
         }
     }
     if !is_cli_set(matches, "kenwood_ptt_port") {
@@ -1093,6 +1092,16 @@ save_failed_wavs = true
         fs::write(&cfg_path, "callsign = \"NT7S\"\nptt_kind = \"hamlib\"\n").unwrap();
         let err = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap_err();
         assert!(err.contains("Invalid ptt_kind"), "{err}");
+
+        // 5. Invalid kenwood_ptt_mode typo (e.g. "cat-data") returns an error instead of
+        //    silently falling back to "cat" (TX; MIC SEND).
+        fs::write(&cfg_path, "callsign = \"NT7S\"\nkenwood_ptt_mode = \"cat-data\"\n").unwrap();
+        let err_kw = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap_err();
+        assert!(err_kw.contains("Invalid kenwood_ptt_mode"), "{err_kw}");
+
+        fs::write(&cfg_path, "callsign = \"NT7S\"\nkenwood_ptt_mode = \" TX1 \"\n").unwrap();
+        let (kw_ok, _) = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap();
+        assert_eq!(kw_ok.kenwood_ptt_mode, "cat_data");
 
         let _ = fs::remove_dir_all(&dir);
     }

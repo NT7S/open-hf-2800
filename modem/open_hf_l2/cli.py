@@ -177,6 +177,17 @@ def roundtable_arg_warnings(
     return out
 
 
+def _parse_kenwood_ptt_mode(raw: str) -> str:
+    norm = raw.strip().lower()
+    if norm in ("cat", "rts", "dtr"):
+        return norm
+    if norm in ("cat_data", "tx1"):
+        return "cat_data"
+    raise argparse.ArgumentTypeError(
+        f"invalid kenwood PTT mode {raw!r} (expected one of: cat, cat_data, tx1, rts, dtr)"
+    )
+
+
 def build_daemon_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="open-hf-2800 Phase 3 Live Layer 2 Modem Daemon")
     p.add_argument("--list-audio", action="store_true", help="List available cross-platform PortAudio devices and exit")
@@ -233,9 +244,10 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--kenwood-baud", type=int, default=38400, help="Kenwood/Flex/Elecraft CAT baud rate")
     p.add_argument(
         "--kenwood-ptt-mode",
-        choices=["cat", "cat_data", "rts", "dtr"],
+        type=_parse_kenwood_ptt_mode,
+        metavar="{cat,cat_data,tx1,rts,dtr}",
         default="cat",
-        help="PTT method for --ptt kenwood: cat (TX;/RX;), cat_data (TX1;/RX; DATA SEND for TS-590S/SG/TS-890S), rts, or dtr",
+        help="PTT method for --ptt kenwood: cat (TX;/RX;), cat_data / tx1 (TX1;/RX; DATA SEND for TS-590S/SG/TS-890S), rts, or dtr",
     )
     p.add_argument(
         "--kenwood-ptt-port",

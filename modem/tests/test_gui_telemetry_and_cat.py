@@ -235,10 +235,17 @@ def test_kenwood_cat_fa_parser_and_cli_flags() -> None:
     assert args.kenwood_ptt_mode == "rts"
     assert args.kenwood_ptt_port == "COM6"
 
-    args_data = build_daemon_parser().parse_args(
-        ["--ptt", "kenwood", "--kenwood-port", "COM5", "--kenwood-ptt-mode", "cat_data"]
-    )
-    assert args_data.kenwood_ptt_mode == "cat_data"
+    for raw_mode in ("cat_data", "tx1", "TX1", " CAT_DATA "):
+        args_data = build_daemon_parser().parse_args(
+            ["--ptt", "kenwood", "--kenwood-port", "COM5", "--kenwood-ptt-mode", raw_mode]
+        )
+        assert args_data.kenwood_ptt_mode == "cat_data", (raw_mode, args_data.kenwood_ptt_mode)
+
+    try:
+        build_daemon_parser().parse_args(["--ptt", "kenwood", "--kenwood-ptt-mode", "cat-data"])
+        raise AssertionError("expected invalid --kenwood-ptt-mode cat-data to fail")
+    except SystemExit as exc:
+        assert exc.code == 2
 
     args2 = build_daemon_parser().parse_args(["--list-audio-json", "--list-serial-json", "--kiss-port", "8100"])
     assert args2.list_audio_json is True
@@ -944,6 +951,74 @@ def test_rigctld_ptt_t3_fallback_and_transport_error_safety() -> None:
     rig4.close()
     t4.join(timeout=2.0)
     assert seen4 == ["T 3", "T 3", "T 0"], seen4
+
+    # 5. Mixed transient RPRT -5 on T 3 followed by RPRT 0 on T 1 must NOT latch DATA PTT off:
+    seen5: list[str] = []
+
+    def h5(srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        with conn, srv:
+            f = conn.makefile("rwb", buffering=0)
+            for idx in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                seen5.append(line.decode().strip())
+                conn.sendall(b"RPRT -5\n" if idx == 0 else b"RPRT 0\n")
+
+    _, p5, t5 = _run_mock(h5)
+    rig5 = RigctldPtt("127.0.0.1", p5, timeout=1.5)
+    assert rig5.set_ptt(True) is True
+    assert rig5._data_ptt_supported is True
+    assert rig5.set_ptt(False) is True
+    assert rig5.set_ptt(True) is True
+    assert rig5.set_ptt(False) is True
+    rig5.close()
+    t5.join(timeout=2.0)
+    assert seen5 == ["T 3", "T 1", "T 0", "T 3", "T 0"], seen5
+
+    # 6. Python _open_serial_lines_low appends actionable busy/permission hint like Rust ohf-rig:
+    import errno as _errno
+    from open_hf_l2.rig_io import _open_serial_lines_low, format_serial_open_hint
+
+    win_hint = format_serial_open_hint("COM5", "Access is denied.", is_windows=True)
+    assert "COM5" in win_hint and "already open in another app" in win_hint, win_hint
+    unix_hint = format_serial_open_hint("/dev/ttyUSB0", "Permission denied", is_windows=False)
+    assert "/dev/ttyUSB0" in unix_hint and "dialout/uucp" in unix_hint, unix_hint
+
+    class _FakeSerialException(Exception):
+        pass
+
+    class _DeniedSerial:
+        def open(self) -> None:
+            raise _FakeSerialException("could not open port '/dev/ttyUSB0': [Errno 13] Permission denied")
+
+    class _DeniedSerialMod:
+        SerialException = _FakeSerialException
+        Serial = _DeniedSerial
+
+    try:
+        _open_serial_lines_low(_DeniedSerialMod, "/dev/ttyUSB0", 115200)
+        raise AssertionError("expected _FakeSerialException")
+    except _FakeSerialException as exc:
+        msg = str(exc)
+        assert "/dev/ttyUSB0" in msg and ("dialout/uucp" in msg or "already open in another app" in msg), msg
+
+    class _BusySerial:
+        def open(self) -> None:
+            err = PermissionError(_errno.EACCES, "Zugriff verweigert.")
+            raise _FakeSerialException("Zugriff verweigert.") from err
+
+    class _BusySerialMod:
+        SerialException = _FakeSerialException
+        Serial = _BusySerial
+
+    try:
+        _open_serial_lines_low(_BusySerialMod, "COM5", 115200)
+        raise AssertionError("expected _FakeSerialException")
+    except _FakeSerialException as exc:
+        msg = str(exc)
+        assert "COM5" in msg and ("dialout/uucp" in msg or "already open in another app" in msg), msg
 
 
 if __name__ == "__main__":

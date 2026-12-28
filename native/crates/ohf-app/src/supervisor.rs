@@ -902,14 +902,14 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push(cfg.kenwood_port.clone());
             args.push("--kenwood-baud".into());
             args.push(cfg.kenwood_baud.to_string());
-            let mode = match cfg.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
-                "cat_data" | "tx1" => "cat_data",
-                "rts" => "rts",
-                "dtr" => "dtr",
-                _ => "cat",
+            let mode = match crate::config::parse_kenwood_ptt_mode(&cfg.kenwood_ptt_mode) {
+                Ok(canonical) => canonical.to_owned(),
+                // Never silently rewrite an unknown typo (e.g. "cat-data") to "cat": pass it
+                // through so spawn/daemon fails loudly instead of keying MIC SEND.
+                Err(_) => cfg.kenwood_ptt_mode.trim().to_owned(),
             };
             args.push("--kenwood-ptt-mode".into());
-            args.push(mode.into());
+            args.push(mode);
             if !cfg.kenwood_ptt_port.trim().is_empty() {
                 args.push("--kenwood-ptt-port".into());
                 args.push(cfg.kenwood_ptt_port.trim().into());
@@ -945,6 +945,11 @@ impl SupervisedDaemon {
         let rigctld = find_rigctld_exe();
         let registry = ProfileRegistry::load_from_dir(&default_profiles_dir());
         let (cfg_eff, profile_note) = with_resolvable_profile(cfg, &registry);
+        if cfg_eff.ptt_kind == PttKind::Kenwood {
+            if let Err(err) = crate::config::parse_kenwood_ptt_mode(&cfg_eff.kenwood_ptt_mode) {
+                return Err(SupervisorError::ExitedEarly(err));
+            }
+        }
         if let Some(note) = profile_note {
             if let Ok(mut l) = logs.lock() {
                 l.push_back(note);
@@ -1356,6 +1361,19 @@ mod tests {
                 "expected cat_data for {raw_mode:?}, got {args_data:?}"
             );
         }
+
+        // Unknown typo must NOT be silently rewritten to "cat" (MIC SEND).
+        let cfg_bad = ClientConfig {
+            ptt_kind: PttKind::Kenwood,
+            kenwood_port: "COM3".into(),
+            kenwood_ptt_mode: "cat-data".into(),
+            ..ClientConfig::default()
+        };
+        let args_bad = build_daemon_args(&cfg_bad, None);
+        assert!(
+            args_bad.windows(2).any(|w| w == ["--kenwood-ptt-mode", "cat-data"]),
+            "unknown kenwood_ptt_mode must not silently fall back to cat: {args_bad:?}"
+        );
     }
 
     #[test]

@@ -103,6 +103,7 @@ pub enum SetupField {
     TxGain,
     PttKind,
     RigPath,
+    KenwoodPttMode,
     BusySensitivity,
     BusyOffsetDb,
     TxExpireSec,
@@ -156,6 +157,7 @@ impl SetupField {
         Self::TxGain,
         Self::PttKind,
         Self::RigPath,
+        Self::KenwoodPttMode,
         Self::BusySensitivity,
         Self::BusyOffsetDb,
         Self::TxExpireSec,
@@ -209,6 +211,7 @@ impl SetupField {
             Self::TxGain => "Digital TX Gain (0.05..1.00)",
             Self::PttKind => "PTT / CAT Driver (Enter=cycle)",
             Self::RigPath => "CAT / Serial Port / Rig Path",
+            Self::KenwoodPttMode => "Kenwood PTT Method (Enter=cycle)",
             Self::BusySensitivity => "BUSY Sensitivity (Enter=toggle)",
             Self::BusyOffsetDb => "BUSY Offset (dB)",
             Self::TxExpireSec => "Pending TX Expire (s, blank=off)",
@@ -332,6 +335,21 @@ impl SetupField {
                 PttKind::Rts | PttKind::Dtr => cfg.serial_port.clone(),
                 PttKind::Vox => "(none)".into(),
             },
+            Self::KenwoodPttMode => {
+                let norm = cfg.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                let mode = match norm.as_str() {
+                    "cat_data" | "tx1" => "CAT DATA (TX1;/RX;)",
+                    "rts" => "Serial RTS",
+                    "dtr" => "Serial DTR",
+                    "cat" => "CAT (TX;/RX;)",
+                    other => other,
+                };
+                if cfg.ptt_kind == PttKind::Kenwood {
+                    mode.to_owned()
+                } else {
+                    format!("{mode} (Kenwood CAT only)")
+                }
+            }
             Self::BusySensitivity => cfg.busy_sensitivity.clone(),
             Self::BusyOffsetDb => format!("{:+.1}", cfg.busy_threshold_offset_db),
             Self::TxExpireSec => cfg
@@ -1366,6 +1384,16 @@ impl TuiApp {
                     .position(|&p| p == st.config.ptt_kind)
                     .unwrap_or(0);
                 st.config.ptt_kind = ALL_PTT_KINDS[(idx + 1) % ALL_PTT_KINDS.len()];
+                self.setup_dirty = true;
+            }
+            SetupField::KenwoodPttMode => {
+                let next = match st.config.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
+                    "cat" => "cat_data",
+                    "cat_data" | "tx1" => "rts",
+                    "rts" => "dtr",
+                    _ => "cat",
+                };
+                st.config.kenwood_ptt_mode = next.to_owned();
                 self.setup_dirty = true;
             }
             SetupField::BusySensitivity => {
@@ -2621,5 +2649,27 @@ mod tests {
             ctrl.state.lock().unwrap().config.ohfd_directory_web_url,
             "https://nt7s.com"
         );
+
+        // SetupField::KenwoodPttMode lets TUI operators select CAT DATA (TX1;/RX;) directly.
+        ctrl.state.lock().unwrap().config.ptt_kind = PttKind::Kenwood;
+        ctrl.state.lock().unwrap().config.kenwood_ptt_mode = "cat".into();
+        app.setup_dirty = false;
+        assert_eq!(
+            SetupField::KenwoodPttMode.value_from(&ctrl.state.lock().unwrap().config),
+            "CAT (TX;/RX;)"
+        );
+        app.activate_setup_field(SetupField::KenwoodPttMode);
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "cat_data");
+        assert_eq!(
+            SetupField::KenwoodPttMode.value_from(&ctrl.state.lock().unwrap().config),
+            "CAT DATA (TX1;/RX;)"
+        );
+        app.activate_setup_field(SetupField::KenwoodPttMode);
+        assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "rts");
+        app.activate_setup_field(SetupField::KenwoodPttMode);
+        assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "dtr");
+        app.activate_setup_field(SetupField::KenwoodPttMode);
+        assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "cat");
     }
 }
