@@ -133,6 +133,32 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 
 ---
 
+## Pre-v1.0 Schema & Interlocking Narrow-Ecosystem Strategy (Control Plane + Data Plane)
+
+> [!IMPORTANT]
+> **The True Differentiator — An Interlocking Narrowband Ecosystem:** Rather than "another chat mode" or "another WSPR clone," pair a snappy **Narrow (`OHF500`) rapid QSO data plane** (POTA/SOTA/QRP exchanges, mobile + IC-705 Bluetooth down the road) with **OHFD as a `-26 dB` clockless HF control plane & metadata side channel** sharing the same USB passband. Finalize the 38-bit schema allocation **before `v1.0` wire freeze** (alongside `VK5QI` / `#169` Schema 1 HAB review).
+
+### Candidate Side-Channel & Schema Use Cases to Nail Down Pre-`v1.0`
+
+1. **Native Universal Off-Grid Self-Spotter (Frequency + Mode + Park/Summit — Zero-Kludge SOTAmāt Alternative):**
+   - Unlike **SOTAmāt** (which kludges FT8 callsign suffixes + pre-registered web lookup tables + required GPS/NTP clock sync), a dedicated 38-bit **Spot / Rendezvous** payload can carry **frequency** (`14–17 bits`), **mode** (`4 bits`: `CW`, `SSB`, `OHF500`, `OHF2800`, `JS8`, `FT8`, `RTTY`, `Winlink`, etc.), and **program/park/summit or `OHF500` slot** natively in one 27 s `OHFD30` burst — zero pre-registration, zero clock sync (can even be played from a phone browser via `ohfd.org/tx` into a rig mic!).
+   - Skimmers feed `ohfd.org` → `pota.app` / SOTAwatch / DXCluster for *all* portable modes, while `ohf-gui`/`ohf-tui` surfaces a one-click **"Tune & Call on Slot N"** prompt for `OHF500` stations.
+2. **Free HF Check-In / Breadcrumb ("Garmin inReach" Pattern):**
+   - Backcountry hikers, overlanders, remote cabins, and blue-water sailboats send periodic `OHFD30`/`OHFD60` status breadcrumbs (`6-char grid` + status enum `OK`/`CAMPED`/`MOVING`/`DELAYED`/`LOW_BATT` + battery V + weather) → `ohfd.org` Atom/RSS/`ntfy`/webhook alerts to family.
+3. **Continental-Scale Off-Grid SCADA & `13.56 MHz` ISM / HiFER Agriculture Telemetry:**
+   - **Amateur bands:** mountaintop repeaters, remote digipeaters, and solar shack sites (`Schema 2` / `Schema 3` → Home Assistant / Grafana).
+   - **Unlicensed / Non-Ham (`13.553–13.567 MHz` ISM — FCC 47 CFR § 15.225):** global ISM band allowing **`15,848 µV/m` @ 30 m** (~**`7.5 mW` / `+8.8 dBm` EIRP** equivalent in free space, `±0.01%` stability) — legally viable *outside* amateur radio for commercial/agricultural telemetry (e.g., Willamette Valley / Amity vineyard frost & soil monitoring, rural ranches, remote cisterns) with 20m-like propagation and zero cellular SIM fees (subject to Part 15 compliance/certification for commercial hardware, or § 15.23 homebuilt experimentation).
+4. **"Wake-On-HF" Paging for Narrow `OHF500` Mail, BBS & Skeds (`POCSAG` Pattern):**
+   - Unattended `OHF500` stations, BBS nodes, or portable operators transmit a 27 s `OHFD30` page (*"traffic / QSO waiting for `<CALL>` on band/slot"*) into the 200 Hz sub-band; receive-only shack/Pi monitors alert the operator via `ntfy`/Home Assistant when a path opens without continuous ARQ polling.
+5. **Grid-Down Emergency / Disaster "Situation Board" (Out-of-Footprint Telemetry):**
+   - When regional cell/internet/VHF infrastructure fails (earthquake, wildfire, storm), battery-powered QRP rigs or pocket beacons inside the blackout zone transmit structured 38-bit status/triage codes (`POWER_OUT`, `WATER_OK`, `MED_NEED`, `NET_FREQ`, `BATT_V`) that out-of-area skimmers 1,000–2,500 km away automatically publish to a live status board.
+6. **Crowd-Sourced Ionospheric Turbulence & Doppler-Spread Science (HamSCI):**
+   - Because OHFD cycles `OHFD30` (`6.25 Hz`) / `OHFD60` (`3.125 Hz`) / `OHFD120` (`1.5625 Hz`) from the same beacon, the per-tier SNR delta directly proxies **ionospheric Doppler spread** (which fixed-spacing WSPR cannot separate from path loss) — ideal for HamSCI eclipse, geomagnetic storm, and greyline campaigns using low-cost clockless Sundial beacons.
+7. **Schema 1 HAB / Pico-Balloon Redesign (`#169` with `VK5QI` / SondeHub):**
+   - Incorporate payload-originated GPS UTC timestamp (for exact SondeHub multi-receiver deduplication) and community-vetted balloon fields before freezing the v1.0 wire spec.
+
+---
+
 ## 90-Day Sequenced Execution Plan
 
 | Phase | Window | Goals & Milestones |
