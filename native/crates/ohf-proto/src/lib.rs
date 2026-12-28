@@ -320,5 +320,55 @@ mod tests {
 
         let abort_json = serde_json::to_value(ControlCmd::OhfdAbort).unwrap();
         assert_eq!(abort_json["cmd"], "OHFD_ABORT");
+
+        // ServerEvent::OhfdTx round-trip with both full and minimal optional fields.
+        let full_ev = ServerEvent::OhfdTx {
+            tx_id: 7,
+            phase: "sent".into(),
+            ts_utc: "2026-12-28T01:00:00Z".into(),
+            completed_utc: Some("2026-12-28T01:00:28Z".into()),
+            tier: "OHFD30".into(),
+            full_callsign: "NT7S-1".into(),
+            grid: Some("CN85kc".into()),
+            power_dbm: Some(30),
+            tx_backoff_db: 10.0,
+            seq: 2,
+            schema: 0,
+            payload: serde_json::json!({"kind": "beacon", "caps": 0, "tag": "POTA"}),
+            tone0_hz: 2584.2,
+            dial_freq_hz: Some(14_085_000.0),
+            rf_freq_hz: Some(14_087_584.2),
+            duration_sec: 27.6,
+            reason: None,
+        };
+        let ev_json = serde_json::to_value(&full_ev).unwrap();
+        assert_eq!(ev_json["event"], "OHFD_TX");
+        assert!(ev_json.get("reason").is_none());
+        let decoded: ServerEvent = serde_json::from_value(ev_json).unwrap();
+        assert_eq!(decoded, full_ev);
+
+        let minimal_ev: ServerEvent = serde_json::from_value(serde_json::json!({
+            "event": "OHFD_TX",
+            "phase": "sending",
+            "ts_utc": "2026-12-28T01:05:00Z",
+            "tier": "OHFD60",
+            "full_callsign": "NT7S"
+        }))
+        .unwrap();
+        match minimal_ev {
+            ServerEvent::OhfdTx {
+                tx_id,
+                phase,
+                completed_utc,
+                reason,
+                ..
+            } => {
+                assert_eq!(tx_id, 0);
+                assert_eq!(phase, "sending");
+                assert!(completed_utc.is_none());
+                assert!(reason.is_none());
+            }
+            other => panic!("expected OhfdTx, got {other:?}"),
+        }
     }
 }

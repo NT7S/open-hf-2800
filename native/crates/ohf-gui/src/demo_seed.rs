@@ -3,7 +3,8 @@
 use chrono::{Duration, TimeZone, Utc};
 use ohf_app::{
     advise_bands, resolve_target, AppState, BulletinItem, ConnectionState, FileTransferItem,
-    HeardEntry, OhfdRxRecord, PttKind, QsoFeedItem, QsoLogEntry, SolarIndices, SolarSource,
+    HeardEntry, OhfdRxRecord, OhfdTxRecord, PttKind, QsoFeedItem, QsoLogEntry, SolarIndices,
+    SolarSource,
     SpotObservation, TalkgroupMessage, TransferDir, OHFD_WF_BINS,
 };
 use ohf_proto::{
@@ -183,7 +184,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         ohfd_enabled: Some(true),
         ohfd_center_hz: Some(2600.0),
         ohfd_rx_count: 4,
-        ohfd_tx_count: 1,
+        ohfd_tx_count: 2,
         ohfd_tx_active: false,
         ohfd_tx_backoff_supported: true,
         ohfd_last_scan_ms: Some(11.4),
@@ -717,6 +718,73 @@ pub fn seed_demo_state(st: &mut AppState) {
             drift_hz_per_min: drift,
             decoder_stage: stage.into(),
             raw_hex: "a4f1092c88e0b317".into(),
+        });
+    }
+
+    for (tx_id, age_s, state, tier, pwr, bk, seq, payload, tone0, dial, dur, src, reason) in [
+        (
+            1u64,
+            420i64,
+            "sent",
+            "OHFD30",
+            Some(30i8),
+            10.0f32,
+            0u8,
+            ohf_app::serde_json::from_str::<ohf_app::serde_json::Value>(
+                r#"{"kind": "beacon", "caps": 0, "tag": "POTA"}"#,
+            )
+            .unwrap(),
+            2584.2f32,
+            14_085_000.0f64,
+            27.5f32,
+            Some("Repeat"),
+            None,
+        ),
+        (
+            2,
+            180,
+            "sent",
+            "OHFD60",
+            Some(30),
+            10.0,
+            1,
+            ohf_app::serde_json::from_str::<ohf_app::serde_json::Value>(
+                r#"{"kind": "short_text", "category": 0, "text": "TEST"}"#,
+            )
+            .unwrap(),
+            2612.8,
+            10_145_000.0,
+            55.0,
+            Some("Hop"),
+            None,
+        ),
+    ] {
+        let started = now - Duration::seconds(age_s);
+        let finished = started + Duration::seconds(dur.round() as i64);
+        st.ohfd_tx_log.push_back(OhfdTxRecord {
+            conn_epoch: 0,
+            tx_id,
+            state: state.into(),
+            ts_utc: started.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            completed_utc: Some(finished.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            tier: tier.into(),
+            full_callsign: "NT7S-1".into(),
+            grid: Some("CN85kc".into()),
+            power_dbm: pwr,
+            tx_backoff_db: bk,
+            seq,
+            schema: if payload.get("kind").and_then(|v| v.as_str()) == Some("short_text") {
+                4
+            } else {
+                0
+            },
+            payload,
+            tone0_hz: tone0,
+            dial_freq_hz: Some(dial),
+            rf_freq_hz: Some(dial + tone0 as f64),
+            duration_sec: dur,
+            reason,
+            source: src.map(String::from),
         });
     }
 

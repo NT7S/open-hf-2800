@@ -539,10 +539,12 @@ pub struct OhfdService {
     closed: Arc<AtomicBool>,
     rx_count: Arc<AtomicU64>,
     tx_count: Arc<AtomicU64>,
+    next_tx_id: AtomicU64,
     tx_running: Arc<AtomicBool>,
     /// Per-transmission abort flag held while an OHFD TX is active (mutex-guarded so
     /// `try_begin_tx` and `request_tx_abort` never race across a slot transition).
     active_tx_abort: Mutex<Option<Arc<AtomicBool>>>,
+    event_sink: OhfdEventSink,
     rx_drops: Arc<AtomicU64>,
     log_dir: PathBuf,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -588,6 +590,7 @@ impl OhfdService {
 
         let shared_bg = Arc::clone(&shared);
         let closed_bg = Arc::clone(&closed);
+        let event_sink_service = Arc::clone(&event_sink);
         let rx_cnt_bg = Arc::clone(&rx_count);
         let log_dir_bg = log_dir.clone();
 
@@ -962,8 +965,10 @@ impl OhfdService {
             closed,
             rx_count,
             tx_count,
+            next_tx_id: AtomicU64::new(1),
             tx_running: Arc::new(AtomicBool::new(false)),
             active_tx_abort: Mutex::new(None),
+            event_sink: event_sink_service,
             rx_drops,
             log_dir,
             worker: Mutex::new(Some(worker)),
@@ -1031,6 +1036,14 @@ impl OhfdService {
         let s = st.tx_seq;
         st.tx_seq = (st.tx_seq + 1) & 0x07;
         s
+    }
+
+    pub fn next_tx_id(&self) -> u64 {
+        self.next_tx_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn emit_event(&self, evt: ServerEvent) {
+        (self.event_sink)(evt);
     }
 
     pub fn record_tx(&self) {

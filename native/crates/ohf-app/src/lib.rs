@@ -80,7 +80,7 @@ pub use state::{
     dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz, sync_auto_cq_text,
     pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
     ActiveTncPorts, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
-    ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord, PendingQsyConfirm,
+    ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord, OhfdTxRecord, PendingQsyConfirm,
     PendingQsyPrompt, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
     SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
@@ -3437,5 +3437,273 @@ winlink_enabled = true
             "stop reason must report CAT tune failure, got {:?}",
             ctrl.state.lock().unwrap().ohfd_hop.last_stop_reason
         );
+    }
+
+    #[test]
+    fn ohfd_tx_log_tracks_daemon_lifecycle_source_tags_disconnect_and_legacy_fallback() {
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let ctrl = AppController::with_profile(ClientConfig::default(), None, wake);
+
+        // 1. Daemon emits `sending` then `sent` with tx_id=42 -> single upserted entry.
+        let payload = serde_json::json!({"kind": "beacon", "caps": 0, "tag": "POTA"});
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 42,
+                phase: "sending".into(),
+                ts_utc: "2026-12-28T01:10:00Z".into(),
+                completed_utc: None,
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: 10.0,
+                seq: 3,
+                schema: 0,
+                payload: payload.clone(),
+                tone0_hz: 2584.2,
+                dial_freq_hz: Some(14_085_000.0),
+                rf_freq_hz: Some(14_087_584.2),
+                duration_sec: 27.5,
+                reason: None,
+            });
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 42,
+                phase: "sent".into(),
+                ts_utc: "2026-12-28T01:10:00Z".into(),
+                completed_utc: Some("2026-12-28T01:10:28Z".into()),
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: 10.0,
+                seq: 3,
+                schema: 0,
+                payload: payload.clone(),
+                tone0_hz: 2584.2,
+                dial_freq_hz: Some(14_085_000.0),
+                rf_freq_hz: Some(14_087_584.2),
+                duration_sec: 27.6,
+                reason: None,
+            });
+
+            // Late RPC reply arriving AFTER terminal `sent` attaches `source = "Single"` without
+            // regressing state back to `sending` or duplicating the row.
+            let cmd = ohf_proto::ControlCmd::OhfdTx {
+                tier: "OHFD30".into(),
+                callsign: Some("NT7S".into()),
+                ssid: 0,
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                seq: None,
+                schema: 0,
+                payload: payload.clone(),
+                offset_hz: None,
+                tx_backoff_db: Some(10.0),
+            };
+            let mut extra = std::collections::BTreeMap::new();
+            extra.insert("tx_id".into(), serde_json::json!(42));
+            let resp = ohf_proto::ControlResp {
+                ok: true,
+                cmd: Some("OHFD_TX".into()),
+                error: None,
+                extra,
+            };
+            let ep1 = st.conn_epoch;
+            st.record_ohfd_tx_reply(&cmd, &resp, "Single", true, ep1);
+
+            assert_eq!(st.ohfd_tx_log.len(), 1);
+            let r = &st.ohfd_tx_log[0];
+            assert_eq!(r.tx_id, 42);
+            assert_eq!(r.state, "sent");
+            assert_eq!(r.source.as_deref(), Some("Single"));
+            assert_eq!(r.band_label(), "20m");
+            assert_eq!(r.payload_summary(), "BEACON tag=POTA");
+
+            // 1b. RPC reply arriving while state == "sending" attaches `source` without clobbering
+            //     the daemon's authoritative dial_freq_hz (e.g. during Band Hop QSY).
+            let mut ls_old_band = blank_link_status();
+            ls_old_band.dial_freq_hz = Some(7_044_000.0); // stale 40m cached in client
+            st.link_status = Some(ls_old_band);
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 43,
+                phase: "sending".into(),
+                ts_utc: "2026-12-28T01:11:00Z".into(),
+                completed_utc: None,
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: 10.0,
+                seq: 4,
+                schema: 0,
+                payload: payload.clone(),
+                tone0_hz: 2610.0,
+                dial_freq_hz: Some(14_085_000.0), // daemon is already on 20m
+                rf_freq_hz: Some(14_087_610.0),
+                duration_sec: 27.5,
+                reason: None,
+            });
+            let mut extra43 = std::collections::BTreeMap::new();
+            extra43.insert("tx_id".into(), serde_json::json!(43));
+            let resp43 = ohf_proto::ControlResp {
+                ok: true,
+                cmd: Some("OHFD_TX".into()),
+                error: None,
+                extra: extra43,
+            };
+            st.record_ohfd_tx_reply(&cmd, &resp43, "Hop", false, ep1);
+            assert_eq!(st.ohfd_tx_log[1].source.as_deref(), Some("Hop"));
+            assert_eq!(
+                st.ohfd_tx_log[1].dial_freq_hz,
+                Some(14_085_000.0),
+                "sending->sending RPC merge must not overwrite daemon dial_freq_hz"
+            );
+            assert_eq!(st.ohfd_tx_log[1].band_label(), "20m");
+            // Complete tx_id=43.
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 43,
+                phase: "sent".into(),
+                ts_utc: "2026-12-28T01:11:00Z".into(),
+                completed_utc: Some("2026-12-28T01:11:28Z".into()),
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: 10.0,
+                seq: 4,
+                schema: 0,
+                payload: payload.clone(),
+                tone0_hz: 2610.0,
+                dial_freq_hz: Some(14_085_000.0),
+                rf_freq_hz: Some(14_087_610.0),
+                duration_sec: 27.5,
+                reason: None,
+            });
+
+            // 2. Legacy daemon (no tx_id in RPC reply): initial LinkStatus does NOT falsely
+            //    complete a sending entry; subsequent ohfd_tx_count advance completes it, and
+            //    ohfd_tx_active clearing without count advance marks abort vs failed.
+            st.link_status = None;
+            let legacy_resp = ohf_proto::ControlResp {
+                ok: true,
+                cmd: Some("OHFD_TX".into()),
+                error: None,
+                extra: std::collections::BTreeMap::new(),
+            };
+            st.record_ohfd_tx_reply(&cmd, &legacy_resp, "Repeat", false, ep1);
+            let idx_leg1 = st.ohfd_tx_log.len() - 1;
+            assert_eq!(st.ohfd_tx_log[idx_leg1].state, "sending");
+
+            let mut ls = blank_link_status();
+            ls.ohfd_tx_active = true;
+            ls.ohfd_tx_count = 5; // existing daemon count before this TX
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
+            assert_eq!(
+                st.ohfd_tx_log[idx_leg1].state, "sending",
+                "initial LinkStatus with pre-existing ohfd_tx_count must not falsely mark sent"
+            );
+            ls.ohfd_tx_active = false;
+            ls.ohfd_tx_count = 6;
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
+            assert_eq!(st.ohfd_tx_log[idx_leg1].state, "sent");
+            assert_eq!(st.ohfd_tx_log[idx_leg1].source.as_deref(), Some("Repeat"));
+
+            // Legacy abort vs failed
+            st.record_ohfd_tx_reply(&cmd, &legacy_resp, "Single", false, ep1);
+            let idx_leg_ab = st.ohfd_tx_log.len() - 1;
+            ls.ohfd_tx_active = true;
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls.clone())));
+            ls.ohfd_tx_active = false;
+            ls.ohfd_last_error = Some("OHFD TX aborted by operator".into());
+            st.apply_event(ohf_proto::ServerEvent::LinkStatus(Box::new(ls)));
+            assert_eq!(st.ohfd_tx_log[idx_leg_ab].state, "aborted");
+
+            // 3. Disconnect marks active `sending` row as `aborted`, and a new daemon session
+            //    reusing `tx_id = 42` in a higher `conn_epoch` inserts a fresh row without
+            //    corrupting Session 1's `tx_id = 42` entry.
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 99,
+                phase: "sending".into(),
+                ts_utc: "2026-12-28T01:12:00Z".into(),
+                completed_utc: None,
+                tier: "OHFD60".into(),
+                full_callsign: "NT7S".into(),
+                grid: None,
+                power_dbm: None,
+                tx_backoff_db: 0.0,
+                seq: 4,
+                schema: 4,
+                payload: serde_json::json!({"kind": "short_text", "text": "HELLO"}),
+                tone0_hz: 2600.0,
+                dial_freq_hz: Some(10_145_000.0),
+                rf_freq_hz: Some(10_147_600.0),
+                duration_sec: 55.0,
+                reason: None,
+            });
+            let idx_disc = st.ohfd_tx_log.len() - 1;
+            st.on_modem_disconnected("dropped", false);
+            assert_eq!(st.ohfd_tx_log[idx_disc].state, "aborted");
+            assert!(st.ohfd_tx_log[idx_disc]
+                .reason
+                .as_deref()
+                .is_some_and(|m| m.contains("Disconnected")));
+
+            // Simulate reconnect bumping conn_epoch and daemon reusing tx_id=42 on 30m.
+            st.conn_epoch += 1;
+            let count_before_reuse = st.ohfd_tx_log.len();
+            st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                tx_id: 42,
+                phase: "sending".into(),
+                ts_utc: "2026-12-28T01:20:00Z".into(),
+                completed_utc: None,
+                tier: "OHFD120".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(27),
+                tx_backoff_db: 13.0,
+                seq: 0,
+                schema: 0,
+                payload: payload.clone(),
+                tone0_hz: 2590.0,
+                dial_freq_hz: Some(10_145_000.0),
+                rf_freq_hz: Some(10_147_590.0),
+                duration_sec: 110.0,
+                reason: None,
+            });
+            assert_eq!(st.ohfd_tx_log.len(), count_before_reuse + 1);
+            assert_eq!(st.ohfd_tx_log[0].tier, "OHFD30");
+            assert_eq!(st.ohfd_tx_log[0].band_label(), "20m");
+            assert_eq!(st.ohfd_tx_log.back().unwrap().tier, "OHFD120");
+            assert_eq!(st.ohfd_tx_log.back().unwrap().band_label(), "30m");
+
+            // 4. Ring cap at 200 entries.
+            for i in 0..220u64 {
+                st.apply_event(ohf_proto::ServerEvent::OhfdTx {
+                    tx_id: 1000 + i,
+                    phase: "sent".into(),
+                    ts_utc: "2026-12-28T01:30:00Z".into(),
+                    completed_utc: Some("2026-12-28T01:30:28Z".into()),
+                    tier: "OHFD30".into(),
+                    full_callsign: "NT7S".into(),
+                    grid: None,
+                    power_dbm: None,
+                    tx_backoff_db: 0.0,
+                    seq: (i % 8) as u8,
+                    schema: 0,
+                    payload: payload.clone(),
+                    tone0_hz: 2600.0,
+                    dial_freq_hz: None,
+                    rf_freq_hz: None,
+                    duration_sec: 27.5,
+                    reason: None,
+                });
+            }
+            assert_eq!(st.ohfd_tx_log.len(), 200);
+            assert_eq!(st.ohfd_tx_log.back().unwrap().tx_id, 1219);
+        }
+
+        ctrl.clear_ohfd_tx_log();
+        assert!(ctrl.state.lock().unwrap().ohfd_tx_log.is_empty());
     }
 }

@@ -418,29 +418,36 @@ impl OhfGuiApp {
 
         egui::Panel::top("top_hud").show(ui, |ui| {
             ui.add_space(2.0);
-            // Row 1: Station identity, daemon state, CAT frequency & band presets
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            // Row 1: Station identity, daemon state, CAT frequency & band presets (left, wrapping)
+            // plus live UTC clock, Report, and Logs pinned right via `Sides::shrink_left` so
+            // left and right controls never overlap even at 920 px with a profile badge.
+            let mut show_logs_local = self.show_logs_drawer;
+            let mut open_report_local = false;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-                let call = link_status
-                    .as_ref()
-                    .map(|s| s.callsign.as_str())
-                    .unwrap_or(callsign_cfg.as_str());
-                ui.label(
-                    RichText::new("open-hf-2800")
-                        .strong()
-                        .size(14.0)
-                        .color(Color32::from_rgb(80, 220, 245)),
-                );
-                if let Some(p) = &profile_name {
-                    pill(
-                        ui,
-                        p,
-                        Color32::from_rgb(56, 38, 78),
-                        Color32::from_rgb(225, 195, 255),
-                    );
-                }
-                pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
+                        let call = link_status
+                            .as_ref()
+                            .map(|s| s.callsign.as_str())
+                            .unwrap_or(callsign_cfg.as_str());
+                        ui.label(
+                            RichText::new("open-hf-2800")
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(80, 220, 245)),
+                        );
+                        if let Some(p) = &profile_name {
+                            pill(
+                                ui,
+                                p,
+                                Color32::from_rgb(56, 38, 78),
+                                Color32::from_rgb(225, 195, 255),
+                            );
+                        }
+                        pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
 
                 let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 match &conn_state {
@@ -545,62 +552,73 @@ impl OhfGuiApp {
                     });
                 }
 
-                ui.add_enabled_ui(!calibrating_tx, |ui| {
-                    let qsy_hint = if cat_live {
-                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                let qsy_hint = if cat_live {
+                    "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                } else {
+                    "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
+                };
+                let resp = ui
+                    .add_enabled(
+                        !calibrating_tx,
+                        egui::TextEdit::singleline(&mut self.freq_mhz_input)
+                            .desired_width(68.0)
+                            .hint_text("14.145"),
+                    )
+                    .on_hover_text(qsy_hint);
+                let enter_pressed =
+                    !calibrating_tx && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let qsy_clicked = ui
+                    .add_enabled(!calibrating_tx, egui::Button::new("QSY").small())
+                    .on_hover_text(if cat_live {
+                        "Tune transceiver via CAT"
                     } else {
-                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
-                    };
-                    let resp = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.freq_mhz_input)
-                                .desired_width(68.0)
-                                .hint_text("14.145"),
-                        )
-                        .on_hover_text(qsy_hint);
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let qsy_clicked = ui
-                        .small_button("QSY")
-                        .on_hover_text(if cat_live {
-                            "Tune transceiver via CAT"
+                        "Set dial frequency"
+                    })
+                    .clicked();
+                if enter_pressed || qsy_clicked {
+                    if let Some((hz, preset_mode)) =
+                        parse_qsy_input_for_profile(&self.freq_mhz_input, &active_bandplan)
+                    {
+                        self.freq_mhz_input = format!("{:.4}", hz / 1e6);
+                        if let Some(m) = preset_mode {
+                            self.ctrl.select_calling_preset(hz, m);
                         } else {
-                            "Set dial frequency"
-                        })
-                        .clicked();
-                    if enter_pressed || qsy_clicked {
-                        if let Some((hz, preset_mode)) =
-                            parse_qsy_input_for_profile(&self.freq_mhz_input, &active_bandplan)
-                        {
-                            self.freq_mhz_input = format!("{:.4}", hz / 1e6);
-                            if let Some(m) = preset_mode {
-                                self.ctrl.select_calling_preset(hz, m);
-                            } else {
-                                self.ctrl.set_freq_hz(hz);
-                            }
-                        } else {
-                            self.ctrl.state.lock().unwrap().set_last_notice(
-                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
-                            );
+                            self.ctrl.set_freq_hz(hz);
                         }
+                    } else {
+                        self.ctrl.state.lock().unwrap().set_last_notice(
+                            "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
+                        );
                     }
+                }
 
-                    let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
-                    let cur_preset_label = cur_dial_hz.and_then(|f| {
-                        active_bandplan
-                            .all_calling_presets()
-                            .into_iter()
-                            .find(|(_, p)| (p.dial_hz as f64 - f).abs() < 500.0)
-                            .map(|(_, p)| ohf_app::calling_preset_short_label(&p.label, p.mode))
-                    });
-                    let cur_band = cur_preset_label.unwrap_or_else(|| {
-                        cur_dial_hz
-                            .map(freq_to_band)
-                            .filter(|b| !b.is_empty())
-                            .unwrap_or("Band")
-                            .to_owned()
-                    });
-                    let auto_switch_mode = self.ctrl.state.lock().unwrap().config.auto_narrow_on_preset;
+                let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
+                let cur_preset_label = cur_dial_hz.and_then(|f| {
+                    active_bandplan
+                        .all_calling_presets()
+                        .into_iter()
+                        .find(|(_, p)| (p.dial_hz as f64 - f).abs() < 500.0)
+                        .map(|(_, p)| ohf_app::calling_preset_short_label(&p.label, p.mode))
+                });
+                let cur_band = cur_preset_label.unwrap_or_else(|| {
+                    cur_dial_hz
+                        .map(freq_to_band)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or("Band")
+                        .to_owned()
+                });
+                let auto_switch_mode = self.ctrl.state.lock().unwrap().config.auto_narrow_on_preset;
+                let preset_tip = format!(
+                    "Select a calling frequency preset for active profile: {} ({})",
+                    active_bandplan.name, active_bandplan.id
+                );
+                if calibrating_tx {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(&cur_band).min_size(egui::vec2(80.0, 0.0)),
+                    )
+                    .on_hover_text(preset_tip);
+                } else {
                     egui::ComboBox::from_id_salt("qsy_band_pick")
                         .width(80.0)
                         .selected_text(cur_band)
@@ -672,84 +690,30 @@ impl OhfGuiApp {
                             }
                         })
                         .response
-                        .on_hover_text(format!(
-                            "Select a calling frequency preset for active profile: {} ({})",
-                            active_bandplan.name, active_bandplan.id
-                        ));
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.toggle_value(&mut self.show_logs_drawer, "Logs");
+                        .on_hover_text(preset_tip);
+                }
+                    });
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // `egui::Sides` lays out the right closure right-to-left, so adding
+                    // Logs -> Report -> UTC renders visually left-to-right as [UTC] [Report] [Logs].
+                    ui.toggle_value(&mut show_logs_local, "Logs");
                     if ui
                         .small_button("Report")
                         .on_hover_text("Export diagnostics .zip or report a bug / enhancement")
                         .clicked()
                     {
-                        self.show_report_modal = true;
-                        self.report_feedback_msg = None;
+                        open_report_local = true;
                     }
-                    match &update_state {
-                        UpdateState::Available(rel) => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Update v{}", rel.version))
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(Color32::from_rgb(220, 255, 235)),
-                                    )
-                                    .fill(Color32::from_rgb(22, 98, 62)),
-                                )
-                                .on_hover_text(format!(
-                                    "New version v{} available (current: v{CURRENT_VERSION}) — click to view & update",
-                                    rel.version
-                                ))
-                                .clicked()
-                            {
-                                self.show_update_modal = true;
-                            }
-                        }
-                        UpdateState::Downloading { version, .. }
-                        | UpdateState::LaunchingInstaller { version, .. } => {
-                            if ui
-                                .small_button(format!("Updating v{version}..."))
-                                .clicked()
-                            {
-                                self.show_update_modal = true;
-                            }
-                        }
-                        UpdateState::ManualInstallReady { version, .. }
-                            if ui
-                                .small_button(format!("v{version} Ready"))
-                                .clicked() =>
-                        {
-                            self.show_update_modal = true;
-                        }
-                        _ => {}
-                    }
-                    if auto_cq.active {
-                        let rem = auto_cq.remaining_timeout_sec();
-                        let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lbl)
-                                        .monospace()
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(255, 225, 130)),
-                                )
-                                .fill(Color32::from_rgb(115, 62, 14)),
-                            )
-                            .on_hover_text("Auto-CQ is running — click to stop immediately")
-                            .clicked()
-                        {
-                            self.ctrl.stop_auto_cq("Stopped from top bar");
-                        }
-                    }
-                });
-            });
+                    show_utc_clock_pill(ui);
+                },
+            );
+            self.show_logs_drawer = show_logs_local;
+            if open_report_local {
+                self.show_report_modal = true;
+                self.report_feedback_msg = None;
+            }
 
             ui.add_space(2.0);
 
@@ -1157,6 +1121,69 @@ impl OhfGuiApp {
                         Color32::from_rgb(45, 58, 82),
                         Color32::from_rgb(175, 215, 255),
                     );
+                }
+
+                // Dynamic alert buttons (Update / STOP AUTO-CQ) live in Row 2's wrapping flow so
+                // Row 1 never crowds or overlaps QSY controls on 920 px windows.
+                match &update_state {
+                    UpdateState::Available(rel) => {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{}", rel.version))
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(220, 255, 235)),
+                                )
+                                .fill(Color32::from_rgb(22, 98, 62)),
+                            )
+                            .on_hover_text(format!(
+                                "New version v{} available (current: v{CURRENT_VERSION}) — click to view & update",
+                                rel.version
+                            ))
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    }
+                    UpdateState::Downloading { version, .. }
+                    | UpdateState::LaunchingInstaller { version, .. } => {
+                        if ui
+                            .small_button(format!("Updating v{version}..."))
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    }
+                    UpdateState::ManualInstallReady { version, .. }
+                        if ui
+                            .small_button(format!("v{version} Ready"))
+                            .clicked() =>
+                    {
+                        self.show_update_modal = true;
+                    }
+                    _ => {}
+                }
+                if auto_cq.active {
+                    let rem = auto_cq.remaining_timeout_sec();
+                    let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(255, 225, 130)),
+                            )
+                            .fill(Color32::from_rgb(115, 62, 14)),
+                        )
+                        .on_hover_text("Auto-CQ is running — click to stop immediately")
+                        .clicked()
+                    {
+                        self.ctrl.stop_auto_cq("Stopped from top bar");
+                    }
                 }
             });
 
@@ -6826,6 +6853,52 @@ fn open_in_file_manager(path: &str) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+/// Prominent, compact live UTC clock badge for the top HUD bar (`HH:MM:SS UTC`).
+/// Schedules a 1 Hz repaint aligned to the next whole UTC second so it ticks cleanly even when
+/// the modem is idle or offline.
+fn show_utc_clock_pill(ui: &mut egui::Ui) -> egui::Response {
+    let now_utc = chrono::Utc::now();
+    let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
+    let ms_to_next_sec = (1000 - subsec_ms).clamp(50, 1000);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(ms_to_next_sec));
+
+    let label = now_utc.format("%H:%M:%S UTC").to_string();
+    egui::Frame::new()
+        .fill(Color32::from_rgb(16, 38, 58))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(72, 152, 215)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .monospace()
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::from_rgb(215, 245, 255)),
+                )
+                .extend(),
+            )
+        })
+        .response
+        .on_hover_ui(|ui| {
+            let utc_now = chrono::Utc::now();
+            let local_now = chrono::Local::now();
+            ui.label(
+                RichText::new(format!("UTC: {}", utc_now.format("%Y-%m-%d %H:%M:%S UTC")))
+                    .monospace(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Local: {}",
+                    local_now.format("%Y-%m-%d %H:%M:%S %:z")
+                ))
+                .monospace(),
+            );
+        })
+}
+
 fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(bg)
@@ -7088,6 +7161,157 @@ mod pending_tx_ui_tests {
                     "tab={tab:?} win_w={win_w}: content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn top_hud_utc_clock_visible_and_within_bounds() {
+        fn collect_texts(
+            shapes: &[egui::epaint::ClippedShape],
+        ) -> Vec<(String, usize, egui::Rect, egui::Rect)> {
+            fn walk(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, usize, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        out.push((
+                            ts.galley.text().to_owned(),
+                            ts.galley.rows.len(),
+                            ts.visual_bounding_rect(),
+                            clip,
+                        ));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, cs.clip_rect, &mut out);
+            }
+            out
+        }
+
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                Some("portable".into()),
+                wake,
+            ));
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                crate::demo_seed::seed_demo_state(&mut st);
+                st.update_state = UpdateState::Available(Box::new(ohf_app::ReleaseInfo {
+                    tag_name: "v0.7.0-beta.3".into(),
+                    version: "0.7.0-beta.3".into(),
+                    prerelease: true,
+                    published_at: "2026-12-28T01:00:00Z".into(),
+                    html_url: "https://example.invalid/release".into(),
+                    body: String::new(),
+                    setup_exe_name: None,
+                    setup_exe_url: None,
+                    portable_zip_name: None,
+                    portable_zip_url: None,
+                    checksums_url: None,
+                    unified_checksums_url: None,
+                    assets: Vec::new(),
+                }));
+                st.auto_cq.active = true;
+                st.auto_cq.started_at = Some(std::time::Instant::now());
+                st.auto_cq.timeout_min = 15;
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            let mut last_shapes = Vec::new();
+            let mut repaint_delay = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.show_top_hud(ui);
+                });
+                out.textures_delta.clear();
+                repaint_delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX);
+                last_shapes = out.shapes;
+            }
+            let texts = collect_texts(&last_shapes);
+            let (txt, rows, utc_rect, utc_clip) = texts
+                .iter()
+                .find(|(t, _, _, _)| {
+                    t.ends_with(" UTC") && t.len() == 12 && t.chars().nth(2) == Some(':')
+                })
+                .cloned()
+                .expect("UTC clock pill must be painted in top HUD");
+            assert_eq!(rows, 1, "win_w={win_w}: UTC clock '{txt}' must stay on 1 line");
+            assert!(
+                utc_rect.left() >= 0.0
+                    && utc_rect.right() <= win_w + 0.5
+                    && utc_rect.right() <= utc_clip.right() + 0.5,
+                "win_w={win_w}: UTC clock '{txt}' ({utc_rect:?}) overflowed top HUD / clip ({utc_clip:?})"
+            );
+            assert!(
+                repaint_delay <= std::time::Duration::from_secs(1),
+                "UTC clock must schedule a <= 1s repaint so it ticks live (got {repaint_delay:?})"
+            );
+
+            // Verify right-side Row 1 controls (UTC, Report, Logs) stay inside win_w and never
+            // overlap left-side controls (open-hf-2800, portable, QSY, dial MHz) even with
+            // Update + STOP AUTO-CQ active.
+            let report_rect = texts
+                .iter()
+                .find(|(t, _, _, _)| t == "Report")
+                .map(|(_, _, r, _)| *r)
+                .expect("Report button visible");
+            let logs_rect = texts
+                .iter()
+                .find(|(t, _, _, _)| t == "Logs")
+                .map(|(_, _, r, _)| *r)
+                .expect("Logs button visible");
+            assert!(
+                utc_rect.right() < report_rect.left() && report_rect.right() < logs_rect.left(),
+                "win_w={win_w}: expected [UTC] [Report] [Logs] order without overlap"
+            );
+            assert!(logs_rect.right() <= win_w + 0.5);
+            for (t, _, r, _) in &texts {
+                if matches!(t.as_str(), "open-hf-2800" | "portable" | "QSY")
+                    || t.ends_with(" MHz")
+                {
+                    for (rt_name, rt) in [
+                        ("UTC", utc_rect),
+                        ("Report", report_rect),
+                        ("Logs", logs_rect),
+                    ] {
+                        assert!(
+                            !r.intersects(rt),
+                            "win_w={win_w}: left HUD control '{t}' ({r:?}) overlaps right control '{rt_name}' ({rt:?})"
+                        );
+                    }
+                }
+            }
+            assert!(
+                texts.iter().any(|(t, _, r, _)| t.starts_with("Update v") && r.right() <= win_w + 0.5),
+                "win_w={win_w}: Update button must be visible inside win_w"
+            );
+            assert!(
+                texts.iter().any(|(t, _, r, _)| t.starts_with("STOP AUTO-CQ") && r.right() <= win_w + 0.5),
+                "win_w={win_w}: STOP AUTO-CQ button must be visible inside win_w"
+            );
         }
     }
 }

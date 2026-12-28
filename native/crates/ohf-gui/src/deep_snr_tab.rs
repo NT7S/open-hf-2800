@@ -11,7 +11,7 @@ use ohf_app::{
     colormap_rgb, config::DEFAULT_OHFD_DIRECTORY_URL, format_hop_dwell_label,
     ohfd_tier_max_offset_hz, AppController, ColormapKind, OhfdHopConfig, OhfdHopMode, OhfdHopPhase,
     OhfdOffsetPlan, OhfdPowerStep, OhfdRepeatConfig, OhfdRepeatPhase, OhfdRxRecord, OhfdTierPlan,
-    OhfdTxPowerMode,
+    OhfdTxPowerMode, OhfdTxRecord,
 };
 use ohf_proto::{
     dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
@@ -221,6 +221,7 @@ fn show_deep_snr_tab_contents(
     let mut deferred_pwr_setting: Option<(OhfdTxPowerMode, Option<i8>)> = None;
     let mut dump_clicked = false;
     let mut clear_log_clicked = false;
+    let mut clear_tx_log_clicked = false;
     let mut clear_wf_clicked = false;
     let mut set_slow_factor: Option<usize> = None;
 
@@ -249,6 +250,7 @@ fn show_deep_snr_tab_contents(
         colormap,
         peak_hold,
         records,
+        tx_records,
         igate_snap,
         rig_pwr_dbm,
         cfg_backoff_db,
@@ -270,6 +272,7 @@ fn show_deep_snr_tab_contents(
             .and_then(|l| l.ohfd_center_hz)
             .unwrap_or(st.config.ohfd_center_hz);
         let recs: Vec<OhfdRxRecord> = st.ohfd_rx_log.iter().rev().cloned().collect();
+        let tx_recs: Vec<OhfdTxRecord> = st.ohfd_tx_log.iter().rev().cloned().collect();
         let wf = &st.ohfd_waterfall;
         let mut hcfg = st.config.ohfd_hop.clone().sanitized();
         hcfg.sync_with_profile(&st.active_bandplan().profile);
@@ -298,6 +301,7 @@ fn show_deep_snr_tab_contents(
             st.config.colormap,
             st.config.peak_hold,
             recs,
+            tx_recs,
             ls.map(|l| {
                 (
                     l.igate_active.unwrap_or(false),
@@ -1535,123 +1539,109 @@ fn show_deep_snr_tab_contents(
 
     ui.add_space(4.0);
 
-    // 4. OHFD Heard / Decodes Table
-    egui::Sides::new().shrink_left().show(
-        ui,
-        |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Heard / Decodes ({})", records.len())).strong());
-                if let Some(lp) = log_path.as_deref() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("JSONL: {lp}"))
-                                .monospace()
-                                .size(10.0)
-                                .color(Color32::from_rgb(130, 150, 170)),
-                        )
-                        .wrap(),
-                    );
-                }
-            });
-        },
-        |ui| {
-            if ui.small_button("Clear List").clicked() {
-                clear_log_clicked = true;
-            }
-        },
-    );
-
+    // 4. OHFD Heard / Decodes (left) & Transmissions Sent (right)
+    let total_w = ui.available_width().min(viewport_w).max(320.0);
     let remaining_h =
         viewport_h - (ui.cursor().top() - content_top) - ui.spacing().item_spacing.y;
-    let heard_max_w = ui.available_width().min(viewport_w).max(320.0);
-    // The 9 fixed metadata columns + Grid spacing occupy ~565 px; give Payload the remaining width
-    // (minimum 220 px) and wrap long telemetry strings so 920 px windows never clip payloads.
-    let payload_wrap_w = (heard_max_w - 575.0).max(220.0);
-    let heard_scroll = if remaining_h >= 180.0 {
-        // Tall/desktop viewport: keep controls pinned and let the table fill all remaining height.
-        egui::ScrollArea::new([true, true])
-            .id_salt("ohfd_heard_scroll")
-            .max_width(heard_max_w)
-            .max_height(remaining_h)
-            .auto_shrink([false, true])
+    let side_by_side = total_w >= 720.0;
+    let heard_h = if side_by_side {
+        let sep_gap = 12.0_f32;
+        let spacing_x = ui.spacing().item_spacing.x;
+        let sep_total = 2.0 * spacing_x + sep_gap;
+        let left_w = ((total_w - sep_total) * 0.58).floor().max(240.0);
+        let right_w = (total_w - left_w - sep_total).max(200.0);
+        // Decide inner vertical scrolling ONCE for both panes so a wrapped JSONL header on the
+        // left never causes Heard and Sent to disagree on inner vs outer vertical scroll.
+        let use_inner_vscroll = remaining_h >= 220.0;
+        let pane_alloc_h = if use_inner_vscroll { remaining_h } else { 0.0 };
+        let mut h_left = 0.0_f32;
+        let mut sep_x = 0.0_f32;
+        let row_resp = ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, pane_alloc_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_width(left_w);
+                    ui.set_max_width(left_w);
+                    h_left = show_ohfd_heard_pane(
+                        ui,
+                        left_w,
+                        remaining_h,
+                        use_inner_vscroll,
+                        &records,
+                        log_path.as_deref(),
+                        &mut clear_log_clicked,
+                    );
+                },
+            );
+            let (sep_rect, _) =
+                ui.allocate_exact_size(Vec2::new(sep_gap, 1.0), Sense::hover());
+            sep_x = sep_rect.center().x;
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, pane_alloc_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_width(right_w);
+                    ui.set_max_width(right_w);
+                    let _ = show_ohfd_sent_pane(
+                        ui,
+                        right_w,
+                        remaining_h,
+                        use_inner_vscroll,
+                        &tx_records,
+                        &mut clear_tx_log_clicked,
+                    );
+                },
+            );
+        });
+        // Paint full-height vertical divider spanning whichever pane is taller.
+        let row_rect = row_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                Pos2::new(sep_x, row_rect.top()),
+                Pos2::new(sep_x, row_rect.bottom()),
+            ],
+            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        );
+        h_left
     } else {
-        // Compact laptop viewport: avoid nested vertical ScrollArea fighting trackpad/wheel scroll
-        // with the outer tab ScrollArea; keep horizontal scrolling bounded to viewport width.
-        egui::ScrollArea::new([true, false])
-            .id_salt("ohfd_heard_scroll")
-            .max_width(heard_max_w)
-            .auto_shrink([false, true])
+        // Stacked narrow layout: budget the separator and derive Sent's height from remaining
+        // viewport space after Heard renders so tall stacked viewports never overflow vertically.
+        let use_inner_vscroll = remaining_h >= 320.0;
+        let sep_h = 18.0_f32;
+        let heard_rem = if use_inner_vscroll {
+            ((remaining_h - sep_h) * 0.52).max(120.0)
+        } else {
+            0.0
+        };
+        let h_left = show_ohfd_heard_pane(
+            ui,
+            total_w,
+            heard_rem,
+            use_inner_vscroll,
+            &records,
+            log_path.as_deref(),
+            &mut clear_log_clicked,
+        );
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let sent_rem = if use_inner_vscroll {
+            (viewport_h - (ui.cursor().top() - content_top) - ui.spacing().item_spacing.y)
+                .max(100.0)
+        } else {
+            0.0
+        };
+        let _ = show_ohfd_sent_pane(
+            ui,
+            total_w,
+            sent_rem,
+            use_inner_vscroll,
+            &tx_records,
+            &mut clear_tx_log_clicked,
+        );
+        h_left
     };
-    let heard_out = heard_scroll.show(ui, |ui| {
-        if records.is_empty() {
-            ui.scope(|ui| {
-                ui.set_max_width((heard_max_w - 8.0).max(120.0));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...",
-                        )
-                        .color(Color32::from_rgb(145, 160, 180)),
-                    )
-                    .wrap(),
-                );
-            });
-            return;
-        }
-        egui::Grid::new("ohfd_heard_table")
-            .num_columns(10)
-            .striped(true)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                for h in [
-                    "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
-                    "Audio Hz", "Payload",
-                ] {
-                    ui.label(RichText::new(h).strong().monospace().size(10.5));
-                }
-                ui.end_row();
-
-                for r in &records {
-                    let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
-                    let pwr = r
-                        .power_dbm
-                        .map(|p| format!("{p:+} dBm"))
-                        .unwrap_or_else(|| "N/A".to_owned());
-                    ui.label(RichText::new(ts).monospace().size(10.5));
-                    ui.label(
-                        RichText::new(&r.tier)
-                            .monospace()
-                            .size(10.5)
-                            .color(Color32::from_rgb(245, 195, 85)),
-                    );
-                    ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
-                    ui.label(
-                        RichText::new(r.grid.as_deref().unwrap_or("NO_FIX"))
-                            .monospace()
-                            .size(10.5),
-                    );
-                    ui.label(RichText::new(pwr).monospace().size(10.5));
-                    ui.label(RichText::new(format!("{:+.1} dB", r.snr_2500_db)).monospace().size(10.5));
-                    ui.label(
-                        RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min))
-                            .monospace()
-                            .size(10.5),
-                    );
-                    ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
-                    ui.label(RichText::new(format!("{:.1}", r.carrier_hz)).monospace().size(10.5));
-                    ui.scope(|ui| {
-                        ui.set_max_width(payload_wrap_w);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(r.payload_summary()).monospace().size(10.5),
-                            )
-                            .wrap(),
-                        );
-                    });
-                    ui.end_row();
-                }
-            });
-    });
 
     // Apply deferred actions outside locks
     if let Some(fac) = set_slow_factor {
@@ -1663,6 +1653,9 @@ fn show_deep_snr_tab_contents(
     }
     if clear_log_clicked {
         ctrl.clear_ohfd_rx_log();
+    }
+    if clear_tx_log_clicked {
+        ctrl.clear_ohfd_tx_log();
     }
     if let Some((en, hz)) = deferred_cfg {
         ctrl.set_ohfd_config_live(en, hz, None);
@@ -1697,7 +1690,328 @@ fn show_deep_snr_tab_contents(
     if dump_clicked {
         ctrl.dump_ohfd_capture();
     }
+    heard_h
+}
+
+fn ohfd_tx_state_style(state: &str) -> (&'static str, Color32) {
+    match state {
+        "sending" => ("SENDING", Color32::from_rgb(255, 200, 95)),
+        "sent" => ("SENT", Color32::from_rgb(120, 230, 155)),
+        "aborted" => ("ABORTED", Color32::from_rgb(245, 180, 95)),
+        "failed" => ("FAILED", Color32::from_rgb(255, 115, 110)),
+        _ => ("TX", Color32::from_rgb(180, 195, 215)),
+    }
+}
+
+fn show_ohfd_heard_pane(
+    ui: &mut egui::Ui,
+    pane_w: f32,
+    remaining_h: f32,
+    inner_vscroll: bool,
+    records: &[OhfdRxRecord],
+    log_path: Option<&str>,
+    clear_log_clicked: &mut bool,
+) -> f32 {
+    let pane_top = ui.cursor().top();
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Heard / Decodes ({})", records.len())).strong());
+                if let Some(lp) = log_path {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("JSONL: {lp}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(Color32::from_rgb(130, 150, 170)),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        },
+        |ui| {
+            if ui.small_button("Clear List").clicked() {
+                *clear_log_clicked = true;
+            }
+        },
+    );
+
+    let header_h = (ui.cursor().top() - pane_top).max(0.0);
+    let scroll_h = (remaining_h - header_h - ui.spacing().item_spacing.y).max(100.0);
+    let payload_wrap_w = (pane_w - 575.0).max(200.0);
+    let heard_scroll = if inner_vscroll {
+        egui::ScrollArea::new([true, true])
+            .id_salt("ohfd_heard_scroll")
+            .max_width(pane_w)
+            .max_height(scroll_h)
+            .auto_shrink([false, true])
+    } else {
+        egui::ScrollArea::new([true, false])
+            .id_salt("ohfd_heard_scroll")
+            .max_width(pane_w)
+            .auto_shrink([false, true])
+    };
+    let heard_out = heard_scroll.show(ui, |ui| {
+        if records.is_empty() {
+            ui.scope(|ui| {
+                ui.set_max_width((pane_w - 8.0).max(120.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "No OHFD decodes yet. Listening asynchronously across the 200 Hz sub-band...",
+                        )
+                        .color(Color32::from_rgb(145, 160, 180)),
+                    )
+                    .wrap(),
+                );
+            });
+            return;
+        }
+        egui::Grid::new("ohfd_heard_table")
+            .num_columns(10)
+            .striped(true)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                for h in [
+                    "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage",
+                    "Audio Hz", "Payload",
+                ] {
+                    ui.label(RichText::new(h).strong().monospace().size(10.5));
+                }
+                ui.end_row();
+
+                for r in records {
+                    let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
+                    let pwr = r
+                        .power_dbm
+                        .map(|p| format!("{p:+} dBm"))
+                        .unwrap_or_else(|| "N/A".to_owned());
+                    ui.label(RichText::new(ts).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(&r.tier)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(245, 195, 85)),
+                    );
+                    ui.label(RichText::new(&r.full_callsign).monospace().strong().size(10.5));
+                    ui.label(
+                        RichText::new(r.grid.as_deref().unwrap_or("NO_FIX"))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(pwr).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(format!("{:+.1} dB", r.snr_2500_db))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(
+                        RichText::new(format!("{:+.2} Hz/m", r.drift_hz_per_min))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.label(RichText::new(&r.decoder_stage).monospace().size(10.5));
+                    ui.label(
+                        RichText::new(format!("{:.1}", r.carrier_hz))
+                            .monospace()
+                            .size(10.5),
+                    );
+                    ui.scope(|ui| {
+                        ui.set_max_width(payload_wrap_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(r.payload_summary()).monospace().size(10.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.end_row();
+                }
+            });
+    });
     heard_out.inner_rect.height()
+}
+
+fn show_ohfd_sent_pane(
+    ui: &mut egui::Ui,
+    pane_w: f32,
+    remaining_h: f32,
+    inner_vscroll: bool,
+    tx_records: &[OhfdTxRecord],
+    clear_tx_log_clicked: &mut bool,
+) -> f32 {
+    let pane_top = ui.cursor().top();
+    let sent_ok = tx_records.iter().filter(|r| r.state == "sent").count();
+    let failed_cnt = tx_records
+        .iter()
+        .filter(|r| matches!(r.state.as_str(), "aborted" | "failed"))
+        .count();
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Transmissions Sent ({})", tx_records.len())).strong(),
+                );
+                if failed_cnt > 0 {
+                    ui.label(
+                        RichText::new(format!("({sent_ok} sent · {failed_cnt} err)"))
+                            .small()
+                            .color(Color32::from_rgb(245, 180, 100)),
+                    );
+                }
+            });
+        },
+        |ui| {
+            if ui.small_button("Clear TX").clicked() {
+                *clear_tx_log_clicked = true;
+            }
+        },
+    );
+
+    let header_h = (ui.cursor().top() - pane_top).max(0.0);
+    let scroll_h = (remaining_h - header_h - ui.spacing().item_spacing.y).max(100.0);
+    let payload_wrap_w = (pane_w - 430.0).max(160.0);
+    let sent_scroll = if inner_vscroll {
+        egui::ScrollArea::new([true, true])
+            .id_salt("ohfd_sent_scroll")
+            .max_width(pane_w)
+            .max_height(scroll_h)
+            .auto_shrink([false, true])
+    } else {
+        egui::ScrollArea::new([true, false])
+            .id_salt("ohfd_sent_scroll")
+            .max_width(pane_w)
+            .auto_shrink([false, true])
+    };
+    let sent_out = sent_scroll.show(ui, |ui| {
+        if tx_records.is_empty() {
+            ui.scope(|ui| {
+                ui.set_max_width((pane_w - 8.0).max(120.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("No OHFD transmissions sent yet.")
+                            .color(Color32::from_rgb(145, 160, 180)),
+                    )
+                    .wrap(),
+                );
+            });
+            return;
+        }
+        egui::Grid::new("ohfd_sent_table")
+            .num_columns(9)
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for h in [
+                    "UTC", "Status", "Tier", "Band", "Pwr / Drive", "Tone Hz", "Dur", "Src",
+                    "Payload",
+                ] {
+                    ui.label(RichText::new(h).strong().monospace().size(10.5));
+                }
+                ui.end_row();
+
+                for r in tx_records {
+                    let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc);
+                    let ts_tip = match r.completed_utc.as_deref() {
+                        Some(done) => format!("Started: {}\nFinished: {}", r.ts_utc, done),
+                        None => format!("Started: {}", r.ts_utc),
+                    };
+                    ui.label(RichText::new(ts).monospace().size(10.5))
+                        .on_hover_text(ts_tip);
+
+                    let (st_lbl, st_col) = ohfd_tx_state_style(&r.state);
+                    let st_resp = ui.label(
+                        RichText::new(st_lbl)
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(st_col),
+                    );
+                    if let Some(reason) = r.reason.as_deref() {
+                        st_resp.on_hover_text(reason);
+                    }
+
+                    ui.label(
+                        RichText::new(&r.tier)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(245, 195, 85)),
+                    );
+
+                    let band_lbl = r.band_label();
+                    let band_tip = match (r.dial_freq_hz, r.rf_freq_hz) {
+                        (Some(d), Some(rf)) => {
+                            format!("Dial: {:.4} MHz\nRF tone0: {:.6} MHz", d / 1e6, rf / 1e6)
+                        }
+                        (Some(d), None) => format!("Dial: {:.4} MHz", d / 1e6),
+                        _ => "Dial frequency unavailable".to_owned(),
+                    };
+                    ui.label(RichText::new(band_lbl).monospace().size(10.5))
+                        .on_hover_text(band_tip);
+
+                    let pwr_str = match r.power_dbm {
+                        Some(p) => format!("{p:+}dBm"),
+                        None => "N/A".to_owned(),
+                    };
+                    let drive_str = format_ohfd_drive_db(r.tx_backoff_db);
+                    ui.label(
+                        RichText::new(format!("{pwr_str} ({drive_str})"))
+                            .monospace()
+                            .size(10.5),
+                    );
+
+                    let tone_str = if r.tone0_hz > 0.0 {
+                        format!("{:.1}", r.tone0_hz)
+                    } else {
+                        "--".to_owned()
+                    };
+                    ui.label(RichText::new(tone_str).monospace().size(10.5))
+                        .on_hover_text(format!(
+                            "Tone-0 audio frequency · seq={} · call={}{}",
+                            r.seq,
+                            r.full_callsign,
+                            r.grid
+                                .as_deref()
+                                .map(|g| format!(" · grid={g}"))
+                                .unwrap_or_default()
+                        ));
+
+                    let dur_str = if r.duration_sec > 0.05 {
+                        format!("{:.1}s", r.duration_sec)
+                    } else {
+                        "--".to_owned()
+                    };
+                    ui.label(RichText::new(dur_str).monospace().size(10.5));
+
+                    let src_lbl = r.source.as_deref().unwrap_or("Daemon");
+                    ui.label(
+                        RichText::new(src_lbl)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(155, 185, 210)),
+                    );
+
+                    let mut payload_txt = r.payload_summary();
+                    if let Some(reason) = r.reason.as_deref() {
+                        if !reason.is_empty() {
+                            payload_txt.push_str(&format!(" — {reason}"));
+                        }
+                    }
+                    ui.scope(|ui| {
+                        ui.set_max_width(payload_wrap_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(payload_txt).monospace().size(10.5))
+                                .wrap(),
+                        );
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+    sent_out.inner_rect.height()
 }
 
 #[cfg(test)]
@@ -2117,11 +2431,11 @@ mod tests {
             ctrl
         };
 
-        // 1. Minimum supported window (920 x 620) with HUD + 270 px RF deck + tab bar:
+        // 1. Wide desktop (1440 x 820) with side-by-side Heard + Transmissions Sent panes:
         //    Hop Bands becomes visible on vertical scroll, and the wide payload wraps cleanly
-        //    inside the 920 px viewport with zero right-edge clipping.
+        //    inside the left Heard pane with zero right-edge clipping.
         {
-            let mut h = DeepSnrTestHarness::new(make_ctrl(), 920.0, 620.0);
+            let mut h = DeepSnrTestHarness::new(make_ctrl(), 1440.0, 820.0);
             let (_, _, tab_rect) = h.run_frame(vec![]);
             let _ = h.run_frame(vec![]);
 
@@ -2152,25 +2466,25 @@ mod tests {
             }
             assert!(
                 hop_bands_visible,
-                "Hop Bands header must become visible inside 920x620 tab_rect ({tab_rect:?})"
+                "Hop Bands header must become visible inside 1440x820 tab_rect ({tab_rect:?})"
             );
             let (p_rect, p_clip) = find_painted_text_rects(&shapes, wide_marker)
                 .into_iter()
                 .find(|(r, c)| r.intersects(*c))
-                .expect("wrapped wide payload must be visibly painted at 920x620");
+                .expect("wrapped wide payload must be visibly painted at 1440x820");
             assert!(
                 p_rect.right() <= p_clip.right() + 2.0 && p_rect.right() <= tab_rect.right() + 2.0,
-                "wrapped wide payload right edge ({:.1}) must fit completely inside 920 px viewport ({:.1})",
+                "wrapped wide payload right edge ({:.1}) must fit completely inside Heard clip ({:.1})",
                 p_rect.right(),
-                tab_rect.right()
+                p_clip.right()
             );
         }
 
-        // 2. Sub-minimum narrow width (700 x 620, narrower than 9 fixed columns + min payload):
-        //    Verify horizontal trackpad wheel over the visible row scrolls the overflowed right
-        //    edge cleanly inside the clip rect.
+        // 2. Minimum supported window (920 x 620) with side-by-side Heard + Transmissions Sent:
+        //    Verify horizontal trackpad wheel over the left Heard table scrolls the overflowed
+        //    payload right edge cleanly inside its clip rect without disturbing the right pane.
         {
-            let mut h = DeepSnrTestHarness::new(make_ctrl(), 700.0, 620.0);
+            let mut h = DeepSnrTestHarness::new(make_ctrl(), 920.0, 620.0);
             let (_, _, tab_rect) = h.run_frame(vec![]);
             let _ = h.run_frame(vec![]);
 
@@ -2189,30 +2503,31 @@ mod tests {
                 let (s, _, _) = h.run_frame(vec![]);
                 shapes = s;
             }
-            let (p_before, c_before) = find_painted_text_rects(&shapes, wide_marker)
-                .first()
-                .copied()
-                .expect("wide payload painted at 700x620");
+            // Scroll horizontally over the visible NT7S-WIDE row inside the left Heard pane
+            // and verify the wrapped wide payload becomes visibly painted inside its clip rect.
+            let (call_r, call_c) = find_painted_text_rects(&shapes, "NT7S-WIDE")
+                .into_iter()
+                .find(|(r, c)| r.intersects(*c))
+                .expect("NT7S-WIDE row must be visibly painted at 920x620");
             assert!(
-                p_before.right() > c_before.right() + 20.0,
-                "expected 700 px viewport to overflow payload right edge ({:.1} > {:.1})",
-                p_before.right(),
-                c_before.right()
+                find_painted_text_rects(&shapes, wide_marker)
+                    .into_iter()
+                    .all(|(r, c)| r.right() > c.right() + 10.0),
+                "expected 920 px side-by-side Heard pane to need horizontal scroll for wide payload"
             );
 
             let hover = egui::pos2(
-                c_before.center().x,
-                p_before
+                call_c.center().x,
+                call_r
                     .center()
                     .y
-                    .clamp(c_before.top() + 4.0, c_before.bottom() - 4.0),
+                    .clamp(call_c.top() + 4.0, call_c.bottom() - 4.0),
             );
-            let needed_dx = (p_before.right() - c_before.right()) + 80.0;
             let _ = h.run_frame(vec![
                 egui::Event::PointerMoved(hover),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(-needed_dx, 0.0),
+                    delta: egui::vec2(-500.0, 0.0),
                     modifiers: egui::Modifiers::NONE,
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Trackpad,
@@ -2223,14 +2538,13 @@ mod tests {
                 shapes = s;
             }
             let (p_after, c_after) = find_painted_text_rects(&shapes, wide_marker)
-                .first()
-                .copied()
-                .expect("wide payload painted after horizontal scroll at 700x620");
+                .into_iter()
+                .find(|(r, c)| r.intersects(*c))
+                .expect("wide payload must be visibly painted after horizontal scroll at 920x620");
             assert!(
                 p_after.right() <= c_after.right() + 2.0,
-                "horizontal scroll on compact 700x620 viewport must bring wide payload ({:.1}, was {:.1}) inside clip ({:.1})",
+                "horizontal scroll on compact 920x620 Heard pane must bring wide payload ({:.1}) inside clip ({:.1})",
                 p_after.right(),
-                p_before.right(),
                 c_after.right()
             );
         }
@@ -2421,6 +2735,39 @@ mod tests {
                 }
             }
             seed_ohfd_records(&ctrl, 3);
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                for (tx_id, state, tier, dial, reason, src) in [
+                    (1u64, "sent", "OHFD30", 14_085_000.0, None, Some("Single")),
+                    (2, "aborted", "OHFD60", 10_145_000.0, Some("Aborted by operator"), Some("Repeat")),
+                    (3, "failed", "OHFD120", 7_044_000.0, Some("Channel busy"), Some("Hop")),
+                ] {
+                    st.ohfd_tx_log.push_back(OhfdTxRecord {
+                        conn_epoch: 1,
+                        tx_id,
+                        state: state.to_owned(),
+                        ts_utc: "2026-12-27T23:55:00Z".to_owned(),
+                        completed_utc: Some("2026-12-27T23:55:28Z".to_owned()),
+                        tier: tier.to_owned(),
+                        full_callsign: "NT7S".to_owned(),
+                        grid: Some("CN85kc".to_owned()),
+                        power_dbm: Some(30),
+                        tx_backoff_db: 10.0,
+                        seq: tx_id as u8,
+                        schema: 0,
+                        payload: ohf_app::serde_json::from_str(
+                            r#"{"kind":"beacon","caps":0,"tag":"POTA"}"#,
+                        )
+                        .unwrap(),
+                        tone0_hz: 2584.2,
+                        dial_freq_hz: Some(dial),
+                        rf_freq_hz: Some(dial + 2584.2),
+                        duration_sec: 27.5,
+                        reason: reason.map(str::to_owned),
+                        source: src.map(str::to_owned),
+                    });
+                }
+            }
             let mut h = DeepSnrTestHarness::new(ctrl, c.win_w, c.win_h);
             if c.arm_confirm {
                 h.tab.hop_tx_confirm_until = Some(Instant::now() + Duration::from_secs(4));
@@ -2467,7 +2814,10 @@ mod tests {
 
             let mut seen_bands = std::collections::BTreeSet::new();
             let mut seen_period_pills = std::collections::BTreeSet::new();
-            let mut seen_clear = false;
+            let mut seen_clear_rect: Option<egui::Rect> = None;
+            let mut seen_clear_tx = false;
+            let mut seen_sent_hdr_rect: Option<egui::Rect> = None;
+            let mut seen_heard_hdr_rect: Option<egui::Rect> = None;
             let mut seen_ohfd_link = false;
             let mut seen_hop_btn = false;
             let mut seen_tx_btn = false;
@@ -2521,12 +2871,43 @@ mod tests {
                 max_scroll = (cur_so.content_size.y - cur_so.inner_rect.height()).max(0.0);
                 scrolled_y = cur_so.state.clamped_offset().y;
 
-                // Anchor table cutoff to the Heard table column header ("UTC") rather than
-                // "Clear List", so multi-line wrapped JSONL paths are fully verified.
+                // Pane-aware table-body cutoffs: in side-by-side mode, Heard's wrapped JSONL lines
+                // can extend below Sent's "UTC" column header, so match each table body by BOTH
+                // vertical AND horizontal pane bounds.
                 let texts = all_painted_texts(&shapes);
+                let sent_hdr_rect_step = texts
+                    .iter()
+                    .find(|(t, r, _)| {
+                        t.starts_with("Transmissions Sent") && r.top() >= tab_rect.top() - 1.0
+                    })
+                    .map(|(_, r, _)| *r);
+                let is_side_by_side_step = c.win_w >= 768.0;
+                let split_x = sent_hdr_rect_step
+                    .map(|r| r.left() - 2.0)
+                    .unwrap_or(f32::INFINITY);
                 let heard_table_top = texts
                     .iter()
-                    .filter(|(t, r, _)| t == "UTC" && r.top() >= tab_rect.top() - 1.0)
+                    .filter(|(t, r, _)| {
+                        t == "UTC"
+                            && r.top() >= tab_rect.top() - 1.0
+                            && (!is_side_by_side_step || r.left() < split_x)
+                    })
+                    .map(|(_, r, _)| r.top() - 1.0)
+                    .fold(f32::INFINITY, f32::min);
+                let sent_hdr_top = sent_hdr_rect_step
+                    .map(|r| r.top() - 1.0)
+                    .unwrap_or(f32::INFINITY);
+                let sent_table_top = texts
+                    .iter()
+                    .filter(|(t, r, _)| {
+                        t == "UTC"
+                            && r.top() >= tab_rect.top() - 1.0
+                            && if is_side_by_side_step {
+                                r.left() >= split_x
+                            } else {
+                                r.top() > sent_hdr_top
+                            }
+                    })
                     .map(|(_, r, _)| r.top() - 1.0)
                     .fold(f32::INFINITY, f32::min);
 
@@ -2537,7 +2918,17 @@ mod tests {
                     if !vert_vis || r.top() < tab_rect.top() - 1.0 {
                         continue;
                     }
-                    if r.top() >= heard_table_top {
+                    let in_heard_table = if is_side_by_side_step {
+                        r.left() < split_x && r.top() >= heard_table_top
+                    } else {
+                        r.top() >= heard_table_top && r.top() < sent_hdr_top
+                    };
+                    let in_sent_table = if is_side_by_side_step {
+                        r.left() >= split_x && r.top() >= sent_table_top
+                    } else {
+                        r.top() >= sent_table_top
+                    };
+                    if in_heard_table || in_sent_table {
                         continue;
                     }
                     assert!(
@@ -2558,7 +2949,16 @@ mod tests {
                         seen_period_pills.insert(text.clone());
                     }
                     if text == "Clear List" {
-                        seen_clear = true;
+                        seen_clear_rect = Some(*r);
+                    }
+                    if text == "Clear TX" {
+                        seen_clear_tx = true;
+                    }
+                    if text.starts_with("Heard / Decodes") {
+                        seen_heard_hdr_rect = Some(*r);
+                    }
+                    if text.starts_with("Transmissions Sent") {
+                        seen_sent_hdr_rect = Some(*r);
                     }
                     if text.contains("ohfd.org") {
                         seen_ohfd_link = true;
@@ -2599,7 +2999,25 @@ mod tests {
                     "expected Sr/Dy/Ss/Nt pills visible in CoordinatedUtc, saw {seen_period_pills:?}"
                 );
             }
-            assert!(seen_clear, "win={}x{}: Clear List must be visible", c.win_w, c.win_h);
+            let clear_list_r = seen_clear_rect.expect("Clear List must be visible");
+            assert!(seen_clear_tx, "win={}x{}: Clear TX must be visible", c.win_w, c.win_h);
+            let heard_r = seen_heard_hdr_rect.expect("Heard / Decodes header must be visible");
+            let sent_r = seen_sent_hdr_rect.expect("Transmissions Sent header must be visible");
+            if c.win_w >= 768.0 {
+                assert!(
+                    sent_r.left() > heard_r.right() && clear_list_r.right() < sent_r.left(),
+                    "win={}x{}: Transmissions Sent ({sent_r:?}) should sit strictly right of Heard ({heard_r:?}) and Clear List ({clear_list_r:?})",
+                    c.win_w,
+                    c.win_h
+                );
+            } else {
+                assert!(
+                    sent_r.top() > heard_r.bottom(),
+                    "win={}x{}: Transmissions Sent ({sent_r:?}) should stack cleanly below Heard / Decodes ({heard_r:?}) on sub-720 px width",
+                    c.win_w,
+                    c.win_h
+                );
+            }
             assert!(seen_ohfd_link, "win={}x{}: ohfd.org link must be visible", c.win_w, c.win_h);
             assert!(seen_hop_btn, "win={}x{}: {expected_hop_btn} must be visible", c.win_w, c.win_h);
             assert!(seen_rep_btn, "win={}x{}: {expected_rep_btn} must be visible", c.win_w, c.win_h);
@@ -2746,5 +3164,173 @@ mod tests {
             empty_r.right(),
             tab_rect.right()
         );
+        let (empty_tx_r, empty_tx_c) = all_painted_texts(&shapes)
+            .into_iter()
+            .find(|(t, r, c)| t.contains("No OHFD transmissions sent yet") && r.bottom() > c.top() && r.top() < c.bottom())
+            .map(|(_, r, c)| (r, c))
+            .expect("empty-state TX placeholder must be visible at bottom of 500x620 viewport");
+        assert!(
+            empty_tx_r.right() <= tab_rect.right() + 1.5
+                && empty_tx_r.right() <= empty_tx_c.right() + 1.5,
+            "empty-state TX placeholder right edge ({:.1}) overflowed 500 px viewport ({:.1})",
+            empty_tx_r.right(),
+            tab_rect.right()
+        );
+    }
+
+    #[test]
+    fn deep_snr_tab_sent_pane_asymmetric_tall_intermediate_stacked_and_hscroll() {
+        let seed_tx_rows = |ctrl: &AppController, n: usize, long_reason: Option<&str>| {
+            let mut st = ctrl.state.lock().unwrap();
+            for i in 0..n {
+                st.ohfd_tx_log.push_back(OhfdTxRecord {
+                    conn_epoch: 1,
+                    tx_id: (i + 1) as u64,
+                    state: if i % 5 == 0 && long_reason.is_some() {
+                        "failed".to_owned()
+                    } else {
+                        "sent".to_owned()
+                    },
+                    ts_utc: format!("2026-12-28T01:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                    completed_utc: Some("2026-12-28T01:59:59Z".to_owned()),
+                    tier: "OHFD30".to_owned(),
+                    full_callsign: "NT7S".to_owned(),
+                    grid: Some("CN85kc".to_owned()),
+                    power_dbm: Some(30),
+                    tx_backoff_db: 10.0,
+                    seq: (i % 8) as u8,
+                    schema: 0,
+                    payload: ohf_app::serde_json::from_str(
+                        r#"{"kind":"beacon","caps":0,"tag":"POTA"}"#,
+                    )
+                    .unwrap(),
+                    tone0_hz: 2584.2,
+                    dial_freq_hz: Some(14_085_000.0),
+                    rf_freq_hz: Some(14_087_584.2),
+                    duration_sec: 27.5,
+                    reason: if i % 5 == 0 {
+                        long_reason.map(str::to_owned)
+                    } else {
+                        None
+                    },
+                    source: Some("Repeat".to_owned()),
+                });
+            }
+        };
+
+        // 1. Asymmetric tall desktop: 30 Sent rows, 0 Heard rows -> no outer vertical overflow.
+        {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            seed_tx_rows(&ctrl, 30, None);
+            let mut h = DeepSnrTestHarness::new(ctrl, 1440.0, 1260.0);
+            let mut so = None;
+            for _ in 0..3 {
+                let (_, out, _) = h.run_frame(vec![]);
+                so = Some(out);
+            }
+            let so = so.unwrap();
+            assert!(
+                so.content_size.y <= so.inner_rect.height() + 4.0,
+                "tall desktop with 30 Sent / 0 Heard should not overflow outer scroll (content={:.1}, viewport={:.1})",
+                so.content_size.y,
+                so.inner_rect.height()
+            );
+        }
+
+        // 2. Tall stacked viewport (560 x 1360, remaining_h >= 320 after wrapped narrow controls):
+        //    both stacked panes fit inside the viewport without overflowing the outer ScrollArea.
+        {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            seed_ohfd_records(&ctrl, 25);
+            seed_tx_rows(&ctrl, 25, None);
+            let mut h = DeepSnrTestHarness::new(ctrl, 560.0, 1360.0);
+            let mut so = None;
+            for _ in 0..3 {
+                let (_, out, _) = h.run_frame(vec![]);
+                so = Some(out);
+            }
+            let so = so.unwrap();
+            assert!(
+                so.content_size.y <= so.inner_rect.height() + 6.0,
+                "tall stacked 560x1360 viewport must not overflow outer scroll (content={:.1}, viewport={:.1})",
+                so.content_size.y,
+                so.inner_rect.height()
+            );
+        }
+
+        // 3. Independent horizontal scroll of Transmissions Sent at 920 x 620 reveals a long
+        //    trailing failure marker cleanly inside the right pane's clip rect.
+        {
+            let marker = "SENT_REASON_END_MARKER";
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            seed_ohfd_records(&ctrl, 3);
+            seed_tx_rows(&ctrl, 4, Some(marker));
+            let mut h = DeepSnrTestHarness::new(ctrl, 920.0, 620.0);
+            let (_, _, tab_rect) = h.run_frame(vec![]);
+            let _ = h.run_frame(vec![]);
+            let _ = h.run_frame(vec![
+                egui::Event::PointerMoved(tab_rect.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -600.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ]);
+            let mut shapes = Vec::new();
+            for _ in 0..12 {
+                let (s, _, _) = h.run_frame(vec![]);
+                shapes = s;
+            }
+            let (st_r, st_c) = all_painted_texts(&shapes)
+                .into_iter()
+                .find(|(t, r, c)| t == "FAILED" && r.intersects(*c))
+                .map(|(_, r, c)| (r, c))
+                .expect("FAILED row must be visibly painted inside Transmissions Sent pane");
+            let hover = egui::pos2(
+                st_c.center().x,
+                st_r.center().y.clamp(st_c.top() + 4.0, st_c.bottom() - 4.0),
+            );
+            let _ = h.run_frame(vec![
+                egui::Event::PointerMoved(hover),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-500.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ]);
+            for _ in 0..12 {
+                let (s, _, _) = h.run_frame(vec![]);
+                shapes = s;
+            }
+            let (m_r, m_c) = find_painted_text_rects(&shapes, marker)
+                .into_iter()
+                .find(|(r, c)| r.intersects(*c))
+                .expect("horizontal scroll over Transmissions Sent must reveal failure reason marker");
+            assert!(
+                m_r.right() <= m_c.right() + 2.0 && m_r.right() <= tab_rect.right() + 2.0,
+                "scrolled Sent reason right edge ({:.1}) must stay inside clip ({:.1})",
+                m_r.right(),
+                m_c.right()
+            );
+        }
     }
 }

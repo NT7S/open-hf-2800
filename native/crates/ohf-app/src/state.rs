@@ -644,6 +644,138 @@ pub struct OhfdRxRecord {
     pub raw_hex: String,
 }
 
+/// Human-readable one-line summary of an OHFD payload (`schema` + JSON object), shared by
+/// both `OhfdRxRecord` (Heard list) and `OhfdTxRecord` (Transmissions Sent list).
+pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> String {
+    let p = payload;
+    match p.get("kind").and_then(serde_json::Value::as_str) {
+        Some("beacon") => {
+            let tag = p.get("tag").and_then(serde_json::Value::as_str).unwrap_or("");
+            if tag.is_empty() {
+                "BEACON".to_owned()
+            } else {
+                format!("BEACON tag={tag}")
+            }
+        }
+        Some("short_text") => {
+            let txt = p.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+            format!("TXT: {txt}")
+        }
+        Some("balloon") => {
+            let alt = p
+                .get("altitude_m")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}m"))
+                .unwrap_or_else(|| "?".into());
+            let tc = p
+                .get("temp_c")
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| format!("{v}C"))
+                .unwrap_or_else(|| "?".into());
+            let mv = p
+                .get("voltage_mv")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{:.2}V", v as f64 / 1000.0))
+                .unwrap_or_else(|| "?".into());
+            format!("BLN {alt} {tc} {mv}")
+        }
+        Some("weather") => {
+            let tc = p
+                .get("temp_c")
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| format!("{v}C"))
+                .unwrap_or_else(|| "?".into());
+            let hp = p
+                .get("pressure_hpa")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}hPa"))
+                .unwrap_or_else(|| "?".into());
+            let rh = p
+                .get("humidity_pct")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "?".into());
+            format!("WX {tc} {hp} {rh}")
+        }
+        Some("aprs_telemetry") => format!(
+            "APRS T# {}",
+            p.get("ch")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".into())
+        ),
+        Some("extended_call") => format!(
+            "EXT {}",
+            p.get("call_suffix")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        ),
+        Some("precision_pos") => format!(
+            "POS {}/{}",
+            p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        ),
+        Some("raw") => format!(
+            "RAW {}",
+            p.get("bits38_hex")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        ),
+        _ => format!("S{schema}"),
+    }
+}
+
+/// Outgoing Deep-SNR (`OHFD30` / `OHFD60` / `OHFD120`) transmission entry shown in the
+/// Deep-SNR tab's Transmissions Sent list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OhfdTxRecord {
+    /// Connection epoch (`AppState::conn_epoch`) that produced this entry (`0` for demo/offline),
+    /// scoping `tx_id` matching so a daemon restart resetting `next_tx_id = 1` never collides with
+    /// an earlier session's records.
+    pub conn_epoch: u64,
+    /// Daemon-assigned monotonic TX ID (`0` for locally recorded rejections or legacy daemons).
+    pub tx_id: u64,
+    /// `"sending"`, `"sent"`, `"aborted"`, or `"failed"`.
+    pub state: String,
+    /// UTC start timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub ts_utc: String,
+    /// UTC completion timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when finished.
+    pub completed_utc: Option<String>,
+    pub tier: String,
+    pub full_callsign: String,
+    pub grid: Option<String>,
+    pub power_dbm: Option<i8>,
+    pub tx_backoff_db: f32,
+    pub seq: u8,
+    pub schema: u8,
+    pub payload: serde_json::Value,
+    pub tone0_hz: f32,
+    pub dial_freq_hz: Option<f64>,
+    pub rf_freq_hz: Option<f64>,
+    pub duration_sec: f32,
+    pub reason: Option<String>,
+    /// Trigger source (`"Single"`, `"Repeat"`, `"Hop"`), or `None` if initiated externally.
+    pub source: Option<String>,
+}
+
+impl OhfdTxRecord {
+    pub fn payload_summary(&self) -> String {
+        format_ohfd_payload_summary(self.schema, &self.payload)
+    }
+
+    pub fn band_label(&self) -> String {
+        let Some(hz) = self.dial_freq_hz.or(self.rf_freq_hz).filter(|f| f.is_finite() && *f > 0.0)
+        else {
+            return "--".to_owned();
+        };
+        let b = crate::adif::freq_to_band(hz);
+        if !b.is_empty() {
+            b.to_owned()
+        } else {
+            format!("{:.3}M", hz / 1e6)
+        }
+    }
+}
+
 impl OhfdRxRecord {
     pub fn short_summary(&self) -> String {
         let grid = self.grid.as_deref().unwrap_or("NO_FIX");
@@ -658,81 +790,7 @@ impl OhfdRxRecord {
     }
 
     pub fn payload_summary(&self) -> String {
-        let p = &self.payload;
-        match p.get("kind").and_then(serde_json::Value::as_str) {
-            Some("beacon") => {
-                let tag = p.get("tag").and_then(serde_json::Value::as_str).unwrap_or("");
-                if tag.is_empty() {
-                    "BEACON".to_owned()
-                } else {
-                    format!("BEACON tag={tag}")
-                }
-            }
-            Some("short_text") => {
-                let txt = p.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
-                format!("TXT: {txt}")
-            }
-            Some("balloon") => {
-                let alt = p
-                    .get("altitude_m")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}m"))
-                    .unwrap_or_else(|| "?".into());
-                let tc = p
-                    .get("temp_c")
-                    .and_then(serde_json::Value::as_i64)
-                    .map(|v| format!("{v}C"))
-                    .unwrap_or_else(|| "?".into());
-                let mv = p
-                    .get("voltage_mv")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{:.2}V", v as f64 / 1000.0))
-                    .unwrap_or_else(|| "?".into());
-                format!("BLN {alt} {tc} {mv}")
-            }
-            Some("weather") => {
-                let tc = p
-                    .get("temp_c")
-                    .and_then(serde_json::Value::as_i64)
-                    .map(|v| format!("{v}C"))
-                    .unwrap_or_else(|| "?".into());
-                let hp = p
-                    .get("pressure_hpa")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}hPa"))
-                    .unwrap_or_else(|| "?".into());
-                let rh = p
-                    .get("humidity_pct")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "?".into());
-                format!("WX {tc} {hp} {rh}")
-            }
-            Some("aprs_telemetry") => format!(
-                "APRS T# {}",
-                p.get("ch")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "[]".into())
-            ),
-            Some("extended_call") => format!(
-                "EXT {}",
-                p.get("call_suffix")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-            ),
-            Some("precision_pos") => format!(
-                "POS {}/{}",
-                p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
-                p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
-            ),
-            Some("raw") => format!(
-                "RAW {}",
-                p.get("bits38_hex")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-            ),
-            _ => format!("S{}", self.schema),
-        }
+        format_ohfd_payload_summary(self.schema, &self.payload)
     }
 }
 
@@ -794,6 +852,7 @@ pub struct AppState {
     pub bandplan_registry: ProfileRegistry,
     pub profile_sync_state: ProfileSyncState,
     pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
+    pub ohfd_tx_log: VecDeque<OhfdTxRecord>,
     pub ohfd_waterfall: OhfdWaterfallStore,
     pub solar_indices: crate::advisor::SolarIndices,
     pub solar_fetching: bool,
@@ -1074,6 +1133,7 @@ impl AppState {
             bandplan_registry: ProfileRegistry::load_from_dir(&default_profiles_dir()),
             profile_sync_state: ProfileSyncState::Idle,
             ohfd_rx_log: VecDeque::with_capacity(200),
+            ohfd_tx_log: VecDeque::with_capacity(200),
             ohfd_waterfall: OhfdWaterfallStore::default(),
             solar_indices: crate::advisor::SolarIndices::default(),
             solar_fetching: false,
@@ -1408,6 +1468,188 @@ impl AppState {
             ls.tx_audio_errors = 0;
             ls.last_tx_audio_error = None;
         }
+        let disc_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        for rec in &mut self.ohfd_tx_log {
+            if rec.state == "sending" {
+                rec.state = "aborted".to_owned();
+                rec.completed_utc = Some(disc_utc.clone());
+                if rec.reason.is_none() {
+                    rec.reason = Some("Disconnected from daemon".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Insert or update an `OhfdTxRecord` in `ohfd_tx_log` (bounded at 200 entries).
+    /// Matches by `(conn_epoch, tx_id)` when `tx_id != 0`, preserves any locally attached `source`
+    /// label, never regresses a terminal state (`sent`/`aborted`/`failed`) back to `sending`, and
+    /// never clobbers already-populated daemon fields during a `sending -> sending` RPC merge.
+    pub(crate) fn upsert_ohfd_tx(&mut self, rec: OhfdTxRecord) {
+        if rec.tx_id != 0 {
+            if let Some(existing) = self
+                .ohfd_tx_log
+                .iter_mut()
+                .rev()
+                .find(|e| e.conn_epoch == rec.conn_epoch && e.tx_id == rec.tx_id)
+            {
+                if existing.source.is_none() && rec.source.is_some() {
+                    existing.source = rec.source.clone();
+                }
+                let existing_terminal = existing.state != "sending";
+                let incoming_sending = rec.state == "sending";
+                if !(existing_terminal && incoming_sending) {
+                    if incoming_sending && existing.state == "sending" {
+                        // Local RPC reply merging onto an existing daemon `sending` event:
+                        // only fill in missing fields without overwriting daemon ground truth.
+                        if existing.tone0_hz <= 0.0 && rec.tone0_hz > 0.0 {
+                            existing.tone0_hz = rec.tone0_hz;
+                        }
+                        if existing.dial_freq_hz.is_none() {
+                            existing.dial_freq_hz = rec.dial_freq_hz;
+                        }
+                        if existing.rf_freq_hz.is_none() {
+                            existing.rf_freq_hz = rec.rf_freq_hz;
+                        }
+                        if existing.duration_sec <= 0.0 && rec.duration_sec > 0.0 {
+                            existing.duration_sec = rec.duration_sec;
+                        }
+                        if existing.seq == 0 && rec.seq != 0 {
+                            existing.seq = rec.seq;
+                        }
+                    } else {
+                        existing.state = rec.state;
+                        if rec.completed_utc.is_some() {
+                            existing.completed_utc = rec.completed_utc;
+                        }
+                        existing.duration_sec = rec.duration_sec;
+                        if rec.reason.is_some() {
+                            existing.reason = rec.reason;
+                        }
+                        if rec.tone0_hz > 0.0 {
+                            existing.tone0_hz = rec.tone0_hz;
+                        }
+                        if rec.dial_freq_hz.is_some() {
+                            existing.dial_freq_hz = rec.dial_freq_hz;
+                        }
+                        if rec.rf_freq_hz.is_some() {
+                            existing.rf_freq_hz = rec.rf_freq_hz;
+                        }
+                        existing.seq = rec.seq;
+                    }
+                }
+                return;
+            }
+        }
+        if self.ohfd_tx_log.len() >= 200 {
+            self.ohfd_tx_log.pop_front();
+        }
+        self.ohfd_tx_log.push_back(rec);
+    }
+
+    /// Record the outcome of an `OHFD_TX` RPC reply so local trigger source (`Single`, `Repeat`,
+    /// `Hop`), rejected transmissions, and older daemons without `ServerEvent::OhfdTx` all appear
+    /// accurately in `ohfd_tx_log`.
+    pub(crate) fn record_ohfd_tx_reply(
+        &mut self,
+        cmd: &ControlCmd,
+        resp: &ohf_proto::ControlResp,
+        source: &str,
+        record_rejection: bool,
+        conn_epoch: u64,
+    ) {
+        let ControlCmd::OhfdTx {
+            tier,
+            callsign,
+            ssid,
+            grid,
+            power_dbm,
+            seq,
+            schema,
+            payload,
+            offset_hz,
+            tx_backoff_db,
+        } = cmd
+        else {
+            return;
+        };
+        if !resp.ok && !record_rejection {
+            return;
+        }
+        let now_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let base_call = callsign
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.config.callsign.trim().to_ascii_uppercase());
+        let full_callsign = if *ssid == 0 || base_call.contains('-') {
+            base_call
+        } else {
+            format!("{base_call}-{ssid}")
+        };
+        let dial_freq_hz = self.link_status.as_ref().and_then(|l| l.dial_freq_hz);
+        let center_hz = self
+            .link_status
+            .as_ref()
+            .and_then(|l| l.ohfd_center_hz)
+            .unwrap_or(self.config.ohfd_center_hz);
+        let tone0_hz = resp
+            .extra
+            .get("tone0_hz")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or_else(|| center_hz + offset_hz.unwrap_or(0.0));
+        let rf_freq_hz = dial_freq_hz.map(|d| d + tone0_hz as f64);
+        let duration_sec = resp
+            .extra
+            .get("duration_sec")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or_else(|| crate::ohfd_seq::ohfd_tier_duration_sec(tier) as f32);
+        let seq_val = resp
+            .extra
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v & 0x07) as u8)
+            .or(*seq)
+            .unwrap_or(0);
+        let tx_id = resp
+            .extra
+            .get("tx_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let (state, completed_utc, reason) = if resp.ok {
+            ("sending".to_owned(), None, None)
+        } else {
+            (
+                "failed".to_owned(),
+                Some(now_utc.clone()),
+                Some(
+                    resp.error
+                        .clone()
+                        .unwrap_or_else(|| "OHFD_TX refused".to_owned()),
+                ),
+            )
+        };
+        self.upsert_ohfd_tx(OhfdTxRecord {
+            conn_epoch,
+            tx_id,
+            state,
+            ts_utc: now_utc,
+            completed_utc,
+            tier: tier.clone(),
+            full_callsign,
+            grid: grid.clone(),
+            power_dbm: *power_dbm,
+            tx_backoff_db: tx_backoff_db.unwrap_or(0.0),
+            seq: seq_val,
+            schema: *schema,
+            payload: payload.clone(),
+            tone0_hz,
+            dial_freq_hz,
+            rf_freq_hz,
+            duration_sec: if resp.ok { duration_sec } else { 0.0 },
+            reason,
+            source: Some(source.to_owned()),
+        });
     }
 
     fn flush_chat_utf8(&mut self, peer: String) {
@@ -1685,6 +1927,37 @@ impl AppState {
                             } else {
                                 "OHFD band hopping stopped: manual VFO change detected."
                             });
+                        }
+                    }
+                }
+                // Legacy daemon fallback: reconcile any local `tx_id == 0` sending entry when
+                // `ohfd_tx_count` advances or `ohfd_tx_active` clears relative to a prior status.
+                if let Some(prev) = self.link_status.as_ref() {
+                    if st.ohfd_tx_count > prev.ohfd_tx_count
+                        || (prev.ohfd_tx_active && !st.ohfd_tx_active)
+                    {
+                        let epoch_now = self.conn_epoch;
+                        if let Some(rec) = self
+                            .ohfd_tx_log
+                            .iter_mut()
+                            .rev()
+                            .find(|r| {
+                                r.conn_epoch == epoch_now && r.tx_id == 0 && r.state == "sending"
+                            })
+                        {
+                            rec.completed_utc = Some(
+                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                            );
+                            if st.ohfd_tx_count > prev.ohfd_tx_count {
+                                rec.state = "sent".to_owned();
+                            } else {
+                                let err = st.ohfd_last_error.clone();
+                                let is_abort = err
+                                    .as_deref()
+                                    .is_some_and(|e| e.to_ascii_lowercase().contains("abort"));
+                                rec.state = if is_abort { "aborted" } else { "failed" }.to_owned();
+                                rec.reason = err;
+                            }
                         }
                     }
                 }
@@ -2359,6 +2632,47 @@ impl AppState {
                 }
                 self.ohfd_rx_log.push_back(rec);
                 self.set_last_notice(summary);
+            }
+            ServerEvent::OhfdTx {
+                tx_id,
+                phase,
+                ts_utc,
+                completed_utc,
+                tier,
+                full_callsign,
+                grid,
+                power_dbm,
+                tx_backoff_db,
+                seq,
+                schema,
+                payload,
+                tone0_hz,
+                dial_freq_hz,
+                rf_freq_hz,
+                duration_sec,
+                reason,
+            } => {
+                self.upsert_ohfd_tx(OhfdTxRecord {
+                    conn_epoch: self.conn_epoch,
+                    tx_id,
+                    state: phase,
+                    ts_utc,
+                    completed_utc,
+                    tier,
+                    full_callsign,
+                    grid,
+                    power_dbm,
+                    tx_backoff_db,
+                    seq,
+                    schema,
+                    payload,
+                    tone0_hz,
+                    dial_freq_hz,
+                    rf_freq_hz,
+                    duration_sec,
+                    reason,
+                    source: None,
+                });
             }
             ServerEvent::OhfdWaterfallRow {
                 center_hz,
@@ -5190,7 +5504,7 @@ impl AppController {
         let tier_upper = tier.trim().to_ascii_uppercase();
         // OHFD carries the SSID in its own field; the callsign alphabet has no '-'.
         let (base_call, ssid) = split_callsign_ssid(&callsign);
-        self.send_cmd_async(ControlCmd::OhfdTx {
+        let cmd = ControlCmd::OhfdTx {
             tier: if tier_upper.is_empty() {
                 "OHFD30".to_owned()
             } else {
@@ -5205,6 +5519,53 @@ impl AppController {
             payload,
             offset_hz,
             tx_backoff_db: Some(backoff_db),
+        };
+        let conn = self.conn.lock().unwrap().clone();
+        let captured_epoch = self.state.lock().unwrap().conn_epoch;
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.",
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.record_ohfd_tx_reply(&cmd, &resp, "Single", true, captured_epoch);
+                        if !resp.ok {
+                            s.set_last_notice(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon rejected OHFD_TX".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        let msg = format!("OHFD_TX failed: {e}");
+                        // Skip inserting a duplicate failed row if the connection already dropped
+                        // and `on_modem_disconnected` transitioned the in-flight `sending` row.
+                        if s.conn_epoch == captured_epoch {
+                            let err_resp = ohf_proto::ControlResp {
+                                ok: false,
+                                cmd: Some("OHFD_TX".into()),
+                                error: Some(msg.clone()),
+                                extra: BTreeMap::new(),
+                            };
+                            s.record_ohfd_tx_reply(&cmd, &err_resp, "Single", true, captured_epoch);
+                        }
+                        s.set_last_notice(msg);
+                    }
+                    wake();
+                }
+            }
         });
     }
 
@@ -5707,6 +6068,7 @@ impl AppController {
                             break;
                         }
                         let conn = ctrl_c.conn.lock().unwrap().clone();
+                        let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         let send_res = match conn.as_ref() {
                             Some(c) => c.send_cmd(&cmd),
                             None => Err(crate::client::ClientError::Disconnected),
@@ -5718,15 +6080,35 @@ impl AppController {
                             ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen
                                 || !ctrl_c.state.lock().unwrap().ohfd_repeat.active;
                         if cancelled_in_flight {
-                            if matches!(&send_res, Ok(resp) if resp.ok) {
-                                if let Some(c) = conn.as_ref() {
-                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                            if let Ok(ref resp) = send_res {
+                                if resp.ok {
+                                    ctrl_c.state.lock().unwrap().record_ohfd_tx_reply(
+                                        &cmd,
+                                        resp,
+                                        "Repeat",
+                                        false,
+                                        captured_epoch,
+                                    );
+                                    if let Some(c) = conn.as_ref() {
+                                        let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                    }
                                 }
                             }
                             break;
                         }
                         let mut st = ctrl_c.state.lock().unwrap();
                         if !st.ohfd_repeat.active {
+                            if let Ok(ref resp) = send_res {
+                                if resp.ok {
+                                    st.record_ohfd_tx_reply(
+                                        &cmd,
+                                        resp,
+                                        "Repeat",
+                                        false,
+                                        captured_epoch,
+                                    );
+                                }
+                            }
                             drop(st);
                             if matches!(&send_res, Ok(resp) if resp.ok) {
                                 if let Some(c) = conn.as_ref() {
@@ -5738,6 +6120,7 @@ impl AppController {
                         let now = Instant::now();
                         match send_res {
                             Ok(resp) if resp.ok => {
+                                st.record_ohfd_tx_reply(&cmd, &resp, "Repeat", false, captured_epoch);
                                 st.ohfd_repeat.sent_count += 1;
                                 st.ohfd_repeat.last_tier = Some(tier.clone());
                                 st.ohfd_repeat.last_offset_hz = offset_hz;
@@ -5754,6 +6137,7 @@ impl AppController {
                             Ok(resp) => {
                                 let err = resp
                                     .error
+                                    .clone()
                                     .unwrap_or_else(|| "Daemon rejected OHFD_TX".into());
                                 if is_transient_ohfd_repeat_error(&err) {
                                     st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
@@ -5769,6 +6153,13 @@ impl AppController {
                                         "OHFD repeat deferred ({err}) — retrying in {OHFD_REPEAT_BUSY_RETRY_SEC}s."
                                     ));
                                 } else {
+                                    st.record_ohfd_tx_reply(
+                                        &cmd,
+                                        &resp,
+                                        "Repeat",
+                                        true,
+                                        captured_epoch,
+                                    );
                                     st.ohfd_repeat.stop(err.clone());
                                     st.set_last_notice(format!("OHFD repeat stopped: {err}"));
                                     should_exit = true;
@@ -6542,14 +6933,24 @@ impl AppController {
                             break;
                         }
                         let conn = ctrl_c.conn.lock().unwrap().clone();
+                        let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         if let Some(c) = conn {
                             let res = c.send_cmd(&cmd);
                             let cancelled_in_flight =
                                 ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
                                     || !ctrl_c.state.lock().unwrap().ohfd_hop.active;
                             if cancelled_in_flight {
-                                if matches!(&res, Ok(v) if v.ok) {
-                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                if let Ok(ref v) = res {
+                                    if v.ok {
+                                        ctrl_c.state.lock().unwrap().record_ohfd_tx_reply(
+                                            &cmd,
+                                            v,
+                                            "Hop",
+                                            false,
+                                            captured_epoch,
+                                        );
+                                        let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                    }
                                 }
                                 break;
                             }
@@ -6559,6 +6960,7 @@ impl AppController {
                                     if st.ohfd_hop.active
                                         && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
                                     {
+                                        st.record_ohfd_tx_reply(&cmd, &v, "Hop", false, captured_epoch);
                                         st.ohfd_hop.tx_count =
                                             st.ohfd_hop.tx_count.saturating_add(1);
                                         st.ohfd_hop.tx_done_this_dwell = true;
@@ -6574,6 +6976,7 @@ impl AppController {
                                 Ok(v) => {
                                     let err = v
                                         .error
+                                        .clone()
                                         .unwrap_or_else(|| "OHFD_TX refused".to_owned());
                                     let mut st = ctrl_c.state.lock().unwrap();
                                     if st.ohfd_hop.active
@@ -6587,6 +6990,7 @@ impl AppController {
                                                     ),
                                             );
                                         } else {
+                                            st.record_ohfd_tx_reply(&cmd, &v, "Hop", true, captured_epoch);
                                             st.ohfd_hop.tx_done_this_dwell = true;
                                             st.ohfd_hop.tx_scheduled_at = None;
                                             st.ohfd_hop.tx_skipped_reason = Some(err.clone());
@@ -6603,6 +7007,21 @@ impl AppController {
                                         && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
                                     {
                                         let es = e.to_string();
+                                        if st.conn_epoch == captured_epoch {
+                                            let err_resp = ohf_proto::ControlResp {
+                                                ok: false,
+                                                cmd: Some("OHFD_TX".into()),
+                                                error: Some(es.clone()),
+                                                extra: BTreeMap::new(),
+                                            };
+                                            st.record_ohfd_tx_reply(
+                                                &cmd,
+                                                &err_resp,
+                                                "Hop",
+                                                true,
+                                                captured_epoch,
+                                            );
+                                        }
                                         st.ohfd_hop.tx_done_this_dwell = true;
                                         st.ohfd_hop.tx_scheduled_at = None;
                                         st.ohfd_hop.tx_skipped_reason = Some(es.clone());
@@ -6702,6 +7121,11 @@ impl AppController {
     /// Clear the in-memory OHFD heard list (does not delete the durable JSONL log).
     pub fn clear_ohfd_rx_log(&self) {
         self.state.lock().unwrap().ohfd_rx_log.clear();
+        (self.wake_ui)();
+    }
+
+    pub fn clear_ohfd_tx_log(&self) {
+        self.state.lock().unwrap().ohfd_tx_log.clear();
         (self.wake_ui)();
     }
 

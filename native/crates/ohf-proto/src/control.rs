@@ -1067,6 +1067,45 @@ pub enum ServerEvent {
         decoder_stage: String,
         raw_hex: String,
     },
+    /// Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` transmission lifecycle event
+    /// (`sending`, `sent`, `aborted`, or `failed`).
+    OhfdTx {
+        /// Daemon-assigned monotonic TX ID so `sending` updates in-place to its terminal state.
+        #[serde(default)]
+        tx_id: u64,
+        /// `sending`, `sent`, `aborted`, or `failed`.
+        phase: String,
+        /// UTC start timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+        ts_utc: String,
+        /// UTC completion timestamp (`YYYY-MM-DDTHH:MM:SSZ`) on terminal phases.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_utc: Option<String>,
+        tier: String,
+        full_callsign: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power_dbm: Option<i8>,
+        #[serde(default)]
+        tx_backoff_db: f32,
+        #[serde(default)]
+        seq: u8,
+        #[serde(default)]
+        schema: u8,
+        #[serde(default)]
+        payload: Value,
+        #[serde(default)]
+        tone0_hz: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dial_freq_hz: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rf_freq_hz: Option<f64>,
+        /// Planned duration on `sending`; actual elapsed seconds on terminal phases.
+        #[serde(default)]
+        duration_sec: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Slow, zoomed fine-resolution FFT row covering the `OHFD` sub-band (default `2500..2700 Hz`).
     OhfdWaterfallRow {
         center_hz: f32,
