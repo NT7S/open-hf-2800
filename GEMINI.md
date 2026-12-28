@@ -2796,6 +2796,79 @@ below ran on this review host with cargo/rustc 1.100.1.
   `+8.85 dB` and `+8.71 dB`. The median noise floor held, with about 1.2 dB
   of bias from the other signal's energy in the quiet bins.
 
+### Recheck at `eaa313c` (2026-12-28)
+
+Head moved from `0040e09` to `eaa313c` (`fix(ohf-decode,ohf-phy): address
+PR #170 ka9q RTP reorder/gap, SSRC lifecycle, CLI, and GFSK SNR test review
+findings`). The follow-up is 1 commit, 2 files, +768/−126. The PR is now
+2 commits, 8 files, +2051/−52 versus `main` (`0cdda94`). Review only: the
+feature branch was not edited. Checks below ran on this review host with
+cargo/rustc 1.100.1.
+
+**Closed from the `0040e09` review:**
+- `--ka9q` now feeds each worker through `RtpReorderBuffer` and
+  `RtpContinuityTracker` (`main.rs` lines 2611–2612 and 3213–3228). Gap fill
+  uses `missing_samples` from the tracker (`main.rs` lines 2663–2692), which
+  is `ts - (prev_ts + prev_samples)` (`main.rs` lines 1268–1269 and
+  1349–1353). `ka9q_single_dropped_rtp_packet_zero_fills_exact_sample_count`
+  drops one 240-sample lead-in packet and asserts `rtp_gaps == 1`,
+  `rtp_lost_packets == 1`, and `zero_filled_samples == 240`. That test
+  passed.
+- Swapped packets are held in the reorder buffer. 
+  `ka9q_reorders_swapped_rtp_packets_without_gap` swaps packets 5/6 and
+  200/202 and asserts no gap, no silence, and no out-of-order drop. That
+  test passed.
+- `--ka9q` rejects `--dial`, `--rate`, and `--format`
+  (`main.rs` lines 3294–3320). `--rate` is now `Option<u32>` so an explicit
+  flag can be detected; stdin and `--udp` still default to 12000
+  (`main.rs` lines 144–146 and 3328). The rebuilt release binary exited 2
+  for each of `--dial 14.085M`, `--rate 48000`, and `--format s16be`.
+  `cli_rejects_dial_rate_and_format_with_ka9q` passed. Stdin decode of
+  VK5QI's clip with the default rate still printed
+  `VK5QI PF95ig +10 dBm snr=+8.9 dB 14.087575 MHz (BP)`.
+- Idle SSRCs expire after 180 s, workers are capped at 32, and the status
+  map is capped at `max(64, max_workers * 8)` (`main.rs` lines 71–73,
+  2811, 2849–2851, and 3007–3050). Directory dials refresh when status
+  entries expire. `ka9q_expires_idle_ssrcs_and_caps_max_workers` uses a
+  250 ms timeout and `max_workers = 1`, and asserts a capped second SSRC,
+  expired workers and statuses, and an empty live-dial list. That test
+  passed.
+- `snr_2500_estimator_is_accurate_at_high_and_low_snr` now runs both
+  rectangular and GFSK `BT=1.0` at `+20`, `+10`, and `−18 dB`
+  (`deep_snr.rs` lines 3618–3640). That test passed. The estimator itself
+  is unchanged; the VK5QI clip still reports `+8.9 dB`.
+
+**Still true on this head:**
+- `estimate_snr_2500_db()` math, the `[-96, +96] Hz` quiet-bin window, and
+  the `< 4` bin fallback are unchanged (`deep_snr.rs` lines 2414–2519).
+- `cargo test -p ohf-phy -p ohf-igate -p ohf-decode --release --locked -- --test-threads=1`:
+  134 passed (ohf-decode 38, ohf-igate 24, ohf-phy 61+9+1+1). Workspace
+  clippy `--all-targets --locked -- -D warnings` exited 0. Cargo still
+  prints the pre-existing unused `chrono` manifest warning on `ohf-igate`.
+  Python suites were not re-run; this follow-up changes only the two Rust
+  files. GitHub CI on `eaa313c` was still in progress at the last check:
+  Linux native, ARM64 NEON, Windows x64, Linux x86_64, Arch, Linux ARM64
+  Pi, and Python running; macOS ARM64 queued.
+
+**Findings:**
+- **Low:** skipped or incomplete ka9q RTP packets `continue` without
+  housekeeping (`main.rs` lines 3107–3146). Housekeeping is what expires
+  idle workers and flushes the 100 ms reorder hold (`main.rs` lines
+  2993–3001 and 3076–3084). A probe held mono seq 3 waiting for missing
+  seq 2, then sent only ignored stereo RTP every 10 ms for 400 ms. The
+  late seq 2 still filled the hole: `rtp_gaps == 0`. The same stall keeps
+  an idle worker alive while only skipped SSRCs keep the queue busy. A
+  later packet on an accepted SSRC, a new-worker cap check, or a 50 ms
+  empty-queue wait runs housekeeping again. Call housekeeping on those
+  skip paths, and add a regression that fails when ignored RTP continues
+  past the reorder hold.
+- **Low:** a new status SSRC is dropped with no log when the status map is
+  full (`main.rs` lines 2849–2851). Default cap is 256. RTP for that SSRC
+  then waits on the missing-status path. Log the drop, or expire the
+  oldest idle status entry to make room.
+- The two-signal `+10 dB` bias of about 1.2 dB from the `0040e09` notes is
+  unchanged.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
