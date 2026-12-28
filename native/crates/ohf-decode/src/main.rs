@@ -5,9 +5,10 @@
 //! Zero soundcard, GUI, ALSA, or serial-port dependencies.
 
 mod audio;
+mod ka9q;
 mod pskreporter;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -20,7 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use num_complex::Complex64;
-use ohf_igate::{DirectoryConfig, IgateConfig, OhfIgate, OhfdDecodeEvent, OhfdDirectoryClient, PskForwardFn};
+use ohf_igate::{
+    DialsFreqSourceFn, DirectoryConfig, IgateConfig, OhfIgate, OhfdDecodeEvent,
+    OhfdDirectoryClient, PskForwardFn,
+};
 use ohf_phy::{
     decode_ohfd_baseband, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload,
     OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
@@ -31,6 +35,10 @@ use serde_json::{json, Value};
 use crate::audio::{
     is_l16_rtp_payload_type, parse_rtp_packet, read_wav_file, validate_cf32_rate,
     validate_real_rate, BasebandFrontend, SampleByteAccumulator, SampleFormat,
+};
+use crate::ka9q::{
+    parse_ka9q_status_packet, resolve_udp_addr, Ka9qChannelStatus, KA9Q_DEFAULT_RTP_PORT,
+    KA9Q_DEFAULT_STAT_PORT, KA9Q_DEMOD_LINEAR,
 };
 use crate::pskreporter::{PskConfig, PskReporterClient};
 
@@ -94,11 +102,22 @@ struct Cli {
     #[arg(long = "wav", value_name = "PATH")]
     wav: Option<PathBuf>,
 
-    /// Listen for raw PCM (or RTP with --rtp) on a UDP unicast or IPv4 multicast address (e.g. 0.0.0.0:7355 or 239.1.2.3:5004).
-    #[arg(long = "udp", value_name = "HOST:PORT")]
+    /// Listen for raw PCM (or RTP with --rtp) on a UDP unicast or IPv4 multicast address or hostname
+    /// (e.g. 0.0.0.0:7355, 239.1.2.3:5004, or ohfd-pcm.local; port defaults to 5004 when --rtp is set).
+    #[arg(long = "udp", value_name = "HOST[:PORT]")]
     udp: Option<String>,
 
-    /// Local IPv4 interface address for joining a multicast --udp group (default: 0.0.0.0).
+    /// Native KA9Q-radio (`radiod`) mode: subscribe to a multicast group hostname or IP (e.g. ohfd-pcm.local),
+    /// auto-discovering dial frequency, sample rate, and PCM encoding from `radiod` status packets (port 5006).
+    /// Decodes all mono linear SSRCs in the group simultaneously unless filtered with --rtp-ssrc.
+    #[arg(long = "ka9q", value_name = "GROUP[:PORT]")]
+    ka9q: Option<String>,
+
+    /// UDP port for KA9Q-radio `radiod` TLV status packets in --ka9q mode (default: 5006).
+    #[arg(long = "ka9q-status-port", default_value_t = KA9Q_DEFAULT_STAT_PORT, value_name = "PORT")]
+    ka9q_status_port: u16,
+
+    /// Local IPv4 interface address for joining a multicast --udp/--ka9q group (default: 0.0.0.0).
     #[arg(long = "multicast-iface", default_value = "0.0.0.0")]
     multicast_iface: Ipv4Addr,
 
@@ -194,7 +213,8 @@ struct Cli {
     #[arg(long = "aprs")]
     aprs: bool,
 
-    /// Opt-in: upload OHFD Schema 1 balloon telemetry to SondeHub Amateur (requires --rx-call).
+    /// Opt-in (experimental): upload OHFD Schema 1 balloon telemetry to SondeHub Amateur (requires --rx-call).
+    /// Note: experimental until Schema 1 carries a payload-originated UTC timestamp for multi-receiver deduplication (#169).
     #[arg(long = "sondehub")]
     sondehub: bool,
 
@@ -493,13 +513,14 @@ impl OutputPipeline {
         deduplicate: bool,
     ) {
         let carrier_hz = self.center_hz + res.carrier_offset_hz;
+        let dedup_freq_hz = self.dial_hz.map_or(carrier_hz, |d| d + carrier_hz);
         let full_call = res.frame.full_callsign();
         if deduplicate
             && !self.dedup.is_new(
                 &full_call,
                 res.frame.seq,
                 res.tier,
-                carrier_hz,
+                dedup_freq_hz,
                 Instant::now(),
             )
         {
@@ -2498,10 +2519,12 @@ fn run_udp_mode(
         validate_real_rate(opts.rate)?;
         validate_center_hz(out.center_hz, Some(opts.rate))?;
     }
-    let sock_addr: SocketAddr = opts
-        .addr_str
-        .parse()
-        .map_err(|_| format!("invalid --udp address '{}' (expected host:port)", opts.addr_str))?;
+    let default_port = if opts.rtp {
+        Some(KA9Q_DEFAULT_RTP_PORT)
+    } else {
+        None
+    };
+    let sock_addr = resolve_udp_addr(opts.addr_str, default_port)?;
     let socket = match sock_addr {
         SocketAddr::V4(v4) if v4.ip().is_multicast() => bind_multicast_v4(v4, opts.mcast_iface)?,
         other => UdpSocket::bind(other).map_err(|e| format!("UDP bind {other}: {e}"))?,
@@ -2517,12 +2540,528 @@ fn run_udp_mode(
     Ok(())
 }
 
+struct Ka9qRxOpts<'a> {
+    group: &'a str,
+    status_port: u16,
+    mcast_iface: Ipv4Addr,
+    pinned_ssrc: Option<u32>,
+    ring_sec: usize,
+    scan_interval: f64,
+    rx_cfg: OhfdRxConfig,
+    center_hz: f64,
+    pretty: bool,
+    rcvbuf_bytes: usize,
+    queue_sec: f64,
+    public_directory: bool,
+    live_dials_hz: Arc<Mutex<Vec<u64>>>,
+}
+
+struct Ka9qQueuedRtp {
+    ssrc: u32,
+    seq: u16,
+    timestamp: u32,
+    payload: Vec<u8>,
+    arrived_at: SystemTime,
+}
+
+struct Ka9qQueueInner {
+    items: VecDeque<Ka9qQueuedRtp>,
+    queued_bytes: usize,
+    max_bytes: usize,
+    dropped_packets: u64,
+    closed: bool,
+    fatal_err: Option<String>,
+}
+
+struct Ka9qChannelWorker {
+    ssrc: u32,
+    dial_hz: f64,
+    rate: u32,
+    fmt: SampleFormat,
+    acc: SampleByteAccumulator,
+    scanner: StreamScanner,
+    last_seq: Option<u16>,
+    last_ts: Option<u32>,
+    last_window_end: Option<SystemTime>,
+    disc_log: DiscontinuityLogger,
+}
+
+impl Ka9qChannelWorker {
+    fn new(ssrc: u32, dial_hz: f64, rate: u32, fmt: SampleFormat, opts: &Ka9qRxOpts<'_>) -> Self {
+        Self {
+            ssrc,
+            dial_hz,
+            rate,
+            fmt,
+            acc: SampleByteAccumulator::new(rate, opts.center_hz, fmt),
+            scanner: StreamScanner::new(opts.ring_sec, opts.scan_interval, opts.rx_cfg.clone()),
+            last_seq: None,
+            last_ts: None,
+            last_window_end: None,
+            disc_log: DiscontinuityLogger::new(),
+        }
+    }
+
+    fn flush_scan(&mut self, out: &mut OutputPipeline) {
+        let tail = self.acc.flush();
+        if !tail.is_empty() {
+            self.scanner.push_samples(&tail);
+        }
+        if self.scanner.has_eligible_tier() {
+            self.scanner.since_scan = 0;
+            let end = self.last_window_end.unwrap_or_else(SystemTime::now);
+            out.dial_hz = Some(self.dial_hz);
+            self.scanner.run_scan_at(out, end);
+        }
+    }
+}
+
+fn update_live_ka9q_dials(
+    status_map: &HashMap<u32, Ka9qChannelStatus>,
+    center_hz: f64,
+    public_directory: bool,
+    live_dials_hz: &Arc<Mutex<Vec<u64>>>,
+) {
+    let mut dials = Vec::new();
+    for st in status_map.values() {
+        if st.channels.unwrap_or(1) != 1 || st.demod_type.unwrap_or(KA9Q_DEMOD_LINEAR) != KA9Q_DEMOD_LINEAR {
+            continue;
+        }
+        if st.sample_format().is_err() {
+            continue;
+        }
+        let Some(f_hz) = st.radio_freq_hz else { continue };
+        let d_u64 = f_hz.round() as u64;
+        if public_directory {
+            if let Some((_, canonical)) = ohf_igate::canonical_ohfd_band_for_rx_freq(d_u64, center_hz) {
+                dials.push(canonical);
+            }
+        } else if d_u64 >= 100_000 {
+            dials.push(d_u64);
+        }
+    }
+    dials.sort_unstable();
+    dials.dedup();
+    if let Ok(mut g) = live_dials_hz.lock() {
+        *g = dials;
+    }
+}
+
+fn run_ka9q_sockets_pipeline(
+    data_sock: UdpSocket,
+    status_sock: UdpSocket,
+    opts: &Ka9qRxOpts<'_>,
+    out: &mut OutputPipeline,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (eff_rcvbuf, rcvbuf_warn) = configure_udp_rcvbuf(&data_sock, opts.rcvbuf_bytes);
+    if let Some(w) = rcvbuf_warn {
+        eprintln!("[ohfd-decode] {w}");
+    } else if opts.pretty {
+        if let Some(eff) = eff_rcvbuf {
+            eprintln!("[ohfd-decode] ka9q UDP SO_RCVBUF effective={eff} B");
+        }
+    }
+
+    data_sock
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|e| format!("ka9q data socket timeout: {e}"))?;
+    status_sock
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|e| format!("ka9q status socket timeout: {e}"))?;
+
+    let status_map: Arc<Mutex<HashMap<u32, Ka9qChannelStatus>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let max_queue_bytes = ((opts.queue_sec * 12_000.0 * 2.0 * 4.0).round() as usize)
+        .clamp(65_536, MAX_UDP_APP_QUEUE_BYTES);
+    let queue = Arc::new((
+        Mutex::new(Ka9qQueueInner {
+            items: VecDeque::new(),
+            queued_bytes: 0,
+            max_bytes: max_queue_bytes,
+            dropped_packets: 0,
+            closed: false,
+            fatal_err: None,
+        }),
+        Condvar::new(),
+    ));
+
+    // Thread 1: radiod TLV status listener (port 5006)
+    let status_stop = Arc::clone(stop);
+    let status_map_bg = Arc::clone(&status_map);
+    let live_dials_bg = Arc::clone(&opts.live_dials_hz);
+    let pinned_ssrc = opts.pinned_ssrc;
+    let center_hz = opts.center_hz;
+    let public_directory = opts.public_directory;
+    let pretty = opts.pretty;
+    let status_handle = thread::Builder::new()
+        .name("ohfd-ka9q-status".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0u8; 8192];
+            while !status_stop.load(Ordering::Acquire) {
+                match status_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        let Some(st) = parse_ka9q_status_packet(&buf[..n]) else {
+                            continue;
+                        };
+                        if pinned_ssrc.is_some_and(|want| want != st.ssrc) {
+                            continue;
+                        }
+                        let mut g = status_map_bg.lock().unwrap();
+                        let prev = g.get(&st.ssrc).cloned();
+                        let merged = match prev {
+                            Some(mut p) => {
+                                if st.radio_freq_hz.is_some() {
+                                    p.radio_freq_hz = st.radio_freq_hz;
+                                }
+                                if st.samprate.is_some() {
+                                    p.samprate = st.samprate;
+                                }
+                                if st.channels.is_some() {
+                                    p.channels = st.channels;
+                                }
+                                if st.encoding_raw.is_some() {
+                                    p.encoding_raw = st.encoding_raw;
+                                }
+                                if st.demod_type.is_some() {
+                                    p.demod_type = st.demod_type;
+                                }
+                                if st.rtp_pt.is_some() {
+                                    p.rtp_pt = st.rtp_pt;
+                                }
+                                if st.low_edge_hz.is_some() {
+                                    p.low_edge_hz = st.low_edge_hz;
+                                }
+                                if st.high_edge_hz.is_some() {
+                                    p.high_edge_hz = st.high_edge_hz;
+                                }
+                                if st.preset.is_some() {
+                                    p.preset = st.preset;
+                                }
+                                p
+                            }
+                            None => st,
+                        };
+                        let is_new = !g.contains_key(&merged.ssrc);
+                        if is_new && pretty {
+                            eprintln!(
+                                "[ohfd-decode] ka9q status SSRC={} freq={:.4} MHz rate={} ch={} fmt={:?} preset={}",
+                                merged.ssrc,
+                                merged.radio_freq_hz.unwrap_or(0.0) / 1e6,
+                                merged.samprate.unwrap_or(0),
+                                merged.channels.unwrap_or(1),
+                                merged.sample_format(),
+                                merged.preset.as_deref().unwrap_or("-")
+                            );
+                        }
+                        g.insert(merged.ssrc, merged);
+                        update_live_ka9q_dials(&g, center_hz, public_directory, &live_dials_bg);
+                    }
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut
+                            || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        eprintln!("[ohfd-decode] ka9q status read error: {e}");
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn ka9q status thread: {e}"))?;
+
+    // Thread 2: radiod RTP data listener (port 5004)
+    let rtp_stop = Arc::clone(stop);
+    let queue_bg = Arc::clone(&queue);
+    let rtp_handle = thread::Builder::new()
+        .name("ohfd-ka9q-rtp".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0u8; 65_536];
+            let (lock, cv) = &*queue_bg;
+            while !rtp_stop.load(Ordering::Acquire) {
+                match data_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        let Some(rtp) = parse_rtp_packet(&buf[..n]) else {
+                            continue;
+                        };
+                        if pinned_ssrc.is_some_and(|want| want != rtp.ssrc) {
+                            continue;
+                        }
+                        if rtp.payload.is_empty() {
+                            continue;
+                        }
+                        let pkt = Ka9qQueuedRtp {
+                            ssrc: rtp.ssrc,
+                            seq: rtp.sequence_number,
+                            timestamp: rtp.timestamp,
+                            payload: rtp.payload.to_vec(),
+                            arrived_at: SystemTime::now(),
+                        };
+                        let mut g = lock.lock().unwrap();
+                        let plen = pkt.payload.len();
+                        while g.queued_bytes + plen > g.max_bytes {
+                            if let Some(old) = g.items.pop_front() {
+                                g.queued_bytes = g.queued_bytes.saturating_sub(old.payload.len());
+                                g.dropped_packets += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        g.queued_bytes += plen;
+                        g.items.push_back(pkt);
+                        cv.notify_one();
+                    }
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut
+                            || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let mut g = lock.lock().unwrap();
+                        g.fatal_err = Some(format!("ka9q RTP read error: {e}"));
+                        g.closed = true;
+                        cv.notify_all();
+                        return;
+                    }
+                }
+            }
+            let mut g = lock.lock().unwrap();
+            g.closed = true;
+            cv.notify_all();
+        })
+        .map_err(|e| format!("failed to spawn ka9q RTP thread: {e}"))?;
+
+    // Main worker loop: per-SSRC downconversion and OHFD scanning
+    let mut workers: HashMap<u32, Ka9qChannelWorker> = HashMap::new();
+    let mut skipped_ssrcs: HashSet<u32> = HashSet::new();
+    let mut waiting_status_warned = false;
+    let started = Instant::now();
+    let (lock, cv) = &*queue;
+
+    loop {
+        let pkt = {
+            let mut g = lock.lock().unwrap();
+            loop {
+                if let Some(item) = g.items.pop_front() {
+                    g.queued_bytes = g.queued_bytes.saturating_sub(item.payload.len());
+                    break Some(item);
+                }
+                if g.closed {
+                    break None;
+                }
+                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(200)).unwrap();
+                g = ng;
+            }
+        };
+        let Some(pkt) = pkt else {
+            break;
+        };
+
+        let status = { status_map.lock().unwrap().get(&pkt.ssrc).cloned() };
+        let Some(st) = status else {
+            if !waiting_status_warned && started.elapsed() >= Duration::from_secs(5) {
+                waiting_status_warned = true;
+                eprintln!(
+                    "[ohfd-decode] ka9q: receiving RTP SSRC={} but no radiod status packet received yet on port {}",
+                    pkt.ssrc, opts.status_port
+                );
+            }
+            continue;
+        };
+
+        if st.channels.unwrap_or(1) != 1 {
+            if skipped_ssrcs.insert(pkt.ssrc) {
+                eprintln!(
+                    "[ohfd-decode] ka9q: ignoring SSRC={} (channels={}, need mono=1)",
+                    pkt.ssrc,
+                    st.channels.unwrap_or(0)
+                );
+            }
+            continue;
+        }
+        if st.demod_type.unwrap_or(KA9Q_DEMOD_LINEAR) != KA9Q_DEMOD_LINEAR {
+            if skipped_ssrcs.insert(pkt.ssrc) {
+                eprintln!(
+                    "[ohfd-decode] ka9q: ignoring SSRC={} (demod_type={}, need linear=0)",
+                    pkt.ssrc,
+                    st.demod_type.unwrap_or(0)
+                );
+            }
+            continue;
+        }
+        let fmt = match st.sample_format() {
+            Ok(f) => f,
+            Err(reason) => {
+                if skipped_ssrcs.insert(pkt.ssrc) {
+                    eprintln!("[ohfd-decode] ka9q: ignoring SSRC={} ({reason})", pkt.ssrc);
+                }
+                continue;
+            }
+        };
+        let Some(rate) = st.samprate else { continue };
+        let Some(dial_hz) = st.radio_freq_hz else { continue };
+        if validate_real_rate(rate).is_err() || validate_center_hz(opts.center_hz, Some(rate)).is_err() {
+            if skipped_ssrcs.insert(pkt.ssrc) {
+                eprintln!(
+                    "[ohfd-decode] ka9q: ignoring SSRC={} (unsupported rate {} Hz for center {} Hz)",
+                    pkt.ssrc, rate, opts.center_hz
+                );
+            }
+            continue;
+        }
+
+        let worker = workers.entry(pkt.ssrc).or_insert_with(|| {
+            eprintln!(
+                "[ohfd-decode] ka9q active channel SSRC={} dial={:.4} MHz rate={} fmt={:?}",
+                pkt.ssrc,
+                dial_hz / 1e6,
+                rate,
+                fmt
+            );
+            if let Some(hi) = st.high_edge_hz {
+                if (hi as f64) < opts.center_hz + 100.0 {
+                    eprintln!(
+                        "[ohfd-decode] warning: ka9q SSRC={} high_edge={:.0} Hz is below OHFD top edge {:.0} Hz",
+                        pkt.ssrc,
+                        hi,
+                        opts.center_hz + 100.0
+                    );
+                }
+            }
+            Ka9qChannelWorker::new(pkt.ssrc, dial_hz, rate, fmt, opts)
+        });
+
+        // Handle live retune or rate/format change from radiod cleanly
+        if worker.rate != rate || worker.fmt != fmt || (worker.dial_hz - dial_hz).abs() > 1.0 {
+            worker.flush_scan(out);
+            eprintln!(
+                "[ohfd-decode] ka9q SSRC={} updated: dial={:.4} MHz rate={} fmt={:?}",
+                worker.ssrc,
+                dial_hz / 1e6,
+                rate,
+                fmt
+            );
+            worker.dial_hz = dial_hz;
+            worker.rate = rate;
+            worker.fmt = fmt;
+            worker.acc = SampleByteAccumulator::new(rate, opts.center_hz, fmt);
+            worker.scanner.reset();
+            worker.last_seq = None;
+            worker.last_ts = None;
+        }
+
+        let frame_bytes = fmt.bytes_per_frame();
+        let pkt_samples = pkt.payload.len() / frame_bytes;
+        if let (Some(prev_seq), Some(prev_ts)) = (worker.last_seq, worker.last_ts) {
+            let seq_delta = pkt.seq.wrapping_sub(prev_seq);
+            if seq_delta == 0 || seq_delta > 32_768 {
+                // Duplicate or stale out-of-order packet: skip cleanly
+                continue;
+            }
+            if seq_delta > 1 {
+                let ts_delta = pkt.timestamp.wrapping_sub(prev_ts) as usize;
+                let missing = ts_delta.saturating_sub(pkt_samples);
+                let max_fill = (worker.rate as usize).saturating_mul(MAX_ZERO_FILL_SEC as usize);
+                if missing >= max_fill {
+                    worker.flush_scan(out);
+                    worker.acc.reset();
+                    worker.scanner.reset();
+                    worker.disc_log.log(&format!(
+                        "ka9q SSRC={} RTP gap {} pkts ({} samples); reset ring",
+                        worker.ssrc,
+                        seq_delta - 1,
+                        missing
+                    ));
+                } else if missing > 0 {
+                    let pad = worker.acc.push_silence_samples(missing);
+                    if !pad.is_empty() {
+                        worker.scanner.push_samples(&pad);
+                    }
+                    worker.disc_log.log(&format!(
+                        "ka9q SSRC={} RTP gap {} pkts; zero-filled {} samples",
+                        worker.ssrc,
+                        seq_delta - 1,
+                        missing
+                    ));
+                }
+            }
+        }
+        worker.last_seq = Some(pkt.seq);
+        worker.last_ts = Some(pkt.timestamp.wrapping_add(pkt_samples as u32));
+        worker.last_window_end = Some(pkt.arrived_at);
+
+        let bb = worker.acc.push_bytes(&pkt.payload);
+        if !bb.is_empty() {
+            worker.scanner.push_samples(&bb);
+            if worker.scanner.should_scan() {
+                worker.scanner.since_scan = 0;
+                out.dial_hz = Some(worker.dial_hz);
+                worker.scanner.run_scan_at(out, pkt.arrived_at);
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = rtp_handle.join();
+    let _ = status_handle.join();
+
+    // Final flush scan across all active SSRCs
+    let mut keys: Vec<u32> = workers.keys().copied().collect();
+    keys.sort_unstable();
+    for ssrc in keys {
+        if let Some(w) = workers.get_mut(&ssrc) {
+            w.flush_scan(out);
+            w.disc_log.flush();
+        }
+    }
+
+    let (dropped, fatal) = {
+        let g = lock.lock().unwrap();
+        (g.dropped_packets, g.fatal_err.clone())
+    };
+    if dropped > 0 {
+        eprintln!("[ohfd-decode] ka9q warning: dropped {dropped} queued RTP packets during overrun");
+    }
+    if let Some(err) = fatal {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_ka9q_mode(
+    opts: &Ka9qRxOpts<'_>,
+    out: &mut OutputPipeline,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let data_addr = resolve_udp_addr(opts.group, Some(KA9Q_DEFAULT_RTP_PORT))?;
+    let status_addr = SocketAddr::new(data_addr.ip(), opts.status_port);
+
+    eprintln!(
+        "[ohfd-decode] ka9q subscribing to '{}' -> RTP {} + status {} (iface {})",
+        opts.group, data_addr, status_addr, opts.mcast_iface
+    );
+
+    let data_sock = match data_addr {
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => bind_multicast_v4(v4, opts.mcast_iface)?,
+        other => UdpSocket::bind(other).map_err(|e| format!("ka9q RTP bind {other}: {e}"))?,
+    };
+    let status_sock = match status_addr {
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => bind_multicast_v4(v4, opts.mcast_iface)?,
+        other => UdpSocket::bind(other).map_err(|e| format!("ka9q status bind {other}: {e}"))?,
+    };
+
+    run_ka9q_sockets_pipeline(data_sock, status_sock, opts, out, stop)
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let wav_path = cli.wav.or(cli.positional_wav);
-    if wav_path.is_some() && cli.udp.is_some() {
-        return Err("specify either --wav or --udp, not both".to_owned());
+    let input_modes = usize::from(wav_path.is_some())
+        + usize::from(cli.udp.is_some())
+        + usize::from(cli.ka9q.is_some());
+    if input_modes > 1 {
+        return Err("specify at most one of --wav, --udp, or --ka9q".to_owned());
     }
+    let ka9q_mode = cli.ka9q.is_some();
 
     let dial_hz = match cli.dial.as_deref() {
         Some(s) => Some(parse_freq_hz(s)?),
@@ -2555,8 +3094,11 @@ fn run() -> Result<(), String> {
         None => SampleFormat::S16Le,
     };
 
-    if cli.pskreporter && dial_hz.is_none() {
-        return Err("--pskreporter requires --dial <freq> so RF frequencies are valid".to_owned());
+    if cli.pskreporter && !ka9q_mode && dial_hz.is_none() {
+        return Err(
+            "--pskreporter requires --dial <freq> (or --ka9q) so RF frequencies are valid"
+                .to_owned(),
+        );
     }
 
     let psk = if cli.pskreporter {
@@ -2613,28 +3155,42 @@ fn run() -> Result<(), String> {
         None
     };
 
+    let ka9q_live_dials: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let public_directory = cli
+        .directory_url
+        .as_deref()
+        .is_some_and(ohf_igate::is_public_directory_url);
+
     let directory = if let Some(ref dir_url) = cli.directory_url {
         if wav_path.is_some() && ohf_igate::is_public_directory_url(dir_url) {
             return Err(format!(
                 "refusing live directory upload to public '{dir_url}' in offline --wav mode (use a localhost test server or live stdin/UDP audio)"
             ));
         }
-        let d_hz = dial_hz.ok_or_else(|| {
-            "--directory-url requires --dial <freq> so monitored band and RF spot frequencies are valid".to_owned()
-        })?;
-        let d_hz_u64 = d_hz.round() as u64;
-        let reported_dial_hz = if ohf_igate::is_public_directory_url(dir_url) {
-            ohf_igate::canonical_ohfd_band_for_rx_freq(d_hz_u64, cli.center_hz)
-                .map(|(_, canonical_dial)| canonical_dial)
-                .ok_or_else(|| {
-                    format!(
-                        "--directory-url '{dir_url}' requires a canonical OHFD Narrow calling dial frequency (got {:.4} MHz with --center-hz {:.0}; e.g. 14.085M on 20m, 10.145M on 30m, 7.044M on 40m)",
-                        d_hz / 1e6,
-                        cli.center_hz
-                    )
-                })?
+        let (static_dials, dials_source): (Vec<u64>, Option<DialsFreqSourceFn>) = if ka9q_mode {
+            let src_arc = Arc::clone(&ka9q_live_dials);
+            let src: DialsFreqSourceFn =
+                Arc::new(move || src_arc.lock().map(|g| g.clone()).unwrap_or_default());
+            (Vec::new(), Some(src))
         } else {
-            d_hz_u64
+            let d_hz = dial_hz.ok_or_else(|| {
+                "--directory-url requires --dial <freq> (or --ka9q) so monitored band and RF spot frequencies are valid".to_owned()
+            })?;
+            let d_hz_u64 = d_hz.round() as u64;
+            let reported_dial_hz = if ohf_igate::is_public_directory_url(dir_url) {
+                ohf_igate::canonical_ohfd_band_for_rx_freq(d_hz_u64, cli.center_hz)
+                    .map(|(_, canonical_dial)| canonical_dial)
+                    .ok_or_else(|| {
+                        format!(
+                            "--directory-url '{dir_url}' requires a canonical OHFD Narrow calling dial frequency (got {:.4} MHz with --center-hz {:.0}; e.g. 14.085M on 20m, 10.145M on 30m, 7.044M on 40m)",
+                            d_hz / 1e6,
+                            cli.center_hz
+                        )
+                    })?
+            } else {
+                d_hz_u64
+            };
+            (vec![reported_dial_hz], None)
         };
         let token = std::env::var("OHF_DIRECTORY_TOKEN")
             .ok()
@@ -2644,7 +3200,8 @@ fn run() -> Result<(), String> {
             base_url: dir_url.clone(),
             rx_callsign: cli.rx_call.clone(),
             rx_grid: cli.rx_grid.clone(),
-            dials_hz: vec![reported_dial_hz],
+            dials_hz: static_dials,
+            dials_source,
             software: format!("ohfd-decode {}", env!("CARGO_PKG_VERSION")),
             rig: cli.rig.clone(),
             antenna: cli.antenna.clone(),
@@ -2689,6 +3246,23 @@ fn run() -> Result<(), String> {
 
     let res = if let Some(path) = wav_path {
         run_wav_mode(&path, &rx_cfg, &mut out)
+    } else if let Some(ka9q_group) = cli.ka9q {
+        let opts = Ka9qRxOpts {
+            group: &ka9q_group,
+            status_port: cli.ka9q_status_port,
+            mcast_iface: cli.multicast_iface,
+            pinned_ssrc: rtp_ssrc,
+            ring_sec: cli.ring_sec,
+            scan_interval: cli.scan_interval,
+            rx_cfg,
+            center_hz: out.center_hz,
+            pretty: out.pretty,
+            rcvbuf_bytes: cli.udp_rcvbuf,
+            queue_sec: cli.udp_queue_sec,
+            public_directory,
+            live_dials_hz: ka9q_live_dials,
+        };
+        run_ka9q_mode(&opts, &mut out, &stop)
     } else {
         let mut scanner = StreamScanner::new(cli.ring_sec, cli.scan_interval, rx_cfg);
         if let Some(udp_addr) = cli.udp {
@@ -3850,5 +4424,169 @@ mod tests {
             "OHFD30 must decode cleanly across 40 ms zero-filled RTP gap; got {:?}",
             decoded_calls
         );
+    }
+
+    #[test]
+    fn ka9q_multi_ssrc_auto_discovers_metadata_and_decodes_both_bands() {
+        use crate::ka9q::encode_test_status_packet;
+        use ohf_phy::{encode_ohfd_symbols, modulate_ohfd_complex, OhfdFrame, OhfdModConfig};
+
+        let data_sock = UdpSocket::bind("127.0.0.1:0").expect("bind data");
+        let status_sock = UdpSocket::bind("127.0.0.1:0").expect("bind status");
+        let data_addr = data_sock.local_addr().unwrap();
+        let status_addr = status_sock.local_addr().unwrap();
+
+        let make_12k_s16le = |call: &str| -> Vec<u8> {
+            let frame = OhfdFrame {
+                callsign: call.to_owned(),
+                ssid: 0,
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(10),
+                seq: 1,
+                payload: OhfdPayload::ShortText {
+                    category: 3,
+                    text: "KA9Q".to_owned(),
+                },
+            };
+            let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
+            let mod_cfg = OhfdModConfig {
+                fs_hz: 12_000.0,
+                carrier_hz: OHFD_DEFAULT_CENTER_HZ,
+                ..OhfdModConfig::default()
+            };
+            let mut out = Vec::new();
+            out.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+            for c in modulate_ohfd_complex(&syms, OhfdTier::Ohfd30, &mod_cfg) {
+                let s = (c.re.clamp(-1.0, 1.0) * 16_000.0) as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out.extend(std::iter::repeat_n(0u8, 6_000 * 2));
+            out
+        };
+
+        let pcm40 = make_12k_s16le("K7FORTY");
+        let pcm20 = make_12k_s16le("K7TWENTY");
+
+        let log_dir = std::env::temp_dir().join(format!(
+            "ohfd_ka9q_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&log_dir);
+
+        let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_check = Arc::clone(&live_dials_hz);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+
+        let rx_cfg = OhfdRxConfig {
+            tiers: vec![OhfdTier::Ohfd30],
+            enable_qrm_mitigation: false,
+            ..OhfdRxConfig::default()
+        };
+        let opts = Ka9qRxOpts {
+            group: "127.0.0.1",
+            status_port: status_addr.port(),
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            pinned_ssrc: None,
+            ring_sec: 40,
+            scan_interval: 60.0,
+            rx_cfg,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 30.0,
+            public_directory: true,
+            live_dials_hz,
+        };
+
+        let sender = thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            // 1. Send radiod TLV status packets for 40m (SSRC 7044) & 20m (SSRC 14085), s16le (1)
+            let st40 = encode_test_status_packet(7_044, 7_044_000.0, 12_000, 1, 1, 0, Some("usb"));
+            let st20 =
+                encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
+            for _ in 0..3 {
+                tx.send_to(&st40, status_addr).unwrap();
+                tx.send_to(&st20, status_addr).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Wait briefly so status thread populates status_map before first RTP packet
+            thread::sleep(Duration::from_millis(80));
+
+            // 2. Interleave 20 ms (240 samples = 480 B) RTP packets for both SSRCs on the same socket
+            let chunk_bytes = 480usize;
+            let n_chunks = pcm40.len().max(pcm20.len()).div_ceil(chunk_bytes);
+            for i in 0..n_chunks {
+                let seq = 100u16.wrapping_add(i as u16);
+                let ts = (i as u32) * 240;
+                if i * chunk_bytes < pcm40.len() {
+                    let end = ((i + 1) * chunk_bytes).min(pcm40.len());
+                    let pkt = build_rtp_l16_packet(122, seq, ts, 7_044, &pcm40[i * chunk_bytes..end]);
+                    tx.send_to(&pkt, data_addr).unwrap();
+                }
+                if i * chunk_bytes < pcm20.len() {
+                    let end = ((i + 1) * chunk_bytes).min(pcm20.len());
+                    let pkt =
+                        build_rtp_l16_packet(122, seq, ts, 14_085, &pcm20[i * chunk_bytes..end]);
+                    tx.send_to(&pkt, data_addr).unwrap();
+                }
+                if i % 32 == 31 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            thread::sleep(Duration::from_millis(150));
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let mut out = OutputPipeline {
+            dial_hz: None,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            rx_call: "VK5ARG".to_owned(),
+            rx_grid: "PF95ht".to_owned(),
+            pretty: false,
+            quiet: true,
+            log_dir: Some(log_dir.clone()),
+            psk: None,
+            igate: None,
+            directory: None,
+            dedup: DedupCache::new(),
+            total_decodes: 0,
+        };
+
+        run_ka9q_sockets_pipeline(data_sock, status_sock, &opts, &mut out, &stop)
+            .expect("ka9q pipeline ok");
+        sender.join().expect("sender join");
+
+        assert_eq!(*live_dials_check.lock().unwrap(), vec![7_044_000, 14_085_000]);
+        assert_eq!(out.total_decodes, 2, "expected both 40m and 20m SSRCs to decode");
+
+        // Verify exact auto-discovered RF frequencies in the JSONL output
+        let mut logged_text = String::new();
+        for entry in fs::read_dir(&log_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_some_and(|e| e == "jsonl") {
+                logged_text.push_str(&fs::read_to_string(p).unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(&log_dir);
+        let records: Vec<Value> = logged_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let f40 = records
+            .iter()
+            .find(|r| r["full_callsign"] == "K7FORTY")
+            .expect("K7FORTY logged");
+        let f20 = records
+            .iter()
+            .find(|r| r["full_callsign"] == "K7TWENTY")
+            .expect("K7TWENTY logged");
+        assert!((f40["rf_freq_hz"].as_f64().unwrap() - 7_046_600.0).abs() < 25.0);
+        assert!((f20["rf_freq_hz"].as_f64().unwrap() - 14_087_600.0).abs() < 25.0);
     }
 }

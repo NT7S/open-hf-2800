@@ -98,7 +98,10 @@ pub fn is_canonical_ohfd_spot_rf_freq(rf_freq_hz: f64) -> bool {
 }
 
 /// Optional dynamic dial-frequency provider (Hz) for daemons like `ohf-modemd` whose dial can QSY live.
+/// Live single-dial callback (used by `ohf-modemd` when CAT/manual QSY changes band).
 pub type DialFreqSourceFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+/// Live multi-dial callback (used by `ohfd-decode --ka9q` when multiple SSRCs are active).
+pub type DialsFreqSourceFn = Arc<dyn Fn() -> Vec<u64> + Send + Sync>;
 
 /// Optional dynamic callsign provider (e.g. `ohf-modemd` live `MYCALL`).
 pub type DirectoryCallsignSourceFn = Arc<dyn Fn() -> String + Send + Sync>;
@@ -188,6 +191,8 @@ pub struct DirectoryConfig {
     pub simulated_udp_block: bool,
     /// Optional live dial-frequency callback (used by `ohf-modemd` when CAT/manual QSY changes band).
     pub dial_source: Option<DialFreqSourceFn>,
+    /// Optional live multi-dial callback (used by `ohfd-decode --ka9q` multi-band mode).
+    pub dials_source: Option<DialsFreqSourceFn>,
     /// Optional live callsign callback (used by `ohf-modemd` when `MYCALL` changes).
     pub callsign_source: Option<DirectoryCallsignSourceFn>,
 }
@@ -209,6 +214,7 @@ impl Default for DirectoryConfig {
             heartbeat_interval: Duration::from_secs(DEFAULT_DIRECTORY_HEARTBEAT_SEC),
             simulated_udp_block: false,
             dial_source: None,
+            dials_source: None,
             callsign_source: None,
         }
     }
@@ -711,6 +717,12 @@ impl OhfdDirectoryClient {
                 };
 
                 let resolve_dials = |cfg: &DirectoryConfig| -> Vec<u64> {
+                    if let Some(ref src) = cfg.dials_source {
+                        let mut v = src();
+                        v.sort_unstable();
+                        v.dedup();
+                        return v;
+                    }
                     if let Some(ref src) = cfg.dial_source {
                         return match src() {
                             Some(hz) => vec![hz],

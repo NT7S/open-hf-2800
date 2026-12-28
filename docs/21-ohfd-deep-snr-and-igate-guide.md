@@ -9,7 +9,7 @@
 Existing HF weak-signal telemetry modes (such as WSPR + U4B two-frame telemetry) rely on strict UTC minute alignment and 22-bit callsign hashes, or split position/sensor telemetry across multiple scheduled transmissions. OHFD takes a different design point suited to `open-hf-2800`:
 
 - **Fully asynchronous:** Transmit at any second. The receiver searches time, frequency, and crystal drift (`±4 Hz/min`) continuously across a rolling 130 s baseband buffer—no GPS PPS or NTP clock required on either end.
-- **Full 8-char Base-38 callsigns (zero hashes):** Every 15-byte frame carries an unambiguous 8-character callsign (extendable to 11 characters via Schema 5), native 4-bit SSID (`0`–`15`), 6-character Maidenhead grid, 5-bit TX power (`-30` to `+60 dBm`), 3-bit sequence number, and a self-describing 38-bit typed payload.
+- **Full 8-char Base-38 callsigns (zero hashes):** Every 15-byte frame carries an unambiguous 8-character callsign (extendable to 11 characters via Schema 5), native 4-bit SSID (`0`–`15`), 6-character Maidenhead grid, 5-bit TX power (`-30` to `+60 dBm`), 3-bit sequence number, and a schema-tagged 38-bit typed payload.
 - **Coexists with 500 Hz Narrow QSOs:** By default OHFD occupies a **200 Hz sub-band at `2500–2700 Hz`** (`ohfd_center_hz = 2600.0`), completely clear of the four 500 Hz Narrow QSO slots (`S1` 600 Hz, `S2` 1150 Hz, `S3` 1700 Hz, `S4` 2250 Hz).
   - **Narrow-mode BUSY guard:** When operating in **500 Hz Narrow mode**, `ohf-modemd` automatically excludes `ohfd_center_hz ± 120 Hz` (`2480–2720 Hz`) from `ChannelBusyDetector` (unless a configured narrow QSO slot overlaps that guard band) so incoming OHFD beacons never block QSO slots. In **Wide mode**, the full `300–2700 Hz` passband remains monitored so wide transmissions do not stomp on OHFD beacons.
 - **Dedicated Narrow+OHFD calling frequencies:** All 6 regional bandplan profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) define unified Narrow+OHFD calling presets separate from Wide calling frequencies (`1.850`, `3.585`, `5.354` non-US, `7.044`, `10.145`, `14.085`, `18.1062`, `21.085`, `24.926`, `28.105`, `50.335`, UK `70.275 MHz`). See **[docs/08-operator-setup-guide.md §6](08-operator-setup-guide.md#6-recommended-operating-frequencies--regional-bandplan-profiles)**.
@@ -69,7 +69,7 @@ Implemented in [`native/crates/ohf-phy/src/deep_snr.rs`](../native/crates/ohf-ph
 | `46..71` | 25 b | `grid` | 6-char (or centered 4-char) Maidenhead grid index (`0..18,662,400`), or `0x1FF_FFFF` for no fix (`None`). |
 | `71..76` | 5 b | `power_dbm` | Index `0..=27` into `[-30, -27, -23, -20, -17, -13, -10, -7, -3, 0, 3, 7, 10, 13, 17, 20, 23, 27, 30, 33, 37, 40, 43, 47, 50, 53, 57, 60]` dBm; `31` = N/A. |
 | `76..79` | 3 b | `seq` | Rolling sequence counter `0..=7` for multi-iGate and rescan deduplication. |
-| `79..82` | 3 b | `schema` | Self-describing payload schema ID (`0..=7`). |
+| `79..82` | 3 b | `schema` | Typed payload schema ID (`0..=7`). |
 | `82..120` | 38 b | `payload` | Schema-specific 38-bit payload (`p38`). |
 
 ### 3.2 Payload Schemas (`0`–`7`)

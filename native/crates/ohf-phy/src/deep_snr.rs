@@ -2398,6 +2398,127 @@ fn verify_data_symbols_zscore(
     }
 }
 
+/// Estimate unbiased `SNR_2500` (dB in 2500 Hz noise bandwidth) for a verified decode by
+/// measuring the noise floor `N0 * df` from quiet out-of-signal FFT bins inside the flat
+/// `[-96, +96] Hz` passband of `OhfdStreamingDecimator`, excluding the decoded signal's
+/// 8 tones plus a `±3 * df` GFSK sidelobe guard band.
+///
+/// Using out-of-signal passband bins avoids two failure modes of the in-band 7-off-tone
+/// noise estimator (`verify_data_symbols_zscore`):
+/// 1. At high SNR (`> 0 dB` in 2500 Hz), GFSK (`BT = 1.0`) inter-tone transition sidelobes
+///    and residual fractional timing/frequency offsets leak ~0.2% of strong on-tone energy
+///    into adjacent tone bins, artificially capping `OHFD30` reports near `+0.8..+1.5 dB`.
+/// 2. A strong CW/narrowband interferer sitting on one of the 7 off-tone bins inflates
+///    `off_pow` and drags the reported SNR down by 10–20 dB.
+#[allow(clippy::too_many_arguments)]
+fn estimate_snr_2500_db(
+    bb: &[Complex64],
+    start_sample: usize,
+    f0_hz: f64,
+    drift_hz_per_sec: f64,
+    frame: &OhfdFrame,
+    tier: OhfdTier,
+    all_corrs: &[[Complex64; 8]; OHFD_TOTAL_SYMBOLS],
+    es_n0_fallback: f64,
+    sym_fft: &dyn rustfft::Fft<f64>,
+    fft_buf: &mut [Complex64],
+) -> f64 {
+    let df = tier.tone_spacing_hz();
+    let fallback_db =
+        (10.0 * es_n0_fallback.max(1e-4).log10() + 10.0 * df.log10() - 10.0 * 2500.0f64.log10())
+            .clamp(-35.0, 45.0);
+
+    let Ok(syms) = encode_ohfd_symbols(frame, tier) else {
+        return fallback_db;
+    };
+    let n_sym = tier.samples_per_symbol_800hz();
+    if start_sample + OHFD_TOTAL_SYMBOLS * n_sym > bb.len() {
+        return fallback_db;
+    }
+
+    // Identify quiet out-of-signal FFT bins strictly inside the flat [-96, +96] Hz passband
+    // (OhfdStreamingDecimator is -0.1 dB at ±100 Hz) and outside the [-3, +10] tone guard band.
+    let half_n = (n_sym / 2) as isize;
+    let mut oob_bins: Vec<usize> = Vec::new();
+    for m_signed in (-half_n + 1)..half_n {
+        if (-3..=10).contains(&m_signed) {
+            continue;
+        }
+        let f_abs = f0_hz + (m_signed as f64) * df;
+        if f_abs.abs() <= 96.0 {
+            let bin = if m_signed >= 0 {
+                m_signed as usize
+            } else {
+                (n_sym as isize + m_signed) as usize
+            };
+            oob_bins.push(bin);
+        }
+    }
+    if oob_bins.len() < 4 {
+        return fallback_db;
+    }
+
+    let inv_fs = 1.0 / OHFD_BASEBAND_FS_HZ;
+    let k_lin = -TAU * f0_hz * inv_fs;
+    let k_quad = -0.5 * TAU * drift_hz_per_sec * inv_fs * inv_fs;
+
+    // Hann window suppresses high-SNR rectangular-FFT sidelobes (>70 dB rejection beyond ±4 bins)
+    // while `inv_win_norm = 1 / (N * sum(w^2))` preserves exact `N0 * df` noise scaling.
+    let mut hann = Vec::with_capacity(n_sym);
+    let mut win_pow_sum = 0.0f64;
+    for u in 0..n_sym {
+        let w = 0.5 - 0.5 * (TAU * (u as f64) / (n_sym as f64)).cos();
+        win_pow_sum += w * w;
+        hann.push(w);
+    }
+    let inv_win_norm = 1.0 / ((n_sym as f64) * win_pow_sum);
+
+    let mut on_pow = 0.0f64;
+    let mut bin_acc = vec![0.0f64; oob_bins.len()];
+
+    for &sync_pos in &OHFD_SYNC_POSITIONS[..3] {
+        let blk_base = sync_pos + 7;
+        for j in 0..48 {
+            let k = blk_base + j;
+            let tone = syms[k] as usize;
+            on_pow += all_corrs[k][tone].norm_sqr();
+
+            let rel0 = k * n_sym;
+            let s0 = start_sample + rel0;
+            let i0 = rel0 as f64;
+            let ph0 = k_lin * i0 + k_quad * i0 * (i0 - 1.0);
+            let dph0 = k_lin + 2.0 * k_quad * i0;
+            let ddph = 2.0 * k_quad;
+            let mut osc = Complex64::new(ph0.cos(), ph0.sin());
+            let mut step = Complex64::new(dph0.cos(), dph0.sin());
+            let dstep = Complex64::new(ddph.cos(), ddph.sin());
+            for (u, &x) in bb[s0..s0 + n_sym].iter().enumerate() {
+                fft_buf[u] = x * osc * hann[u];
+                osc *= step;
+                step *= dstep;
+            }
+            sym_fft.process(&mut fft_buf[..n_sym]);
+            for (bi, &bin) in oob_bins.iter().enumerate() {
+                bin_acc[bi] += fft_buf[bin].norm_sqr() * inv_win_norm;
+            }
+        }
+    }
+
+    let inv_syms = 1.0 / (OHFD_DATA_SYMBOLS as f64);
+    for v in &mut bin_acc {
+        *v *= inv_syms;
+    }
+    let mid = bin_acc.len() / 2;
+    let (_, med, _) = bin_acc.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let n0_bin = *med;
+    if !n0_bin.is_finite() || n0_bin <= 1e-18 {
+        return 45.0;
+    }
+    let on_mean = on_pow * inv_syms;
+    let es_n0 = ((on_mean - n0_bin) / n0_bin).max(1e-4);
+    (10.0 * es_n0.log10() + 10.0 * df.log10() - 10.0 * 2500.0f64.log10()).clamp(-35.0, 45.0)
+}
+
 /// Helper: run BP-assisted OSD-3 using an already-computed BP posterior (avoids re-running BP).
 fn try_osd_only(
     ch_llr: &[f64; OHFD_CODE_BITS],
@@ -2861,8 +2982,18 @@ fn decode_tier_pass(
         }
 
         if let Some((frame, stage, es_n0_172)) = decoded {
-            let snr_2500_db =
-                10.0 * es_n0_172.log10() + 10.0 * df.log10() - 10.0 * 2500.0f64.log10();
+            let snr_2500_db = estimate_snr_2500_db(
+                bb,
+                best_s0.round().max(0.0) as usize,
+                best_f0,
+                best_drift,
+                &frame,
+                tier,
+                &all_corrs,
+                es_n0_172,
+                sym_fft.as_ref(),
+                &mut sym_buf,
+            );
             let start_sec = best_s0 / OHFD_BASEBAND_FS_HZ;
 
             let superseded_by_prev = prev_results.iter().any(|r| {
@@ -3451,5 +3582,81 @@ mod tests {
             ok_count >= 7,
             "expected >= 7/{n_trials} decodes at +10 dB OHFD60 NVIS (3 Hz Doppler), got {ok_count}/{n_trials}"
         );
+    }
+
+    #[test]
+    fn snr_2500_estimator_is_accurate_at_high_and_low_snr() {
+        // Regression test for issue #168 (VK5QI): strong OHFD30 signals (+10 / +20 dB in 2500 Hz)
+        // must not hit a ~+1 dB ceiling from GFSK off-tone self-leakage, while low-SNR signals
+        // (-18 dB) remain accurately calibrated.
+        let frame = OhfdFrame {
+            callsign: "VK5QI".to_owned(),
+            ssid: 0,
+            grid: Some("PF95ig".to_owned()),
+            power_dbm: Some(10),
+            seq: 1,
+            payload: OhfdPayload::ShortText {
+                category: 3,
+                text: "TEST".to_owned(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).unwrap();
+        let tx = modulate_ohfd_complex(
+            &syms,
+            OhfdTier::Ohfd30,
+            &OhfdModConfig {
+                carrier_hz: -10.0,
+                ..OhfdModConfig::default()
+            },
+        );
+
+        let next_u = |state: &mut u64| -> f64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+        let next_g = |state: &mut u64| -> f64 {
+            let u1 = next_u(state).max(1e-12);
+            let u2 = next_u(state);
+            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+        };
+
+        for &(target_snr_db, tol_db) in &[(20.0f64, 2.0f64), (10.0, 2.0), (-18.0, 2.0)] {
+            // Complex AWGN variance for target SNR in 2500 Hz ref BW at fs = 800 Hz:
+            // P_sig = 1.0, N0 = 1 / (2500 * 10^(SNR/10)), sigma^2_total = N0 * 800,
+            // per real/imag component: sigma = sqrt(N0 * 800 / 2).
+            let snr_lin = 10.0f64.powf(target_snr_db / 10.0);
+            let n0 = 1.0 / (2500.0 * snr_lin);
+            let noise_std = (0.5 * n0 * OHFD_BASEBAND_FS_HZ).sqrt();
+            let mut rng = 0x5EED_0168_0000_0001u64 ^ (target_snr_db.to_bits());
+            let pad = 1600usize;
+            let mut rx = Vec::with_capacity(tx.len() + 2 * pad);
+            for n in 0..(tx.len() + 2 * pad) {
+                let mut v = Complex64::new(noise_std * next_g(&mut rng), noise_std * next_g(&mut rng));
+                if n >= pad && n < pad + tx.len() {
+                    v += tx[n - pad];
+                }
+                rx.push(v);
+            }
+            let cfg = OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd30],
+                search_bw_hz: 220.0,
+                max_drift_hz_per_min: 4.0,
+                time_window_sec: Some((0.0, 4.0)),
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            };
+            let decs = decode_ohfd_baseband(&rx, &cfg);
+            let hit = decs
+                .iter()
+                .find(|d| d.frame == frame)
+                .unwrap_or_else(|| panic!("expected decode at {target_snr_db:+.1} dB"));
+            assert!(
+                (hit.snr_2500_db - target_snr_db).abs() <= tol_db,
+                "expected SNR near {target_snr_db:+.1} dB (±{tol_db:.1} dB), got {:+.2} dB",
+                hit.snr_2500_db
+            );
+        }
     }
 }
