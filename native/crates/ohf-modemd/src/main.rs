@@ -144,6 +144,7 @@ struct Cli {
     kenwood_port: String,
     #[arg(long, default_value_t = 38400)]
     kenwood_baud: u32,
+    /// Kenwood/Flex/Elecraft PTT method: `cat` (`TX;/RX;`), `cat_data` / `tx1` (`TX1;/RX;`), `rts`, or `dtr`.
     #[arg(long, default_value = "cat")]
     kenwood_ptt_mode: String,
     #[arg(long, default_value = "")]
@@ -449,6 +450,7 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
         }
         "kenwood" => {
             let mode = match cli.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
+                "cat_data" | "tx1" => KenwoodPttMode::CatData,
                 "rts" => KenwoodPttMode::Rts,
                 "dtr" => KenwoodPttMode::Dtr,
                 _ => KenwoodPttMode::Cat,

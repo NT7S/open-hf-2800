@@ -4531,23 +4531,22 @@ impl OhfGuiApp {
                             if managed {
                                 ui.label("Radio preset:");
                                 egui::ComboBox::from_id_salt("rigctld_preset")
+                                    .width(230.0)
                                     .selected_text(
-                                        ohf_app::config::RIGCTLD_PRESETS
-                                            .iter()
-                                            .find(|p| {
-                                                p.model == cfg.rigctld_model
-                                                    && p.rig_path == cfg.rigctld_rig_path.trim()
-                                                    && p.serial_speed == cfg.rigctld_serial_speed
-                                            })
-                                            .map(|p| p.label)
-                                            .unwrap_or("Custom"),
+                                        cfg.selected_rigctld_preset_label().unwrap_or("Custom"),
                                     )
                                     .show_ui(ui, |ui| {
                                         for p in ohf_app::config::RIGCTLD_PRESETS {
                                             if ui.selectable_label(false, p.label).clicked() {
                                                 cfg.rigctld_model = p.model;
-                                                cfg.rigctld_rig_path = p.rig_path.into();
                                                 cfg.rigctld_serial_speed = p.serial_speed;
+                                                if !p.rig_path.is_empty() {
+                                                    cfg.rigctld_rig_path = p.rig_path.into();
+                                                } else if ohf_app::config::is_tcp_rig_path(
+                                                    &cfg.rigctld_rig_path,
+                                                ) {
+                                                    cfg.rigctld_rig_path.clear();
+                                                }
                                             }
                                         }
                                     });
@@ -4556,12 +4555,33 @@ impl OhfGuiApp {
                                 ui.label("Hamlib Model / Rig Path / Baud:");
                                 ui.horizontal(|ui| {
                                     ui.add(egui::DragValue::new(&mut cfg.rigctld_model).range(1..=99999))
-                                        .on_hover_text("Hamlib model number (rigctl -l lists them). 2036 = FlexRadio SmartSDR.");
+                                        .on_hover_text("Hamlib model number (rigctl -l lists them). 2031 = TS-590S, 2037 = TS-590SG, 2036 = Flex SmartSDR.");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut cfg.rigctld_rig_path)
                                             .desired_width(130.0)
-                                            .hint_text("COM3 or 127.0.0.1:60000"),
+                                            .hint_text(if cfg!(windows) {
+                                                "COM3 or 127.0.0.1:60000"
+                                            } else {
+                                                "/dev/ttyUSB0 or 127.0.0.1:60000"
+                                            }),
                                     );
+                                    if !serial_list.is_empty() {
+                                        egui::ComboBox::from_id_salt("rigctld_port_pick")
+                                            .selected_text("Detected...")
+                                            .show_ui(ui, |ui| {
+                                                for p in &serial_list {
+                                                    if ui
+                                                        .selectable_label(
+                                                            false,
+                                                            format!("{} ({})", p.port, p.description),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        cfg.rigctld_rig_path = p.port.clone();
+                                                    }
+                                                }
+                                            });
+                                    }
                                     ui.add(egui::DragValue::new(&mut cfg.rigctld_serial_speed).range(0..=460800))
                                         .on_hover_text("Serial baud rate; 0 = Hamlib default. Ignored for TCP rigs.");
                                 });
@@ -4637,20 +4657,31 @@ impl OhfGuiApp {
 
                             ui.label("PTT Method / Separate Port:");
                             ui.horizontal(|ui| {
-                                let mode_lbl = match cfg.kenwood_ptt_mode.as_str() {
+                                let kw_mode_norm = cfg.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                                let mode_lbl = match kw_mode_norm.as_str() {
+                                    "cat_data" | "tx1" => "CAT DATA (TX1;/RX;)",
                                     "rts" => "Serial RTS",
                                     "dtr" => "Serial DTR",
                                     _ => "CAT (TX;/RX;)",
                                 };
                                 egui::ComboBox::from_id_salt("kw_ptt_mode")
-                                    .width(120.0)
+                                    .width(155.0)
                                     .selected_text(mode_lbl)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut cfg.kenwood_ptt_mode, "cat".into(), "CAT (TX;/RX;)");
+                                        ui.selectable_value(
+                                            &mut cfg.kenwood_ptt_mode,
+                                            "cat_data".into(),
+                                            "CAT DATA (TX1;/RX;)",
+                                        )
+                                        .on_hover_text(
+                                            "Kenwood DATA SEND (TX1;): mutes front mic and routes rear USB/DATA audio (TS-590S Menu #63=USB, TS-590SG Menu #69=USB, TS-890S)",
+                                        );
                                         ui.selectable_value(&mut cfg.kenwood_ptt_mode, "rts".into(), "Serial RTS");
                                         ui.selectable_value(&mut cfg.kenwood_ptt_mode, "dtr".into(), "Serial DTR");
                                     });
-                                if cfg.kenwood_ptt_mode == "rts" || cfg.kenwood_ptt_mode == "dtr" {
+                                let kw_mode_after = cfg.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                                if kw_mode_after == "rts" || kw_mode_after == "dtr" {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut cfg.kenwood_ptt_port)
                                             .desired_width(130.0)

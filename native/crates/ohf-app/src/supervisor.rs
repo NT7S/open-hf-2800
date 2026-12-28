@@ -903,6 +903,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push("--kenwood-baud".into());
             args.push(cfg.kenwood_baud.to_string());
             let mode = match cfg.kenwood_ptt_mode.trim().to_ascii_lowercase().as_str() {
+                "cat_data" | "tx1" => "cat_data",
                 "rts" => "rts",
                 "dtr" => "dtr",
                 _ => "cat",
@@ -1340,6 +1341,21 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--kenwood-baud", "38400"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-mode", "rts"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-port", "COM6"]));
+
+        for raw_mode in ["cat_data", "tx1"] {
+            let cfg_data = ClientConfig {
+                ptt_kind: PttKind::Kenwood,
+                kenwood_port: "COM3".into(),
+                kenwood_baud: 115200,
+                kenwood_ptt_mode: raw_mode.into(),
+                ..ClientConfig::default()
+            };
+            let args_data = build_daemon_args(&cfg_data, None);
+            assert!(
+                args_data.windows(2).any(|w| w == ["--kenwood-ptt-mode", "cat_data"]),
+                "expected cat_data for {raw_mode:?}, got {args_data:?}"
+            );
+        }
     }
 
     #[test]

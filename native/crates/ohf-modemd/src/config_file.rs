@@ -411,6 +411,7 @@ fn apply_file_config(
     if !is_cli_set(matches, "kenwood_ptt_mode") {
         if let Some(ref v) = cfg.kenwood_ptt_mode {
             let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "cat_data" | "tx1" => "cat_data",
                 "rts" => "rts",
                 "dtr" => "dtr",
                 _ => "cat",

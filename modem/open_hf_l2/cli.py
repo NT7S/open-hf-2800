@@ -233,9 +233,9 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--kenwood-baud", type=int, default=38400, help="Kenwood/Flex/Elecraft CAT baud rate")
     p.add_argument(
         "--kenwood-ptt-mode",
-        choices=["cat", "rts", "dtr"],
+        choices=["cat", "cat_data", "rts", "dtr"],
         default="cat",
-        help="PTT method for --ptt kenwood: cat (TX;/RX;), rts, or dtr",
+        help="PTT method for --ptt kenwood: cat (TX;/RX;), cat_data (TX1;/RX; DATA SEND for TS-590S/SG/TS-890S), rts, or dtr",
     )
     p.add_argument(
         "--kenwood-ptt-port",

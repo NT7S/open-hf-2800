@@ -2893,9 +2893,9 @@ def _set_tcp_nodelay(sock: socket.socket) -> None:
 
 
 class RigctldPtt(BasePttDriver):
-    """Hamlib rigctld TCP PTT driver (`T 1` / `T 0`, 250+ rigs across Windows/Linux/macOS).
+    """Hamlib rigctld TCP PTT driver (`T 3` DATA PTT with `T 1` fallback / `T 0`, 250+ rigs across Windows/Linux/macOS).
 
-    PTT uses a dedicated persistent TCP connection (`T 1` / `T 0` with newline-framed
+    PTT uses a dedicated persistent TCP connection (`T 3` / `T 1` / `T 0` with newline-framed
     `RPRT <code>` replies and transparent reconnect on EOF/error), so keying never waits
     on a dial poll. Dial reads use a separate persistent connection in rigctld's extended
     response mode (`+f`), and on each (re)connect the driver asks rigctld which
@@ -2916,6 +2916,7 @@ class RigctldPtt(BasePttDriver):
         self._rig_model: int | None = None
         self._rig_name: str | None = None
         self._possibly_keyed: bool = False
+        self._data_ptt_supported: bool = True
 
     def _close_ptt(self) -> None:
         if self._ptt_sock is not None:
@@ -2926,8 +2927,8 @@ class RigctldPtt(BasePttDriver):
         self._ptt_sock = None
 
     def _send_ptt_cmd(self, cmd: bytes) -> bool:
-        """Send a single `T 1` or `T 0` over a persistent TCP socket, reading a complete newline-terminated
-        `RPRT <code>` reply and reconnecting once on EOF, timeout, or framing desync."""
+        """Send a single PTT command (`T 3`, `T 1`, or `T 0`) over a persistent TCP socket, reading a
+        complete newline-terminated `RPRT <code>` reply and reconnecting once on EOF, timeout, or framing desync."""
         with self._ptt_lock:
             for attempt in range(2):
                 try:
@@ -2965,7 +2966,19 @@ class RigctldPtt(BasePttDriver):
     def set_ptt(self, on: bool) -> bool:
         if on:
             self._possibly_keyed = True
-            ok = self._send_ptt_cmd(b"T 1\n")
+            # Keep _possibly_keyed = True if _send_ptt_cmd raises OSError (command may have
+            # reached rigctld before reply dropped/timed out), so set_ptt(False) keeps its
+            # 3 retry attempts and close() still sends T 0.
+            if self._data_ptt_supported:
+                ok = self._send_ptt_cmd(b"T 3\n")
+                if not ok:
+                    ok = self._send_ptt_cmd(b"T 1\n")
+                    if ok:
+                        # Only latch T 3 unsupported when T 1 succeeds, so a transient
+                        # radio-off error (e.g. RPRT -5) does not permanently disable DATA PTT.
+                        self._data_ptt_supported = False
+            else:
+                ok = self._send_ptt_cmd(b"T 1\n")
             if not ok:
                 self._possibly_keyed = False
             return ok
@@ -3018,6 +3031,7 @@ class RigctldPtt(BasePttDriver):
         _set_tcp_nodelay(self._poll_sock)
         self._poll_buf = b""
         self._rig_model, self._rig_name = None, None
+        self._data_ptt_supported = True
         try:
             self._rig_model, self._rig_name = parse_rigctld_caps(self._extended(b"\\dump_caps"))
         except RigctldError:
@@ -3080,6 +3094,7 @@ class RigctldPtt(BasePttDriver):
                 pass
         with self._ptt_lock:
             self._close_ptt()
+        self._data_ptt_supported = True
         with self._poll_lock:
             self._close_poll()
 
@@ -3701,8 +3716,12 @@ class KenwoodCatPtt(BasePttDriver):
         self.port = port
         self.baud = int(baud)
         self.ptt_mode = (ptt_mode or "cat").strip().lower()
-        if self.ptt_mode not in ("cat", "rts", "dtr"):
-            raise ValueError(f"Kenwood PTT mode must be 'cat', 'rts', or 'dtr', got {ptt_mode!r}")
+        if self.ptt_mode == "tx1":
+            self.ptt_mode = "cat_data"
+        if self.ptt_mode not in ("cat", "cat_data", "rts", "dtr"):
+            raise ValueError(
+                f"Kenwood PTT mode must be 'cat', 'cat_data', 'rts', or 'dtr', got {ptt_mode!r}"
+            )
         self.ptt_port = ptt_port.strip()
         self._ser = _open_serial_lines_low(serial, port, self.baud, timeout=0.08)
         self._ptt_ser: Any = None
@@ -3732,7 +3751,7 @@ class KenwoodCatPtt(BasePttDriver):
     def set_ptt(self, on: bool) -> bool:
         if self.ptt_mode in ("rts", "dtr"):
             return self._set_ptt_line(on)
-        cmd = b"TX;" if on else b"RX;"
+        cmd = (b"TX1;" if self.ptt_mode == "cat_data" else b"TX;") if on else b"RX;"
         attempts = 1 if on else 2
         for _ in range(attempts):
             try:
