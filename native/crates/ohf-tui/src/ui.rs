@@ -248,7 +248,28 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         ));
     }
 
-    frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
+    let utc_clock_txt = format!(" {} ", chrono::Utc::now().format("%H:%M:%S UTC"));
+    let utc_clock_w = utc_clock_txt.len() as u16 + 1; // leading 1-cell spacer + pill
+    if rows[0].width >= utc_clock_w + 12 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(utc_clock_w)])
+            .split(rows[0]);
+        frame.render_widget(Paragraph::new(Line::from(top_spans)), cols[0]);
+        let utc_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                utc_clock_txt,
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(utc_line), cols[1]);
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
+    }
 
     // Row 2: Tab strip (plus right-aligned urgent audio health badges when active so they
     // stay visible even when Row 1 is full during a connected QSO).
@@ -496,6 +517,7 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
     frame.render_widget(chat_widget, chat_area);
 
     if let Some(f_rect) = files_area {
+        let now_utc = chrono::Utc::now();
         let items: Vec<ListItem> = st
             .transfers
             .iter()
@@ -523,6 +545,12 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 } else {
                     format!("{pct}% ({}/{})", t.bytes_done, t.size)
                 };
+                let ts_age = t.format_timestamp_and_age(now_utc);
+                let peer_part = if t.peer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", t.peer)
+                };
                 let color = if t.error.is_some() || t.sha_ok == Some(false) {
                     Color::Red
                 } else if t.done {
@@ -530,10 +558,28 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 } else {
                     Color::Yellow
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
-                    Span::raw(format!("{} ({}) — {status}", t.name, t.peer)),
-                ]))
+                if show_files_side {
+                    // Side pane is 29–49 cols wide with ample height; put UTC timestamp + age
+                    // on its own second line so Ratatui's right-edge truncation never clips it.
+                    ListItem::new(vec![
+                        Line::from(vec![
+                            Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
+                            Span::raw(format!("{}{peer_part} — {status}", t.name)),
+                        ]),
+                        Line::from(Span::styled(
+                            format!("     {ts_age}"),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                    ])
+                } else {
+                    // Compact stacked strip (3 inner rows, ~78 cols): place timestamp/age before
+                    // filename/error so it stays visible even for long filenames or error messages.
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("[{arrow}] "), Style::default().fg(color)),
+                        Span::styled(format!("{ts_age} · "), Style::default().fg(Color::DarkGray)),
+                        Span::raw(format!("{}{peer_part} — {status}", t.name)),
+                    ]))
+                }
             })
             .collect();
         let files_widget = List::new(items).block(
@@ -1585,8 +1631,8 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     );
     frame.render_widget(wf_widget, sections[1]);
 
-    // 3. OHFD Heard / Decodes table (newest first)
-    let header = Row::new(vec![
+    // 3. OHFD Heard / Decodes + Transmissions Sent tables (newest first)
+    let heard_header = Row::new(vec![
         "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage", "Hz", "Payload",
     ])
     .style(
@@ -1594,7 +1640,7 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
     );
-    let rows: Vec<Row> = st
+    let heard_rows: Vec<Row> = st
         .ohfd_rx_log
         .iter()
         .rev()
@@ -1628,8 +1674,8 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         })
         .collect();
 
-    let table = Table::new(
-        rows,
+    let heard_table = Table::new(
+        heard_rows,
         [
             Constraint::Length(8),
             Constraint::Length(7),
@@ -1643,13 +1689,131 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
             Constraint::Min(10),
         ],
     )
-    .header(header)
+    .header(heard_header)
     .block(
         Block::default()
             .borders(Borders::ALL)
             .title(format!(" OHFD Heard / Decodes ({}) ", st.ohfd_rx_log.len())),
     );
-    frame.render_widget(table, sections[2]);
+
+    let sent_area = if sections[2].width >= 100
+        || (sections[2].width >= 76 && !st.ohfd_tx_log.is_empty())
+    {
+        let (heard_pct, sent_pct) = if sections[2].width >= 100 {
+            (58, 42)
+        } else {
+            (52, 48)
+        };
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(heard_pct),
+                Constraint::Percentage(sent_pct),
+            ])
+            .split(sections[2]);
+        frame.render_widget(heard_table, panes[0]);
+        Some(panes[1])
+    } else if !st.ohfd_tx_log.is_empty() && sections[2].height >= 8 {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(sections[2]);
+        frame.render_widget(heard_table, panes[0]);
+        Some(panes[1])
+    } else {
+        frame.render_widget(heard_table, sections[2]);
+        None
+    };
+
+    if let Some(s_rect) = sent_area {
+        let wide_sent = s_rect.width >= 50;
+        let sent_header = if wide_sent {
+            Row::new(vec!["UTC", "Tier", "State", "Src", "Pwr", "Hz", "Payload"])
+        } else {
+            Row::new(vec!["UTC", "Tier", "State", "Src", "Pwr"])
+        }
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        let sent_rows: Vec<Row> = st
+            .ohfd_tx_log
+            .iter()
+            .rev()
+            .map(|r| {
+                let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc).to_owned();
+                let (st_lbl, st_col) = match r.state.as_str() {
+                    "sending" => ("SENDING", Color::Yellow),
+                    "sent" => ("SENT", Color::Green),
+                    "aborted" => ("ABORTED", Color::Magenta),
+                    _ => ("FAILED", Color::Red),
+                };
+                let src = r.source.as_deref().unwrap_or("Daemon");
+                let pwr = r
+                    .power_dbm
+                    .map(|p| format!("{p:+}"))
+                    .unwrap_or_else(|| "N/A".into());
+                let mut cells = vec![
+                    Cell::from(ts),
+                    Cell::from(r.tier.clone()),
+                    Cell::from(Span::styled(
+                        st_lbl,
+                        Style::default().fg(st_col).add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(src.to_owned()),
+                    Cell::from(pwr),
+                ];
+                if wide_sent {
+                    let hz = if r.tone0_hz > 0.0 {
+                        format!("{:.0}", r.tone0_hz)
+                    } else {
+                        "--".into()
+                    };
+                    let mut info = r.payload_summary();
+                    if let Some(reason) = r.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if info.is_empty() {
+                            info = reason.to_owned();
+                        } else {
+                            info = format!("{info} ({reason})");
+                        }
+                    }
+                    cells.push(Cell::from(hz));
+                    cells.push(Cell::from(info));
+                }
+                Row::new(cells)
+            })
+            .collect();
+
+        let sent_widths: Vec<Constraint> = if wide_sent {
+            vec![
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Length(4),
+                Constraint::Length(5),
+                Constraint::Min(8),
+            ]
+        } else {
+            vec![
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Min(4),
+            ]
+        };
+
+        let sent_table = Table::new(sent_rows, sent_widths)
+            .header(sent_header)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" OHFD Sent ({}) ", st.ohfd_tx_log.len())),
+            );
+        frame.render_widget(sent_table, s_rect);
+    }
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
@@ -2404,6 +2568,7 @@ mod tests {
             st.push_chat("FILE", "Received 'wx_chart_pnw.png' (SHA-256 PASS)", false, true);
             st.push_chat("NT7S-1", "Got the weather chart cleanly, sending field report now.", true, false);
 
+            let now = Utc::now();
             st.transfers.push(FileTransferItem {
                 id: 1,
                 dir: TransferDir::Incoming,
@@ -2416,6 +2581,8 @@ mod tests {
                 path: Some("/home/jason/.local/share/open-hf-2800/inbox/wx_chart_pnw.png".into()),
                 done: true,
                 error: None,
+                started_utc: now - chrono::Duration::seconds(275),
+                completed_utc: Some(now - chrono::Duration::seconds(240)),
             });
             st.transfers.push(FileTransferItem {
                 id: 2,
@@ -2429,9 +2596,10 @@ mod tests {
                 path: Some("/home/jason/Documents/report.pdf".into()),
                 done: false,
                 error: None,
+                started_utc: now - chrono::Duration::seconds(42),
+                completed_utc: None,
             });
 
-            let now = Utc::now();
             for (call, age_s, snr, evm, slot, gear, grid, rx_n) in [
                 ("K7POTA", 18, 14.2, -23.1, 600.0, "N2", "CN85", 4),
                 ("N7SOTA", 37, 8.6, -18.4, 1700.0, "G0", "DN06", 2),
@@ -2760,5 +2928,150 @@ mod tests {
             text2.contains("CONFLICT:") && text2.contains("KISS port :8310 collides"),
             "TUI TNC bar must display the full conflict reason; got:\n{text2}"
         );
+    }
+
+    #[test]
+    fn tui_chat_files_renders_transfer_utc_timestamps_at_80x24_and_120x40() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let now = chrono::Utc::now();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.transfers.push(ohf_app::FileTransferItem {
+                id: 1,
+                dir: TransferDir::Incoming,
+                name: "20261227_very_long_synoptic_weather_chart_filename.png".into(),
+                peer: "AA7US".into(),
+                size: 18_420,
+                bytes_done: 18_420,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: Some("/tmp/wx.png".into()),
+                done: true,
+                error: None,
+                started_utc: now
+                    - chrono::Duration::minutes(5)
+                    - chrono::Duration::seconds(15),
+                completed_utc: Some(
+                    now - chrono::Duration::minutes(4) - chrono::Duration::seconds(15),
+                ),
+            });
+            st.transfers.push(ohf_app::FileTransferItem {
+                id: 2,
+                dir: TransferDir::Outgoing,
+                name: "field_report.pdf".into(),
+                peer: String::new(),
+                size: 10_000,
+                bytes_done: 4_000,
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+                started_utc: now - chrono::Duration::seconds(42),
+                completed_utc: None,
+            });
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), true);
+        app.active_tab = TuiTab::ChatFiles;
+        app.show_rf_deck = false;
+
+        for (w, h) in [(80u16, 24u16), (96, 30), (120, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("UTC · 4m ago"),
+                "{w}x{h}: received file UTC timestamp + 4m ago must remain visible; got:\n{text}"
+            );
+            assert!(
+                !text.contains("()"),
+                "{w}x{h}: empty peer must not render empty parens '()'; got:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn tui_header_shows_live_utc_clock_at_80x24_and_120x40() {
+        let app = seeded_app();
+        if let Some(ls) = app.ctrl.state.lock().unwrap().link_status.as_mut() {
+            ls.tx_hold = true;
+            ls.channel_busy = true;
+        }
+
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let row0: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
+            let trimmed = row0.trim_end();
+            assert!(
+                trimmed.ends_with(" UTC"),
+                "{w}x{h}: Row 1 must end with right-pinned UTC clock pill; got: {row0:?}"
+            );
+            let clock_start = trimmed.len().saturating_sub(12);
+            let clock_slice = &trimmed[clock_start..];
+            assert!(
+                clock_slice.len() == 12
+                    && clock_slice.as_bytes()[2] == b':'
+                    && clock_slice.as_bytes()[5] == b':'
+                    && clock_slice.ends_with(" UTC"),
+                "{w}x{h}: expected HH:MM:SS UTC at right edge of Row 1, got: {clock_slice:?} in {row0:?}"
+            );
+        }
+
+        // Tiny terminal width must degrade gracefully without panicking.
+        let backend = TestBackend::new(20, 10);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn tui_deep_snr_tab_renders_sent_list_at_80x24_and_120x40() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::DeepSnr;
+        app.show_rf_deck = false;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.ohfd_tx_log.push_back(ohf_app::OhfdTxRecord {
+                conn_epoch: 1,
+                tx_id: 1,
+                state: "sent".into(),
+                ts_utc: "2026-12-28T01:05:00Z".into(),
+                completed_utc: Some("2026-12-28T01:05:27Z".into()),
+                tier: "OHFD30".into(),
+                full_callsign: "NT7S".into(),
+                grid: Some("CN85kc".into()),
+                power_dbm: Some(30),
+                tx_backoff_db: -6.0,
+                seq: 1,
+                schema: 0,
+                payload: serde_json::json!({"kind": "beacon", "tag": "CQ"}),
+                tone0_hz: 2600.0,
+                dial_freq_hz: Some(14_085_000.0),
+                rf_freq_hz: Some(14_087_600.0),
+                duration_sec: 27.5,
+                source: Some("Repeat".into()),
+                reason: None,
+            });
+        }
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let out = render_to_string(&app, w, h);
+            assert!(
+                out.contains("OHFD Sent (1)"),
+                "{w}x{h}: Deep-SNR tab must show OHFD Sent panel; got:\n{out}"
+            );
+            assert!(
+                out.contains("SENT") && out.contains("Repeat"),
+                "{w}x{h}: Deep-SNR tab must render sent row state and source; got:\n{out}"
+            );
+        }
     }
 }

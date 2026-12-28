@@ -52,6 +52,10 @@ pub enum UiFeature {
     BandAdvisor,
     /// OHFD Band Hopping (Round-Robin, Coordinated UTC with solar periods, and ML Smart Hop).
     OhfdBandHopping,
+    /// Prominent live UTC clock in the top header bar.
+    HudUtcClock,
+    /// Deep-SNR (OHFD) Transmissions Sent history list alongside Heard / Decodes.
+    OhfdTxHistory,
 }
 
 impl UiFeature {
@@ -91,6 +95,8 @@ impl UiFeature {
         Self::MlBusyMode,
         Self::BandAdvisor,
         Self::OhfdBandHopping,
+        Self::HudUtcClock,
+        Self::OhfdTxHistory,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -130,6 +136,8 @@ impl UiFeature {
             Self::MlBusyMode => "ML Channel-BUSY Classifier Selector (Classic / Shadow / ML GBDT)",
             Self::BandAdvisor => "Best-Band & Propagation Advisor (prop-gbdt-v1 + Live Spots + NOAA Solar)",
             Self::OhfdBandHopping => "OHFD Band Hopping (Round-Robin / Coordinated UTC / ML Smart Hop)",
+            Self::HudUtcClock => "Top-Bar Live UTC Clock",
+            Self::OhfdTxHistory => "Deep-SNR (OHFD) Transmissions Sent History",
         }
     }
 }
@@ -236,7 +244,9 @@ mod tests {
                 | UiFeature::MlAcmMode
                 | UiFeature::MlBusyMode
                 | UiFeature::BandAdvisor
-                | UiFeature::OhfdBandHopping => seen.contains(&f),
+                | UiFeature::OhfdBandHopping
+                | UiFeature::HudUtcClock
+                | UiFeature::OhfdTxHistory => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

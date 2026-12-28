@@ -1548,17 +1548,133 @@ impl ApiInner {
                 let Some(abort_flag) = svc.try_begin_tx() else {
                     return json!({"ok": false, "cmd": cmd, "error": "an OHFD transmission is already active"});
                 };
+                let tx_id = svc.next_tx_id();
+                let start_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                let started_at = Instant::now();
+                let dial_freq_hz = self.engine.get_status().dial_freq_hz;
+                let rf_freq_hz = dial_freq_hz.map(|d| d + tone0_hz);
+                let full_callsign = if frame.ssid == 0 {
+                    frame.callsign.clone()
+                } else {
+                    format!("{}-{}", frame.callsign, frame.ssid)
+                };
+                let tier_name = tier.mode_name().to_owned();
+                let grid_ev = frame.grid.clone();
+                let (schema_ev, payload_ev) = crate::ohfd::ohfd_payload_to_json(&frame.payload);
+                let make_ohfd_tx_event = |phase: &str,
+                                          completed_utc: Option<String>,
+                                          dur_s: f32,
+                                          reason: Option<String>| {
+                    ohf_proto::ServerEvent::OhfdTx {
+                        tx_id,
+                        phase: phase.to_owned(),
+                        ts_utc: start_utc.clone(),
+                        completed_utc,
+                        tier: tier_name.clone(),
+                        full_callsign: full_callsign.clone(),
+                        grid: grid_ev.clone(),
+                        power_dbm,
+                        tx_backoff_db: tx_backoff_db as f32,
+                        seq,
+                        schema: schema_ev,
+                        payload: payload_ev.clone(),
+                        tone0_hz: tone0_hz as f32,
+                        dial_freq_hz,
+                        rf_freq_hz,
+                        duration_sec: dur_s,
+                        reason,
+                    }
+                };
+                // Broadcast `sending` BEFORE spawning so the background thread can never emit a
+                // terminal `sent`/`aborted`/`failed` event ahead of `sending`.
+                svc.emit_event(make_ohfd_tx_event("sending", None, dur_sec as f32, None));
+
                 let svc_bg = Arc::clone(&svc);
+                let tier_name_bg = tier_name.clone();
+                let full_call_bg = full_callsign.clone();
+                let grid_bg = grid_ev.clone();
+                let payload_bg = payload_ev.clone();
+                let start_utc_bg = start_utc.clone();
                 match thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
-                    struct TxSlotGuard(Arc<crate::ohfd::OhfdService>);
-                    impl Drop for TxSlotGuard {
-                        fn drop(&mut self) {
-                            self.0.finish_tx();
+                    struct TxSlotGuard {
+                        svc: Arc<crate::ohfd::OhfdService>,
+                        tx_id: u64,
+                        start_utc: String,
+                        started_at: Instant,
+                        tier: String,
+                        full_callsign: String,
+                        grid: Option<String>,
+                        power_dbm: Option<i8>,
+                        tx_backoff_db: f32,
+                        seq: u8,
+                        schema: u8,
+                        payload: JsonValue,
+                        tone0_hz: f32,
+                        dial_freq_hz: Option<f64>,
+                        rf_freq_hz: Option<f64>,
+                        terminal_emitted: bool,
+                    }
+                    impl TxSlotGuard {
+                        fn emit_terminal(&mut self, phase: &str, reason: Option<String>) {
+                            if self.terminal_emitted {
+                                return;
+                            }
+                            self.terminal_emitted = true;
+                            let completed_utc =
+                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                            self.svc.emit_event(ohf_proto::ServerEvent::OhfdTx {
+                                tx_id: self.tx_id,
+                                phase: phase.to_owned(),
+                                ts_utc: self.start_utc.clone(),
+                                completed_utc: Some(completed_utc),
+                                tier: self.tier.clone(),
+                                full_callsign: self.full_callsign.clone(),
+                                grid: self.grid.clone(),
+                                power_dbm: self.power_dbm,
+                                tx_backoff_db: self.tx_backoff_db,
+                                seq: self.seq,
+                                schema: self.schema,
+                                payload: self.payload.clone(),
+                                tone0_hz: self.tone0_hz,
+                                dial_freq_hz: self.dial_freq_hz,
+                                rf_freq_hz: self.rf_freq_hz,
+                                duration_sec: self.started_at.elapsed().as_secs_f32(),
+                                reason,
+                            });
                         }
                     }
-                    let _guard = TxSlotGuard(Arc::clone(&svc_bg));
+                    impl Drop for TxSlotGuard {
+                        fn drop(&mut self) {
+                            if !self.terminal_emitted {
+                                self.emit_terminal(
+                                    "failed",
+                                    Some("OHFD TX terminated unexpectedly".to_owned()),
+                                );
+                            }
+                            self.svc.finish_tx();
+                        }
+                    }
+                    let mut guard = TxSlotGuard {
+                        svc: Arc::clone(&svc_bg),
+                        tx_id,
+                        start_utc: start_utc_bg,
+                        started_at,
+                        tier: tier_name_bg,
+                        full_callsign: full_call_bg,
+                        grid: grid_bg,
+                        power_dbm,
+                        tx_backoff_db: tx_backoff_db as f32,
+                        seq,
+                        schema: schema_ev,
+                        payload: payload_bg,
+                        tone0_hz: tone0_hz as f32,
+                        dial_freq_hz,
+                        rf_freq_hz,
+                        terminal_emitted: false,
+                    };
                     if abort_flag.load(Ordering::SeqCst) {
                         svc_bg.record_error("OHFD TX aborted by operator".to_owned());
+                        guard.emit_terminal("aborted", Some("Aborted by operator".to_owned()));
                         return;
                     }
                     let audio = crate::ohfd::OhfdService::synthesize_tx_audio(
@@ -1569,14 +1685,21 @@ impl ApiInner {
                     );
                     if abort_flag.load(Ordering::SeqCst) {
                         svc_bg.record_error("OHFD TX aborted by operator".to_owned());
+                        guard.emit_terminal("aborted", Some("Aborted by operator".to_owned()));
                         return;
                     }
                     if tx_fn(&audio, &abort_flag) {
                         svc_bg.record_tx();
+                        guard.emit_terminal("sent", None);
                     } else if abort_flag.load(Ordering::SeqCst) {
                         svc_bg.record_error("OHFD TX aborted by operator".to_owned());
+                        guard.emit_terminal("aborted", Some("Aborted by operator".to_owned()));
                     } else {
                         svc_bg.record_error("OHFD TX skipped (rig busy, held, or no TX backend)".to_owned());
+                        guard.emit_terminal(
+                            "failed",
+                            Some("Rig busy, held, or no TX backend".to_owned()),
+                        );
                     }
                 }) {
                     Ok(handle) => svc.set_tx_thread(handle),
@@ -1584,13 +1707,20 @@ impl ApiInner {
                         svc.finish_tx();
                         let msg = format!("failed to spawn OHFD TX thread: {e}");
                         svc.record_error(msg.clone());
-                        return json!({"ok": false, "cmd": cmd, "error": msg});
+                        svc.emit_event(make_ohfd_tx_event(
+                            "failed",
+                            Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                            0.0,
+                            Some(msg.clone()),
+                        ));
+                        return json!({"ok": false, "cmd": cmd, "tx_id": tx_id, "error": msg});
                     }
                 }
                 self.broadcast_status(None);
                 json!({
                     "ok": true,
                     "cmd": cmd,
+                    "tx_id": tx_id,
                     "tier": tier.mode_name(),
                     "tone0_hz": tone0_hz,
                     "duration_sec": dur_sec,
@@ -2440,6 +2570,183 @@ mod tests {
         assert_eq!(
             st_after.ohfd_last_error.as_deref(),
             Some("OHFD TX aborted by operator")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ohfd_tx_emits_lifecycle_events_and_tx_id() {
+        let (api, _engine) = make_test_api(false);
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_api_ohfd_tx_events_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let events: Arc<Mutex<Vec<ohf_proto::ServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let svc = crate::ohfd::OhfdService::start(
+            false,
+            2600.0,
+            false,
+            &dir,
+            "N0UNIT".into(),
+            "CN85kc".into(),
+            Arc::new(|| Some(14_085_000.0)),
+            Arc::new(move |ev| {
+                ev_c.lock().unwrap().push(ev);
+            }),
+            None,
+        )
+        .expect("start OHFD service");
+        *api.ohfd.lock().unwrap() = Some(Arc::new(svc));
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(|_audio: &[f64], _abort: &AtomicBool| true));
+
+        let r = api.handle_cmd(
+            &json!({
+                "cmd": "OHFD_TX",
+                "tier": "OHFD30",
+                "power_dbm": 30,
+                "tx_backoff_db": 10.0,
+                "schema": 0,
+                "payload": {"kind": "beacon", "caps": 0, "tag": "POTA"}
+            })
+            .to_string(),
+            1,
+        );
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let tx_id = r["tx_id"].as_u64().expect("OHFD_TX reply must include tx_id");
+        assert!(tx_id >= 1);
+        wait_ohfd_tx_idle(&api);
+
+        let captured: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ohf_proto::ServerEvent::OhfdTx {
+                    tx_id: id,
+                    phase,
+                    tier,
+                    power_dbm,
+                    tx_backoff_db,
+                    ..
+                } => Some((*id, phase.clone(), tier.clone(), *power_dbm, *tx_backoff_db)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            captured,
+            vec![
+                (tx_id, "sending".to_owned(), "OHFD30".to_owned(), Some(30), 10.0),
+                (tx_id, "sent".to_owned(), "OHFD30".to_owned(), Some(30), 10.0),
+            ]
+        );
+
+        // Minimal/omitted payload must canonicalize to {"kind":"beacon",...} in ServerEvent::OhfdTx.
+        events.lock().unwrap().clear();
+        let r_min = api.handle_cmd(&json!({"cmd": "OHFD_TX", "tier": "OHFD30"}).to_string(), 1);
+        assert_eq!(r_min["ok"], json!(true), "{r_min}");
+        wait_ohfd_tx_idle(&api);
+        let min_kind = events.lock().unwrap().iter().find_map(|e| match e {
+            ohf_proto::ServerEvent::OhfdTx { payload, .. } => {
+                payload.get("kind").and_then(|v| v.as_str()).map(str::to_owned)
+            }
+            _ => None,
+        });
+        assert_eq!(min_kind.as_deref(), Some("beacon"));
+
+        // Failed TX (tx_fn returns false without abort) emits sending -> failed with reason.
+        events.lock().unwrap().clear();
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(|_audio: &[f64], _abort: &AtomicBool| false));
+        let r_fail = api.handle_cmd(&json!({"cmd": "OHFD_TX", "tier": "OHFD30"}).to_string(), 1);
+        assert_eq!(r_fail["ok"], json!(true), "{r_fail}");
+        let fail_id = r_fail["tx_id"].as_u64().unwrap();
+        wait_ohfd_tx_idle(&api);
+        let fail_phases: Vec<(u64, String, bool)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ohf_proto::ServerEvent::OhfdTx { tx_id, phase, reason, .. } => {
+                    Some((*tx_id, phase.clone(), reason.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fail_phases,
+            vec![
+                (fail_id, "sending".to_owned(), false),
+                (fail_id, "failed".to_owned(), true),
+            ]
+        );
+
+        // Aborted TX emits sending -> aborted.
+        events.lock().unwrap().clear();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_c = Arc::clone(&entered);
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64], abort: &AtomicBool| {
+            entered_c.store(true, Ordering::SeqCst);
+            let t0 = Instant::now();
+            while !abort.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }));
+        let r_ab = api.handle_cmd(&json!({"cmd": "OHFD_TX", "tier": "OHFD30"}).to_string(), 1);
+        assert_eq!(r_ab["ok"], json!(true), "{r_ab}");
+        let ab_id = r_ab["tx_id"].as_u64().unwrap();
+        let t0 = Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let r_stop = api.handle_cmd(&json!({"cmd": "OHFD_ABORT"}).to_string(), 1);
+        assert_eq!(r_stop["ok"], json!(true), "{r_stop}");
+        wait_ohfd_tx_idle(&api);
+        let ab_phases: Vec<(u64, String)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ohf_proto::ServerEvent::OhfdTx { tx_id, phase, .. } => Some((*tx_id, phase.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ab_phases,
+            vec![(ab_id, "sending".to_owned()), (ab_id, "aborted".to_owned())]
+        );
+
+        // Panic inside tx_fn must release the TX slot AND emit a terminal `failed` event via Drop.
+        events.lock().unwrap().clear();
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(|_audio: &[f64], _abort: &AtomicBool| {
+            panic!("simulated backend panic");
+        }));
+        let r_pan = api.handle_cmd(&json!({"cmd": "OHFD_TX", "tier": "OHFD30"}).to_string(), 1);
+        assert_eq!(r_pan["ok"], json!(true), "{r_pan}");
+        let pan_id = r_pan["tx_id"].as_u64().unwrap();
+        wait_ohfd_tx_idle(&api);
+        let pan_phases: Vec<(u64, String, bool)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ohf_proto::ServerEvent::OhfdTx { tx_id, phase, reason, .. } => {
+                    Some((*tx_id, phase.clone(), reason.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pan_phases,
+            vec![
+                (pan_id, "sending".to_owned(), false),
+                (pan_id, "failed".to_owned(), true),
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }

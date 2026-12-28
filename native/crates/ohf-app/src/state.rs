@@ -203,6 +203,114 @@ pub struct FileTransferItem {
     pub path: Option<String>,
     pub done: bool,
     pub error: Option<String>,
+    /// UTC timestamp when this file transfer started (or was queued).
+    pub started_utc: DateTime<Utc>,
+    /// UTC timestamp when this file transfer reached a terminal state (complete, error, or abort).
+    pub completed_utc: Option<DateTime<Utc>>,
+}
+
+/// Compact human-readable age/duration string: `0s`..`59s`, `1m`..`59m`,
+/// `1h` / `1h 15m`, `1d` / `1d 3h`. Negative deltas (clock skew) clamp to `0s`.
+pub fn format_compact_age_secs(secs: i64) -> String {
+    let s = secs.max(0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        let h = s / 3_600;
+        let m = (s % 3_600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        let d = s / 86_400;
+        let h = (s % 86_400) / 3_600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d {h}h")
+        }
+    }
+}
+
+fn format_exact_duration_secs(secs: i64) -> String {
+    let s = secs.max(0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m {:02}s", s / 3_600, (s % 3_600) / 60, s % 60)
+    }
+}
+
+impl FileTransferItem {
+    /// Reference UTC timestamp for display: completion time once finished, else start time.
+    pub fn display_utc(&self) -> DateTime<Utc> {
+        if self.done {
+            self.completed_utc.unwrap_or(self.started_utc)
+        } else {
+            self.started_utc
+        }
+    }
+
+    /// Compact UTC timestamp + relative age for file cards:
+    /// - Completed (same UTC day): `"17:28:04 UTC · 4m ago"`
+    /// - Completed (different UTC day): `"12-26 23:45 UTC · 18h 12m ago"`
+    /// - In progress: `"Started 17:29:10 UTC · 42s"`
+    pub fn format_timestamp_and_age(&self, now_utc: DateTime<Utc>) -> String {
+        let ts = self.display_utc();
+        let age = format_compact_age_secs((now_utc - ts).num_seconds());
+        let ts_str = if ts.date_naive() == now_utc.date_naive() {
+            ts.format("%H:%M:%S UTC").to_string()
+        } else {
+            ts.format("%m-%d %H:%M UTC").to_string()
+        };
+        if self.done {
+            format!("{ts_str} · {age} ago")
+        } else {
+            format!("Started {ts_str} · {age}")
+        }
+    }
+
+    /// Detailed multi-line hover text with full UTC/local timestamps, duration, and peer.
+    pub fn format_timestamp_tooltip(&self, now_utc: DateTime<Utc>) -> String {
+        let ts = self.display_utc();
+        let age = format_compact_age_secs((now_utc - ts).num_seconds());
+        let local = ts.with_timezone(&chrono::Local);
+        let (done_verb, peer_prep) = match self.dir {
+            TransferDir::Incoming => ("Received", "From"),
+            TransferDir::Outgoing => ("Sent", "To"),
+        };
+        let mut lines = Vec::with_capacity(4);
+        if self.done {
+            let verb = if self.error.is_some() { "Ended" } else { done_verb };
+            lines.push(format!(
+                "{verb}: {} ({age} ago)",
+                ts.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
+            lines.push(format!("Local: {}", local.format("%Y-%m-%d %H:%M:%S %:z")));
+            if let Some(done_ts) = self.completed_utc {
+                let dur_s = (done_ts - self.started_utc).num_seconds();
+                if dur_s >= 0 {
+                    lines.push(format!("Duration: {}", format_exact_duration_secs(dur_s)));
+                }
+            }
+        } else {
+            lines.push(format!(
+                "Started: {} ({age} elapsed)",
+                ts.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
+            lines.push(format!("Local: {}", local.format("%Y-%m-%d %H:%M:%S %:z")));
+        }
+        if !self.peer.is_empty() {
+            lines.push(format!("{peer_prep}: {}", self.peer));
+        }
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -644,6 +752,138 @@ pub struct OhfdRxRecord {
     pub raw_hex: String,
 }
 
+/// Human-readable one-line summary of an OHFD payload (`schema` + JSON object), shared by
+/// both `OhfdRxRecord` (Heard list) and `OhfdTxRecord` (Transmissions Sent list).
+pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> String {
+    let p = payload;
+    match p.get("kind").and_then(serde_json::Value::as_str) {
+        Some("beacon") => {
+            let tag = p.get("tag").and_then(serde_json::Value::as_str).unwrap_or("");
+            if tag.is_empty() {
+                "BEACON".to_owned()
+            } else {
+                format!("BEACON tag={tag}")
+            }
+        }
+        Some("short_text") => {
+            let txt = p.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+            format!("TXT: {txt}")
+        }
+        Some("balloon") => {
+            let alt = p
+                .get("altitude_m")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}m"))
+                .unwrap_or_else(|| "?".into());
+            let tc = p
+                .get("temp_c")
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| format!("{v}C"))
+                .unwrap_or_else(|| "?".into());
+            let mv = p
+                .get("voltage_mv")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{:.2}V", v as f64 / 1000.0))
+                .unwrap_or_else(|| "?".into());
+            format!("BLN {alt} {tc} {mv}")
+        }
+        Some("weather") => {
+            let tc = p
+                .get("temp_c")
+                .and_then(serde_json::Value::as_i64)
+                .map(|v| format!("{v}C"))
+                .unwrap_or_else(|| "?".into());
+            let hp = p
+                .get("pressure_hpa")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}hPa"))
+                .unwrap_or_else(|| "?".into());
+            let rh = p
+                .get("humidity_pct")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "?".into());
+            format!("WX {tc} {hp} {rh}")
+        }
+        Some("aprs_telemetry") => format!(
+            "APRS T# {}",
+            p.get("ch")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".into())
+        ),
+        Some("extended_call") => format!(
+            "EXT {}",
+            p.get("call_suffix")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        ),
+        Some("precision_pos") => format!(
+            "POS {}/{}",
+            p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        ),
+        Some("raw") => format!(
+            "RAW {}",
+            p.get("bits38_hex")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        ),
+        _ => format!("S{schema}"),
+    }
+}
+
+/// Outgoing Deep-SNR (`OHFD30` / `OHFD60` / `OHFD120`) transmission entry shown in the
+/// Deep-SNR tab's Transmissions Sent list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OhfdTxRecord {
+    /// Connection epoch (`AppState::conn_epoch`) that produced this entry (`0` for demo/offline),
+    /// scoping `tx_id` matching so a daemon restart resetting `next_tx_id = 1` never collides with
+    /// an earlier session's records.
+    pub conn_epoch: u64,
+    /// Daemon-assigned monotonic TX ID (`0` for locally recorded rejections or legacy daemons).
+    pub tx_id: u64,
+    /// `"sending"`, `"sent"`, `"aborted"`, or `"failed"`.
+    pub state: String,
+    /// UTC start timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub ts_utc: String,
+    /// UTC completion timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when finished.
+    pub completed_utc: Option<String>,
+    pub tier: String,
+    pub full_callsign: String,
+    pub grid: Option<String>,
+    pub power_dbm: Option<i8>,
+    pub tx_backoff_db: f32,
+    pub seq: u8,
+    pub schema: u8,
+    pub payload: serde_json::Value,
+    pub tone0_hz: f32,
+    pub dial_freq_hz: Option<f64>,
+    pub rf_freq_hz: Option<f64>,
+    pub duration_sec: f32,
+    pub reason: Option<String>,
+    /// Trigger source (`"Single"`, `"Repeat"`, `"Hop"`), or `None` if initiated externally.
+    pub source: Option<String>,
+}
+
+impl OhfdTxRecord {
+    pub fn payload_summary(&self) -> String {
+        format_ohfd_payload_summary(self.schema, &self.payload)
+    }
+
+    pub fn band_label(&self) -> String {
+        let Some(hz) = self.dial_freq_hz.or(self.rf_freq_hz).filter(|f| f.is_finite() && *f > 0.0)
+        else {
+            return "--".to_owned();
+        };
+        let b = crate::adif::freq_to_band(hz);
+        if !b.is_empty() {
+            b.to_owned()
+        } else {
+            format!("{:.3}M", hz / 1e6)
+        }
+    }
+}
+
 impl OhfdRxRecord {
     pub fn short_summary(&self) -> String {
         let grid = self.grid.as_deref().unwrap_or("NO_FIX");
@@ -658,81 +898,7 @@ impl OhfdRxRecord {
     }
 
     pub fn payload_summary(&self) -> String {
-        let p = &self.payload;
-        match p.get("kind").and_then(serde_json::Value::as_str) {
-            Some("beacon") => {
-                let tag = p.get("tag").and_then(serde_json::Value::as_str).unwrap_or("");
-                if tag.is_empty() {
-                    "BEACON".to_owned()
-                } else {
-                    format!("BEACON tag={tag}")
-                }
-            }
-            Some("short_text") => {
-                let txt = p.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
-                format!("TXT: {txt}")
-            }
-            Some("balloon") => {
-                let alt = p
-                    .get("altitude_m")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}m"))
-                    .unwrap_or_else(|| "?".into());
-                let tc = p
-                    .get("temp_c")
-                    .and_then(serde_json::Value::as_i64)
-                    .map(|v| format!("{v}C"))
-                    .unwrap_or_else(|| "?".into());
-                let mv = p
-                    .get("voltage_mv")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{:.2}V", v as f64 / 1000.0))
-                    .unwrap_or_else(|| "?".into());
-                format!("BLN {alt} {tc} {mv}")
-            }
-            Some("weather") => {
-                let tc = p
-                    .get("temp_c")
-                    .and_then(serde_json::Value::as_i64)
-                    .map(|v| format!("{v}C"))
-                    .unwrap_or_else(|| "?".into());
-                let hp = p
-                    .get("pressure_hpa")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}hPa"))
-                    .unwrap_or_else(|| "?".into());
-                let rh = p
-                    .get("humidity_pct")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "?".into());
-                format!("WX {tc} {hp} {rh}")
-            }
-            Some("aprs_telemetry") => format!(
-                "APRS T# {}",
-                p.get("ch")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "[]".into())
-            ),
-            Some("extended_call") => format!(
-                "EXT {}",
-                p.get("call_suffix")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-            ),
-            Some("precision_pos") => format!(
-                "POS {}/{}",
-                p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
-                p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
-            ),
-            Some("raw") => format!(
-                "RAW {}",
-                p.get("bits38_hex")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-            ),
-            _ => format!("S{}", self.schema),
-        }
+        format_ohfd_payload_summary(self.schema, &self.payload)
     }
 }
 
@@ -794,6 +960,7 @@ pub struct AppState {
     pub bandplan_registry: ProfileRegistry,
     pub profile_sync_state: ProfileSyncState,
     pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
+    pub ohfd_tx_log: VecDeque<OhfdTxRecord>,
     pub ohfd_waterfall: OhfdWaterfallStore,
     pub solar_indices: crate::advisor::SolarIndices,
     pub solar_fetching: bool,
@@ -943,6 +1110,7 @@ where
                     Err(err) => {
                         if let Some(tx) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
                             tx.done = true;
+                            tx.completed_utc.get_or_insert_with(Utc::now);
                             tx.sha_ok = None;
                             tx.error = Some(err.clone());
                         }
@@ -1074,6 +1242,7 @@ impl AppState {
             bandplan_registry: ProfileRegistry::load_from_dir(&default_profiles_dir()),
             profile_sync_state: ProfileSyncState::Idle,
             ohfd_rx_log: VecDeque::with_capacity(200),
+            ohfd_tx_log: VecDeque::with_capacity(200),
             ohfd_waterfall: OhfdWaterfallStore::default(),
             solar_indices: crate::advisor::SolarIndices::default(),
             solar_fetching: false,
@@ -1337,6 +1506,7 @@ impl AppState {
             }
             if !item.done && item.error.is_none() {
                 item.done = true;
+                item.completed_utc.get_or_insert_with(Utc::now);
                 item.sha_ok = None;
                 item.error = Some(reason.to_owned());
             }
@@ -1408,6 +1578,227 @@ impl AppState {
             ls.tx_audio_errors = 0;
             ls.last_tx_audio_error = None;
         }
+        let disc_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        for rec in &mut self.ohfd_tx_log {
+            if rec.state == "sending" {
+                rec.state = "aborted".to_owned();
+                rec.completed_utc = Some(disc_utc.clone());
+                if rec.reason.is_none() {
+                    rec.reason = Some("Disconnected from daemon".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Insert or update an `OhfdTxRecord` in `ohfd_tx_log` (bounded at 200 entries).
+    /// Matches by `(conn_epoch, tx_id)` when `tx_id != 0`, preserves any locally attached `source`
+    /// label, never regresses a terminal state (`sent`/`aborted`/`failed`) back to `sending`, and
+    /// never clobbers already-populated daemon fields during a `sending -> sending` RPC merge.
+    pub(crate) fn upsert_ohfd_tx(&mut self, rec: OhfdTxRecord) {
+        if rec.tx_id != 0 {
+            if let Some(existing) = self
+                .ohfd_tx_log
+                .iter_mut()
+                .rev()
+                .find(|e| e.conn_epoch == rec.conn_epoch && e.tx_id == rec.tx_id)
+            {
+                if existing.source.is_none() && rec.source.is_some() {
+                    existing.source = rec.source.clone();
+                }
+                let existing_terminal = existing.state != "sending";
+                let incoming_sending = rec.state == "sending";
+                if !(existing_terminal && incoming_sending) {
+                    if incoming_sending && existing.state == "sending" {
+                        // Local RPC reply merging onto an existing daemon `sending` event:
+                        // only fill in missing fields without overwriting daemon ground truth.
+                        if existing.tone0_hz <= 0.0 && rec.tone0_hz > 0.0 {
+                            existing.tone0_hz = rec.tone0_hz;
+                        }
+                        if existing.dial_freq_hz.is_none() {
+                            existing.dial_freq_hz = rec.dial_freq_hz;
+                        }
+                        if existing.rf_freq_hz.is_none() {
+                            existing.rf_freq_hz = rec.rf_freq_hz;
+                        }
+                        if existing.duration_sec <= 0.0 && rec.duration_sec > 0.0 {
+                            existing.duration_sec = rec.duration_sec;
+                        }
+                        if existing.seq == 0 && rec.seq != 0 {
+                            existing.seq = rec.seq;
+                        }
+                    } else {
+                        existing.state = rec.state;
+                        if rec.completed_utc.is_some() {
+                            existing.completed_utc = rec.completed_utc;
+                        }
+                        existing.duration_sec = rec.duration_sec;
+                        if rec.reason.is_some() {
+                            existing.reason = rec.reason;
+                        }
+                        if rec.tone0_hz > 0.0 {
+                            existing.tone0_hz = rec.tone0_hz;
+                        }
+                        if rec.dial_freq_hz.is_some() {
+                            existing.dial_freq_hz = rec.dial_freq_hz;
+                        }
+                        if rec.rf_freq_hz.is_some() {
+                            existing.rf_freq_hz = rec.rf_freq_hz;
+                        }
+                        existing.seq = rec.seq;
+                    }
+                }
+                return;
+            }
+        } else if rec.state == "sending" {
+            // Legacy daemons without `tx_id` (tx_id == 0) have a single OHFD TX slot; if a new
+            // legacy `sending` reply arrives while an earlier `tx_id == 0` row is still open in
+            // the same epoch (e.g., missed LinkStatus between transmissions), finalize the older
+            // row so it cannot stay stuck in `SENDING`.
+            for prev in self.ohfd_tx_log.iter_mut() {
+                if prev.conn_epoch == rec.conn_epoch
+                    && prev.tx_id == 0
+                    && prev.state == "sending"
+                {
+                    prev.state = "sent".to_owned();
+                    prev.completed_utc.get_or_insert_with(|| rec.ts_utc.clone());
+                }
+            }
+        }
+        if self.ohfd_tx_log.len() >= 200 {
+            self.ohfd_tx_log.pop_front();
+        }
+        self.ohfd_tx_log.push_back(rec);
+    }
+
+    /// Record the outcome of an `OHFD_TX` RPC reply so local trigger source (`Single`, `Repeat`,
+    /// `Hop`), rejected transmissions, and older daemons without `ServerEvent::OhfdTx` all appear
+    /// accurately in `ohfd_tx_log`.
+    pub(crate) fn record_ohfd_tx_reply(
+        &mut self,
+        cmd: &ControlCmd,
+        resp: &ohf_proto::ControlResp,
+        source: &str,
+        record_rejection: bool,
+        conn_epoch: u64,
+    ) {
+        if conn_epoch != self.conn_epoch {
+            // Late RPC reply from a retired daemon connection: never insert a new `sending` or
+            // `failed` row after disconnect (only backfill `source` on `resp.ok` if a row for
+            // `(conn_epoch, tx_id)` was already recorded before the disconnect).
+            if resp.ok {
+                if let Some(tx_id) = resp
+                    .extra
+                    .get("tx_id")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&id| id != 0)
+                {
+                    if let Some(existing) = self
+                        .ohfd_tx_log
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.conn_epoch == conn_epoch && e.tx_id == tx_id)
+                    {
+                        if existing.source.is_none() {
+                            existing.source = Some(source.to_owned());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let ControlCmd::OhfdTx {
+            tier,
+            callsign,
+            ssid,
+            grid,
+            power_dbm,
+            seq,
+            schema,
+            payload,
+            offset_hz,
+            tx_backoff_db,
+        } = cmd
+        else {
+            return;
+        };
+        if !resp.ok && !record_rejection {
+            return;
+        }
+        let now_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let base_call = callsign
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.config.callsign.trim().to_ascii_uppercase());
+        let full_callsign = if *ssid == 0 || base_call.contains('-') {
+            base_call
+        } else {
+            format!("{base_call}-{ssid}")
+        };
+        let dial_freq_hz = self.link_status.as_ref().and_then(|l| l.dial_freq_hz);
+        let center_hz = self
+            .link_status
+            .as_ref()
+            .and_then(|l| l.ohfd_center_hz)
+            .unwrap_or(self.config.ohfd_center_hz);
+        let tone0_hz = resp
+            .extra
+            .get("tone0_hz")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or_else(|| center_hz + offset_hz.unwrap_or(0.0));
+        let rf_freq_hz = dial_freq_hz.map(|d| d + tone0_hz as f64);
+        let duration_sec = resp
+            .extra
+            .get("duration_sec")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or_else(|| crate::ohfd_seq::ohfd_tier_duration_sec(tier) as f32);
+        let seq_val = resp
+            .extra
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v & 0x07) as u8)
+            .or(*seq)
+            .unwrap_or(0);
+        let tx_id = resp
+            .extra
+            .get("tx_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let (state, completed_utc, reason) = if resp.ok {
+            ("sending".to_owned(), None, None)
+        } else {
+            (
+                "failed".to_owned(),
+                Some(now_utc.clone()),
+                Some(
+                    resp.error
+                        .clone()
+                        .unwrap_or_else(|| "OHFD_TX refused".to_owned()),
+                ),
+            )
+        };
+        self.upsert_ohfd_tx(OhfdTxRecord {
+            conn_epoch,
+            tx_id,
+            state,
+            ts_utc: now_utc,
+            completed_utc,
+            tier: tier.clone(),
+            full_callsign,
+            grid: grid.clone(),
+            power_dbm: *power_dbm,
+            tx_backoff_db: tx_backoff_db.unwrap_or(0.0),
+            seq: seq_val,
+            schema: *schema,
+            payload: payload.clone(),
+            tone0_hz,
+            dial_freq_hz,
+            rf_freq_hz,
+            duration_sec: if resp.ok { duration_sec } else { 0.0 },
+            reason,
+            source: Some(source.to_owned()),
+        });
     }
 
     fn flush_chat_utf8(&mut self, peer: String) {
@@ -1489,6 +1880,7 @@ impl AppState {
                             let done_id = self.transfers[idx].id;
                             self.transfers[idx].bytes_done = self.transfers[idx].size;
                             self.transfers[idx].done = true;
+                            self.transfers[idx].completed_utc.get_or_insert_with(Utc::now);
                             self.stream2_daemon_tids.retain(|_, &mut v| v != done_id);
                             continue;
                         }
@@ -1685,6 +2077,35 @@ impl AppState {
                             } else {
                                 "OHFD band hopping stopped: manual VFO change detected."
                             });
+                        }
+                    }
+                }
+                // Legacy daemon fallback: reconcile any open local `tx_id == 0` sending entries
+                // when `ohfd_tx_count` advances or `ohfd_tx_active` clears relative to prior status.
+                if let Some(prev) = self.link_status.as_ref() {
+                    if st.ohfd_tx_count > prev.ohfd_tx_count
+                        || (prev.ohfd_tx_active && !st.ohfd_tx_active)
+                    {
+                        let epoch_now = self.conn_epoch;
+                        let done_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        for rec in self.ohfd_tx_log.iter_mut() {
+                            if rec.conn_epoch == epoch_now
+                                && rec.tx_id == 0
+                                && rec.state == "sending"
+                            {
+                                rec.completed_utc = Some(done_utc.clone());
+                                if st.ohfd_tx_count > prev.ohfd_tx_count {
+                                    rec.state = "sent".to_owned();
+                                } else {
+                                    let err = st.ohfd_last_error.clone();
+                                    let is_abort = err
+                                        .as_deref()
+                                        .is_some_and(|e| e.to_ascii_lowercase().contains("abort"));
+                                    rec.state =
+                                        if is_abort { "aborted" } else { "failed" }.to_owned();
+                                    rec.reason = err;
+                                }
+                            }
                         }
                     }
                 }
@@ -1934,6 +2355,7 @@ impl AppState {
                         .filter(|t| t.dir == TransferDir::Incoming && !t.done)
                     {
                         prev.done = true;
+                        prev.completed_utc.get_or_insert_with(Utc::now);
                         prev.sha_ok = None;
                         prev.error = Some("Replaced by new transfer".into());
                     }
@@ -1951,6 +2373,8 @@ impl AppState {
                         path: None,
                         done: false,
                         error: None,
+                        started_utc: Utc::now(),
+                        completed_utc: None,
                     });
                     self.push_chat(
                         "FILE",
@@ -1970,6 +2394,7 @@ impl AppState {
                     if phase == "complete" {
                         item.bytes_done = item.size;
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = sha_ok;
                         item.path = path.clone();
                         let tag = if sha_ok.unwrap_or(false) { "SHA-256 PASS" } else { "SHA-256 FAIL" };
@@ -1981,16 +2406,19 @@ impl AppState {
                         );
                     } else if phase == "error" {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
-                        item.error = error.clone();
+                        let reason = error.unwrap_or_else(|| "File RX error".into());
+                        item.error = Some(reason.clone());
                         self.push_chat(
                             "FILE",
-                            format!("File RX error: {}", error.unwrap_or_default()),
+                            format!("File RX error: {reason}"),
                             false,
                             true,
                         );
                     } else if phase == "aborted" {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
                         let reason = error.unwrap_or_else(|| "Aborted".into());
                         item.error = Some(reason.clone());
@@ -2059,6 +2487,7 @@ impl AppState {
                         {
                             tx.bytes_done = tx.size;
                             tx.done = true;
+                            tx.completed_utc.get_or_insert_with(Utc::now);
                         }
                     }
                 }
@@ -2092,6 +2521,7 @@ impl AppState {
                         .filter(|t| t.dir == target_dir && !t.done)
                     {
                         item.done = true;
+                        item.completed_utc.get_or_insert_with(Utc::now);
                         item.sha_ok = None;
                         item.error = Some(reason.to_owned());
                         names.push(item.name.clone());
@@ -2359,6 +2789,47 @@ impl AppState {
                 }
                 self.ohfd_rx_log.push_back(rec);
                 self.set_last_notice(summary);
+            }
+            ServerEvent::OhfdTx {
+                tx_id,
+                phase,
+                ts_utc,
+                completed_utc,
+                tier,
+                full_callsign,
+                grid,
+                power_dbm,
+                tx_backoff_db,
+                seq,
+                schema,
+                payload,
+                tone0_hz,
+                dial_freq_hz,
+                rf_freq_hz,
+                duration_sec,
+                reason,
+            } => {
+                self.upsert_ohfd_tx(OhfdTxRecord {
+                    conn_epoch: self.conn_epoch,
+                    tx_id,
+                    state: phase,
+                    ts_utc,
+                    completed_utc,
+                    tier,
+                    full_callsign,
+                    grid,
+                    power_dbm,
+                    tx_backoff_db,
+                    seq,
+                    schema,
+                    payload,
+                    tone0_hz,
+                    dial_freq_hz,
+                    rf_freq_hz,
+                    duration_sec,
+                    reason,
+                    source: None,
+                });
             }
             ServerEvent::OhfdWaterfallRow {
                 center_hz,
@@ -3646,6 +4117,8 @@ impl AppController {
                         path: path_str,
                         done: false,
                         error: None,
+                        started_utc: Utc::now(),
+                        completed_utc: None,
                     });
                     st.stream2_unsubmitted_bytes =
                         st.stream2_unsubmitted_bytes.saturating_add(wire_len);
@@ -5190,7 +5663,7 @@ impl AppController {
         let tier_upper = tier.trim().to_ascii_uppercase();
         // OHFD carries the SSID in its own field; the callsign alphabet has no '-'.
         let (base_call, ssid) = split_callsign_ssid(&callsign);
-        self.send_cmd_async(ControlCmd::OhfdTx {
+        let cmd = ControlCmd::OhfdTx {
             tier: if tier_upper.is_empty() {
                 "OHFD30".to_owned()
             } else {
@@ -5205,6 +5678,53 @@ impl AppController {
             payload,
             offset_hz,
             tx_backoff_db: Some(backoff_db),
+        };
+        let captured_epoch = self.state.lock().unwrap().conn_epoch;
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.",
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.record_ohfd_tx_reply(&cmd, &resp, "Single", true, captured_epoch);
+                        if !resp.ok {
+                            s.set_last_notice(
+                                resp.error
+                                    .unwrap_or_else(|| "Daemon rejected OHFD_TX".into()),
+                            );
+                        }
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        let msg = format!("OHFD_TX failed: {e}");
+                        // Skip inserting a duplicate failed row if the connection already dropped
+                        // and `on_modem_disconnected` transitioned the in-flight `sending` row.
+                        if s.conn_epoch == captured_epoch {
+                            let err_resp = ohf_proto::ControlResp {
+                                ok: false,
+                                cmd: Some("OHFD_TX".into()),
+                                error: Some(msg.clone()),
+                                extra: BTreeMap::new(),
+                            };
+                            s.record_ohfd_tx_reply(&cmd, &err_resp, "Single", true, captured_epoch);
+                        }
+                        s.set_last_notice(msg);
+                    }
+                    wake();
+                }
+            }
         });
     }
 
@@ -5706,6 +6226,7 @@ impl AppController {
                         if ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
+                        let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         let conn = ctrl_c.conn.lock().unwrap().clone();
                         let send_res = match conn.as_ref() {
                             Some(c) => c.send_cmd(&cmd),
@@ -5718,15 +6239,35 @@ impl AppController {
                             ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen
                                 || !ctrl_c.state.lock().unwrap().ohfd_repeat.active;
                         if cancelled_in_flight {
-                            if matches!(&send_res, Ok(resp) if resp.ok) {
-                                if let Some(c) = conn.as_ref() {
-                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                            if let Ok(ref resp) = send_res {
+                                if resp.ok {
+                                    ctrl_c.state.lock().unwrap().record_ohfd_tx_reply(
+                                        &cmd,
+                                        resp,
+                                        "Repeat",
+                                        false,
+                                        captured_epoch,
+                                    );
+                                    if let Some(c) = conn.as_ref() {
+                                        let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                    }
                                 }
                             }
                             break;
                         }
                         let mut st = ctrl_c.state.lock().unwrap();
                         if !st.ohfd_repeat.active {
+                            if let Ok(ref resp) = send_res {
+                                if resp.ok {
+                                    st.record_ohfd_tx_reply(
+                                        &cmd,
+                                        resp,
+                                        "Repeat",
+                                        false,
+                                        captured_epoch,
+                                    );
+                                }
+                            }
                             drop(st);
                             if matches!(&send_res, Ok(resp) if resp.ok) {
                                 if let Some(c) = conn.as_ref() {
@@ -5738,6 +6279,7 @@ impl AppController {
                         let now = Instant::now();
                         match send_res {
                             Ok(resp) if resp.ok => {
+                                st.record_ohfd_tx_reply(&cmd, &resp, "Repeat", false, captured_epoch);
                                 st.ohfd_repeat.sent_count += 1;
                                 st.ohfd_repeat.last_tier = Some(tier.clone());
                                 st.ohfd_repeat.last_offset_hz = offset_hz;
@@ -5754,6 +6296,7 @@ impl AppController {
                             Ok(resp) => {
                                 let err = resp
                                     .error
+                                    .clone()
                                     .unwrap_or_else(|| "Daemon rejected OHFD_TX".into());
                                 if is_transient_ohfd_repeat_error(&err) {
                                     st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
@@ -5769,6 +6312,13 @@ impl AppController {
                                         "OHFD repeat deferred ({err}) — retrying in {OHFD_REPEAT_BUSY_RETRY_SEC}s."
                                     ));
                                 } else {
+                                    st.record_ohfd_tx_reply(
+                                        &cmd,
+                                        &resp,
+                                        "Repeat",
+                                        true,
+                                        captured_epoch,
+                                    );
                                     st.ohfd_repeat.stop(err.clone());
                                     st.set_last_notice(format!("OHFD repeat stopped: {err}"));
                                     should_exit = true;
@@ -6541,6 +7091,7 @@ impl AppController {
                         if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
+                        let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         let conn = ctrl_c.conn.lock().unwrap().clone();
                         if let Some(c) = conn {
                             let res = c.send_cmd(&cmd);
@@ -6548,8 +7099,17 @@ impl AppController {
                                 ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
                                     || !ctrl_c.state.lock().unwrap().ohfd_hop.active;
                             if cancelled_in_flight {
-                                if matches!(&res, Ok(v) if v.ok) {
-                                    let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                if let Ok(ref v) = res {
+                                    if v.ok {
+                                        ctrl_c.state.lock().unwrap().record_ohfd_tx_reply(
+                                            &cmd,
+                                            v,
+                                            "Hop",
+                                            false,
+                                            captured_epoch,
+                                        );
+                                        let _ = c.send_cmd(&ControlCmd::OhfdAbort);
+                                    }
                                 }
                                 break;
                             }
@@ -6559,6 +7119,7 @@ impl AppController {
                                     if st.ohfd_hop.active
                                         && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
                                     {
+                                        st.record_ohfd_tx_reply(&cmd, &v, "Hop", false, captured_epoch);
                                         st.ohfd_hop.tx_count =
                                             st.ohfd_hop.tx_count.saturating_add(1);
                                         st.ohfd_hop.tx_done_this_dwell = true;
@@ -6574,6 +7135,7 @@ impl AppController {
                                 Ok(v) => {
                                     let err = v
                                         .error
+                                        .clone()
                                         .unwrap_or_else(|| "OHFD_TX refused".to_owned());
                                     let mut st = ctrl_c.state.lock().unwrap();
                                     if st.ohfd_hop.active
@@ -6587,6 +7149,7 @@ impl AppController {
                                                     ),
                                             );
                                         } else {
+                                            st.record_ohfd_tx_reply(&cmd, &v, "Hop", true, captured_epoch);
                                             st.ohfd_hop.tx_done_this_dwell = true;
                                             st.ohfd_hop.tx_scheduled_at = None;
                                             st.ohfd_hop.tx_skipped_reason = Some(err.clone());
@@ -6603,6 +7166,21 @@ impl AppController {
                                         && ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) == my_gen
                                     {
                                         let es = e.to_string();
+                                        if st.conn_epoch == captured_epoch {
+                                            let err_resp = ohf_proto::ControlResp {
+                                                ok: false,
+                                                cmd: Some("OHFD_TX".into()),
+                                                error: Some(es.clone()),
+                                                extra: BTreeMap::new(),
+                                            };
+                                            st.record_ohfd_tx_reply(
+                                                &cmd,
+                                                &err_resp,
+                                                "Hop",
+                                                true,
+                                                captured_epoch,
+                                            );
+                                        }
                                         st.ohfd_hop.tx_done_this_dwell = true;
                                         st.ohfd_hop.tx_scheduled_at = None;
                                         st.ohfd_hop.tx_skipped_reason = Some(es.clone());
@@ -6702,6 +7280,11 @@ impl AppController {
     /// Clear the in-memory OHFD heard list (does not delete the durable JSONL log).
     pub fn clear_ohfd_rx_log(&self) {
         self.state.lock().unwrap().ohfd_rx_log.clear();
+        (self.wake_ui)();
+    }
+
+    pub fn clear_ohfd_tx_log(&self) {
+        self.state.lock().unwrap().ohfd_tx_log.clear();
         (self.wake_ui)();
     }
 
@@ -8709,6 +9292,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         st.transfers.push(FileTransferItem {
             id: 2,
@@ -8722,6 +9307,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
 
         let mut ls = make_test_link_status(false, false);
@@ -8767,6 +9354,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         let mut idle_ls = make_test_link_status(false, false);
         idle_ls.state = "IDLE".into();
@@ -8796,6 +9385,8 @@ mod lifecycle_tests {
             path: None,
             done: false,
             error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
         });
         st2.stream2_unsubmitted_bytes = 400;
         let mut stale_ls = make_test_link_status(false, false);
@@ -8822,6 +9413,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
         }
         let mut race_ls = make_test_link_status(false, false);
@@ -8856,6 +9449,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 500;
             (s.conn_epoch, s.stream2_gen)
@@ -8883,6 +9478,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 300;
         }
@@ -8944,6 +9541,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 250;
         }
@@ -9116,6 +9715,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 500;
             s.transfers.push(FileTransferItem {
@@ -9130,6 +9731,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             (ep, gen)
         };
@@ -9157,6 +9760,8 @@ mod lifecycle_tests {
                 path: None,
                 done: false,
                 error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
             });
             s.stream2_unsubmitted_bytes = 300;
             let mut ls = make_test_link_status(false, false);
@@ -9266,5 +9871,395 @@ mod lifecycle_tests {
         );
         ctrl.stop_auto_cq("test done");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_transfer_age_and_timestamp_formatting() {
+        use chrono::TimeZone;
+
+        assert_eq!(format_compact_age_secs(i64::MIN), "0s");
+        assert_eq!(format_compact_age_secs(-15), "0s");
+        assert_eq!(format_compact_age_secs(0), "0s");
+        assert_eq!(format_compact_age_secs(42), "42s");
+        assert_eq!(format_compact_age_secs(59), "59s");
+        assert_eq!(format_compact_age_secs(60), "1m");
+        assert_eq!(format_compact_age_secs(240), "4m");
+        assert_eq!(format_compact_age_secs(3_599), "59m");
+        assert_eq!(format_compact_age_secs(3_600), "1h");
+        assert_eq!(format_compact_age_secs(4_500), "1h 15m");
+        assert_eq!(format_compact_age_secs(86_400), "1d");
+        assert_eq!(format_compact_age_secs(97_200), "1d 3h");
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 17, 32, 4).unwrap();
+
+        // Completed RX transfer on the same UTC day
+        let rx_done = FileTransferItem {
+            id: 1,
+            dir: TransferDir::Incoming,
+            name: "wx.png".into(),
+            peer: "AA7US".into(),
+            size: 12_000,
+            bytes_done: 12_000,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: Some("/tmp/wx.png".into()),
+            done: true,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 26, 46).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 28, 4).unwrap()),
+        };
+        assert_eq!(
+            rx_done.format_timestamp_and_age(now),
+            "17:28:04 UTC · 4m ago"
+        );
+        let tip = rx_done.format_timestamp_tooltip(now);
+        assert!(tip.contains("Received: 2026-12-27 17:28:04 UTC (4m ago)"), "{tip}");
+        assert!(tip.contains("Local:"), "{tip}");
+        assert!(tip.contains("Duration: 1m 18s"), "{tip}");
+        assert!(tip.contains("From: AA7US"), "{tip}");
+
+        // Completed RX transfer from a prior UTC day shows MM-DD HH:MM UTC (including across midnight)
+        let rx_old = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 26, 23, 44, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 26, 23, 45, 0).unwrap()),
+            ..rx_done.clone()
+        };
+        assert_eq!(
+            rx_old.format_timestamp_and_age(now),
+            "12-26 23:45 UTC · 17h 47m ago"
+        );
+        let midnight_now = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 5).unwrap();
+        let rx_before_midnight = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 23, 59, 40).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 23, 59, 50).unwrap()),
+            ..rx_done.clone()
+        };
+        assert_eq!(
+            rx_before_midnight.format_timestamp_and_age(midnight_now),
+            "12-27 23:59 UTC · 15s ago"
+        );
+        assert!(
+            rx_before_midnight
+                .format_timestamp_tooltip(midnight_now)
+                .contains("Duration: 10s")
+        );
+
+        // Completed Outgoing transfer with >1h duration and empty peer
+        let tx_long = FileTransferItem {
+            id: 2,
+            dir: TransferDir::Outgoing,
+            name: "archive.bin".into(),
+            peer: String::new(),
+            size: 100_000,
+            bytes_done: 100_000,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: true,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 16, 0, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 2, 5).unwrap()),
+        };
+        let tx_long_tip = tx_long.format_timestamp_tooltip(now);
+        assert!(tx_long_tip.contains("Sent: 2026-12-27 17:02:05 UTC (29m ago)"), "{tx_long_tip}");
+        assert!(tx_long_tip.contains("Duration: 1h 02m 05s"), "{tx_long_tip}");
+        assert!(!tx_long_tip.contains("To:"), "{tx_long_tip}");
+
+        // Negative duration (clock stepped backward between start and complete) omits Duration line
+        let rx_skew = FileTransferItem {
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 30, 0).unwrap(),
+            completed_utc: Some(Utc.with_ymd_and_hms(2026, 12, 27, 17, 29, 0).unwrap()),
+            ..rx_done.clone()
+        };
+        assert!(!rx_skew.format_timestamp_tooltip(now).contains("Duration:"));
+
+        // Active outgoing transfer displays start timestamp + live elapsed time
+        let tx_active = FileTransferItem {
+            id: 3,
+            dir: TransferDir::Outgoing,
+            name: "qsl.txt".into(),
+            peer: "W7AW".into(),
+            size: 4_000,
+            bytes_done: 1_500,
+            sha256: String::new(),
+            sha_ok: None,
+            path: None,
+            done: false,
+            error: None,
+            started_utc: Utc.with_ymd_and_hms(2026, 12, 27, 17, 31, 22).unwrap(),
+            completed_utc: None,
+        };
+        assert_eq!(
+            tx_active.format_timestamp_and_age(now),
+            "Started 17:31:22 UTC · 42s"
+        );
+        let tx_tip = tx_active.format_timestamp_tooltip(now);
+        assert!(tx_tip.contains("Started: 2026-12-27 17:31:22 UTC (42s elapsed)"), "{tx_tip}");
+        assert!(tx_tip.contains("To: W7AW"), "{tx_tip}");
+
+        // Failed transfer tooltip uses "Ended:" verb and completed_utc fallback works if None
+        let rx_err = FileTransferItem {
+            done: true,
+            error: Some("Aborted by peer".into()),
+            completed_utc: None,
+            ..rx_done
+        };
+        assert_eq!(
+            rx_err.format_timestamp_and_age(now),
+            "17:26:46 UTC · 5m ago"
+        );
+        let err_tip = rx_err.format_timestamp_tooltip(now);
+        assert!(err_tip.contains("Ended: 2026-12-27 17:26:46 UTC"), "{err_tip}");
+    }
+
+    #[test]
+    fn file_transfer_lifecycle_sets_started_and_completed_utc() {
+        use chrono::TimeZone;
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+
+        // 1. Incoming start -> complete
+        let before = Utc::now();
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("chart.png".into()),
+            size: Some(4096),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: Some("abc".into()),
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert_eq!(st.transfers.len(), 1);
+        assert!(st.transfers[0].started_utc >= before);
+        assert!(st.transfers[0].completed_utc.is_none());
+
+        st.apply_event(ServerEvent::FileRx {
+            phase: "complete".into(),
+            name: Some("chart.png".into()),
+            size: Some(4096),
+            bytes_rx: Some(4096),
+            pct: Some(100.0),
+            path: Some("/tmp/chart.png".into()),
+            sha256: Some("abc".into()),
+            sha_ok: Some(true),
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[0].done);
+        let done_ts = st.transfers[0]
+            .completed_utc
+            .expect("completed incoming transfer must record completed_utc");
+        assert!(done_ts >= st.transfers[0].started_utc);
+
+        // Existing completed_utc must not be overwritten by later retire/disconnect
+        let pinned_done = Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+        st.transfers[0].completed_utc = Some(pinned_done);
+
+        // 2. Incoming error (even with error: None) and incoming aborted both set completed_utc
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("err.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "error".into(),
+            name: Some("err.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(200),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[1].done && st.transfers[1].completed_utc.is_some());
+        assert!(st.transfers[1].error.is_some());
+
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("abort_rx.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "aborted".into(),
+            name: Some("abort_rx.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(100),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: Some("Peer aborted".into()),
+        });
+        assert!(st.transfers[2].done && st.transfers[2].completed_utc.is_some());
+
+        // 3. Incoming replaced by a new transfer sets completed_utc on the replaced item
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("first.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("second.bin".into()),
+            size: Some(1000),
+            bytes_rx: Some(0),
+            pct: None,
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("AA7US".into()),
+            error: None,
+        });
+        assert!(st.transfers[3].done && st.transfers[3].completed_utc.is_some());
+        assert!(!st.transfers[4].done && st.transfers[4].completed_utc.is_none());
+
+        // 4. ServerEvent::State -> IDLE retires unfinished Outgoing transfers with completed_utc
+        //    (leaving Incoming transfers active until FileRx or modem disconnect).
+        st.transfers.push(FileTransferItem {
+            id: 98,
+            dir: TransferDir::Outgoing,
+            name: "state_idle_out.bin".into(),
+            peer: "AA7US".into(),
+            size: 512,
+            bytes_done: 100,
+            sha256: String::new(),
+            sha_ok: Some(true),
+            path: None,
+            done: false,
+            error: None,
+            started_utc: Utc::now(),
+            completed_utc: None,
+        });
+        st.apply_event(ServerEvent::State {
+            state: "IDLE".into(),
+            peer: None,
+        });
+        assert!(!st.transfers[4].done && st.transfers[4].completed_utc.is_none());
+        assert!(st.transfers[5].done && st.transfers[5].completed_utc.is_some());
+        assert_eq!(st.transfers[0].completed_utc, Some(pinned_done));
+
+        // 5. Outgoing StreamTxDone, LinkStatus FIFO ACK, and StreamAbort all set completed_utc
+        for (id, name, sz) in [(99, "out_done.bin", 512), (100, "out_ls.bin", 300), (101, "out_abort.bin", 400)] {
+            st.transfers.push(FileTransferItem {
+                id,
+                dir: TransferDir::Outgoing,
+                name: name.into(),
+                peer: "AA7US".into(),
+                size: sz,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
+            });
+        }
+        st.stream2_daemon_tids.insert(7, 99);
+        st.apply_event(ServerEvent::StreamTxDone {
+            stream_id: StreamId::File as u8,
+            transfer_id: 7,
+            bytes: 512,
+        });
+        assert!(st.transfers[6].done && st.transfers[6].completed_utc.is_some());
+
+        let mut ls = make_test_link_status(false, false);
+        ls.state = "CONNECTED".into();
+        ls.stream_tx_acked.insert("2".into(), 300);
+        ls.stream_tx_unacked.insert("2".into(), 400);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+        assert!(st.transfers[7].done && st.transfers[7].completed_utc.is_some());
+        assert!(!st.transfers[8].done && st.transfers[8].completed_utc.is_none());
+
+        st.apply_event(ServerEvent::StreamAbort {
+            stream_id: StreamId::File as u8,
+            side: "tx".into(),
+            by: "local".into(),
+        });
+        assert!(st.transfers[8].done && st.transfers[8].completed_utc.is_some());
+
+        // 6. execute_stream2_job_with RPC failure sets completed_utc
+        let shared = Arc::new(Mutex::new(st));
+        let (ep, gen) = {
+            let mut s = shared.lock().unwrap();
+            s.transfers.push(FileTransferItem {
+                id: 102,
+                dir: TransferDir::Outgoing,
+                name: "rpc_fail.bin".into(),
+                peer: "AA7US".into(),
+                size: 200,
+                bytes_done: 0,
+                sha256: String::new(),
+                sha_ok: Some(true),
+                path: None,
+                done: false,
+                error: None,
+                started_utc: Utc::now(),
+                completed_utc: None,
+            });
+            s.stream2_unsubmitted_bytes = 200;
+            (s.conn_epoch, s.stream2_gen)
+        };
+        execute_stream2_job_with(
+            &shared,
+            Stream2RpcJob::SendFile {
+                conn_epoch: ep,
+                stream2_gen: gen,
+                transfer_id: 102,
+                wire_len: 200,
+                stream_bytes: vec![b'X'; 200],
+                conn: None,
+            },
+            |_| Err("daemon rejected".into()),
+        );
+        {
+            let s = shared.lock().unwrap();
+            assert!(s.transfers[9].done && s.transfers[9].completed_utc.is_some());
+            assert_eq!(s.transfers[9].error.as_deref(), Some("daemon rejected"));
+        }
+
+        // 7. on_modem_disconnected sets completed_utc on remaining incoming transfer without overwriting earlier completed_utc
+        {
+            let mut s = shared.lock().unwrap();
+            s.on_modem_disconnected("disconnect", false);
+            assert!(s.transfers[4].done && s.transfers[4].completed_utc.is_some());
+            assert_eq!(s.transfers[0].completed_utc, Some(pinned_done));
+        }
     }
 }

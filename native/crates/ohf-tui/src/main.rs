@@ -137,6 +137,7 @@ fn main() -> io::Result<()> {
     ctrl.check_for_updates(false);
 
     let mut last_draw = Instant::now() - min_frame_interval;
+    let mut last_utc_sec = chrono::Utc::now().timestamp();
     let mut force_redraw = true;
 
     loop {
@@ -148,11 +149,17 @@ fn main() -> io::Result<()> {
         }
 
         let now = Instant::now();
+        let now_utc_sec = chrono::Utc::now().timestamp();
+        if now_utc_sec != last_utc_sec {
+            // Tick the header UTC clock and live relative ages once per UTC second even when idle/offline.
+            force_redraw = true;
+        }
         let dirty = wake_dirty.load(Ordering::Acquire);
         if force_redraw || (dirty && now.duration_since(last_draw) >= min_frame_interval) {
             wake_dirty.store(false, Ordering::Release);
             force_redraw = false;
             last_draw = now;
+            last_utc_sec = now_utc_sec;
             guard.terminal.draw(|f| ui::render(f, &app))?;
         }
 

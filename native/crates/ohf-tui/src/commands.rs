@@ -2594,6 +2594,8 @@ mod tests {
             path: None,
             done: false,
             error: None,
+            started_utc: chrono::Utc::now(),
+            completed_utc: None,
         });
         match execute_input_line("/fileabort", &ctrl, 1500.0) {
             CommandOutcome::Notice(n) => assert!(n.contains("incoming (RX)"), "got: {n}"),

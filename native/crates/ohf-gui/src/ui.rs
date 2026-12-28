@@ -399,6 +399,7 @@ impl OhfGuiApp {
             update_state,
             coaching,
             active_bandplan,
+            gpu_is_software,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -413,34 +414,43 @@ impl OhfGuiApp {
                 st.update_state.clone(),
                 st.coaching.snapshot(std::time::Instant::now()),
                 st.active_bandplan().profile.clone(),
+                st.gpu_is_software,
             )
         };
+        let daemon_connected = matches!(conn_state, ConnectionState::Connected { .. });
 
         egui::Panel::top("top_hud").show(ui, |ui| {
             ui.add_space(2.0);
-            // Row 1: Station identity, daemon state, CAT frequency & band presets
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            // Row 1: Station identity, daemon state, CAT frequency & band presets (left, wrapping)
+            // plus live UTC clock, Report, and Logs pinned right via `Sides::shrink_left` so
+            // left and right controls never overlap even at 920 px with a profile badge.
+            let mut show_logs_local = self.show_logs_drawer;
+            let mut open_report_local = false;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-                let call = link_status
-                    .as_ref()
-                    .map(|s| s.callsign.as_str())
-                    .unwrap_or(callsign_cfg.as_str());
-                ui.label(
-                    RichText::new("open-hf-2800")
-                        .strong()
-                        .size(14.0)
-                        .color(Color32::from_rgb(80, 220, 245)),
-                );
-                if let Some(p) = &profile_name {
-                    pill(
-                        ui,
-                        p,
-                        Color32::from_rgb(56, 38, 78),
-                        Color32::from_rgb(225, 195, 255),
-                    );
-                }
-                pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
+                        let call = link_status
+                            .as_ref()
+                            .map(|s| s.callsign.as_str())
+                            .unwrap_or(callsign_cfg.as_str());
+                        ui.label(
+                            RichText::new("open-hf-2800")
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(80, 220, 245)),
+                        );
+                        if let Some(p) = &profile_name {
+                            pill(
+                                ui,
+                                p,
+                                Color32::from_rgb(56, 38, 78),
+                                Color32::from_rgb(225, 195, 255),
+                            );
+                        }
+                        pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
 
                 let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 match &conn_state {
@@ -545,62 +555,73 @@ impl OhfGuiApp {
                     });
                 }
 
-                ui.add_enabled_ui(!calibrating_tx, |ui| {
-                    let qsy_hint = if cat_live {
-                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                let qsy_hint = if cat_live {
+                    "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                } else {
+                    "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
+                };
+                let resp = ui
+                    .add_enabled(
+                        !calibrating_tx,
+                        egui::TextEdit::singleline(&mut self.freq_mhz_input)
+                            .desired_width(68.0)
+                            .hint_text("14.145"),
+                    )
+                    .on_hover_text(qsy_hint);
+                let enter_pressed =
+                    !calibrating_tx && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let qsy_clicked = ui
+                    .add_enabled(!calibrating_tx, egui::Button::new("QSY").small())
+                    .on_hover_text(if cat_live {
+                        "Tune transceiver via CAT"
                     } else {
-                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
-                    };
-                    let resp = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.freq_mhz_input)
-                                .desired_width(68.0)
-                                .hint_text("14.145"),
-                        )
-                        .on_hover_text(qsy_hint);
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let qsy_clicked = ui
-                        .small_button("QSY")
-                        .on_hover_text(if cat_live {
-                            "Tune transceiver via CAT"
+                        "Set dial frequency"
+                    })
+                    .clicked();
+                if enter_pressed || qsy_clicked {
+                    if let Some((hz, preset_mode)) =
+                        parse_qsy_input_for_profile(&self.freq_mhz_input, &active_bandplan)
+                    {
+                        self.freq_mhz_input = format!("{:.4}", hz / 1e6);
+                        if let Some(m) = preset_mode {
+                            self.ctrl.select_calling_preset(hz, m);
                         } else {
-                            "Set dial frequency"
-                        })
-                        .clicked();
-                    if enter_pressed || qsy_clicked {
-                        if let Some((hz, preset_mode)) =
-                            parse_qsy_input_for_profile(&self.freq_mhz_input, &active_bandplan)
-                        {
-                            self.freq_mhz_input = format!("{:.4}", hz / 1e6);
-                            if let Some(m) = preset_mode {
-                                self.ctrl.select_calling_preset(hz, m);
-                            } else {
-                                self.ctrl.set_freq_hz(hz);
-                            }
-                        } else {
-                            self.ctrl.state.lock().unwrap().set_last_notice(
-                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
-                            );
+                            self.ctrl.set_freq_hz(hz);
                         }
+                    } else {
+                        self.ctrl.state.lock().unwrap().set_last_notice(
+                            "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
+                        );
                     }
+                }
 
-                    let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
-                    let cur_preset_label = cur_dial_hz.and_then(|f| {
-                        active_bandplan
-                            .all_calling_presets()
-                            .into_iter()
-                            .find(|(_, p)| (p.dial_hz as f64 - f).abs() < 500.0)
-                            .map(|(_, p)| ohf_app::calling_preset_short_label(&p.label, p.mode))
-                    });
-                    let cur_band = cur_preset_label.unwrap_or_else(|| {
-                        cur_dial_hz
-                            .map(freq_to_band)
-                            .filter(|b| !b.is_empty())
-                            .unwrap_or("Band")
-                            .to_owned()
-                    });
-                    let auto_switch_mode = self.ctrl.state.lock().unwrap().config.auto_narrow_on_preset;
+                let cur_dial_hz = link_status.as_ref().and_then(|s| s.dial_freq_hz);
+                let cur_preset_label = cur_dial_hz.and_then(|f| {
+                    active_bandplan
+                        .all_calling_presets()
+                        .into_iter()
+                        .find(|(_, p)| (p.dial_hz as f64 - f).abs() < 500.0)
+                        .map(|(_, p)| ohf_app::calling_preset_short_label(&p.label, p.mode))
+                });
+                let cur_band = cur_preset_label.unwrap_or_else(|| {
+                    cur_dial_hz
+                        .map(freq_to_band)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or("Band")
+                        .to_owned()
+                });
+                let auto_switch_mode = self.ctrl.state.lock().unwrap().config.auto_narrow_on_preset;
+                let preset_tip = format!(
+                    "Select a calling frequency preset for active profile: {} ({})",
+                    active_bandplan.name, active_bandplan.id
+                );
+                if calibrating_tx {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(&cur_band).min_size(egui::vec2(80.0, 0.0)),
+                    )
+                    .on_hover_text(preset_tip);
+                } else {
                     egui::ComboBox::from_id_salt("qsy_band_pick")
                         .width(80.0)
                         .selected_text(cur_band)
@@ -672,84 +693,30 @@ impl OhfGuiApp {
                             }
                         })
                         .response
-                        .on_hover_text(format!(
-                            "Select a calling frequency preset for active profile: {} ({})",
-                            active_bandplan.name, active_bandplan.id
-                        ));
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.toggle_value(&mut self.show_logs_drawer, "Logs");
+                        .on_hover_text(preset_tip);
+                }
+                    });
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // `egui::Sides` lays out the right closure right-to-left, so adding
+                    // Logs -> Report -> UTC renders visually left-to-right as [UTC] [Report] [Logs].
+                    ui.toggle_value(&mut show_logs_local, "Logs");
                     if ui
                         .small_button("Report")
                         .on_hover_text("Export diagnostics .zip or report a bug / enhancement")
                         .clicked()
                     {
-                        self.show_report_modal = true;
-                        self.report_feedback_msg = None;
+                        open_report_local = true;
                     }
-                    match &update_state {
-                        UpdateState::Available(rel) => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Update v{}", rel.version))
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(Color32::from_rgb(220, 255, 235)),
-                                    )
-                                    .fill(Color32::from_rgb(22, 98, 62)),
-                                )
-                                .on_hover_text(format!(
-                                    "New version v{} available (current: v{CURRENT_VERSION}) — click to view & update",
-                                    rel.version
-                                ))
-                                .clicked()
-                            {
-                                self.show_update_modal = true;
-                            }
-                        }
-                        UpdateState::Downloading { version, .. }
-                        | UpdateState::LaunchingInstaller { version, .. } => {
-                            if ui
-                                .small_button(format!("Updating v{version}..."))
-                                .clicked()
-                            {
-                                self.show_update_modal = true;
-                            }
-                        }
-                        UpdateState::ManualInstallReady { version, .. }
-                            if ui
-                                .small_button(format!("v{version} Ready"))
-                                .clicked() =>
-                        {
-                            self.show_update_modal = true;
-                        }
-                        _ => {}
-                    }
-                    if auto_cq.active {
-                        let rem = auto_cq.remaining_timeout_sec();
-                        let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lbl)
-                                        .monospace()
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(255, 225, 130)),
-                                )
-                                .fill(Color32::from_rgb(115, 62, 14)),
-                            )
-                            .on_hover_text("Auto-CQ is running — click to stop immediately")
-                            .clicked()
-                        {
-                            self.ctrl.stop_auto_cq("Stopped from top bar");
-                        }
-                    }
-                });
-            });
+                    show_utc_clock_pill(ui, gpu_is_software, daemon_connected);
+                },
+            );
+            self.show_logs_drawer = show_logs_local;
+            if open_report_local {
+                self.show_report_modal = true;
+                self.report_feedback_msg = None;
+            }
 
             ui.add_space(2.0);
 
@@ -1157,6 +1124,69 @@ impl OhfGuiApp {
                         Color32::from_rgb(45, 58, 82),
                         Color32::from_rgb(175, 215, 255),
                     );
+                }
+
+                // Dynamic alert buttons (Update / STOP AUTO-CQ) live in Row 2's wrapping flow so
+                // Row 1 never crowds or overlaps QSY controls on 920 px windows.
+                match &update_state {
+                    UpdateState::Available(rel) => {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{}", rel.version))
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(220, 255, 235)),
+                                )
+                                .fill(Color32::from_rgb(22, 98, 62)),
+                            )
+                            .on_hover_text(format!(
+                                "New version v{} available (current: v{CURRENT_VERSION}) — click to view & update",
+                                rel.version
+                            ))
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    }
+                    UpdateState::Downloading { version, .. }
+                    | UpdateState::LaunchingInstaller { version, .. } => {
+                        if ui
+                            .small_button(format!("Updating v{version}..."))
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    }
+                    UpdateState::ManualInstallReady { version, .. }
+                        if ui
+                            .small_button(format!("v{version} Ready"))
+                            .clicked() =>
+                    {
+                        self.show_update_modal = true;
+                    }
+                    _ => {}
+                }
+                if auto_cq.active {
+                    let rem = auto_cq.remaining_timeout_sec();
+                    let lbl = format!("STOP AUTO-CQ {:02}:{:02}", rem / 60, rem % 60);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(255, 225, 130)),
+                            )
+                            .fill(Color32::from_rgb(115, 62, 14)),
+                        )
+                        .on_hover_text("Auto-CQ is running — click to stop immediately")
+                        .clicked()
+                    {
+                        self.ctrl.stop_auto_cq("Stopped from top bar");
+                    }
                 }
             });
 
@@ -1855,123 +1885,163 @@ impl OhfGuiApp {
                                     .color(Color32::from_rgb(115, 130, 145)),
                             );
                         }
+                        let now_utc = chrono::Utc::now();
                         for t in transfers.iter().rev() {
-                            let card_resp = egui::Frame::group(ui.style())
-                                .fill(Color32::from_rgb(18, 24, 34))
-                                .show(ui, |ui| {
-                                    let dir_lbl = match t.dir {
-                                        TransferDir::Outgoing => "TX",
-                                        TransferDir::Incoming => "RX",
-                                    };
-                                    ui.horizontal(|ui| {
-                                        pill(
-                                            ui,
-                                            dir_lbl,
-                                            if t.dir == TransferDir::Outgoing {
-                                                Color32::from_rgb(35, 65, 95)
-                                            } else {
-                                                Color32::from_rgb(28, 78, 56)
-                                            },
-                                            Color32::WHITE,
-                                        );
-                                        let name_resp = ui.add(
-                                            egui::Label::new(RichText::new(&t.name).strong())
-                                                .sense(egui::Sense::click()),
-                                        );
-                                        if t.done {
-                                            if let Some(p) = &t.path {
-                                                if name_resp.double_clicked() {
-                                                    open_in_file_manager(p);
-                                                }
-                                                name_resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(format!("Double-click to open {p}"));
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
+                            let ts_label = t.format_timestamp_and_age(now_utc);
+                            let ts_hover = t.format_timestamp_tooltip(now_utc);
+                            let open_path = if t.done { t.path.as_deref() } else { None };
+                            let card_sense = if open_path.is_some() {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            };
+                            // Register the card background interaction *behind* inner buttons/labels
+                            // via `scope_builder` so `"Open"` / `"Abort"` clicks are never swallowed
+                            // and hover tooltips stay unified without stacking.
+                            let card_resp = ui
+                                .scope_builder(
+                                    egui::UiBuilder::new()
+                                        .id_salt(("xfer_card", t.id))
+                                        .sense(card_sense),
+                                    |ui| {
+                                        egui::Frame::group(ui.style())
+                                            .fill(Color32::from_rgb(18, 24, 34))
+                                            .show(ui, |ui| {
+                                                let dir_lbl = match t.dir {
+                                                    TransferDir::Outgoing => "TX",
+                                                    TransferDir::Incoming => "RX",
+                                                };
+                                                egui::Sides::new().shrink_left().show(
+                                                    ui,
                                                     |ui| {
-                                                        if ui.small_button("Open").clicked() {
-                                                            open_in_file_manager(p);
+                                                        pill(
+                                                            ui,
+                                                            dir_lbl,
+                                                            if t.dir == TransferDir::Outgoing {
+                                                                Color32::from_rgb(35, 65, 95)
+                                                            } else {
+                                                                Color32::from_rgb(28, 78, 56)
+                                                            },
+                                                            Color32::WHITE,
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&t.name).strong(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                    |ui| {
+                                                        if let Some(p) = open_path {
+                                                            if ui.small_button("Open").clicked() {
+                                                                open_in_file_manager(p);
+                                                            }
+                                                        } else if !t.done {
+                                                            let abort_btn = egui::Button::new(
+                                                                RichText::new("Abort")
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        255, 195, 195,
+                                                                    )),
+                                                            )
+                                                            .fill(Color32::from_rgb(120, 32, 36));
+                                                            if ui
+                                                                .add(abort_btn)
+                                                                .on_hover_text(
+                                                                    "Abort this file transfer without disconnecting the QSO",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.ctrl.abort_file_transfer(
+                                                                    t.dir.clone(),
+                                                                );
+                                                            }
                                                         }
                                                     },
                                                 );
-                                            }
-                                        } else {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let abort_btn = egui::Button::new(
-                                                        RichText::new("Abort")
-                                                            .small()
-                                                            .strong()
-                                                            .color(Color32::from_rgb(255, 195, 195)),
-                                                    )
-                                                    .fill(Color32::from_rgb(120, 32, 36));
-                                                    if ui
-                                                        .add(abort_btn)
-                                                        .on_hover_text(
-                                                            "Abort this file transfer without disconnecting the QSO",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.ctrl.abort_file_transfer(t.dir.clone());
+                                                let frac = if t.size == 0 {
+                                                    1.0
+                                                } else {
+                                                    (t.bytes_done as f32 / t.size as f32)
+                                                        .clamp(0.0, 1.0)
+                                                };
+                                                ui.add(
+                                                    egui::ProgressBar::new(frac)
+                                                        .text(format!(
+                                                            "{} / {} B ({:.0}%)",
+                                                            t.bytes_done,
+                                                            t.size,
+                                                            frac * 100.0
+                                                        ))
+                                                        .desired_height(14.0),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if let Some(err) = &t.error {
+                                                        ui.label(
+                                                            RichText::new(err)
+                                                                .size(10.5)
+                                                                .color(Color32::from_rgb(
+                                                                    245, 120, 110,
+                                                                )),
+                                                        );
+                                                    } else if let Some(ok) = t.sha_ok {
+                                                        let col = if ok {
+                                                            Color32::from_rgb(115, 240, 165)
+                                                        } else {
+                                                            Color32::from_rgb(245, 100, 100)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(if ok {
+                                                                "SHA-256 PASS"
+                                                            } else {
+                                                                "SHA-256 FAIL"
+                                                            })
+                                                            .size(10.5)
+                                                            .color(col),
+                                                        );
                                                     }
-                                                },
-                                            );
-                                        }
-                                    });
-                                    let frac = if t.size == 0 {
-                                        1.0
-                                    } else {
-                                        (t.bytes_done as f32 / t.size as f32).clamp(0.0, 1.0)
-                                    };
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .text(format!(
-                                                "{} / {} B ({:.0}%)",
-                                                t.bytes_done,
-                                                t.size,
-                                                frac * 100.0
-                                            ))
-                                            .desired_height(14.0),
-                                    );
-                                    if let Some(err) = &t.error {
-                                        ui.label(
-                                            RichText::new(err)
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(245, 120, 110)),
-                                        );
-                                    } else if let Some(ok) = t.sha_ok {
-                                        let col = if ok {
-                                            Color32::from_rgb(115, 240, 165)
-                                        } else {
-                                            Color32::from_rgb(245, 100, 100)
-                                        };
-                                        ui.label(
-                                            RichText::new(if ok {
-                                                "SHA-256 PASS"
-                                            } else {
-                                                "SHA-256 FAIL"
-                                            })
-                                            .size(10.5)
-                                            .color(col),
-                                        );
-                                    }
-                                })
+                                                    if !t.peer.is_empty() {
+                                                        let prep = match t.dir {
+                                                            TransferDir::Incoming => "from",
+                                                            TransferDir::Outgoing => "to",
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{prep} {}",
+                                                                t.peer
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(
+                                                                145, 162, 182,
+                                                            )),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&ts_label)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(
+                                                                175, 195, 215,
+                                                            )),
+                                                    );
+                                                });
+                                            });
+                                    },
+                                )
                                 .response;
-                            if t.done {
-                                if let Some(p) = &t.path {
-                                    let click_resp = ui.interact(
-                                        card_resp.rect,
-                                        ui.scope_id().with(("xfer_card", t.id)),
-                                        egui::Sense::click(),
-                                    );
-                                    if click_resp.double_clicked() {
-                                        open_in_file_manager(p);
-                                    }
-                                    click_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Double-click to open {p}"));
+                            if let Some(p) = open_path {
+                                if card_resp.double_clicked() {
+                                    open_in_file_manager(p);
                                 }
+                                card_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "{}\n{ts_hover}\nDouble-click to open {p}",
+                                        t.name
+                                    ));
+                            } else {
+                                card_resp.on_hover_text(format!("{}\n{ts_hover}", t.name));
                             }
                             ui.add_space(3.0);
                         }
@@ -6826,6 +6896,102 @@ fn open_in_file_manager(path: &str) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UtcClockPlan {
+    show_seconds: bool,
+    repaint_after: Option<std::time::Duration>,
+}
+
+/// Decide the UTC HUD clock precision and background repaint cadence.
+///
+/// Hardware GPUs tick `HH:MM:SS UTC` at 1 Hz aligned to whole UTC seconds.
+/// Software CPU rasterizers (Windows WARP / Linux llvmpipe / RDP) burn ~0.75–0.80 CPU-s per
+/// rendered frame on WARP's multi-threaded spinpool, so they render `HH:MM UTC` and only
+/// schedule a minute-aligned wake while connected to a daemon (staying completely asleep at
+/// 0% CPU when idle/disconnected).
+fn utc_clock_plan(
+    now_utc: chrono::DateTime<chrono::Utc>,
+    gpu_is_software: bool,
+    daemon_connected: bool,
+) -> UtcClockPlan {
+    if !gpu_is_software {
+        let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
+        let ms_to_next_sec = (1000 - subsec_ms).clamp(50, 1000);
+        UtcClockPlan {
+            show_seconds: true,
+            repaint_after: Some(std::time::Duration::from_millis(ms_to_next_sec)),
+        }
+    } else if daemon_connected {
+        let sec = now_utc.timestamp().rem_euclid(60) as u64;
+        let subsec_ms = u64::from(now_utc.timestamp_subsec_millis()).min(999);
+        let ms_to_next_min = ((60 - sec) * 1000)
+            .saturating_sub(subsec_ms)
+            .clamp(1000, 60_000);
+        UtcClockPlan {
+            show_seconds: false,
+            repaint_after: Some(std::time::Duration::from_millis(ms_to_next_min)),
+        }
+    } else {
+        UtcClockPlan {
+            show_seconds: false,
+            repaint_after: None,
+        }
+    }
+}
+
+/// Prominent, compact live UTC clock badge for the top HUD bar (`HH:MM:SS UTC` on hardware GPUs,
+/// `HH:MM UTC` on software CPU rasterizers to keep idle CPU near 0% on Windows WARP / RDP).
+fn show_utc_clock_pill(
+    ui: &mut egui::Ui,
+    gpu_is_software: bool,
+    daemon_connected: bool,
+) -> egui::Response {
+    let now_utc = chrono::Utc::now();
+    let plan = utc_clock_plan(now_utc, gpu_is_software, daemon_connected);
+    if let Some(wait) = plan.repaint_after {
+        ui.ctx().request_repaint_after(wait);
+    }
+
+    let label = if plan.show_seconds {
+        now_utc.format("%H:%M:%S UTC").to_string()
+    } else {
+        now_utc.format("%H:%M UTC").to_string()
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgb(16, 38, 58))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(72, 152, 215)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .monospace()
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::from_rgb(215, 245, 255)),
+                )
+                .extend(),
+            )
+        })
+        .response
+        .on_hover_ui(|ui| {
+            let utc_now = chrono::Utc::now();
+            let local_now = chrono::Local::now();
+            ui.label(
+                RichText::new(format!("UTC: {}", utc_now.format("%Y-%m-%d %H:%M:%S UTC")))
+                    .monospace(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Local: {}",
+                    local_now.format("%Y-%m-%d %H:%M:%S %:z")
+                ))
+                .monospace(),
+            );
+        })
+}
+
 fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(bg)
@@ -7089,6 +7255,486 @@ mod pending_tx_ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn top_hud_utc_clock_visible_and_within_bounds() {
+        fn collect_texts(
+            shapes: &[egui::epaint::ClippedShape],
+        ) -> Vec<(String, usize, egui::Rect, egui::Rect)> {
+            fn walk(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, usize, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        out.push((
+                            ts.galley.text().to_owned(),
+                            ts.galley.rows.len(),
+                            ts.visual_bounding_rect(),
+                            clip,
+                        ));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, cs.clip_rect, &mut out);
+            }
+            out
+        }
+
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                Some("portable".into()),
+                wake,
+            ));
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                crate::demo_seed::seed_demo_state(&mut st);
+                st.update_state = UpdateState::Available(Box::new(ohf_app::ReleaseInfo {
+                    tag_name: "v0.7.0-beta.3".into(),
+                    version: "0.7.0-beta.3".into(),
+                    prerelease: true,
+                    published_at: "2026-12-28T01:00:00Z".into(),
+                    html_url: "https://example.invalid/release".into(),
+                    body: String::new(),
+                    setup_exe_name: None,
+                    setup_exe_url: None,
+                    portable_zip_name: None,
+                    portable_zip_url: None,
+                    checksums_url: None,
+                    unified_checksums_url: None,
+                    assets: Vec::new(),
+                }));
+                st.auto_cq.active = true;
+                st.auto_cq.started_at = Some(std::time::Instant::now());
+                st.auto_cq.timeout_min = 15;
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            let mut last_shapes = Vec::new();
+            let mut repaint_delay = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.show_top_hud(ui);
+                });
+                out.textures_delta.clear();
+                repaint_delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX);
+                last_shapes = out.shapes;
+            }
+            let texts = collect_texts(&last_shapes);
+            let (txt, rows, utc_rect, utc_clip) = texts
+                .iter()
+                .find(|(t, _, _, _)| {
+                    t.ends_with(" UTC") && t.len() == 12 && t.chars().nth(2) == Some(':')
+                })
+                .cloned()
+                .expect("UTC clock pill must be painted in top HUD");
+            assert_eq!(rows, 1, "win_w={win_w}: UTC clock '{txt}' must stay on 1 line");
+            assert!(
+                utc_rect.left() >= 0.0
+                    && utc_rect.right() <= win_w + 0.5
+                    && utc_rect.right() <= utc_clip.right() + 0.5,
+                "win_w={win_w}: UTC clock '{txt}' ({utc_rect:?}) overflowed top HUD / clip ({utc_clip:?})"
+            );
+            assert!(
+                repaint_delay <= std::time::Duration::from_secs(1),
+                "UTC clock must schedule a <= 1s repaint so it ticks live (got {repaint_delay:?})"
+            );
+
+            // Verify right-side Row 1 controls (UTC, Report, Logs) stay inside win_w and never
+            // overlap left-side controls (open-hf-2800, portable, QSY, dial MHz) even with
+            // Update + STOP AUTO-CQ active.
+            let report_rect = texts
+                .iter()
+                .find(|(t, _, _, _)| t == "Report")
+                .map(|(_, _, r, _)| *r)
+                .expect("Report button visible");
+            let logs_rect = texts
+                .iter()
+                .find(|(t, _, _, _)| t == "Logs")
+                .map(|(_, _, r, _)| *r)
+                .expect("Logs button visible");
+            assert!(
+                utc_rect.right() < report_rect.left() && report_rect.right() < logs_rect.left(),
+                "win_w={win_w}: expected [UTC] [Report] [Logs] order without overlap"
+            );
+            assert!(logs_rect.right() <= win_w + 0.5);
+            for (t, _, r, _) in &texts {
+                if matches!(t.as_str(), "open-hf-2800" | "portable" | "QSY")
+                    || t.ends_with(" MHz")
+                {
+                    for (rt_name, rt) in [
+                        ("UTC", utc_rect),
+                        ("Report", report_rect),
+                        ("Logs", logs_rect),
+                    ] {
+                        assert!(
+                            !r.intersects(rt),
+                            "win_w={win_w}: left HUD control '{t}' ({r:?}) overlaps right control '{rt_name}' ({rt:?})"
+                        );
+                    }
+                }
+            }
+            assert!(
+                texts.iter().any(|(t, _, r, _)| t.starts_with("Update v") && r.right() <= win_w + 0.5),
+                "win_w={win_w}: Update button must be visible inside win_w"
+            );
+            assert!(
+                texts.iter().any(|(t, _, r, _)| t.starts_with("STOP AUTO-CQ") && r.right() <= win_w + 0.5),
+                "win_w={win_w}: STOP AUTO-CQ button must be visible inside win_w"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_files_cards_show_utc_timestamp_and_age_without_overflow() {
+        fn collect_texts(
+            shapes: &[egui::epaint::ClippedShape],
+        ) -> Vec<(String, egui::Rect, egui::Rect)> {
+            fn walk(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        out.push((ts.galley.text().to_owned(), ts.visual_bounding_rect(), clip));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, cs.clip_rect, &mut out);
+            }
+            out
+        }
+
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            let now = chrono::Utc::now();
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 1,
+                    dir: TransferDir::Incoming,
+                    name: "overnight_synoptic_weather_chart_v2.png".into(),
+                    peer: "AA7US".into(),
+                    size: 18_420,
+                    bytes_done: 18_420,
+                    sha256: String::new(),
+                    sha_ok: Some(true),
+                    path: Some("/tmp/overnight_synoptic_weather_chart_v2.png".into()),
+                    done: true,
+                    error: None,
+                    started_utc: now
+                        - chrono::Duration::hours(26)
+                        - chrono::Duration::minutes(17),
+                    completed_utc: Some(
+                        now - chrono::Duration::hours(26) - chrono::Duration::minutes(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 2,
+                    dir: TransferDir::Incoming,
+                    name: "20261227_pacific_northwest_synoptic_weather_chart_very_long_filename.png".into(),
+                    peer: "W7AW".into(),
+                    size: 12_800,
+                    bytes_done: 12_800,
+                    sha256: String::new(),
+                    sha_ok: Some(true),
+                    path: Some("/tmp/long.png".into()),
+                    done: true,
+                    error: None,
+                    started_utc: now
+                        - chrono::Duration::minutes(5)
+                        - chrono::Duration::seconds(15),
+                    completed_utc: Some(
+                        now - chrono::Duration::minutes(4) - chrono::Duration::seconds(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 3,
+                    dir: TransferDir::Incoming,
+                    name: "errored_transfer.bin".into(),
+                    peer: "K5PO".into(),
+                    size: 8_000,
+                    bytes_done: 2_000,
+                    sha256: String::new(),
+                    sha_ok: None,
+                    path: None,
+                    done: true,
+                    error: Some("Transfer aborted after link dropped mid-session".into()),
+                    started_utc: now
+                        - chrono::Duration::minutes(12)
+                        - chrono::Duration::seconds(30),
+                    completed_utc: Some(
+                        now - chrono::Duration::minutes(11) - chrono::Duration::seconds(15),
+                    ),
+                });
+                st.transfers.push(ohf_app::FileTransferItem {
+                    id: 4,
+                    dir: TransferDir::Outgoing,
+                    name: "field_report.pdf".into(),
+                    peer: "W7AW".into(),
+                    size: 24_800,
+                    bytes_done: 10_000,
+                    sha256: String::new(),
+                    sha_ok: None,
+                    path: Some("/tmp/field_report.pdf".into()),
+                    done: false,
+                    error: None,
+                    started_utc: now - chrono::Duration::seconds(42),
+                    completed_utc: None,
+                });
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            let mut last_shapes = Vec::new();
+            let mut max_right = 0.0_f32;
+            let mut panel_right = win_w;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let resp = egui::CentralPanel::default().show(ui, |ui| {
+                        let avail_right = ui.max_rect().right();
+                        app.show_chat_files_tab(ui);
+                        (ui.min_rect().right(), avail_right)
+                    });
+                    max_right = resp.inner.0;
+                    panel_right = resp.inner.1;
+                });
+                out.textures_delta.clear();
+                last_shapes = out.shapes;
+            }
+            assert!(
+                max_right <= panel_right + 0.5,
+                "win_w={win_w}: Chat & Files overflowed right margin ({max_right:.1} > {panel_right:.1})"
+            );
+            let texts = collect_texts(&last_shapes);
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 4m ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected recent received file UTC timestamp + 4m ago, got: {:?}",
+                texts.iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 1d 2h ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected overnight received file UTC timestamp + 1d 2h ago"
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.contains("UTC · 11m ago")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected errored pathless card UTC timestamp + 11m ago"
+            );
+            assert!(
+                texts.iter().any(|(t, r, c)| {
+                    t.starts_with("Started ")
+                        && t.contains("UTC · ")
+                        && r.right() <= panel_right + 0.5
+                        && r.right() <= c.right() + 0.5
+                }),
+                "win_w={win_w}: expected active transfer Started UTC + elapsed time"
+            );
+            let open_btns: Vec<_> = texts.iter().filter(|(t, _, _)| t == "Open").collect();
+            assert_eq!(open_btns.len(), 2, "win_w={win_w}: both completed cards must show Open button");
+            for (_, r, c) in &open_btns {
+                assert!(
+                    r.right() <= panel_right + 0.5 && r.right() <= c.right() + 0.5,
+                    "win_w={win_w}: Open button clipped or overflowed by long filename ({r:?} vs {c:?})"
+                );
+            }
+            // Hovering the `"Open"` button must hit the button itself (never be shadowed by
+            // the enclosing `xfer_card` background interaction).
+            let open_center = open_btns[0].1.center();
+            let mut hover_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w, 820.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(open_center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.show_chat_files_tab(ui);
+                    });
+                },
+            );
+            hover_out.textures_delta.clear();
+            let hovered_texts = collect_texts(&hover_out.shapes);
+            assert!(
+                !hovered_texts.iter().any(|(t, _, _)| t.contains("Double-click to open")),
+                "win_w={win_w}: hovering the Open button must hit the Open button, not the card click overlay"
+            );
+            let abort_btn = texts
+                .iter()
+                .find(|(t, _, _)| t == "Abort")
+                .expect("active transfer must show Abort button");
+            assert!(
+                abort_btn.1.right() <= panel_right + 0.5 && abort_btn.1.right() <= abort_btn.2.right() + 0.5,
+                "win_w={win_w}: Abort button clipped or overflowed"
+            );
+        }
+    }
+
+    #[test]
+    fn utc_clock_software_renderer_sleeps_when_idle_and_ticks_minute_when_connected() {
+        use chrono::TimeZone;
+
+        // Pure cadence planner checks (hardware 1 Hz, software+connected 1/min, software+idle asleep).
+        let t = chrono::Utc.with_ymd_and_hms(2026, 12, 28, 2, 35, 17).unwrap();
+        let hw = utc_clock_plan(t, false, false);
+        assert!(hw.show_seconds);
+        assert_eq!(hw.repaint_after, Some(std::time::Duration::from_millis(1000)));
+
+        let sw_idle = utc_clock_plan(t, true, false);
+        assert!(!sw_idle.show_seconds);
+        assert_eq!(sw_idle.repaint_after, None);
+
+        let sw_conn = utc_clock_plan(t, true, true);
+        assert!(!sw_conn.show_seconds);
+        assert_eq!(sw_conn.repaint_after, Some(std::time::Duration::from_secs(43)));
+
+        // Live egui render regression: idle Setup screen on a software CPU renderer (Windows WARP /
+        // Linux llvmpipe) must render `HH:MM UTC` and schedule NO background repaint (`Duration::MAX`).
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ctrl = Arc::new(AppController::with_profile(
+            ohf_app::ClientConfig::default(),
+            None,
+            wake,
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.gpu_is_software = true;
+            st.conn_state = ConnectionState::Disconnected;
+        }
+        let mut app = OhfGuiApp::new(Arc::clone(&ctrl), Some(PathBuf::from("/tmp/ohf-test-capture")));
+        app.tab = ActiveTab::Setup;
+        let ctx = egui::Context::default();
+        let mut idle_delay = std::time::Duration::ZERO;
+        let mut last_shapes = Vec::new();
+        for i in 0..5 {
+            let input = egui::RawInput {
+                time: Some(i as f64 * 0.5),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.show_top_hud(ui);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::rf_deck::show_rf_deck(ui, &app.ctrl, app.deck_height);
+                    ui.separator();
+                    app.show_setup_tab(ui);
+                });
+            });
+            out.textures_delta.clear();
+            idle_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::ZERO);
+            last_shapes = out.shapes;
+        }
+        assert_eq!(
+            idle_delay,
+            std::time::Duration::MAX,
+            "idle software-CPU GUI must stay asleep (got repaint_delay={idle_delay:?}; Windows WARP burns ~80% CPU at 1 Hz)"
+        );
+        let saw_hhmm_utc = last_shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(ts) if {
+                let s = ts.galley.text();
+                s.len() == 9 && s.as_bytes()[2] == b':' && s.ends_with(" UTC")
+            })
+        });
+        assert!(saw_hhmm_utc, "software-CPU HUD must render HH:MM UTC");
+
+        // Once connected on software CPU, HUD schedules a minute-aligned wake (1..=60 s).
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: false,
+            };
+        }
+        let mut conn_delay = std::time::Duration::ZERO;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.show_top_hud(ui);
+            });
+            out.textures_delta.clear();
+            conn_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::ZERO);
+        }
+        assert!(
+            conn_delay >= std::time::Duration::from_secs(1)
+                && conn_delay <= std::time::Duration::from_secs(60),
+            "connected software-CPU HUD should schedule minute-aligned repaint, got {conn_delay:?}"
+        );
     }
 }
 
@@ -7430,6 +8076,12 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::OhfdBandHopping => FeatureSupport::Supported(
                 "Deep-SNR tab Band Hopping bar (Round-Robin / Coordinated UTC with solar periods / ML Smart Hop, configurable dwell & settle, per-band RX/TX matrix, sticky-on-activity, and manual-QSY auto-stop)",
+            ),
+            UiFeature::HudUtcClock => FeatureSupport::Supported(
+                "Top HUD right-aligned live UTC clock pill (HH:MM:SS UTC at 1 Hz on hardware GPUs, HH:MM UTC on software CPU renderers, with UTC + local hover tooltip)",
+            ),
+            UiFeature::OhfdTxHistory => FeatureSupport::Supported(
+                "Deep-SNR tab Transmissions Sent table beside Heard / Decodes (side-by-side >= 720 px, stacked below) with full OHFD TX lifecycle and Clear button",
             ),
         }
     }
