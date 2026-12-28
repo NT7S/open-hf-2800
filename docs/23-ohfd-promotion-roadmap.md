@@ -46,35 +46,35 @@ flowchart LR
 
 - [x] **Merge & release `ohfd-decode`**
   - Merged PR #122 (`feat/ohfd-decode-and-web-tx`) and shipped `ohfd-decode` + `--directory-url` / GUI & TUI `OHFD Directory (ohfd.org)` toggle in `v0.6.1-beta.5`.
-- [x] **Dan Pech (`OK1HRA` / IonoSpotter) Collaboration** *(updated to `v0.18.3` with `v0.6.1-beta.3` narrow modes + APRS-IS & SondeHub forwarding)*
+- [x] **Dan Pech (`OK1HRA` / IonoSpotter) Collaboration** *(updated to `v0.20.3` with OHFD narrow modes, live `ohfd.org` reporting, APRS-IS & SondeHub forwarding)*
   - Sent X DM; Dan replied enthusiastically and offered to try an **Oregon (`CN85kc`) ↔ Czechia** live test and accept IQ recordings.
-  - [ ] Run a publicized **Oregon (`CN85kc`) ↔ Czechia** live 10 mW Si5351 OHFD MEPT/beacon test showcasing IonoSpotter + `JTEncode`.
+  - [x] **Verified Oregon (`CN85kb`) → Czechia (`OK1HRA` `JO60`) 8,579 km polar path** on 20m (`OHFD60`), with `S53M` (`JN86`) and `IZ3NVR` (`JN65ep`) also online in Europe. *(Next: repeat at 10 mW / sub-milliwatt from the Si5351 MEPT.)*
 - [ ] **KiwiSDR Virtual Skimmers (`kiwirecorder.py | ohfd-decode`)**
-  - Recruit KiwiSDR owners to run `kiwirecorder.py` against `localhost:8073` (zero bandwidth/slot friction, `wsprdaemon` style).
-  - Arrange temporary permissioned KiwiSDR slots in EU, JA, VK, and US East Coast for coordinated experiment weekends.
+  - [x] Real-world KiwiSDR recipe validated and deployed by `K5KHK` (`FN13dc`, `--ncomp --nc`, multi-process 40m/30m/20m band merging live on `ohfd.org`).
+  - [ ] Recruit additional KiwiSDR owners in EU, JA, VK, and US East Coast for coordinated experiment weekends.
 - [ ] **OpenWebRX+ (`luarvique/openwebrx`) Background Decoder**
   - Package a clean OpenWebRX+ decoder plugin/profile calling `ohfd-decode` so idle RTL-SDR / SDRplay / Airspy WebSDRs decode OHFD automatically.
-- [ ] **KA9Q-radio (`radiod`) & `wsprdaemon` Broadband Skimmers**
-  - Share the one-line multicast RTP recipe (`ohfd-decode --udp 239.x.x.x:5004 --rtp --rate 12000 ...`) with RX888 MkII / `radiod` operators for simultaneous 10-band monitoring.
+- [x] **KA9Q-radio (`radiod`) & SDRplay Broadband Skimmers**
+  - Real-world multi-band 40m/30m/20m `radiod` + SDRplay (`RSPduo` / `RSP1B`) walkthrough contributed by Lee Bussy (`AA0NT`, PR #166) in `docs/22-ohfd-skimmer-guide.md`, plus `tools/soapy_ohfd.py` single-tuner bridge and `ohfd-decode` decoupled UDP/RTP queue (`v0.7.0-beta.2`).
 - [ ] **10-Minute Raspberry Pi Skimmer Preset**
-  - Document a turnkey `systemd` service + `rtl_fm` / soundcard recipe for Pi 4/5.
+  - Document a turnkey `systemd` service + `rtl_fm` / soundcard recipe for Pi 4/5 (note: prebuilt ARM64 tarballs and versionless `ohfd.org/dl/` redirects are now live).
 
 ---
 
 ## Workstream B: Cloudflare "OHFD Live" Hub (`ohfd.org`) & Main Project Site (`ohf2800.org`)
 
-Hosted on **Cloudflare Workers + D1 + Static Assets** (free tier, dedicated repos `NT7S/ohfd-org` and `NT7S/ohf2800-org`):
+Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with edge caching, dedicated repos `NT7S/ohfd-org` and `NT7S/ohf2800-org`):
 
 ### Stage 1 & 2 — Live Hub, Skimmer Directory & Project Site *(Launched)*
-- [x] **`ohfd.org` Live Hub & TX Generator (`/tx/`):** Deployed WASM browser OHFD audio generator, band & dial frequency cheat sheet, 10-Minute Skimmer Guide (with PR template for static listings), and links to PSKReporter / `aprs.fi` / SondeHub / `ohf2800.org`.
-- [x] **QRSS-Plus Skimmer Directory & Heartbeat/Spot API (`POST /api/v1/heartbeat`, `POST /api/v1/spot`):** Live D1-backed directory with green/amber/offline status grid by band & region, high-res vector world map with subtle live day/night terminator, `--directory-url` in `ohfd-decode`/`ohf-modemd`, and GUI/TUI opt-in toggle (narrow-frequency guarded).
-- [x] **`ohf2800.org` Main Project Site:** Launched public-beta landing page, downloads, frequencies, interactive live-style gallery (v0.6.1 GUI & TUI screenshots), and cross-links with `ohfd.org`.
+- [x] **`ohfd.org` Live Hub & TX Generator (`/tx/`):** Deployed WASM browser OHFD audio generator, band & dial frequency cheat sheet, 10-Minute Skimmer Guide (with PR template for static listings), auto-hydrated latest release commands, and versionless `/dl/ohfd-decode-linux-{arm64,x86_64}.tar.gz` redirects.
+- [x] **QRSS-Plus Skimmer Directory & Heartbeat/Spot API (`POST /api/v1/heartbeat`, `POST /api/v1/spot`):** Live D1-backed directory with green/amber/offline status grid by band & region, multi-process per-band merging (`band_ts_json`), high-res vector world map with subtle live day/night terminator, `--directory-url` in `ohfd-decode`/`ohf-modemd`, and GUI/TUI opt-in toggle (narrow-frequency guarded). Hit **10 simultaneous online skimmers** (7 NA, 3 EU; 15 total registered) on 2026-12-27.
+- [x] **`ohf2800.org` Main Project Site:** Launched public-beta landing page, auto-updating downloads (`/api/latest-release` with `releases.atom` + `expanded_assets` fallback), frequencies, interactive live-style gallery, and cross-links with `ohfd.org`.
 
-### Stage 3 — `ohfd.org` Live Spots Map & Telemetry Hub *(In Progress)*
+### Stage 3 — `ohfd.org` Live Spots Map & Telemetry Hub *(Launched)*
 - [x] **PSKReporter-Style Propagation Map on the Live Spots Page (`ohfd.org/spots`):**
-  - Interactive Leaflet + Esri Dark Gray Canvas map with live solar greyline terminator, geodesic great-circle arcs (antimeridian-safe), large high-contrast callsign/SNR pills, shared callsign/band/tier/time-window/≤0 dBm filters, and bi-directional table ↔ map highlighting.
+  - Interactive Leaflet + Esri Dark Gray Canvas map with live solar greyline terminator, full-window `map_spots` geodesic great-circle arcs (antimeridian-safe), large high-contrast callsign/SNR pills, shared callsign+SSID/band/tier/time-window/≤0 dBm filters, and bi-directional table ↔ map highlighting.
 - [x] **OHFD Telemetry Hub & Open Developer Data Layer (`ohfd.org`):**
-  - **Per-Station Live Telemetry Dashboard (`ohfd.org/s/<CALL>`):** Dedicated station URL with live sensor readout cards (Schema 2 Weather temp/pressure/humidity/voltage/wind/alarms, Schema 1 Balloon, Schema 3 `T#` channels, Schema 0/4 tags & `caps` badges) and responsive time-series charts (Temp, Pressure, Humidity, Voltage, Altitude, Analog Ch 1–4, RX SNR over time).
+  - **Per-Station Live Telemetry Dashboard (`ohfd.org/s/<CALL>`):** Dedicated station URL with per-SSID switcher pills & badges, live sensor readout cards (Schema 2 Weather temp/pressure/humidity/voltage/wind/alarms, Schema 1 Balloon, Schema 3 `T#` channels, Schema 0/4 tags & `caps` badges) and responsive time-series charts (Temp, Pressure, Humidity, Voltage, Altitude, Analog Ch 1–4, RX SNR over time).
   - **Flat Latest Telemetry API (`GET /api/v1/station/<CALL>/latest`):** One-call flat JSON for **Home Assistant `rest:` sensors**, **Grafana Infinity Data Source**, `jq`, and Python dashboards (with pre-filled copy-paste Home Assistant YAML & Grafana setup recipes right on the station page).
   - **CSV Export (`GET /api/v1/spots.csv`) & Atom/RSS Feed (`GET /feed/<CALL>.xml`):** Flattened sensor columns for Grafana/Pandas/Excel and zero-auth push notifications via RSS readers, `ntfy`, IFTTT, Home Assistant Feedreader, or Discord/Slack bots.
   - **Live Embeddable SVG Status Badge (`GET /badge/<CALL>.svg`):** Dark-mode dynamic SVG showing live temp/pressure/voltage/tag + latest SNR & skimmer — embeddable on QRZ.com, blogs, and GitHub READMEs.
@@ -91,10 +91,10 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (free tier, dedicated repo
 - [ ] **Open-Source Reference PCB + Free Starter Board Giveaway:**
   - Publish KiCad files, Gerber/CPL/BOM, and firmware under MIT/CERN-OHL.
   - Order 25–50 PCBs with **JLCPCB PCBA** populating just the tricky SMD parts (**ATtiny3226 + Si5351A + 25 MHz xtal**), pre-flash firmware via UPDI pogo jig, mail out free to builders, and link a **1-click DigiKey cart** for the through-hole LPF toroids, connectors, solar cell, supercap, and optional BME280.
-- [ ] **Immediate Breadboard Build (Pre-Sundial): "\$25 Clockless HF Weather Station" (Raspberry Pi Pico 2 + Si5351A + BME280):**
-  - **BOM (Amazon / junkbox, zero custom PCB):** Raspberry Pi Pico 2 (RP2350), Etherkit Si5351A breakout (or generic module), BME280 I2C temp/pressure/humidity breakout (shares the exact same I2C `SDA`/`SCL` bus — only 4 wires!), 2-resistor ADC voltage divider for supply/battery voltage, 5-component Chebyshev LPF (or QRP Labs LPF kit / junkbox toroids), wire dipole.
-  - **Firmware:** Clean Arduino-Pico (`Earle Philhower` core) sketch using `Etherkit Si5351` + `Etherkit JTEncode v1.6.0` (`ohfd_payload_weather` → Schema 2 Weather) + BME280 library, also portable to Arduino Nano/Uno (`OHFD_Weather_BME280_Si5351.ino`).
-  - **Zero clock / zero GPS / zero Wi-Fi:** Plug into USB power bank on the porch → sends live temp, barometric pressure, humidity, and battery voltage at 10 mW (and stepped down with SMA attenuators to 1 mW / 100 µW!) → lands on `ohfd.org/s/NT7S`, `aprs.fi`, Home Assistant, and Grafana 1,872 km away via `AA7US`.
+- [x] **Immediate Breadboard Build (Pre-Sundial): "\$25 Clockless HF Weather Station" (Raspberry Pi Pico 2 + Si5351A + 74LVC1G17 PA + Sensor) — ON AIR!**
+  - **Built & Verified (`NT7S-2`, 2026-12-27):** Raspberry Pi Pico 2 (RP2350) + Etherkit Si5351A breakout + SN74LVC1G17DBVR Class-E PA (`C8 = 100 pF`, `2.9 Vrms` = **`168 mW` / `+22.3 dBm`** into `50 Ω`) + 5-pole Chebyshev LPF + Just OK Mini vertical (4× 16.5 ft radials), running interim DHT11 sensor until replacement BME280 arrives.
+  - **First Remote Decode:** `NT7S-2` (`CN85kb`) → `KD0CQ` (`EM38hi`, Missouri, **`2,563 km`**, `OHFD60` at `-22.8 dB`, `12.8 km/mW`), decoding live Amity weather (`8 °C`, `70% RH`, `4.8 V`) straight onto `ohfd.org/s/NT7S-2`. All three tiers (`OHFD30`/`OHFD60`/`OHFD120`) verified.
+  - [ ] Swap in BME280 (adds barometric pressure), update schematic (`C8 = 100 pF`) + Fritzing/build article, and step power down with SMA attenuators (`10 mW` → `1 mW` → `100 µW`) for the Sub-Milliwatt Club.
 - [ ] **Additional `JTEncode` Example Sketches:**
   - `OHFD_Weather_BME280_Si5351.ino` (Raspberry Pi Pico 2 & Arduino breadboard HF weather station → `ohfd.org/s/<CALL>` & `aprs.fi`).
   - Pico-balloon Schema 1 → SondeHub proof-of-concept sketch.
@@ -132,9 +132,9 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (free tier, dedicated repo
 
 | Phase | Window | Goals & Milestones |
 | :--- | :--- | :--- |
-| **Phase 1 — Plumbing & Proof** | Weeks 1–2 | DM Dan (`OK1HRA`); merge/release `ohfd-decode`; deploy **Cloudflare OHFD Live Stage 1** (with WASM generator + frequency card); write **ATtiny3226 solar beacon spec** for local agent. |
-| **Phase 2 — Seed the Ears** | Weeks 3–4 | Launch **QRSS-Plus Skimmer Directory** (Cloudflare Worker + `--directory-url` heartbeat); recruit 10–15 initial monitors (IonoSpotter, KiwiSDR, KA9Q, OpenWebRX+, early `open-hf-2800` testers); run Oregon ↔ Czechia test. |
-| **Phase 3 — Hardware & Story** | Weeks 5–6 | Fab & test ATtiny3226 solar beacon prototype; run live Amity porch weather beacon → `aprs.fi`; publish *Applied Etherics* / *QRPedia* article + Hackaday tip + announce free starter PCB giveaway & DigiKey cart. |
+| **Phase 1 — Plumbing & Proof** | Weeks 1–2 *(Done)* | DM Dan (`OK1HRA`); merge/release `ohfd-decode`; deploy **Cloudflare OHFD Live Stage 1** (with WASM generator + frequency card); write **ATtiny3226 solar beacon spec** for local agent. |
+| **Phase 2 — Seed the Ears** | Weeks 3–4 *(Done — 2026-12-27)* | Launched **QRSS-Plus Skimmer Directory + Propagation Map + Telemetry Hub** (`ohfd.org`); reached **10 simultaneous online skimmers** (7 NA, 3 EU; 15 registered); validated KiwiSDR (`K5KHK`), KA9Q-radio + SDRplay (`AA0NT`), and IonoSpotter (`OK1HRA`, `S53M`); verified **Oregon → Czechia (8,579 km)** path; published *Applied Etherics* Part 1. |
+| **Phase 3 — Hardware & Story** | Weeks 5–6 *(In Progress)* | Pico 2 breadboard weather MEPT (`NT7S-2`) live on 20m & remotely decoded (`2,563 km` → `KD0CQ` on 168 mW); swap in BME280 + step down to ≤ 0 dBm; fab & test Sundial ATtiny3226 solar PCB; run "Decode the Secret Code" challenge; publish *Applied Etherics* Part 2/3 + Hackaday tip + announce free starter PCB giveaway & DigiKey cart. |
 | **Phase 4 — Community Event** | Weeks 7–10 | Host **"OHFD No-Clock & Sub-Milliwatt Experiment Weekend"** with guaranteed multi-band skimmers, live directory & Sub-Milliwatt leaderboard, and numbered QSL / Founding Skimmer certificates. |
 
 ---
