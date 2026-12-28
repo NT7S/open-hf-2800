@@ -3247,9 +3247,9 @@ ran on this review host with cargo/rustc 1.100.1.
 
 **Verdict: ready** on the three prior findings. All three are closed
 in code, tests, and the three operator docs. No new code defect was
-found. GitHub CI on `902e69d` is not fully green: Linux ARM64 NEON
-failed. That failure is a known timing flake, not a follow-up
-regression. Treat CI as unsettled until that job is rerun.
+found. GitHub CI on `902e69d` is green after the Linux ARM64 NEON
+rerun. The first ARM64 attempt failed on a known timing flake, not a
+follow-up regression.
 
 **Prior findings:**
 - **High: closed.** `OHFD_TX` now refuses on `engine.is_tx_hold()`
@@ -3305,7 +3305,9 @@ regression. Treat CI as unsettled until that job is rerun.
   (`bb25608`). Linux Native CI on `902e69d` ran the same `ohf-app`
   tests and succeeded. Ten local release reruns of the failing test
   passed. This is a timing flake, not a defect introduced by the
-  follow-up. The job has not been rerun.
+  follow-up. Attempt 2 of the same job succeeded at 3:07 PM PT:
+  https://github.com/NT7S/open-hf-2800/actions/runs/52400692291/job/162101182040
+  Clippy and workspace tests on aarch64 both succeeded on that rerun.
 
 **Tests and CI:**
 - `cargo test -p ohf-l2 -p ohf-modemd -p ohf-app --release --locked`
@@ -3318,9 +3320,9 @@ regression. Treat CI as unsettled until that job is rerun.
   at 2:49 PM PT; Linux ARM64 Pi succeeded at 2:43 PM PT; macOS ARM64
   succeeded at 2:44 PM PT; Linux x86_64 succeeded at 2:45 PM PT; Arch
   succeeded at 2:45 PM PT; Windows x64 succeeded at 2:50 PM PT.
-  Linux ARM64 NEON failed at 2:41 PM PT. `Publish Multi-Platform
-  GitHub Release` was skipped at 2:50 PM PT. PR #173 is still open
-  and `mergeable_state` is `unstable`.
+  Linux ARM64 NEON failed at 2:41 PM PT and succeeded on rerun at
+  3:07 PM PT. `Publish Multi-Platform GitHub Release` was skipped at
+  2:50 PM PT. PR #173 is still open and `mergeable_state` is `clean`.
 
 ## Ground rules that apply to all of the above
 
