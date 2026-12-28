@@ -2599,6 +2599,95 @@ below ran on this review host with cargo/rustc 1.100.1.
 - GitHub CI packaging on `7113240`: macOS ARM64 smoke was cancelled at
   6:41 PM PT with no runner assigned (`runner_id` 0, no steps).
 
+### Recheck at `d19d383` (2026-12-27)
+
+Head moved from `7113240` to `d19d383` (`fix(pr167): fix Windows WARP idle
+CPU, retired-epoch/legacy OHFD TX guards, and TUI Sent parity`). The
+follow-up is 1 commit, 6 files, +481/−47. Review only: the feature branch
+was not edited. Checks below ran on this review host with cargo/rustc
+1.100.1.
+
+**Closed from the `7113240` review:**
+- The late successful `OHFD_TX` reply is ignored when its captured epoch is
+  no longer current. `record_ohfd_tx_reply` returns before inserting a row
+  (`state.rs` lines 1684–1708). A late Ok reply can still fill a missing
+  `source` on an existing `(conn_epoch, tx_id)` row and leaves a terminal
+  state unchanged. Single, Repeat, and Hop all record through that
+  function. The committed test covers an unseen `tx_id=777` after
+  disconnect and a late reply for the aborted `tx_id=99` row
+  (`lib.rs` lines 3676–3704).
+- TUI Tab 7 now renders `OHFD Sent` (`ohf-tui/src/ui.rs` lines 1699–1816).
+  `UiFeature::HudUtcClock` and `UiFeature::OhfdTxHistory` were added, and
+  both frontends report them supported (`parity.rs` lines 55–58,
+  `ohf-gui/src/ui.rs` lines 8080–8085, `ohf-tui/src/parity.rs` lines
+  121–126). `tui_deep_snr_tab_renders_sent_list_at_80x24_and_120x40`
+  seeds one sent row and checks `OHFD Sent (1)`, `SENT`, and `Repeat`.
+- The PR text now says Heard and Transmissions Sent use independent
+  vertical scrolling, which matches `ohfd_heard_scroll` and
+  `ohfd_sent_scroll`.
+- A newer legacy `tx_id == 0` sending reply marks earlier open legacy rows
+  in the same epoch `sent` (`state.rs` lines 1652–1665). The status
+  fallback now closes every open `tx_id == 0` sending row in the current
+  epoch (`state.rs` lines 2083–2109). The committed test checks that no
+  legacy row stays `sending` after two replies and a later status
+  (`lib.rs` lines 3628–3647).
+
+**Still true on this head:**
+- On a software CPU adapter the HUD clock renders `HH:MM UTC`. While
+  disconnected it schedules no repaint; while connected it wakes at the
+  next UTC minute (`ui.rs` lines 6912–6939). The previous Windows smoke
+  log on `7113240` identified the adapter as
+  `Microsoft Basic Render Driver (Dx12, software CPU)`.
+  `utc_clock_software_renderer_sleeps_when_idle_and_ticks_minute_when_connected`
+  checks that idle software path (`ui.rs` lines 7631–7738). Hardware GPUs
+  still tick `HH:MM:SS UTC` at 1 Hz. This host cannot run the Windows GUI,
+  so the 20% idle budget is not remeasured here.
+- At `920 × 620` the wide Heard payload is still clipped until a horizontal
+  scroll. The follow-up does not change `deep_snr_tab.rs`. The test still
+  expects that clip and then scrolls the marker into view
+  (`deep_snr_tab.rs` lines 2512–2546).
+- Local `cargo test -p ohf-proto -p ohf-app -p ohf-gui -p ohf-modemd -p ohf-tui --release --locked`:
+  **380 passed, 0 failed, 1 ignored**, matching the updated PR counts
+  (`ohf-app` 187, `ohf-gui` 34, `ohf-modemd` 91+10, `ohf-proto` 21+1,
+  `ohf-tui` 36 passed and 1 ignored). Local
+  `cargo test --workspace --release --locked`: exit 0. Local
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`:
+  exit 0. The only clippy output was the existing `ohf-igate` unused
+  `chrono` dependency warning.
+- Python suites passed: `test_phase3.py`, `test_wave1_safety_compliance.py`,
+  `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`,
+  `test_header_consistency.py`, `test_m2_review_hardening.py`, and
+  `test_m3_review_hardening.py`. This follow-up does not change Python.
+- GitHub CI on `d19d383` at 7:13 PM PT: Linux ARM64 smoke and Linux ARM64
+  NEON succeeded. Linux native, Python, Linux x86_64, Arch, Windows x64,
+  and macOS ARM64 were still running.
+
+**Still open at `d19d383`:**
+- **High, pending Windows smoke:** the idle CPU fix is in the software
+  clock path, and the failed Windows job used that software adapter. The
+  Windows x64 smoke on `d19d383` had not finished at 7:13 PM PT. Keep the
+  PR unready until that job reports idle CPU at or under 20%.
+- **Low:** at `920 × 620` the wide Heard payload is still clipped until a
+  horizontal scroll, as recorded above.
+- **Low:** a newer legacy reply marks the earlier `tx_id == 0` row `sent`
+  even when that earlier transmission failed or was aborted
+  (`state.rs` lines 1657–1664). The row is no longer stuck in `SENDING`,
+  and the recorded outcome can be wrong until a later status arrives. Once
+  the row is `sent`, the status fallback does not rewrite it.
+- **Low:** on a software renderer the GUI file-transfer ages advance only
+  when something else repaints the window. The Chat & Files cards read
+  `Utc::now()` while drawing (`ui.rs` lines 1888–1890) and do not schedule
+  their own tick. A disconnected software GUI schedules no clock repaint,
+  so an age such as `4m ago` stays put until the next input or event. A
+  connected software GUI wakes once a minute, so the age can be almost a
+  minute stale. The TUI still redraws when the UTC second changes.
+- **Low:** TUI parity says the Sent table is side-by-side at `>= 76` cols
+  (`ohf-tui/src/parity.rs` lines 124–126). The renderer hides that table
+  from 76 through 99 cols while `ohfd_tx_log` is empty
+  (`ohf-tui/src/ui.rs` lines 1699–1700). The new TUI test seeds a sent row,
+  so it does not cover the empty `80×24` layout. The PR text does describe
+  the empty-log exception.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
