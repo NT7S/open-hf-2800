@@ -2435,7 +2435,7 @@ below ran on this review host with cargo/rustc 1.100.1.
   x64 smoke tests succeeded. Windows x64 finished at 3:44 PM PT. The
   release-publish job was skipped.
 
-**Still open:**
+**Still open at `e8b4367`:**
 - **Medium:** on compact viewports the Heard table does not scroll
   horizontally. The compact branch builds
   `ScrollArea::new([true, false])` and the PR says wide 10-column rows stay
@@ -2457,6 +2457,32 @@ below ran on this review host with cargo/rustc 1.100.1.
   and a negative `remaining_h`, so that window uses the compact outer
   scroll rather than the pinned tall layout. Cover the real window chrome,
   and assert that a decode row and the Hop Bands header become visible.
+
+**Recheck at `d96c90b`:** `fix(ohf-gui): bound Heard table width, wrap wide Payload rows, and test real chrome visibility`. Feature branch was not edited. Both findings above are closed.
+
+- Heard scroll is capped with `.max_width(heard_max_w)`, and the Payload
+  cell wraps at `(heard_max_w - 575.0).max(220.0)` (`deep_snr_tab.rs`
+  lines 1325–1342 and 1395–1403).
+- Headless probe on a `920 × 620` window with the same HUD and RF deck
+  chrome: a long `short_text` payload wrapped, and the end marker became
+  fully visible inside the tab (right edge 879 px, tab right edge 912 px).
+  An 11-character callsign, the OHFD header maximum, still left that
+  marker fully inside the tab (right edge 892 px).
+- When the row is wider than the viewport, compact horizontal scroll now
+  moves it. The committed `700 × 620` case brings the end marker inside
+  the clip. A probe row wider than 920 px moved from x=942 to x=864 on a
+  horizontal trackpad wheel.
+- `deep_snr_tab_default_1240x820_with_chrome_reveals_hop_bands_and_last_decode`
+  renders the HUD and RF deck and asserts that Hop Bands and `NT7S-0`
+  become visible. The tall test now uses `1440 × 1260` with the same
+  chrome. The `920 × 620` test asserts Hop Bands visibility and that the
+  wrapped payload's right edge stays inside the tab.
+- Local `cargo test -p ohf-gui --release --locked`: **28 passed, 0 failed**.
+  Local `cargo clippy -p ohf-gui --all-targets --locked -- -D warnings`
+  and workspace clippy with the same flags: exit 0.
+- GitHub CI on `d96c90b` at 4:04 PM PT: Linux ARM64 NEON, Linux x86_64,
+  and Linux ARM64 smoke tests succeeded. Linux native, Python, Windows
+  x64, and Arch were still running. macOS ARM64 was queued.
 
 ## Ground rules that apply to all of the above
 
