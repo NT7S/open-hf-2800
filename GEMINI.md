@@ -2949,10 +2949,11 @@ Checks below ran on this review host with cargo/rustc 1.100.1.
   clippy `--all-targets --locked -- -D warnings` exited 0. Cargo still
   prints the pre-existing unused `chrono` manifest warning on `ohf-igate`.
   Python suites were not re-run; this follow-up changes only
-  `ohf-decode/src/main.rs`. GitHub CI on `23bfce5` was still in progress
-  at the start of this recheck: Linux native, ARM64 NEON, Windows x64,
-  Linux x86_64, Arch, Linux ARM64 Pi, and Python running; macOS ARM64
-  queued.
+  `ohf-decode/src/main.rs`. GitHub CI on `23bfce5`: Linux native, ARM64
+  NEON, Python, Windows x64, Linux x86_64, Arch, and Linux ARM64 Pi
+  succeeded. `Build & Smoke-Test macOS ARM64` was cancelled at 9:00 AM PT
+  with `runner_id` 0 and no steps. `Publish Multi-Platform GitHub Release`
+  was skipped. PR #170 merged at 9:01 AM PT as `9aa84b2`.
 
 **Findings:**
 - No new defect in this follow-up. The two-signal `+10 dB` bias of about
