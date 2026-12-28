@@ -1400,7 +1400,7 @@ impl ApiInner {
                 if self.engine.is_unattended() {
                     return json!({"ok": false, "cmd": cmd, "error": "OHFD_TX refused in unattended mode"});
                 }
-                if self.engine.is_tx_held() {
+                if self.engine.is_tx_hold() {
                     return json!({"ok": false, "cmd": cmd, "error": "TX Hold is active"});
                 }
                 let Some(svc) = self.ohfd.lock().unwrap().clone() else {
@@ -1526,14 +1526,12 @@ impl ApiInner {
                     seq,
                     payload,
                 };
-                let center_hz = svc.center_hz();
-                // Encode symbols & resolve tone frequency synchronously (< 1 ms), then synthesize
-                // the full 48 kHz waveform (up to 5.28M samples for OHFD120) on the background TX
-                // thread so `OHFD_TX` never stalls the API server or trips the client RPC timeout.
-                let (syms, tone0_hz, dur_sec) = match crate::ohfd::OhfdService::prepare_tx_symbols(
+                // Encode symbols & resolve tone frequency synchronously (< 1 ms), steering auto
+                // `tone0` into the quietest open slice of the 200 Hz OHFD sub-band, then
+                // synthesize the full 48 kHz waveform on the background TX thread.
+                let (syms, tone0_hz, dur_sec) = match svc.prepare_tx_symbols_for_service(
                     &frame,
                     tier,
-                    center_hz,
                     offset_hz,
                 ) {
                     Ok(t) => t,
@@ -2459,6 +2457,81 @@ mod tests {
         assert_eq!(r["ok"], json!(false), "must refuse during a link session: {r}");
         assert!(r["error"].as_str().unwrap_or("").contains("link session"), "{r}");
         assert_eq!(sent.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ohfd_tx_succeeds_while_channel_busy_is_true_and_refuses_tx_hold() {
+        use num_complex::Complex64;
+        use ohf_l2::{L2RigBackend, RxBurstPacket};
+
+        struct AlwaysBusyRig;
+        impl L2RigBackend for AlwaysBusyRig {
+            fn transmit(&self, _baseband_iq: &[Complex64], _usb_audio: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_channel_busy(&self) -> bool {
+                true
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_085_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let mut cfg = EngineConfig::new("N0UNIT");
+        cfg.ignore_busy = false;
+        cfg.cw_id_enabled = false;
+        let engine = Arc::new(
+            OpenHFLinkEngine::new(cfg, Arc::new(AlwaysBusyRig), None, None).unwrap(),
+        );
+        // Prove L2 LBT is genuinely active while operator TX Hold is off.
+        assert!(engine.is_tx_held(), "L2 LBT must report busy with ignore_busy=false");
+        assert!(!engine.is_tx_hold(), "operator TX Hold must start off");
+
+        let api = ApiInner {
+            engine: Arc::clone(&engine),
+            telemetry: None,
+            on_shutdown: None,
+            file_receiver: None,
+            running: AtomicBool::new(false),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now())),
+            busy_watch: Mutex::new((None, Instant::now())),
+            pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
+            ohfd_abort_fn: Mutex::new(None),
+            igate: Mutex::new(None),
+            igate_daemon_status: Mutex::new((None, None)),
+            ml_telemetry: Mutex::new(None),
+        };
+        let (sent, dir) = attach_counting_ohfd(&api);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(
+            r["ok"],
+            json!(true),
+            "OHFD_TX API must allow TX while passband channel_busy is true and ignore_busy=false: {r}"
+        );
+        wait_ohfd_tx_idle(&api);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        // Operator TX Hold must still refuse OHFD_TX immediately without keying.
+        engine.set_tx_hold(true);
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(false), "OHFD_TX must refuse when TX Hold is active: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("TX Hold"),
+            "expected TX Hold error, got: {r}"
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

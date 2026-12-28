@@ -6079,20 +6079,15 @@ impl AppController {
                                             wake_now = true;
                                         }
                                     } else if now >= wait_until {
-                                        let ignore_busy =
-                                            ls_opt.as_ref().is_some_and(|l| l.ignore_busy);
+                                        // Only defer OHFD repeat for active TX/PTT, incoming L2
+                                        // frame sync, or queued L2 traffic — NOT passive passband
+                                        // BUSY (which covers 300–2480 Hz OHF500 traffic and other
+                                        // OHFD beacons in the 2500–2700 Hz multi-signal sub-band).
                                         let wf_flags = st.waterfall.state_flags;
-                                        let wf_mask = if ignore_busy {
-                                            state_flags::PTT | state_flags::RX_SYNC
-                                        } else {
-                                            state_flags::PTT
-                                                | state_flags::BUSY
-                                                | state_flags::RX_SYNC
-                                        };
+                                        let wf_mask = state_flags::PTT | state_flags::RX_SYNC;
                                         let wf_busy = (wf_flags & wf_mask) != 0;
                                         let ls_busy = ls_opt.as_ref().is_some_and(|l| {
-                                            (l.channel_busy && !l.ignore_busy)
-                                                || !l.tx_pending.is_empty()
+                                            !l.tx_pending.is_empty()
                                                 || l.pending_dgrams > 0
                                                 || l.tx_queue_bytes > 0
                                         });
@@ -6824,16 +6819,12 @@ impl AppController {
                                 && st.ohfd_hop.tx_scheduled_at.is_some_and(|t| now >= t)
                                 && !any_tx_active
                             {
-                                let ignore_busy = ls_opt.as_ref().is_some_and(|l| l.ignore_busy);
-                                let wf_mask = if ignore_busy {
-                                    state_flags::PTT | state_flags::RX_SYNC
-                                } else {
-                                    state_flags::PTT | state_flags::BUSY | state_flags::RX_SYNC
-                                };
+                                // Only defer band-hop OHFD TX for active TX/PTT, incoming L2
+                                // sync, or queued L2 traffic — NOT passive passband BUSY.
+                                let wf_mask = state_flags::PTT | state_flags::RX_SYNC;
                                 let busy_now = (st.waterfall.state_flags & wf_mask) != 0
                                     || ls_opt.as_ref().is_some_and(|l| {
-                                        (l.channel_busy && !l.ignore_busy)
-                                            || l.tx_waiting_busy
+                                        l.tx_waiting_busy
                                             || l.pending_dgrams > 0
                                             || l.tx_queue_bytes > 0
                                     });
