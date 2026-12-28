@@ -4722,6 +4722,39 @@ mod tests {
         );
     }
 
+    fn send_ka9q_statuses_until_dials_ready(
+        tx: &UdpSocket,
+        status_addr: SocketAddr,
+        packets: &[&[u8]],
+        live_dials_hz: &Arc<Mutex<Vec<u64>>>,
+        expected_dials: &[u64],
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for pkt in packets {
+                tx.send_to(pkt, status_addr).unwrap();
+            }
+            {
+                let g = live_dials_hz.lock().unwrap();
+                if expected_dials.iter().all(|d| g.contains(d)) {
+                    // Send one extra copy of every status packet so any non-dial (e.g. stereo)
+                    // status packet in `packets` is also guaranteed to be observed.
+                    for pkt in packets {
+                        tx.send_to(pkt, status_addr).unwrap();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ka9q status_map dials {:?}",
+                expected_dials
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     #[test]
     fn ka9q_multi_ssrc_auto_discovers_metadata_and_decodes_both_bands() {
         use crate::ka9q::encode_test_status_packet;
@@ -4774,6 +4807,7 @@ mod tests {
         let _ = fs::create_dir_all(&log_dir);
 
         let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_sender = Arc::clone(&live_dials_hz);
         let live_dials_check = Arc::clone(&live_dials_hz);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sender = Arc::clone(&stop);
@@ -4807,13 +4841,13 @@ mod tests {
             let st40 = encode_test_status_packet(7_044, 7_044_000.0, 12_000, 1, 1, 0, Some("usb"));
             let st20 =
                 encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
-            for _ in 0..3 {
-                tx.send_to(&st40, status_addr).unwrap();
-                tx.send_to(&st20, status_addr).unwrap();
-                thread::sleep(Duration::from_millis(20));
-            }
-            // Wait briefly so status thread populates status_map before first RTP packet
-            thread::sleep(Duration::from_millis(80));
+            send_ka9q_statuses_until_dials_ready(
+                &tx,
+                status_addr,
+                &[&st40, &st20],
+                &live_dials_sender,
+                &[7_044_000, 14_085_000],
+            );
 
             // 2. Interleave 20 ms (240 samples = 480 B) RTP packets for both SSRCs on the same socket
             let chunk_bytes = 480usize;
@@ -4923,6 +4957,8 @@ mod tests {
         }
         pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
 
+        let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_sender = Arc::clone(&live_dials_hz);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sender = Arc::clone(&stop);
         let opts = Ka9qRxOpts {
@@ -4942,7 +4978,7 @@ mod tests {
             rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
             queue_sec: 30.0,
             public_directory: true,
-            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
+            live_dials_hz,
             idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
             max_workers: KA9Q_DEFAULT_MAX_WORKERS,
         };
@@ -4950,11 +4986,13 @@ mod tests {
         let sender = thread::spawn(move || {
             let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
             let st = encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
-            for _ in 0..3 {
-                tx.send_to(&st, status_addr).unwrap();
-                thread::sleep(Duration::from_millis(15));
-            }
-            thread::sleep(Duration::from_millis(60));
+            send_ka9q_statuses_until_dials_ready(
+                &tx,
+                status_addr,
+                &[&st],
+                &live_dials_sender,
+                &[14_085_000],
+            );
 
             let chunk_bytes = 480usize; // 240 samples (20 ms @ 12 kHz)
             let n_chunks = pcm.len().div_ceil(chunk_bytes);
@@ -5039,6 +5077,8 @@ mod tests {
         }
         pcm.extend(std::iter::repeat_n(0u8, 6_000 * 2));
 
+        let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_sender = Arc::clone(&live_dials_hz);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sender = Arc::clone(&stop);
         let opts = Ka9qRxOpts {
@@ -5058,7 +5098,7 @@ mod tests {
             rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
             queue_sec: 30.0,
             public_directory: true,
-            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
+            live_dials_hz,
             idle_ssrc_timeout: KA9Q_DEFAULT_IDLE_SSRC_TIMEOUT,
             max_workers: KA9Q_DEFAULT_MAX_WORKERS,
         };
@@ -5066,11 +5106,13 @@ mod tests {
         let sender = thread::spawn(move || {
             let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
             let st = encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
-            for _ in 0..3 {
-                tx.send_to(&st, status_addr).unwrap();
-                thread::sleep(Duration::from_millis(15));
-            }
-            thread::sleep(Duration::from_millis(60));
+            send_ka9q_statuses_until_dials_ready(
+                &tx,
+                status_addr,
+                &[&st],
+                &live_dials_sender,
+                &[14_085_000],
+            );
 
             let chunk_bytes = 480usize;
             let n_chunks = pcm.len().div_ceil(chunk_bytes);
@@ -5133,6 +5175,7 @@ mod tests {
         let status_addr = status_sock.local_addr().unwrap();
 
         let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_sender = Arc::clone(&live_dials_hz);
         let live_dials_check = Arc::clone(&live_dials_hz);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sender = Arc::clone(&stop);
@@ -5155,7 +5198,7 @@ mod tests {
             queue_sec: 30.0,
             public_directory: true,
             live_dials_hz,
-            idle_ssrc_timeout: Duration::from_millis(250),
+            idle_ssrc_timeout: Duration::from_millis(600),
             max_workers: 1,
         };
 
@@ -5164,23 +5207,27 @@ mod tests {
             let st40 = encode_test_status_packet(7_044, 7_044_000.0, 12_000, 1, 1, 0, Some("usb"));
             let st20 =
                 encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
-            for _ in 0..2 {
-                tx.send_to(&st40, status_addr).unwrap();
-                tx.send_to(&st20, status_addr).unwrap();
-                thread::sleep(Duration::from_millis(15));
-            }
-            thread::sleep(Duration::from_millis(40));
+            send_ka9q_statuses_until_dials_ready(
+                &tx,
+                status_addr,
+                &[&st40, &st20],
+                &live_dials_sender,
+                &[7_044_000, 14_085_000],
+            );
 
             // Send RTP on SSRC 7044 (occupies the single worker slot) and SSRC 14085 (must be capped)
             let silence = vec![0u8; 480];
             let p40 = build_rtp_l16_packet(122, 1, 0, 7_044, &silence);
             let p20 = build_rtp_l16_packet(122, 1, 0, 14_085, &silence);
             tx.send_to(&p40, data_addr).unwrap();
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(30));
             tx.send_to(&p20, data_addr).unwrap();
 
-            // Wait past idle_ssrc_timeout so both worker and stale status entries expire
-            thread::sleep(Duration::from_millis(450));
+            // Wait until idle_ssrc_timeout expires both worker and status entries (up to 5 s under CI load)
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !live_dials_sender.lock().unwrap().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
             stop_sender.store(true, Ordering::Release);
         });
 
@@ -5263,6 +5310,8 @@ mod tests {
         let data_addr = data_sock.local_addr().unwrap();
         let status_addr = status_sock.local_addr().unwrap();
 
+        let live_dials_hz = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let live_dials_sender = Arc::clone(&live_dials_hz);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sender = Arc::clone(&stop);
 
@@ -5283,8 +5332,8 @@ mod tests {
             rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
             queue_sec: 30.0,
             public_directory: true,
-            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
-            idle_ssrc_timeout: Duration::from_millis(500),
+            live_dials_hz,
+            idle_ssrc_timeout: Duration::from_secs(30),
             max_workers: KA9Q_DEFAULT_MAX_WORKERS,
         };
 
@@ -5295,12 +5344,13 @@ mod tests {
                 encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
             let st_stereo =
                 encode_test_status_packet(9_999, 14_085_000.0, 12_000, 2, 1, 0, Some("iq"));
-            for _ in 0..2 {
-                tx.send_to(&st_mono, status_addr).unwrap();
-                tx.send_to(&st_stereo, status_addr).unwrap();
-                thread::sleep(Duration::from_millis(15));
-            }
-            thread::sleep(Duration::from_millis(40));
+            send_ka9q_statuses_until_dials_ready(
+                &tx,
+                status_addr,
+                &[&st_mono, &st_stereo],
+                &live_dials_sender,
+                &[14_085_000],
+            );
 
             let silence = vec![0u8; 480]; // 240 samples @ 12 kHz s16le
             // Send mono seq 1 (ts=0) and seq 3 (ts=480), holding seq 3 waiting for missing seq 2.
@@ -5312,11 +5362,14 @@ mod tests {
             )
             .unwrap();
 
-            // Keep the queue continuously busy with ignored stereo RTP every 10 ms for 220 ms
+            // Keep the queue continuously busy with ignored stereo RTP every 10 ms for >= 250 ms
             // (well past the 100 ms RTP_REORDER_HOLD_TIMEOUT).
-            for i in 0u16..22 {
+            let flood_start = Instant::now();
+            let mut i = 0u16;
+            while flood_start.elapsed() < Duration::from_millis(250) {
                 let p = build_rtp_l16_packet(122, i, (i as u32) * 240, 9_999, &silence);
                 tx.send_to(&p, data_addr).unwrap();
+                i = i.wrapping_add(1);
                 thread::sleep(Duration::from_millis(10));
             }
 
@@ -5327,7 +5380,7 @@ mod tests {
                 data_addr,
             )
             .unwrap();
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(200));
             stop_sender.store(true, Ordering::Release);
         });
 
