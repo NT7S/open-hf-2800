@@ -51,7 +51,7 @@ ohfd-decode --rate 12000 --format s16le \
 ```
 *(Note: `--ncomp` disables KiwiSDR's lossy audio compression so weak signals aren't degraded, and `--nc` streams headerless raw `s16le` PCM straight to stdout. You can run one `kiwirecorder.py | ohfd-decode` pipeline per band with the same `--rx-call` — `ohfd.org` automatically merges all active bands into one skimmer entry.)*
 
-To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** and **SondeHub Amateur**, pass your APRS passcode strictly via the environment (never on the command line):
+To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** (and experimental **SondeHub Amateur** — note `--sondehub` is experimental until Schema 1 carries a payload-originated UTC timestamp, see [#169](https://github.com/NT7S/open-hf-2800/issues/169)), pass your APRS passcode strictly via the environment (never on the command line):
 
 ```bash
 export OHF_APRS_PASSCODE=12345
@@ -64,20 +64,49 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-gri
 
 ## 3. KA9Q-radio (`radiod`) Multi-Band Broadband Skimmer
 
-`ohfd-decode` binds multicast sockets with `SO_REUSEADDR`/`SO_REUSEPORT` on the group address, strips RFC 3550 RTP headers (`--rtp`), ignores muxed RTCP packets, locks onto the audio SSRC (or filter explicitly with `--rtp-ssrc 0x...`), and handles big-endian L16 (`s16be`) natively—so you can run one instance per HF band simultaneously. A dedicated UDP/RTP reader thread drains the socket continuously into a bounded audio queue (`--udp-queue-sec`, default `30` s) with a `1 MiB` default `SO_RCVBUF` request (`--udp-rcvbuf`, `0` to keep the OS default) and logs effective socket sizing plus any RTP sequence/timestamp gaps or queue overruns to `stderr`:
+### Option A — Native `--ka9q` Multi-Band Mode (Recommended)
 
-```bash
-ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
-  --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
-  --antenna "RX888 + Active Loop" --rig "RX888 MkII" \
-  --pskreporter --sondehub --log-dir /var/lib/ohfd/logs
+With a single `radiod` channel group such as:
+
+```ini
+[OHFD_USB]
+disable = no
+data = ohfd-pcm.local
+mode = usb
+freq = "7m044000 10m145000 14m085000"
 ```
 
-Or pipe via `pcmcat`:
+`ohfd-decode --ka9q ohfd-pcm.local` resolves the `.local` mDNS multicast group automatically, subscribes to both RTP audio (port `5004`) and `radiod`'s TLV status stream (port `5006`), auto-discovers each SSRC's dial frequency, sample rate, and PCM encoding (`s16le`/`s16be`/`f32le`), and decodes **all bands simultaneously from a single process** (no `--dial`, `--rate`, or `--format` flags to duplicate or mismatch):
 
 ```bash
-pcmcat -2 239.1.2.3:5004 | \
-ohfd-decode --rate 12000 --format s16le --dial 14.085M --rx-call N0CALL --rx-grid CN85kc --pskreporter
+ohfd-decode --ka9q ohfd-pcm.local \
+  --rx-call N0CALL --rx-grid CN85kc \
+  --antenna "Broadband Monopole" --rig "RX888 MkII" \
+  --pskreporter --directory-url https://ohfd.org \
+  --pretty --log-dir /var/lib/ohfd/logs
+```
+
+*(Pass `--rtp-ssrc 14085` if you only want one specific SSRC from the group, or `--multicast-iface <ip>` on multi-homed hosts where `0.0.0.0` does not pick the multicast NIC. A dedicated RTP reader thread drains the socket into a bounded audio queue sized by `--udp-queue-sec`, default `30` s, with `1 MiB` default `SO_RCVBUF` via `--udp-rcvbuf`.)*
+
+### Option B — Manual `--udp --rtp` or Piping via `pcmrecord`
+
+If you prefer piping one SSRC via Phil Karn's `pcmrecord` (replaces deprecated `pcmcat`):
+
+```bash
+pcmrecord --ssrc 14085 --catmode --raw ohfd-pcm.local | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
+  --rx-call N0CALL --rx-grid CN85kc \
+  --antenna "Broadband Monopole" --rig "RX888 MkII" \
+  --pskreporter --directory-url https://ohfd.org --pretty
+```
+
+Or bind a single RTP multicast stream directly (note `radiod`'s default USB mode emits `s16le`; `--udp` also resolves `.local` hostnames and defaults to port `5004` when `--rtp` is set):
+
+```bash
+ohfd-decode --udp ohfd-pcm.local --rtp --rtp-ssrc 14085 --rate 12000 --format s16le \
+  --dial 14.085M --rx-call N0CALL --rx-grid CN85kc \
+  --antenna "RX888 + Active Loop" --rig "RX888 MkII" \
+  --pskreporter --directory-url https://ohfd.org --log-dir /var/lib/ohfd/logs
 ```
 
 ### Example: Skim 40 m and 30 m together, then add 20 m

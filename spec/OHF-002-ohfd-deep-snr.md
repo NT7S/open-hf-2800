@@ -37,7 +37,7 @@ Bit Range | Width | Field     | Encoding
  46..70   | 25 b  | grid6     | 6-char Maidenhead (0..18,662,399) or 0x1FFFFFF (NO_FIX)
  71..75   |  5 b  | power_idx | Index 0..=27 into OHFD_POWER_TABLE_DBM, or 31 (N/A)
  76..78   |  3 b  | seq       | Rolling sequence counter 0..=7
- 79..81   |  3 b  | schema    | Self-describing payload schema ID 0..=7
+ 79..81   |  3 b  | schema    | Typed payload schema ID 0..=7
  82..119  | 38 b  | payload38 | Schema-specific 38-bit payload (Section 3)
 ```
 
