@@ -2580,6 +2580,7 @@ struct Ka9qPipelineStats {
 struct TrackedKa9qStatus {
     status: Ka9qChannelStatus,
     last_seen: Instant,
+    has_active_worker: bool,
 }
 
 struct Ka9qQueuedRtp {
@@ -2762,7 +2763,7 @@ fn insert_ka9q_status_capped(
     if is_new && map.len() >= max_entries {
         if let Some(evict_ssrc) = map
             .iter()
-            .filter(|(_, t)| now.duration_since(t.last_seen) >= idle_timeout)
+            .filter(|(_, t)| !t.has_active_worker && now.duration_since(t.last_seen) >= idle_timeout)
             .min_by_key(|(_, t)| t.last_seen)
             .map(|(&ssrc, _)| ssrc)
         {
@@ -2772,9 +2773,11 @@ fn insert_ka9q_status_capped(
     if is_new && map.len() >= max_entries {
         return Err(());
     }
-    let prev = map.get(&st.ssrc).map(|t| t.status.clone());
-    let merged = match prev {
-        Some(mut p) => {
+    let prev = map
+        .get(&st.ssrc)
+        .map(|t| (t.status.clone(), t.has_active_worker));
+    let (merged, has_active_worker) = match prev {
+        Some((mut p, active)) => {
             if st.radio_freq_hz.is_some() {
                 p.radio_freq_hz = st.radio_freq_hz;
             }
@@ -2802,15 +2805,16 @@ fn insert_ka9q_status_capped(
             if st.preset.is_some() {
                 p.preset = st.preset;
             }
-            p
+            (p, active)
         }
-        None => st,
+        None => (st, false),
     };
     map.insert(
         merged.ssrc,
         TrackedKa9qStatus {
             status: merged.clone(),
             last_seen: now,
+            has_active_worker,
         },
     );
     Ok((is_new, merged))
@@ -3076,7 +3080,9 @@ fn run_ka9q_sockets_pipeline(
         let mut g = status_map.lock().unwrap();
         let before = g.len();
         g.retain(|&ssrc, tracked| {
-            let keep = workers.contains_key(&ssrc)
+            let has_worker = workers.contains_key(&ssrc);
+            tracked.has_active_worker = has_worker;
+            let keep = has_worker
                 || now.duration_since(tracked.last_seen) < opts.idle_ssrc_timeout;
             if !keep {
                 skipped_ssrcs.remove(&ssrc);
@@ -3198,6 +3204,9 @@ fn run_ka9q_sockets_pipeline(
         }
 
         let worker = workers.entry(pkt.ssrc).or_insert_with(|| {
+            if let Some(tracked) = status_map.lock().unwrap().get_mut(&pkt.ssrc) {
+                tracked.has_active_worker = true;
+            }
             eprintln!(
                 "[ohfd-decode] ka9q active channel SSRC={} dial={:.4} MHz rate={} fmt={:?}",
                 pkt.ssrc,
@@ -5403,7 +5412,22 @@ mod tests {
             )
             .is_ok()
         );
-        // Past idle_timeout for SSRC 1 (oldest idle), admitting SSRC 3 evicts SSRC 1 and keeps SSRC 2
+        // Past idle_timeout for SSRC 1, mark SSRC 1 as having an active worker: it must NOT be
+        // evicted while active even if its status packets paused past idle_timeout.
+        map.get_mut(&1).unwrap().has_active_worker = true;
+        assert!(
+            insert_ka9q_status_capped(
+                &mut map,
+                mk(3, 14_085_000.0),
+                t0 + Duration::from_secs(65),
+                2,
+                idle_timeout,
+            )
+            .is_err(),
+            "status entry backed by a live worker must not be evicted"
+        );
+        // Once SSRC 1's worker expires (has_active_worker = false), admitting SSRC 3 evicts SSRC 1 and keeps SSRC 2
+        map.get_mut(&1).unwrap().has_active_worker = false;
         let (is_new, merged) = insert_ka9q_status_capped(
             &mut map,
             mk(3, 14_085_000.0),
@@ -5411,7 +5435,7 @@ mod tests {
             2,
             idle_timeout,
         )
-        .expect("oldest idle status entry should be evicted to admit new SSRC");
+        .expect("oldest idle status entry without live worker should be evicted to admit new SSRC");
         assert!(is_new);
         assert_eq!(merged.ssrc, 3);
         assert!(!map.contains_key(&1));
