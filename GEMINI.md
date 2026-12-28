@@ -2480,9 +2480,12 @@ below ran on this review host with cargo/rustc 1.100.1.
 - Local `cargo test -p ohf-gui --release --locked`: **28 passed, 0 failed**.
   Local `cargo clippy -p ohf-gui --all-targets --locked -- -D warnings`
   and workspace clippy with the same flags: exit 0.
-- GitHub CI on `d96c90b` at 4:04 PM PT: Linux ARM64 NEON, Linux x86_64,
-  and Linux ARM64 smoke tests succeeded. Linux native, Python, Windows
-  x64, and Arch were still running. macOS ARM64 was queued.
+- GitHub CI on `d96c90b` at 4:13 PM PT: Linux native, Linux ARM64 NEON,
+  Python, Linux x86_64, Arch, Linux ARM64, and Windows x64 succeeded.
+  Windows x64 finished at 4:11 PM PT. The packaging workflow concluded
+  failure because macOS ARM64 smoke was cancelled at 4:12 PM PT with no
+  runner assigned (`runner_id` 0, no steps). The release-publish job was
+  skipped.
 
 ## Ground rules that apply to all of the above
 
