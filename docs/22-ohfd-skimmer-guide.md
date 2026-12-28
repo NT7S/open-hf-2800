@@ -249,7 +249,7 @@ ohfd-decode --udp 239.77.1.20:5004 --rtp --multicast-iface 127.0.0.1 \
 
 Press **Ctrl+C** in each terminal to stop.
 
-> **Multi-band reporting:** To also list a decoder in the OHFD Skimmer Directory and upload its spots, add `--directory-url https://ohfd.org` (see Section 5). The directory keeps one entry per callsign, so using the same `--rx-call` on all three decoders won't combine their bands into one listing. For separate listings, you can append a different numeric suffix to your callsign in each decoder's `--rx-call` (e.g. `-1` for 40 m, `-2` for 30 m and `-3` for 20 m).
+> **Multi-band reporting:** To also list a decoder in the OHFD Skimmer Directory and upload its spots, add `--directory-url https://ohfd.org` (see Section 5). You can use the same `--rx-call` on all three decoders — the directory merges active per-band heartbeats into a single listing and ages a band out after 15 minutes if you stop its process. If you prefer separate listings per receiver or antenna, you can still append a numeric suffix to `--rx-call` (e.g. `-1` for 40 m, `-2` for 30 m and `-3` for 20 m).
 
 ---
 
