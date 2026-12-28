@@ -3322,7 +3322,7 @@ follow-up regression.
   succeeded at 2:45 PM PT; Windows x64 succeeded at 2:50 PM PT.
   Linux ARM64 NEON failed at 2:41 PM PT and succeeded on rerun at
   3:07 PM PT. `Publish Multi-Platform GitHub Release` was skipped at
-  2:50 PM PT. PR #173 is still open and `mergeable_state` is `clean`.
+  2:50 PM PT. PR #173 merged at 3:17 PM PT as `4b73b28`.
 
 ## Ground rules that apply to all of the above
 
