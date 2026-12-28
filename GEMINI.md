@@ -2486,6 +2486,8 @@ below ran on this review host with cargo/rustc 1.100.1.
   failure because macOS ARM64 smoke was cancelled at 4:12 PM PT with no
   runner assigned (`runner_id` 0, no steps). The release-publish job was
   skipped.
+- PR #165 merged at 4:14 PM PT by NT7S. Head `d96c90b`, merge commit
+  `3560a8e`. macOS ARM64 smoke on that head was still cancelled.
 
 ## Ground rules that apply to all of the above
 
