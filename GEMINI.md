@@ -2869,6 +2869,58 @@ cargo/rustc 1.100.1.
 - The two-signal `+10 dB` bias of about 1.2 dB from the `0040e09` notes is
   unchanged.
 
+### Recheck at `5a9ff5a` (2026-12-28)
+
+Head moved from `eaa313c` to `5a9ff5a` (`fix(ohf-decode): run ka9q
+housekeeping on skipped RTP paths and evict/warn on full status map`).
+The follow-up is 1 commit, 1 file, +280/−85. The PR is now 3 commits,
+8 files, +2421/−227 versus `main` (`0cdda94`). Review only: the feature
+branch was not edited. Checks below ran on this review host with
+cargo/rustc 1.100.1.
+
+**Closed from the `eaa313c` review:**
+- Housekeeping now runs at the start of every ka9q loop iteration,
+  including skipped and incomplete RTP (`main.rs` lines 3120–3130).
+  Reorder flush still happens on every housekeeping call, before the
+  prune-interval gate (`main.rs` lines 3045–3050).
+  `ka9q_housekeeping_runs_while_ignored_stereo_rtp_keeps_queue_busy`
+  holds mono seq 3, floods ignored stereo RTP for 220 ms, then sends
+  late seq 2, and asserts `rtp_gaps == 1`, `zero_filled_samples == 240`,
+  and `rtp_out_of_order == 1`. That test passed.
+- A full status map now evicts the oldest entry whose `last_seen` is past
+  the idle timeout, and otherwise logs once and drops the new SSRC
+  (`main.rs` lines 2754–2773 and 2930–2937). Existing SSRC updates still
+  succeed while the map is full. `ka9q_status_map_evicts_oldest_idle_entry_when_full`
+  passed.
+
+**Still true on this head:**
+- Gap fill, reorder, CLI rejection, worker cap, and the GFSK SNR test
+  from the `eaa313c` recheck are unchanged in behavior. The rebuilt
+  release binary still exits 2 for `--ka9q 127.0.0.1 --dial 14.085M`.
+  VK5QI's clip still reports `snr=+8.9 dB`.
+- `cargo test -p ohf-phy -p ohf-igate -p ohf-decode --release --locked -- --test-threads=1`:
+  136 passed (ohf-decode 40, ohf-igate 24, ohf-phy 61+9+1+1). Workspace
+  clippy `--all-targets --locked -- -D warnings` exited 0. Cargo still
+  prints the pre-existing unused `chrono` manifest warning on `ohf-igate`.
+  Python suites were not re-run; this follow-up changes only
+  `ohf-decode/src/main.rs`. GitHub CI on `5a9ff5a` was still in progress
+  at the start of this recheck: Linux native, ARM64 NEON, Windows x64,
+  Linux x86_64, Arch, Linux ARM64 Pi, and Python running; macOS ARM64
+  queued.
+
+**Findings:**
+- **Low:** status-map eviction ignores live workers. Housekeeping keeps a
+  status entry while its worker exists (`main.rs` lines 3078–3080), but
+  `insert_ka9q_status_capped` evicts any entry whose `last_seen` is past
+  the idle timeout (`main.rs` lines 2762–2769). If the map is full and
+  radiod status for an active SSRC pauses for 180 s while RTP continues,
+  a new SSRC can evict that status. Later RTP for the evicted SSRC then
+  hits the missing-status path and is dropped (`main.rs` lines 3136–3146).
+  Skip eviction for SSRCs that still have a worker, matching the
+  housekeeping keep rule.
+- The two-signal `+10 dB` bias of about 1.2 dB from the `0040e09` notes is
+  unchanged.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
