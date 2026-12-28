@@ -79,13 +79,17 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
   - **CSV Export (`GET /api/v1/spots.csv`) & Atom/RSS Feed (`GET /feed/<CALL>.xml`):** Flattened sensor columns for Grafana/Pandas/Excel and zero-auth push notifications via RSS readers, `ntfy`, IFTTT, Home Assistant Feedreader, or Discord/Slack bots.
   - **Live Embeddable SVG Status Badge (`GET /badge/<CALL>.svg`):** Dark-mode dynamic SVG showing live temp/pressure/voltage/tag + latest SNR & skimmer — embeddable on QRZ.com, blogs, and GitHub READMEs.
 
-### Stage 4 — Ecosystem Bridges & Offline Field Tools (`ohfd.org`) *(Planned)*
-- [ ] **Offline PWA Mode for `ohfd.org/tx` (Phone-to-Mic Field Self-Spotter):**
-  - Add a tiny Service Worker + Web App Manifest to `ohfd.org/tx/` so activators can "Add to Home Screen" and generate live `OHFD30` WebAudio self-spot bursts **100% offline with zero cell service** — hold phone speaker to the portable rig's mic for 27 s (zero cables, zero GPS/NTP clock sync, zero pre-registration!).
-  - Add a dedicated **Quick Self-Spot** tab/preset in `/tx/` (callsign, park/summit ref, operating frequency & mode) once the Spot/Rendezvous schema is finalized.
+### Stage 4 — Ecosystem Bridges, Offline Field Tools & Closed-Loop HF ACK (`ohfd.org`) *(In Progress)*
+- [x] **Offline PWA Mode for `ohfd.org/tx` (Phone-to-Mic Field Transmitter):** Shipped (`2026-12-28`) Service Worker (`sw.js`, stale-while-revalidate for instant load on 1-bar LTE or Airplane Mode), Web App Manifest + retina/maskable icons, mobile-responsive layout, and `localStorage` station-info persistence so activators can generate live `OHFD30` audio **100% offline with zero cell service**.
+  - [ ] Add a dedicated **Quick Self-Spot** tab/preset in `/tx/` (callsign, park/summit ref, `100 Hz` cross-band frequency & mode) once the `OHF-002 v1.0` schemas land.
+  - [ ] Add a lightweight **`OHFD30`-only WASM RX decoder** (`ohf-phy` → WASM) listening via phone mic / USB-C Digirig / Bluetooth audio so the offline PWA decodes closed-loop HF ACK bursts straight off the rig's speaker.
 - [ ] **POTA / SOTA Self-Spotting Bridge (`ohfd.org` → `pota.app`, SOTAwatch & DXCluster):**
-  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `POTA` / `SOTA` capability bits or the dedicated Spot/Rendezvous payload (frequency + mode + park/summit ref) and posts a deduplicated self-spot to **POTA (`pota.app`)**, **SOTAwatch**, and/or DXCluster.
-  - Lets backcountry portable activators (using a phone browser held up to a portable rig mic, a direct rig/laptop, or a pocket 10 mW Si5351 / Sundial beacon) self-spot over HF with zero cell service or satellite messenger, with abuse/rate-limit safeguards and explicit opt-in verification.
+  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `Schema 5` (Self-Spot / Rendezvous) + optional paired `Schema 4` (`category=1`) mode/comment frames and posts a deduplicated self-spot to **POTA (`pota.app`)**, **SOTAwatch**, and/or DXCluster, with abuse/rate-limit safeguards.
+- [ ] **Closed-Loop HF ACK Gateway Network (`ohfd.org` + `ohf-modemd --ohfd-ack-gateway`):**
+  - Closes the feedback loop for off-grid activators, backcountry check-ins, and EmComm SitReps with **zero cell service**: once `ohfd.org` confirms `pota.app` / SOTAwatch / webhook delivery (`HTTP 200 OK`), it grants a single-winner lease to **one** online volunteer ACK gateway on that band (2–3 continental gateways cover all of North America at `-21.8 dB`).
+  - After a mandatory BUSY check + per-callsign rate limit, the gateway replies with a single `27.5 s` **`OHFD30` `Schema 7.0` ACK** (`50 Hz` BW, echoing the activator's `seq 0..7` + unhashed 6-char target call + `SPOT_OK` / `SPOT_REJECTED` / `CHECKIN_OK` / `EMCOMM_ACK` reason, with the gateway's own callsign in the header for § 97.119 ID).
+  - **FCC Part 97 compliance:** 80m (`3.585`) & 30m (`10.145`) sit inside **47 CFR § 97.221(b)**; 40m / 20m / 15m / 10m are explicitly authorized under **47 CFR § 97.221(c)** (`≤ 500 Hz` RTTY/data emission responding to interrogation from a locally or remotely controlled station; `OHFD30` is `50 Hz` — 10× below the limit).
+  - **Unified across all field frontends:** works zero-cable on a phone (`ohfd.org/tx` PWA speaker → mic + mic ← speaker), over USB-C/Bluetooth Digirig audio in the browser or a **future native Android app** wrapping `libohf` (adding USB-Serial / Bluetooth CI-V CAT & PTT for **one-tap auto-tune → self-spot → ACK confirm → auto-QSY**), and natively inside `ohf-gui` / `ohf-tui` (`ohf-modemd`).
 
 ---
 
@@ -160,7 +164,23 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 6. **Crowd-Sourced Ionospheric Turbulence & Doppler-Spread Science (HamSCI):**
    - Because OHFD cycles `OHFD30` (`6.25 Hz`) / `OHFD60` (`3.125 Hz`) / `OHFD120` (`1.5625 Hz`) from the same beacon, the per-tier SNR delta directly proxies **ionospheric Doppler spread** (which fixed-spacing WSPR cannot separate from path loss) — ideal for HamSCI eclipse, geomagnetic storm, and greyline campaigns using low-cost clockless Sundial beacons.
 7. **Schema 1 HAB / Pico-Balloon Redesign (`#169` with `VK5QI` / SondeHub):**
-   - Incorporate payload-originated GPS UTC timestamp (for exact SondeHub multi-receiver deduplication) and community-vetted balloon fields before freezing the v1.0 wire spec.
+   - Incorporate payload-originated GPS UTC timestamp (`sec_of_min` 6-bit field for exact SondeHub multi-receiver deduplication; proposed to `VK5QI` on `#169`) and community-vetted balloon fields before freezing the v1.0 wire spec.
+
+### Agreed Pre-`v1.0` `OHF-002` Schema Layout *(Waiting on `VK5QI` `#169` for One Clean Wire Break)*
+
+- **Schemas `0` (Beacon), `3` (APRS `T#`), `4` (ShortText):** unchanged (100% backward-compatible with current on-air beacons; `Schema 4` `category=1` pairs with `Schema 5` `mode=14 OTHER/SEE_TEXT` for arbitrary future modes/comments).
+- **Schema `1` (Balloon):** add 6-bit `sec_of_min` (`0..59`, `63=N/A`) for SondeHub UTC snapping (awaiting `VK5QI` sign-off on `#169`).
+- **Schema `2` (Weather):** upgrade `temp_c` to `8 b` (`0.5 °C` steps, `-45.0..+82.0 °C`) by trading `1 b` from `alarm_flags` (`6→5 b`), and shift `pressure_hpa` to `930..1056 hPa` so winter Arctic highs don't clip.
+- **Schema `5` (Universal Cross-Band Self-Spot & Rendezvous, pure bitfields — zero 64-bit division):**
+  - `15 b` `freq_idx` (`32,752 / 32,768` channels): exact **`100 Hz`** across **160m–12m**, **10m CW/Digi/SSB** (`28.0–28.2`, `28.3–28.55`), **6m CW/SSB/Digi** (`50.0–50.2`, `50.25–50.35`), and **2m Weak-Signal** (`144.000–144.350 MHz`, R1/R2/R3 CW/FT8/USB), plus `5/12.5 kHz` **10m & 2m FM Simplex** channels.
+  - `4 b` `mode` (`16` slots): `CW, SSB, FM, AM, OHF500, OHF2800, FT8, FT4, JS8, JTTY, RTTY, PSK, OLIVIA/MFSK, (reserved), OTHER/SEE_TEXT (pairs with Schema 4), QRT`.
+  - `19 b` hex-partitioned `activity_ref`: POTA `US` (`0..65,535`), POTA Top-12 entities (`0..16,383` each), POTA Global `grid6`-inferred (`0..65,535`, also overflow), SOTA (`0..180,223`, 100% of global summits), WWFF (`0..12,287`), General CQ / `OHF500` Rendezvous / Future programs (`4,096`).
+- **Schema `6` (PrecisionPos + HF Check-In):** `lat7`, `lon7`, `course(5)`, `speed(5)`, `volt(5, 0..15.0 V in 0.5 V)`, `temp(5)`, plus `4 b` `check_in_status` (`NONE, OK, CAMPED, MOVING, DELAYED, LOW_BATT, WX_HOLD, ASSIST, SOS, ...`).
+- **Schema `7` (Sub-Typed Control Plane `3 b sub_id + 35 b body`):**
+  - `7.0` **Wake-On-HF Direct Page & Closed-Loop ACK:** `32 b` unhashed 6-char Base-38 target call + `3 b` reason (`QSO_REQ, MAIL_WAITING, OHF500_NOW, SKED_NOW, SPOT_OK, SPOT_REJECTED, CHECKIN_OK, EMCOMM_ACK`).
+  - `7.1` **EmComm / Grid-Down SitRep:** `4 b` severity + `4 b` needs + `4 b` headcount + `5 b` battery (`0–15 V`) + `15 b` local net `freq_idx` (reuses Schema 5's `160m–2m` table, incl. 2m FM simplex!) + `3 b` net mode.
+  - `7.2` **ExtendedCall (9–11 chars):** `16 b` 3-char Base-38 suffix + `8 b` caps + `11 b` aux *(moved from old Schema 5)*.
+  - `7.3–7.6` **Reserved** for post-`v1.0` growth; `7.7` **Raw 35-bit Experimental**.
 
 ---
 
