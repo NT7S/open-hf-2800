@@ -2751,6 +2751,71 @@ impl Ka9qChannelWorker {
     }
 }
 
+fn insert_ka9q_status_capped(
+    map: &mut HashMap<u32, TrackedKa9qStatus>,
+    st: Ka9qChannelStatus,
+    now: Instant,
+    max_entries: usize,
+    idle_timeout: Duration,
+) -> Result<(bool, Ka9qChannelStatus), ()> {
+    let is_new = !map.contains_key(&st.ssrc);
+    if is_new && map.len() >= max_entries {
+        if let Some(evict_ssrc) = map
+            .iter()
+            .filter(|(_, t)| now.duration_since(t.last_seen) >= idle_timeout)
+            .min_by_key(|(_, t)| t.last_seen)
+            .map(|(&ssrc, _)| ssrc)
+        {
+            map.remove(&evict_ssrc);
+        }
+    }
+    if is_new && map.len() >= max_entries {
+        return Err(());
+    }
+    let prev = map.get(&st.ssrc).map(|t| t.status.clone());
+    let merged = match prev {
+        Some(mut p) => {
+            if st.radio_freq_hz.is_some() {
+                p.radio_freq_hz = st.radio_freq_hz;
+            }
+            if st.samprate.is_some() {
+                p.samprate = st.samprate;
+            }
+            if st.channels.is_some() {
+                p.channels = st.channels;
+            }
+            if st.encoding_raw.is_some() {
+                p.encoding_raw = st.encoding_raw;
+            }
+            if st.demod_type.is_some() {
+                p.demod_type = st.demod_type;
+            }
+            if st.rtp_pt.is_some() {
+                p.rtp_pt = st.rtp_pt;
+            }
+            if st.low_edge_hz.is_some() {
+                p.low_edge_hz = st.low_edge_hz;
+            }
+            if st.high_edge_hz.is_some() {
+                p.high_edge_hz = st.high_edge_hz;
+            }
+            if st.preset.is_some() {
+                p.preset = st.preset;
+            }
+            p
+        }
+        None => st,
+    };
+    map.insert(
+        merged.ssrc,
+        TrackedKa9qStatus {
+            status: merged.clone(),
+            last_seen: now,
+        },
+    );
+    Ok((is_new, merged))
+}
+
 fn update_live_ka9q_dials(
     status_map: &HashMap<u32, TrackedKa9qStatus>,
     center_hz: f64,
@@ -2831,10 +2896,12 @@ fn run_ka9q_sockets_pipeline(
     let center_hz = opts.center_hz;
     let public_directory = opts.public_directory;
     let pretty = opts.pretty;
+    let status_idle_timeout = opts.idle_ssrc_timeout;
     let status_handle = thread::Builder::new()
         .name("ohfd-ka9q-status".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 8192];
+            let mut status_cap_warned = false;
             while !status_stop.load(Ordering::Acquire) {
                 match status_sock.recv_from(&mut buf) {
                     Ok((n, _)) => {
@@ -2846,43 +2913,29 @@ fn run_ka9q_sockets_pipeline(
                         }
                         let now = Instant::now();
                         let mut g = status_map_bg.lock().unwrap();
-                        let is_new = !g.contains_key(&st.ssrc);
-                        if is_new && g.len() >= max_status_entries {
-                            continue;
-                        }
-                        let prev = g.get(&st.ssrc).map(|t| t.status.clone());
-                        let merged = match prev {
-                            Some(mut p) => {
-                                if st.radio_freq_hz.is_some() {
-                                    p.radio_freq_hz = st.radio_freq_hz;
+                        let ssrc = st.ssrc;
+                        let (is_new, merged) = match insert_ka9q_status_capped(
+                            &mut g,
+                            st,
+                            now,
+                            max_status_entries,
+                            status_idle_timeout,
+                        ) {
+                            Ok(v) => {
+                                if g.len() < max_status_entries {
+                                    status_cap_warned = false;
                                 }
-                                if st.samprate.is_some() {
-                                    p.samprate = st.samprate;
-                                }
-                                if st.channels.is_some() {
-                                    p.channels = st.channels;
-                                }
-                                if st.encoding_raw.is_some() {
-                                    p.encoding_raw = st.encoding_raw;
-                                }
-                                if st.demod_type.is_some() {
-                                    p.demod_type = st.demod_type;
-                                }
-                                if st.rtp_pt.is_some() {
-                                    p.rtp_pt = st.rtp_pt;
-                                }
-                                if st.low_edge_hz.is_some() {
-                                    p.low_edge_hz = st.low_edge_hz;
-                                }
-                                if st.high_edge_hz.is_some() {
-                                    p.high_edge_hz = st.high_edge_hz;
-                                }
-                                if st.preset.is_some() {
-                                    p.preset = st.preset;
-                                }
-                                p
+                                v
                             }
-                            None => st,
+                            Err(()) => {
+                                if !status_cap_warned {
+                                    status_cap_warned = true;
+                                    eprintln!(
+                                        "[ohfd-decode] ka9q warning: status map full ({max_status_entries} active SSRCs); ignoring new status SSRC={ssrc} (use --rtp-ssrc to pin one channel)"
+                                    );
+                                }
+                                continue;
+                            }
                         };
                         if is_new && pretty {
                             eprintln!(
@@ -2895,13 +2948,6 @@ fn run_ka9q_sockets_pipeline(
                                 merged.preset.as_deref().unwrap_or("-")
                             );
                         }
-                        g.insert(
-                            merged.ssrc,
-                            TrackedKa9qStatus {
-                                status: merged,
-                                last_seen: now,
-                            },
-                        );
                         update_live_ka9q_dials(&g, center_hz, public_directory, &live_dials_bg);
                     }
                     Err(ref e)
@@ -3072,15 +3118,18 @@ fn run_ka9q_sockets_pipeline(
         };
 
         let now = Instant::now();
+        // Run housekeeping on every loop iteration (timeouts, skipped/incomplete RTP, and active
+        // RTP) so ignored SSRCs keeping the queue busy cannot stall reorder flushes or idle expiry.
+        run_housekeeping(
+            now,
+            &mut workers,
+            &mut skipped_ssrcs,
+            &mut capped_ssrcs_warned,
+            out,
+            &mut stats,
+        );
+
         let Some(pkt) = pkt else {
-            run_housekeeping(
-                now,
-                &mut workers,
-                &mut skipped_ssrcs,
-                &mut capped_ssrcs_warned,
-                out,
-                &mut stats,
-            );
             continue;
         };
 
@@ -3093,14 +3142,6 @@ fn run_ka9q_sockets_pipeline(
                     pkt.ssrc, opts.status_port
                 );
             }
-            run_housekeeping(
-                now,
-                &mut workers,
-                &mut skipped_ssrcs,
-                &mut capped_ssrcs_warned,
-                out,
-                &mut stats,
-            );
             continue;
         };
 
@@ -3145,26 +3186,15 @@ fn run_ka9q_sockets_pipeline(
             continue;
         }
 
-        if !workers.contains_key(&pkt.ssrc) {
-            // Reap any idle workers before enforcing the worker cap so a freshly freed slot can be reused.
-            run_housekeeping(
-                now,
-                &mut workers,
-                &mut skipped_ssrcs,
-                &mut capped_ssrcs_warned,
-                out,
-                &mut stats,
-            );
-            if workers.len() >= opts.max_workers {
-                stats.capped_ssrcs += 1;
-                if capped_ssrcs_warned.insert(pkt.ssrc) {
-                    eprintln!(
-                        "[ohfd-decode] ka9q warning: max concurrent workers ({}) reached; ignoring new SSRC={} (use --rtp-ssrc to pin one channel)",
-                        opts.max_workers, pkt.ssrc
-                    );
-                }
-                continue;
+        if !workers.contains_key(&pkt.ssrc) && workers.len() >= opts.max_workers {
+            stats.capped_ssrcs += 1;
+            if capped_ssrcs_warned.insert(pkt.ssrc) {
+                eprintln!(
+                    "[ohfd-decode] ka9q warning: max concurrent workers ({}) reached; ignoring new SSRC={} (use --rtp-ssrc to pin one channel)",
+                    opts.max_workers, pkt.ssrc
+                );
             }
+            continue;
         }
 
         let worker = workers.entry(pkt.ssrc).or_insert_with(|| {
@@ -3226,15 +3256,6 @@ fn run_ka9q_sockets_pipeline(
             worker.process_ordered_rtp(ordered, out, &mut stats);
         }
         worker.drain_reorder_expired(pkt.rx_inst, out, &mut stats);
-
-        run_housekeeping(
-            now,
-            &mut workers,
-            &mut skipped_ssrcs,
-            &mut capped_ssrcs_warned,
-            out,
-            &mut stats,
-        );
     }
 
     stop.store(true, Ordering::Release);
@@ -5222,5 +5243,179 @@ mod tests {
                 "error should mention --ka9q, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ka9q_housekeeping_runs_while_ignored_stereo_rtp_keeps_queue_busy() {
+        use crate::ka9q::encode_test_status_packet;
+
+        let data_sock = UdpSocket::bind("127.0.0.1:0").expect("bind data");
+        let status_sock = UdpSocket::bind("127.0.0.1:0").expect("bind status");
+        let data_addr = data_sock.local_addr().unwrap();
+        let status_addr = status_sock.local_addr().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+
+        let opts = Ka9qRxOpts {
+            group: "127.0.0.1",
+            status_port: status_addr.port(),
+            mcast_iface: Ipv4Addr::LOCALHOST,
+            pinned_ssrc: None,
+            ring_sec: 40,
+            scan_interval: 60.0,
+            rx_cfg: OhfdRxConfig {
+                tiers: vec![OhfdTier::Ohfd30],
+                enable_qrm_mitigation: false,
+                ..OhfdRxConfig::default()
+            },
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            pretty: false,
+            rcvbuf_bytes: DEFAULT_UDP_RCVBUF_BYTES,
+            queue_sec: 30.0,
+            public_directory: true,
+            live_dials_hz: Arc::new(Mutex::new(Vec::new())),
+            idle_ssrc_timeout: Duration::from_millis(500),
+            max_workers: KA9Q_DEFAULT_MAX_WORKERS,
+        };
+
+        let sender = thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            // Mono valid channel (14085) + ignored stereo channel (9999)
+            let st_mono =
+                encode_test_status_packet(14_085, 14_085_000.0, 12_000, 1, 1, 0, Some("usb"));
+            let st_stereo =
+                encode_test_status_packet(9_999, 14_085_000.0, 12_000, 2, 1, 0, Some("iq"));
+            for _ in 0..2 {
+                tx.send_to(&st_mono, status_addr).unwrap();
+                tx.send_to(&st_stereo, status_addr).unwrap();
+                thread::sleep(Duration::from_millis(15));
+            }
+            thread::sleep(Duration::from_millis(40));
+
+            let silence = vec![0u8; 480]; // 240 samples @ 12 kHz s16le
+            // Send mono seq 1 (ts=0) and seq 3 (ts=480), holding seq 3 waiting for missing seq 2.
+            tx.send_to(&build_rtp_l16_packet(122, 1, 0, 14_085, &silence), data_addr)
+                .unwrap();
+            tx.send_to(
+                &build_rtp_l16_packet(122, 3, 480, 14_085, &silence),
+                data_addr,
+            )
+            .unwrap();
+
+            // Keep the queue continuously busy with ignored stereo RTP every 10 ms for 220 ms
+            // (well past the 100 ms RTP_REORDER_HOLD_TIMEOUT).
+            for i in 0u16..22 {
+                let p = build_rtp_l16_packet(122, i, (i as u32) * 240, 9_999, &silence);
+                tx.send_to(&p, data_addr).unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Now send late seq 2 (ts=240): seq 3 must have ALREADY expired & zero-filled the gap,
+            // so late seq 2 must be rejected as out-of-order rather than retroactively filling seq 2.
+            tx.send_to(
+                &build_rtp_l16_packet(122, 2, 240, 14_085, &silence),
+                data_addr,
+            )
+            .unwrap();
+            thread::sleep(Duration::from_millis(60));
+            stop_sender.store(true, Ordering::Release);
+        });
+
+        let mut out = OutputPipeline {
+            dial_hz: None,
+            center_hz: OHFD_DEFAULT_CENTER_HZ,
+            rx_call: "VK5ARG".to_owned(),
+            rx_grid: "PF95ht".to_owned(),
+            pretty: false,
+            quiet: true,
+            log_dir: None,
+            psk: None,
+            igate: None,
+            directory: None,
+            dedup: DedupCache::new(),
+            total_decodes: 0,
+        };
+
+        let stats = run_ka9q_sockets_pipeline(data_sock, status_sock, &opts, &mut out, &stop)
+            .expect("ka9q pipeline ok");
+        sender.join().expect("sender join");
+
+        assert_eq!(
+            stats.rtp_gaps, 1,
+            "reorder hold must expire even while ignored stereo RTP keeps queue busy"
+        );
+        assert_eq!(stats.zero_filled_samples, 240);
+        assert_eq!(
+            stats.rtp_out_of_order, 1,
+            "late seq 2 arriving after reorder hold expired must be dropped as out-of-order"
+        );
+    }
+
+    #[test]
+    fn ka9q_status_map_evicts_oldest_idle_entry_when_full() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        let idle_timeout = Duration::from_secs(60);
+        let mk = |ssrc: u32, freq: f64| Ka9qChannelStatus {
+            ssrc,
+            radio_freq_hz: Some(freq),
+            samprate: Some(12_000),
+            channels: Some(1),
+            encoding_raw: Some(1),
+            demod_type: Some(0),
+            rtp_pt: Some(122),
+            low_edge_hz: None,
+            high_edge_hz: None,
+            preset: Some("usb".to_owned()),
+        };
+
+        assert!(insert_ka9q_status_capped(&mut map, mk(1, 7_044_000.0), t0, 2, idle_timeout).is_ok());
+        assert!(
+            insert_ka9q_status_capped(
+                &mut map,
+                mk(2, 10_145_000.0),
+                t0 + Duration::from_secs(10),
+                2,
+                idle_timeout
+            )
+            .is_ok()
+        );
+        // Full with 2 active entries: 3rd new SSRC must be rejected before idle_timeout elapses
+        assert!(
+            insert_ka9q_status_capped(
+                &mut map,
+                mk(3, 14_085_000.0),
+                t0 + Duration::from_secs(20),
+                2,
+                idle_timeout
+            )
+            .is_err()
+        );
+        // Existing SSRC updates still succeed while full
+        assert!(
+            insert_ka9q_status_capped(
+                &mut map,
+                mk(2, 10_145_000.0),
+                t0 + Duration::from_secs(25),
+                2,
+                idle_timeout
+            )
+            .is_ok()
+        );
+        // Past idle_timeout for SSRC 1 (oldest idle), admitting SSRC 3 evicts SSRC 1 and keeps SSRC 2
+        let (is_new, merged) = insert_ka9q_status_capped(
+            &mut map,
+            mk(3, 14_085_000.0),
+            t0 + Duration::from_secs(65),
+            2,
+            idle_timeout,
+        )
+        .expect("oldest idle status entry should be evicted to admit new SSRC");
+        assert!(is_new);
+        assert_eq!(merged.ssrc, 3);
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+        assert!(map.contains_key(&3));
     }
 }
