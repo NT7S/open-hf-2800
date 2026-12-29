@@ -36,12 +36,16 @@ pub use cw_id::{
 pub use deep_snr::{
     append_ohfd_crc24, decimate_audio_to_ohfd_baseband, decode_ohfd_audio, decode_ohfd_baseband,
     encode_ohfd_ldpc, encode_ohfd_symbols, modulate_ohfd_audio, modulate_ohfd_complex,
-    ohfd_whitening_bits, pack_ohfd_frame, pack_power_dbm, unpack_ohfd_frame, unpack_power_dbm,
-    verify_ohfd_crc24, OhfdDecodeResult, OhfdDecoderStage, OhfdError, OhfdFrame, OhfdModConfig,
-    OhfdPayload, OhfdRxConfig, OhfdStreamingDecimator, OhfdTier, OHFD_BASEBAND_FS_HZ,
-    OHFD_CODE_BITS, OHFD_CODE_BYTES,
-    OHFD_COSTAS, OHFD_DEFAULT_CENTER_HZ, OHFD_INFO_BITS, OHFD_INFO_BYTES, OHFD_LDPC_G_CIRC,
-    OHFD_LDPC_H_BASE, OHFD_MSG_BITS, OHFD_MSG_BYTES, OHFD_POWER_TABLE_DBM, OHFD_SUBBAND_BW_HZ,
+    ohfd_checkin_status_label, ohfd_emcomm_net_mode_label, ohfd_freq_hz_to_idx,
+    ohfd_idx_to_band_freq_hz, ohfd_idx_to_freq_hz, ohfd_page_ack_reason_label,
+    ohfd_whitening_bits, pack_balloon_altitude_m, pack_ohfd_frame, pack_power_dbm,
+    unpack_balloon_altitude_m, unpack_ohfd_frame, unpack_power_dbm, verify_ohfd_crc24,
+    OhfdActivityRef, OhfdBalloonGpsTime, OhfdControlPayload, OhfdDecodeResult, OhfdDecoderStage,
+    OhfdError, OhfdFrame, OhfdFreqSegment, OhfdModConfig, OhfdPayload, OhfdRxConfig, OhfdSpotMode,
+    OhfdStreamingDecimator, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_CODE_BITS, OHFD_CODE_BYTES,
+    OHFD_COSTAS, OHFD_DEFAULT_CENTER_HZ, OHFD_FREQ_IDX_NA, OHFD_INFO_BITS, OHFD_INFO_BYTES,
+    OHFD_LDPC_G_CIRC, OHFD_LDPC_H_BASE, OHFD_MSG_BITS, OHFD_MSG_BYTES, OHFD_POTA_TOP12_ENTITIES,
+    OHFD_POWER_TABLE_DBM, OHFD_SPOT_FREQ_COUNT, OHFD_SPOT_FREQ_SEGMENTS, OHFD_SUBBAND_BW_HZ,
     OHFD_TOTAL_SYMBOLS,
 };
 pub use framing::{

@@ -64,32 +64,38 @@ WASM_EXPORT int32_t ohfd_wasm_payload_beacon(uint32_t caps) {
     return ohfd_payload_beacon((uint8_t)caps, g_str, &g_p38);
 }
 
+WASM_EXPORT uint32_t ohfd_wasm_freq_hz_to_idx(uint32_t freq_hz) {
+    return (uint32_t)ohfd_freq_hz_to_idx(freq_hz);
+}
+
 WASM_EXPORT int32_t ohfd_wasm_payload_balloon(
-    int32_t grid8_suffix, int32_t altitude_m, int32_t temp_c,
-    int32_t voltage_mv, int32_t speed_kt, uint32_t gps_live, uint32_t status_bits
+    int32_t gps_even_sec, int32_t grid8_suffix, int32_t altitude_m,
+    int32_t temp_c, int32_t voltage_mv, int32_t speed_kt
 ) {
+    if (gps_even_sec < OHFD_GPS_STALE || gps_even_sec > 59) return OHFD_ERR_PAYLOAD;
     if (grid8_suffix < -1 || grid8_suffix > 99) return OHFD_ERR_PAYLOAD;
-    if (temp_c != -128 && (temp_c < -64 || temp_c > 62)) return OHFD_ERR_PAYLOAD;
-    if (speed_kt < -1 || speed_kt > 32767) return OHFD_ERR_PAYLOAD;
-    if (status_bits > 3u || gps_live > 1u) return OHFD_ERR_PAYLOAD;
+    if (altitude_m < -1 || altitude_m > 42640) return OHFD_ERR_PAYLOAD;
+    if (temp_c != OHFD_TEMP_NA && (temp_c < -70 || temp_c > 54)) return OHFD_ERR_PAYLOAD;
+    if (voltage_mv < -1 || (voltage_mv >= 0 && (voltage_mv < 1800 || voltage_mv > 5520))) return OHFD_ERR_PAYLOAD;
+    if (speed_kt < -1 || speed_kt > 168) return OHFD_ERR_PAYLOAD;
     return ohfd_payload_balloon(
-        (int8_t)grid8_suffix, altitude_m, (int16_t)temp_c,
-        voltage_mv, (int16_t)speed_kt, (uint8_t)gps_live,
-        (uint8_t)status_bits, &g_p38
+        (int8_t)gps_even_sec, (int8_t)grid8_suffix, altitude_m,
+        (int16_t)temp_c, voltage_mv, (int16_t)speed_kt, &g_p38
     );
 }
 
 WASM_EXPORT int32_t ohfd_wasm_payload_weather(
-    int32_t voltage_dv, int32_t temp_c, int32_t pressure_hpa,
+    int32_t voltage_dv, int32_t temp_tenths_c, int32_t pressure_hpa,
     int32_t humidity_pct, int32_t wind_kt, uint32_t alarm_flags
 ) {
-    if (voltage_dv < -1 || voltage_dv > 32767) return OHFD_ERR_PAYLOAD;
-    if (temp_c != -128 && (temp_c < -45 || temp_c > 81)) return OHFD_ERR_PAYLOAD;
+    if (voltage_dv < -1 || voltage_dv > 252) return OHFD_ERR_PAYLOAD;
+    if (temp_tenths_c != OHFD_TEMP_TENTHS_NA && (temp_tenths_c < -450 || temp_tenths_c > 820)) return OHFD_ERR_PAYLOAD;
+    if (pressure_hpa < -1 || (pressure_hpa >= 0 && (pressure_hpa < 930 || pressure_hpa > 1056))) return OHFD_ERR_PAYLOAD;
     if (humidity_pct < -1 || humidity_pct > 100) return OHFD_ERR_PAYLOAD;
-    if (wind_kt < -1 || wind_kt > 32767) return OHFD_ERR_PAYLOAD;
-    if (alarm_flags > 0x3Fu) return OHFD_ERR_PAYLOAD;
+    if (wind_kt < -1 || wind_kt > 60) return OHFD_ERR_PAYLOAD;
+    if (alarm_flags > 0x1Fu) return OHFD_ERR_PAYLOAD;
     return ohfd_payload_weather(
-        (int16_t)voltage_dv, (int16_t)temp_c, pressure_hpa,
+        (int16_t)voltage_dv, (int16_t)temp_tenths_c, pressure_hpa,
         (int16_t)humidity_pct, (int16_t)wind_kt, (uint8_t)alarm_flags, &g_p38
     );
 }
@@ -114,33 +120,62 @@ WASM_EXPORT int32_t ohfd_wasm_payload_short_text(uint32_t category) {
     return ohfd_payload_short_text((uint8_t)category, g_str, &g_p38);
 }
 
-WASM_EXPORT int32_t ohfd_wasm_payload_extended_call(uint32_t caps, uint32_t aux14) {
-    if (caps > 0xFFu || aux14 > 0x3FFFu) return OHFD_ERR_PAYLOAD;
-    g_str[sizeof(g_str) - 1] = '\0';
-    return ohfd_payload_extended_call(g_str, (uint8_t)caps, (uint16_t)aux14, &g_p38);
+WASM_EXPORT int32_t ohfd_wasm_payload_self_spot(
+    uint32_t freq_idx, uint32_t mode, uint32_t activity_ref
+) {
+    if (freq_idx > 0x7FFFu || mode > 0x0Fu || activity_ref > 0x7FFFFu) {
+        return OHFD_ERR_PAYLOAD;
+    }
+    return ohfd_payload_self_spot((uint16_t)freq_idx, (uint8_t)mode, activity_ref, &g_p38);
 }
 
 WASM_EXPORT int32_t ohfd_wasm_payload_precision_pos(
-    uint32_t lat_sub7, uint32_t lon_sub7, uint32_t course_deg6,
-    uint32_t speed_kt, uint32_t voltage_mv, int32_t temp_c
+    uint32_t lat_sub7, uint32_t lon_sub7, int32_t course_deg,
+    int32_t speed_kt, int32_t voltage_dv, int32_t temp_c, uint32_t check_in_status
 ) {
-    if (lat_sub7 > 0x7Fu || lon_sub7 > 0x7Fu || course_deg6 > 0x3Fu || speed_kt > 0x3Fu) {
+    if (lat_sub7 > 0x7Fu || lon_sub7 > 0x7Fu || check_in_status > 0x0Fu) {
         return OHFD_ERR_PAYLOAD;
     }
-    if (voltage_mv > 65535u || temp_c < -64 || temp_c > 62) {
-        return OHFD_ERR_PAYLOAD;
-    }
+    if (course_deg < -1 || course_deg > 359) return OHFD_ERR_PAYLOAD;
+    if (speed_kt < -1 || speed_kt > 60) return OHFD_ERR_PAYLOAD;
+    if (voltage_dv < -1 || voltage_dv > 150) return OHFD_ERR_PAYLOAD;
+    if (temp_c != OHFD_TEMP_NA && (temp_c < -40 || temp_c > 80)) return OHFD_ERR_PAYLOAD;
     return ohfd_payload_precision_pos(
         (uint8_t)lat_sub7, (uint8_t)lon_sub7,
-        (uint8_t)course_deg6, (uint8_t)speed_kt,
-        (uint16_t)voltage_mv, (int8_t)temp_c, &g_p38
+        (int16_t)course_deg, (int16_t)speed_kt,
+        (int16_t)voltage_dv, (int16_t)temp_c, (uint8_t)check_in_status, &g_p38
     );
 }
 
-WASM_EXPORT int32_t ohfd_wasm_payload_raw(uint32_t lo32, uint32_t hi6) {
-    if (hi6 > 0x3Fu) return OHFD_ERR_PAYLOAD;
-    g_p38 = (((uint64_t)hi6) << 32) | (uint64_t)lo32;
-    return OHFD_OK;
+WASM_EXPORT int32_t ohfd_wasm_payload_page_ack(uint32_t reason) {
+    if (reason > 7u) return OHFD_ERR_PAYLOAD;
+    g_str[sizeof(g_str) - 1] = '\0';
+    return ohfd_payload_page_ack(g_str, (uint8_t)reason, &g_p38);
+}
+
+WASM_EXPORT int32_t ohfd_wasm_payload_emcomm_sitrep(
+    uint32_t severity, uint32_t needs_mask, uint32_t headcount_bucket,
+    int32_t battery_dv, uint32_t net_freq_idx, uint32_t net_mode
+) {
+    if (severity > 15u || needs_mask > 15u || headcount_bucket > 15u ||
+        battery_dv < -1 || battery_dv > 150 || net_freq_idx > 0x7FFFu || net_mode > 7u) {
+        return OHFD_ERR_PAYLOAD;
+    }
+    return ohfd_payload_emcomm_sitrep(
+        (uint8_t)severity, (uint8_t)needs_mask, (uint8_t)headcount_bucket,
+        (int16_t)battery_dv, (uint16_t)net_freq_idx, (uint8_t)net_mode, &g_p38
+    );
+}
+
+WASM_EXPORT int32_t ohfd_wasm_payload_extended_call(uint32_t caps, uint32_t aux11) {
+    if (caps > 0xFFu || aux11 > 0x7FFu) return OHFD_ERR_PAYLOAD;
+    g_str[sizeof(g_str) - 1] = '\0';
+    return ohfd_payload_extended_call(g_str, (uint8_t)caps, (uint16_t)aux11, &g_p38);
+}
+
+WASM_EXPORT int32_t ohfd_wasm_payload_raw35(uint32_t lo32, uint32_t hi3) {
+    if (hi3 > 0x07u) return OHFD_ERR_PAYLOAD;
+    return ohfd_payload_raw35((((uint64_t)hi3) << 32) | (uint64_t)lo32, &g_p38);
 }
 
 WASM_EXPORT int32_t ohfd_wasm_encode(

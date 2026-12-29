@@ -176,9 +176,10 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             let temp = ev
                 .payload
                 .get("temp_c")
-                .and_then(|v| v.as_i64())
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
                 .map(|c| {
-                    let f = ((c as f64) * 9.0 / 5.0 + 32.0).round().clamp(-99.0, 999.0) as i32;
+                    let f = (c * 9.0 / 5.0 + 32.0).round().clamp(-99.0, 999.0) as i32;
                     if f < 0 {
                         format!("-{:02}", (-f).min(99))
                     } else {
@@ -245,9 +246,36 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             let cat = ev.payload.get("category").and_then(|v| v.as_u64()).unwrap_or(0);
             format!(">{base_cmt} [c{cat}] {txt}")
         }
-        // Schema 5: ExtendedCall (`full_callsign` already includes the suffix)
-        5 => format!(">{src} {base_cmt}"),
-        // Schema 6: PrecisionPos (6-char coarse grid + sub-square offsets)
+        // Schema 5: SelfSpot (frequency + mode + POTA/SOTA/WWFF/CQ reference)
+        5 => {
+            let mut parts = Vec::new();
+            if let Some(f) = ev.payload.get("freq_hz").and_then(|v| v.as_u64()) {
+                parts.push(format!("{:.4}MHz", f as f64 / 1e6));
+            }
+            if let Some(m) = ev.payload.get("mode").and_then(|v| v.as_str()) {
+                parts.push(sanitize_aprs_text(m, 12));
+            }
+            if let Some(act) = ev
+                .payload
+                .get("activity")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(sanitize_aprs_text(act, 16));
+            }
+            let cmt = if parts.is_empty() {
+                base_cmt
+            } else {
+                format!("SPOT {} {base_cmt}", parts.join(" "))
+            };
+            if let Some((lat, lon)) = ev.grid.as_deref().and_then(grid_to_lat_lon) {
+                let (la, lo) = format_aprs_lat_lon(lat, lon);
+                format!("!{la}/{lo}-{cmt}")
+            } else {
+                format!(">{cmt}")
+            }
+        }
+        // Schema 6: PrecisionPos + HF Check-In (6-char coarse grid + sub-square offsets)
         6 => {
             let g_raw = ev.grid.as_deref()?.trim();
             if g_raw.len() != 6 {
@@ -269,13 +297,29 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             let lat_adj = (lat - 1.0 / 48.0 + (dlat / 128.0) * (1.0 / 24.0)).clamp(-90.0, 90.0);
             let lon_adj = (lon - 1.0 / 24.0 + (dlon / 128.0) * (2.0 / 24.0)).clamp(-180.0, 180.0);
             let (la, lo) = format_aprs_lat_lon(lat_adj, lon_adj);
-            let course = (ev.payload.get("course_deg6").and_then(|v| v.as_u64()).unwrap_or(0) * 6).min(360);
+            let course = ev
+                .payload
+                .get("course_deg")
+                .and_then(|v| v.as_u64())
+                .or_else(|| ev.payload.get("course_deg6").and_then(|v| v.as_u64()).map(|c| c * 6))
+                .unwrap_or(0)
+                .min(360);
             let spd = ev.payload.get("speed_kt").and_then(|v| v.as_u64()).unwrap_or(0).min(999);
             let mut extras = Vec::new();
+            if let Some(st) = ev
+                .payload
+                .get("check_in_status_label")
+                .and_then(|v| v.as_str())
+                .filter(|&s| !s.is_empty() && s != "NONE")
+            {
+                extras.push(sanitize_aprs_text(st, 12));
+            }
             if let Some(tc) = ev.payload.get("temp_c").and_then(|v| v.as_i64()) {
                 extras.push(format!("{tc}C"));
             }
-            if let Some(mv) = ev.payload.get("voltage_mv").and_then(|v| v.as_u64()) {
+            if let Some(vv) = ev.payload.get("voltage_v").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                extras.push(format!("{vv:.1}V"));
+            } else if let Some(mv) = ev.payload.get("voltage_mv").and_then(|v| v.as_u64()) {
                 extras.push(format!("{:.2}V", mv as f64 / 1000.0));
             }
             let cmt = if extras.is_empty() {
@@ -285,7 +329,10 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             };
             format!("!{la}/{lo}>{course:03}/{spd:03} {cmt}")
         }
-        // Schema 7 (Raw opaque bits) stays off APRS-IS
+        // Schema 7: Control plane (7.2 ExtendedCall emits status; 7.0/7.1/7.3..7.7 stay off APRS-IS)
+        7 if ev.payload.get("kind").and_then(|v| v.as_str()) == Some("extended_call") => {
+            format!(">{src} {base_cmt}")
+        }
         _ => return None,
     };
 
@@ -537,12 +584,12 @@ mod tests {
         let p2 = format_ohfd_aprs_packet(
             &sample_event(
                 2,
-                json!({"kind":"weather","temp_c":20,"humidity_pct":65,"pressure_hpa":1013,"wind_kt":10,"voltage_v":12.6}),
+                json!({"kind":"weather","temp_c":20.5,"humidity_pct":65,"pressure_hpa":1052,"wind_kt":10,"voltage_v":12.6}),
             ),
             "K7RX",
         )
         .unwrap();
-        assert!(p2.contains("t068h65b10130"));
+        assert!(p2.contains("t069h65b10520"), "{p2}");
 
         let p3 = format_ohfd_aprs_packet(
             &sample_event(3, json!({"kind":"aprs_telemetry","ch":[1,2,3,4],"digital_bits":0b101010})),
@@ -559,19 +606,33 @@ mod tests {
         assert!(!p4.contains('\r') && !p4.contains('\n'));
         assert!(p4.contains("HITEST"));
 
-        let mut ev5 = sample_event(5, json!({"kind":"extended_call","call_suffix":"ABC"}));
-        ev5.full_callsign = "NT7SABC-1".into();
-        let p5 = format_ohfd_aprs_packet(&ev5, "K7RX").unwrap();
-        assert!(p5.starts_with("NT7SABC-1>APOHF1,qAO,K7RX:>NT7SABC-1 OHFD60"), "{p5}");
-
-        let p6 = format_ohfd_aprs_packet(
-            &sample_event(6, json!({"kind":"precision_pos","lat_sub7":64,"lon_sub7":64,"course_deg6":15,"speed_kt":12})),
+        let p5 = format_ohfd_aprs_packet(
+            &sample_event(
+                5,
+                json!({"kind":"self_spot","freq_hz":14062300,"mode":"CW","activity":"US-3186"}),
+            ),
             "K7RX",
         )
         .unwrap();
-        assert!(p6.contains(">090/012"));
+        assert!(p5.contains("SPOT 14.0623MHz CW US-3186"), "{p5}");
 
-        assert!(format_ohfd_aprs_packet(&sample_event(7, json!({"kind":"raw","bits38_hex":"0x1"})), "K7RX").is_none());
+        let p6 = format_ohfd_aprs_packet(
+            &sample_event(
+                6,
+                json!({"kind":"precision_pos","lat_sub7":64,"lon_sub7":64,"course_deg":96,"speed_kt":12,"voltage_v":12.5,"check_in_status":2,"check_in_status_label":"CAMPED"}),
+            ),
+            "K7RX",
+        )
+        .unwrap();
+        assert!(p6.contains(">096/012 CAMPED 12.5V"), "{p6}");
+
+        let mut ev72 = sample_event(7, json!({"kind":"extended_call","sub_id":2,"call_suffix":"ABC"}));
+        ev72.full_callsign = "NT7SABC-1".into();
+        let p72 = format_ohfd_aprs_packet(&ev72, "K7RX").unwrap();
+        assert!(p72.starts_with("NT7SABC-1>APOHF1,qAO,K7RX:>NT7SABC-1 OHFD60"), "{p72}");
+
+        assert!(format_ohfd_aprs_packet(&sample_event(7, json!({"kind":"raw","sub_id":7,"bits35_hex":"0x1"})), "K7RX").is_none());
+        assert!(format_ohfd_aprs_packet(&sample_event(7, json!({"kind":"page_ack","sub_id":0,"target_call":"NT7S","reason":4})), "K7RX").is_none());
     }
 
     #[test]
@@ -668,9 +729,9 @@ mod tests {
             assert!(format_ohfd_aprs_packet(&ev, "K7RX").is_none(), "OHFD source {bad}");
             assert!(format_tnc2_relay_packet(bad, b">status", "K7RX").is_none(), "TNC2 source {bad}");
         }
-        let mut ev5 = sample_event(5, json!({"kind":"extended_call","call_suffix":"/P"}));
-        ev5.full_callsign = "NT7S/P-11".into();
-        assert!(format_ohfd_aprs_packet(&ev5, "K7RX").is_none());
+        let mut ev72 = sample_event(7, json!({"kind":"extended_call","sub_id":2,"call_suffix":"/P"}));
+        ev72.full_callsign = "NT7S/P-11".into();
+        assert!(format_ohfd_aprs_packet(&ev72, "K7RX").is_none());
         // Portable igate call cannot appear in a qAO path either.
         let ev = sample_event(0, json!({"kind":"beacon","caps":0,"tag":""}));
         assert!(format_ohfd_aprs_packet(&ev, "K7RX/P").is_none());

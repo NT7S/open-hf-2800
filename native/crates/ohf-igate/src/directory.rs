@@ -412,7 +412,7 @@ pub fn format_directory_telemetry(ev: &OhfdDecodeEvent) -> Option<Value> {
                 out.insert("temp_c".into(), json!(v));
             }
             if let Some(mv) = src.get("voltage_mv").and_then(Value::as_f64) {
-                let volts = (mv / 100.0).round() / 10.0;
+                let volts = (mv / 10.0).round() / 100.0;
                 out.insert("voltage_v".into(), json!(volts));
             }
             if let Some(v) = src.get("speed_kt").and_then(Value::as_i64) {
@@ -421,13 +421,22 @@ pub fn format_directory_telemetry(ev: &OhfdDecodeEvent) -> Option<Value> {
             if let Some(v) = src.get("gps_live").and_then(Value::as_bool) {
                 out.insert("gps_live".into(), json!(v));
             }
+            if let Some(v) = src.get("gps_even_sec").and_then(Value::as_u64) {
+                out.insert("gps_even_sec".into(), json!(v));
+            }
+            if src.get("gps_stale").and_then(Value::as_bool) == Some(true) {
+                out.insert("gps_stale".into(), json!(true));
+            }
+            if let Some(v) = src.get("grid8_suffix").and_then(Value::as_u64) {
+                out.insert("grid8_suffix".into(), json!(v));
+            }
         }
         2 => {
             if let Some(v) = src.get("voltage_v").and_then(Value::as_f64) {
                 out.insert("voltage_v".into(), json!((v * 10.0).round() / 10.0));
             }
-            if let Some(v) = src.get("temp_c").and_then(Value::as_i64) {
-                out.insert("temp_c".into(), json!(v));
+            if let Some(v) = src.get("temp_c").and_then(Value::as_f64) {
+                out.insert("temp_c".into(), json!((v * 10.0).round() / 10.0));
             }
             if let Some(v) = src.get("pressure_hpa").and_then(Value::as_i64) {
                 out.insert("pressure_hpa".into(), json!(v));
@@ -460,16 +469,114 @@ pub fn format_directory_telemetry(ev: &OhfdDecodeEvent) -> Option<Value> {
                 }
             }
         }
+        5 => {
+            if let Some(v) = src.get("freq_hz").and_then(Value::as_u64) {
+                out.insert("freq_hz".into(), json!(v));
+            }
+            if let Some(v) = src.get("band").and_then(Value::as_str) {
+                out.insert("band".into(), json!(v));
+            }
+            if let Some(v) = src.get("mode").and_then(Value::as_str) {
+                out.insert("mode".into(), json!(v));
+            }
+            if let Some(v) = src
+                .get("activity")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("activity".into(), json!(v));
+            }
+            if let Some(v) = src.get("activity_ref").and_then(Value::as_u64) {
+                out.insert("activity_ref".into(), json!(v));
+            }
+        }
         6 => {
+            if let Some(v) = src.get("course_deg").and_then(Value::as_u64) {
+                out.insert("course_deg".into(), json!(v));
+            }
             if let Some(v) = src.get("speed_kt").and_then(Value::as_i64) {
                 out.insert("speed_kt".into(), json!(v));
             }
-            if let Some(mv) = src.get("voltage_mv").and_then(Value::as_f64) {
+            if let Some(v) = src.get("voltage_v").and_then(Value::as_f64) {
+                out.insert("voltage_v".into(), json!((v * 10.0).round() / 10.0));
+            } else if let Some(mv) = src.get("voltage_mv").and_then(Value::as_f64) {
                 let volts = (mv / 100.0).round() / 10.0;
                 out.insert("voltage_v".into(), json!(volts));
             }
             if let Some(v) = src.get("temp_c").and_then(Value::as_i64) {
                 out.insert("temp_c".into(), json!(v));
+            }
+            if let Some(v) = src.get("check_in_status").and_then(Value::as_u64) {
+                out.insert("check_in_status".into(), json!(v));
+            }
+            if let Some(v) = src
+                .get("check_in_status_label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "NONE")
+            {
+                out.insert("check_in_status_label".into(), json!(v));
+            }
+            if let Some(v) = src.get("lat_sub7").and_then(Value::as_u64) {
+                out.insert("lat_sub7".into(), json!(v));
+            }
+            if let Some(v) = src.get("lon_sub7").and_then(Value::as_u64) {
+                out.insert("lon_sub7".into(), json!(v));
+            }
+        }
+        7 => {
+            if let Some(sub) = src.get("sub_id").and_then(Value::as_u64) {
+                out.insert("sub_id".into(), json!(sub));
+                if let Some(k) = src.get("kind").and_then(Value::as_str) {
+                    out.insert("kind".into(), json!(k));
+                }
+                match sub {
+                    0 => {
+                        if let Some(v) = src.get("target_call").and_then(Value::as_str) {
+                            out.insert("target_call".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("reason").and_then(Value::as_u64) {
+                            out.insert("reason".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("reason_label").and_then(Value::as_str) {
+                            out.insert("reason_label".into(), json!(v));
+                        }
+                    }
+                    1 => {
+                        if let Some(v) = src.get("severity").and_then(Value::as_u64) {
+                            out.insert("severity".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("needs_mask").and_then(Value::as_u64) {
+                            out.insert("needs_mask".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("headcount_bucket").and_then(Value::as_u64) {
+                            out.insert("headcount_bucket".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("battery_v").and_then(Value::as_f64) {
+                            out.insert("battery_v".into(), json!((v * 10.0).round() / 10.0));
+                        }
+                        if let Some(v) = src.get("net_freq_hz").and_then(Value::as_u64) {
+                            out.insert("net_freq_hz".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("net_band").and_then(Value::as_str) {
+                            out.insert("net_band".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("net_mode_label").and_then(Value::as_str) {
+                            out.insert("net_mode_label".into(), json!(v));
+                        }
+                    }
+                    2 => {
+                        if let Some(v) = src.get("call_suffix").and_then(Value::as_str) {
+                            out.insert("call_suffix".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("caps").and_then(Value::as_u64) {
+                            out.insert("caps".into(), json!(v));
+                        }
+                        if let Some(v) = src.get("aux11").and_then(Value::as_u64) {
+                            out.insert("aux11".into(), json!(v));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}
@@ -1020,12 +1127,72 @@ mod tests {
         assert_eq!(spot["tier"], "OHFD30");
         assert_eq!(spot["schema_id"], 2);
         assert_eq!(spot["telemetry"]["voltage_v"], 4.8);
-        assert_eq!(spot["telemetry"]["temp_c"], 19);
+        assert_eq!(spot["telemetry"]["temp_c"], 19.0);
         assert_eq!(spot["telemetry"]["pressure_hpa"], 1016);
         assert_eq!(spot["rx_call"], "OK1HRA");
         assert_eq!(spot["rx_grid"], "JO70");
         assert_eq!(spot["freq_hz"], 14_087_600);
         assert_eq!(spot["snr_db"], -18.4);
+
+        // Verify half-degree Weather temp_c, Schema 1 gps_even_sec, Schema 5 SelfSpot,
+        // Schema 6 Check-In, and Schema 7.0 PageAck are preserved cleanly for ohfd.org.
+        let mut wx_half = sample_weather_event();
+        wx_half.payload = json!({
+            "kind": "weather",
+            "voltage_v": 12.8,
+            "temp_c": -12.5,
+            "pressure_hpa": 1052,
+            "humidity_pct": 68,
+            "wind_kt": 14,
+            "alarm_flags": 5
+        });
+        let wx_telem = format_directory_telemetry(&wx_half).unwrap();
+        assert_eq!(wx_telem["temp_c"], -12.5);
+        assert_eq!(wx_telem["pressure_hpa"], 1052);
+
+        let mut spot5 = sample_weather_event();
+        spot5.schema = 5;
+        spot5.payload = json!({
+            "kind": "self_spot",
+            "freq_hz": 14_062_300,
+            "band": "20m",
+            "mode": "CW",
+            "activity": "US-4567",
+            "activity_ref": 4567
+        });
+        let s5 = format_directory_telemetry(&spot5).unwrap();
+        assert_eq!(s5["freq_hz"], 14_062_300);
+        assert_eq!(s5["mode"], "CW");
+        assert_eq!(s5["activity"], "US-4567");
+
+        let mut pos6 = sample_weather_event();
+        pos6.schema = 6;
+        pos6.payload = json!({
+            "kind": "precision_pos",
+            "course_deg": 240,
+            "speed_kt": 24,
+            "voltage_v": 12.5,
+            "temp_c": 20,
+            "check_in_status": 2,
+            "check_in_status_label": "CAMPED"
+        });
+        let s6 = format_directory_telemetry(&pos6).unwrap();
+        assert_eq!(s6["voltage_v"], 12.5);
+        assert_eq!(s6["check_in_status_label"], "CAMPED");
+
+        let mut ctrl7 = sample_weather_event();
+        ctrl7.schema = 7;
+        ctrl7.payload = json!({
+            "kind": "page_ack",
+            "sub_id": 0,
+            "target_call": "K7XYZ",
+            "reason": 4,
+            "reason_label": "SPOT_OK"
+        });
+        let s7 = format_directory_telemetry(&ctrl7).unwrap();
+        assert_eq!(s7["sub_id"], 0);
+        assert_eq!(s7["target_call"], "K7XYZ");
+        assert_eq!(s7["reason_label"], "SPOT_OK");
     }
 
     #[test]

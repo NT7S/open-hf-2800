@@ -46,7 +46,25 @@ extern "C" {
 #define OHFD_TIER_60        1u
 #define OHFD_TIER_120       2u
 
-#define OHFD_POWER_NA       127   /* Sentinel for optional dBm field */
+#define OHFD_POWER_NA         127     /* Sentinel for optional dBm field */
+#define OHFD_TEMP_NA         -128     /* Sentinel for optional whole-deg C field */
+#define OHFD_TEMP_TENTHS_NA  -32768   /* Sentinel for optional 0.1 C weather temp field */
+#define OHFD_GPS_NO_FIX      -1       /* Schema 1: no GPS lock / N/A (raw 31) */
+#define OHFD_GPS_STALE       -2       /* Schema 1: stale/cached GPS fix (raw 30) */
+#define OHFD_FREQ_IDX_NA      0x7FFFu /* Schema 5 / 7.1: no frequency / N/A */
+#define OHFD_SPOT_FREQ_COUNT  32322u  /* Valid channel count in cross-band table */
+
+/* Schema 5 19-bit hex-partitioned activity_ref constructors */
+#define OHFD_ACT_POTA_US(num)            ((uint32_t)(num) & 0xFFFFu)
+#define OHFD_ACT_POTA_ENTITY(idx, num)   (0x10000u | (((uint32_t)(idx) & 0x0Fu) << 14) | ((uint32_t)(num) & 0x3FFFu))
+#define OHFD_ACT_POTA_GLOBAL(num)        (0x40000u | ((uint32_t)(num) & 0xFFFFu))
+#define OHFD_ACT_SOTA(id)                (0x50000u + (uint32_t)(id))
+#define OHFD_ACT_WWFF(num)               (0x7C000u + (uint32_t)(num))
+#define OHFD_ACT_CQ                      0x7F000u
+#define OHFD_ACT_OHF500_SLOT(slot)       (0x7F000u + ((uint32_t)(slot) & 0x07u))
+#define OHFD_ACT_OHF2800                 0x7F005u
+#define OHFD_ACT_SEE_TEXT                0x7F006u
+#define OHFD_ACT_NONE                    0x7FFFFu
 
 /* Return codes */
 #define OHFD_OK                 0
@@ -62,7 +80,7 @@ extern "C" {
  * extended WSPR 0/3/7 step in [-30..+60] dBm.
  */
 typedef struct {
-    const char *callsign;  /* 1..8 chars in [0-9A-Z/] (up to 11 via schema 5 call_suffix) */
+    const char *callsign;  /* 1..8 chars in [0-9A-Z/] (up to 11 via schema 7.2 call_suffix) */
     uint8_t     ssid;      /* 0..15 */
     const char *grid6;     /* 4 or 6-char Maidenhead grid, or NULL/"" for NO_FIX */
     int8_t      power_dbm; /* -30..+60 dBm or OHFD_POWER_NA (127) */
@@ -77,34 +95,59 @@ int ohfd_pack_grid(const char *grid, uint32_t *out_grid25);
 /* Quantize TX power in dBm to the 5-bit index (31 = N/A). */
 uint8_t ohfd_pack_power_dbm(int8_t power_dbm);
 
+/* Map an RF frequency in Hz to its 15-bit Schema 5 / 7.1 freq_idx (OHFD_FREQ_IDX_NA if out of band). */
+uint16_t ohfd_freq_hz_to_idx(uint32_t freq_hz);
+
 /* Schema payload builders (each returns 0 on success and populates *out_p38). */
 int ohfd_payload_beacon(uint8_t caps, const char *tag5, uint64_t *out_p38);
 int ohfd_payload_balloon(
+    int8_t  gps_even_sec,  /* 0..59 (quantized to even sec), OHFD_GPS_STALE (-2), or OHFD_GPS_NO_FIX (-1) */
     int8_t  grid8_suffix,  /* 0..99, or -1 for N/A */
-    int32_t altitude_m,    /* 0..30660 (30 m steps), or -1 for N/A */
-    int16_t temp_c,        /* -64..+62 C, or -128 for N/A */
+    int32_t altitude_m,    /* 0..42640 (20 m steps <16 km, 120 m steps >=16 km), or -1 for N/A */
+    int16_t temp_c,        /* -70..+54 C (2 C steps), or OHFD_TEMP_NA (-128) for N/A */
     int32_t voltage_mv,    /* 1800..5520 mV (60 mV steps), or -1 for N/A */
-    int16_t speed_kt,      /* 0..150 kt (5 kt steps), or -1 for N/A */
-    uint8_t gps_live,      /* 0 or 1 */
-    uint8_t status_bits,   /* 0..3 */
+    int16_t speed_kt,      /* 0..168 kt (12 kt steps), or -1 for N/A */
     uint64_t *out_p38
 );
 int ohfd_payload_weather(
     int16_t voltage_dv,    /* 0..252 (0.2 V steps), or -1 for N/A */
-    int16_t temp_c,        /* -45..+81 C, or -128 for N/A */
-    int32_t pressure_hpa,  /* 920..1046 hPa, or -1 for N/A */
+    int16_t temp_tenths_c, /* -450..+820 (-45.0..+82.0 C in 0.5 C steps), or OHFD_TEMP_TENTHS_NA (-32768) */
+    int32_t pressure_hpa,  /* 930..1056 hPa, or -1 for N/A */
     int16_t humidity_pct,  /* 0..100% (2% steps), or -1 for N/A */
     int16_t wind_kt,       /* 0..60 kt (2 kt steps), or -1 for N/A */
-    uint8_t alarm_flags,   /* 6-bit mask */
+    uint8_t alarm_flags,   /* 5-bit mask (0..31) */
     uint64_t *out_p38
 );
 int ohfd_payload_aprs_telem(const uint8_t ch[4], uint8_t digital_bits, uint64_t *out_p38);
 int ohfd_payload_short_text(uint8_t category, const char *text6, uint64_t *out_p38);
-int ohfd_payload_extended_call(const char *suffix3, uint8_t caps, uint16_t aux14, uint64_t *out_p38);
-int ohfd_payload_precision_pos(
-    uint8_t lat_sub7, uint8_t lon_sub7, uint8_t course_deg6,
-    uint8_t speed_kt, uint16_t voltage_mv, int8_t temp_c, uint64_t *out_p38
+int ohfd_payload_self_spot(
+    uint16_t freq_idx,     /* 0..32321 or OHFD_FREQ_IDX_NA (0x7FFF) */
+    uint8_t  mode,         /* 0..15 (0=CW, 1=SSB, 4=OHF500, 9=JTTY, 14=OTHER, 15=QRT) */
+    uint32_t activity_ref, /* 19-bit hex-partitioned ref (OHFD_ACT_* macros) */
+    uint64_t *out_p38
 );
+int ohfd_payload_precision_pos(
+    uint8_t lat_sub7, uint8_t lon_sub7,
+    int16_t course_deg,    /* 0..359 (12 deg steps), or -1 for N/A */
+    int16_t speed_kt,      /* 0..60 kt (2 kt steps), or -1 for N/A */
+    int16_t voltage_dv,    /* 0..150 (0.5 V steps), or -1 for N/A */
+    int16_t temp_c,        /* -40..+80 C (4 C steps), or OHFD_TEMP_NA (-128) for N/A */
+    uint8_t check_in_status, /* 0..15 (0=NONE, 1=OK, 2=CAMPED, ..., 8=SOS) */
+    uint64_t *out_p38
+);
+/* Schema 7 sub-typed control plane builders (all set frame.schema = 7). */
+int ohfd_payload_page_ack(const char *target_call6, uint8_t reason, uint64_t *out_p38);
+int ohfd_payload_emcomm_sitrep(
+    uint8_t  severity,        /* 0..15 */
+    uint8_t  needs_mask,      /* 0..15 */
+    uint8_t  headcount_bucket,/* 0..15 */
+    int16_t  battery_dv,      /* 0..150 (0.5 V steps), or -1 for N/A */
+    uint16_t net_freq_idx,    /* 0..32321 or OHFD_FREQ_IDX_NA */
+    uint8_t  net_mode,        /* 0..7 */
+    uint64_t *out_p38
+);
+int ohfd_payload_extended_call(const char *suffix3, uint8_t caps, uint16_t aux11, uint64_t *out_p38);
+int ohfd_payload_raw35(uint64_t bits35, uint64_t *out_p38);
 
 /* Low-level pipeline helpers (also useful for golden-vector testing). */
 uint32_t ohfd_crc24q(const uint8_t *data, uint32_t len);

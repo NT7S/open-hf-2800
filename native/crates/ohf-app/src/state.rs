@@ -790,8 +790,8 @@ pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> S
         Some("weather") => {
             let tc = p
                 .get("temp_c")
-                .and_then(serde_json::Value::as_i64)
-                .map(|v| format!("{v}C"))
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| format!("{v:.1}C"))
                 .unwrap_or_else(|| "?".into());
             let hp = p
                 .get("pressure_hpa")
@@ -811,20 +811,59 @@ pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> S
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "[]".into())
         ),
+        Some("self_spot") => {
+            let freq = p
+                .get("freq_hz")
+                .and_then(serde_json::Value::as_u64)
+                .map(|f| format!("{:.4}MHz", f as f64 / 1e6))
+                .unwrap_or_else(|| "QRT".into());
+            let mode = p
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let act = p
+                .get("activity")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if act.is_empty() {
+                format!("SPOT {freq} {mode}")
+            } else {
+                format!("SPOT {freq} {mode} {act}")
+            }
+        }
         Some("extended_call") => format!(
             "EXT {}",
             p.get("call_suffix")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
         ),
-        Some("precision_pos") => format!(
-            "POS {}/{}",
-            p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
-            p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        Some("precision_pos") => {
+            let st = p
+                .get("check_in_status_label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("NONE");
+            let la = p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let lo = p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if st == "NONE" {
+                format!("POS {la}/{lo}")
+            } else {
+                format!("CHK {st} ({la}/{lo})")
+            }
+        }
+        Some("page_ack") => format!(
+            "PAGE {} {}",
+            p.get("target_call").and_then(serde_json::Value::as_str).unwrap_or("?"),
+            p.get("reason_label").and_then(serde_json::Value::as_str).unwrap_or("?")
+        ),
+        Some("emcomm_sitrep") => format!(
+            "EMCOMM sev={} needs=0x{:X}",
+            p.get("severity").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            p.get("needs_mask").and_then(serde_json::Value::as_u64).unwrap_or(0)
         ),
         Some("raw") => format!(
             "RAW {}",
-            p.get("bits38_hex")
+            p.get("bits35_hex")
+                .or_else(|| p.get("bits38_hex"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
         ),

@@ -221,7 +221,483 @@ impl OhfdTier {
     }
 }
 
-/// Self-describing 38-bit typed telemetry/status payload (`schema 0..=7`).
+/// One contiguous frequency-table segment for the 15-bit `OHFD` Schema 5 / 7.1 `freq_idx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OhfdFreqSegment {
+    pub band: &'static str,
+    pub start_hz: u32,
+    pub step_hz: u32,
+    pub count: u16,
+}
+
+/// Sentinel 15-bit `freq_idx` meaning no frequency / N/A (`0x7FFF`).
+pub const OHFD_FREQ_IDX_NA: u16 = 0x7FFF;
+
+/// Canonical 21-segment amateur cross-band frequency table (`160m`–`70cm`, `32,322` channels).
+///
+/// Pure integer table (zero division on microcontrollers): exact `100 Hz` steps across all HF
+/// bands `160m–12m`, `10m` CW/Digi/SSB, `6m` CW/SSB/Digi, and `2m` weak-signal (`144.000–144.350 MHz`),
+/// plus `5 kHz` / `12.5 kHz` FM simplex channels on `10m`, `6m`, `2m`, and `70cm`.
+pub const OHFD_SPOT_FREQ_SEGMENTS: &[OhfdFreqSegment] = &[
+    OhfdFreqSegment { band: "160m", start_hz:   1_800_000, step_hz:    100, count: 2_001 }, // 1.800–2.000 MHz
+    OhfdFreqSegment { band: "80m",  start_hz:   3_500_000, step_hz:    100, count: 5_001 }, // 3.500–4.000 MHz
+    OhfdFreqSegment { band: "60m",  start_hz:   5_250_000, step_hz:    100, count: 1_601 }, // 5.250–5.410 MHz
+    OhfdFreqSegment { band: "40m",  start_hz:   7_000_000, step_hz:    100, count: 3_001 }, // 7.000–7.300 MHz
+    OhfdFreqSegment { band: "30m",  start_hz:  10_100_000, step_hz:    100, count:   501 }, // 10.100–10.150 MHz
+    OhfdFreqSegment { band: "20m",  start_hz:  14_000_000, step_hz:    100, count: 3_501 }, // 14.000–14.350 MHz
+    OhfdFreqSegment { band: "17m",  start_hz:  18_068_000, step_hz:    100, count: 1_001 }, // 18.068–18.168 MHz
+    OhfdFreqSegment { band: "15m",  start_hz:  21_000_000, step_hz:    100, count: 4_501 }, // 21.000–21.450 MHz
+    OhfdFreqSegment { band: "12m",  start_hz:  24_890_000, step_hz:    100, count: 1_001 }, // 24.890–24.990 MHz
+    OhfdFreqSegment { band: "10m",  start_hz:  28_000_000, step_hz:    100, count: 2_001 }, // 28.000–28.200 MHz CW/Digi
+    OhfdFreqSegment { band: "10m",  start_hz:  28_300_000, step_hz:    100, count: 2_001 }, // 28.300–28.500 MHz SSB
+    OhfdFreqSegment { band: "10m",  start_hz:  29_500_000, step_hz:  5_000, count:    41 }, // 29.500–29.700 MHz FM
+    OhfdFreqSegment { band: "6m",   start_hz:  50_000_000, step_hz:    100, count: 1_501 }, // 50.000–50.150 MHz CW/SSB
+    OhfdFreqSegment { band: "6m",   start_hz:  50_250_000, step_hz:    100, count: 1_001 }, // 50.250–50.350 MHz Digi/SSB
+    OhfdFreqSegment { band: "6m",   start_hz:  52_500_000, step_hz:  5_000, count:    21 }, // 52.500–52.600 MHz FM
+    OhfdFreqSegment { band: "2m",   start_hz: 144_000_000, step_hz:    100, count: 3_501 }, // 144.000–144.350 MHz Weak-Sig
+    OhfdFreqSegment { band: "2m",   start_hz: 145_200_000, step_hz: 12_500, count:    33 }, // 145.200–145.600 MHz FM R1/R3
+    OhfdFreqSegment { band: "2m",   start_hz: 146_400_000, step_hz:  5_000, count:    41 }, // 146.400–146.600 MHz FM R2
+    OhfdFreqSegment { band: "2m",   start_hz: 147_420_000, step_hz:  5_000, count:    34 }, // 147.420–147.585 MHz FM R2
+    OhfdFreqSegment { band: "70cm", start_hz: 433_400_000, step_hz: 12_500, count:    17 }, // 433.400–433.600 MHz FM R1
+    OhfdFreqSegment { band: "70cm", start_hz: 446_000_000, step_hz:  5_000, count:    21 }, // 446.000–446.100 MHz FM R2
+];
+
+/// Total valid channel count in [`OHFD_SPOT_FREQ_SEGMENTS`] (`32,322`).
+pub const OHFD_SPOT_FREQ_COUNT: u16 = 32_322;
+
+/// Map an RF frequency in Hz to its nearest 15-bit `OHFD` `freq_idx` (`None` if out of band).
+pub fn ohfd_freq_hz_to_idx(freq_hz: u32) -> Option<u16> {
+    let mut base: u32 = 0;
+    for seg in OHFD_SPOT_FREQ_SEGMENTS {
+        let end_hz = seg.start_hz + ((seg.count as u32) - 1) * seg.step_hz;
+        if freq_hz >= seg.start_hz && freq_hz <= end_hz {
+            let offset = (freq_hz - seg.start_hz + seg.step_hz / 2) / seg.step_hz;
+            if offset < (seg.count as u32) {
+                return Some((base + offset) as u16);
+            }
+        }
+        base += seg.count as u32;
+    }
+    None
+}
+
+/// Map a 15-bit `OHFD` `freq_idx` back to `(band_name, freq_hz)` (`None` for N/A or reserved).
+pub fn ohfd_idx_to_band_freq_hz(idx: u16) -> Option<(&'static str, u32)> {
+    if idx >= OHFD_SPOT_FREQ_COUNT {
+        return None;
+    }
+    let mut rem = idx as u32;
+    for seg in OHFD_SPOT_FREQ_SEGMENTS {
+        if rem < (seg.count as u32) {
+            return Some((seg.band, seg.start_hz + rem * seg.step_hz));
+        }
+        rem -= seg.count as u32;
+    }
+    None
+}
+
+/// Map a 15-bit `OHFD` `freq_idx` back to its RF frequency in Hz (`None` for N/A or reserved).
+pub fn ohfd_idx_to_freq_hz(idx: u16) -> Option<u32> {
+    ohfd_idx_to_band_freq_hz(idx).map(|(_, f)| f)
+}
+
+/// Quantize a balloon altitude in meters into the 10-bit Schema 1 piecewise code:
+/// - `0..=799` → `0..=15,980 m` in `20 m` steps (U4B pico-balloon precision),
+/// - `800..=1022` → `16,000..=42,640 m` in `120 m` steps (stratospheric latex HABs),
+/// - `1023` → N/A.
+pub fn pack_balloon_altitude_m(alt_m: Option<u16>) -> u16 {
+    let Some(m) = alt_m else {
+        return 1023;
+    };
+    if m < 15_990 {
+        (((m as u32) + 10) / 20).min(799) as u16
+    } else {
+        (800 + ((m.saturating_sub(16_000) as u32) + 60) / 120).min(1022) as u16
+    }
+}
+
+/// Decode a 10-bit Schema 1 piecewise altitude code back into meters (`1023` = `None`).
+pub fn unpack_balloon_altitude_m(raw: u16) -> Option<u16> {
+    let r = raw & 0x3FF;
+    if r == 1023 {
+        None
+    } else if r < 800 {
+        Some(r * 20)
+    } else {
+        Some(16_000 + (r - 800) * 120)
+    }
+}
+
+/// Schema 1 GPS time / fix status (`5` bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OhfdBalloonGpsTime {
+    /// Live GPS fix quantized to an even UTC second (`0, 2, 4, ..., 58` stored as `even_sec`).
+    LiveEvenSec(u8),
+    /// Stale or cached GPS fix (`raw == 30`, excluded from SondeHub & live APRS position plots).
+    Stale,
+    /// No GPS lock / N/A (`raw == 31`).
+    NoFix,
+}
+
+impl OhfdBalloonGpsTime {
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::LiveEvenSec(_))
+    }
+
+    pub fn even_sec(self) -> Option<u8> {
+        match self {
+            Self::LiveEvenSec(s) => Some(s),
+            Self::Stale | Self::NoFix => None,
+        }
+    }
+}
+
+/// Top-12 non-US POTA entities with dedicated 14-bit (`0..=16,383`) blocks in Schema 5 `activity_ref`.
+pub const OHFD_POTA_TOP12_ENTITIES: [&str; 12] = [
+    "CA", "GB", "DE", "AU", "JP", "FR", "IT", "ES", "PL", "NL", "SE", "NZ",
+];
+
+/// 4-bit operating mode code for Schema 5 (`SelfSpot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OhfdSpotMode {
+    Cw = 0,
+    Ssb = 1,
+    Fm = 2,
+    Am = 3,
+    Ohf500 = 4,
+    Ohf2800 = 5,
+    Ft8 = 6,
+    Ft4 = 7,
+    Js8 = 8,
+    Jtty = 9,
+    Rtty = 10,
+    Psk = 11,
+    Olivia = 12,
+    Reserved13 = 13,
+    Other = 14,
+    Qrt = 15,
+}
+
+impl OhfdSpotMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v & 0x0F {
+            0 => Self::Cw,
+            1 => Self::Ssb,
+            2 => Self::Fm,
+            3 => Self::Am,
+            4 => Self::Ohf500,
+            5 => Self::Ohf2800,
+            6 => Self::Ft8,
+            7 => Self::Ft4,
+            8 => Self::Js8,
+            9 => Self::Jtty,
+            10 => Self::Rtty,
+            11 => Self::Psk,
+            12 => Self::Olivia,
+            13 => Self::Reserved13,
+            14 => Self::Other,
+            _ => Self::Qrt,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cw => "CW",
+            Self::Ssb => "SSB",
+            Self::Fm => "FM",
+            Self::Am => "AM",
+            Self::Ohf500 => "OHF500",
+            Self::Ohf2800 => "OHF2800",
+            Self::Ft8 => "FT8",
+            Self::Ft4 => "FT4",
+            Self::Js8 => "JS8",
+            Self::Jtty => "JTTY",
+            Self::Rtty => "RTTY",
+            Self::Psk => "PSK",
+            Self::Olivia => "OLIVIA",
+            Self::Reserved13 => "RESERVED",
+            Self::Other => "OTHER",
+            Self::Qrt => "QRT",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CW" => Some(Self::Cw),
+            "SSB" | "USB" | "LSB" => Some(Self::Ssb),
+            "FM" => Some(Self::Fm),
+            "AM" => Some(Self::Am),
+            "OHF500" | "NARROW" => Some(Self::Ohf500),
+            "OHF2800" | "WIDE" => Some(Self::Ohf2800),
+            "FT8" => Some(Self::Ft8),
+            "FT4" => Some(Self::Ft4),
+            "JS8" | "JS8CALL" => Some(Self::Js8),
+            "JTTY" => Some(Self::Jtty),
+            "RTTY" => Some(Self::Rtty),
+            "PSK" | "PSK31" | "BPSK31" => Some(Self::Psk),
+            "OLIVIA" | "MFSK" => Some(Self::Olivia),
+            "OTHER" | "SEE_TEXT" => Some(Self::Other),
+            "QRT" => Some(Self::Qrt),
+            _ => None,
+        }
+    }
+}
+
+/// 19-bit hex-partitioned program/activity reference for Schema 5 (`SelfSpot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OhfdActivityRef {
+    /// `0x00000..=0x0FFFF`: POTA US (`US-0000` .. `US-65535`).
+    PotaUs(u16),
+    /// `0x10000..=0x3FFFF`: POTA Top-12 entity (`entity_idx 0..=11`, `num 0..=16,383`).
+    PotaEntity { entity_idx: u8, num: u16 },
+    /// `0x40000..=0x4FFFF`: POTA global (entity inferred from `grid6` / callsign prefix, `0..=65,535`).
+    PotaGlobal(u16),
+    /// `0x50000..=0x7BFFF`: SOTA global summit table index (`0..=180,223`).
+    Sota(u32),
+    /// `0x7C000..=0x7EFFF`: WWFF park number (`0..=12,287`, prefix inferred from `grid6`).
+    Wwff(u16),
+    /// `0x7F000`: General CQ (no award program).
+    GeneralCq,
+    /// `0x7F001..=0x7F004`: `OHF500` narrow slot `1..=4` rendezvous.
+    Ohf500Slot(u8),
+    /// `0x7F005`: `OHF2800` wide rendezvous.
+    Ohf2800Rendezvous,
+    /// `0x7F006`: Program reference carried in paired Schema 4 (`category=1`) frame.
+    SeePairedText,
+    /// `0x7F007..=0x7FFFE`: Reserved for future award programs.
+    Reserved(u32),
+    /// `0x7FFFF`: None / N/A.
+    None,
+}
+
+impl OhfdActivityRef {
+    pub fn pack_19(self) -> Result<u32, OhfdError> {
+        match self {
+            Self::PotaUs(n) => Ok(n as u32),
+            Self::PotaEntity { entity_idx, num } => {
+                if entity_idx >= 12 || num > 0x3FFF {
+                    return Err(OhfdError::InvalidPayload(format!(
+                        "invalid POTA entity ({entity_idx}, {num})"
+                    )));
+                }
+                Ok(0x10000 | ((entity_idx as u32) << 14) | (num as u32))
+            }
+            Self::PotaGlobal(n) => Ok(0x40000 | (n as u32)),
+            Self::Sota(id) => {
+                if id > 180_223 {
+                    return Err(OhfdError::InvalidPayload(format!("SOTA id {id} > 180223")));
+                }
+                Ok(0x50000 + id)
+            }
+            Self::Wwff(n) => {
+                if n > 12_287 {
+                    return Err(OhfdError::InvalidPayload(format!("WWFF num {n} > 12287")));
+                }
+                Ok(0x7C000 + (n as u32))
+            }
+            Self::GeneralCq => Ok(0x7F000),
+            Self::Ohf500Slot(slot) => {
+                if !(1..=4).contains(&slot) {
+                    return Err(OhfdError::InvalidPayload(format!(
+                        "OHF500 slot {slot} not in 1..=4"
+                    )));
+                }
+                Ok(0x7F000 + (slot as u32))
+            }
+            Self::Ohf2800Rendezvous => Ok(0x7F005),
+            Self::SeePairedText => Ok(0x7F006),
+            Self::Reserved(raw) => {
+                if !(0x7F007..=0x7FFFE).contains(&raw) {
+                    return Err(OhfdError::InvalidPayload(format!(
+                        "reserved activity_ref 0x{raw:05X} out of range"
+                    )));
+                }
+                Ok(raw)
+            }
+            Self::None => Ok(0x7FFFF),
+        }
+    }
+
+    pub fn unpack_19(raw: u32) -> Self {
+        let v = raw & 0x7FFFF;
+        match v {
+            0x00000..=0x0FFFF => Self::PotaUs(v as u16),
+            0x10000..=0x3FFFF => Self::PotaEntity {
+                entity_idx: ((v - 0x10000) >> 14) as u8,
+                num: (v & 0x3FFF) as u16,
+            },
+            0x40000..=0x4FFFF => Self::PotaGlobal((v & 0xFFFF) as u16),
+            0x50000..=0x7BFFF => Self::Sota(v - 0x50000),
+            0x7C000..=0x7EFFF => Self::Wwff((v - 0x7C000) as u16),
+            0x7F000 => Self::GeneralCq,
+            0x7F001..=0x7F004 => Self::Ohf500Slot((v - 0x7F000) as u8),
+            0x7F005 => Self::Ohf2800Rendezvous,
+            0x7F006 => Self::SeePairedText,
+            0x7FFFF => Self::None,
+            other => Self::Reserved(other),
+        }
+    }
+
+    pub fn display_ref(self) -> String {
+        match self {
+            Self::PotaUs(n) => format!("US-{n:04}"),
+            Self::PotaEntity { entity_idx, num } => {
+                let code = OHFD_POTA_TOP12_ENTITIES
+                    .get(entity_idx as usize)
+                    .copied()
+                    .unwrap_or("XX");
+                format!("{code}-{num:04}")
+            }
+            Self::PotaGlobal(n) => format!("POTA-{n:04}"),
+            Self::Sota(id) => format!("SOTA#{id}"),
+            Self::Wwff(n) => format!("WWFF-{n:04}"),
+            Self::GeneralCq => "CQ".to_owned(),
+            Self::Ohf500Slot(s) => format!("OHF500-S{s}"),
+            Self::Ohf2800Rendezvous => "OHF2800".to_owned(),
+            Self::SeePairedText => "SEE_TEXT".to_owned(),
+            Self::Reserved(r) => format!("RSVD-0x{r:05X}"),
+            Self::None => String::new(),
+        }
+    }
+
+    /// Parse human-readable POTA/CQ/OHF500 reference strings (e.g. `"US-3186"`, `"CA-0123"`,
+    /// `"POTA-4567"`, `"SOTA#1234"`, `"WWFF-0123"`, `"CQ"`, `"OHF500-S2"`, `"OHF2800"`, `"SEE_TEXT"`).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let up = s.trim().to_ascii_uppercase();
+        if up.is_empty() || up == "NONE" {
+            return Some(Self::None);
+        }
+        if up == "CQ" {
+            return Some(Self::GeneralCq);
+        }
+        if up == "OHF2800" {
+            return Some(Self::Ohf2800Rendezvous);
+        }
+        if up == "SEE_TEXT" {
+            return Some(Self::SeePairedText);
+        }
+        if let Some(slot_s) = up.strip_prefix("OHF500-S") {
+            let slot: u8 = slot_s.parse().ok()?;
+            return (1..=4).contains(&slot).then_some(Self::Ohf500Slot(slot));
+        }
+        if let Some(id_s) = up.strip_prefix("SOTA#") {
+            let id: u32 = id_s.parse().ok()?;
+            return (id <= 180_223).then_some(Self::Sota(id));
+        }
+        if let Some(n_s) = up.strip_prefix("WWFF-") {
+            let n: u16 = n_s.parse().ok()?;
+            return (n <= 12_287).then_some(Self::Wwff(n));
+        }
+        if let Some(n_s) = up.strip_prefix("POTA-") {
+            let n: u16 = n_s.parse().ok()?;
+            return Some(Self::PotaGlobal(n));
+        }
+        if let Some((prefix, num_s)) = up.split_once('-') {
+            let num: u16 = num_s.parse().ok()?;
+            if prefix == "US" || prefix == "K" {
+                return Some(Self::PotaUs(num));
+            }
+            if let Some(idx) = OHFD_POTA_TOP12_ENTITIES.iter().position(|&e| e == prefix) {
+                if num <= 0x3FFF {
+                    return Some(Self::PotaEntity {
+                        entity_idx: idx as u8,
+                        num,
+                    });
+                }
+                return Some(Self::PotaGlobal(num));
+            }
+        }
+        None
+    }
+}
+
+/// Human-readable label for Schema 6 4-bit `check_in_status` (`0..=15`).
+pub fn ohfd_checkin_status_label(code: u8) -> &'static str {
+    match code & 0x0F {
+        0 => "NONE",
+        1 => "OK",
+        2 => "CAMPED",
+        3 => "MOVING",
+        4 => "DELAYED",
+        5 => "LOW_BATT",
+        6 => "WX_HOLD",
+        7 => "ASSIST",
+        8 => "SOS",
+        _ => "RESERVED",
+    }
+}
+
+/// Human-readable label for Schema 7.0 3-bit `reason` (`0..=7`).
+pub fn ohfd_page_ack_reason_label(code: u8) -> &'static str {
+    match code & 0x07 {
+        0 => "QSO_REQ",
+        1 => "MAIL_WAITING",
+        2 => "OHF500_NOW",
+        3 => "SKED_NOW",
+        4 => "SPOT_OK",
+        5 => "SPOT_REJECTED",
+        6 => "CHECKIN_OK",
+        _ => "EMCOMM_ACK",
+    }
+}
+
+/// Human-readable label for Schema 7.1 3-bit `net_mode` (`0..=7`).
+pub fn ohfd_emcomm_net_mode_label(code: u8) -> &'static str {
+    match code & 0x07 {
+        0 => "FM",
+        1 => "SSB",
+        2 => "CW",
+        3 => "OHF500",
+        4 => "OHF2800",
+        5 => "JS8",
+        6 => "WINLINK",
+        _ => "OTHER",
+    }
+}
+
+/// Sub-typed 35-bit control-plane payload carried inside Schema 7 (`3 b sub_id + 35 b body`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OhfdControlPayload {
+    /// Sub-type `7.0`: Wake-On-HF Direct Page & Closed-Loop ACK.
+    PageAck {
+        /// Unhashed 1..=6 char Base-38 target callsign.
+        target_call: String,
+        /// 3-bit reason (`0=QSO_REQ..7=EMCOMM_ACK`).
+        reason: u8,
+    },
+    /// Sub-type `7.1`: EmComm / Grid-Down SitRep.
+    EmcommSitrep {
+        /// 4-bit severity (`0=GREEN, 1=YELLOW, 2=ORANGE, 3=RED, 4..=15 reserved`).
+        severity: u8,
+        /// 4-bit needs bitmask (`0x1=POWER_OUT, 0x2=WATER_NEED, 0x4=MED_NEED, 0x8=COMMS_ONLY`).
+        needs_mask: u8,
+        /// 4-bit headcount bucket (`0=N/A, 1=1, 2=2, 3=3-5, 4=6-10, 5=11-25, 6=26-50, 7=51-100, 8=101-250, 9=251+`).
+        headcount_bucket: u8,
+        /// Battery voltage in decivolts (`0..=150` = `0.0..=15.0 V` in 0.5 V steps; `None` = N/A).
+        battery_dv: Option<u8>,
+        /// Optional local net frequency index (reuses Schema 5's 15-bit table; `None` = N/A).
+        net_freq_idx: Option<u16>,
+        /// 3-bit local net mode (`0=FM, 1=SSB, 2=CW, 3=OHF500, 4=OHF2800, 5=JS8, 6=WINLINK, 7=OTHER`).
+        net_mode: u8,
+    },
+    /// Sub-type `7.2`: Extended 9..=11 char compound callsign continuation (chars 9..=11 + caps + aux11).
+    ExtendedCall {
+        call_suffix: String,
+        caps: u8,
+        aux11: u16,
+    },
+    /// Sub-types `7.3..=7.6`: Reserved for post-v1.0 growth.
+    Reserved { sub_id: u8, bits35: u64 },
+    /// Sub-type `7.7`: Cleartext 35-bit experimental payload.
+    Raw { bits35: u64 },
+}
+
+/// Schema-tagged 38-bit typed telemetry/status payload (`schema 0..=7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OhfdPayload {
     /// Schema 0: Propagation beacon & station capability status.
@@ -231,36 +707,34 @@ pub enum OhfdPayload {
         /// Up to 5 chars of 6-bit text tag (e.g. `"POTA"`, `"QRP"`, `"14115"`).
         tag: String,
     },
-    /// Schema 1: High-altitude balloon / mobile tracker (single-frame U4B replacement).
+    /// Schema 1: High-altitude balloon / pico-balloon tracker (SondeHub-mergeable UTC + U4B precision).
     Balloon {
+        /// 5-bit GPS fix / quantized even UTC second (`LiveEvenSec(0..=58)`, `Stale`, or `NoFix`).
+        gps_time: OhfdBalloonGpsTime,
         /// Optional 7th & 8th Maidenhead digits (`0..=99`, `None` = not present).
         grid8_suffix: Option<u8>,
-        /// Altitude in meters (`0..=30_660` in 30 m steps, `None` = N/A).
+        /// Altitude in meters (piecewise: 20 m steps `0..=15,980 m`, 120 m steps `16,000..=42,640 m`; `None` = N/A).
         altitude_m: Option<u16>,
-        /// Temperature in Celsius (`-64..=+62` in 1 C steps, `None` = N/A).
+        /// Temperature in Celsius (`-70..=+54` in 2 C steps, `None` = N/A).
         temp_c: Option<i8>,
         /// Battery/solar voltage in millivolts (`1800..=5520` in 60 mV steps, `None` = N/A).
         voltage_mv: Option<u16>,
-        /// Groundspeed in knots (`0..=150` in 5 kt steps, `None` = N/A).
+        /// Groundspeed in knots (`0..=168` in 12 kt steps, `None` = N/A).
         speed_kt: Option<u8>,
-        /// Live GPS fix flag (distinguishes current fix from stale/pre-sunrise cache).
-        gps_live: bool,
-        /// Vertical/status auxiliary bits (`0..=3`: 0=level, 1=climbing, 2=descending, 3=float/alarm).
-        status_bits: u8,
     },
-    /// Schema 2: Weather / remote repeater / solar site monitor.
+    /// Schema 2: Weather / remote repeater / solar site monitor (`0.5 °C` temp, `930–1056 hPa`).
     Weather {
         /// Supply voltage in decivolts (`0..=252` = `0.0..=25.2 V` in 0.2 V steps, `None` = N/A).
         voltage_dv: Option<u8>,
-        /// Temperature in Celsius (`-45..=+81` in 1 C steps, `None` = N/A).
-        temp_c: Option<i8>,
-        /// Barometric pressure in hPa (`920..=1046` in 1 hPa steps, `None` = N/A).
+        /// Temperature in tenths of a degree Celsius (`-450..=+820` = `-45.0..=+82.0 °C`, quantized to 0.5 °C steps; `None` = N/A).
+        temp_tenths_c: Option<i16>,
+        /// Barometric pressure in hPa (`930..=1056` in 1 hPa steps, `None` = N/A).
         pressure_hpa: Option<u16>,
         /// Relative humidity percent (`0..=100` in 2% steps, `None` = N/A).
         humidity_pct: Option<u8>,
         /// Wind speed in knots (`0..=60` in 2 kt steps, `None` = N/A).
         wind_kt: Option<u8>,
-        /// 6-bit health/alarm mask (`MAINS_OK`, `SOLAR_CHG`, `LOW_BATT`, `TEMP_ALM`, `TAMPER`, `AUX`).
+        /// 5-bit health/alarm mask (`0..=31`: `MAINS_OK`, `SOLAR_CHG`, `LOW_BATT`, `TEMP_ALM`, `AUX_ALM`).
         alarm_flags: u8,
     },
     /// Schema 3: Generic APRS `T#` telemetry (4 × 8-bit channels + 6 digital status bits).
@@ -273,29 +747,38 @@ pub enum OhfdPayload {
         category: u8,
         text: String,
     },
-    /// Schema 5: Extended 9–11 char compound callsign continuation (chars 9..=11 + caps + aux14).
-    ExtendedCall {
-        call_suffix: String,
-        caps: u8,
-        aux14: u16,
+    /// Schema 5: Universal cross-band Self-Spot & Rendezvous (`160m–70cm`, 4-bit mode, 19-bit POTA/SOTA/WWFF/CQ ref).
+    SelfSpot {
+        /// 15-bit cross-band frequency index (`0..=32,321`; `None` encodes `0x7FFF` = N/A).
+        freq_idx: Option<u16>,
+        /// 4-bit operating mode (`CW`, `SSB`, `OHF500`, `JTTY`, `OTHER`, `QRT`, ...).
+        mode: OhfdSpotMode,
+        /// 19-bit hex-partitioned program/activity reference.
+        activity: OhfdActivityRef,
     },
-    /// Schema 6: High-precision sub-subsquare position + course/speed/voltage/temp.
+    /// Schema 6: High-precision sub-subsquare position + HF Check-In status.
     PrecisionPos {
         lat_sub7: u8,
         lon_sub7: u8,
-        course_deg6: u8,
-        speed_kt: u8,
-        voltage_mv: u16,
-        temp_c: i8,
+        /// Compass course in degrees (`0..=348` in 12° steps; `None` = N/A).
+        course_deg: Option<u16>,
+        /// Speed in knots (`0..=60` in 2 kt steps; `None` = N/A).
+        speed_kt: Option<u8>,
+        /// Supply voltage in decivolts (`0..=150` = `0.0..=15.0 V` in 0.5 V steps; `None` = N/A).
+        voltage_dv: Option<u8>,
+        /// Temperature in Celsius (`-40..=+80` in 4 °C steps; `None` = N/A).
+        temp_c: Option<i8>,
+        /// 4-bit HF Check-In status (`0=NONE, 1=OK, 2=CAMPED, 3=MOVING, 4=DELAYED, 5=LOW_BATT, 6=WX_HOLD, 7=ASSIST, 8=SOS`).
+        check_in_status: u8,
     },
-    /// Schema 7: Raw 38-bit user experimental payload.
-    Raw { bits38: u64 },
+    /// Schema 7: Sub-typed control plane (`3 b sub_id + 35 b body`).
+    Control(OhfdControlPayload),
 }
 
 /// Complete decoded or to-be-transmitted `OHFD` frame (`120` information bits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OhfdFrame {
-    /// Callsign (`1..=8` chars `[0-9A-Z/]`, or up to `11` chars when using `ExtendedCall`).
+    /// Callsign (`1..=8` chars `[0-9A-Z/]`, or up to `11` chars when using Schema `7.2` `ExtendedCall`).
     pub callsign: String,
     /// Native SSID (`0..=15`).
     pub ssid: u8,
@@ -310,10 +793,12 @@ pub struct OhfdFrame {
 }
 
 impl OhfdFrame {
-    /// Full display callsign including any `ExtendedCall` suffix and `-SSID`.
+    /// Full display callsign including any Schema `7.2` `ExtendedCall` suffix and `-SSID`.
     pub fn full_callsign(&self) -> String {
         let mut s = self.callsign.clone();
-        if let OhfdPayload::ExtendedCall { call_suffix, .. } = &self.payload {
+        if let OhfdPayload::Control(OhfdControlPayload::ExtendedCall { call_suffix, .. }) =
+            &self.payload
+        {
             s.push_str(call_suffix);
         }
         if self.ssid > 0 {
@@ -520,14 +1005,23 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
             (0, ((*caps as u64) << 30) | tag30)
         }
         OhfdPayload::Balloon {
+            gps_time,
             grid8_suffix,
             altitude_m,
             temp_c,
             voltage_mv,
             speed_kt,
-            gps_live,
-            status_bits,
         } => {
+            let gt = match gps_time {
+                OhfdBalloonGpsTime::LiveEvenSec(sec) if *sec <= 59 => (*sec / 2) as u64,
+                OhfdBalloonGpsTime::LiveEvenSec(sec) => {
+                    return Err(OhfdError::InvalidPayload(format!(
+                        "gps_even_sec {sec} > 59"
+                    )));
+                }
+                OhfdBalloonGpsTime::Stale => 30,
+                OhfdBalloonGpsTime::NoFix => 31,
+            };
             let g8 = match grid8_suffix {
                 Some(v) if *v <= 99 => *v as u64,
                 Some(v) => {
@@ -537,36 +1031,25 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
                 }
                 None => 127,
             };
-            let alt = match altitude_m {
-                Some(m) => ((*m as u64 + 15) / 30).min(1022),
-                None => 1023,
-            };
+            let alt = pack_balloon_altitude_m(*altitude_m) as u64;
             let temp = match temp_c {
-                Some(t) => ((*t).clamp(-64, 62) as i16 + 64) as u64,
-                None => 127,
+                Some(t) => (((*t).clamp(-70, 54) as i16 + 70 + 1) / 2).min(62) as u64,
+                None => 63,
             };
             let volt = match voltage_mv {
                 Some(mv) => (((*mv).clamp(1800, 5520) - 1800 + 30) / 60).min(62) as u64,
                 None => 63,
             };
             let spd = match speed_kt {
-                Some(kt) => ((*kt as u64 + 2) / 5).min(30),
-                None => 31,
+                Some(kt) => ((*kt as u64 + 6) / 12).min(14),
+                None => 15,
             };
-            let gl = u64::from(*gps_live);
-            let st = (*status_bits & 0x03) as u64;
-            let val = (g8 << 31)
-                | (alt << 21)
-                | (temp << 14)
-                | (volt << 8)
-                | (spd << 3)
-                | (gl << 2)
-                | st;
+            let val = (gt << 33) | (g8 << 26) | (alt << 16) | (temp << 10) | (volt << 4) | spd;
             (1, val)
         }
         OhfdPayload::Weather {
             voltage_dv,
-            temp_c,
+            temp_tenths_c,
             pressure_hpa,
             humidity_pct,
             wind_kt,
@@ -576,12 +1059,15 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
                 Some(dv) => (*dv as u64).div_ceil(2).min(126),
                 None => 127,
             };
-            let t = match temp_c {
-                Some(c) => ((*c).clamp(-45, 81) as i16 + 45) as u64,
-                None => 127,
+            let t = match temp_tenths_c {
+                Some(t10) => {
+                    let shifted = ((*t10).clamp(-450, 820) + 450) as u64;
+                    ((shifted + 2) / 5).min(254)
+                }
+                None => 255,
             };
             let p = match pressure_hpa {
-                Some(h) => ((*h).clamp(920, 1046) - 920) as u64,
+                Some(h) => ((*h).clamp(930, 1056) - 930) as u64,
                 None => 127,
             };
             let h = match humidity_pct {
@@ -592,8 +1078,8 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
                 Some(kt) => (*kt as u64).div_ceil(2).min(30),
                 None => 31,
             };
-            let alm = (*alarm_flags & 0x3F) as u64;
-            let val = (v << 31) | (t << 24) | (p << 17) | (h << 11) | (w << 6) | alm;
+            let alm = (*alarm_flags & 0x1F) as u64;
+            let val = (v << 31) | (t << 23) | (p << 16) | (h << 10) | (w << 5) | alm;
             (2, val)
         }
         OhfdPayload::AprsTelemetry { ch, digital_bits } => {
@@ -608,33 +1094,127 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
             let txt36 = pack_text6(text, 6)?;
             (4, (((*category & 0x03) as u64) << 36) | txt36)
         }
-        OhfdPayload::ExtendedCall {
-            call_suffix,
-            caps,
-            aux14,
+        OhfdPayload::SelfSpot {
+            freq_idx,
+            mode,
+            activity,
         } => {
-            let suf16 = pack_base38(call_suffix, 3)?;
-            let val = (suf16 << 22) | ((*caps as u64) << 14) | ((*aux14 & 0x3FFF) as u64);
-            (5, val)
+            let fi = match freq_idx {
+                Some(i) if *i < OHFD_SPOT_FREQ_COUNT => *i as u64,
+                Some(i) => {
+                    return Err(OhfdError::InvalidPayload(format!(
+                        "freq_idx {i} >= {OHFD_SPOT_FREQ_COUNT}"
+                    )));
+                }
+                None => OHFD_FREQ_IDX_NA as u64,
+            };
+            let m4 = (mode.as_u8() & 0x0F) as u64;
+            let act19 = activity.pack_19()? as u64;
+            (5, (fi << 23) | (m4 << 19) | act19)
         }
         OhfdPayload::PrecisionPos {
             lat_sub7,
             lon_sub7,
-            course_deg6,
+            course_deg,
             speed_kt,
-            voltage_mv,
+            voltage_dv,
             temp_c,
+            check_in_status,
         } => {
             let la = (*lat_sub7 & 0x7F) as u64;
             let lo = (*lon_sub7 & 0x7F) as u64;
-            let crs = (*course_deg6 & 0x3F) as u64;
-            let spd = (*speed_kt & 0x3F) as u64;
-            let volt = (((*voltage_mv).clamp(1800, 5580) - 1800 + 30) / 60).min(63) as u64;
-            let tmp = (((*temp_c).clamp(-64, 62) as i16 + 64) / 2).min(63) as u64;
-            let val = (la << 31) | (lo << 24) | (crs << 18) | (spd << 12) | (volt << 6) | tmp;
+            let crs = match course_deg {
+                Some(deg) => ((((*deg % 360) + 6) / 12) % 30) as u64,
+                None => 31,
+            };
+            let spd = match speed_kt {
+                Some(kt) => (*kt as u64).div_ceil(2).min(30),
+                None => 31,
+            };
+            let volt = match voltage_dv {
+                Some(dv) => ((*dv as u64 + 2) / 5).min(30),
+                None => 31,
+            };
+            let tmp = match temp_c {
+                Some(c) => (((*c).clamp(-40, 80) as i16 + 40 + 2) / 4).min(30) as u64,
+                None => 31,
+            };
+            let cis = (*check_in_status & 0x0F) as u64;
+            let val = (la << 31)
+                | (lo << 24)
+                | (crs << 19)
+                | (spd << 14)
+                | (volt << 9)
+                | (tmp << 4)
+                | cis;
             (6, val)
         }
-        OhfdPayload::Raw { bits38 } => (7, *bits38 & ((1u64 << 38) - 1)),
+        OhfdPayload::Control(ctrl) => {
+            let (sub_id, body35): (u64, u64) = match ctrl {
+                OhfdControlPayload::PageAck {
+                    target_call,
+                    reason,
+                } => {
+                    let clean = target_call.trim().to_ascii_uppercase();
+                    if clean.is_empty() || clean.len() > 6 {
+                        return Err(OhfdError::InvalidCallsign(target_call.clone()));
+                    }
+                    let call32 = pack_base38(&clean, 6)?;
+                    (0, (call32 << 3) | ((*reason & 0x07) as u64))
+                }
+                OhfdControlPayload::EmcommSitrep {
+                    severity,
+                    needs_mask,
+                    headcount_bucket,
+                    battery_dv,
+                    net_freq_idx,
+                    net_mode,
+                } => {
+                    let sev = (*severity & 0x0F) as u64;
+                    let needs = (*needs_mask & 0x0F) as u64;
+                    let hc = (*headcount_bucket & 0x0F) as u64;
+                    let batt = match battery_dv {
+                        Some(dv) => ((*dv as u64 + 2) / 5).min(30),
+                        None => 31,
+                    };
+                    let nfi = match net_freq_idx {
+                        Some(i) if *i < OHFD_SPOT_FREQ_COUNT => *i as u64,
+                        Some(i) => {
+                            return Err(OhfdError::InvalidPayload(format!(
+                                "net_freq_idx {i} >= {OHFD_SPOT_FREQ_COUNT}"
+                            )));
+                        }
+                        None => OHFD_FREQ_IDX_NA as u64,
+                    };
+                    let nm = (*net_mode & 0x07) as u64;
+                    (
+                        1,
+                        (sev << 31) | (needs << 27) | (hc << 23) | (batt << 18) | (nfi << 3) | nm,
+                    )
+                }
+                OhfdControlPayload::ExtendedCall {
+                    call_suffix,
+                    caps,
+                    aux11,
+                } => {
+                    let suf16 = pack_base38(call_suffix, 3)?;
+                    (
+                        2,
+                        (suf16 << 19) | ((*caps as u64) << 11) | ((*aux11 & 0x7FF) as u64),
+                    )
+                }
+                OhfdControlPayload::Reserved { sub_id, bits35 } => {
+                    if !(3..=6).contains(sub_id) {
+                        return Err(OhfdError::InvalidPayload(format!(
+                            "reserved control sub_id {sub_id} must be 3..=6"
+                        )));
+                    }
+                    (*sub_id as u64, *bits35 & ((1u64 << 35) - 1))
+                }
+                OhfdControlPayload::Raw { bits35 } => (7, *bits35 & ((1u64 << 35) - 1)),
+            };
+            (7, (sub_id << 35) | (body35 & ((1u64 << 35) - 1)))
+        }
     };
 
     let mut w = BitWriter15::new();
@@ -681,7 +1261,13 @@ pub fn unpack_ohfd_frame(raw: &[u8; OHFD_INFO_BYTES]) -> Result<OhfdFrame, OhfdE
             tag: unpack_text6(p38 & ((1u64 << 30) - 1), 5),
         },
         1 => {
-            let g8_raw = ((p38 >> 31) & 0x7F) as u8;
+            let gt_raw = ((p38 >> 33) & 0x1F) as u8;
+            let gps_time = match gt_raw {
+                0..=29 => OhfdBalloonGpsTime::LiveEvenSec(gt_raw * 2),
+                30 => OhfdBalloonGpsTime::Stale,
+                _ => OhfdBalloonGpsTime::NoFix,
+            };
+            let g8_raw = ((p38 >> 26) & 0x7F) as u8;
             let grid8_suffix = if g8_raw == 127 {
                 None
             } else if g8_raw <= 99 {
@@ -689,58 +1275,51 @@ pub fn unpack_ohfd_frame(raw: &[u8; OHFD_INFO_BYTES]) -> Result<OhfdFrame, OhfdE
             } else {
                 return Err(OhfdError::InvalidPayload(format!("invalid grid8 {g8_raw}")));
             };
-            let alt_raw = ((p38 >> 21) & 0x3FF) as u16;
-            let altitude_m = if alt_raw == 1023 {
+            let alt_raw = ((p38 >> 16) & 0x3FF) as u16;
+            let altitude_m = unpack_balloon_altitude_m(alt_raw);
+            let temp_raw = ((p38 >> 10) & 0x3F) as u8;
+            let temp_c = if temp_raw == 63 {
                 None
             } else {
-                Some(alt_raw * 30)
+                Some(((temp_raw as i16) * 2 - 70) as i8)
             };
-            let temp_raw = ((p38 >> 14) & 0x7F) as u8;
-            let temp_c = if temp_raw == 127 {
-                None
-            } else {
-                Some((temp_raw as i16 - 64) as i8)
-            };
-            let volt_raw = ((p38 >> 8) & 0x3F) as u16;
+            let volt_raw = ((p38 >> 4) & 0x3F) as u16;
             let voltage_mv = if volt_raw == 63 {
                 None
             } else {
                 Some(1800 + volt_raw * 60)
             };
-            let spd_raw = ((p38 >> 3) & 0x1F) as u8;
-            let speed_kt = if spd_raw == 31 {
+            let spd_raw = (p38 & 0x0F) as u8;
+            let speed_kt = if spd_raw == 15 {
                 None
             } else {
-                Some(spd_raw * 5)
+                Some(spd_raw * 12)
             };
-            let gps_live = ((p38 >> 2) & 1) != 0;
-            let status_bits = (p38 & 0x03) as u8;
             OhfdPayload::Balloon {
+                gps_time,
                 grid8_suffix,
                 altitude_m,
                 temp_c,
                 voltage_mv,
                 speed_kt,
-                gps_live,
-                status_bits,
             }
         }
         2 => {
             let v_raw = ((p38 >> 31) & 0x7F) as u8;
             let voltage_dv = if v_raw == 127 { None } else { Some(v_raw * 2) };
-            let t_raw = ((p38 >> 24) & 0x7F) as u8;
-            let temp_c = if t_raw == 127 {
+            let t_raw = ((p38 >> 23) & 0xFF) as u16;
+            let temp_tenths_c = if t_raw == 255 {
                 None
             } else {
-                Some((t_raw as i16 - 45) as i8)
+                Some((t_raw as i16) * 5 - 450)
             };
-            let p_raw = ((p38 >> 17) & 0x7F) as u16;
+            let p_raw = ((p38 >> 16) & 0x7F) as u16;
             let pressure_hpa = if p_raw == 127 {
                 None
             } else {
-                Some(920 + p_raw)
+                Some(930 + p_raw)
             };
-            let h_raw = ((p38 >> 11) & 0x3F) as u8;
+            let h_raw = ((p38 >> 10) & 0x3F) as u8;
             let humidity_pct = if h_raw == 63 {
                 None
             } else if h_raw <= 50 {
@@ -748,12 +1327,12 @@ pub fn unpack_ohfd_frame(raw: &[u8; OHFD_INFO_BYTES]) -> Result<OhfdFrame, OhfdE
             } else {
                 return Err(OhfdError::InvalidPayload(format!("invalid rh {h_raw}")));
             };
-            let w_raw = ((p38 >> 6) & 0x1F) as u8;
+            let w_raw = ((p38 >> 5) & 0x1F) as u8;
             let wind_kt = if w_raw == 31 { None } else { Some(w_raw * 2) };
-            let alarm_flags = (p38 & 0x3F) as u8;
+            let alarm_flags = (p38 & 0x1F) as u8;
             OhfdPayload::Weather {
                 voltage_dv,
-                temp_c,
+                temp_tenths_c,
                 pressure_hpa,
                 humidity_pct,
                 wind_kt,
@@ -774,23 +1353,121 @@ pub fn unpack_ohfd_frame(raw: &[u8; OHFD_INFO_BYTES]) -> Result<OhfdFrame, OhfdE
             text: unpack_text6(p38 & ((1u64 << 36) - 1), 6),
         },
         5 => {
-            let suf16 = (p38 >> 22) & 0xFFFF;
-            let call_suffix = unpack_base38_canonical(suf16, 3, false)?;
-            OhfdPayload::ExtendedCall {
-                call_suffix,
-                caps: ((p38 >> 14) & 0xFF) as u8,
-                aux14: (p38 & 0x3FFF) as u16,
+            let fi_raw = ((p38 >> 23) & 0x7FFF) as u16;
+            let freq_idx = if fi_raw == OHFD_FREQ_IDX_NA {
+                None
+            } else if fi_raw < OHFD_SPOT_FREQ_COUNT {
+                Some(fi_raw)
+            } else {
+                return Err(OhfdError::InvalidPayload(format!(
+                    "reserved freq_idx {fi_raw}"
+                )));
+            };
+            let mode = OhfdSpotMode::from_u8(((p38 >> 19) & 0x0F) as u8);
+            let activity = OhfdActivityRef::unpack_19((p38 & 0x7FFFF) as u32);
+            OhfdPayload::SelfSpot {
+                freq_idx,
+                mode,
+                activity,
             }
         }
-        6 => OhfdPayload::PrecisionPos {
-            lat_sub7: ((p38 >> 31) & 0x7F) as u8,
-            lon_sub7: ((p38 >> 24) & 0x7F) as u8,
-            course_deg6: ((p38 >> 18) & 0x3F) as u8,
-            speed_kt: ((p38 >> 12) & 0x3F) as u8,
-            voltage_mv: 1800 + (((p38 >> 6) & 0x3F) as u16) * 60,
-            temp_c: (((p38 & 0x3F) as i16) * 2 - 64) as i8,
-        },
-        7 => OhfdPayload::Raw { bits38: p38 },
+        6 => {
+            let lat_sub7 = ((p38 >> 31) & 0x7F) as u8;
+            let lon_sub7 = ((p38 >> 24) & 0x7F) as u8;
+            let crs_raw = ((p38 >> 19) & 0x1F) as u16;
+            let course_deg = if crs_raw == 31 {
+                None
+            } else if crs_raw < 30 {
+                Some(crs_raw * 12)
+            } else {
+                return Err(OhfdError::InvalidPayload(format!(
+                    "reserved course_deg raw {crs_raw}"
+                )));
+            };
+            let spd_raw = ((p38 >> 14) & 0x1F) as u8;
+            let speed_kt = if spd_raw == 31 {
+                None
+            } else {
+                Some(spd_raw * 2)
+            };
+            let v_raw = ((p38 >> 9) & 0x1F) as u8;
+            let voltage_dv = if v_raw == 31 { None } else { Some(v_raw * 5) };
+            let t_raw = ((p38 >> 4) & 0x1F) as u8;
+            let temp_c = if t_raw == 31 {
+                None
+            } else {
+                Some(((t_raw as i16) * 4 - 40) as i8)
+            };
+            let check_in_status = (p38 & 0x0F) as u8;
+            OhfdPayload::PrecisionPos {
+                lat_sub7,
+                lon_sub7,
+                course_deg,
+                speed_kt,
+                voltage_dv,
+                temp_c,
+                check_in_status,
+            }
+        }
+        7 => {
+            let sub_id = ((p38 >> 35) & 0x07) as u8;
+            let body35 = p38 & ((1u64 << 35) - 1);
+            let ctrl = match sub_id {
+                0 => {
+                    let call32 = (body35 >> 3) & 0xFFFF_FFFF;
+                    let target_call = unpack_base38_canonical(call32, 6, true)?;
+                    let reason = (body35 & 0x07) as u8;
+                    OhfdControlPayload::PageAck {
+                        target_call,
+                        reason,
+                    }
+                }
+                1 => {
+                    let severity = ((body35 >> 31) & 0x0F) as u8;
+                    let needs_mask = ((body35 >> 27) & 0x0F) as u8;
+                    let headcount_bucket = ((body35 >> 23) & 0x0F) as u8;
+                    let batt_raw = ((body35 >> 18) & 0x1F) as u8;
+                    let battery_dv = if batt_raw == 31 {
+                        None
+                    } else {
+                        Some(batt_raw * 5)
+                    };
+                    let nfi_raw = ((body35 >> 3) & 0x7FFF) as u16;
+                    let net_freq_idx = if nfi_raw == OHFD_FREQ_IDX_NA {
+                        None
+                    } else if nfi_raw < OHFD_SPOT_FREQ_COUNT {
+                        Some(nfi_raw)
+                    } else {
+                        return Err(OhfdError::InvalidPayload(format!(
+                            "reserved net_freq_idx {nfi_raw}"
+                        )));
+                    };
+                    let net_mode = (body35 & 0x07) as u8;
+                    OhfdControlPayload::EmcommSitrep {
+                        severity,
+                        needs_mask,
+                        headcount_bucket,
+                        battery_dv,
+                        net_freq_idx,
+                        net_mode,
+                    }
+                }
+                2 => {
+                    let suf16 = (body35 >> 19) & 0xFFFF;
+                    let call_suffix = unpack_base38_canonical(suf16, 3, false)?;
+                    let caps = ((body35 >> 11) & 0xFF) as u8;
+                    let aux11 = (body35 & 0x7FF) as u16;
+                    OhfdControlPayload::ExtendedCall {
+                        call_suffix,
+                        caps,
+                        aux11,
+                    }
+                }
+                3..=6 => OhfdControlPayload::Reserved { sub_id, bits35: body35 },
+                _ => OhfdControlPayload::Raw { bits35: body35 },
+            };
+            OhfdPayload::Control(ctrl)
+        }
         _ => unreachable!(),
     };
 
@@ -3124,13 +3801,12 @@ mod tests {
                 power_dbm: Some(-10),
                 seq: 7,
                 payload: OhfdPayload::Balloon {
+                    gps_time: OhfdBalloonGpsTime::LiveEvenSec(46),
                     grid8_suffix: Some(47),
                     altitude_m: Some(12_360),
                     temp_c: Some(-52),
                     voltage_mv: Some(3_420),
-                    speed_kt: Some(85),
-                    gps_live: true,
-                    status_bits: 1,
+                    speed_kt: Some(84),
                 },
             },
             OhfdFrame {
@@ -3141,8 +3817,8 @@ mod tests {
                 seq: 0,
                 payload: OhfdPayload::Weather {
                     voltage_dv: Some(128),
-                    temp_c: Some(-12),
-                    pressure_hpa: Some(1013),
+                    temp_tenths_c: Some(-125), // -12.5 C
+                    pressure_hpa: Some(1052),  // high-pressure Arctic ridge (>1046!)
                     humidity_pct: Some(68),
                     wind_kt: Some(14),
                     alarm_flags: 0x05,
@@ -3171,15 +3847,15 @@ mod tests {
                 },
             },
             OhfdFrame {
-                callsign: "VP2E/W1A".to_owned(),
-                ssid: 15,
-                grid: Some("FK88lf".to_owned()),
+                callsign: "NT7S/P".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kc".to_owned()),
                 power_dbm: Some(37),
                 seq: 1,
-                payload: OhfdPayload::ExtendedCall {
-                    call_suffix: "B/P".to_owned(),
-                    caps: 0x41,
-                    aux14: 0x1234,
+                payload: OhfdPayload::SelfSpot {
+                    freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                    mode: OhfdSpotMode::Cw,
+                    activity: OhfdActivityRef::PotaUs(3186),
                 },
             },
             OhfdFrame {
@@ -3191,11 +3867,50 @@ mod tests {
                 payload: OhfdPayload::PrecisionPos {
                     lat_sub7: 77,
                     lon_sub7: 31,
-                    course_deg6: 45,
-                    speed_kt: 18,
-                    voltage_mv: 4_140,
-                    temp_c: 14,
+                    course_deg: Some(264),
+                    speed_kt: Some(18),
+                    voltage_dv: Some(125),
+                    temp_c: Some(12),
+                    check_in_status: 2, // CAMPED
                 },
+            },
+            OhfdFrame {
+                callsign: "K7ACK".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kb".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::PageAck {
+                    target_call: "NT7S".to_owned(),
+                    reason: 4, // SPOT_OK
+                }),
+            },
+            OhfdFrame {
+                callsign: "W7EM".to_owned(),
+                ssid: 1,
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(30),
+                seq: 2,
+                payload: OhfdPayload::Control(OhfdControlPayload::EmcommSitrep {
+                    severity: 2,
+                    needs_mask: 0x05,
+                    headcount_bucket: 4,
+                    battery_dv: Some(120),
+                    net_freq_idx: ohfd_freq_hz_to_idx(146_520_000),
+                    net_mode: 0, // FM
+                }),
+            },
+            OhfdFrame {
+                callsign: "VP2E/W1A".to_owned(),
+                ssid: 15,
+                grid: Some("FK88lf".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::ExtendedCall {
+                    call_suffix: "B/P".to_owned(),
+                    caps: 0x41,
+                    aux11: 0x523,
+                }),
             },
             OhfdFrame {
                 callsign: "K1ABC/P".to_owned(),
@@ -3203,9 +3918,9 @@ mod tests {
                 grid: Some("FN42gv".to_owned()),
                 power_dbm: Some(0),
                 seq: 6,
-                payload: OhfdPayload::Raw {
-                    bits38: 0x2A_55AA_1234,
-                },
+                payload: OhfdPayload::Control(OhfdControlPayload::Raw {
+                    bits35: 0x5_55AA_1234,
+                }),
             },
         ];
 
@@ -3213,10 +3928,41 @@ mod tests {
             let packed = pack_ohfd_frame(&f).expect("pack");
             let unpacked = unpack_ohfd_frame(&packed).expect("unpack");
             assert_eq!(unpacked, f);
-            if matches!(f.payload, OhfdPayload::ExtendedCall { .. }) {
+            if matches!(
+                f.payload,
+                OhfdPayload::Control(OhfdControlPayload::ExtendedCall { .. })
+            ) {
                 assert_eq!(unpacked.full_callsign(), "VP2E/W1AB/P-15");
             }
         }
+
+        // Verify exact 15-bit cross-band table count & key frequencies (HF + 2m CW/SSB/FM + 70cm FM)
+        let total: usize = OHFD_SPOT_FREQ_SEGMENTS.iter().map(|s| s.count as usize).sum();
+        assert_eq!(total, OHFD_SPOT_FREQ_COUNT as usize);
+        for &(hz, band) in &[
+            (1_810_000, "160m"),
+            (7_032_500, "40m"),
+            (14_062_300, "20m"),
+            (28_400_000, "10m"),
+            (50_125_000, "6m"),
+            (52_525_000, "6m"),
+            (144_050_200, "2m"),
+            (144_200_000, "2m"),
+            (145_500_000, "2m"),
+            (146_520_000, "2m"),
+            (433_500_000, "70cm"),
+            (446_000_000, "70cm"),
+        ] {
+            let idx = ohfd_freq_hz_to_idx(hz).expect("freq in table");
+            assert_eq!(ohfd_idx_to_band_freq_hz(idx), Some((band, hz)));
+        }
+        // Piecewise balloon altitude precision check (20 m below 16 km, 120 m above 16 km)
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(Some(12_340))), Some(12_340));
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(Some(15_980))), Some(15_980));
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(Some(16_000))), Some(16_000));
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(Some(35_200))), Some(35_200));
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(Some(42_640))), Some(42_640));
+        assert_eq!(unpack_balloon_altitude_m(pack_balloon_altitude_m(None)), None);
     }
 
     #[test]
@@ -3228,13 +3974,12 @@ mod tests {
             power_dbm: Some(10),
             seq: 5,
             payload: OhfdPayload::Balloon {
+                gps_time: OhfdBalloonGpsTime::LiveEvenSec(12),
                 grid8_suffix: Some(42),
                 altitude_m: Some(11_400),
                 temp_c: Some(-48),
                 voltage_mv: Some(3_480),
-                speed_kt: Some(65),
-                gps_live: true,
-                status_bits: 0,
+                speed_kt: Some(60),
             },
         };
         let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
@@ -3490,7 +4235,7 @@ mod tests {
             seq: 2,
             payload: OhfdPayload::Weather {
                 voltage_dv: Some(48),
-                temp_c: Some(15),
+                temp_tenths_c: Some(150),
                 pressure_hpa: Some(1013),
                 humidity_pct: Some(50),
                 wind_kt: Some(6),

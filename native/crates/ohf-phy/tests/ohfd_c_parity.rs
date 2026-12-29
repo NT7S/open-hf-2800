@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use ohf_phy::{encode_ohfd_symbols, OhfdFrame, OhfdPayload, OhfdTier};
+use ohf_phy::{
+    encode_ohfd_symbols, ohfd_freq_hz_to_idx, OhfdActivityRef, OhfdBalloonGpsTime,
+    OhfdControlPayload, OhfdFrame, OhfdPayload, OhfdSpotMode, OhfdTier,
+};
 
 #[test]
 fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
@@ -80,13 +83,12 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
                 power_dbm: Some(-10),
                 seq: 7,
                 payload: OhfdPayload::Balloon {
+                    gps_time: OhfdBalloonGpsTime::LiveEvenSec(46),
                     grid8_suffix: Some(47),
                     altitude_m: Some(12_360),
                     temp_c: Some(-52),
                     voltage_mv: Some(3_420),
-                    speed_kt: Some(85),
-                    gps_live: true,
-                    status_bits: 1,
+                    speed_kt: Some(84),
                 },
             },
             OhfdTier::Ohfd60,
@@ -100,8 +102,8 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
                 seq: 0,
                 payload: OhfdPayload::Weather {
                     voltage_dv: Some(128),
-                    temp_c: Some(-12),
-                    pressure_hpa: Some(1013),
+                    temp_tenths_c: Some(-125),
+                    pressure_hpa: Some(1052),
                     humidity_pct: Some(68),
                     wind_kt: Some(14),
                     alarm_flags: 0x05,
@@ -139,18 +141,18 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
         ),
         (
             OhfdFrame {
-                callsign: "VP2E/W1A".to_owned(),
-                ssid: 15,
-                grid: Some("FK88lf".to_owned()),
+                callsign: "NT7S/P".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kc".to_owned()),
                 power_dbm: Some(37),
                 seq: 1,
-                payload: OhfdPayload::ExtendedCall {
-                    call_suffix: "B/P".to_owned(),
-                    caps: 0x41,
-                    aux14: 0x1234,
+                payload: OhfdPayload::SelfSpot {
+                    freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                    mode: OhfdSpotMode::Cw,
+                    activity: OhfdActivityRef::PotaUs(3186),
                 },
             },
-            OhfdTier::Ohfd120,
+            OhfdTier::Ohfd30,
         ),
         (
             OhfdFrame {
@@ -162,13 +164,61 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
                 payload: OhfdPayload::PrecisionPos {
                     lat_sub7: 77,
                     lon_sub7: 31,
-                    course_deg6: 45,
-                    speed_kt: 18,
-                    voltage_mv: 4_140,
-                    temp_c: 14,
+                    course_deg: Some(264),
+                    speed_kt: Some(18),
+                    voltage_dv: Some(125),
+                    temp_c: Some(12),
+                    check_in_status: 2,
                 },
             },
             OhfdTier::Ohfd30,
+        ),
+        (
+            OhfdFrame {
+                callsign: "K7ACK".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kb".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::PageAck {
+                    target_call: "NT7S".to_owned(),
+                    reason: 4,
+                }),
+            },
+            OhfdTier::Ohfd30,
+        ),
+        (
+            OhfdFrame {
+                callsign: "W7EM".to_owned(),
+                ssid: 1,
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(30),
+                seq: 2,
+                payload: OhfdPayload::Control(OhfdControlPayload::EmcommSitrep {
+                    severity: 2,
+                    needs_mask: 0x05,
+                    headcount_bucket: 4,
+                    battery_dv: Some(120),
+                    net_freq_idx: ohfd_freq_hz_to_idx(146_520_000),
+                    net_mode: 0,
+                }),
+            },
+            OhfdTier::Ohfd60,
+        ),
+        (
+            OhfdFrame {
+                callsign: "VP2E/W1A".to_owned(),
+                ssid: 15,
+                grid: Some("FK88lf".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::ExtendedCall {
+                    call_suffix: "B/P".to_owned(),
+                    caps: 0x41,
+                    aux11: 0x523,
+                }),
+            },
+            OhfdTier::Ohfd120,
         ),
         (
             OhfdFrame {
@@ -177,9 +227,9 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
                 grid: Some("FN42gv".to_owned()),
                 power_dbm: Some(0),
                 seq: 6,
-                payload: OhfdPayload::Raw {
-                    bits38: 0x2A_55AA_1234,
-                },
+                payload: OhfdPayload::Control(OhfdControlPayload::Raw {
+                    bits35: 0x5_55AA_1234,
+                }),
             },
             OhfdTier::Ohfd60,
         ),

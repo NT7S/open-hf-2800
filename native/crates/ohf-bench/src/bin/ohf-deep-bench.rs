@@ -13,8 +13,9 @@ use ohf_bench::channel::prng::Rng64;
 use ohf_bench::channel::watterson::{ChannelPreset, WattersonPath};
 use ohf_phy::{
     decimate_audio_to_ohfd_baseband, decode_ohfd_baseband, encode_ohfd_symbols,
-    modulate_ohfd_audio, modulate_ohfd_complex, HarqPhyModem, OhfdDecoderStage, OhfdFrame,
-    OhfdModConfig, OhfdPayload, OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ,
+    modulate_ohfd_audio, modulate_ohfd_complex, ohfd_freq_hz_to_idx, HarqPhyModem,
+    OhfdActivityRef, OhfdBalloonGpsTime, OhfdControlPayload, OhfdDecoderStage, OhfdFrame,
+    OhfdModConfig, OhfdPayload, OhfdRxConfig, OhfdSpotMode, OhfdTier, OHFD_BASEBAND_FS_HZ,
     OHFD_DEFAULT_CENTER_HZ,
 };
 use ohf_proto::GearId;
@@ -91,13 +92,12 @@ fn sample_frame(idx: usize) -> OhfdFrame {
         power_dbm: pwr,
         seq: (idx & 7) as u8,
         payload: OhfdPayload::Balloon {
+            gps_time: OhfdBalloonGpsTime::LiveEvenSec(((idx * 2) % 60) as u8),
             grid8_suffix: Some(((idx * 17) % 100) as u8),
             altitude_m: Some(11_400),
             temp_c: Some(-48),
             voltage_mv: Some(3_480),
-            speed_kt: Some(65),
-            gps_live: true,
-            status_bits: 1,
+            speed_kt: Some(60),
         },
     }
 }
@@ -1764,14 +1764,14 @@ fn run_high_snr_diag(trials: usize, n_threads: usize) {
 
 fn run_all_schemas_check() {
     let fs = OHFD_BASEBAND_FS_HZ;
-    let edge_frames: [(&str, OhfdFrame); 9] = [
+    let edge_frames: [(&str, OhfdFrame); 10] = [
         ("Zero-Raw(0x0)", OhfdFrame {
             callsign: "A0A".to_owned(), ssid: 0, grid: None, power_dbm: Some(-30), seq: 0,
-            payload: OhfdPayload::Raw { bits38: 0 },
+            payload: OhfdPayload::Control(OhfdControlPayload::Raw { bits35: 0 }),
         }),
         ("Ones-Raw(MAX)", OhfdFrame {
             callsign: "ZZZZZZZZ".to_owned(), ssid: 15, grid: Some("RR99xx".to_owned()), power_dbm: Some(60), seq: 7,
-            payload: OhfdPayload::Raw { bits38: (1u64 << 38) - 1 },
+            payload: OhfdPayload::Control(OhfdControlPayload::Raw { bits35: (1u64 << 35) - 1 }),
         }),
         ("Schema0-Beacon", OhfdFrame {
             callsign: "NT7S".to_owned(), ssid: 0, grid: Some("CN85kb".to_owned()), power_dbm: Some(10), seq: 1,
@@ -1781,7 +1781,7 @@ fn run_all_schemas_check() {
         ("Schema2-Weather", OhfdFrame {
             callsign: "NT7S".to_owned(), ssid: 7, grid: Some("CN85kb".to_owned()), power_dbm: Some(10), seq: 2,
             payload: OhfdPayload::Weather {
-                voltage_dv: Some(48), temp_c: Some(12), pressure_hpa: Some(1013),
+                voltage_dv: Some(48), temp_tenths_c: Some(125), pressure_hpa: Some(1013),
                 humidity_pct: Some(64), wind_kt: Some(4), alarm_flags: 0,
             },
         }),
@@ -1793,16 +1793,26 @@ fn run_all_schemas_check() {
             callsign: "NT7S".to_owned(), ssid: 0, grid: Some("CN85kb".to_owned()), power_dbm: Some(-30), seq: 4,
             payload: OhfdPayload::ShortText { category: 0, text: "US3186".to_owned() },
         }),
-        ("Schema5-ExtCall", OhfdFrame {
-            callsign: "VP2E/W1A".to_owned(), ssid: 0, grid: Some("FK88mm".to_owned()), power_dbm: Some(20), seq: 5,
-            payload: OhfdPayload::ExtendedCall { call_suffix: "B/P".to_owned(), caps: 0x03, aux14: 0 },
+        ("Schema5-SelfSpot", OhfdFrame {
+            callsign: "NT7S/P".to_owned(), ssid: 0, grid: Some("CN85kb".to_owned()), power_dbm: Some(20), seq: 5,
+            payload: OhfdPayload::SelfSpot {
+                freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                mode: OhfdSpotMode::Cw,
+                activity: OhfdActivityRef::PotaUs(3186),
+            },
         }),
         ("Schema6-PrecPos", OhfdFrame {
             callsign: "NT7S".to_owned(), ssid: 9, grid: Some("CN85kb".to_owned()), power_dbm: Some(13), seq: 6,
             payload: OhfdPayload::PrecisionPos {
-                lat_sub7: 64, lon_sub7: 64, course_deg6: 18, speed_kt: 12,
-                voltage_mv: 3300, temp_c: 20,
+                lat_sub7: 64, lon_sub7: 64, course_deg: Some(108), speed_kt: Some(12),
+                voltage_dv: Some(125), temp_c: Some(20), check_in_status: 1,
             },
+        }),
+        ("Schema7.2-ExtCall", OhfdFrame {
+            callsign: "VP2E/W1A".to_owned(), ssid: 0, grid: Some("FK88mm".to_owned()), power_dbm: Some(20), seq: 5,
+            payload: OhfdPayload::Control(OhfdControlPayload::ExtendedCall {
+                call_suffix: "B/P".to_owned(), caps: 0x03, aux11: 0,
+            }),
         }),
     ];
     for &tier in &OhfdTier::ALL {

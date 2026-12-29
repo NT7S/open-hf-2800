@@ -17,12 +17,14 @@ use ohf_phy::cw_id::{
     CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, CW_ID_MAX_WPM, CW_ID_MIN_WPM,
 };
 use ohf_phy::deep_snr::{
-    append_ohfd_crc24, encode_ohfd_ldpc, encode_ohfd_symbols, ohfd_whitening_bits, pack_ohfd_frame,
-    OhfdFrame, OhfdPayload, OhfdTier, GRAY8_DEC, GRAY8_ENC, OHFD_BASEBAND_FS_HZ, OHFD_CODE_BITS,
-    OHFD_CODE_BYTES, OHFD_COSTAS, OHFD_DATA_SYMBOLS, OHFD_DEFAULT_CENTER_HZ, OHFD_INFO_BITS,
-    OHFD_INFO_BYTES, OHFD_LDPC_G_CIRC, OHFD_LDPC_H_BASE, OHFD_MSG_BITS, OHFD_MSG_BYTES,
-    OHFD_PARITY_BITS, OHFD_POWER_TABLE_DBM, OHFD_SUBBAND_BW_HZ, OHFD_SYNC_POSITIONS,
-    OHFD_TOTAL_SYMBOLS,
+    append_ohfd_crc24, encode_ohfd_ldpc, encode_ohfd_symbols, ohfd_freq_hz_to_idx,
+    ohfd_idx_to_freq_hz, ohfd_whitening_bits, pack_ohfd_frame, OhfdActivityRef,
+    OhfdBalloonGpsTime, OhfdControlPayload, OhfdFrame, OhfdPayload, OhfdSpotMode, OhfdTier,
+    GRAY8_DEC, GRAY8_ENC, OHFD_BASEBAND_FS_HZ, OHFD_CODE_BITS, OHFD_CODE_BYTES, OHFD_COSTAS,
+    OHFD_DATA_SYMBOLS, OHFD_DEFAULT_CENTER_HZ, OHFD_FREQ_IDX_NA, OHFD_INFO_BITS, OHFD_INFO_BYTES,
+    OHFD_LDPC_G_CIRC, OHFD_LDPC_H_BASE, OHFD_MSG_BITS, OHFD_MSG_BYTES, OHFD_PARITY_BITS,
+    OHFD_POTA_TOP12_ENTITIES, OHFD_POWER_TABLE_DBM, OHFD_SPOT_FREQ_COUNT, OHFD_SPOT_FREQ_SEGMENTS,
+    OHFD_SUBBAND_BW_HZ, OHFD_SYNC_POSITIONS, OHFD_TOTAL_SYMBOLS,
 };
 use ohf_phy::framing::{
     bits_to_bytes, bytes_to_bits, crc16_ccitt, crc24q, crc32_ieee, pack_beacon_48b,
@@ -347,6 +349,13 @@ fn build_ohfd_tables() -> Value {
             "modulus": OHFD_CODE_BITS,
         },
         "tiers": tiers,
+        "spot_freq_na_idx": OHFD_FREQ_IDX_NA,
+        "spot_freq_count": OHFD_SPOT_FREQ_COUNT,
+        "spot_freq_segments": OHFD_SPOT_FREQ_SEGMENTS
+            .iter()
+            .map(|s| json!({"band": s.band, "start_hz": s.start_hz, "step_hz": s.step_hz, "count": s.count}))
+            .collect::<Vec<_>>(),
+        "pota_top12_entities": OHFD_POTA_TOP12_ENTITIES,
         "ldpc_z": 8,
         "ldpc_h_base": h_base,
         "ldpc_g_circ_hex": g_circ_hex,
@@ -615,7 +624,7 @@ fn build_l1_v2_vectors() -> Value {
 }
 
 fn build_ohfd_vectors() -> Value {
-    let cases: [(&str, OhfdFrame, OhfdTier); 8] = [
+    let cases: [(&str, OhfdFrame, OhfdTier); 11] = [
         (
             "schema0_beacon_ohfd30",
             OhfdFrame {
@@ -640,13 +649,12 @@ fn build_ohfd_vectors() -> Value {
                 power_dbm: Some(-10),
                 seq: 7,
                 payload: OhfdPayload::Balloon {
+                    gps_time: OhfdBalloonGpsTime::LiveEvenSec(46),
                     grid8_suffix: Some(47),
                     altitude_m: Some(12_360),
                     temp_c: Some(-52),
                     voltage_mv: Some(3_420),
-                    speed_kt: Some(85),
-                    gps_live: true,
-                    status_bits: 1,
+                    speed_kt: Some(84),
                 },
             },
             OhfdTier::Ohfd60,
@@ -661,8 +669,8 @@ fn build_ohfd_vectors() -> Value {
                 seq: 0,
                 payload: OhfdPayload::Weather {
                     voltage_dv: Some(128),
-                    temp_c: Some(-12),
-                    pressure_hpa: Some(1013),
+                    temp_tenths_c: Some(-125),
+                    pressure_hpa: Some(1052),
                     humidity_pct: Some(68),
                     wind_kt: Some(14),
                     alarm_flags: 0x05,
@@ -701,23 +709,23 @@ fn build_ohfd_vectors() -> Value {
             OhfdTier::Ohfd60,
         ),
         (
-            "schema5_extended_call_ohfd120",
+            "schema5_self_spot_ohfd30",
             OhfdFrame {
-                callsign: "VP2E/W1A".to_owned(),
-                ssid: 15,
-                grid: Some("FK88lf".to_owned()),
+                callsign: "NT7S/P".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kc".to_owned()),
                 power_dbm: Some(37),
                 seq: 1,
-                payload: OhfdPayload::ExtendedCall {
-                    call_suffix: "B/P".to_owned(),
-                    caps: 0x41,
-                    aux14: 0x1234,
+                payload: OhfdPayload::SelfSpot {
+                    freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                    mode: OhfdSpotMode::Cw,
+                    activity: OhfdActivityRef::PotaUs(3186),
                 },
             },
-            OhfdTier::Ohfd120,
+            OhfdTier::Ohfd30,
         ),
         (
-            "schema6_precision_pos_ohfd30",
+            "schema6_precision_pos_checkin_ohfd30",
             OhfdFrame {
                 callsign: "GB100BBC".to_owned(),
                 ssid: 9,
@@ -727,25 +735,76 @@ fn build_ohfd_vectors() -> Value {
                 payload: OhfdPayload::PrecisionPos {
                     lat_sub7: 77,
                     lon_sub7: 31,
-                    course_deg6: 45,
-                    speed_kt: 18,
-                    voltage_mv: 4_140,
-                    temp_c: 14,
+                    course_deg: Some(264),
+                    speed_kt: Some(18),
+                    voltage_dv: Some(125),
+                    temp_c: Some(12),
+                    check_in_status: 2,
                 },
             },
             OhfdTier::Ohfd30,
         ),
         (
-            "schema7_raw_ohfd60",
+            "schema7_0_page_ack_ohfd30",
+            OhfdFrame {
+                callsign: "K7ACK".to_owned(),
+                ssid: 0,
+                grid: Some("CN85kb".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::PageAck {
+                    target_call: "NT7S".to_owned(),
+                    reason: 4,
+                }),
+            },
+            OhfdTier::Ohfd30,
+        ),
+        (
+            "schema7_1_emcomm_sitrep_ohfd60",
+            OhfdFrame {
+                callsign: "W7EM".to_owned(),
+                ssid: 1,
+                grid: Some("CN85kc".to_owned()),
+                power_dbm: Some(30),
+                seq: 2,
+                payload: OhfdPayload::Control(OhfdControlPayload::EmcommSitrep {
+                    severity: 2,
+                    needs_mask: 0x05,
+                    headcount_bucket: 4,
+                    battery_dv: Some(120),
+                    net_freq_idx: ohfd_freq_hz_to_idx(146_520_000),
+                    net_mode: 0,
+                }),
+            },
+            OhfdTier::Ohfd60,
+        ),
+        (
+            "schema7_2_extended_call_ohfd120",
+            OhfdFrame {
+                callsign: "VP2E/W1A".to_owned(),
+                ssid: 15,
+                grid: Some("FK88lf".to_owned()),
+                power_dbm: Some(37),
+                seq: 1,
+                payload: OhfdPayload::Control(OhfdControlPayload::ExtendedCall {
+                    call_suffix: "B/P".to_owned(),
+                    caps: 0x41,
+                    aux11: 0x523,
+                }),
+            },
+            OhfdTier::Ohfd120,
+        ),
+        (
+            "schema7_7_raw_ohfd60",
             OhfdFrame {
                 callsign: "K1ABC/P".to_owned(),
                 ssid: 1,
                 grid: Some("FN42gv".to_owned()),
                 power_dbm: Some(0),
                 seq: 6,
-                payload: OhfdPayload::Raw {
-                    bits38: 0x2A_55AA_1234,
-                },
+                payload: OhfdPayload::Control(OhfdControlPayload::Raw {
+                    bits35: 0x5_55AA_1234,
+                }),
             },
             OhfdTier::Ohfd60,
         ),
@@ -774,28 +833,28 @@ fn build_ohfd_vectors() -> Value {
                     }),
                 ),
                 OhfdPayload::Balloon {
+                    gps_time,
                     grid8_suffix,
                     altitude_m,
                     temp_c,
                     voltage_mv,
                     speed_kt,
-                    gps_live,
-                    status_bits,
                 } => (
                     1u8,
                     json!({
+                        "gps_even_sec": gps_time.even_sec(),
+                        "gps_live": gps_time.is_live(),
+                        "gps_stale": matches!(gps_time, OhfdBalloonGpsTime::Stale),
                         "grid8_suffix": grid8_suffix,
                         "altitude_m": altitude_m,
                         "temp_c": temp_c,
                         "voltage_mv": voltage_mv,
                         "speed_kt": speed_kt,
-                        "gps_live": gps_live,
-                        "status_bits": status_bits,
                     }),
                 ),
                 OhfdPayload::Weather {
                     voltage_dv,
-                    temp_c,
+                    temp_tenths_c,
                     pressure_hpa,
                     humidity_pct,
                     wind_kt,
@@ -804,7 +863,7 @@ fn build_ohfd_vectors() -> Value {
                     2u8,
                     json!({
                         "voltage_dv": voltage_dv,
-                        "temp_c": temp_c,
+                        "temp_tenths_c": temp_tenths_c,
                         "pressure_hpa": pressure_hpa,
                         "humidity_pct": humidity_pct,
                         "wind_kt": wind_kt,
@@ -825,42 +884,86 @@ fn build_ohfd_vectors() -> Value {
                         "text": text,
                     }),
                 ),
-                OhfdPayload::ExtendedCall {
-                    call_suffix,
-                    caps,
-                    aux14,
+                OhfdPayload::SelfSpot {
+                    freq_idx,
+                    mode,
+                    activity,
                 } => (
                     5u8,
                     json!({
-                        "call_suffix": call_suffix,
-                        "caps": caps,
-                        "aux14": aux14,
+                        "freq_idx": freq_idx,
+                        "freq_hz": freq_idx.and_then(ohfd_idx_to_freq_hz),
+                        "mode": mode.as_u8(),
+                        "activity_ref": activity.pack_19().unwrap(),
                     }),
                 ),
                 OhfdPayload::PrecisionPos {
                     lat_sub7,
                     lon_sub7,
-                    course_deg6,
+                    course_deg,
                     speed_kt,
-                    voltage_mv,
+                    voltage_dv,
                     temp_c,
+                    check_in_status,
                 } => (
                     6u8,
                     json!({
                         "lat_sub7": lat_sub7,
                         "lon_sub7": lon_sub7,
-                        "course_deg6": course_deg6,
+                        "course_deg": course_deg,
                         "speed_kt": speed_kt,
-                        "voltage_mv": voltage_mv,
+                        "voltage_dv": voltage_dv,
                         "temp_c": temp_c,
+                        "check_in_status": check_in_status,
                     }),
                 ),
-                OhfdPayload::Raw { bits38 } => (
-                    7u8,
-                    json!({
-                        "bits38": bits38,
-                    }),
-                ),
+                OhfdPayload::Control(ctrl) => {
+                    let cj = match ctrl {
+                        OhfdControlPayload::PageAck {
+                            target_call,
+                            reason,
+                        } => json!({
+                            "sub_id": 0,
+                            "target_call": target_call,
+                            "reason": reason,
+                        }),
+                        OhfdControlPayload::EmcommSitrep {
+                            severity,
+                            needs_mask,
+                            headcount_bucket,
+                            battery_dv,
+                            net_freq_idx,
+                            net_mode,
+                        } => json!({
+                            "sub_id": 1,
+                            "severity": severity,
+                            "needs_mask": needs_mask,
+                            "headcount_bucket": headcount_bucket,
+                            "battery_dv": battery_dv,
+                            "net_freq_idx": net_freq_idx,
+                            "net_mode": net_mode,
+                        }),
+                        OhfdControlPayload::ExtendedCall {
+                            call_suffix,
+                            caps,
+                            aux11,
+                        } => json!({
+                            "sub_id": 2,
+                            "call_suffix": call_suffix,
+                            "caps": caps,
+                            "aux11": aux11,
+                        }),
+                        OhfdControlPayload::Reserved { sub_id, bits35 } => json!({
+                            "sub_id": sub_id,
+                            "bits35": bits35,
+                        }),
+                        OhfdControlPayload::Raw { bits35 } => json!({
+                            "sub_id": 7,
+                            "bits35": bits35,
+                        }),
+                    };
+                    (7u8, cj)
+                }
             };
             json!({
                 "name": name,
