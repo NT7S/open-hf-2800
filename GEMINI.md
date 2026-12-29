@@ -3324,6 +3324,129 @@ follow-up regression.
   3:07 PM PT. `Publish Multi-Platform GitHub Release` was skipped at
   2:50 PM PT. PR #173 merged at 3:17 PM PT as `4b73b28`.
 
+## PR #174 (pre-v1.0 Deep-SNR schema rework): review notes (2026-12-28)
+
+Reviewed `feat/ohf002-pre-v1-schemas` at `ae14f8b389917fe977f6c87ba600f6c72dbe2e83`
+against `main` (`5eb158bceb2648d89aa9b3b3d8d807a54cd6a248`). Do the fixes on
+that feature branch. Every fix gets a regression test that fails without the
+fix. Review only: the feature branch was not edited. The change is 1 commit,
+27 files, +2984/−701. Checks below ran on this review host with cargo/rustc
+1.100.1. GitHub CI on `ae14f8b` was re-read from the Checks API before
+recording.
+
+**Verdict: not ready.** Schema 5 POTA Top-12 packing collides for JP, FR, IT,
+and ES, so those parks go on air as CA, GB, DE, and AU.
+
+**Verified correct:**
+- Schemas 0, 3, and 4 pack/unpack arms and C `beacon` / `aprs_telem` /
+  `short_text` helpers are byte-identical to `main`. Golden vectors
+  `schema0_beacon_ohfd30`, `schema3_aprs_telem_ohfd30`, and
+  `schema4_short_text_ohfd60` keep the same `info_15b_hex` and
+  `symbols_172` as `main`.
+- Schema 1 piecewise altitude: `15980 m` → raw 799 → `15980`; `15990 m` →
+  raw 800 → `16000`; `16000 m` → raw 800; `42640 m` → raw 1022. N/A is
+  1023. Independent formula, Rust probe, and C encoder agree. Weather
+  `temp_tenths_c` `-450..=820` packs with `(shifted+2)/5` and unpacks
+  `raw*5-450`, including `-12.5 °C`. Directory keeps `-12.5`.
+- Schema 5 frequency table has 21 segments and 32,322 channels, matching
+  `OHFD_SPOT_FREQ_COUNT` and `spec/tables/ohfd_tables.json`. Every channel
+  round-trips. `28.2001 MHz` is out of table; `28.2000` and `28.3000` map.
+  Reserved `freq_idx` 32322..=32766 is rejected on unpack.
+- Activity partitions other than the Top-12 pack bug are contiguous: US
+  `0x00000–0x0FFFF`, global `0x40000–0x4FFFF`, SOTA `0x50000–0x7BFFF`
+  (`0..=180223`), WWFF `0x7C000–0x7EFFF`, CQ/slots/`OHF2800`/`SEE_TEXT`,
+  reserved, `0x7FFFF` None. CA/GB/DE/AU and PL/NL/SE/NZ pack and unpack.
+- Schema 1 decode JSON sets `gps_even_sec`, `gps_live`, and `gps_stale`.
+  Stale and no-fix emit `gps_even_sec: null` and `gps_live: false`.
+  SondeHub refuses stale and no-fix and snaps a live `:48` stamp from
+  `20:00:00Z` to `19:59:48Z`. APRS skips `gps_live == false`. Year, leap
+  day, and January rollover snaps matched: `2026-12-31T23:59:55Z` + sec 2
+  → `2027-01-01T00:00:02Z`; `2024-02-29T23:59:50Z` + sec 0 →
+  `2024-03-01T00:00:00Z`; `2026-01-01T00:00:10Z` + sec 58 →
+  `2025-12-31T23:59:58Z`.
+- Schema 7.2 ExtendedCall suffix guard concatenates header callsign and
+  suffix, then `is_own_base_callsign`. The daemon test refuses
+  `N0UNIT`+`XYZ`. APRS forwards 7.2 and skips 7.0/7.1/7.3–7.7.
+- Python has no OHFD encoder; `modem/open_hf_l2/cli.py` documents that
+  Deep-SNR is modemd-only. This PR does not touch `modem/`. GUI and TUI
+  OHFD TX remain Beacon and Short Text, same as `main`. Heard-list
+  summaries for the new kinds live in `ohf-app`.
+- `python3 spec/verify_cleanroom.py` PASS (11 schema vectors × 3 tiers).
+  `gcc -std=c99 -Wall -Wextra -Werror` C harness printed 11 vectors.
+  `node web/ohfd-tx/test_wasm.mjs` PASS on the committed wasm (11 golden
+  + 7 reject tests). Cleanroom `pack_ohfd_payload38` copies the same
+  formulas as Rust/C, so it is not an independent oracle.
+
+**Findings:**
+- **High:** Schema 5 POTA Top-12 `activity_ref` pack uses
+  `0x10000 | ((entity_idx as u32) << 14) | num` (`deep_snr.rs` line 488).
+  `entity_idx >= 4` sets bit 16, which is already set by `0x10000`, so
+  JP/FR/IT/ES (`idx` 4..=7) pack as CA/GB/DE/AU. Unpack uses
+  `(v - 0x10000) >> 14` and is consistent with a correct pack. Live Rust
+  probe: `JP-0123` packs `0x1007B` (intended `0x2007B`) and unpacks
+  `CA-0123`; `FR-0123` → `GB-0123`; `IT-0123` → `DE-0123`; `ES-0123` →
+  `AU-0123`. Frame round-trip of `JP-0123` returns `CA-0123`. The same
+  `|` formula is in C `OHFD_ACT_POTA_ENTITY` (`ohf_deep_encode.h` line 59)
+  and JS `parseActivityRef19` (`ohfd-audio.js` line 48). Golden vectors
+  and unit tests only use `US-3186`, so CI stays green. Regression:
+  `parse_str("JP-0123").pack_19() == 0x2007B` and a Schema 5 frame
+  round-trip that still displays `JP-0123`; matching C and JS checks.
+- **Medium:** Browser Schema 7.1 TX hardcodes `needsMask: 5`,
+  `headcountBucket: 3`, `batteryDv: 120`, `netFreqHz: 146520000`,
+  `netMode: 0` (`web/ohfd-tx/index.html` line 550). Only severity comes
+  from the UI. An operator cannot send a real sitrep from that page.
+  Regression: encode 7.1 from the page fields and assert needs, headcount,
+  battery, and net freq match the controls.
+- **Medium:** `OHFD_TX` Schema 1 JSON with `gps_live: true` and no
+  `gps_even_sec` becomes `LiveEvenSec(0)` (`ohfd.rs` lines 451–452). That
+  fabricates a live UTC stamp of second 0, which SondeHub will then snap
+  and merge. WASM does the same when `gpsLive` is set and seconds are
+  blank (`ohfd-audio.js` lines 140–141). Regression: JSON
+  `{"gps_live": true}` without `gps_even_sec` is refused, or requires an
+  even second.
+- **Low:** `snap_utc_to_even_sec` uses `delta > 29` / `delta < -30`
+  (`sondehub.rs` lines 77–80). A live probe of `20:00:30Z` with
+  `gps_even_sec=0` still snaps to `20:00:00Z` (30 s). Docs and the
+  function comment say ±29 s. Merge still agrees because every receiver
+  uses the same tie-break. Regression: 30 s skew is refused or documented
+  as accepted.
+- **Low:** `docs/21` line 77 still says Schemas 0 and 5 carry
+  `beacon_caps`. Schema 5 is SelfSpot; caps moved to 7.2. GUI hover
+  (`ui.rs` line 3786), `ohf-modemd` `--aprs-igate` help (line 277), and
+  `docs/08` line 323 still say APRS uploads schemas 0..=6 and omit 7.2.
+- **Low:** `format_ohfd_payload_summary` has no `control_reserved` arm
+  (`state.rs` line 870), so Schema 7.3–7.6 heard/TX rows show `S7`.
+- **Low:** Schema 6 unpack accepts reserved `check_in_status` 9..=15
+  (`deep_snr.rs` lines 1401–1409). Probe packed and unpacked status 9.
+  Course raw 30 is rejected. JSON TX allows 0..=15.
+- **Low:** JS Schema 7 `subId` 3..=6 falls through to raw 7.7
+  (`ohfd-audio.js` lines 248–259; `index.html` lines 553–554). The page
+  UI only offers 0/1/2/7.
+- **Low:** SondeHub uploads and APRS plots a Schema 1 event that has
+  `gps_even_sec` but omits `gps_live`/`gps_stale`. Production decode
+  always sets those flags. APRS skips only `gps_live == Some(false)`
+  (`aprs.rs` line 131).
+- **Low:** Odd `LiveEvenSec(47)` packs as second 46. JSON TX floors odd
+  `gps_even_sec` with `/2*2` before pack.
+
+**Tests and CI:**
+- Workspace clippy `--all-targets --locked -- -D warnings` exited 0 at
+  about 7:02 PM PT. Cargo still prints the pre-existing unused `chrono`
+  manifest warning on `ohf-igate`.
+- `cargo test -p ohf-phy -p ohf-igate -p ohf-modemd -p ohf-decode -p
+  ohf-app --release --locked` passed 429 tests at 7:06 PM PT (`ohf-app`
+  189, `ohf-decode` 40, `ohf-igate` 24, `ohf-modemd` 94+10, `ohf-phy`
+  61+9+1+1). The PR does not touch Python; local Python suites were not
+  rerun.
+- GitHub CI on `ae14f8b`, re-read from check runs: Linux native succeeded
+  at 6:55 PM PT; Python succeeded at 6:53 PM PT; Linux ARM64 NEON
+  succeeded at 6:48 PM PT; Linux ARM64 Pi succeeded at 6:54 PM PT; Linux
+  x86_64 succeeded at 6:57 PM PT; Arch succeeded at 6:57 PM PT; macOS
+  ARM64 succeeded at 6:57 PM PT; Windows x64 succeeded at 7:00 PM PT.
+  `Publish Multi-Platform GitHub Release` was skipped at 7:00 PM PT.
+  Combined legacy status API is empty/pending; Checks API is the source
+  of record. PR #174 is still open, `mergeable_state` `clean`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
