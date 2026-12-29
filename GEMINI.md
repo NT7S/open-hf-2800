@@ -3573,16 +3573,17 @@ values. Docs/help have no automated test.
 Head `b3f7107f776b708eba1ecd3e2c612d0c492e419d`
 (`fix(ohf-002): guard C POTA entity idx>=12 and cleanroom verifier bounds`)
 against previous recheck `d382a9ae294fc4e9c012a4a48a5c7dd7a1e4ca90`.
-PR #174 is still open: 3 commits, 31 files, +3402/−712, base still
-`main` `5eb158bceb2648d89aa9b3b3d8d807a54cd6a248`. Follow-up
-`d382a9a..b3f7107` touches 3 files: `ohf_deep_encode.h`,
+PR #174 was later merged: 3 commits, 31 files, +3402/−712, base
+`main` `5eb158bceb2648d89aa9b3b3d8d807a54cd6a248`, merge commit
+`6c12e65b2325157aa534dd9fcd8dd3acf7cb5f49` at 8:07 PM PT by NT7S.
+Follow-up `d382a9a..b3f7107` touches 3 files: `ohf_deep_encode.h`,
 `ohf_deep_c_test.c`, `spec/verify_cleanroom.py`. Feature branch not
-edited. No GitHub comments. No notes PR.
+edited. No GitHub comments. No notes PR. This review did not merge.
 
 **Verdict: residual Lows closed in code. New Low: cleanroom bounds
-have no regression that fails without the asserts. CI unsettled**
-because every check on `b3f7107` is still `in_progress`, including
-macOS ARM64.
+have no regression that fails without the asserts. CI on `b3f7107`
+settled green** after a Checks API re-read. The later CI subscription
+notice was not treated as the source of record.
 
 **Residual Low, C POTA entity idx mask: closed.**
 `OHFD_ACT_POTA_ENTITY` now calls `ohfd_act_pota_entity`
@@ -3668,18 +3669,21 @@ did not touch those files. Re-read and re-probed:
   lines, exit 0. `node web/ohfd-tx/test_wasm.mjs`: PASS against
   committed wasm.
 - GitHub CI on `b3f7107`, re-read from Checks API (`filter=all`)
-  while jobs were still running. All 8 reported checks started
-  about 7:53 PM PT and were still `in_progress` with no conclusion:
-  Python (162235291843), Linux native (162235292166), Linux ARM64
-  NEON (162235292357), Linux ARM64 Pi (162235291989), Linux x86_64
-  (162235292211), Arch (162235292371), Windows x64 (162235292353),
-  macOS ARM64 (162235292351). macOS is actually running this time:
-  run 52444473781 attempt 1, runner_id 1000003517, workspace tests
-  step in progress. Native CI run 52444473787 and cross-platform
-  run 52444473781 are both still `in_progress`. Publish has not
-  appeared yet. Combined legacy status API is not the source of
-  record. PR #174 is still open, `mergeable_state` `unstable`.
-  CI is unsettled until those checks finish.
+  after the jobs finished. A subscription notice claimed all 9
+  checks succeeded; that notice was not used as the source of
+  record. Checks API: Linux ARM64 Pi succeeded at 7:59 PM PT;
+  Linux ARM64 NEON succeeded at 7:59 PM PT; Linux x86_64 succeeded
+  at 8:00 PM PT; Arch succeeded at 8:01 PM PT; Python succeeded at
+  8:02 PM PT; macOS ARM64 succeeded at 8:03 PM PT (job 162235292351,
+  run 52444473781 attempt 1, runner_id 1000003517, all steps
+  success including workspace tests, .dmg smoke-test, C ABI SDK,
+  and artifact upload); Linux native succeeded at 8:04 PM PT;
+  Windows x64 succeeded at 8:07 PM PT. `Publish Multi-Platform
+  GitHub Release` skipped at 8:07 PM PT. Native CI run 52444473787
+  conclusion success. Cross-platform run 52444473781 conclusion
+  success. Combined legacy status API is not the source of record.
+  PR #174 was merged at 8:07 PM PT, merge commit
+  `6c12e65b2325157aa534dd9fcd8dd3acf7cb5f49`.
 
 ## Ground rules that apply to all of the above
 
