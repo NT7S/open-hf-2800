@@ -3447,6 +3447,127 @@ and ES, so those parks go on air as CA, GB, DE, and AU.
   Combined legacy status API is empty/pending; Checks API is the source
   of record. PR #174 is still open, `mergeable_state` `clean`.
 
+### Recheck at `d382a9a` (2026-12-28)
+
+Head moved from `ae14f8b` to `d382a9ae294fc4e9c012a4a48a5c7dd7a1e4ca90`
+(`fix(ohf-002): address PR #174 review findings (POTA Top-12, S7.1 UI,
+strict GPS/check-in)`). Follow-up is 1 commit, 18 files, +441/−50. Full
+PR is 2 commits, 31 files, +3386/−712 versus `main` (`5eb158b`). Review
+only: the feature branch was not edited. Checks below ran on this review
+host with cargo/rustc 1.100.1. GitHub CI on `d382a9a` was re-read from
+the Checks API before recording.
+
+**Verdict: prior findings closed in code.** CI is unsettled: macOS ARM64
+was cancelled, so the cross-platform run is failure. Do not treat that
+as all-green.
+
+**Closed from the `ae14f8b` review:**
+- **High, POTA Top-12 collision.** Rust pack is now
+  `0x10000 + ((entity_idx as u32) << 14) + (num as u32)` (`deep_snr.rs`
+  line 488). C `OHFD_ACT_POTA_ENTITY` and JS `parseActivityRef19` use
+  the same `+` form (`ohf_deep_encode.h` line 59, `ohfd-audio.js` line
+  48). Independent probe of all 12 entities at park 123: `CA-0123`
+  `0x1007B`, `JP-0123` `0x2007B` unpacks `JP-0123`, `FR-0123` `0x2407B`,
+  `IT-0123` `0x2807B`, `ES-0123` `0x2C07B`. PL/NL/SE/NZ stay unique
+  (`0x3007B`/`0x3407B`/`0x3807B`/`0x3C07B`). Exhaustive 12×16384 pack
+  fills `0x10000..=0x3FFFF` with no overlap of POTA US (`..=0x0FFFF`)
+  or POTA global (`0x40000..`). Schema 5 frame round-trip of every
+  Top-12 `*-0123` keeps the original display ref. Committed wasm
+  Schema 5 `JP-0123` raw hex ends `02007b`; `CA-0123` ends `01007b`.
+  Regression: `pr174_review_regressions_pota_top12_even_sec_and_checkin_bounds`,
+  C harness JP assert, JS `pota-top12-all-12-distinct`. Restoring `|`
+  in Rust, C, or JS makes those checks fail.
+- **Medium, Schema 7.1 UI.** `index.html` now has severity, headcount,
+  battery, net kHz, net mode, and needs checkboxes, and `getParams`
+  calls `buildSchema7ControlPayload`. Mapper probe: default-like fields
+  and a changed sitrep (`needsMask` 10, headcount 9, battery 95,
+  7185 kHz, SSB) differ. Wasm test encodes both and asserts the golden
+  plus a raw-hex change. Restoring hardcoded needs/headcount/battery/freq
+  makes that test fail. The HTML page itself was not driven in a
+  browser.
+- **Medium, JSON/WASM live GPS without seconds.** JSON
+  `{"gps_live": true}` without `gps_even_sec` is refused (`ohfd.rs`
+  lines 456–458). WASM throws the same (`ohfd-audio.js` lines 190–191).
+  Arduino snippet no longer maps `gpsLive` to second 0. Regression:
+  modemd reject list and wasm `balloon-live-missing-sec`. Restoring
+  `LiveEvenSec(0)` / `gpsEvenSec = 0` makes those tests fail.
+- **Low, snap ±29 s.** `snap_utc_to_even_sec` returns `None` on exact
+  ±30 s (`sondehub.rs` lines 77–79). Probe: `20:00:29Z` gps 0 →
+  `20:00:00Z`; `20:00:30Z` gps 0 → `None`; `20:00:31Z` gps 0 →
+  `20:01:00Z`. Restoring `delta > 29` makes the SondeHub unit test fail.
+- **Low, docs/help.** `docs/21` line 77 now says Schemas 0 and 7.2 carry
+  `beacon_caps`. GUI hover (`ui.rs` line 3786), modemd `--aprs-igate`
+  help (line 277), `docs/08` line 323, and `modemd.env.example` mention
+  7.2. No automated docs test.
+- **Low, reserved 7.3–7.6 summary.** `format_ohfd_payload_summary` has a
+  `control_reserved` arm (`state.rs` lines 863–866) that prints
+  `CTRL 7.4 RSVD`. Removing the arm makes the new app test fail (`S7`).
+- **Low, Schema 6 reserved check-in.** Rust pack and unpack reject
+  status > 8 (`deep_snr.rs` lines 1144–1148 and 1409–1412). C encoder
+  rejects `check_in_status > 8`. JSON TX max is 8. Probe: pack 9 fails;
+  forged unpack of status 9 fails. Restoring the old accept path makes
+  the Rust, C, and JSON tests fail.
+- **Low, JS 7.3–7.6 as 7.7.** `encodeFrame` throws `Schema 7.N is
+  reserved` unless `subId` is 0/1/2/7. Wasm test `schema7-reserved-subid-3`
+  fails if that branch falls through to raw.
+- **Low, missing GPS flags.** SondeHub and APRS now require
+  `gps_live == true` (`sondehub.rs` line 99, `aprs.rs` lines 131–133).
+  Probe: balloon with `gps_even_sec` and no flags is not uploaded or
+  plotted. Restoring `== Some(false)` makes the igate tests fail.
+- **Low, odd GPS seconds.** Rust pack requires even `0..=58`
+  (`deep_snr.rs` lines 1016–1022). C rejects odd and 59. JSON rejects
+  47. JS rejects odd before wasm. Probe: `LiveEvenSec(47)` pack fails;
+  committed wasm `ohfd_wasm_payload_balloon(47, …)` returns -4. The
+  previous-head wasm accepted 47. Restoring Rust floor or JSON `/2*2`
+  makes the matching tests fail. Restoring only the JS odd check still
+  throws because the committed wasm C encoder rejects 47.
+
+**New / residual (not reopening the prior findings):**
+- **Low:** C `OHFD_ACT_POTA_ENTITY` still masks `idx` with `0x0F`. A
+  caller that passes idx 12 packs `0x4007B`, which unpacks as
+  `POTA-0123`. Rust `pack_19` rejects `entity_idx >= 12`. JS only uses
+  `indexOf` 0..=11. Pre-existing mask, not introduced by the `+` fix.
+- **Low:** `spec/verify_cleanroom.py` still floors odd `gps_even_sec`
+  with `// 2` and masks Schema 6 `check_in_status` with `0x0F`. Golden
+  vectors do not use those values. Production Rust/C/JS/WASM reject
+  them.
+- Committed `ohfd_encode.wasm` is 7848 bytes and differs from a local
+  rebuild (7968 bytes, clang 18 / wasm-ld). Tests and direct wasm
+  probes pass against the committed binary: odd GPS, second 59, and
+  check-in 9 return -4; JP and CA Schema 5 frames differ.
+
+**Regression mutations** (scratch worktree only): restoring each
+claimed Rust/C/JS/JSON/igate/app fix made the matching regression fail,
+except JS-only odd-GPS and JS-only check-in reverts, which still throw
+because the rebuilt C encoder inside the committed wasm rejects those
+values. Docs/help have no automated test.
+
+**Tests and CI:**
+- Workspace clippy `--all-targets --locked -- -D warnings` exited 0.
+  Cargo still prints the pre-existing unused `chrono` manifest warning
+  on `ohf-igate`.
+- First combined release run failed one unrelated `ohf-app` timing
+  test (`ohfd_repeat_infinite_cycle_survives_transient_errors_and_wraps_past_first_cycle`,
+  sent_count 4 vs 5). Immediate rerun of `ohf-app --lib` passed 190.
+  Named rerun of that test passed. Other crates on rerun:
+  `ohf-decode` 40, `ohf-igate` 24, `ohf-modemd` 94+10, `ohf-phy`
+  62+9+1+1. Combined with the app rerun that is 431 tests.
+- `python3 spec/verify_cleanroom.py`: PASS. C harness: 12 symbol lines,
+  exit 0. `node web/ohfd-tx/test_wasm.mjs`: PASS against committed and
+  locally rebuilt wasm.
+- GitHub CI on `d382a9a`, re-read from Checks API (`filter=all`, no
+  later macOS run): Linux ARM64 NEON succeeded at 7:31 PM PT; Linux
+  ARM64 Pi succeeded at 7:33 PM PT; Arch succeeded at 7:35 PM PT;
+  Linux native succeeded at 7:37 PM PT; Linux x86_64 succeeded at
+  7:38 PM PT; Python succeeded at 7:39 PM PT; Windows x64 succeeded at
+  7:41 PM PT. `Build & Smoke-Test macOS ARM64` cancelled at 7:42 PM PT
+  (job 162223916035, run 52441048955 attempt 1, runner_id 0, no steps).
+  Cross-platform workflow conclusion is failure because macOS was
+  cancelled. `Publish Multi-Platform GitHub Release` skipped at
+  7:42 PM PT. Native CI workflow conclusion is success. Combined
+  legacy status API is not the source of record. PR #174 is still
+  open, `mergeable_state` `unstable`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
