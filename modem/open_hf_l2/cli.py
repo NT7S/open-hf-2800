@@ -136,6 +136,7 @@ def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
             baud=args.kenwood_baud,
             ptt_mode=args.kenwood_ptt_mode,
             ptt_port=args.kenwood_ptt_port,
+            rts_high=bool(getattr(args, "kenwood_rts_high", False)),
         )
     if args.ptt == "rigctld":
         return RigctldPtt(args.rigctld_host, args.rigctld_port)
@@ -253,6 +254,11 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "--kenwood-ptt-port",
         default="",
         help="Optional separate serial port for RTS/DTR PTT when using --ptt kenwood (e.g. Flex SmartSDR split COM ports)",
+    )
+    p.add_argument(
+        "--kenwood-rts-high",
+        action="store_true",
+        help="Assert RTS high (with DTR low) on the Kenwood CAT serial port (needed by TS-590S/SG USB CAT; leave off for TS-890S/Elecraft/Flex or RTS-PTT)",
     )
     p.add_argument(
         "--calibrate-tx",
@@ -474,6 +480,45 @@ def _busy_startup_fields(args: argparse.Namespace) -> dict[str, Any]:
     if not math.isfinite(extra):
         extra = 0.0
     return {"busy_sensitivity": preset, "busy_threshold_offset_db": round(extra, 2)}
+
+
+def _cat_startup_fields(args: argparse.Namespace) -> dict[str, Any]:
+    """Sanitized CAT settings for local session `startup` JSONL (mirrors `ohf-modemd`, no paths)."""
+    if (getattr(args, "backend", None) or "").strip().lower() == "udp":
+        return {}
+    ptt = (getattr(args, "ptt", None) or "").strip().lower()
+    if ptt == "kenwood":
+        out: dict[str, Any] = {"kenwood_baud": int(getattr(args, "kenwood_baud", 38400))}
+        raw_mode = (getattr(args, "kenwood_ptt_mode", None) or "cat").strip().lower()
+        if raw_mode == "tx1":
+            raw_mode = "cat_data"
+        if raw_mode in ("cat", "cat_data", "rts", "dtr"):
+            out["kenwood_ptt_mode"] = raw_mode
+            cat_port = str(getattr(args, "kenwood_port", "") or "").strip()
+            ptt_port = str(getattr(args, "kenwood_ptt_port", "") or "").strip()
+            same_port_rts = raw_mode == "rts" and (not ptt_port or ptt_port == cat_port)
+            out["kenwood_rts_high"] = bool(getattr(args, "kenwood_rts_high", False)) and not same_port_rts
+        return out
+    if ptt == "civ":
+        raw_addr = str(getattr(args, "civ_addr", "0x94") or "0x94").strip()
+        try:
+            addr_val = int(raw_addr, 0)
+            if not (0 <= addr_val <= 0xFF):
+                addr_val = 0x94
+        except ValueError:
+            addr_val = 0x94
+        return {
+            "civ_baud": int(getattr(args, "civ_baud", 19200)),
+            "civ_addr": f"0x{addr_val:02X}",
+        }
+    if ptt == "rigctld":
+        managed = bool(getattr(args, "rigctld_managed", False))
+        out = {"rigctld_managed": managed}
+        if managed:
+            out["rigctld_model"] = int(getattr(args, "rigctld_model", 0))
+            out["rigctld_serial_speed"] = int(getattr(args, "rigctld_serial_speed", 0))
+        return out
+    return {}
 
 
 def cli_daemon(argv: list[str] | None = None) -> int:
@@ -757,6 +802,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 mkl_threads=os.environ.get("MKL_NUM_THREADS"),
                 **_busy_startup_fields(args),
+                **_cat_startup_fields(args),
             )
             if isinstance(backend, (SoundDeviceBackend, PipeWireCivBackend)):
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)

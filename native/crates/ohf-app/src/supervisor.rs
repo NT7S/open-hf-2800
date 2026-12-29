@@ -914,6 +914,9 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
                 args.push("--kenwood-ptt-port".into());
                 args.push(cfg.kenwood_ptt_port.trim().into());
             }
+            if cfg.kenwood_rts_high {
+                args.push("--kenwood-rts-high".into());
+            }
         }
         PttKind::Rts | PttKind::Dtr => {
             args.push("--serial-port".into());
@@ -1374,6 +1377,18 @@ mod tests {
             args_bad.windows(2).any(|w| w == ["--kenwood-ptt-mode", "cat-data"]),
             "unknown kenwood_ptt_mode must not silently fall back to cat: {args_bad:?}"
         );
+        assert!(!args_bad.iter().any(|a| a == "--kenwood-rts-high"));
+
+        let cfg_rts = ClientConfig {
+            ptt_kind: PttKind::Kenwood,
+            kenwood_port: "COM4".into(),
+            kenwood_baud: 38400,
+            kenwood_ptt_mode: "cat".into(),
+            kenwood_rts_high: true,
+            ..ClientConfig::default()
+        };
+        let args_rts = build_daemon_args(&cfg_rts, None);
+        assert!(args_rts.iter().any(|a| a == "--kenwood-rts-high"));
     }
 
     #[test]

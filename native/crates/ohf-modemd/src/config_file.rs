@@ -55,6 +55,7 @@ pub(crate) struct DaemonFileConfig {
     pub kenwood_baud: Option<u32>,
     pub kenwood_ptt_mode: Option<String>,
     pub kenwood_ptt_port: Option<String>,
+    pub kenwood_rts_high: Option<bool>,
     pub manual_freq_hz: Option<f64>,
 
     // Mode & protocol
@@ -421,6 +422,11 @@ fn apply_file_config(
     if !is_cli_set(matches, "kenwood_ptt_port") {
         if let Some(ref v) = cfg.kenwood_ptt_port {
             cli.kenwood_ptt_port = v.trim().to_owned();
+        }
+    }
+    if !is_cli_set(matches, "kenwood_rts_high") {
+        if let Some(v) = cfg.kenwood_rts_high {
+            cli.kenwood_rts_high = v;
         }
     }
     if !is_cli_set(matches, "freq_hz") && !ptt_uses_cat_dial_freq(&cli.backend, &cli.ptt) {
@@ -1099,9 +1105,14 @@ save_failed_wavs = true
         let err_kw = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap_err();
         assert!(err_kw.contains("Invalid kenwood_ptt_mode"), "{err_kw}");
 
-        fs::write(&cfg_path, "callsign = \"NT7S\"\nkenwood_ptt_mode = \" TX1 \"\n").unwrap();
+        fs::write(
+            &cfg_path,
+            "callsign = \"NT7S\"\nkenwood_ptt_mode = \" TX1 \"\nkenwood_rts_high = true\n",
+        )
+        .unwrap();
         let (kw_ok, _) = parse_for_test(&["ohf-modemd", "--config", &cfg_str], None).unwrap();
         assert_eq!(kw_ok.kenwood_ptt_mode, "cat_data");
+        assert!(kw_ok.kenwood_rts_high);
 
         let _ = fs::remove_dir_all(&dir);
     }

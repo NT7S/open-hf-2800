@@ -264,6 +264,10 @@ pub struct ClientConfig {
     pub kenwood_baud: u32,
     pub kenwood_ptt_mode: String,
     pub kenwood_ptt_port: String,
+    /// Assert RTS high (with DTR low) on the Kenwood CAT serial port (required by TS-590S/SG USB
+    /// CAT to answer `FA;` dial polls; leave `false` for TS-890S, Elecraft, Flex, or RTS-PTT).
+    #[serde(default)]
+    pub kenwood_rts_high: bool,
     pub manual_freq_hz: f64,
 
     // Mode & protocol
@@ -473,6 +477,7 @@ impl Default for ClientConfig {
             kenwood_baud: 38400,
             kenwood_ptt_mode: "cat".into(),
             kenwood_ptt_port: String::new(),
+            kenwood_rts_high: false,
             manual_freq_hz: 14_145_000.0,
             initial_gear: "G2".into(),
             max_gear: "G7".into(),

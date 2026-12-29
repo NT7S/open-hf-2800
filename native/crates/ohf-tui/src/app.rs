@@ -104,6 +104,7 @@ pub enum SetupField {
     PttKind,
     RigPath,
     KenwoodPttMode,
+    KenwoodRtsHigh,
     BusySensitivity,
     BusyOffsetDb,
     TxExpireSec,
@@ -158,6 +159,7 @@ impl SetupField {
         Self::PttKind,
         Self::RigPath,
         Self::KenwoodPttMode,
+        Self::KenwoodRtsHigh,
         Self::BusySensitivity,
         Self::BusyOffsetDb,
         Self::TxExpireSec,
@@ -212,6 +214,7 @@ impl SetupField {
             Self::PttKind => "PTT / CAT Driver (Enter=cycle)",
             Self::RigPath => "CAT / Serial Port / Rig Path",
             Self::KenwoodPttMode => "Kenwood PTT Method (Enter=cycle)",
+            Self::KenwoodRtsHigh => "Kenwood CAT RTS High (TS-590S/SG, Enter=toggle)",
             Self::BusySensitivity => "BUSY Sensitivity (Enter=toggle)",
             Self::BusyOffsetDb => "BUSY Offset (dB)",
             Self::TxExpireSec => "Pending TX Expire (s, blank=off)",
@@ -348,6 +351,19 @@ impl SetupField {
                     mode.to_owned()
                 } else {
                     format!("{mode} (Kenwood CAT only)")
+                }
+            }
+            Self::KenwoodRtsHigh => {
+                let norm = cfg.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                let same_port_rts = norm == "rts"
+                    && (cfg.kenwood_ptt_port.trim().is_empty()
+                        || cfg.kenwood_ptt_port.trim() == cfg.kenwood_port.trim());
+                if cfg.ptt_kind != PttKind::Kenwood {
+                    format!("{} (Kenwood CAT only)", yes_no(cfg.kenwood_rts_high))
+                } else if same_port_rts {
+                    "OFF (same-port RTS PTT)".into()
+                } else {
+                    yes_no(cfg.kenwood_rts_high).into()
                 }
             }
             Self::BusySensitivity => cfg.busy_sensitivity.clone(),
@@ -1462,6 +1478,23 @@ impl TuiApp {
                 };
                 st.config.kenwood_ptt_mode = next.to_owned();
                 self.setup_dirty = true;
+            }
+            SetupField::KenwoodRtsHigh => {
+                let norm = st.config.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                let same_port_rts = st.config.ptt_kind == PttKind::Kenwood
+                    && norm == "rts"
+                    && (st.config.kenwood_ptt_port.trim().is_empty()
+                        || st.config.kenwood_ptt_port.trim() == st.config.kenwood_port.trim());
+                if same_port_rts {
+                    drop(st);
+                    self.set_notice(
+                        "RTS is used for PTT on this port; switch Kenwood PTT Method or set a separate PTT port first.",
+                        true,
+                    );
+                } else {
+                    st.config.kenwood_rts_high = !st.config.kenwood_rts_high;
+                    self.setup_dirty = true;
+                }
             }
             SetupField::BusySensitivity => {
                 st.config.busy_sensitivity = if st.config.busy_sensitivity == "low" {
@@ -2738,5 +2771,35 @@ mod tests {
         assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "dtr");
         app.activate_setup_field(SetupField::KenwoodPttMode);
         assert_eq!(ctrl.state.lock().unwrap().config.kenwood_ptt_mode, "cat");
+
+        // SetupField::KenwoodRtsHigh toggles explicit RTS high for TS-590S/SG in TUI Setup.
+        app.setup_dirty = false;
+        assert_eq!(
+            SetupField::KenwoodRtsHigh.value_from(&ctrl.state.lock().unwrap().config),
+            "OFF"
+        );
+        app.activate_setup_field(SetupField::KenwoodRtsHigh);
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.kenwood_rts_high);
+        assert_eq!(
+            SetupField::KenwoodRtsHigh.value_from(&ctrl.state.lock().unwrap().config),
+            "ON"
+        );
+
+        // Same-port RTS PTT locks out toggling KenwoodRtsHigh so the hidden flag isn't mutated silently.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.kenwood_ptt_mode = "rts".into();
+            st.config.kenwood_ptt_port.clear();
+            st.config.kenwood_rts_high = false;
+        }
+        app.setup_dirty = false;
+        assert_eq!(
+            SetupField::KenwoodRtsHigh.value_from(&ctrl.state.lock().unwrap().config),
+            "OFF (same-port RTS PTT)"
+        );
+        app.activate_setup_field(SetupField::KenwoodRtsHigh);
+        assert!(!app.setup_dirty);
+        assert!(!ctrl.state.lock().unwrap().config.kenwood_rts_high);
     }
 }

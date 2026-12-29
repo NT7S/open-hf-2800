@@ -394,24 +394,49 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
             self.port = ""
             self.baudrate = 0
             self.timeout = 0.0
-            self.rts = True
-            self.dtr = True
+            self._rts = True
+            self._dtr = True
             self.is_open = False
             self.writes: list[bytes] = []
+            self.events: list[tuple[object, ...]] = []
             self.rx_buf = bytearray()
             self.closed = False
 
+        @property
+        def rts(self) -> bool:
+            return self._rts
+
+        @rts.setter
+        def rts(self, val: bool) -> None:
+            self._rts = bool(val)
+            self.events.append(("rts", self._rts))
+
+        @property
+        def dtr(self) -> bool:
+            return self._dtr
+
+        @dtr.setter
+        def dtr(self, val: bool) -> None:
+            self._dtr = bool(val)
+            self.events.append(("dtr", self._dtr))
+
         def open(self) -> None:
             self.is_open = True
+            self.events.append(("open", self._dtr, self._rts))
             opened.append(self)
 
         def reset_input_buffer(self) -> None:
             self.rx_buf.clear()
 
         def write(self, data: bytes) -> int:
-            self.writes.append(bytes(data))
+            raw = bytes(data)
+            self.writes.append(raw)
+            self.events.append(("write", raw))
             if data == b"FA;":
-                self.rx_buf.extend(b"FA00014074000;")
+                # Simulate real Kenwood TS-590S/SG CP2102 behavior on COM4: CAT replies are
+                # withheld when RTS is pulled low.
+                if self.port != "COM4_TS590" or self.rts:
+                    self.rx_buf.extend(b"FA00014074000;")
             return len(data)
 
         def flush(self) -> None:
@@ -425,6 +450,7 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
         def close(self) -> None:
             self.closed = True
             self.is_open = False
+            self.events.append(("close",))
 
     fake_mod = types.ModuleType("serial")
     fake_mod.Serial = _FakeSerial  # type: ignore[attr-defined]
@@ -443,17 +469,90 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
         cat.close()
         assert ser_cat.closed is True  # type: ignore[attr-defined]
 
-        # 1b. Kenwood DATA SEND (TX1;/RX;) for TS-590S/SG/TS-890S USB audio (#171)
+        # 1b. Explicit rts_high=True works in BOTH cat (TX;) and cat_data (TX1;) on an RTS-gated
+        #     TS-590S mock, while default rts_high=False keeps RTS low (safe for TS-890S/Elecraft/Flex).
+        for mode, expect_tx in (("cat", b"TX;"), ("cat_data", b"TX1;")):
+            opened.clear()
+            cat_lo = KenwoodCatPtt(port="COM4_TS590", baud=38400, ptt_mode=mode, rts_high=False)
+            ser_lo = opened[-1]
+            assert ser_lo.rts is False and ser_lo.dtr is False  # type: ignore[attr-defined]
+            assert ("open", False, False) in ser_lo.events  # type: ignore[attr-defined]
+            assert cat_lo.get_dial_freq_hz() is None
+            cat_lo.close()
+
+            opened.clear()
+            cat_hi = KenwoodCatPtt(port="COM4_TS590", baud=38400, ptt_mode=mode, rts_high=True)
+            ser_hi = opened[-1]
+            assert ser_hi.rts is True and ser_hi.dtr is False  # type: ignore[attr-defined]
+            assert ("open", False, True) in ser_hi.events  # type: ignore[attr-defined]
+            assert cat_hi.get_dial_freq_hz() == 14_074_000.0
+            assert cat_hi.set_ptt(True) is True
+            assert expect_tx in ser_hi.writes  # type: ignore[attr-defined]
+            assert cat_hi.set_ptt(False) is True
+            assert b"RX;" in ser_hi.writes  # type: ignore[attr-defined]
+            cat_hi.close()
+            assert ser_hi.closed is True  # type: ignore[attr-defined]
+            assert ser_hi.rts is False and ser_hi.dtr is False  # type: ignore[attr-defined]
+            evs = ser_hi.events  # type: ignore[attr-defined]
+            last_rx_idx = max(i for i, e in enumerate(evs) if e == ("write", b"RX;"))
+            last_rts_drop_idx = max(i for i, e in enumerate(evs) if e == ("rts", False))
+            assert last_rx_idx < last_rts_drop_idx, evs
+
+        # Same-port RTS PTT must ignore rts_high=True so opening never keys TX.
         opened.clear()
-        cat_data = KenwoodCatPtt(port="COM10", baud=115200, ptt_mode="cat_data")
-        ser_data = opened[-1]
-        assert cat_data.set_ptt(True) is True
-        assert b"TX1;" in ser_data.writes  # type: ignore[attr-defined]
-        assert b"TX;" not in ser_data.writes  # type: ignore[attr-defined]
-        assert cat_data.set_ptt(False) is True
-        assert b"RX;" in ser_data.writes  # type: ignore[attr-defined]
-        cat_data.close()
-        assert ser_data.closed is True  # type: ignore[attr-defined]
+        same_rts = KenwoodCatPtt(port="COM4_TS590", baud=38400, ptt_mode="rts", rts_high=True)
+        assert opened[-1].rts is False  # type: ignore[attr-defined]
+        same_rts.close()
+
+        # 1c. Python _cat_startup_fields parity with ohf-modemd (no device/exe path leakage):
+        from open_hf_l2.cli import _cat_startup_fields
+
+        kw_default = build_daemon_parser().parse_args(
+            ["--ptt", "kenwood", "--kenwood-port", "COM4", "--kenwood-baud", "38400", "--kenwood-ptt-mode", "tx1"]
+        )
+        assert _cat_startup_fields(kw_default) == {
+            "kenwood_baud": 38400,
+            "kenwood_ptt_mode": "cat_data",
+            "kenwood_rts_high": False,
+        }
+        kw_hi = build_daemon_parser().parse_args(
+            [
+                "--ptt",
+                "kenwood",
+                "--kenwood-port",
+                "COM4",
+                "--kenwood-baud",
+                "38400",
+                "--kenwood-ptt-mode",
+                "cat",
+                "--kenwood-rts-high",
+            ]
+        )
+        assert _cat_startup_fields(kw_hi) == {
+            "kenwood_baud": 38400,
+            "kenwood_ptt_mode": "cat",
+            "kenwood_rts_high": True,
+        }
+        kw_same_rts = build_daemon_parser().parse_args(
+            ["--ptt", "kenwood", "--kenwood-port", "COM4", "--kenwood-ptt-mode", "rts", "--kenwood-rts-high"]
+        )
+        assert _cat_startup_fields(kw_same_rts)["kenwood_rts_high"] is False
+        civ_args = build_daemon_parser().parse_args(
+            ["--ptt", "civ", "--civ-port", "/dev/ttyUSB0", "--civ-baud", "19200", "--civ-addr", "0xa4"]
+        )
+        assert _cat_startup_fields(civ_args) == {"civ_baud": 19200, "civ_addr": "0xA4"}
+        rig_args = build_daemon_parser().parse_args(
+            ["--ptt", "rigctld", "--rigctld-managed", "--rigctld-model", "2031", "--rigctld-serial-speed", "38400"]
+        )
+        assert _cat_startup_fields(rig_args) == {
+            "rigctld_managed": True,
+            "rigctld_model": 2031,
+            "rigctld_serial_speed": 38400,
+        }
+        rig_ext = build_daemon_parser().parse_args(["--ptt", "rigctld", "--rigctld-model", "2031"])
+        assert _cat_startup_fields(rig_ext) == {"rigctld_managed": False}
+        udp_args = build_daemon_parser().parse_args(["--backend", "udp", "--ptt", "kenwood"])
+        assert _cat_startup_fields(udp_args) == {}
 
         # 2. Split-port Flex SmartSDR mode: CAT on COM10, RTS PTT on COM11
         opened.clear()

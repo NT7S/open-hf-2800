@@ -149,6 +149,10 @@ struct Cli {
     kenwood_ptt_mode: String,
     #[arg(long, default_value = "")]
     kenwood_ptt_port: String,
+    /// Assert RTS high (with DTR low) on the Kenwood CAT serial port (needed by TS-590S/SG USB
+    /// CAT to answer `FA;` dial polls; leave off for TS-890S/Elecraft/Flex or RTS-PTT cables).
+    #[arg(long)]
+    kenwood_rts_high: bool,
 
     #[arg(long)]
     calibrate_tx: bool,
@@ -440,6 +444,44 @@ fn parse_beacon_caps(s: &str) -> u8 {
     caps
 }
 
+fn populate_startup_cat_fields(fields: &mut JsonMap<String, JsonValue>, cli: &Cli) {
+    if cli.backend.trim().eq_ignore_ascii_case("udp") {
+        return;
+    }
+    match cli.ptt.trim().to_ascii_lowercase().as_str() {
+        "kenwood" => {
+            fields.insert("kenwood_baud".into(), json!(cli.kenwood_baud));
+            if let Ok(mode) = KenwoodPttMode::parse(&cli.kenwood_ptt_mode) {
+                fields.insert("kenwood_ptt_mode".into(), json!(mode.as_cli_str()));
+                fields.insert(
+                    "kenwood_rts_high".into(),
+                    json!(mode.effective_cat_rts_high(
+                        cli.kenwood_rts_high,
+                        &cli.kenwood_port,
+                        &cli.kenwood_ptt_port
+                    )),
+                );
+            }
+        }
+        "civ" => {
+            fields.insert("civ_baud".into(), json!(cli.civ_baud));
+            let canonical_addr = format!("0x{:02X}", parse_hex_u8(&cli.civ_addr, 0x94));
+            fields.insert("civ_addr".into(), json!(canonical_addr));
+        }
+        "rigctld" => {
+            fields.insert("rigctld_managed".into(), json!(cli.rigctld_managed));
+            if cli.rigctld_managed {
+                fields.insert("rigctld_model".into(), json!(cli.rigctld_model));
+                fields.insert(
+                    "rigctld_serial_speed".into(),
+                    json!(cli.rigctld_serial_speed),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String> {
     match cli.ptt.trim().to_ascii_lowercase().as_str() {
         "civ" => {
@@ -450,9 +492,15 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
         }
         "kenwood" => {
             let mode = KenwoodPttMode::parse(&cli.kenwood_ptt_mode)?;
-            KenwoodCatPtt::open(&cli.kenwood_port, cli.kenwood_baud, mode, &cli.kenwood_ptt_port)
-                .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
-                .map_err(|e| format!("Kenwood CAT open failed: {e}"))
+            KenwoodCatPtt::open(
+                &cli.kenwood_port,
+                cli.kenwood_baud,
+                mode,
+                &cli.kenwood_ptt_port,
+                cli.kenwood_rts_high,
+            )
+            .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+            .map_err(|e| format!("Kenwood CAT open failed: {e}"))
         }
         "rigctld" => Ok(Arc::new(RigctldPtt::new(
             rigctld_host,
@@ -772,7 +820,7 @@ fn main() -> ExitCode {
     // Optional managed rigctld
     let mut rigctld_host = cli.rigctld_host.clone();
     let mut managed_rigctld: Option<ManagedRigctld> = None;
-    if cli.rigctld_managed && cli.ptt.eq_ignore_ascii_case("rigctld") {
+    if cli.rigctld_managed && cli.ptt.trim().eq_ignore_ascii_case("rigctld") {
         match find_rigctld(&cli.rigctld_exe) {
             None => {
                 println!(
@@ -1042,6 +1090,7 @@ fn main() -> ExitCode {
                 fields.insert("daemon_core".into(), json!("native-rust"));
                 fields.insert("backend".into(), json!(cli.backend));
                 fields.insert("ptt".into(), json!(cli.ptt));
+                populate_startup_cat_fields(&mut fields, &cli);
                 fields.insert(
                     "audio_in".into(),
                     json!(if !cli.audio_in.is_empty() {
@@ -2674,5 +2723,170 @@ mod tests {
         ]);
         let err = super::build_ptt(&bad, "127.0.0.1").err().expect("unknown mode must fail");
         assert!(err.contains("invalid kenwood_ptt_mode"), "{err}");
+    }
+
+    #[test]
+    fn startup_cat_fields_record_kenwood_civ_and_rigctld_settings_issue_171() {
+        use clap::Parser;
+
+        for (raw_mode, rts_flag, ptt_port, expect_mode, expect_rts) in [
+            ("cat", false, "", "cat", false),
+            ("cat", true, "", "cat", true),
+            ("cat_data", false, "", "cat_data", false),
+            ("cat_data", true, "", "cat_data", true),
+            ("tx1", true, "", "cat_data", true),
+            ("rts", true, "", "rts", false),
+            ("rts", true, "COM5", "rts", true),
+            ("dtr", true, "", "dtr", true),
+        ] {
+            let mut argv = vec![
+                "ohf-modemd",
+                "--callsign",
+                "N1IVY",
+                "--ptt",
+                "kenwood",
+                "--kenwood-port",
+                "COM4",
+                "--kenwood-ptt-port",
+                ptt_port,
+                "--kenwood-baud",
+                "38400",
+                "--kenwood-ptt-mode",
+                raw_mode,
+            ];
+            if rts_flag {
+                argv.push("--kenwood-rts-high");
+            }
+            let kw = super::Cli::parse_from(argv);
+            let mut kw_fields = super::JsonMap::new();
+            super::populate_startup_cat_fields(&mut kw_fields, &kw);
+            assert_eq!(kw_fields.get("kenwood_baud").and_then(|v| v.as_u64()), Some(38400));
+            assert_eq!(
+                kw_fields.get("kenwood_ptt_mode").and_then(|v| v.as_str()),
+                Some(expect_mode)
+            );
+            assert_eq!(
+                kw_fields.get("kenwood_rts_high").and_then(|v| v.as_bool()),
+                Some(expect_rts),
+                "mode={raw_mode} rts_flag={rts_flag} ptt_port={ptt_port}"
+            );
+            assert!(!kw_fields.contains_key("kenwood_port"));
+            assert!(!kw_fields.contains_key("kenwood_ptt_port"));
+        }
+
+        let rig = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "N1IVY",
+            "--ptt",
+            "rigctld",
+            "--rigctld-managed",
+            "--rigctld-exe",
+            "C:\\hamlib\\rigctld.exe",
+            "--rigctld-rig-path",
+            "COM4",
+            "--rigctld-model",
+            "2031",
+            "--rigctld-serial-speed",
+            "38400",
+        ]);
+        let mut rig_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut rig_fields, &rig);
+        assert_eq!(rig_fields.get("rigctld_managed").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(rig_fields.get("rigctld_model").and_then(|v| v.as_u64()), Some(2031));
+        assert_eq!(rig_fields.get("rigctld_serial_speed").and_then(|v| v.as_u64()), Some(38400));
+        assert!(!rig_fields.contains_key("rigctld_exe"));
+        assert!(!rig_fields.contains_key("rigctld_rig_path"));
+
+        // Unmanaged rigctld records rigctld_managed=false and omits model/serial_speed.
+        let rig_ext = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "N1IVY",
+            "--ptt",
+            "rigctld",
+            "--rigctld-model",
+            "2031",
+        ]);
+        let mut rig_ext_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut rig_ext_fields, &rig_ext);
+        assert_eq!(rig_ext_fields.get("rigctld_managed").and_then(|v| v.as_bool()), Some(false));
+        assert!(!rig_ext_fields.contains_key("rigctld_model"));
+        assert!(!rig_ext_fields.contains_key("rigctld_serial_speed"));
+
+        // CI-V canonicalizes hex address and never leaks raw pasted junk or port paths.
+        for (raw_addr, expect_hex) in [("0xa4", "0xA4"), ("94", "0x5E"), ("/home/secret", "0x94")] {
+            let civ = super::Cli::parse_from([
+                "ohf-modemd",
+                "--callsign",
+                "NT7S",
+                "--ptt",
+                "civ",
+                "--civ-port",
+                "/dev/ttyUSB0",
+                "--civ-baud",
+                "19200",
+                "--civ-addr",
+                raw_addr,
+            ]);
+            let mut civ_fields = super::JsonMap::new();
+            super::populate_startup_cat_fields(&mut civ_fields, &civ);
+            assert_eq!(civ_fields.get("civ_baud").and_then(|v| v.as_u64()), Some(19200));
+            assert_eq!(civ_fields.get("civ_addr").and_then(|v| v.as_str()), Some(expect_hex));
+            assert!(!civ_fields.contains_key("civ_port"));
+        }
+
+        // VOX and simulated UDP backend emit no CAT fields.
+        let vox = super::Cli::parse_from(["ohf-modemd", "--callsign", "NT7S", "--ptt", "vox"]);
+        let mut vox_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut vox_fields, &vox);
+        assert!(vox_fields.is_empty(), "vox must not emit CAT fields: {vox_fields:?}");
+
+        let udp = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--backend",
+            "udp",
+            "--ptt",
+            "kenwood",
+        ]);
+        let mut udp_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut udp_fields, &udp);
+        assert!(udp_fields.is_empty(), "udp backend must not emit CAT fields: {udp_fields:?}");
+
+        // ML telemetry startup scrubber must strip all new CAT diagnostic fields.
+        let mut startup_rec = super::JsonMap::new();
+        startup_rec.insert("kind".into(), serde_json::json!("startup"));
+        startup_rec.insert("ts_utc".into(), serde_json::json!("2026-12-29T21:00:00Z"));
+        startup_rec.insert("ptt".into(), serde_json::json!("kenwood"));
+        startup_rec.insert("kenwood_baud".into(), serde_json::json!(38400));
+        startup_rec.insert("kenwood_ptt_mode".into(), serde_json::json!("cat_data"));
+        startup_rec.insert("kenwood_rts_high".into(), serde_json::json!(true));
+        startup_rec.insert("civ_baud".into(), serde_json::json!(19200));
+        startup_rec.insert("civ_addr".into(), serde_json::json!("0x94"));
+        startup_rec.insert("rigctld_managed".into(), serde_json::json!(true));
+        startup_rec.insert("rigctld_model".into(), serde_json::json!(2031));
+        startup_rec.insert("rigctld_serial_speed".into(), serde_json::json!(38400));
+        let raw_startup = serde_json::Value::Object(startup_rec).to_string();
+        let scrubbed = crate::ml_telemetry::scrub_session_event(
+            &raw_startup,
+            "test-salt",
+            &std::collections::HashSet::new(),
+        )
+        .expect("startup record scrubs");
+        let obj = scrubbed.as_object().unwrap();
+        for stripped in [
+            "kenwood_baud",
+            "kenwood_ptt_mode",
+            "kenwood_rts_high",
+            "civ_baud",
+            "civ_addr",
+            "rigctld_managed",
+            "rigctld_model",
+            "rigctld_serial_speed",
+        ] {
+            assert!(!obj.contains_key(stripped), "ml_telemetry must strip {stripped}: {obj:?}");
+        }
     }
 }
