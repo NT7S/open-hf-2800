@@ -55,8 +55,14 @@ extern "C" {
 #define OHFD_SPOT_FREQ_COUNT  32322u  /* Valid channel count in cross-band table */
 
 /* Schema 5 19-bit hex-partitioned activity_ref constructors */
+static inline uint32_t ohfd_act_pota_entity(uint32_t idx, uint32_t num) {
+    if (idx >= 12u || num > 0x3FFFu) {
+        return 0x80000u; /* out-of-range sentinel rejected by ohfd_payload_self_spot() */
+    }
+    return 0x10000u + (idx << 14) + num;
+}
 #define OHFD_ACT_POTA_US(num)            ((uint32_t)(num) & 0xFFFFu)
-#define OHFD_ACT_POTA_ENTITY(idx, num)   (0x10000u + (((uint32_t)(idx) & 0x0Fu) << 14) + ((uint32_t)(num) & 0x3FFFu))
+#define OHFD_ACT_POTA_ENTITY(idx, num)   ohfd_act_pota_entity((uint32_t)(idx), (uint32_t)(num))
 #define OHFD_ACT_POTA_GLOBAL(num)        (0x40000u | ((uint32_t)(num) & 0xFFFFu))
 #define OHFD_ACT_SOTA(id)                (0x50000u + (uint32_t)(id))
 #define OHFD_ACT_WWFF(num)               (0x7C000u + (uint32_t)(num))

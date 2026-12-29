@@ -71,6 +71,11 @@ int main(void) {
         fprintf(stderr, "POTA JP-0123 ref mismatch: 0x%05X\n", (unsigned)OHFD_ACT_POTA_ENTITY(4u, 123u));
         return 1;
     }
+    if (ohfd_payload_self_spot(0u, 0u, OHFD_ACT_POTA_ENTITY(12u, 123u), &p38) != OHFD_ERR_PAYLOAD ||
+        ohfd_payload_self_spot(0u, 0u, OHFD_ACT_POTA_ENTITY(0u, 16384u), &p38) != OHFD_ERR_PAYLOAD) {
+        fprintf(stderr, "out-of-range POTA entity idx>=12 or num>16383 must fail\n");
+        return 1;
+    }
     if (ohfd_payload_balloon(47, 10, 12000, -40, 3600, 24, &p38) == OHFD_OK) {
         fprintf(stderr, "odd gps_even_sec 47 must fail\n");
         return 1;

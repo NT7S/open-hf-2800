@@ -243,7 +243,11 @@ def pack_ohfd_payload38(schema: int, p: dict, call_alpha: str, text6_alpha: str)
         return ((p["caps"] & 0xFF) << 30) | pack_ohfd_text6(p["tag"], 5, text6_alpha)
     if schema == 1:
         if p.get("gps_even_sec") is not None:
-            gt = p["gps_even_sec"] // 2
+            sec = p["gps_even_sec"]
+            assert isinstance(sec, int) and 0 <= sec <= 58 and sec % 2 == 0, (
+                f"invalid gps_even_sec {sec}"
+            )
+            gt = sec // 2
         elif p.get("gps_stale"):
             gt = 30
         else:
@@ -284,7 +288,8 @@ def pack_ohfd_payload38(schema: int, p: dict, call_alpha: str, text6_alpha: str)
         spd = 31 if p["speed_kt"] is None else min(30, (p["speed_kt"] + 1) // 2)
         volt = 31 if p["voltage_dv"] is None else min(30, (p["voltage_dv"] + 2) // 5)
         tmp = 31 if p["temp_c"] is None else min(30, (max(-40, min(80, p["temp_c"])) + 40 + 2) // 4)
-        cis = p["check_in_status"] & 0x0F
+        cis = p["check_in_status"]
+        assert isinstance(cis, int) and 0 <= cis <= 8, f"reserved check_in_status {cis}"
         return (la << 31) | (lo << 24) | (crs << 19) | (spd << 14) | (volt << 9) | (tmp << 4) | cis
     if schema == 7:
         sub_id = p["sub_id"] & 0x07
