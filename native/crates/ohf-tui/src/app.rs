@@ -1140,7 +1140,7 @@ impl TuiApp {
             }
             KeyCode::Char('l') => {
                 if let Some((call, slot_hz, snr, grid)) = heard_list.get(self.heard_selected) {
-                    let (freq_hz, submode) = {
+                    let (freq_hz, submode, their_sig, their_sig_info) = {
                         let st = self.ctrl.state.lock().unwrap();
                         let freq = ohf_app::effective_rf_freq_hz(
                             st.link_status.as_ref().and_then(|ls| ls.dial_freq_hz),
@@ -1155,7 +1155,8 @@ impl TuiApp {
                         } else {
                             "OHF2800".to_owned()
                         };
-                        (freq, sub)
+                        let (sig, sig_info) = st.heard_fast_qso_sig_for_call(call);
+                        (freq, sub, sig, sig_info)
                     };
                     self.ctrl.log_qso(QsoLogEntry {
                         call: call.clone(),
@@ -1166,6 +1167,8 @@ impl TuiApp {
                         rst_rcvd: "+00".into(),
                         gridsquare: grid.clone(),
                         comment: "Logged via ohf-tui".into(),
+                        sig: their_sig,
+                        sig_info: their_sig_info,
                         ..Default::default()
                     });
                     self.set_notice(format!("Logged ADIF QSO with {call}."), false);
@@ -1241,7 +1244,7 @@ impl TuiApp {
                     'p',
                     "Press [p] again within 3s to transmit OHFD30 self-spot (28s)",
                 ) {
-                    let (outcome, seq_before) = self.run_command("/spot");
+                    let (outcome, seq_before) = self.run_command("/spot confirm");
                     self.show_outcome(outcome, seq_before);
                 }
                 true

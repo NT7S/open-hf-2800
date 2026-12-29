@@ -1971,9 +1971,13 @@ pub fn execute_input_line(
                 );
             };
             let call = call_raw.trim().to_ascii_uppercase();
-            let (freq_hz, submode, heard_grid, heard_snr) = {
+            let (freq_hz, submode, heard_grid, heard_snr, their_sig, their_sig_info) = {
                 let st = ctrl.state.lock().unwrap();
-                let heard = st.heard.get(&call);
+                let heard = st.heard.get(&call).or_else(|| {
+                    st.heard
+                        .values()
+                        .find(|h| ohf_app::same_base_callsign(&h.callsign, &call))
+                });
                 let eff_slot = heard.map(|h| h.carrier_hz).unwrap_or(active_slot_hz);
                 let freq = ohf_app::effective_rf_freq_hz(
                     st.link_status.as_ref().and_then(|ls| ls.dial_freq_hz),
@@ -1988,11 +1992,14 @@ pub fn execute_input_line(
                 } else {
                     "OHF2800".to_owned()
                 };
+                let (sig, sig_info) = st.heard_fast_qso_sig_for_call(&call);
                 (
                     freq,
                     sub,
                     heard.map(|h| h.grid.clone()).unwrap_or_default(),
                     heard.map(|h| format!("{:+.0}", h.snr_db)).unwrap_or_else(|| "+00".into()),
+                    sig,
+                    sig_info,
                 )
             };
             let rst_sent = rest.get(1).copied().unwrap_or(&heard_snr).to_owned();
@@ -2012,6 +2019,8 @@ pub fn execute_input_line(
                 rst_rcvd,
                 gridsquare,
                 comment,
+                sig: their_sig,
+                sig_info: their_sig_info,
                 ..Default::default()
             });
             CommandOutcome::Notice(format!("Logged QSO with {call} to ADIF."))
@@ -2040,7 +2049,7 @@ pub fn execute_input_line(
                     cfg.role.label(),
                     if cfg.my_ref.is_empty() { "-" } else { cfg.my_ref.as_str() },
                     cfg.narrow_gear.short_id(),
-                    if cfg.quick_ack_enabled { "on" } else { "off" },
+                    if cfg.effective_quick_ack() { "on" } else { "off" },
                     cfg.max_retries,
                     if cfg.auto_log_on_ack { "on" } else { "off" },
                     stats.unique_calls_today,
@@ -2105,15 +2114,16 @@ pub fn execute_input_line(
             let Some(arg) = rest.first() else {
                 let cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
                 return CommandOutcome::Notice(format!(
-                    "Quick-ACK is {} (max_retries={}; usage: /qack on|off [0..3])",
-                    if cfg.quick_ack_enabled { "ON" } else { "OFF" },
+                    "Quick-ACK ({}) is {} (max_retries={}; usage: /qack on|off [0..3])",
+                    cfg.mode.label(),
+                    if cfg.effective_quick_ack() { "ON" } else { "OFF" },
                     cfg.max_retries
                 ));
             };
             let mut cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
             match arg.to_ascii_lowercase().as_str() {
-                "on" | "true" | "1" => cfg.quick_ack_enabled = true,
-                "off" | "false" | "0" => cfg.quick_ack_enabled = false,
+                "on" | "true" | "1" => cfg.set_effective_quick_ack(true),
+                "off" | "false" | "0" => cfg.set_effective_quick_ack(false),
                 _ => return CommandOutcome::Error("Usage: /qack on|off [retries 0..3]".into()),
             }
             if let Some(r_str) = rest.get(1) {
@@ -2122,7 +2132,7 @@ pub fn execute_input_line(
                     _ => return CommandOutcome::Error("Retries must be 0..=3.".into()),
                 }
             }
-            let en = cfg.quick_ack_enabled;
+            let en = cfg.effective_quick_ack();
             let retries = cfg.max_retries;
             ctrl.set_pota_qso_config(cfg);
             CommandOutcome::Notice(format!(
@@ -2222,7 +2232,7 @@ pub fn execute_input_line(
                 .unwrap_or_default();
             match ctrl.send_fast_qso_tu_next(&cur) {
                 Some(next) => CommandOutcome::Notice(format!("Sent TUNEXT: TU {cur} | NOW {next}.")),
-                None => CommandOutcome::Error("No other station waiting in the 4-slot pileup queue.".into()),
+                None => CommandOutcome::Error("No other station waiting in the narrow pileup queue.".into()),
             }
         }
 
@@ -2230,8 +2240,19 @@ pub fn execute_input_line(
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
-            ctrl.send_pota_ohfd_self_spot();
-            CommandOutcome::Notice("Queued OHFD30 self-spot in 2500–2700 Hz sub-band.".into())
+            if !rest
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("confirm"))
+            {
+                return CommandOutcome::Notice(
+                    "OHFD30 self-spot keys a 28s burst — run `/spot confirm` (or press `p` twice) to transmit."
+                        .into(),
+                );
+            }
+            match ctrl.send_pota_ohfd_self_spot() {
+                Ok(summary) => CommandOutcome::Notice(format!("Queued {summary}.")),
+                Err(reason) => CommandOutcome::Error(reason),
+            }
         }
 
         "/diag" => {
@@ -3045,6 +3066,58 @@ mod tests {
             execute_input_line("/sota w7o/wv-001", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("W7O/WV-001")
         ));
+        // Grok PR #176 P2-2 & P2-5: /spot requires explicit confirm, and /spot confirm refuses
+        // unencodable SOTA slash ref W7O/WV-001 rather than silently dropping it.
+        assert!(matches!(
+            execute_input_line("/spot", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("/spot confirm")
+        ));
+        assert!(matches!(
+            execute_input_line("/spot confirm", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("W7O/WV-001")
+        ));
+
+        // Grok PR #176 P2-7: TUI /log copies heard Fast-QSO peer SIG / SIG_INFO into QsoLogEntry.
+        {
+            let tmp_adif = std::env::temp_dir().join(format!(
+                "ohf_tui_log_sig_{}.adi",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&tmp_adif);
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.adif_log_path = tmp_adif.to_string_lossy().into_owned();
+            st.config.pota_qso.mode = ohf_app::FieldQsoMode::Pota;
+            st.config.pota_qso.my_ref = "US-1234".into();
+            st.pota_qso.upsert_pileup(ohf_app::PileupEntry {
+                call: "K7HUNT".into(),
+                carrier_hz: 1150.0,
+                snr_db: 8.0,
+                their_snr_db: Some(6),
+                grid: "CN85".into(),
+                sig: "POTA".into(),
+                sig_info: "US-5678".into(),
+                stage: "CALL".into(),
+                rec_gear: "N1".into(),
+                last_heard: Utc::now(),
+                addressed_to_us: true,
+                is_dupe: false,
+                message_preview: String::new(),
+            });
+        }
+        assert!(matches!(
+            execute_input_line("/log K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("K7HUNT")
+        ));
+        {
+            let st = ctrl.state.lock().unwrap();
+            let logged = st.qso_log.last().expect("logged K7HUNT");
+            assert_eq!(logged.sig, "POTA");
+            assert_eq!(logged.sig_info, "US-5678");
+            assert_eq!(logged.my_sig, "POTA");
+            assert_eq!(logged.my_sig_info, "US-1234");
+            let _ = std::fs::remove_file(&st.config.adif_log_path);
+        }
+
         assert!(matches!(
             execute_input_line("/contest 2a-or", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("Contest")

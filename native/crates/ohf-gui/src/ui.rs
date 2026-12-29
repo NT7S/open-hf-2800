@@ -84,6 +84,7 @@ pub struct OhfGuiApp {
     qso_comment: String,
     qso_custom_msg: String,
     pota_ref_dirty: bool,
+    pota_spot_confirm_until: Option<std::time::Instant>,
     selected_heard: Option<String>,
     // Roundtable & FLAMP Bulletin form state
     tg_join_input: String,
@@ -270,6 +271,7 @@ impl OhfGuiApp {
             qso_comment: if is_capture { "POTA US-3182".into() } else { String::new() },
             qso_custom_msg: String::new(),
             pota_ref_dirty: false,
+            pota_spot_confirm_until: None,
             selected_heard: if is_capture { Some("K7POTA".into()) } else { None },
             tg_join_input: String::new(),
             tg_active_target: "#PNWNET".into(),
@@ -2169,13 +2171,18 @@ impl OhfGuiApp {
                         }
                     }
                 });
+            let mut qack_on = pota_cfg.effective_quick_ack();
+            let qack_hint = if pota_cfg.mode == ohf_app::FieldQsoMode::Casual {
+                "Casual mode defaults Quick-ACK OFF to match v0.7.0 airtime; check to request L2 SACK + Chase RV3 retries in Casual mode"
+            } else {
+                "Request automatic L2 SACK + 2x Chase RV3 retries on unicast Rapid QSO turns (2-turn POTA/SOTA flow)"
+            };
             if ui
-                .checkbox(&mut pota_cfg.quick_ack_enabled, "Quick-ACK")
-                .on_hover_text(
-                    "Request automatic L2 SACK + 2x Chase RV3 retries on unicast Rapid QSO turns (2-turn POTA flow)",
-                )
+                .checkbox(&mut qack_on, "Quick-ACK")
+                .on_hover_text(qack_hint)
                 .changed()
             {
+                pota_cfg.set_effective_quick_ack(qack_on);
                 pota_cfg_changed = true;
             }
             if ui
@@ -2186,7 +2193,10 @@ impl OhfGuiApp {
                 pota_cfg_changed = true;
             }
             if activation_stats.target_qsos > 0 {
-                let badge = if activation_stats.activated {
+                let ref_missing = pota_cfg.effective_my_sig_info().is_empty();
+                let badge = if ref_missing {
+                    format!("0/{} (Set Ref)", activation_stats.target_qsos)
+                } else if activation_stats.activated {
                     format!(
                         "{}/{} ACTIVATED!",
                         activation_stats.unique_calls_today, activation_stats.target_qsos
@@ -2197,7 +2207,9 @@ impl OhfGuiApp {
                         activation_stats.unique_calls_today, activation_stats.target_qsos
                     )
                 };
-                let (bg, fg) = if activation_stats.activated {
+                let (bg, fg) = if ref_missing {
+                    (Color32::from_rgb(92, 66, 22), Color32::from_rgb(255, 226, 156))
+                } else if activation_stats.activated {
                     (Color32::from_rgb(20, 96, 56), Color32::from_rgb(185, 255, 210))
                 } else {
                     (Color32::from_rgb(30, 62, 102), Color32::from_rgb(185, 225, 255))
@@ -2217,15 +2229,43 @@ impl OhfGuiApp {
                     );
                 }
             }
-            if pota_cfg.mode != ohf_app::FieldQsoMode::Casual
-                && ui
-                    .button("Spot (OHFD30)")
+            if pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
+                let spot_armed = self
+                    .pota_spot_confirm_until
+                    .is_some_and(|t| std::time::Instant::now() <= t);
+                if !spot_armed {
+                    self.pota_spot_confirm_until = None;
+                }
+                let spot_btn = if spot_armed {
+                    egui::Button::new(
+                        RichText::new("Confirm Spot (28s)")
+                            .strong()
+                            .color(Color32::from_rgb(255, 232, 165)),
+                    )
+                    .fill(Color32::from_rgb(132, 66, 16))
+                } else {
+                    egui::Button::new("Spot (OHFD30)")
+                };
+                if ui
+                    .add(spot_btn)
                     .on_hover_text(
-                        "Transmit an OHFD30 Schema 5 Self-Spot in the 2500–2700 Hz sub-band with your RF frequency & park ref",
+                        "2-click confirmed OHFD30 Schema 5 Self-Spot (28s burst in 2500–2700 Hz sub-band with your RF frequency & park ref)",
                     )
                     .clicked()
-            {
-                self.ctrl.send_pota_ohfd_self_spot();
+                {
+                    if spot_armed {
+                        self.pota_spot_confirm_until = None;
+                        let _ = self.ctrl.send_pota_ohfd_self_spot();
+                    } else {
+                        self.pota_spot_confirm_until = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(5),
+                        );
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(5));
+                    }
+                }
+            } else {
+                self.pota_spot_confirm_until = None;
             }
             if let Some(last_log) = &last_auto_logged {
                 if ui
@@ -2387,7 +2427,7 @@ impl OhfGuiApp {
             {
                 self.ctrl.send_fast_qso_cq(Some(active_slot));
             }
-            let exch_label = if pota_cfg.quick_ack_enabled {
+            let exch_label = if pota_cfg.effective_quick_ack() {
                 "EXCH (ACK)"
             } else {
                 "Reply"
@@ -2576,7 +2616,7 @@ impl OhfGuiApp {
                             if !pileup.is_empty() || pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
                                 ui.horizontal(|ui| {
                                     let q_lbl = if pota_cfg.role == ohf_app::FieldQsoRole::Activator {
-                                        format!("4-Slot Pileup Queue ({})", pileup.len())
+                                        format!("Narrow Pileup Queue ({})", pileup.len())
                                     } else {
                                         format!("Heard Activators / Replies ({})", pileup.len())
                                     };

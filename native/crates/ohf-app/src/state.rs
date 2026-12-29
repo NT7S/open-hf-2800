@@ -1008,6 +1008,11 @@ pub struct AppState {
     pub pota_qso: crate::pota_qso::PotaQsoState,
     /// Auto-logged ADIF entries queued by `apply_event` so `on_event` flushes them to disk outside the mutex.
     pub(crate) pending_auto_logs: Vec<QsoLogEntry>,
+    /// Auto-logged ADIF entries currently being flushed to disk outside `AppState` mutex.
+    pub(crate) flushing_auto_logs: Vec<QsoLogEntry>,
+    /// Tombstones recorded by `undo_last_auto_qso` for entries currently in `flushing_auto_logs`
+    /// so an in-flight flush either skips disk write or immediately removes what it just wrote.
+    pub(crate) tombstoned_auto_logs: Vec<QsoLogEntry>,
     /// Bounded ring of recent `DGRAM_ACK` events so an early `DGRAM_ACK` arriving before
     /// `DGRAM_TX`'s TCP reply returns is never dropped.
     pub(crate) recent_dgram_acks: RecentDgramAcks,
@@ -1297,6 +1302,8 @@ impl AppState {
             ohfd_hop: crate::ohfd_hop::OhfdHopStatus::default(),
             pota_qso: crate::pota_qso::PotaQsoState::default(),
             pending_auto_logs: Vec::new(),
+            flushing_auto_logs: Vec::new(),
+            tombstoned_auto_logs: Vec::new(),
             recent_dgram_acks: VecDeque::with_capacity(32),
             pending_ohfd_hop_gen_bump: false,
             pending_ohfd_hop_abort: false,
@@ -3213,6 +3220,45 @@ impl AppState {
     }
 
     /// Originator of the bulletin with `bid`, if exactly one known bulletin has that bid.
+    /// Look up heard peer `SIG` / `SIG_INFO` from Fast-QSO pileup or active QSO state (matching
+    /// by base callsign) so TUI manual logging (`l` / `/log`) records P2P / S2S refs like GUI.
+    pub fn heard_fast_qso_sig_for_call(&self, call: &str) -> (String, String) {
+        if let Some(pe) = self
+            .pota_qso
+            .pileup
+            .iter()
+            .find(|p| crate::pota_qso::same_base_callsign(&p.call, call) && !p.sig_info.trim().is_empty())
+        {
+            let sig = if pe.sig.trim().is_empty() {
+                crate::pota_qso::infer_sig_from_ref(&pe.sig_info)
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                pe.sig.trim().to_ascii_uppercase()
+            };
+            if !sig.is_empty() {
+                return (sig, pe.sig_info.trim().to_ascii_uppercase());
+            }
+        }
+        if let Some(a) = &self.pota_qso.active {
+            if crate::pota_qso::same_base_callsign(&a.peer_call, call)
+                && !a.their_sig_info.trim().is_empty()
+            {
+                let sig = if a.their_sig.trim().is_empty() {
+                    crate::pota_qso::infer_sig_from_ref(&a.their_sig_info)
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    a.their_sig.trim().to_ascii_uppercase()
+                };
+                if !sig.is_empty() {
+                    return (sig, a.their_sig_info.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        (String::new(), String::new())
+    }
+
     /// Reconcile `pota_qso.active.phase` against a `LinkStatus` snapshot (only transitioning to
     /// `Failed` on genuine terminal failure states, never on intermediate `tx_history` rows).
     pub(crate) fn reconcile_active_fast_qso_from_status(&mut self, st: &LinkStatus, cur_epoch: u64) {
@@ -3420,7 +3466,7 @@ impl AppState {
                 } else {
                     active.phase = crate::pota_qso::FastQsoAckPhase::NoAck { seq };
                     notice_msg = Some(format!(
-                        "No ACK from {} (seq={seq}) after Chase RV3 retries.",
+                        "Turn to {} (seq={seq}) was not acknowledged or was canceled.",
                         active.peer_call
                     ));
                 }
@@ -3980,28 +4026,17 @@ impl AppController {
         let wake_ev = Arc::clone(&self.wake_ui);
         let hop_gen_ev = Arc::clone(&self.ohfd_hop_gen);
         let on_event = Arc::new(move |ev: ServerEvent| {
-            let (band_gain, hop_gen_bump, hop_abort, auto_logs, adif_path) =
-                if let Ok(mut s) = st_ev.lock() {
-                    s.apply_event(ev);
-                    (
-                        s.pending_band_tx_gain.take(),
-                        std::mem::take(&mut s.pending_ohfd_hop_gen_bump),
-                        std::mem::take(&mut s.pending_ohfd_hop_abort),
-                        std::mem::take(&mut s.pending_auto_logs),
-                        s.config.adif_log_path.clone(),
-                    )
-                } else {
-                    (None, false, false, Vec::new(), String::new())
-                };
-            if !auto_logs.is_empty() && !adif_path.is_empty() {
-                for entry in auto_logs {
-                    if let Err(e) = append_adif(Path::new(&adif_path), &entry) {
-                        if let Ok(mut s) = st_ev.lock() {
-                            s.set_last_notice(format!("Auto-log ADIF write error: {e}"));
-                        }
-                    }
-                }
-            }
+            let (band_gain, hop_gen_bump, hop_abort) = if let Ok(mut s) = st_ev.lock() {
+                s.apply_event(ev);
+                (
+                    s.pending_band_tx_gain.take(),
+                    std::mem::take(&mut s.pending_ohfd_hop_gen_bump),
+                    std::mem::take(&mut s.pending_ohfd_hop_abort),
+                )
+            } else {
+                (None, false, false)
+            };
+            flush_pending_auto_logs_with(&st_ev, append_adif);
             if hop_gen_bump {
                 hop_gen_ev.fetch_add(1, Ordering::SeqCst);
             }
@@ -4381,6 +4416,19 @@ impl AppController {
         }
         {
             let mut st = self.state.lock().unwrap();
+            if let Some(a) = &mut st.pota_qso.active {
+                if matches!(
+                    a.phase,
+                    crate::pota_qso::FastQsoAckPhase::Submitting
+                        | crate::pota_qso::FastQsoAckPhase::Queued { .. }
+                        | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
+                        | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+                ) {
+                    a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                        reason: "aborted".into(),
+                    };
+                }
+            }
             st.set_last_notice("Aborted active session / TX queue.");
         }
         (self.wake_ui)();
@@ -4723,7 +4771,7 @@ impl AppController {
         } else {
             "G2".to_owned()
         };
-        let (wire_bytes, human_text) = if cfg.use_cbor_qso && cfg.mode != crate::pota_qso::FieldQsoMode::Casual {
+        let (wire_bytes, human_text) = if cfg.effective_use_cbor() {
             let my_ref = cfg.raw_my_ref();
             let note = match cfg.mode {
                 crate::pota_qso::FieldQsoMode::Contest => "TEST".to_owned(),
@@ -4939,7 +4987,7 @@ impl AppController {
             stage_up
         };
 
-        let (wire_bytes, human_text) = if cfg.use_cbor_qso {
+        let (wire_bytes, human_text) = if cfg.effective_use_cbor() {
             let msg = crate::pota_qso::QsoMessage {
                 stage: eff_stage.clone(),
                 exchange: exch_txt,
@@ -4974,7 +5022,7 @@ impl AppController {
             (txt.as_bytes().to_vec(), txt)
         };
 
-        let ack_req = cfg.quick_ack_enabled;
+        let ack_req = cfg.effective_quick_ack();
         let max_retries = if ack_req {
             cfg.max_retries.min(crate::pota_qso::MAX_FAST_QSO_RETRIES)
         } else {
@@ -5177,8 +5225,6 @@ impl AppController {
                 wake();
                 return;
             };
-            let mut flush_logs: Vec<QsoLogEntry> = Vec::new();
-            let mut flush_path = String::new();
             match c.send_cmd(&cmd) {
                 Ok(resp) => {
                     let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).map(|v| v as u16);
@@ -5236,8 +5282,6 @@ impl AppController {
                                                 ea.evm_db,
                                                 ea.rec_gear,
                                             );
-                                            flush_logs = std::mem::take(&mut s.pending_auto_logs);
-                                            flush_path = s.config.adif_log_path.clone();
                                         } else if let Some(ls) = s.link_status.clone() {
                                             s.reconcile_active_fast_qso_from_status(&ls, cur_epoch);
                                         }
@@ -5293,23 +5337,16 @@ impl AppController {
                     }
                 }
             }
-            if !flush_logs.is_empty() && !flush_path.is_empty() {
-                for entry in flush_logs {
-                    if let Err(e) = append_adif(Path::new(&flush_path), &entry) {
-                        if let Ok(mut s) = st_c.lock() {
-                            s.set_last_notice(format!("Auto-log ADIF write error: {e}"));
-                        }
-                    }
-                }
-            }
+            flush_pending_auto_logs_with(&st_c, append_adif);
             wake();
         });
     }
 
-    /// Undo the most recent auto-logged QSO: cancels any unflushed pending write, removes it from
-    /// `AppState.qso_log`, and atomically strips the matching record from `ohf_qso_log.adi`.
+    /// Undo the most recent auto-logged QSO: cancels any unflushed pending write, tombstones any
+    /// in-flight async flush so it skips/strips its write, removes it from `AppState.qso_log`, and
+    /// atomically strips the matching record from `ohf_qso_log.adi`.
     pub fn undo_last_auto_qso(&self) -> bool {
-        let (removed, path_s, was_pending) = {
+        let (removed, path_s, was_pending, was_flushing) = {
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
             let Some(last) = st.pota_qso.last_auto_logged.take() else {
@@ -5319,8 +5356,15 @@ impl AppController {
             if let Some(pos) = st.qso_log.iter().rposition(|e| e == &last) {
                 st.qso_log.remove(pos);
             }
-            let was_pending = if let Some(ppos) = st.pending_auto_logs.iter().rposition(|e| e == &last) {
-                st.pending_auto_logs.remove(ppos);
+            let was_pending =
+                if let Some(ppos) = st.pending_auto_logs.iter().rposition(|e| e == &last) {
+                    st.pending_auto_logs.remove(ppos);
+                    true
+                } else {
+                    false
+                };
+            let was_flushing = if !was_pending && st.flushing_auto_logs.iter().any(|e| e == &last) {
+                st.tombstoned_auto_logs.push(last.clone());
                 true
             } else {
                 false
@@ -5334,12 +5378,26 @@ impl AppController {
             let my_ref = st.config.pota_qso.effective_my_sig_info();
             st.pota_qso
                 .refresh_dupes(&st.qso_log, band, &my_ref, Utc::now().date_naive());
-            (last, st.config.adif_log_path.clone(), was_pending)
+            (
+                last,
+                st.config.adif_log_path.clone(),
+                was_pending,
+                was_flushing,
+            )
         };
         if was_pending {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice(format!(
                 "Undid auto-logged QSO with {} (canceled before disk write).",
+                removed.call
+            ));
+            (self.wake_ui)();
+            return true;
+        }
+        if was_flushing {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(format!(
+                "Undid auto-logged QSO with {} (canceling in-flight ADIF write).",
                 removed.call
             ));
             (self.wake_ui)();
@@ -5369,7 +5427,8 @@ impl AppController {
 
     /// 1-button `OHFD30` Self-Spot in the `2500–2700 Hz` sub-band (Schema 5 `self_spot` with exact
     /// integer RF frequency + `OHF500`/`OHF2800` mode + park ref, or Schema 0 beacon fallback).
-    pub fn send_pota_ohfd_self_spot(&self) {
+    /// Returns `Err(reason)` without transmitting when `my_ref` cannot be encoded in Schema 5.
+    pub fn send_pota_ohfd_self_spot(&self) -> Result<String, String> {
         let (dial_hz, slot_hz, is_narrow, cfg, blocked) = {
             let st = self.state.lock().unwrap();
             let call = st.config.callsign.trim().to_ascii_uppercase();
@@ -5393,8 +5452,19 @@ impl AppController {
                 || (st.active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
             (dial, st.active_slot_hz, is_narrow, st.config.pota_qso.clone(), blocked)
         };
-        let (schema, payload, summary) =
-            crate::pota_qso::build_pota_ohfd_self_spot_payload(dial_hz, slot_hz, is_narrow, &cfg);
+        let (schema, payload, summary) = match crate::pota_qso::build_pota_ohfd_self_spot_payload(
+            dial_hz, slot_hz, is_narrow, &cfg,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.set_last_notice(reason.clone());
+                }
+                (self.wake_ui)();
+                return Err(reason);
+            }
+        };
         if !blocked {
             let mut st = self.state.lock().unwrap();
             st.pota_qso.last_spot_utc = Some(Utc::now());
@@ -5402,6 +5472,7 @@ impl AppController {
             st.set_last_notice(format!("Transmitting {summary}..."));
         }
         self.send_ohfd_payload("OHFD30", schema, payload, None);
+        Ok(summary)
     }
 
     pub fn send_file(&self, path: &Path) {
@@ -5740,6 +5811,30 @@ impl AppController {
     }
 
     pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<String>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(a) = &mut st.pota_qso.active {
+                let seq_matches = seq.is_none() || a.tx_seq == seq;
+                let kind_matches = kind
+                    .as_deref()
+                    .is_none_or(|k| k.trim().to_ascii_uppercase().starts_with("DGRAM"));
+                if seq_matches
+                    && kind_matches
+                    && matches!(
+                        a.phase,
+                        crate::pota_qso::FastQsoAckPhase::Submitting
+                            | crate::pota_qso::FastQsoAckPhase::Queued { .. }
+                            | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
+                            | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+                    )
+                {
+                    a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                        reason: "canceled".into(),
+                    };
+                }
+            }
+        }
+        (self.wake_ui)();
         self.send_cmd_async(ControlCmd::TxCancel { seq, kind });
     }
 
@@ -10136,6 +10231,78 @@ fn extract_maidenhead_grid(text: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// Flush all queued `pending_auto_logs` to disk outside the `AppState` mutex using a two-phase
+/// `flushing_auto_logs` + `tombstoned_auto_logs` protocol so `undo_last_auto_qso` can never race
+/// with an in-flight async ADIF append.
+pub(crate) fn flush_pending_auto_logs_with<F>(state: &Mutex<AppState>, mut writer: F)
+where
+    F: FnMut(&Path, &QsoLogEntry) -> Result<(), std::io::Error>,
+{
+    let (auto_logs, adif_path) = {
+        let Ok(mut s) = state.lock() else {
+            return;
+        };
+        let logs = std::mem::take(&mut s.pending_auto_logs);
+        if logs.is_empty() {
+            return;
+        }
+        s.flushing_auto_logs.extend(logs.iter().cloned());
+        (logs, s.config.adif_log_path.clone())
+    };
+    for entry in auto_logs {
+        // Phase 1: if Undo tombstoned this entry before the write started, skip disk write cleanly.
+        let skipped = {
+            let Ok(mut s) = state.lock() else {
+                return;
+            };
+            if let Some(tpos) = s.tombstoned_auto_logs.iter().position(|e| e == &entry) {
+                s.tombstoned_auto_logs.remove(tpos);
+                if let Some(fpos) = s.flushing_auto_logs.iter().position(|e| e == &entry) {
+                    s.flushing_auto_logs.remove(fpos);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if skipped {
+            continue;
+        }
+
+        let write_res = if adif_path.is_empty() {
+            Ok(())
+        } else {
+            writer(Path::new(&adif_path), &entry)
+        };
+
+        // Phase 2: remove from `flushing_auto_logs` and check if Undo tombstoned it during write.
+        let was_tombstoned_during_write = {
+            let Ok(mut s) = state.lock() else {
+                return;
+            };
+            if let Some(fpos) = s.flushing_auto_logs.iter().position(|e| e == &entry) {
+                s.flushing_auto_logs.remove(fpos);
+            }
+            if let Err(ref e) = write_res {
+                s.set_last_notice(format!("Auto-log ADIF write error: {e}"));
+            }
+            if let Some(tpos) = s.tombstoned_auto_logs.iter().position(|e| e == &entry) {
+                s.tombstoned_auto_logs.remove(tpos);
+                true
+            } else {
+                false
+            }
+        };
+        if was_tombstoned_during_write && write_res.is_ok() && !adif_path.is_empty() {
+            if let Err(e) = crate::adif::remove_adif_record(Path::new(&adif_path), &entry) {
+                if let Ok(mut s) = state.lock() {
+                    s.set_last_notice(format!("Auto-log ADIF undo cleanup error: {e}"));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

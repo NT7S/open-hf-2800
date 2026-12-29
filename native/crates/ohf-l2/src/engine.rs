@@ -3998,14 +3998,23 @@ impl OpenHFLinkEngine {
         if self.core.backend.is_tx_active() {
             self.core.backend.abort_tx();
         }
-        let old_peer = {
+        let now = self.core.clock.now();
+        let (old_peer, removed_dgrams, drained_acks): (
+            Vec<String>,
+            Vec<DroppedItem>,
+            Vec<(u16, PendingAckDgram)>,
+        ) = {
             let mut st = self.core.state.lock().unwrap();
             st.pending_control_tx.clear();
-            st.pending_dgrams_tx.clear();
-            for sq in st.pending_ack_dgrams.keys().copied().collect::<Vec<_>>() {
-                st.recent_ack_req_dgrams.remove(&sq);
+            let removed_d: Vec<DroppedItem> = st
+                .pending_dgrams_tx
+                .drain(..)
+                .map(DroppedItem::Datagram)
+                .collect();
+            let drained_a: Vec<(u16, PendingAckDgram)> = st.pending_ack_dgrams.drain().collect();
+            for (sq, _) in &drained_a {
+                st.recent_ack_req_dgrams.remove(sq);
             }
-            st.pending_ack_dgrams.clear();
             st.pending_beacons_tx.clear();
             st.pending_auto_relays.clear();
             st.pending_cw_id = None;
@@ -4013,8 +4022,40 @@ impl OpenHFLinkEngine {
             let old_p = st.finish_disconnect_to_idle_locked();
             st.last_disconnect_reason = "aborted".to_owned();
             st.tx_event_seq += 1;
-            old_p
+            (old_p, removed_d, drained_a)
         };
+        let queued_seqs: BTreeSet<u16> = removed_dgrams
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) => Some(d.frame.seq),
+                _ => None,
+            })
+            .collect();
+        let queued_ack_evts: Vec<DgramAckInfo> = removed_dgrams
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) if d.frame.is_ack_req() => Some(DgramAckInfo {
+                    src: d.frame.dst.format_call(),
+                    ack_seq: d.frame.seq,
+                    ok: false,
+                    snr_db: None,
+                    evm_db: None,
+                    rec_gear: None,
+                }),
+                _ => None,
+            })
+            .collect();
+        for item in removed_dgrams {
+            self.core
+                .drop_pending_item(item, "aborted", "aborted by operator", now);
+        }
+        self.core.emit_canceled_ack_dgrams(
+            drained_acks,
+            &queued_seqs,
+            queued_ack_evts,
+            "aborted",
+            "aborted by operator",
+        );
         self.core.clear_phy_peers(&old_peer);
         self.core
             .trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE");
@@ -4761,28 +4802,53 @@ impl OpenHFLinkEngine {
 
     pub fn cancel_pending_dgrams(&self) -> usize {
         let now = self.core.clock.now();
-        let (removed, extra_timers): (Vec<DroppedItem>, usize) = {
+        let (removed, drained_acks, queued_seqs, extra_timers) = {
             let mut st = self.core.state.lock().unwrap();
             st.pending_auto_relays.clear();
-            let queued_seqs: BTreeSet<u16> = st.pending_dgrams_tx.iter().map(|d| d.frame.seq).collect();
-            let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
+            let q_seqs: BTreeSet<u16> = st.pending_dgrams_tx.iter().map(|d| d.frame.seq).collect();
+            let drained: Vec<(u16, PendingAckDgram)> = st.pending_ack_dgrams.drain().collect();
             let mut extra = 0usize;
-            for sq in pending_seqs {
-                st.recent_ack_req_dgrams.remove(&sq);
-                if !queued_seqs.contains(&sq) {
+            for (sq, _) in &drained {
+                st.recent_ack_req_dgrams.remove(sq);
+                if !q_seqs.contains(sq) {
                     extra += 1;
                 }
             }
-            let r = st
+            let r: Vec<DroppedItem> = st
                 .pending_dgrams_tx
                 .drain(..)
                 .map(DroppedItem::Datagram)
                 .collect();
-            (r, extra)
+            (r, drained, q_seqs, extra)
         };
+        let queued_ack_evts: Vec<DgramAckInfo> = removed
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) if d.frame.is_ack_req() => Some(DgramAckInfo {
+                    src: d.frame.dst.format_call(),
+                    ack_seq: d.frame.seq,
+                    ok: false,
+                    snr_db: None,
+                    evm_db: None,
+                    rec_gear: None,
+                }),
+                _ => None,
+            })
+            .collect();
         let n = removed.len() + extra_timers;
         for item in removed {
-            self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
+            self.core
+                .drop_pending_item(item, "canceled", "canceled by operator", now);
+        }
+        self.core.emit_canceled_ack_dgrams(
+            drained_acks,
+            &queued_seqs,
+            queued_ack_evts,
+            "canceled",
+            "canceled by operator",
+        );
+        if n > 0 {
+            self.core.emit_status();
         }
         n
     }
@@ -5123,6 +5189,7 @@ impl OpenHFLinkEngine {
         let now = self.core.clock.now();
         let norm_kind = kind.map(|k| k.trim().to_ascii_uppercase());
         let mut removed = Vec::new();
+        let mut drained_acks: Vec<(u16, PendingAckDgram)> = Vec::new();
         let mut extra_timers = 0usize;
         {
             let mut st = self.core.state.lock().unwrap();
@@ -5147,7 +5214,9 @@ impl OpenHFLinkEngine {
                             .as_deref()
                             .is_none_or(|k| k == "DGRAM" || k == pd_kind);
                         if kind_ok {
-                            st.pending_ack_dgrams.remove(&target);
+                            if let Some(removed_pd) = st.pending_ack_dgrams.remove(&target) {
+                                drained_acks.push((target, removed_pd));
+                            }
                             st.recent_ack_req_dgrams.remove(&target);
                             if removed.is_empty() {
                                 extra_timers += 1;
@@ -5187,22 +5256,52 @@ impl OpenHFLinkEngine {
                 }
             } else {
                 let queued_seqs: BTreeSet<u16> = st.pending_dgrams_tx.iter().map(|d| d.frame.seq).collect();
-                let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
-                for sq in pending_seqs {
-                    st.recent_ack_req_dgrams.remove(&sq);
-                    if !queued_seqs.contains(&sq) {
+                let drained: Vec<(u16, PendingAckDgram)> = st.pending_ack_dgrams.drain().collect();
+                for (sq, _) in &drained {
+                    st.recent_ack_req_dgrams.remove(sq);
+                    if !queued_seqs.contains(sq) {
                         extra_timers += 1;
                     }
                 }
+                drained_acks = drained;
                 removed.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
                 removed.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
                 removed.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
             }
         }
+        let queued_seqs: BTreeSet<u16> = removed
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) => Some(d.frame.seq),
+                _ => None,
+            })
+            .collect();
+        let queued_ack_evts: Vec<DgramAckInfo> = removed
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) if d.frame.is_ack_req() => Some(DgramAckInfo {
+                    src: d.frame.dst.format_call(),
+                    ack_seq: d.frame.seq,
+                    ok: false,
+                    snr_db: None,
+                    evm_db: None,
+                    rec_gear: None,
+                }),
+                _ => None,
+            })
+            .collect();
         let n = removed.len() + extra_timers;
         for item in removed {
-            self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
+            self.core
+                .drop_pending_item(item, "canceled", "canceled by operator", now);
         }
+        self.core.emit_canceled_ack_dgrams(
+            drained_acks,
+            &queued_seqs,
+            queued_ack_evts,
+            "canceled",
+            "canceled by operator",
+        );
         if n > 0 {
             self.core.emit_status();
         }
@@ -7099,16 +7198,36 @@ impl EngineCore {
         self.log_tx_item(&rec, exp);
     }
 
-    fn clear_tx_queue_reason(&self, reason: &str) -> usize {
-        let now = self.clock.now();
-        let (removed, canceled_acks): (Vec<DroppedItem>, Vec<DgramAckInfo>) = {
+    fn emit_canceled_ack_dgrams(
+        &self,
+        drained_acks: Vec<(u16, PendingAckDgram)>,
+        queued_seqs: &BTreeSet<u16>,
+        queued_ack_evts: Vec<DgramAckInfo>,
+        state_label: &str,
+        reason: &str,
+    ) {
+        let mut evts = Vec::with_capacity(drained_acks.len() + queued_ack_evts.len());
+        let mut seen_seqs: BTreeSet<u16> = BTreeSet::new();
+        let mut log_recs = Vec::new();
+        let exp = {
             let mut st = self.state.lock().unwrap();
-            let mut r = Vec::new();
-            let mut acks = Vec::new();
-            let drained: Vec<_> = st.pending_ack_dgrams.drain().collect();
-            for (sq, pd) in drained {
-                st.recent_ack_req_dgrams.remove(&sq);
-                acks.push(DgramAckInfo {
+            for (sq, pd) in drained_acks {
+                seen_seqs.insert(sq);
+                if !queued_seqs.contains(&sq) {
+                    let kind = format!("DGRAM/{}", port_name(pd.frame.stream_id));
+                    let rec = st.record_tx_item_locked(
+                        state_label,
+                        &kind,
+                        sq,
+                        pd.gear_id,
+                        pd.frame.payload.len(),
+                        reason,
+                        0.0,
+                        None,
+                    );
+                    log_recs.push(rec);
+                }
+                evts.push(DgramAckInfo {
                     src: pd.frame.dst.format_call(),
                     ack_seq: sq,
                     ok: false,
@@ -7117,24 +7236,67 @@ impl EngineCore {
                     rec_gear: None,
                 });
             }
-            r.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
-            r.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
-            r.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
-            st.active_tx_item = None;
-            (r, acks)
+            st.expire_setting()
         };
-        let n = removed.len();
-        for item in removed {
-            self.drop_pending_item(item, "canceled", reason, now);
+        for rec in log_recs {
+            self.log_tx_item(&rec, exp);
         }
-        if !canceled_acks.is_empty() {
+        for q_ev in queued_ack_evts {
+            if seen_seqs.insert(q_ev.ack_seq) {
+                evts.push(q_ev);
+            }
+        }
+        if !evts.is_empty() {
             let cb = self.callbacks.lock().unwrap().on_dgram_ack.clone();
             if let Some(f) = cb {
-                for ack in canceled_acks {
+                for ack in evts {
                     f(ack);
                 }
             }
         }
+    }
+
+    fn clear_tx_queue_reason(&self, reason: &str) -> usize {
+        let now = self.clock.now();
+        let (removed, drained_acks): (Vec<DroppedItem>, Vec<(u16, PendingAckDgram)>) = {
+            let mut st = self.state.lock().unwrap();
+            let mut r = Vec::new();
+            let drained: Vec<_> = st.pending_ack_dgrams.drain().collect();
+            for (sq, _) in &drained {
+                st.recent_ack_req_dgrams.remove(sq);
+            }
+            r.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
+            r.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
+            r.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
+            st.active_tx_item = None;
+            (r, drained)
+        };
+        let queued_seqs: BTreeSet<u16> = removed
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) => Some(d.frame.seq),
+                _ => None,
+            })
+            .collect();
+        let queued_ack_evts: Vec<DgramAckInfo> = removed
+            .iter()
+            .filter_map(|it| match it {
+                DroppedItem::Datagram(d) if d.frame.is_ack_req() => Some(DgramAckInfo {
+                    src: d.frame.dst.format_call(),
+                    ack_seq: d.frame.seq,
+                    ok: false,
+                    snr_db: None,
+                    evm_db: None,
+                    rec_gear: None,
+                }),
+                _ => None,
+            })
+            .collect();
+        let n = removed.len();
+        for item in removed {
+            self.drop_pending_item(item, "canceled", reason, now);
+        }
+        self.emit_canceled_ack_dgrams(drained_acks, &queued_seqs, queued_ack_evts, "canceled", reason);
         n
     }
 
@@ -22834,5 +22996,153 @@ mod tests {
             assert_eq!(acks[0].ack_seq, t2_seq);
             assert_eq!(acks[0].src, "W7HUNT");
         }
+    }
+
+    #[test]
+    fn abort_and_cancel_emit_terminal_dgram_ack_false_and_history_pr176() {
+        use crate::SimClock;
+        use num_complex::Complex64;
+        // Grok PR #176 P1-1: abort(), cancel_pending_dgrams(), cancel_pending_tx(), and
+        // clear_tx_queue() must all emit DgramAckInfo { ok: false } and record a terminal
+        // tx_history entry for already-transmitted pending_ack_dgrams so UI never stalls in WaitingAck.
+        struct NoopRig;
+        impl L2RigBackend for NoopRig {
+            fn transmit(&self, _baseband_iq: &[Complex64], _usb_audio: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_channel_busy(&self) -> bool {
+                false
+            }
+            fn is_tx_active(&self) -> bool {
+                false
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_145_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.cw_id_enabled = false;
+        cfg.narrow_only = true;
+        cfg.ignore_busy = true;
+        let eng = OpenHFLinkEngine::new_with_clock(
+            cfg,
+            Arc::new(NoopRig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let acks = Arc::new(Mutex::new(Vec::<DgramAckInfo>::new()));
+        let acks_c = Arc::clone(&acks);
+        eng.update_callbacks(|cbs| {
+            cbs.on_dgram_ack = Some(Arc::new(move |info| {
+                acks_c.lock().unwrap().push(info);
+            }));
+        });
+
+        // Helper: queue + transmit an ACK-REQ datagram so it sits in pending_ack_dgrams (WaitingAck).
+        let arm_waiting_ack = |seq: u16| {
+            let s = eng
+                .send_datagram_with_retry(
+                    "W7HUNT",
+                    b"EXCH",
+                    Some(GearId::N1),
+                    10,
+                    Some(seq),
+                    0,
+                    true,
+                    Some(1150.0),
+                    0.0,
+                    2,
+                    Some(9.5),
+                )
+                .unwrap();
+            assert_eq!(s, seq);
+            eng.core.run_tick(Duration::ZERO);
+            assert!(eng.core.state.lock().unwrap().pending_ack_dgrams.contains_key(&seq));
+        };
+
+        // 1. abort() while WaitingAck -> ok:false + terminal "aborted" tx_history row.
+        arm_waiting_ack(701);
+        eng.abort();
+        assert!(eng.core.state.lock().unwrap().pending_ack_dgrams.is_empty());
+        {
+            let got = acks.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].ack_seq, 701);
+            assert!(!got[0].ok);
+        }
+        assert_eq!(
+            eng.get_status()
+                .tx_history
+                .iter()
+                .rev()
+                .find(|h| h.seq == 701)
+                .map(|h| h.state.as_str()),
+            Some("aborted")
+        );
+
+        // 2. cancel_pending_dgrams() while WaitingAck -> ok:false + terminal "canceled" tx_history row.
+        arm_waiting_ack(702);
+        assert_eq!(eng.cancel_pending_dgrams(), 1);
+        {
+            let got = acks.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[1].ack_seq, 702);
+            assert!(!got[1].ok);
+        }
+        assert_eq!(
+            eng.get_status()
+                .tx_history
+                .iter()
+                .rev()
+                .find(|h| h.seq == 702)
+                .map(|h| h.state.as_str()),
+            Some("canceled")
+        );
+
+        // 3. cancel_pending_tx(Some(seq), Some("DGRAM")) while WaitingAck -> ok:false + terminal "canceled".
+        arm_waiting_ack(703);
+        assert_eq!(eng.cancel_pending_tx(Some(703), Some("DGRAM")), 1);
+        {
+            let got = acks.lock().unwrap();
+            assert_eq!(got.len(), 3);
+            assert_eq!(got[2].ack_seq, 703);
+            assert!(!got[2].ok);
+        }
+        assert_eq!(
+            eng.get_status()
+                .tx_history
+                .iter()
+                .rev()
+                .find(|h| h.seq == 703)
+                .map(|h| h.state.as_str()),
+            Some("canceled")
+        );
+
+        // 4. clear_tx_queue() while WaitingAck -> ok:false + terminal "canceled".
+        arm_waiting_ack(704);
+        let _ = eng.clear_tx_queue("qsy");
+        {
+            let got = acks.lock().unwrap();
+            assert_eq!(got.len(), 4);
+            assert_eq!(got[3].ack_seq, 704);
+            assert!(!got[3].ok);
+        }
+        assert_eq!(
+            eng.get_status()
+                .tx_history
+                .iter()
+                .rev()
+                .find(|h| h.seq == 704)
+                .map(|h| h.state.as_str()),
+            Some("canceled")
+        );
     }
 }

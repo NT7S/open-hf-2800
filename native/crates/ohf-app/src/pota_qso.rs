@@ -207,16 +207,22 @@ pub struct PotaQsoConfig {
     /// Narrow TX gear policy (`Auto` default: `N1` for CQ, SNR/rec_gear adaptive on replies).
     #[serde(default)]
     pub narrow_gear: NarrowQsoGear,
-    /// Request automatic L2 `SACK` + Chase `rv=3` retry on unicast Fast-QSO turns.
+    /// Request automatic L2 `SACK` + Chase `rv=3` retry on unicast Fast-QSO turns in Field modes
+    /// (`POTA`/`SOTA`/`Contest`).
     #[serde(default = "default_true")]
     pub quick_ack_enabled: bool,
+    /// Explicit opt-in for Quick-ACK in `Casual` mode (default `false` so Casual mode preserves
+    /// v0.7.0 airtime with no unsolicited reverse SACK bursts).
+    #[serde(default)]
+    pub casual_quick_ack_opt_in: bool,
     /// Automatic Chase `rv=3` retry count (`0..=3`, default `2`).
     #[serde(default = "default_fast_qso_retries")]
     pub max_retries: u8,
     /// Automatically append confirmed 2-turn QSOs to `ohf_qso_log.adi` (with 1-click Undo).
     #[serde(default = "default_true")]
     pub auto_log_on_ack: bool,
-    /// Encode structured `StreamId::Qso` turns in compact CBOR (RX always decodes CBOR & UTF-8).
+    /// Encode structured `StreamId::Qso` turns in compact CBOR in Field modes (`POTA`/`SOTA`/`Contest`).
+    /// `Casual` mode stays UTF-8 for full v0.7.0 interop; RX always decodes both CBOR and UTF-8.
     #[serde(default = "default_true")]
     pub use_cbor_qso: bool,
 }
@@ -229,6 +235,7 @@ impl Default for PotaQsoConfig {
             my_ref: String::new(),
             narrow_gear: NarrowQsoGear::Auto,
             quick_ack_enabled: true,
+            casual_quick_ack_opt_in: false,
             max_retries: DEFAULT_FAST_QSO_RETRIES,
             auto_log_on_ack: true,
             use_cbor_qso: true,
@@ -240,6 +247,31 @@ impl PotaQsoConfig {
     pub fn sanitize(&mut self) {
         self.my_ref = self.my_ref.trim().to_ascii_uppercase();
         self.max_retries = self.max_retries.min(MAX_FAST_QSO_RETRIES);
+    }
+
+    /// Whether outgoing `StreamId::Qso` payloads should use compact CBOR.
+    /// Always `false` in `Casual` mode so v0.7.0 peers decode Casual Rapid QSO as clean UTF-8.
+    pub const fn effective_use_cbor(&self) -> bool {
+        self.use_cbor_qso && !matches!(self.mode, FieldQsoMode::Casual)
+    }
+
+    /// Whether outgoing unicast Rapid QSO turns request L2 Quick-ACK + Chase `rv=3` retries.
+    /// Enabled by default in Field modes (`POTA`/`SOTA`/`Contest`); opt-in in `Casual` mode.
+    pub const fn effective_quick_ack(&self) -> bool {
+        if matches!(self.mode, FieldQsoMode::Casual) {
+            self.casual_quick_ack_opt_in
+        } else {
+            self.quick_ack_enabled
+        }
+    }
+
+    /// Set the Quick-ACK toggle for the currently active mode (`Casual` vs Field modes).
+    pub fn set_effective_quick_ack(&mut self, enabled: bool) {
+        if matches!(self.mode, FieldQsoMode::Casual) {
+            self.casual_quick_ack_opt_in = enabled;
+        } else {
+            self.quick_ack_enabled = enabled;
+        }
     }
 
     /// ADIF `MY_SIG` tag — emitted ONLY when paired with a non-empty `MY_SIG_INFO` in POTA/SOTA mode
@@ -642,20 +674,35 @@ fn sanitize_ohfd_text6_tag(raw: &str) -> String {
 
 /// Build an `OHFD30` Schema 5 (`self_spot`) payload (or Schema 0 `beacon` fallback when no
 /// Schema 5 frequency segment covers the current dial+slot) for 1-button POTA/SOTA self-spotting.
+///
+/// Returns `Err(reason)` rather than silently dropping or truncating a non-empty `my_ref` that
+/// cannot be faithfully represented in `OHF-002` Schema 5 (for example, SOTA slash refs like
+/// `W7O/WV-001` or non-ISO-3166 POTA refs like `VE-0123`).
 pub fn build_pota_ohfd_self_spot_payload(
     dial_hz: Option<f64>,
     active_slot_hz: f32,
     is_narrow: bool,
     cfg: &PotaQsoConfig,
-) -> (u8, serde_json::Value, String) {
+) -> Result<(u8, serde_json::Value, String), String> {
     let ref_clean = cfg.my_ref.trim().to_ascii_uppercase();
     let rf_hz = dial_hz
         .filter(|d| d.is_finite() && *d >= 100_000.0)
         .map(|d| d + f64::from(active_slot_hz));
 
+    if !ref_clean.is_empty() && !is_ohfd_schema5_activity_supported(&ref_clean) {
+        if ref_clean.contains('/') {
+            return Err(format!(
+                "OHFD30 Schema 5 cannot encode SOTA ref '{ref_clean}' directly — use SOTA#<numeric_id> (e.g. SOTA#12345), or clear My Ref for a generic slot spot."
+            ));
+        }
+        return Err(format!(
+            "OHFD30 Schema 5 cannot encode ref '{ref_clean}' — use an ISO-3166 POTA prefix (US-/K-/CA-/GB-/DE-/AU-/JP-/FR-/IT-/ES-/PL-/NL-/SE-/NZ-<n>), POTA-<n>, WWFF-<n>, or SOTA#<id>, or clear My Ref for a generic slot spot."
+        ));
+    }
+
     if let Some(snapped_hz) = rf_hz.and_then(snap_ohfd_schema5_freq_hz) {
         let mode_str = if is_narrow { "OHF500" } else { "OHF2800" };
-        let activity = if is_ohfd_schema5_activity_supported(&ref_clean) {
+        let activity = if !ref_clean.is_empty() {
             ref_clean.clone()
         } else if is_narrow {
             if let Some(slot_n) = narrow_slot_index(active_slot_hz) {
@@ -670,7 +717,7 @@ pub fn build_pota_ohfd_self_spot_payload(
             "OHFD30 Self-Spot {:.4} MHz {mode_str} ({activity})",
             snapped_hz as f64 / 1e6
         );
-        return (
+        return Ok((
             5,
             json!({
                 "kind": "self_spot",
@@ -679,7 +726,7 @@ pub fn build_pota_ohfd_self_spot_payload(
                 "activity": activity,
             }),
             summary,
-        );
+        ));
     }
 
     // Fallback when no Schema 5 frequency segment covers the dial: Schema 0 beacon with POTA/SOTA caps.
@@ -689,7 +736,7 @@ pub fn build_pota_ohfd_self_spot_payload(
         _ => 0,
     };
     let clean_ref_tag = sanitize_ohfd_text6_tag(&ref_clean);
-    let tag: String = if !clean_ref_tag.is_empty() {
+    let tag: String = if !ref_clean.is_empty() && clean_ref_tag == ref_clean {
         clean_ref_tag
     } else if !cfg.mode.sig_tag().is_empty() {
         cfg.mode.sig_tag().to_owned()
@@ -697,7 +744,7 @@ pub fn build_pota_ohfd_self_spot_payload(
         "OHF50".to_owned()
     };
     let summary = format!("OHFD30 Beacon ({tag})");
-    (
+    Ok((
         0,
         json!({
             "kind": "beacon",
@@ -705,7 +752,7 @@ pub fn build_pota_ohfd_self_spot_payload(
             "tag": tag,
         }),
         summary,
-    )
+    ))
 }
 
 /// Mirrors `ohf_phy::deep_snr::OhfdActivityRef::parse_str` (exact ISO-3166 POTA top-12 table)
@@ -867,7 +914,7 @@ impl PotaQsoState {
         if let Some(pos) = self
             .pileup
             .iter()
-            .position(|e| e.call.eq_ignore_ascii_case(&entry.call))
+            .position(|e| same_base_callsign(&e.call, &entry.call))
         {
             self.pileup.remove(pos);
         }
@@ -878,8 +925,7 @@ impl PotaQsoState {
     }
 
     pub fn remove_from_pileup(&mut self, call: &str) {
-        let up = call.trim().to_ascii_uppercase();
-        self.pileup.retain(|e| !e.call.eq_ignore_ascii_case(&up));
+        self.pileup.retain(|e| !same_base_callsign(&e.call, call));
     }
 
     pub fn next_pileup_excluding(&self, exclude_call: &str) -> Option<&PileupEntry> {
@@ -954,7 +1000,23 @@ pub fn compute_activation_stats(
     cfg: &PotaQsoConfig,
     today_utc: NaiveDate,
 ) -> ActivationStats {
+    let target = if cfg.role == FieldQsoRole::Activator {
+        cfg.mode.activation_target()
+    } else {
+        0
+    };
     let my_ref = cfg.effective_my_sig_info();
+    // An Activator in POTA/SOTA must configure My Ref before home/casual QSOs count toward a
+    // park or summit activation target.
+    if cfg.role == FieldQsoRole::Activator && target > 0 && my_ref.is_empty() {
+        return ActivationStats {
+            unique_calls_today: 0,
+            total_qsos_today: 0,
+            target_qsos: target,
+            activated: false,
+            p2p_count: 0,
+        };
+    }
     let mut unique_keys = BTreeSet::<String>::new();
     let mut total = 0usize;
     let mut p2p = 0usize;
@@ -986,11 +1048,6 @@ pub fn compute_activation_stats(
             p2p += 1;
         }
     }
-    let target = if cfg.role == FieldQsoRole::Activator {
-        cfg.mode.activation_target()
-    } else {
-        0
-    };
     let unique_calls_today = unique_keys.len();
     ActivationStats {
         unique_calls_today,
@@ -1164,10 +1221,58 @@ mod tests {
         assert_eq!(stats.target_qsos, 10);
         assert!(stats.activated);
         assert_eq!(stats.p2p_count, 1);
+
+        // Grok PR #176 P2-6: Activator with blank My Ref must report 0 toward activation target
+        // even when 10+ QSOs exist today (home/casual QSOs must not fake a park activation).
+        let blank_ref_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: String::new(),
+            ..Default::default()
+        };
+        let blank_stats = compute_activation_stats(&log, &blank_ref_cfg, today);
+        assert_eq!(blank_stats.unique_calls_today, 0);
+        assert_eq!(blank_stats.target_qsos, 10);
+        assert!(!blank_stats.activated);
+
+        // Grok PR #176 P2-3: Pileup upsert/remove must key by base callsign (ignoring SSID).
+        let mut pstate = PotaQsoState::default();
+        let mk_entry = |call: &str| PileupEntry {
+            call: call.into(),
+            carrier_hz: 1150.0,
+            snr_db: 5.0,
+            their_snr_db: Some(5),
+            grid: "CN85".into(),
+            sig: "POTA".into(),
+            sig_info: "US-5678".into(),
+            stage: "CALL".into(),
+            rec_gear: "N1".into(),
+            last_heard: Utc::now(),
+            addressed_to_us: true,
+            is_dupe: false,
+            message_preview: String::new(),
+        };
+        pstate.upsert_pileup(mk_entry("K7POTA"));
+        pstate.upsert_pileup(mk_entry("K7POTA-1"));
+        assert_eq!(pstate.pileup.len(), 1, "SSID variants must deduplicate to one pileup row");
+        assert_eq!(pstate.pileup[0].call, "K7POTA-1", "latest full call must be preserved for TX");
+        pstate.remove_from_pileup("K7POTA");
+        assert!(pstate.pileup.is_empty(), "removing base call must clear SSID pileup row");
+
+        // Grok PR #176 P1-2 & P3-4: Default Casual mode uses UTF-8 and Quick-ACK OFF; POTA enables both.
+        let def_cfg = PotaQsoConfig::default();
+        assert!(!def_cfg.effective_use_cbor());
+        assert!(!def_cfg.effective_quick_ack());
+        let pota_def = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            ..Default::default()
+        };
+        assert!(pota_def.effective_use_cbor());
+        assert!(pota_def.effective_quick_ack());
     }
 
     #[test]
-    fn ohfd_self_spot_builds_schema5_for_pota_and_falls_back_cleanly() {
+    fn ohfd_self_spot_builds_schema5_for_pota_and_refuses_unencodable_refs() {
         let cfg = PotaQsoConfig {
             mode: FieldQsoMode::Pota,
             role: FieldQsoRole::Activator,
@@ -1175,14 +1280,15 @@ mod tests {
             ..Default::default()
         };
         let (schema, payload, summary) =
-            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &cfg);
+            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &cfg)
+                .expect("US-1234 Schema 5");
         assert_eq!(schema, 5);
         assert_eq!(payload["mode"], "OHF500");
         assert_eq!(payload["activity"], "US-1234");
         assert_eq!(payload["freq_hz"].as_u64(), Some(14_146_200));
         assert!(summary.contains("US-1234"));
 
-        // Non-US ISO-3166 Top-12 POTA entity (`CA-0123`, `JP-0042`) is accepted; amateur prefix `VE-0123` falls back.
+        // Non-US ISO-3166 Top-12 POTA entity (`CA-0123`) is accepted on Schema 5.
         let ca_cfg = PotaQsoConfig {
             mode: FieldQsoMode::Pota,
             role: FieldQsoRole::Activator,
@@ -1190,48 +1296,70 @@ mod tests {
             ..Default::default()
         };
         let (s_ca, p_ca, _) =
-            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ca_cfg);
+            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ca_cfg)
+                .expect("CA-0123 Schema 5");
         assert_eq!(s_ca, 5);
         assert_eq!(p_ca["activity"], "CA-0123");
 
+        // Grok PR #176 P2-5: Non-ISO-3166 POTA ref (`VE-0123`) and SOTA slash ref (`W7O/WV-001`)
+        // MUST be refused with an actionable error instead of silently dropping the ref!
         let ve_cfg = PotaQsoConfig {
             mode: FieldQsoMode::Pota,
             role: FieldQsoRole::Activator,
             my_ref: "VE-0123".into(),
             ..Default::default()
         };
-        let (s_ve, p_ve, _) =
-            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ve_cfg);
-        assert_eq!(s_ve, 5);
-        assert_eq!(p_ve["activity"], "OHF500-S2");
+        let ve_err = build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ve_cfg)
+            .expect_err("VE-0123 must be refused rather than silently dropped");
+        assert!(ve_err.contains("VE-0123"));
 
-        // Out-of-segment 10m frequency (28.250 MHz) falls back cleanly to Schema 0 with TEXT6-safe tag.
-        let bad_tag_cfg = PotaQsoConfig {
-            mode: FieldQsoMode::Pota,
-            role: FieldQsoRole::Activator,
-            my_ref: "US|12{3}".into(),
-            ..Default::default()
-        };
-        let (s_oob, p_oob, _) =
-            build_pota_ohfd_self_spot_payload(Some(28_250_000.0), 1150.0, true, &bad_tag_cfg);
-        assert_eq!(s_oob, 0);
-        assert_eq!(p_oob["kind"], "beacon");
-        assert_eq!(p_oob["tag"], "US123");
-
-        // Non-Schema-5 summit code uses OHF500-S2 slot rendezvous while still on Schema 5.
-        let sota = PotaQsoConfig {
+        let sota_slash = PotaQsoConfig {
             mode: FieldQsoMode::Sota,
             role: FieldQsoRole::Activator,
             my_ref: "W7O/WV-001".into(),
             ..Default::default()
         };
-        let (s2, p2, _) =
-            build_pota_ohfd_self_spot_payload(Some(7_088_000.0), 1150.0, true, &sota);
-        assert_eq!(s2, 5);
-        assert_eq!(p2["activity"], "OHF500-S2");
+        let sota_err = build_pota_ohfd_self_spot_payload(Some(7_088_000.0), 1150.0, true, &sota_slash)
+            .expect_err("W7O/WV-001 must be refused rather than silently dropped");
+        assert!(sota_err.contains("W7O/WV-001") && sota_err.contains("SOTA#"));
+
+        // Numeric SOTA#<id> is accepted on Schema 5.
+        let sota_num = PotaQsoConfig {
+            mode: FieldQsoMode::Sota,
+            role: FieldQsoRole::Activator,
+            my_ref: "SOTA#12345".into(),
+            ..Default::default()
+        };
+        let (s_sn, p_sn, _) =
+            build_pota_ohfd_self_spot_payload(Some(7_088_000.0), 1150.0, true, &sota_num)
+                .expect("SOTA#12345 Schema 5");
+        assert_eq!(s_sn, 5);
+        assert_eq!(p_sn["activity"], "SOTA#12345");
+
+        // Blank my_ref uses OHF500-S2 slot rendezvous on Schema 5, and off-grid falls back to Schema 0.
+        let blank_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: String::new(),
+            ..Default::default()
+        };
+        let (s_slot, p_slot, _) =
+            build_pota_ohfd_self_spot_payload(Some(7_088_000.0), 1150.0, true, &blank_cfg)
+                .expect("blank ref slot spot");
+        assert_eq!(s_slot, 5);
+        assert_eq!(p_slot["activity"], "OHF500-S2");
+
+        // Out-of-segment 10m frequency with empty/Schema-5 ref falls back cleanly to Schema 0 beacon.
+        let (s_oob, p_oob, _) =
+            build_pota_ohfd_self_spot_payload(Some(28_250_000.0), 1150.0, true, &blank_cfg)
+                .expect("off-grid Schema 0 fallback");
+        assert_eq!(s_oob, 0);
+        assert_eq!(p_oob["kind"], "beacon");
+        assert_eq!(p_oob["tag"], "POTA");
 
         // No dial frequency falls back to Schema 0 beacon.
-        let (s3, p3, _) = build_pota_ohfd_self_spot_payload(None, 1150.0, true, &cfg);
+        let (s3, p3, _) = build_pota_ohfd_self_spot_payload(None, 1150.0, true, &cfg)
+            .expect("no-dial Schema 0 fallback");
         assert_eq!(s3, 0);
         assert_eq!(p3["kind"], "beacon");
     }

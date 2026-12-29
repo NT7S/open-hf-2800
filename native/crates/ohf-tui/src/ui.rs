@@ -626,12 +626,15 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
                 pota_cfg.my_ref.as_str()
             },
             pota_cfg.narrow_gear.short_id(),
-            if pota_cfg.quick_ack_enabled { "ON" } else { "OFF" },
+            if pota_cfg.effective_quick_ack() { "ON" } else { "OFF" },
             if pota_cfg.auto_log_on_ack { "ON" } else { "OFF" },
         )),
     ];
     if stats.target_qsos > 0 {
-        let prog = if stats.activated {
+        let ref_missing = pota_cfg.effective_my_sig_info().is_empty();
+        let prog = if ref_missing {
+            format!(" 0/{}!Ref", stats.target_qsos)
+        } else if stats.activated {
             format!(" {}/{} OK!", stats.unique_calls_today, stats.target_qsos)
         } else {
             format!(" {}/{}", stats.unique_calls_today, stats.target_qsos)
@@ -639,7 +642,9 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
         line1_spans.push(Span::styled(
             prog,
             Style::default()
-                .fg(if stats.activated {
+                .fg(if ref_missing {
+                    Color::Yellow
+                } else if stats.activated {
                     Color::LightGreen
                 } else {
                     Color::Cyan
@@ -751,7 +756,7 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
         .header(p_hdr)
         .block(
             Block::default()
-                .title(format!(" 4-Slot Pileup ({}) ", st.pota_qso.pileup.len()))
+                .title(format!(" Narrow Pileup ({}) ", st.pota_qso.pileup.len()))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::LightGreen)),
         );
@@ -1537,7 +1542,7 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /file <PATH>                  /fileabort [tx|rx]   /abort"),
         Line::from("  /cq [MSG]   /cqmsg [TEXT]     /autocq start|stop"),
         Line::from("  /pota|/sota|/contest [REF|off|status]  /role activator|hunter"),
-        Line::from("  /work <CALL> [exch]  /rr73 [CALL]  /tunext  /spot"),
+        Line::from("  /work <CALL> [exch]  /rr73 [CALL]  /tunext  /spot confirm"),
         Line::from("  /qgear <auto|g0|n0|n1|n1h|n2>  /qack on|off [0..3]  /autolog on|off|undo"),
         Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
         Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
@@ -3236,5 +3241,66 @@ mod tests {
                 "{w}x{h}: Deep-SNR tab must render sent row state and source; got:\n{out}"
             );
         }
+    }
+
+    #[test]
+    fn tui_rapid_qso_pota_strip_renders_ref_ack_and_activation_at_80x24() {
+        // Grok PR #176 P3-3: Verify POTA mode Ref, Quick-ACK phase, and activation counter
+        // all remain visibly rendered on an 80x24 terminal without clipping.
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::RapidQso;
+        app.show_rf_deck = false;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.pota_qso = ohf_app::PotaQsoConfig {
+                mode: ohf_app::FieldQsoMode::Pota,
+                role: ohf_app::FieldQsoRole::Activator,
+                my_ref: "US-1234".into(),
+                ..Default::default()
+            };
+            for i in 1..=3 {
+                st.qso_log.push(ohf_app::QsoLogEntry {
+                    call: format!("W7TST{i}"),
+                    utc: chrono::Utc::now(),
+                    freq_hz: Some(14_146_150.0),
+                    submode: "OHF500".into(),
+                    my_sig: "POTA".into(),
+                    my_sig_info: "US-1234".into(),
+                    ..Default::default()
+                });
+            }
+            st.pota_qso.active = Some(ohf_app::ActiveFastQso {
+                submit_id: 1,
+                peer_call: "K7HUNT".into(),
+                carrier_hz: 1150.0,
+                gear: "N1".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(42),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                    seq: 42,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+06".into(),
+                rst_rcvd: String::new(),
+                their_grid: "CN85".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-5678".into(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+        let out = render_to_string(&app, 80, 24);
+        assert!(out.contains("POTA"), "80x24 strip must show POTA badge:\n{out}");
+        assert!(out.contains("US-1234"), "80x24 strip must show My Ref US-1234:\n{out}");
+        assert!(out.contains("3/10"), "80x24 strip must show 3/10 activation counter:\n{out}");
+        assert!(
+            out.contains("K7HUNT") && out.contains("Waiting ACK"),
+            "80x24 strip must show active peer and Waiting ACK status:\n{out}"
+        );
     }
 }
