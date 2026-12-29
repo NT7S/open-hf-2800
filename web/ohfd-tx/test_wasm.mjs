@@ -9,7 +9,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadOhfdWasm, modulateOhfdAudio, encodeWav16, OHFD_POWER_NA } from "./ohfd-audio.js";
+import {
+  loadOhfdWasm, modulateOhfdAudio, encodeWav16, OHFD_POWER_NA,
+  OHFD_POTA_TOP12, parseActivityRef19, buildSchema7ControlPayload,
+} from "./ohfd-audio.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmFlagIdx = process.argv.indexOf("--wasm");
@@ -96,6 +99,11 @@ const BAD_CASES = [
   { name: "selfspot-oob-freq", params: { callsign: "NT7S", tier: 0, schema: 5, payload: { freqHz: 100000000, mode: 0, activity: "CQ" } } },
   { name: "raw-over-35-bits", params: { callsign: "NT7S", tier: 0, schema: 7, payload: { subId: 7, rawHex: "FFFFFFFFF" } } },
   { name: "nan-ssid", params: { callsign: "NT7S", ssid: "abc", tier: 0, schema: 0, payload: {} } },
+  { name: "balloon-live-missing-sec", params: { callsign: "NT7S", tier: 0, schema: 1, payload: { gpsLive: true } } },
+  { name: "balloon-odd-sec", params: { callsign: "NT7S", tier: 0, schema: 1, payload: { gpsEvenSec: 47 } } },
+  { name: "balloon-stale-with-sec", params: { callsign: "NT7S", tier: 0, schema: 1, payload: { gpsEvenSec: 46, gpsStale: true } } },
+  { name: "precpos-reserved-checkin-9", params: { callsign: "NT7S", tier: 0, schema: 6, payload: { checkInStatus: 9 } } },
+  { name: "schema7-reserved-subid-3", params: { callsign: "NT7S", tier: 0, schema: 7, payload: { subId: 3, rawHex: "1" } } },
 ];
 for (const bc of BAD_CASES) {
   let threw = false;
@@ -110,6 +118,50 @@ for (const bc of BAD_CASES) {
   }
   console.log(`PASS reject-${bc.name}`);
 }
+
+// PR #174 regression: all 12 Top-12 POTA entities pack distinctly (JP-0123 === 0x2007B, never CA-0123).
+const seenPota = new Set();
+for (let idx = 0; idx < OHFD_POTA_TOP12.length; idx++) {
+  const code = `${OHFD_POTA_TOP12[idx]}-0123`;
+  const ref = parseActivityRef19(code);
+  const exp = 0x10000 + (idx << 14) + 123;
+  if (ref !== exp || seenPota.has(ref)) {
+    console.error(`FAIL pota-top12 ${code}: got 0x${ref.toString(16)} expected 0x${exp.toString(16)}`);
+    process.exit(1);
+  }
+  seenPota.add(ref);
+}
+const jpSpot = ohfd.encodeFrame({ callsign: "JA1ABC", ssid: 0, grid: "PM95vq", powerDbm: 30, seq: 2, tier: 0, schema: 5, payload: { freqHz: 14062300, mode: 0, activity: "JP-0123" } });
+const caSpot = ohfd.encodeFrame({ callsign: "JA1ABC", ssid: 0, grid: "PM95vq", powerDbm: 30, seq: 2, tier: 0, schema: 5, payload: { freqHz: 14062300, mode: 0, activity: "CA-0123" } });
+if (jpSpot.rawHex === caSpot.rawHex) {
+  console.error("FAIL pota-top12-collision: JP-0123 encoded identically to CA-0123");
+  process.exit(1);
+}
+console.log(`PASS pota-top12-all-12-distinct (JP-0123 raw_hex=${jpSpot.rawHex})`);
+
+// PR #174 regression: Schema 7.1 form mapper honors every UI control (no hardcoded needs/headcount/battery/freq/mode).
+const s71a = ohfd.encodeFrame({
+  callsign: "W7EM", ssid: 1, grid: "CN85kc", powerDbm: 30, seq: 2, tier: 1, schema: 7,
+  payload: buildSchema7ControlPayload({
+    subId: 1, severity: 2, needsMask: 5, headcountBucket: 4, batteryDv: 120, netFreqKhz: "146520.0", netMode: 0,
+  }),
+});
+const s71Golden = GOLDEN.find((g) => g.name === "schema7-1-emcomm-sitrep-ohfd60");
+if (Array.from(s71a.symbols).join("") !== s71Golden.expected) {
+  console.error("FAIL schema7-1-form-mapper golden mismatch");
+  process.exit(1);
+}
+const s71b = ohfd.encodeFrame({
+  callsign: "W7EM", ssid: 1, grid: "CN85kc", powerDbm: 30, seq: 2, tier: 1, schema: 7,
+  payload: buildSchema7ControlPayload({
+    subId: 1, severity: 2, needsMask: 10, headcountBucket: 9, batteryDv: 95, netFreqKhz: "7185.0", netMode: 1,
+  }),
+});
+if (s71a.rawHex === s71b.rawHex) {
+  console.error("FAIL schema7-1-form-mapper: changing needs/headcount/battery/freq/mode had no effect");
+  process.exit(1);
+}
+console.log(`PASS schema7-1-form-controls (custom raw_hex=${s71b.rawHex})`);
 
 const wavFlagIdx = process.argv.indexOf("--write-wav");
 if (wavFlagIdx >= 0 && process.argv[wavFlagIdx + 1]) {

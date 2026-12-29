@@ -74,7 +74,10 @@ pub fn snap_utc_to_even_sec(ref_utc: &str, gps_even_sec: u8) -> Option<String> {
     let ref_sec = parse_rfc3339_utc_secs(ref_utc)?;
     let ref_mod = ref_sec.rem_euclid(60);
     let mut delta = (gps_even_sec as i64) - ref_mod;
-    if delta > 29 {
+    if delta == 30 || delta == -30 {
+        return None;
+    }
+    if delta > 30 {
         delta -= 60;
     } else if delta < -30 {
         delta += 60;
@@ -93,7 +96,7 @@ pub fn format_sondehub_payload(
     if ev.schema != 1 {
         return None;
     }
-    if ev.payload.get("gps_live").and_then(Value::as_bool) == Some(false)
+    if ev.payload.get("gps_live").and_then(Value::as_bool) != Some(true)
         || ev.payload.get("gps_stale").and_then(Value::as_bool) == Some(true)
     {
         return None;
@@ -292,10 +295,19 @@ mod tests {
         assert_eq!(rx_b[0]["datetime"], "2026-12-18T20:00:00Z");
         assert_eq!(rx_a[0]["time_received"], "2026-12-18T20:00:00Z");
 
-        // Year boundary rollover check
+        // Year boundary rollover check & strict ±29 s skew boundary (exact ±30 s is ambiguous -> None)
         assert_eq!(
             snap_utc_to_even_sec("2026-12-31T23:59:55Z", 2).as_deref(),
             Some("2027-01-01T00:00:02Z")
+        );
+        assert_eq!(
+            snap_utc_to_even_sec("2026-12-28T20:00:29Z", 0).as_deref(),
+            Some("2026-12-28T20:00:00Z")
+        );
+        assert_eq!(snap_utc_to_even_sec("2026-12-28T20:00:30Z", 0), None);
+        assert_eq!(
+            snap_utc_to_even_sec("2026-12-28T20:00:31Z", 0).as_deref(),
+            Some("2026-12-28T20:01:00Z")
         );
 
         // Non-balloon schema -> None
@@ -305,8 +317,10 @@ mod tests {
         ev.schema = 1;
         ev.payload = json!({"kind":"balloon","gps_even_sec":0,"gps_live":true});
         assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.7.0").is_none());
-        // Stale or missing GPS timestamp -> None
+        // Stale, missing gps_live, or missing GPS timestamp -> None
         ev.payload = json!({"kind":"balloon","altitude_m":5000,"gps_live":false,"gps_stale":true,"gps_even_sec":null});
+        assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.7.0").is_none());
+        ev.payload = json!({"kind":"balloon","altitude_m":5000,"gps_even_sec":0});
         assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.7.0").is_none());
         ev.payload = json!({"kind":"balloon","altitude_m":5000,"gps_live":true});
         assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.7.0").is_none());

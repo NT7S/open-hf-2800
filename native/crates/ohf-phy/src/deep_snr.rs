@@ -485,7 +485,7 @@ impl OhfdActivityRef {
                         "invalid POTA entity ({entity_idx}, {num})"
                     )));
                 }
-                Ok(0x10000 | ((entity_idx as u32) << 14) | (num as u32))
+                Ok(0x10000 + ((entity_idx as u32) << 14) + (num as u32))
             }
             Self::PotaGlobal(n) => Ok(0x40000 | (n as u32)),
             Self::Sota(id) => {
@@ -1013,10 +1013,12 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
             speed_kt,
         } => {
             let gt = match gps_time {
-                OhfdBalloonGpsTime::LiveEvenSec(sec) if *sec <= 59 => (*sec / 2) as u64,
+                OhfdBalloonGpsTime::LiveEvenSec(sec) if *sec <= 58 && sec.is_multiple_of(2) => {
+                    (*sec / 2) as u64
+                }
                 OhfdBalloonGpsTime::LiveEvenSec(sec) => {
                     return Err(OhfdError::InvalidPayload(format!(
-                        "gps_even_sec {sec} > 59"
+                        "gps_even_sec {sec} must be an even UTC second in 0..=58"
                     )));
                 }
                 OhfdBalloonGpsTime::Stale => 30,
@@ -1139,6 +1141,11 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
                 Some(c) => (((*c).clamp(-40, 80) as i16 + 40 + 2) / 4).min(30) as u64,
                 None => 31,
             };
+            if *check_in_status > 8 {
+                return Err(OhfdError::InvalidPayload(format!(
+                    "reserved check_in_status {check_in_status} > 8"
+                )));
+            }
             let cis = (*check_in_status & 0x0F) as u64;
             let val = (la << 31)
                 | (lo << 24)
@@ -1399,6 +1406,11 @@ pub fn unpack_ohfd_frame(raw: &[u8; OHFD_INFO_BYTES]) -> Result<OhfdFrame, OhfdE
                 Some(((t_raw as i16) * 4 - 40) as i8)
             };
             let check_in_status = (p38 & 0x0F) as u8;
+            if check_in_status > 8 {
+                return Err(OhfdError::InvalidPayload(format!(
+                    "reserved check_in_status {check_in_status}"
+                )));
+            }
             OhfdPayload::PrecisionPos {
                 lat_sub7,
                 lon_sub7,
@@ -4411,5 +4423,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pr174_review_regressions_pota_top12_even_sec_and_checkin_bounds() {
+        // 1. All 12 Top-12 POTA entities must pack to distinct 19-bit refs without bit-16 collision.
+        let mut seen = std::collections::HashSet::new();
+        for (idx, code) in OHFD_POTA_TOP12_ENTITIES.iter().enumerate() {
+            let s = format!("{code}-0123");
+            let parsed = OhfdActivityRef::parse_str(&s).expect("parse top-12");
+            let packed = parsed.pack_19().expect("pack top-12");
+            let expected = 0x10000 + ((idx as u32) << 14) + 123;
+            assert_eq!(packed, expected, "{s} packed mismatch");
+            assert!(seen.insert(packed), "collision for {s}");
+            let unpacked = OhfdActivityRef::unpack_19(packed);
+            assert_eq!(unpacked.display_ref(), s);
+        }
+        assert_eq!(
+            OhfdActivityRef::parse_str("JP-0123").unwrap().pack_19().unwrap(),
+            0x2007B
+        );
+        // Full Schema 5 frame round-trip for JP-0123 must stay JP-0123 (never CA-0123).
+        let jp_frame = OhfdFrame {
+            callsign: "JA1ABC".to_owned(),
+            ssid: 0,
+            grid: Some("PM95vq".to_owned()),
+            power_dbm: Some(30),
+            seq: 2,
+            payload: OhfdPayload::SelfSpot {
+                freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                mode: OhfdSpotMode::Cw,
+                activity: OhfdActivityRef::parse_str("JP-0123").unwrap(),
+            },
+        };
+        let raw_jp = pack_ohfd_frame(&jp_frame).unwrap();
+        let dec_jp = unpack_ohfd_frame(&raw_jp).unwrap();
+        assert_eq!(dec_jp, jp_frame);
+        if let OhfdPayload::SelfSpot { activity, .. } = dec_jp.payload {
+            assert_eq!(activity.display_ref(), "JP-0123");
+        } else {
+            panic!("expected SelfSpot");
+        }
+
+        // 2. Odd gps_even_sec must be rejected on pack instead of silently flooring.
+        let odd_balloon = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 11,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 0,
+            payload: OhfdPayload::Balloon {
+                gps_time: OhfdBalloonGpsTime::LiveEvenSec(47),
+                grid8_suffix: Some(12),
+                altitude_m: Some(12000),
+                temp_c: Some(-40),
+                voltage_mv: Some(3600),
+                speed_kt: Some(24),
+            },
+        };
+        assert!(pack_ohfd_frame(&odd_balloon).is_err());
+
+        // 3. Reserved Schema 6 check_in_status (9..=15) must be rejected on both pack and unpack.
+        let bad_cis = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 1,
+            payload: OhfdPayload::PrecisionPos {
+                lat_sub7: 10,
+                lon_sub7: 20,
+                course_deg: Some(0),
+                speed_kt: Some(0),
+                voltage_dv: Some(120),
+                temp_c: Some(20),
+                check_in_status: 9,
+            },
+        };
+        assert!(pack_ohfd_frame(&bad_cis).is_err());
+        let mut valid_raw = pack_ohfd_frame(&OhfdFrame {
+            payload: OhfdPayload::PrecisionPos {
+                lat_sub7: 10,
+                lon_sub7: 20,
+                course_deg: Some(0),
+                speed_kt: Some(0),
+                voltage_dv: Some(120),
+                temp_c: Some(20),
+                check_in_status: 0,
+            },
+            ..bad_cis
+        })
+        .unwrap();
+        // Low 4 bits of byte 14 are check_in_status.
+        valid_raw[14] = (valid_raw[14] & 0xF0) | 9;
+        assert!(unpack_ohfd_frame(&valid_raw).is_err());
     }
 }

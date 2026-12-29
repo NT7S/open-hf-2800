@@ -284,7 +284,7 @@ int ohfd_payload_balloon(
         gt = 31u;
     } else if (gps_even_sec == OHFD_GPS_STALE) {
         gt = 30u;
-    } else if (gps_even_sec >= 0 && gps_even_sec <= 59) {
+    } else if (gps_even_sec >= 0 && gps_even_sec <= 58 && (gps_even_sec & 1) == 0) {
         gt = (uint64_t)(gps_even_sec / 2);
     } else {
         return OHFD_ERR_PAYLOAD;
@@ -419,6 +419,7 @@ int ohfd_payload_precision_pos(
 ) {
     uint64_t crs, spd, volt, tmp;
     if (!out_p38) return OHFD_ERR_ARG;
+    if (check_in_status > 8u) return OHFD_ERR_PAYLOAD;
     if (course_deg < 0) {
         crs = 31u;
     } else {

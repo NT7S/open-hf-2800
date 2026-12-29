@@ -65,5 +65,22 @@ int main(void) {
     ohfd_payload_raw35(0x555AA1234ULL, &p38);
     f = (ohfd_frame_t){ "K1ABC/P", 1, "FN42gv", 0, 6, 7, p38 };
     emit(&f, OHFD_TIER_60);
+
+    /* PR #174 regression: Top-12 POTA entity idx>=4 (JP=4 -> 0x2007B), odd gps_even_sec, reserved check_in_status */
+    if (OHFD_ACT_POTA_ENTITY(4u, 123u) != 0x2007Bu) {
+        fprintf(stderr, "POTA JP-0123 ref mismatch: 0x%05X\n", (unsigned)OHFD_ACT_POTA_ENTITY(4u, 123u));
+        return 1;
+    }
+    if (ohfd_payload_balloon(47, 10, 12000, -40, 3600, 24, &p38) == OHFD_OK) {
+        fprintf(stderr, "odd gps_even_sec 47 must fail\n");
+        return 1;
+    }
+    if (ohfd_payload_precision_pos(10u, 20u, 0, 0, 120, 20, 9u, &p38) == OHFD_OK) {
+        fprintf(stderr, "reserved check_in_status 9 must fail\n");
+        return 1;
+    }
+    ohfd_payload_self_spot(ohfd_freq_hz_to_idx(14062300u), 0u, OHFD_ACT_POTA_ENTITY(4u, 123u), &p38);
+    f = (ohfd_frame_t){ "JA1ABC", 0, "PM95vq", 30, 2, 5, p38 };
+    emit(&f, OHFD_TIER_30);
     return 0;
 }

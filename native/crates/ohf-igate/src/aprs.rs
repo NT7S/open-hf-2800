@@ -127,8 +127,10 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
         }
         // Schema 1: Balloon (8-char grid refinement + altitude in ft + temp/V/kt)
         1 => {
-            // Skip stale/pre-GPS-lock positions so APRS-IS doesn't plot an old fix as live.
-            if ev.payload.get("gps_live").and_then(|v| v.as_bool()) == Some(false) {
+            // Require explicit live GPS fix (gps_live=true and not stale) so APRS-IS never plots stale/unverified positions.
+            if ev.payload.get("gps_live").and_then(|v| v.as_bool()) != Some(true)
+                || ev.payload.get("gps_stale").and_then(|v| v.as_bool()) == Some(true)
+            {
                 return None;
             }
             let grid_s = expand_grid_with_suffix(ev)?;
@@ -573,7 +575,7 @@ mod tests {
         let p1 = format_ohfd_aprs_packet(
             &sample_event(
                 1,
-                json!({"kind":"balloon","grid8_suffix":42,"altitude_m":10000,"temp_c":-35,"voltage_mv":3900,"speed_kt":22}),
+                json!({"kind":"balloon","gps_even_sec":46,"gps_live":true,"gps_stale":false,"grid8_suffix":42,"altitude_m":10000,"temp_c":-35,"voltage_mv":3900,"speed_kt":22}),
             ),
             "K7RX",
         )
@@ -660,9 +662,14 @@ mod tests {
         .unwrap();
         assert!(wx0.contains("h.."), "got {wx0}");
 
-        // Stale balloon gps_live=false skipped
+        // Stale balloon gps_live=false or omitted gps_live skipped
         assert!(format_ohfd_aprs_packet(
             &sample_event(1, json!({"kind":"balloon","altitude_m":5000,"gps_live":false})),
+            "K7RX",
+        )
+        .is_none());
+        assert!(format_ohfd_aprs_packet(
+            &sample_event(1, json!({"kind":"balloon","altitude_m":5000,"gps_even_sec":46})),
             "K7RX",
         )
         .is_none());

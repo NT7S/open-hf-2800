@@ -3783,7 +3783,7 @@ impl OhfGuiApp {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut cfg.aprs_igate_enabled, "APRS-IS iGate")
-                                .on_hover_text("Upload OHFD schemas 0..=6 and StreamID.APRS TNC2 packets to APRS-IS (restart modem to apply)");
+                                .on_hover_text("Upload OHFD schemas 0..=6, 7.2 (ExtendedCall), and StreamID.APRS TNC2 packets to APRS-IS (restart modem to apply)");
                             ui.checkbox(&mut cfg.sondehub_enabled, "SondeHub Amateur")
                                 .on_hover_text("Upload OHFD schema 1 balloon telemetry via OS curl (restart modem to apply)");
                             ui.checkbox(&mut cfg.pskreporter_ohfd_enabled, "PSKReporter OHFD")

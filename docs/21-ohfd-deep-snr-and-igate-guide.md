@@ -74,7 +74,7 @@ Implemented in [`native/crates/ohf-phy/src/deep_snr.rs`](../native/crates/ohf-ph
 
 ### 3.2 Payload Schemas (`0`–`7`)
 
-Schemas 0 and 4 use the 64-character 6-bit text alphabet (`TEXT6_ALPHABET`: space, `0–9`, `A–Z`, `/-+.?!:#@*=_()[]<>,;^$%&'"~`). Schemas 0 and 5 carry the standard `beacon_caps` bitmask (`0x01 QRP`, `0x02 POTA`, `0x04 SOTA`, `0x08 IGATE`, `0x10 BBS`, `0x20 WINLINK`, `0x40 WIDE`, `0x80 SPOTTER`).
+Schemas 0 and 4 use the 64-character 6-bit text alphabet (`TEXT6_ALPHABET`: space, `0–9`, `A–Z`, `/-+.?!:#@*=_()[]<>,;^$%&'"~`). Schemas 0 and `7.2` (`ExtendedCall`) carry the standard `beacon_caps` bitmask (`0x01 QRP`, `0x02 POTA`, `0x04 SOTA`, `0x08 IGATE`, `0x10 BBS`, `0x20 WINLINK`, `0x40 WIDE`, `0x80 SPOTTER`).
 
 | ID | Variant (`kind`) | 38-Bit Layout (MSB → LSB) | Fields, Units & Ranges | Typical Use |
 | :---: | :--- | :--- | :--- | :--- |

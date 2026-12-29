@@ -45,9 +45,55 @@ export function parseActivityRef19(str) {
     const n = Number(mPota[2]);
     if ((pref === "US" || pref === "K") && n <= 65535) return n;
     const idx = OHFD_POTA_TOP12.indexOf(pref);
-    if (idx >= 0) return n <= 16383 ? (0x10000 | (idx << 14) | n) : (0x40000 | (n & 0xffff));
+    if (idx >= 0) return n <= 16383 ? (0x10000 + (idx << 14) + n) : (0x40000 + (n & 0xffff));
   }
   throw new Error(`Unsupported activity reference "${str}" (try US-3186, CA-0123, SOTA#1234, CQ, OHF500-S1)`);
+}
+
+/**
+ * Pure form-to-payload mapper for Schema 7 sub-typed control frames (shared by index.html & tests).
+ */
+export function buildSchema7ControlPayload(fields) {
+  const subId = reqInt(fields.subId ?? 7, "subId", 0, 7);
+  if (subId === 0) {
+    return {
+      subId: 0,
+      targetCall: String(fields.targetCall ?? "").trim(),
+      reason: reqInt(fields.reason ?? 0, "reason", 0, 7),
+    };
+  }
+  if (subId === 1) {
+    const khzRaw = fields.netFreqKhz;
+    const netFreqHz = (khzRaw === null || khzRaw === undefined || String(khzRaw).trim() === "")
+      ? null
+      : Math.round(Number(khzRaw) * 1000);
+    return {
+      subId: 1,
+      severity: reqInt(fields.severity ?? 0, "severity", 0, 15),
+      needsMask: reqInt(fields.needsMask ?? 0, "needsMask", 0, 15),
+      headcountBucket: reqInt(fields.headcountBucket ?? 0, "headcountBucket", 0, 15),
+      batteryDv: (fields.batteryDv === null || fields.batteryDv === undefined || String(fields.batteryDv).trim() === "")
+        ? null
+        : reqInt(fields.batteryDv, "batteryDv", 0, 150),
+      netFreqHz,
+      netMode: reqInt(fields.netMode ?? 0, "netMode", 0, 7),
+    };
+  }
+  if (subId === 2) {
+    return {
+      subId: 2,
+      suffix3: String(fields.suffix3 ?? "").trim(),
+      caps: reqInt(fields.caps ?? 0, "caps", 0, 255),
+      aux11: reqInt(fields.aux11 ?? 0, "aux11", 0, 2047),
+    };
+  }
+  if (subId === 7) {
+    return {
+      subId: 7,
+      rawHex: String(fields.rawHex ?? "").trim(),
+    };
+  }
+  throw new Error(`Schema 7.${subId} is reserved`);
 }
 
 const ERR_NAMES = {
@@ -132,13 +178,19 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
         rc = ex.ohfd_wasm_payload_beacon(reqInt(p.caps ?? 0, "caps", 0, 255));
         break;
       case 1: { // Balloon (SondeHub gps_even_sec + 20m/120m piecewise alt)
+        const hasSec = p.gpsEvenSec !== null && p.gpsEvenSec !== undefined && p.gpsEvenSec !== "";
         let gpsEvenSec = -1;
-        if (p.gpsEvenSec !== null && p.gpsEvenSec !== undefined && p.gpsEvenSec !== "") {
-          gpsEvenSec = reqInt(p.gpsEvenSec, "gpsEvenSec", 0, 59);
+        if (hasSec) {
+          if (p.gpsStale) throw new Error("gpsStale conflicts with gpsEvenSec");
+          if (p.gpsLive === false) throw new Error("gpsLive=false conflicts with gpsEvenSec");
+          gpsEvenSec = reqInt(p.gpsEvenSec, "gpsEvenSec", 0, 58);
+          if ((gpsEvenSec & 1) !== 0) {
+            throw new Error("gpsEvenSec must be an even integer in 0..58");
+          }
+        } else if (p.gpsLive) {
+          throw new Error("gpsEvenSec (even 0..58) is required when gpsLive is true");
         } else if (p.gpsStale) {
           gpsEvenSec = -2;
-        } else if (p.gpsLive) {
-          gpsEvenSec = 0;
         }
         rc = ex.ohfd_wasm_payload_balloon(
           gpsEvenSec,
@@ -212,7 +264,7 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
           optInt(p.speedKt, "speedKt", 0, 60, -1),
           optInt(p.voltageDv, "voltageDv", 0, 150, -1),
           optInt(p.tempC, "tempC", -40, 80, -128),
-          reqInt(p.checkInStatus ?? 0, "checkInStatus", 0, 15)
+          reqInt(p.checkInStatus ?? 0, "checkInStatus", 0, 8)
         );
         break;
       case 7: { // Sub-Typed Control Plane (7.0 Page/ACK, 7.1 EmComm, 7.2 ExtendedCall, 7.7 Raw35)
@@ -245,7 +297,7 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
             reqInt(p.caps ?? 0, "caps", 0, 255),
             reqInt(p.aux11 ?? 0, "aux11", 0, 2047)
           );
-        } else {
+        } else if (subId === 7) {
           const hexClean = String(p.rawHex ?? "").trim().replace(/^0x/i, "");
           if (!/^[0-9a-fA-F]{1,9}$/.test(hexClean)) {
             throw new Error("Raw 35-bit payload must be 1..9 hex digits (<= 0x7FFFFFFFF)");
@@ -257,6 +309,8 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
           const lo32 = Number(big & 0xFFFFFFFFn);
           const hi3 = Number((big >> 32n) & 0x07n);
           rc = ex.ohfd_wasm_payload_raw35(lo32, hi3);
+        } else {
+          throw new Error(`Schema 7.${subId} is reserved`);
         }
         break;
       }
@@ -447,7 +501,7 @@ int rc = jtencode.${fn}(${call}, ${grid}, ${pwr}, syms, ${ssid}, ${seq}, 0x${Num
   ][schema];
 
   if (schema === 1) {
-    const gpsSec = p.gpsEvenSec == null || p.gpsEvenSec === "" ? (p.gpsStale ? -2 : (p.gpsLive ? 0 : -1)) : Number(p.gpsEvenSec);
+    const gpsSec = p.gpsEvenSec == null || p.gpsEvenSec === "" ? (p.gpsStale ? -2 : -1) : Number(p.gpsEvenSec);
     const g8 = p.grid8Suffix == null || p.grid8Suffix === "" ? -1 : Number(p.grid8Suffix);
     const alt = p.altitudeM == null || p.altitudeM === "" ? -1 : Number(p.altitudeM);
     const tmp = p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC);

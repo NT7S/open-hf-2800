@@ -320,7 +320,7 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N1 @1700Hz]>
 
 ### H. Optional Deep-SNR iGate Fan-Out (APRS-IS, SondeHub Amateur, PSKReporter OHFD)
 - **Opt-in and receive-only.** Each sink is off by default and never transmits on RF:
-  - `--aprs-igate` (or `--no-aprs-igate`) uploads decoded `OHFD` schemas 0–6 and `StreamID.APRS` datagrams to APRS-IS (`--aprs-host` / `--aprs-port`, default `rotate.aprs2.net:14580`). Sources APRS-IS rejects (portable `/P` calls, more than 9 characters) and Mic-E frames are skipped.
+  - `--aprs-igate` (or `--no-aprs-igate`) uploads decoded `OHFD` schemas 0–6, 7.2 (`ExtendedCall`), and `StreamID.APRS` datagrams to APRS-IS (`--aprs-host` / `--aprs-port`, default `rotate.aprs2.net:14580`). Sources APRS-IS rejects (portable `/P` calls, more than 9 characters) and Mic-E frames are skipped.
   - `--sondehub` (or `--no-sondehub`) uploads `OHFD` schema 1 balloon telemetry to SondeHub Amateur through the system `curl`.
   - `--pskreporter-ohfd` (or `--no-pskreporter-ohfd`) also spots `OHFD30/60/120` decodes to PSKReporter; it requires `--pskreporter`.
 - **APRS-IS passcode.** Set `OHF_APRS_PASSCODE` in the environment of `ohf-modemd` itself; `--aprs-passcode` also works but is visible in `ps`. For systemd, add `OHF_APRS_PASSCODE=<code>` to `/etc/open-hf-2800/modemd.env` (keep it `chmod 600`). When the GUI or TUI starts the daemon, set the variable in the environment that launches the GUI/TUI. The passcode is never written to `config.toml` or the logs.

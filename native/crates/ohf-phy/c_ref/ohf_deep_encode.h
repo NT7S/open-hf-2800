@@ -56,7 +56,7 @@ extern "C" {
 
 /* Schema 5 19-bit hex-partitioned activity_ref constructors */
 #define OHFD_ACT_POTA_US(num)            ((uint32_t)(num) & 0xFFFFu)
-#define OHFD_ACT_POTA_ENTITY(idx, num)   (0x10000u | (((uint32_t)(idx) & 0x0Fu) << 14) | ((uint32_t)(num) & 0x3FFFu))
+#define OHFD_ACT_POTA_ENTITY(idx, num)   (0x10000u + (((uint32_t)(idx) & 0x0Fu) << 14) + ((uint32_t)(num) & 0x3FFFu))
 #define OHFD_ACT_POTA_GLOBAL(num)        (0x40000u | ((uint32_t)(num) & 0xFFFFu))
 #define OHFD_ACT_SOTA(id)                (0x50000u + (uint32_t)(id))
 #define OHFD_ACT_WWFF(num)               (0x7C000u + (uint32_t)(num))
@@ -101,7 +101,7 @@ uint16_t ohfd_freq_hz_to_idx(uint32_t freq_hz);
 /* Schema payload builders (each returns 0 on success and populates *out_p38). */
 int ohfd_payload_beacon(uint8_t caps, const char *tag5, uint64_t *out_p38);
 int ohfd_payload_balloon(
-    int8_t  gps_even_sec,  /* 0..59 (quantized to even sec), OHFD_GPS_STALE (-2), or OHFD_GPS_NO_FIX (-1) */
+    int8_t  gps_even_sec,  /* even 0..58, OHFD_GPS_STALE (-2), or OHFD_GPS_NO_FIX (-1) */
     int8_t  grid8_suffix,  /* 0..99, or -1 for N/A */
     int32_t altitude_m,    /* 0..42640 (20 m steps <16 km, 120 m steps >=16 km), or -1 for N/A */
     int16_t temp_c,        /* -70..+54 C (2 C steps), or OHFD_TEMP_NA (-128) for N/A */
@@ -132,7 +132,7 @@ int ohfd_payload_precision_pos(
     int16_t speed_kt,      /* 0..60 kt (2 kt steps), or -1 for N/A */
     int16_t voltage_dv,    /* 0..150 (0.5 V steps), or -1 for N/A */
     int16_t temp_c,        /* -40..+80 C (4 C steps), or OHFD_TEMP_NA (-128) for N/A */
-    uint8_t check_in_status, /* 0..15 (0=NONE, 1=OK, 2=CAMPED, ..., 8=SOS) */
+    uint8_t check_in_status, /* 0..8 (0=NONE, 1=OK, 2=CAMPED, ..., 8=SOS; 9..15 reserved) */
     uint64_t *out_p38
 );
 /* Schema 7 sub-typed control plane builders (all set frame.schema = 7). */

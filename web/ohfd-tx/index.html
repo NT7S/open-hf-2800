@@ -408,7 +408,7 @@
 
         <!-- Schema 7 -->
         <div id="pane-7" class="schema-pane hidden" style="margin-top:0.65rem;">
-          <div class="grid-3">
+          <div class="grid">
             <label>Control Sub-Type
               <select id="s7-sub">
                 <option value="0">7.0 — Page / Closed-Loop ACK</option>
@@ -417,8 +417,62 @@
                 <option value="7" selected>7.7 — Raw 35-bit Hex</option>
               </select>
             </label>
-            <label>Target Call / Suffix / Hex<input id="s7-str" type="text" maxlength="9" value="555aa1234" /></label>
-            <label>Reason / Caps / Severity<input id="s7-num" type="number" min="0" max="255" value="4" /></label>
+          </div>
+          <div id="s7-pane-0" class="s7-subpane hidden grid" style="margin-top:0.5rem;">
+            <label>Target Callsign (1..6 chars)<input id="s7-target" type="text" maxlength="6" value="N0CALL" /></label>
+            <label>Reason
+              <select id="s7-reason">
+                <option value="0">0 — QSO_REQ</option>
+                <option value="1">1 — MAIL_WAITING</option>
+                <option value="2">2 — OHF500_NOW</option>
+                <option value="3">3 — SKED_NOW</option>
+                <option value="4" selected>4 — SPOT_OK</option>
+                <option value="5">5 — SPOT_REJECTED</option>
+                <option value="6">6 — CHECKIN_OK</option>
+                <option value="7">7 — EMCOMM_ACK</option>
+              </select>
+            </label>
+          </div>
+          <div id="s7-pane-1" class="s7-subpane hidden" style="margin-top:0.5rem;">
+            <div class="grid-3">
+              <label>Severity
+                <select id="s7-sev">
+                  <option value="0">0 — GREEN</option>
+                  <option value="1">1 — YELLOW</option>
+                  <option value="2" selected>2 — ORANGE</option>
+                  <option value="3">3 — RED</option>
+                </select>
+              </label>
+              <label>Headcount Bucket (0..15)<input id="s7-hc" type="number" min="0" max="15" value="4" /></label>
+              <label>Battery (dV, 120=12.0V)<input id="s7-batt" type="number" min="0" max="150" value="120" /></label>
+              <label>Local Net Freq (kHz)<input id="s7-net-khz" type="number" step="0.1" value="146520.0" /></label>
+              <label>Local Net Mode
+                <select id="s7-net-mode">
+                  <option value="0" selected>0 — FM</option>
+                  <option value="1">1 — SSB</option>
+                  <option value="2">2 — CW</option>
+                  <option value="3">3 — OHF500</option>
+                  <option value="4">4 — OHF2800</option>
+                  <option value="5">5 — JS8</option>
+                  <option value="6">6 — WINLINK</option>
+                  <option value="7">7 — OTHER</option>
+                </select>
+              </label>
+            </div>
+            <div class="cap-grid" style="margin-top:0.45rem;">
+              <label><input type="checkbox" class="s7-need" value="1" checked /> POWER_OUT</label>
+              <label><input type="checkbox" class="s7-need" value="2" /> WATER_NEED</label>
+              <label><input type="checkbox" class="s7-need" value="4" checked /> MED_NEED</label>
+              <label><input type="checkbox" class="s7-need" value="8" /> COMMS_ONLY</label>
+            </div>
+          </div>
+          <div id="s7-pane-2" class="s7-subpane hidden grid-3" style="margin-top:0.5rem;">
+            <label>Call Suffix (1..3 chars)<input id="s7-suf" type="text" maxlength="3" value="B/P" /></label>
+            <label>Caps (0..255)<input id="s7-caps" type="number" min="0" max="255" value="65" /></label>
+            <label>Aux11 (0..2047)<input id="s7-aux11" type="number" min="0" max="2047" value="0" /></label>
+          </div>
+          <div id="s7-pane-7" class="s7-subpane grid" style="margin-top:0.5rem;">
+            <label>Raw 35-bit Hex (1..9 hex digits)<input id="s7-raw" type="text" maxlength="9" value="555aa1234" /></label>
           </div>
         </div>
       </div>
@@ -483,7 +537,7 @@
 
   <script type="module">
     import {
-      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet
+      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet, buildSchema7ControlPayload
     } from "./ohfd-audio.js";
 
     const $ = (id) => document.getElementById(id);
@@ -544,15 +598,23 @@
         };
       } else {
         const subId = Number($("s7-sub").value);
-        if (subId === 0) {
-          payload = { subId, targetCall: $("s7-str").value, reason: Number($("s7-num").value) & 7 };
-        } else if (subId === 1) {
-          payload = { subId, severity: Number($("s7-num").value) & 15, needsMask: 5, headcountBucket: 3, batteryDv: 120, netFreqHz: 146520000, netMode: 0 };
-        } else if (subId === 2) {
-          payload = { subId, suffix3: $("s7-str").value.slice(0, 3), caps: Number($("s7-num").value) & 255, aux11: 0 };
-        } else {
-          payload = { subId: 7, rawHex: $("s7-str").value };
-        }
+        let needsMask = 0;
+        document.querySelectorAll(".s7-need:checked").forEach((el) => { needsMask |= Number(el.value); });
+        payload = buildSchema7ControlPayload({
+          subId,
+          targetCall: $("s7-target").value,
+          reason: $("s7-reason").value,
+          severity: $("s7-sev").value,
+          needsMask,
+          headcountBucket: $("s7-hc").value,
+          batteryDv: $("s7-batt").value,
+          netFreqKhz: $("s7-net-khz").value,
+          netMode: $("s7-net-mode").value,
+          suffix3: $("s7-suf").value,
+          caps: $("s7-caps").value,
+          aux11: $("s7-aux11").value,
+          rawHex: $("s7-raw").value,
+        });
       }
       return {
         tier: Number($("tier").value),
@@ -815,10 +877,21 @@
       });
     });
 
+    function showSchema7SubPane(subId) {
+      document.querySelectorAll(".s7-subpane").forEach((el) => el.classList.add("hidden"));
+      const pane = $("s7-pane-" + subId);
+      if (pane) pane.classList.remove("hidden");
+    }
+
     $("schema").addEventListener("change", () => {
       showSchemaPane(Number($("schema").value));
       refreshEncode();
     });
+    $("s7-sub").addEventListener("change", () => {
+      showSchema7SubPane(Number($("s7-sub").value));
+      refreshEncode();
+    });
+    showSchema7SubPane(Number($("s7-sub").value));
     document.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("input", refreshEncode);
       el.addEventListener("change", refreshEncode);

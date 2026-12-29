@@ -437,19 +437,37 @@ pub fn ohfd_payload_from_json(schema: u8, v: &Value) -> Result<OhfdPayload, Stri
         }),
         1 => {
             let gps_stale = opt_bool("gps_stale")?;
-            let gps_live_field = field("gps_live");
-            if let Some(x) = gps_live_field {
-                if !x.is_boolean() {
-                    return Err(format!("'gps_live' must be a boolean, got {x}"));
+            let gps_live_opt = match field("gps_live") {
+                None => None,
+                Some(x) => match x.as_bool() {
+                    Some(b) => Some(b),
+                    None => return Err(format!("'gps_live' must be a boolean, got {x}")),
+                },
+            };
+            let gps_even = match opt_u("gps_even_sec", 58)? {
+                Some(sec) if !sec.is_multiple_of(2) => {
+                    return Err(format!(
+                        "'gps_even_sec' must be an even UTC second in 0..=58, got {sec}"
+                    ));
                 }
+                Some(sec) => Some(sec as u8),
+                None => None,
+            };
+            if gps_live_opt == Some(true) && gps_even.is_none() {
+                return Err(
+                    "'gps_even_sec' (even 0..=58) is required when 'gps_live' is true".into(),
+                );
             }
-            let gps_even = opt_u("gps_even_sec", 59)?.map(|x| ((x as u8) / 2) * 2);
+            if gps_live_opt == Some(false) && gps_even.is_some() {
+                return Err("'gps_live: false' conflicts with 'gps_even_sec'".into());
+            }
+            if gps_stale && (gps_even.is_some() || gps_live_opt == Some(true)) {
+                return Err("'gps_stale: true' conflicts with live GPS fix fields".into());
+            }
             let gps_time = if let Some(sec) = gps_even {
                 OhfdBalloonGpsTime::LiveEvenSec(sec)
             } else if gps_stale {
                 OhfdBalloonGpsTime::Stale
-            } else if gps_live_field.and_then(Value::as_bool) == Some(true) {
-                OhfdBalloonGpsTime::LiveEvenSec(0)
             } else {
                 OhfdBalloonGpsTime::NoFix
             };
@@ -555,7 +573,7 @@ pub fn ohfd_payload_from_json(schema: u8, v: &Value) -> Result<OhfdPayload, Stri
             speed_kt: opt_u("speed_kt", 60)?.map(|x| x as u8),
             voltage_dv: parse_dv_half_v("voltage_v", "voltage_dv")?,
             temp_c: opt_i("temp_c", -40, 80)?.map(|x| x as i8),
-            check_in_status: opt_u("check_in_status", 15)?.unwrap_or(0) as u8,
+            check_in_status: opt_u("check_in_status", 8)?.unwrap_or(0) as u8,
         }),
         7 => {
             const MAX35: u64 = (1u64 << 35) - 1;
@@ -1728,6 +1746,10 @@ mod tests {
             (1u8, json!({"altitude_m": 45_000})),
             (1, json!({"temp_c": -100})),
             (1, json!({"gps_live": "yes"})),
+            (1, json!({"gps_live": true})),
+            (1, json!({"gps_live": false, "gps_even_sec": 12})),
+            (1, json!({"gps_stale": true, "gps_even_sec": 12})),
+            (1, json!({"gps_even_sec": 47})),
             (1, json!({"gps_even_sec": 60})),
             (2, json!({"pressure_hpa": 925})),
             (2, json!({"voltage_v": 30.0})),
@@ -1743,6 +1765,7 @@ mod tests {
             (5, json!({"mode": "BOGUS"})),
             (6, json!({"voltage_v": 20.0})),
             (6, json!({"course_deg": 400})),
+            (6, json!({"check_in_status": 9})),
             (7, json!({"bits35_hex": "0xFFFFFFFFFF"})),
             (7, json!({"bits35": 1u64 << 36})),
             (7, json!({"kind": "page_ack", "target_call": "TOOLONG7"})),

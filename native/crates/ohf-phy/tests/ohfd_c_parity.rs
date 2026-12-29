@@ -233,6 +233,21 @@ fn c99_reference_encoder_matches_rust_all_8_schemas_and_3_tiers() {
             },
             OhfdTier::Ohfd60,
         ),
+        (
+            OhfdFrame {
+                callsign: "JA1ABC".to_owned(),
+                ssid: 0,
+                grid: Some("PM95vq".to_owned()),
+                power_dbm: Some(30),
+                seq: 2,
+                payload: OhfdPayload::SelfSpot {
+                    freq_idx: ohfd_freq_hz_to_idx(14_062_300),
+                    mode: OhfdSpotMode::Cw,
+                    activity: OhfdActivityRef::parse_str("JP-0123").unwrap(),
+                },
+            },
+            OhfdTier::Ohfd30,
+        ),
     ];
 
     assert_eq!(c_lines.len(), expected_cases.len(), "line count mismatch");

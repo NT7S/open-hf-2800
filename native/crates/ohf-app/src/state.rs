@@ -860,6 +860,10 @@ pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> S
             p.get("severity").and_then(serde_json::Value::as_u64).unwrap_or(0),
             p.get("needs_mask").and_then(serde_json::Value::as_u64).unwrap_or(0)
         ),
+        Some("control_reserved") => format!(
+            "CTRL 7.{} RSVD",
+            p.get("sub_id").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        ),
         Some("raw") => format!(
             "RAW {}",
             p.get("bits35_hex")
@@ -10291,5 +10295,30 @@ mod lifecycle_tests {
             assert!(s.transfers[4].done && s.transfers[4].completed_utc.is_some());
             assert_eq!(s.transfers[0].completed_utc, Some(pinned_done));
         }
+    }
+
+    #[test]
+    fn format_ohfd_payload_summary_covers_all_v1_schemas_including_reserved_control() {
+        assert_eq!(
+            format_ohfd_payload_summary(
+                7,
+                &serde_json::json!({"kind": "control_reserved", "sub_id": 4, "bits35_hex": "0x1"})
+            ),
+            "CTRL 7.4 RSVD"
+        );
+        assert_eq!(
+            format_ohfd_payload_summary(
+                5,
+                &serde_json::json!({"kind": "self_spot", "freq_hz": 14_062_300, "mode": "CW", "activity": "JP-0123"})
+            ),
+            "SPOT 14.0623MHz CW JP-0123"
+        );
+        assert_eq!(
+            format_ohfd_payload_summary(
+                7,
+                &serde_json::json!({"kind": "page_ack", "sub_id": 0, "target_call": "NT7S", "reason_label": "SPOT_OK"})
+            ),
+            "PAGE NT7S SPOT_OK"
+        );
     }
 }
