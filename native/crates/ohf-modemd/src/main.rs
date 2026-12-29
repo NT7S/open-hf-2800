@@ -149,6 +149,10 @@ struct Cli {
     kenwood_ptt_mode: String,
     #[arg(long, default_value = "")]
     kenwood_ptt_port: String,
+    /// Assert RTS high (with DTR low) on the Kenwood CAT serial port (needed by TS-590S/SG USB
+    /// CAT to answer `FA;` dial polls; leave off for TS-890S/Elecraft/Flex or RTS-PTT cables).
+    #[arg(long)]
+    kenwood_rts_high: bool,
 
     #[arg(long)]
     calibrate_tx: bool,
@@ -449,7 +453,14 @@ fn populate_startup_cat_fields(fields: &mut JsonMap<String, JsonValue>, cli: &Cl
             fields.insert("kenwood_baud".into(), json!(cli.kenwood_baud));
             if let Ok(mode) = KenwoodPttMode::parse(&cli.kenwood_ptt_mode) {
                 fields.insert("kenwood_ptt_mode".into(), json!(mode.as_cli_str()));
-                fields.insert("kenwood_rts_high".into(), json!(mode.asserts_cat_rts()));
+                fields.insert(
+                    "kenwood_rts_high".into(),
+                    json!(mode.effective_cat_rts_high(
+                        cli.kenwood_rts_high,
+                        &cli.kenwood_port,
+                        &cli.kenwood_ptt_port
+                    )),
+                );
             }
         }
         "civ" => {
@@ -481,9 +492,15 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
         }
         "kenwood" => {
             let mode = KenwoodPttMode::parse(&cli.kenwood_ptt_mode)?;
-            KenwoodCatPtt::open(&cli.kenwood_port, cli.kenwood_baud, mode, &cli.kenwood_ptt_port)
-                .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
-                .map_err(|e| format!("Kenwood CAT open failed: {e}"))
+            KenwoodCatPtt::open(
+                &cli.kenwood_port,
+                cli.kenwood_baud,
+                mode,
+                &cli.kenwood_ptt_port,
+                cli.kenwood_rts_high,
+            )
+            .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+            .map_err(|e| format!("Kenwood CAT open failed: {e}"))
         }
         "rigctld" => Ok(Arc::new(RigctldPtt::new(
             rigctld_host,
@@ -2712,14 +2729,17 @@ mod tests {
     fn startup_cat_fields_record_kenwood_civ_and_rigctld_settings_issue_171() {
         use clap::Parser;
 
-        for (raw_mode, expect_mode, expect_rts) in [
-            ("cat_data", "cat_data", true),
-            ("tx1", "cat_data", true),
-            ("cat", "cat", false),
-            ("rts", "rts", false),
-            ("dtr", "dtr", false),
+        for (raw_mode, rts_flag, ptt_port, expect_mode, expect_rts) in [
+            ("cat", false, "", "cat", false),
+            ("cat", true, "", "cat", true),
+            ("cat_data", false, "", "cat_data", false),
+            ("cat_data", true, "", "cat_data", true),
+            ("tx1", true, "", "cat_data", true),
+            ("rts", true, "", "rts", false),
+            ("rts", true, "COM5", "rts", true),
+            ("dtr", true, "", "dtr", true),
         ] {
-            let kw = super::Cli::parse_from([
+            let mut argv = vec![
                 "ohf-modemd",
                 "--callsign",
                 "N1IVY",
@@ -2728,12 +2748,16 @@ mod tests {
                 "--kenwood-port",
                 "COM4",
                 "--kenwood-ptt-port",
-                "COM5",
+                ptt_port,
                 "--kenwood-baud",
                 "38400",
                 "--kenwood-ptt-mode",
                 raw_mode,
-            ]);
+            ];
+            if rts_flag {
+                argv.push("--kenwood-rts-high");
+            }
+            let kw = super::Cli::parse_from(argv);
             let mut kw_fields = super::JsonMap::new();
             super::populate_startup_cat_fields(&mut kw_fields, &kw);
             assert_eq!(kw_fields.get("kenwood_baud").and_then(|v| v.as_u64()), Some(38400));
@@ -2743,7 +2767,8 @@ mod tests {
             );
             assert_eq!(
                 kw_fields.get("kenwood_rts_high").and_then(|v| v.as_bool()),
-                Some(expect_rts)
+                Some(expect_rts),
+                "mode={raw_mode} rts_flag={rts_flag} ptt_port={ptt_port}"
             );
             assert!(!kw_fields.contains_key("kenwood_port"));
             assert!(!kw_fields.contains_key("kenwood_ptt_port"));

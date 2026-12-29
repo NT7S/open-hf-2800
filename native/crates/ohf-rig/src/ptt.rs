@@ -1429,18 +1429,23 @@ impl KenwoodPttMode {
         }
     }
 
-    /// Whether opening the CAT serial port should assert `RTS` high (`DTR` stays low).
+    /// Resolve whether the CAT serial port should assert `RTS` high (`DTR` always stays low).
     ///
-    /// Kenwood TS-590S and TS-590SG transceivers wire the internal CP2102 USB-UART `RTS` line
-    /// into the MCU's hardware flow-control gate and withhold `FA;` CAT replies when `RTS` is
-    /// pulled low. `CatData` (`TX1;/RX;`) asserts `RTS = true, DTR = false` so those rigs answer
-    /// CAT polls while leaving `Cat`, `Rts`, and `Dtr` low (for Elecraft/Flex/RTS-PTT setups).
-    /// Safety caveat: on dual-COM rigs such as the Kenwood TS-890S, operators must use the
-    /// Standard virtual COM port with Menu 17 (`RTS`) = `Flow Control` or `Off` (never `PTT`,
-    /// `DATA SEND`, or `CW Keying`) and must never select `CAT DATA` on an interface whose `RTS`
-    /// line keys TX.
-    pub const fn asserts_cat_rts(self) -> bool {
-        matches!(self, Self::CatData)
+    /// Returns `true` only when the operator explicitly enabled `rts_high` (required by Kenwood
+    /// TS-590S/SG CP2102 USB-UART hardware flow control to answer `FA;` dial polls in both `Cat`
+    /// and `CatData` modes) AND `RTS` is not being used as the PTT pin on the CAT port itself.
+    /// Defaults to `false` everywhere so TS-890S (which uses no handshake), Elecraft, Flex, and
+    /// RTS-PTT interfaces never risk continuous TX on port open.
+    pub fn effective_cat_rts_high(self, rts_high: bool, cat_port: &str, ptt_port: &str) -> bool {
+        if !rts_high {
+            return false;
+        }
+        if self == Self::Rts {
+            let ptt_trimmed = ptt_port.trim();
+            !ptt_trimmed.is_empty() && ptt_trimmed != cat_port.trim()
+        } else {
+            true
+        }
     }
 }
 
@@ -1457,13 +1462,15 @@ impl KenwoodCatPtt {
         baud: u32,
         ptt_mode: KenwoodPttMode,
         ptt_port: &str,
+        rts_high: bool,
     ) -> Result<Self, PttError> {
+        let cat_rts = ptt_mode.effective_cat_rts_high(rts_high, port, ptt_port);
         let cat = open_serial_with_lines(
             port,
             baud,
             80,
             SerialLines {
-                rts: ptt_mode.asserts_cat_rts(),
+                rts: cat_rts,
                 dtr: false,
             },
         )?;
@@ -1488,13 +1495,16 @@ impl KenwoodCatPtt {
     fn from_ports(
         port_name: &str,
         ptt_mode: KenwoodPttMode,
+        ptt_port: &str,
+        rts_high: bool,
         mut cat: Box<dyn SerialPort>,
         mut split_ptt: Option<Box<dyn SerialPort>>,
     ) -> Self {
+        let cat_rts = ptt_mode.effective_cat_rts_high(rts_high, port_name, ptt_port);
         apply_serial_lines(
             cat.as_mut(),
             SerialLines {
-                rts: ptt_mode.asserts_cat_rts(),
+                rts: cat_rts,
                 dtr: false,
             },
         );
@@ -2179,10 +2189,18 @@ mod tests {
         assert!(KenwoodPttMode::parse("cat-data").is_err());
         assert!(KenwoodPttMode::parse("").is_err());
         assert!(KenwoodPttMode::parse("vox").is_err());
-        assert!(KenwoodPttMode::CatData.asserts_cat_rts());
-        assert!(!KenwoodPttMode::Cat.asserts_cat_rts());
-        assert!(!KenwoodPttMode::Rts.asserts_cat_rts());
-        assert!(!KenwoodPttMode::Dtr.asserts_cat_rts());
+        // Default rts_high=false keeps RTS low for every mode (safe for TS-890S/Elecraft/Flex).
+        for m in [KenwoodPttMode::Cat, KenwoodPttMode::CatData, KenwoodPttMode::Rts, KenwoodPttMode::Dtr] {
+            assert!(!m.effective_cat_rts_high(false, "COM4", ""));
+        }
+        // Explicit rts_high=true enables RTS high for Cat, CatData, Dtr, and split-port Rts,
+        // but NEVER on same-port Rts (where RTS is the PTT pin).
+        assert!(KenwoodPttMode::Cat.effective_cat_rts_high(true, "COM4", ""));
+        assert!(KenwoodPttMode::CatData.effective_cat_rts_high(true, "COM4", ""));
+        assert!(KenwoodPttMode::Dtr.effective_cat_rts_high(true, "COM4", ""));
+        assert!(!KenwoodPttMode::Rts.effective_cat_rts_high(true, "COM4", ""));
+        assert!(!KenwoodPttMode::Rts.effective_cat_rts_high(true, "COM4", "COM4"));
+        assert!(KenwoodPttMode::Rts.effective_cat_rts_high(true, "COM4", "COM5"));
 
         assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, true), b"TX;");
         assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, false), b"RX;");
@@ -2303,68 +2321,94 @@ mod tests {
             fn clear_break(&self) -> serialport::Result<()> { Ok(()) }
         }
 
-        // 1. CatData asserts DTR=false, RTS=true -> TS-590S answers FA;, keys with TX1;, and
-        //    close() sends RX; strictly BEFORE dropping RTS/DTR low.
-        let st_data = Arc::new(Mutex::new(MockSerialState {
-            require_rts_for_fa: true,
-            ..Default::default()
-        }));
-        let kw_data = KenwoodCatPtt::from_ports(
-            "COM4",
-            KenwoodPttMode::CatData,
-            Box::new(MockSerial(Arc::clone(&st_data))),
-            None,
-        );
-        {
-            let st = st_data.lock().unwrap();
-            assert!(!st.dtr && st.rts, "CatData must set DTR=false, RTS=true");
-            assert_eq!(&st.events[..2], &[Ev::Dtr(false), Ev::Rts(true)]);
-        }
-        assert_eq!(kw_data.get_dial_freq_hz(), Some(14_085_000.0));
-        assert!(kw_data.set_ptt(true).unwrap());
-        assert!(kw_data.set_ptt(false).unwrap());
-        kw_data.close();
-        {
-            let st = st_data.lock().unwrap();
-            assert!(!st.rts && !st.dtr, "close() must drop RTS and DTR low");
-            let tx1_idx = st.events.iter().position(|e| *e == Ev::Write(b"TX1;".to_vec())).unwrap();
-            let last_rx_idx = st.events.iter().rposition(|e| *e == Ev::Write(b"RX;".to_vec())).unwrap();
-            let rts_drop_idx = st.events.iter().rposition(|e| *e == Ev::Rts(false)).unwrap();
-            let dtr_drop_idx = st.events.iter().rposition(|e| *e == Ev::Dtr(false)).unwrap();
-            assert!(tx1_idx < last_rx_idx);
-            assert!(
-                last_rx_idx < rts_drop_idx && last_rx_idx < dtr_drop_idx,
-                "close() must write RX; before dropping RTS/DTR: {:?}",
-                st.events
+        // 1. Explicit rts_high=true works in BOTH Cat (TX;) and CatData (TX1;): TS-590S answers
+        //    FA;, keys with expected command, and close() sends RX; strictly BEFORE dropping RTS/DTR.
+        for (mode, expected_key) in [
+            (KenwoodPttMode::Cat, b"TX;".as_slice()),
+            (KenwoodPttMode::CatData, b"TX1;".as_slice()),
+        ] {
+            let st_hi = Arc::new(Mutex::new(MockSerialState {
+                require_rts_for_fa: true,
+                ..Default::default()
+            }));
+            let kw_hi = KenwoodCatPtt::from_ports(
+                "COM4",
+                mode,
+                "",
+                true,
+                Box::new(MockSerial(Arc::clone(&st_hi))),
+                None,
             );
+            {
+                let st = st_hi.lock().unwrap();
+                assert!(!st.dtr && st.rts, "{mode:?} with rts_high=true must set DTR=false, RTS=true");
+                assert_eq!(&st.events[..2], &[Ev::Dtr(false), Ev::Rts(true)]);
+            }
+            assert_eq!(kw_hi.get_dial_freq_hz(), Some(14_085_000.0));
+            assert!(kw_hi.set_ptt(true).unwrap());
+            assert!(kw_hi.set_ptt(false).unwrap());
+            kw_hi.close();
+            {
+                let st = st_hi.lock().unwrap();
+                assert!(!st.rts && !st.dtr, "close() must drop RTS and DTR low");
+                let key_idx = st
+                    .events
+                    .iter()
+                    .position(|e| *e == Ev::Write(expected_key.to_vec()))
+                    .unwrap();
+                let last_rx_idx = st.events.iter().rposition(|e| *e == Ev::Write(b"RX;".to_vec())).unwrap();
+                let rts_drop_idx = st.events.iter().rposition(|e| *e == Ev::Rts(false)).unwrap();
+                let dtr_drop_idx = st.events.iter().rposition(|e| *e == Ev::Dtr(false)).unwrap();
+                assert!(key_idx < last_rx_idx);
+                assert!(
+                    last_rx_idx < rts_drop_idx && last_rx_idx < dtr_drop_idx,
+                    "close() must write RX; before dropping RTS/DTR: {:?}",
+                    st.events
+                );
+            }
+
+            // Default rts_high=false keeps DTR=false, RTS=false (safe for TS-890S/Elecraft/Flex).
+            let st_lo = Arc::new(Mutex::new(MockSerialState {
+                require_rts_for_fa: true,
+                ..Default::default()
+            }));
+            let kw_lo = KenwoodCatPtt::from_ports(
+                "COM4",
+                mode,
+                "",
+                false,
+                Box::new(MockSerial(Arc::clone(&st_lo))),
+                None,
+            );
+            {
+                let st = st_lo.lock().unwrap();
+                assert!(!st.dtr && !st.rts, "{mode:?} with rts_high=false must keep DTR=false, RTS=false");
+            }
+            assert_eq!(kw_lo.get_dial_freq_hz(), None, "RTS-gated rig must not reply when RTS is low");
+            kw_lo.close();
         }
 
-        // 2. Cat mode keeps DTR=false, RTS=false (never raises RTS on Elecraft/Flex).
-        let st_cat = Arc::new(Mutex::new(MockSerialState {
-            require_rts_for_fa: true,
-            ..Default::default()
-        }));
-        let kw_cat = KenwoodCatPtt::from_ports(
+        // 2. Same-port RTS PTT ignores rts_high=true so opening the port never keys TX!
+        let st_same_rts = Arc::new(Mutex::new(MockSerialState::default()));
+        let kw_same_rts = KenwoodCatPtt::from_ports(
             "COM5",
-            KenwoodPttMode::Cat,
-            Box::new(MockSerial(Arc::clone(&st_cat))),
+            KenwoodPttMode::Rts,
+            "",
+            true,
+            Box::new(MockSerial(Arc::clone(&st_same_rts))),
             None,
         );
-        {
-            let st = st_cat.lock().unwrap();
-            assert!(!st.dtr && !st.rts, "Cat mode must keep DTR=false, RTS=false");
-        }
-        assert_eq!(kw_cat.get_dial_freq_hz(), None, "RTS-gated rig must not reply when RTS is low");
-        assert!(kw_cat.set_ptt(true).unwrap());
-        assert!(st_cat.lock().unwrap().events.contains(&Ev::Write(b"TX;".to_vec())));
-        kw_cat.close();
+        assert!(!st_same_rts.lock().unwrap().rts, "same-port RTS PTT must stay low on open");
+        kw_same_rts.close();
 
-        // 3. Split RTS mode keeps both CAT and PTT ports low on open and toggles only PTT RTS.
+        // 3. Split RTS mode keeps both CAT and PTT ports low on open (rts_high=false) and toggles only PTT RTS.
         let st_split_cat = Arc::new(Mutex::new(MockSerialState::default()));
         let st_split_ptt = Arc::new(Mutex::new(MockSerialState::default()));
         let kw_split = KenwoodCatPtt::from_ports(
             "COM10",
             KenwoodPttMode::Rts,
+            "COM11",
+            false,
             Box::new(MockSerial(Arc::clone(&st_split_cat))),
             Some(Box::new(MockSerial(Arc::clone(&st_split_ptt)))),
         );
@@ -2374,5 +2418,54 @@ mod tests {
         assert!(kw_split.set_ptt(false).unwrap());
         assert!(!st_split_ptt.lock().unwrap().rts);
         kw_split.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kenwood_cat_ptt_open_works_over_real_unix_pty_issue_178() {
+        use std::io::{Read, Write};
+
+        let (mut master, slave) = serialport::TTYPort::pair().expect("create Unix PTY pair");
+        let slave_path = slave.name().expect("PTY slave path");
+        master.set_timeout(Duration::from_millis(500)).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let srv = thread::spawn(move || {
+            let mut tmp = [0u8; 64];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut buf = Vec::new();
+            while Instant::now() < deadline {
+                match master.read(&mut tmp) {
+                    Ok(n) if n > 0 => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        seen_srv.lock().unwrap().extend_from_slice(&tmp[..n]);
+                        if buf.windows(3).any(|w| w == b"FA;") {
+                            let _ = master.write_all(b"FA00014085000;");
+                            let _ = master.flush();
+                            buf.clear();
+                        }
+                        if seen_srv.lock().unwrap().windows(3).filter(|w| *w == b"RX;").count() >= 4 {
+                            break;
+                        }
+                    }
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let kw = KenwoodCatPtt::open(&slave_path, 38400, KenwoodPttMode::CatData, "", true)
+            .expect("KenwoodCatPtt::open on PTY");
+        assert_eq!(kw.get_dial_freq_hz(), Some(14_085_000.0));
+        assert!(kw.set_ptt(true).unwrap());
+        assert!(kw.set_ptt(false).unwrap());
+        kw.close();
+        drop(slave);
+        srv.join().unwrap();
+
+        let wire = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(wire.contains("FA;"), "expected FA; on wire: {wire:?}");
+        assert!(wire.contains("TX1;"), "expected TX1; on wire: {wire:?}");
+        assert!(wire.contains("RX;"), "expected RX; on wire: {wire:?}");
     }
 }

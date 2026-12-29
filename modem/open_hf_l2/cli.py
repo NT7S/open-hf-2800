@@ -136,6 +136,7 @@ def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
             baud=args.kenwood_baud,
             ptt_mode=args.kenwood_ptt_mode,
             ptt_port=args.kenwood_ptt_port,
+            rts_high=bool(getattr(args, "kenwood_rts_high", False)),
         )
     if args.ptt == "rigctld":
         return RigctldPtt(args.rigctld_host, args.rigctld_port)
@@ -253,6 +254,11 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "--kenwood-ptt-port",
         default="",
         help="Optional separate serial port for RTS/DTR PTT when using --ptt kenwood (e.g. Flex SmartSDR split COM ports)",
+    )
+    p.add_argument(
+        "--kenwood-rts-high",
+        action="store_true",
+        help="Assert RTS high (with DTR low) on the Kenwood CAT serial port (needed by TS-590S/SG USB CAT; leave off for TS-890S/Elecraft/Flex or RTS-PTT)",
     )
     p.add_argument(
         "--calibrate-tx",
@@ -488,7 +494,10 @@ def _cat_startup_fields(args: argparse.Namespace) -> dict[str, Any]:
             raw_mode = "cat_data"
         if raw_mode in ("cat", "cat_data", "rts", "dtr"):
             out["kenwood_ptt_mode"] = raw_mode
-            out["kenwood_rts_high"] = raw_mode == "cat_data"
+            cat_port = str(getattr(args, "kenwood_port", "") or "").strip()
+            ptt_port = str(getattr(args, "kenwood_ptt_port", "") or "").strip()
+            same_port_rts = raw_mode == "rts" and (not ptt_port or ptt_port == cat_port)
+            out["kenwood_rts_high"] = bool(getattr(args, "kenwood_rts_high", False)) and not same_port_rts
         return out
     if ptt == "civ":
         raw_addr = str(getattr(args, "civ_addr", "0x94") or "0x94").strip()
