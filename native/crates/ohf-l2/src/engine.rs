@@ -4675,7 +4675,13 @@ impl OpenHFLinkEngine {
                 };
                 // Auto-retry DGRAMs always start at self-decodable RV0 before Chase `rv = 3` retries.
                 let use_rv = if eff_retries > 0 { 0 } else { rv.min(3) };
-                let default_retry_sec = if g.is_narrow() { 10.0 } else { 6.0 };
+                // A G0 32-byte SACK takes 7.94 s on air plus turnaround/LBT margin, so give G0/N0
+                // 12.5 s headroom; N1..N5 SACKs finish in <= 4.34 s (+ turnaround) so 9.5 s suffices.
+                let default_retry_sec = match g {
+                    GearId::G0 | GearId::N0 => 12.5,
+                    _ if g.is_narrow() => 9.5,
+                    _ => 6.0,
+                };
                 let eff_timeout_sec = retry_timeout_sec
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(2.0, 60.0))
@@ -7095,22 +7101,39 @@ impl EngineCore {
 
     fn clear_tx_queue_reason(&self, reason: &str) -> usize {
         let now = self.clock.now();
-        let removed: Vec<DroppedItem> = {
+        let (removed, canceled_acks): (Vec<DroppedItem>, Vec<DgramAckInfo>) = {
             let mut st = self.state.lock().unwrap();
             let mut r = Vec::new();
-            let pending_seqs: Vec<u16> = st.pending_ack_dgrams.drain().map(|(sq, _)| sq).collect();
-            for sq in pending_seqs {
+            let mut acks = Vec::new();
+            let drained: Vec<_> = st.pending_ack_dgrams.drain().collect();
+            for (sq, pd) in drained {
                 st.recent_ack_req_dgrams.remove(&sq);
+                acks.push(DgramAckInfo {
+                    src: pd.frame.dst.format_call(),
+                    ack_seq: sq,
+                    ok: false,
+                    snr_db: None,
+                    evm_db: None,
+                    rec_gear: None,
+                });
             }
             r.extend(st.pending_dgrams_tx.drain(..).map(DroppedItem::Datagram));
             r.extend(st.pending_beacons_tx.drain(..).map(DroppedItem::Beacon));
             r.extend(st.pending_control_tx.drain(..).map(DroppedItem::Control));
             st.active_tx_item = None;
-            r
+            (r, acks)
         };
         let n = removed.len();
         for item in removed {
             self.drop_pending_item(item, "canceled", reason, now);
+        }
+        if !canceled_acks.is_empty() {
+            let cb = self.callbacks.lock().unwrap().on_dgram_ack.clone();
+            if let Some(f) = cb {
+                for ack in canceled_acks {
+                    f(ack);
+                }
+            }
         }
         n
     }
@@ -22559,5 +22582,257 @@ mod tests {
         rig.tx_active.store(false, Ordering::Relaxed);
 
         assert!(eng.check_ohfd_tx_allowed(2600.0).is_ok());
+    }
+
+    #[test]
+    fn two_station_narrow_pota_2turn_quick_ack_with_rv3_rescue_and_cbor_qso() {
+        use crate::clock::SimClock;
+        use crate::qso::{pack_qso_cbor, unpack_qso_cbor, QsoMessage};
+        use num_complex::Complex64;
+
+        struct CaptureRig {
+            tx_bursts: Mutex<Vec<Vec<Complex64>>>,
+        }
+        impl CaptureRig {
+            fn new() -> Self {
+                Self {
+                    tx_bursts: Mutex::new(Vec::new()),
+                }
+            }
+            fn pop_all(&self) -> Vec<Vec<Complex64>> {
+                std::mem::take(&mut *self.tx_bursts.lock().unwrap())
+            }
+        }
+        impl L2RigBackend for CaptureRig {
+            fn transmit(&self, baseband_iq: &[Complex64], _usb_audio: &[f64]) {
+                self.tx_bursts.lock().unwrap().push(baseband_iq.to_vec());
+            }
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn is_channel_busy(&self) -> bool {
+                false
+            }
+            fn is_tx_active(&self) -> bool {
+                false
+            }
+            fn cached_dial_freq_hz(&self) -> Option<f64> {
+                Some(14_145_000.0)
+            }
+            fn has_live_cat_freq(&self) -> bool {
+                true
+            }
+        }
+
+        let clock = Arc::new(SimClock::new());
+        let act_rig = Arc::new(CaptureRig::new());
+        let hunt_rig = Arc::new(CaptureRig::new());
+        let mut act_cfg = EngineConfig::new("NT7S");
+        act_cfg.narrow_only = true;
+        act_cfg.monitor_dgrams = true;
+        act_cfg.ignore_busy = true;
+        act_cfg.cw_id_enabled = false;
+        let mut hunt_cfg = EngineConfig::new("W7HUNT");
+        hunt_cfg.narrow_only = true;
+        hunt_cfg.monitor_dgrams = true;
+        hunt_cfg.ignore_busy = true;
+        hunt_cfg.cw_id_enabled = false;
+
+        let act = OpenHFLinkEngine::new_with_clock(
+            act_cfg,
+            Arc::clone(&act_rig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let hunt = OpenHFLinkEngine::new_with_clock(
+            hunt_cfg,
+            Arc::clone(&hunt_rig) as Arc<dyn L2RigBackend>,
+            None,
+            None,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        let act_rx = Arc::new(Mutex::new(Vec::<(String, Vec<u8>, f64)>::new()));
+        let act_rx_c = Arc::clone(&act_rx);
+        let act_acks = Arc::new(Mutex::new(Vec::<DgramAckInfo>::new()));
+        let act_acks_c = Arc::clone(&act_acks);
+        act.update_callbacks(|cbs| {
+            cbs.on_dgram_rx_meta = Some(Arc::new(move |m| {
+                act_rx_c.lock().unwrap().push((m.src, m.payload, m.carrier_hz));
+            }));
+            cbs.on_dgram_ack = Some(Arc::new(move |a| {
+                act_acks_c.lock().unwrap().push(a);
+            }));
+        });
+
+        let hunt_rx = Arc::new(Mutex::new(Vec::<(String, Vec<u8>, f64)>::new()));
+        let hunt_rx_c = Arc::clone(&hunt_rx);
+        let hunt_acks = Arc::new(Mutex::new(Vec::<DgramAckInfo>::new()));
+        let hunt_acks_c = Arc::clone(&hunt_acks);
+        hunt.update_callbacks(|cbs| {
+            cbs.on_dgram_rx_meta = Some(Arc::new(move |m| {
+                hunt_rx_c.lock().unwrap().push((m.src, m.payload, m.carrier_hz));
+            }));
+            cbs.on_dgram_ack = Some(Arc::new(move |a| {
+                hunt_acks_c.lock().unwrap().push(a);
+            }));
+        });
+
+        // Turn 1: Hunter sends CBOR QsoMessage on S2 (1150 Hz) at N0 with ack_req=true, max_retries=2.
+        // Verify default_retry_sec for N0 is 12.5 s (headroom over 7.94 s G0 SACK).
+        let t1_msg = QsoMessage {
+            stage: "EXCH".into(),
+            exchange: "CN85".into(),
+            tu_call: String::new(),
+            reference: "US-5678".into(),
+            snr_db: Some(2),
+            rec_gear: "N0".into(),
+            note: String::new(),
+        };
+        let t1_wire = pack_qso_cbor(&t1_msg).unwrap();
+        let t1_seq = hunt
+            .send_datagram_with_retry(
+                "NT7S",
+                &t1_wire,
+                Some(GearId::N0),
+                StreamId::Qso as u8,
+                None,
+                0,
+                true,
+                Some(1150.0),
+                0.0,
+                2,
+                None,
+            )
+            .expect("queue Hunter Turn 1");
+        assert!(
+            (hunt.core.state.lock().unwrap().pending_dgrams_tx[0].retry_timeout_sec - 12.5).abs()
+                < 1e-6,
+            "N0 default retry timeout must be 12.5 s"
+        );
+
+        // First attempt (RV0) transmits -> simulate complete loss on air!
+        hunt.core.run_tick(Duration::ZERO);
+        let lost_rv0 = hunt_rig.pop_all();
+        assert_eq!(lost_rv0.len(), 1);
+
+        // Advance 13 s -> Hunter automatically transmits Chase RV3 retry with bit-exact L2 bytes!
+        clock.advance(Duration::from_secs(13));
+        hunt.core.run_tick(Duration::ZERO);
+        let rv3_tx = hunt_rig.pop_all();
+        assert_eq!(rv3_tx.len(), 1, "Chase RV3 retry must fire after 12.5 s timeout");
+
+        // Deliver Chase RV3 burst to Activator -> Activator decodes CBOR QsoMessage & auto-queues SACK on 1150 Hz!
+        let bb = rv3_tx.into_iter().next().unwrap();
+        act.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            bb,
+            1150.0,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        {
+            let rx = act_rx.lock().unwrap();
+            assert_eq!(rx.len(), 1);
+            assert_eq!(rx[0].0, "W7HUNT");
+            assert!((rx[0].2 - 1150.0).abs() < 1e-6);
+            let dec = unpack_qso_cbor(&rx[0].1).expect("decode Hunter CBOR QsoMessage");
+            assert_eq!(dec, t1_msg);
+        }
+        let sack1_hz = act
+            .core
+            .state
+            .lock()
+            .unwrap()
+            .pending_control_tx
+            .iter()
+            .find(|c| c.frame.ftype == FrameType::Sack)
+            .expect("Activator must auto-queue stateless SACK")
+            .carrier_hz;
+        assert!(
+            (sack1_hz - 1150.0).abs() < 1e-6,
+            "stateless SACK must reply on caller's exact slot (1150 Hz), got {sack1_hz}"
+        );
+
+        // Activator transmits automatic quick SACK on 1150 Hz -> deliver to Hunter!
+        clock.advance(Duration::from_millis(500));
+        act.core.run_tick(Duration::ZERO);
+        let sack1 = act_rig.pop_all();
+        assert_eq!(sack1.len(), 1, "Activator must auto-reply with stateless SACK");
+        hunt.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            sack1[0].clone(),
+            sack1_hz,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        {
+            let acks = hunt_acks.lock().unwrap();
+            assert_eq!(acks.len(), 1);
+            assert!(acks[0].ok);
+            assert_eq!(acks[0].ack_seq, t1_seq);
+            assert_eq!(acks[0].src, "NT7S");
+        }
+
+        // Turn 2: Activator replies with TUNEXT CBOR on 1150 Hz at N1 (default timeout 9.5 s) -> Hunter auto-SACKs!
+        let t2_msg = QsoMessage {
+            stage: "TUNEXT".into(),
+            exchange: "CN85".into(),
+            tu_call: "K7OLD".into(),
+            reference: "US-1234".into(),
+            snr_db: Some(5),
+            rec_gear: "N1".into(),
+            note: String::new(),
+        };
+        let t2_wire = pack_qso_cbor(&t2_msg).unwrap();
+        let t2_seq = act
+            .send_datagram_with_retry(
+                "W7HUNT",
+                &t2_wire,
+                Some(GearId::N1),
+                StreamId::Qso as u8,
+                None,
+                0,
+                true,
+                Some(1150.0),
+                0.0,
+                2,
+                None,
+            )
+            .expect("queue Activator Turn 2");
+        assert!(
+            (act.core.state.lock().unwrap().pending_dgrams_tx[0].retry_timeout_sec - 9.5).abs()
+                < 1e-6,
+            "N1 default retry timeout must be 9.5 s"
+        );
+        act.core.run_tick(Duration::ZERO);
+        let t2_tx = act_rig.pop_all();
+        assert_eq!(t2_tx.len(), 1);
+        hunt.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            t2_tx[0].clone(),
+            1150.0,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        {
+            let rx = hunt_rx.lock().unwrap();
+            assert_eq!(rx.len(), 1);
+            let dec = unpack_qso_cbor(&rx[0].1).expect("decode Activator TUNEXT CBOR");
+            assert_eq!(dec, t2_msg);
+        }
+        clock.advance(Duration::from_millis(500));
+        hunt.core.run_tick(Duration::ZERO);
+        let sack2 = hunt_rig.pop_all();
+        assert_eq!(sack2.len(), 1);
+        act.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            sack2[0].clone(),
+            1150.0,
+            ohf_phy::DecodeMode::Narrow,
+        ));
+        {
+            let acks = act_acks.lock().unwrap();
+            assert_eq!(acks.len(), 1);
+            assert!(acks[0].ok);
+            assert_eq!(acks[0].ack_seq, t2_seq);
+            assert_eq!(acks[0].src, "W7HUNT");
+        }
     }
 }

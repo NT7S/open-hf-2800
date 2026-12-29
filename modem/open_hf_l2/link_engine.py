@@ -1768,7 +1768,13 @@ class OpenHFLinkEngine:
             eff_retries = max(0, min(3, int(max_retries))) if (ack_req and not dst.broadcast) else 0
             # Auto-retry DGRAMs always start at self-decodable RV0 before Chase `rv = 3` retries.
             use_rv = 0 if eff_retries > 0 else max(0, min(3, int(rv)))
-            default_retry_sec = 10.0 if is_narrow_gear(g) else 6.0
+            # Match Rust ohf-l2: G0/N0 allow 12.5 s headroom over a 7.94 s G0 SACK + turnaround/LBT.
+            if g in ("G0", "N0"):
+                default_retry_sec = 12.5
+            elif is_narrow_gear(g):
+                default_retry_sec = 9.5
+            else:
+                default_retry_sec = 6.0
             if retry_timeout_sec is not None and math.isfinite(float(retry_timeout_sec)):
                 eff_timeout_sec = max(2.0, min(60.0, float(retry_timeout_sec)))
             else:

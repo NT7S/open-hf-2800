@@ -472,6 +472,12 @@ pub fn seed_demo_state(st: &mut AppState) {
         rst_rcvd: "+12".into(),
         gridsquare: "CN85".into(),
         comment: "POTA US-3182".into(),
+        my_call: "NT7S".into(),
+        my_grid: "CN85".into(),
+        my_sig: "POTA".into(),
+        my_sig_info: "US-3182".into(),
+        sig: String::new(),
+        sig_info: String::new(),
     });
 
     // Seed Roundtable #TALKGROUP feed (including a 1-hop skip-zone relayed message)

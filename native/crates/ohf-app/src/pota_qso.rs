@@ -1,0 +1,1238 @@
+//! Shared Narrow (`OHF500`) POTA / SOTA / Contest Fast-QSO engine with Quick ACKs.
+//!
+//! All protocol encoding (compact CBOR `QsoMessage` on `StreamId::Qso = 10` matching
+//! `ohf-l2/src/qso.rs` and `modem/open_hf_l2/qso.py`, plus transparent legacy UTF-8 fallback),
+//! auto narrow-gear selection, 4-slot pileup queue, 2-turn Quick-ACK lifecycle, `TUNEXT`
+//! tail-ending, duplicate detection, activation progress counting, and `OHFD30` Schema 5
+//! self-spotting live here so `ohf-gui` and `ohf-tui` stay strictly in parity.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use ciborium::Value as CborValue;
+use ohf_proto::{amateur_band_for_freq_hz, DEFAULT_NARROW_SLOTS_HZ};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::adif::QsoLogEntry;
+
+/// Extract base callsign without `-SSID` suffix (matching `ohf-l2` stateless SACK matching).
+pub fn base_callsign(call: &str) -> &str {
+    let trimmed = call.trim();
+    match trimmed.rsplit_once('-') {
+        Some((base, ssid)) if !base.is_empty() && !ssid.is_empty() && ssid.chars().all(|c| c.is_ascii_digit()) => {
+            base
+        }
+        _ => trimmed,
+    }
+}
+
+/// True when two callsigns share the same base callsign (case-insensitive, ignoring `-SSID` such as `-0` or `-1`).
+pub fn same_base_callsign(a: &str, b: &str) -> bool {
+    let ba = base_callsign(a);
+    let bb = base_callsign(b);
+    !ba.is_empty() && ba.eq_ignore_ascii_case(bb)
+}
+
+/// Maximum entries retained in the live multi-slot pileup queue.
+pub const MAX_PILEUP_QUEUE: usize = 32;
+
+/// Default automatic Chase `rv=3` retries on Quick-ACK unicast QSO turns.
+pub const DEFAULT_FAST_QSO_RETRIES: u8 = 2;
+
+/// Maximum automatic Chase `rv=3` retries supported by `ohf-l2`.
+pub const MAX_FAST_QSO_RETRIES: u8 = 3;
+
+/// Activity profile for Rapid / Field QSO operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldQsoMode {
+    #[default]
+    Casual,
+    Pota,
+    Sota,
+    Contest,
+}
+
+impl FieldQsoMode {
+    pub const ALL: [Self; 4] = [Self::Casual, Self::Pota, Self::Sota, Self::Contest];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Casual => "Casual",
+            Self::Pota => "POTA",
+            Self::Sota => "SOTA",
+            Self::Contest => "Contest",
+        }
+    }
+
+    /// ADIF `MY_SIG` / `SIG` program tag when applicable.
+    pub const fn sig_tag(self) -> &'static str {
+        match self {
+            Self::Pota => "POTA",
+            Self::Sota => "SOTA",
+            Self::Casual | Self::Contest => "",
+        }
+    }
+
+    /// Standard activation threshold (10 unique QSOs for POTA, 4 for SOTA, 0 = none).
+    pub const fn activation_target(self) -> usize {
+        match self {
+            Self::Pota => 10,
+            Self::Sota => 4,
+            Self::Casual | Self::Contest => 0,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "casual" | "off" | "none" | "std" => Some(Self::Casual),
+            "pota" | "park" => Some(Self::Pota),
+            "sota" | "summit" => Some(Self::Sota),
+            "contest" | "fd" | "fieldday" => Some(Self::Contest),
+            _ => None,
+        }
+    }
+}
+
+/// Station role in Field / POTA / SOTA Fast-QSO mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldQsoRole {
+    #[default]
+    Activator,
+    Hunter,
+}
+
+impl FieldQsoRole {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Activator => "Activator",
+            Self::Hunter => "Hunter",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "activator" | "act" | "run" | "cq" => Some(Self::Activator),
+            "hunter" | "hunt" | "sp" | "s&p" | "chaser" => Some(Self::Hunter),
+            _ => None,
+        }
+    }
+}
+
+/// Narrow (`OHF500`) TX gear preference for Fast-QSO exchanges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrowQsoGear {
+    /// Default: `N1` for broadcast CQ, and auto-selected from peer `rec_gear` / measured RX SNR
+    /// (`G0` < -2 dB, `N0` < +4.5 dB, `N1` < +11.5 dB, `N1H` < +16.5 dB, `N2` >= +16.5 dB).
+    #[default]
+    Auto,
+    G0,
+    N0,
+    N1,
+    N1h,
+    N2,
+}
+
+impl NarrowQsoGear {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::G0,
+        Self::N0,
+        Self::N1,
+        Self::N1h,
+        Self::N2,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::G0 => "G0 (100b)",
+            Self::N0 => "N0 (200b)",
+            Self::N1 => "N1 (300b)",
+            Self::N1h => "N1H (450b)",
+            Self::N2 => "N2 (600b)",
+        }
+    }
+
+    pub const fn short_id(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::G0 => "G0",
+            Self::N0 => "N0",
+            Self::N1 => "N1",
+            Self::N1h => "N1H",
+            Self::N2 => "N2",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&g| g == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "AUTO" | "A" => Some(Self::Auto),
+            "G0" => Some(Self::G0),
+            "N0" => Some(Self::N0),
+            "N1" => Some(Self::N1),
+            "N1H" => Some(Self::N1h),
+            "N2" => Some(Self::N2),
+            _ => None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_fast_qso_retries() -> u8 {
+    DEFAULT_FAST_QSO_RETRIES
+}
+
+/// Persisted Field / POTA / SOTA Fast-QSO configuration (`ClientConfig.pota_qso`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PotaQsoConfig {
+    #[serde(default)]
+    pub mode: FieldQsoMode,
+    #[serde(default)]
+    pub role: FieldQsoRole,
+    /// Operator's park / summit / contest exchange reference (e.g., `US-1234`, `W7O/WV-001`).
+    #[serde(default)]
+    pub my_ref: String,
+    /// Narrow TX gear policy (`Auto` default: `N1` for CQ, SNR/rec_gear adaptive on replies).
+    #[serde(default)]
+    pub narrow_gear: NarrowQsoGear,
+    /// Request automatic L2 `SACK` + Chase `rv=3` retry on unicast Fast-QSO turns.
+    #[serde(default = "default_true")]
+    pub quick_ack_enabled: bool,
+    /// Automatic Chase `rv=3` retry count (`0..=3`, default `2`).
+    #[serde(default = "default_fast_qso_retries")]
+    pub max_retries: u8,
+    /// Automatically append confirmed 2-turn QSOs to `ohf_qso_log.adi` (with 1-click Undo).
+    #[serde(default = "default_true")]
+    pub auto_log_on_ack: bool,
+    /// Encode structured `StreamId::Qso` turns in compact CBOR (RX always decodes CBOR & UTF-8).
+    #[serde(default = "default_true")]
+    pub use_cbor_qso: bool,
+}
+
+impl Default for PotaQsoConfig {
+    fn default() -> Self {
+        Self {
+            mode: FieldQsoMode::Casual,
+            role: FieldQsoRole::Activator,
+            my_ref: String::new(),
+            narrow_gear: NarrowQsoGear::Auto,
+            quick_ack_enabled: true,
+            max_retries: DEFAULT_FAST_QSO_RETRIES,
+            auto_log_on_ack: true,
+            use_cbor_qso: true,
+        }
+    }
+}
+
+impl PotaQsoConfig {
+    pub fn sanitize(&mut self) {
+        self.my_ref = self.my_ref.trim().to_ascii_uppercase();
+        self.max_retries = self.max_retries.min(MAX_FAST_QSO_RETRIES);
+    }
+
+    /// ADIF `MY_SIG` tag — emitted ONLY when paired with a non-empty `MY_SIG_INFO` in POTA/SOTA mode
+    /// (or when a POTA/SOTA reference is explicitly provided in `my_ref`).
+    pub fn effective_my_sig(&self) -> String {
+        let ref_u = self.my_ref.trim().to_ascii_uppercase();
+        if ref_u.is_empty() {
+            return String::new();
+        }
+        if let Some(sig) = infer_sig_from_ref(&ref_u) {
+            return sig.to_owned();
+        }
+        self.mode.sig_tag().to_owned()
+    }
+
+    /// ADIF `MY_SIG_INFO` tag — emitted ONLY when paired with a valid `MY_SIG` (never orphaned in Contest mode).
+    pub fn effective_my_sig_info(&self) -> String {
+        if self.effective_my_sig().is_empty() {
+            String::new()
+        } else {
+            self.my_ref.trim().to_ascii_uppercase()
+        }
+    }
+
+    /// Raw trimmed `my_ref` for OTA exchange / Contest display even when ADIF `MY_SIG` is empty.
+    pub fn raw_my_ref(&self) -> String {
+        self.my_ref.trim().to_ascii_uppercase()
+    }
+}
+
+/// Compact structured Rapid QSO message matching `ohf-l2/src/qso.rs` and `modem/open_hf_l2/qso.py`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QsoMessage {
+    pub stage: String,
+    pub exchange: String,
+    pub tu_call: String,
+    pub reference: String,
+    pub snr_db: Option<i32>,
+    pub rec_gear: String,
+    pub note: String,
+}
+
+fn stage_name_to_id(stage: &str) -> Option<u8> {
+    match stage {
+        "CQ" => Some(0),
+        "CALL" => Some(1),
+        "EXCH" => Some(2),
+        "REXCH" => Some(3),
+        "TU" => Some(4),
+        "TUNEXT" => Some(5),
+        "AGN" => Some(6),
+        "QRL" => Some(7),
+        _ => None,
+    }
+}
+
+fn stage_id_to_name(id: i64) -> String {
+    match id {
+        0 => "CQ".to_owned(),
+        1 => "CALL".to_owned(),
+        2 => "EXCH".to_owned(),
+        3 => "REXCH".to_owned(),
+        4 => "TU".to_owned(),
+        5 => "TUNEXT".to_owned(),
+        6 => "AGN".to_owned(),
+        7 => "QRL".to_owned(),
+        other => format!("ST{other}"),
+    }
+}
+
+fn cbor_map_get<'a>(entries: &'a [(CborValue, CborValue)], key: &str) -> Option<&'a CborValue> {
+    entries.iter().find_map(|(k, v)| match k {
+        CborValue::Text(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn cbor_as_i64(v: &CborValue) -> Option<i64> {
+    match v {
+        CborValue::Integer(n) => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn cbor_as_str(v: &CborValue) -> Option<&str> {
+    match v {
+        CborValue::Text(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+impl QsoMessage {
+    pub fn pack_cbor(&self) -> Vec<u8> {
+        let st = self.stage.trim().to_ascii_uppercase();
+        let m_val = match stage_name_to_id(&st) {
+            Some(id) => CborValue::Integer(id.into()),
+            None => CborValue::Text(st),
+        };
+        let mut entries: Vec<(CborValue, CborValue)> =
+            vec![(CborValue::Text("m".to_owned()), m_val)];
+        if !self.exchange.trim().is_empty() {
+            entries.push((
+                CborValue::Text("x".to_owned()),
+                CborValue::Text(self.exchange.trim().to_owned()),
+            ));
+        }
+        if !self.tu_call.trim().is_empty() {
+            entries.push((
+                CborValue::Text("u".to_owned()),
+                CborValue::Text(self.tu_call.trim().to_ascii_uppercase()),
+            ));
+        }
+        if !self.reference.trim().is_empty() {
+            entries.push((
+                CborValue::Text("r".to_owned()),
+                CborValue::Text(self.reference.trim().to_ascii_uppercase()),
+            ));
+        }
+        if let Some(s) = self.snr_db {
+            entries.push((
+                CborValue::Text("s".to_owned()),
+                CborValue::Integer(s.into()),
+            ));
+        }
+        if !self.rec_gear.trim().is_empty() {
+            entries.push((
+                CborValue::Text("g".to_owned()),
+                CborValue::Text(self.rec_gear.trim().to_ascii_uppercase()),
+            ));
+        }
+        if !self.note.trim().is_empty() {
+            entries.push((
+                CborValue::Text("n".to_owned()),
+                CborValue::Text(self.note.trim().to_owned()),
+            ));
+        }
+        let mut out = Vec::new();
+        let _ = ciborium::into_writer(&CborValue::Map(entries), &mut out);
+        out
+    }
+
+    pub fn unpack_cbor(raw: &[u8]) -> Option<Self> {
+        let first = *raw.first()?;
+        // CBOR map major type 5 has initial byte 0xA0..=0xBF (never collides with ASCII text).
+        if !(0xA0..=0xBF).contains(&first) {
+            return None;
+        }
+        let val: CborValue = ciborium::from_reader(raw).ok()?;
+        let CborValue::Map(entries) = val else {
+            return None;
+        };
+        // Must contain the canonical `"m"` stage key to distinguish from arbitrary CBOR.
+        let m_val = cbor_map_get(&entries, "m")?;
+        let stage = if let Some(id) = cbor_as_i64(m_val) {
+            stage_id_to_name(id)
+        } else {
+            let s = cbor_as_str(m_val)?;
+            s.trim().to_ascii_uppercase()
+        };
+        Some(Self {
+            stage,
+            exchange: cbor_map_get(&entries, "x")
+                .and_then(cbor_as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            tu_call: cbor_map_get(&entries, "u")
+                .and_then(cbor_as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase(),
+            reference: cbor_map_get(&entries, "r")
+                .and_then(cbor_as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase(),
+            snr_db: cbor_map_get(&entries, "s")
+                .and_then(cbor_as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+            rec_gear: cbor_map_get(&entries, "g")
+                .and_then(cbor_as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase(),
+            note: cbor_map_get(&entries, "n")
+                .and_then(cbor_as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+        })
+    }
+
+    /// Format compact human-readable representation for feed display (matches `ohf-l2::format_qso_human`).
+    pub fn format_human(&self, dst: &str) -> String {
+        let mut parts = Vec::new();
+        if self.stage == "TUNEXT" && !self.tu_call.is_empty() {
+            parts.push(format!("TU {} | NOW {}", self.tu_call, dst).trim().to_owned());
+        } else if self.stage == "CQ" {
+            parts.push("CQ".to_owned());
+        } else if self.stage == "CALL" {
+            parts.push("DE".to_owned());
+        } else {
+            parts.push(self.stage.clone());
+        }
+        if !self.reference.is_empty() {
+            parts.push(self.reference.clone());
+        }
+        if !self.exchange.is_empty() {
+            parts.push(self.exchange.clone());
+        }
+        if let Some(s) = self.snr_db {
+            parts.push(format!("{s:+}dB"));
+        }
+        if !self.rec_gear.is_empty() {
+            parts.push(format!("[{}]", self.rec_gear));
+        }
+        if !self.note.is_empty() {
+            parts.push(self.note.clone());
+        }
+        parts.join(" ").trim().to_owned()
+    }
+}
+
+/// Decoded `StreamId::Qso` (or `RawCq`) payload — supports both structured CBOR and legacy UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedQsoPayload {
+    Structured(QsoMessage),
+    PlainText(String),
+}
+
+pub fn decode_qso_payload(raw: &[u8]) -> DecodedQsoPayload {
+    if let Some(msg) = QsoMessage::unpack_cbor(raw) {
+        DecodedQsoPayload::Structured(msg)
+    } else {
+        DecodedQsoPayload::PlainText(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+/// Infer ADIF `SIG` (`"POTA"` or `"SOTA"`) from a park/summit reference string.
+pub fn infer_sig_from_ref(reference: &str) -> Option<&'static str> {
+    let up = reference.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return None;
+    }
+    // SOTA format: e.g. `W7O/WV-001`, `G/LD-003`, `SOTA#1234`
+    if up.starts_with("SOTA#") {
+        return Some("SOTA");
+    }
+    if let Some((assoc, rest)) = up.split_once('/') {
+        if !assoc.is_empty()
+            && assoc.len() <= 5
+            && assoc.chars().all(|c| c.is_ascii_alphanumeric())
+            && rest.contains('-')
+        {
+            let parts: Vec<&str> = rest.split('-').collect();
+            if parts.len() == 2
+                && !parts[0].is_empty()
+                && parts[0].len() <= 3
+                && parts[0].chars().all(|c| c.is_ascii_alphabetic())
+                && parts[1].len() == 3
+                && parts[1].chars().all(|c| c.is_ascii_digit())
+            {
+                return Some("SOTA");
+            }
+        }
+    }
+    // POTA format: e.g. `US-1234`, `K-1234`, `VE-0123`, `G-0001`, `POTA-1234`, `JA-0042`
+    if let Some((prefix, num)) = up.split_once('-') {
+        if (prefix == "POTA"
+            || (1..=4).contains(&prefix.len())
+                && prefix.chars().all(|c| c.is_ascii_alphanumeric())
+                && prefix.chars().any(|c| c.is_ascii_alphabetic()))
+            && (4..=5).contains(&num.len())
+            && num.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some("POTA");
+        }
+    }
+    None
+}
+
+/// Best-effort extraction of a POTA or SOTA reference token from free-form text.
+pub fn extract_activity_ref(text: &str) -> Option<(String, String)> {
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '/' && c != '#');
+        if let Some(sig) = infer_sig_from_ref(tok) {
+            return Some((sig.to_owned(), tok.to_ascii_uppercase()));
+        }
+    }
+    None
+}
+
+/// Select the narrow (`OHF500`) TX gear for a Fast-QSO burst.
+///
+/// - When `pref != Auto`, honors the explicit operator choice (`G0`, `N0`, `N1`, `N1H`, `N2`).
+/// - For `Auto` broadcast `CQ`, defaults to `N1` (`300 bps`, rugged + snappy).
+/// - For `Auto` unicast replies/exchanges, prefers a peer's narrow `rec_gear` (capped at `N2`)
+///   when valid, otherwise maps measured RX SNR to the narrow ladder (`G0`/`N0`/`N1`/`N1H`/`N2`).
+pub fn select_narrow_qso_gear(
+    pref: NarrowQsoGear,
+    is_cq: bool,
+    peer_snr_db: Option<f32>,
+    peer_rec_gear: Option<&str>,
+) -> String {
+    if pref != NarrowQsoGear::Auto {
+        return pref.short_id().to_owned();
+    }
+    if is_cq {
+        return "N1".to_owned();
+    }
+    if let Some(rec) = peer_rec_gear.map(|s| s.trim().to_ascii_uppercase()) {
+        match rec.as_str() {
+            "G0" | "N0" | "N1" | "N1H" | "N2" => return rec,
+            "N2H" | "N3" | "N4" | "N5" => return "N2".to_owned(),
+            _ => {}
+        }
+    }
+    match peer_snr_db.filter(|v| v.is_finite()) {
+        Some(snr) if snr < -2.0 => "G0".to_owned(),
+        Some(snr) if snr < 4.5 => "N0".to_owned(),
+        Some(snr) if snr < 11.5 => "N1".to_owned(),
+        Some(snr) if snr < 16.5 => "N1H".to_owned(),
+        Some(_) => "N2".to_owned(),
+        None => "N1".to_owned(),
+    }
+}
+
+/// Recommended Quick-ACK Chase retry timeout (seconds) for a gear.
+pub fn recommended_retry_timeout_sec(gear: &str) -> f64 {
+    match gear.trim().to_ascii_uppercase().as_str() {
+        "G0" | "N0" => 12.5,
+        "N1" | "N1H" | "N2" | "N2H" | "N3" | "N4" | "N5" => 9.5,
+        _ => 6.0,
+    }
+}
+
+/// Normalize a slot carrier frequency to the nearest `S1`–`S4` index (`1..=4`) if within ±120 Hz.
+pub fn narrow_slot_index(carrier_hz: f32) -> Option<u8> {
+    DEFAULT_NARROW_SLOTS_HZ
+        .iter()
+        .enumerate()
+        .find(|(_, &hz)| (carrier_hz - hz).abs() <= 120.0)
+        .map(|(i, _)| (i + 1) as u8)
+}
+
+/// Canonical 6-bit cleartext alphabet matching `ohf_phy::deep_snr::TEXT6_ALPHABET`.
+const OHFD_TEXT6_ALPHABET: &[u8; 64] =
+    b" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/-+.?!:#@*=_()[]<>,;^$%&'\"~";
+
+/// Canonical 21-segment Schema 5 frequency table matching `ohf_phy::deep_snr::OHFD_SPOT_FREQ_SEGMENTS`.
+const OHFD_SPOT_SEGMENTS: &[(u64, u64, u64)] = &[
+    (1_800_000, 100, 2_001),    // 160m
+    (3_500_000, 100, 5_001),    // 80m
+    (5_250_000, 100, 1_601),    // 60m
+    (7_000_000, 100, 3_001),    // 40m
+    (10_100_000, 100, 501),     // 30m
+    (14_000_000, 100, 3_501),   // 20m
+    (18_068_000, 100, 1_001),   // 17m
+    (21_000_000, 100, 4_501),   // 15m
+    (24_890_000, 100, 1_001),   // 12m
+    (28_000_000, 100, 2_001),   // 10m CW/Digi
+    (28_300_000, 100, 2_001),   // 10m SSB
+    (29_500_000, 5_000, 41),    // 10m FM
+    (50_000_000, 100, 1_501),   // 6m CW/SSB
+    (50_250_000, 100, 1_001),   // 6m Digi/SSB
+    (52_500_000, 5_000, 21),    // 6m FM
+    (144_000_000, 100, 3_501),  // 2m Weak-Sig
+    (145_200_000, 12_500, 33),  // 2m FM R1/R3
+    (146_400_000, 5_000, 41),   // 2m FM R2
+    (147_420_000, 5_000, 34),   // 2m FM R2
+    (433_400_000, 12_500, 17),  // 70cm FM R1
+    (446_000_000, 5_000, 21),   // 70cm FM R2
+];
+
+/// Snap `rf_hz` to the exact integer grid of `OHFD_SPOT_SEGMENTS` (`None` if outside all segments).
+fn snap_ohfd_schema5_freq_hz(rf_hz: f64) -> Option<u64> {
+    if !rf_hz.is_finite() || rf_hz < 100_000.0 || rf_hz > 500_000_000.0 {
+        return None;
+    }
+    let f = rf_hz.round() as u64;
+    for &(start, step, count) in OHFD_SPOT_SEGMENTS {
+        let end = start + step * (count - 1);
+        if (start..=end).contains(&f) {
+            let idx = (f - start + step / 2) / step;
+            let clamped = idx.min(count - 1);
+            return Some(start + clamped * step);
+        }
+    }
+    None
+}
+
+fn sanitize_ohfd_text6_tag(raw: &str) -> String {
+    raw.to_ascii_uppercase()
+        .bytes()
+        .filter(|b| OHFD_TEXT6_ALPHABET.contains(b))
+        .take(5)
+        .map(char::from)
+        .collect()
+}
+
+/// Build an `OHFD30` Schema 5 (`self_spot`) payload (or Schema 0 `beacon` fallback when no
+/// Schema 5 frequency segment covers the current dial+slot) for 1-button POTA/SOTA self-spotting.
+pub fn build_pota_ohfd_self_spot_payload(
+    dial_hz: Option<f64>,
+    active_slot_hz: f32,
+    is_narrow: bool,
+    cfg: &PotaQsoConfig,
+) -> (u8, serde_json::Value, String) {
+    let ref_clean = cfg.my_ref.trim().to_ascii_uppercase();
+    let rf_hz = dial_hz
+        .filter(|d| d.is_finite() && *d >= 100_000.0)
+        .map(|d| d + f64::from(active_slot_hz));
+
+    if let Some(snapped_hz) = rf_hz.and_then(snap_ohfd_schema5_freq_hz) {
+        let mode_str = if is_narrow { "OHF500" } else { "OHF2800" };
+        let activity = if is_ohfd_schema5_activity_supported(&ref_clean) {
+            ref_clean.clone()
+        } else if is_narrow {
+            if let Some(slot_n) = narrow_slot_index(active_slot_hz) {
+                format!("OHF500-S{slot_n}")
+            } else {
+                "CQ".to_owned()
+            }
+        } else {
+            "OHF2800".to_owned()
+        };
+        let summary = format!(
+            "OHFD30 Self-Spot {:.4} MHz {mode_str} ({activity})",
+            snapped_hz as f64 / 1e6
+        );
+        return (
+            5,
+            json!({
+                "kind": "self_spot",
+                "freq_hz": snapped_hz,
+                "mode": mode_str,
+                "activity": activity,
+            }),
+            summary,
+        );
+    }
+
+    // Fallback when no Schema 5 frequency segment covers the dial: Schema 0 beacon with POTA/SOTA caps.
+    let caps: u8 = match cfg.mode {
+        FieldQsoMode::Pota => ohf_proto::beacon_caps::POTA,
+        FieldQsoMode::Sota => ohf_proto::beacon_caps::SOTA,
+        _ => 0,
+    };
+    let clean_ref_tag = sanitize_ohfd_text6_tag(&ref_clean);
+    let tag: String = if !clean_ref_tag.is_empty() {
+        clean_ref_tag
+    } else if !cfg.mode.sig_tag().is_empty() {
+        cfg.mode.sig_tag().to_owned()
+    } else {
+        "OHF50".to_owned()
+    };
+    let summary = format!("OHFD30 Beacon ({tag})");
+    (
+        0,
+        json!({
+            "kind": "beacon",
+            "caps": caps,
+            "tag": tag,
+        }),
+        summary,
+    )
+}
+
+/// Mirrors `ohf_phy::deep_snr::OhfdActivityRef::parse_str` (exact ISO-3166 POTA top-12 table)
+/// without coupling `ohf-app` to `ohf-phy`.
+fn is_ohfd_schema5_activity_supported(up: &str) -> bool {
+    if up.is_empty() {
+        return false;
+    }
+    if matches!(up, "CQ" | "OHF2800" | "SEE_TEXT") {
+        return true;
+    }
+    if let Some(n) = up.strip_prefix("OHF500-S").and_then(|s| s.parse::<u8>().ok()) {
+        return (1..=4).contains(&n);
+    }
+    if let Some(n) = up.strip_prefix("SOTA#").and_then(|s| s.parse::<u32>().ok()) {
+        return n <= 180_223;
+    }
+    if let Some(n) = up.strip_prefix("WWFF-").and_then(|s| s.parse::<u16>().ok()) {
+        return n <= 12_287;
+    }
+    if up.strip_prefix("POTA-").and_then(|s| s.parse::<u16>().ok()).is_some() {
+        return true;
+    }
+    // Exact match to `ohf_phy::deep_snr::OHFD_POTA_TOP12_ENTITIES` (ISO-3166 POTA prefixes).
+    const TOP12: &[&str] = &[
+        "CA", "GB", "DE", "AU", "JP", "FR", "IT", "ES", "PL", "NL", "SE", "NZ",
+    ];
+    if let Some((prefix, num_s)) = up.split_once('-') {
+        if let Ok(_num) = num_s.parse::<u16>() {
+            return prefix == "US" || prefix == "K" || TOP12.contains(&prefix);
+        }
+    }
+    false
+}
+
+/// One waiting caller (Activator mode) or active activator (Hunter mode) in the 4-slot queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PileupEntry {
+    pub call: String,
+    pub carrier_hz: f32,
+    pub snr_db: f32,
+    pub their_snr_db: Option<i32>,
+    pub grid: String,
+    pub sig: String,
+    pub sig_info: String,
+    pub stage: String,
+    pub rec_gear: String,
+    pub last_heard: DateTime<Utc>,
+    pub addressed_to_us: bool,
+    pub is_dupe: bool,
+    pub message_preview: String,
+}
+
+/// Live Quick-ACK transmission state for the currently worked station.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FastQsoAckPhase {
+    Idle,
+    Submitting,
+    Queued {
+        seq: u16,
+    },
+    Transmitting {
+        seq: u16,
+    },
+    WaitingAck {
+        seq: u16,
+        attempt: u8,
+        max_attempts: u8,
+    },
+    Acked {
+        seq: u16,
+        snr_db: Option<f32>,
+        evm_db: Option<f32>,
+        rec_gear: Option<String>,
+    },
+    NoAck {
+        seq: u16,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl FastQsoAckPhase {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Idle => "Idle".to_owned(),
+            Self::Submitting => "Sending...".to_owned(),
+            Self::Queued { seq } => format!("Queued #{seq}"),
+            Self::Transmitting { seq } => format!("TX #{seq}"),
+            Self::WaitingAck {
+                attempt,
+                max_attempts,
+                ..
+            } => {
+                if *attempt > 1 {
+                    format!("Chase RV3 {attempt}/{max_attempts}...")
+                } else {
+                    "Waiting ACK...".to_owned()
+                }
+            }
+            Self::Acked { snr_db, .. } => match snr_db {
+                Some(s) => format!("ACKed ({s:+.0} dB)"),
+                None => "ACKed".to_owned(),
+            },
+            Self::NoAck { .. } => "No ACK".to_owned(),
+            Self::Failed { reason } => format!("Failed: {reason}"),
+        }
+    }
+}
+
+/// Tracks the currently active 2-turn Fast-QSO exchange.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveFastQso {
+    pub submit_id: u64,
+    pub peer_call: String,
+    pub carrier_hz: f32,
+    pub gear: String,
+    pub stage: String,
+    pub tx_seq: Option<u16>,
+    pub submit_epoch: u64,
+    pub ack_requested: bool,
+    pub max_retries: u8,
+    pub phase: FastQsoAckPhase,
+    pub rst_sent: String,
+    pub rst_rcvd: String,
+    pub their_grid: String,
+    pub their_sig: String,
+    pub their_sig_info: String,
+    pub tu_prev_call: Option<String>,
+    pub auto_logged: bool,
+    pub started_utc: DateTime<Utc>,
+}
+
+/// Live activation progress summary computed from `qso_log` for the current UTC day.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivationStats {
+    pub unique_calls_today: usize,
+    pub total_qsos_today: usize,
+    pub target_qsos: usize,
+    pub activated: bool,
+    pub p2p_count: usize,
+}
+
+/// Live Fast-QSO state stored inside `AppState`.
+#[derive(Debug, Clone, Default)]
+pub struct PotaQsoState {
+    pub pileup: VecDeque<PileupEntry>,
+    pub active: Option<ActiveFastQso>,
+    /// Most recent auto-logged QSO entry (supports 1-click Undo across GUI & TUI).
+    pub last_auto_logged: Option<QsoLogEntry>,
+    /// Last `OHFD30` self-spot timestamp (UTC) for operator feedback.
+    pub last_spot_utc: Option<DateTime<Utc>>,
+    pub last_spot_summary: String,
+}
+
+impl PotaQsoState {
+    pub fn upsert_pileup(&mut self, entry: PileupEntry) {
+        if let Some(pos) = self
+            .pileup
+            .iter()
+            .position(|e| e.call.eq_ignore_ascii_case(&entry.call))
+        {
+            self.pileup.remove(pos);
+        }
+        self.pileup.push_front(entry);
+        while self.pileup.len() > MAX_PILEUP_QUEUE {
+            self.pileup.pop_back();
+        }
+    }
+
+    pub fn remove_from_pileup(&mut self, call: &str) {
+        let up = call.trim().to_ascii_uppercase();
+        self.pileup.retain(|e| !e.call.eq_ignore_ascii_case(&up));
+    }
+
+    pub fn next_pileup_excluding(&self, exclude_call: &str) -> Option<&PileupEntry> {
+        self.pileup
+            .iter()
+            .find(|e| !same_base_callsign(&e.call, exclude_call) && !e.is_dupe)
+            .or_else(|| {
+                self.pileup
+                    .iter()
+                    .find(|e| !same_base_callsign(&e.call, exclude_call))
+            })
+    }
+
+    pub fn refresh_dupes(
+        &mut self,
+        qso_log: &[QsoLogEntry],
+        current_band: &str,
+        current_my_ref: &str,
+        today_utc: NaiveDate,
+    ) {
+        for item in &mut self.pileup {
+            item.is_dupe = is_dupe_qso(
+                qso_log,
+                &item.call,
+                current_band,
+                current_my_ref,
+                today_utc,
+            );
+        }
+    }
+}
+
+/// POTA/SOTA standard duplicate check: same base callsign, same band (when known), same UTC date,
+/// and same `my_sig_info` park/summit ref (when set, so rovers moving parks never see false dupes).
+pub fn is_dupe_qso(
+    qso_log: &[QsoLogEntry],
+    call: &str,
+    current_band: &str,
+    current_my_ref: &str,
+    today_utc: NaiveDate,
+) -> bool {
+    if base_callsign(call).is_empty() {
+        return false;
+    }
+    let my_ref = current_my_ref.trim();
+    qso_log.iter().any(|e| {
+        if !same_base_callsign(&e.call, call) || e.utc.date_naive() != today_utc {
+            return false;
+        }
+        if !my_ref.is_empty() && !e.my_sig_info.trim().eq_ignore_ascii_case(my_ref) {
+            return false;
+        }
+        if current_band.is_empty() {
+            return true;
+        }
+        match e.freq_hz.and_then(amateur_band_for_freq_hz) {
+            Some(b) => b.eq_ignore_ascii_case(current_band),
+            None => true,
+        }
+    })
+}
+
+/// Compute today's UTC activation progress.
+///
+/// - When `my_ref` is non-empty, ONLY QSOs logged with matching `my_sig_info` count (earlier
+///   home/casual QSOs with empty `my_sig_info` never inflate a park or summit count).
+/// - POTA counts unique `(base_call, band, submode)` (matching POTA multi-band credit rules);
+///   SOTA counts unique `base_call`.
+/// - `p2p_count` counts same-program park-to-park / summit-to-summit QSOs (`my_sig == sig`).
+pub fn compute_activation_stats(
+    qso_log: &[QsoLogEntry],
+    cfg: &PotaQsoConfig,
+    today_utc: NaiveDate,
+) -> ActivationStats {
+    let my_ref = cfg.effective_my_sig_info();
+    let mut unique_keys = BTreeSet::<String>::new();
+    let mut total = 0usize;
+    let mut p2p = 0usize;
+    for e in qso_log {
+        if e.utc.date_naive() != today_utc {
+            continue;
+        }
+        if !my_ref.is_empty() && !e.my_sig_info.trim().eq_ignore_ascii_case(&my_ref) {
+            continue;
+        }
+        total += 1;
+        let base = base_callsign(&e.call).to_ascii_uppercase();
+        let key = if cfg.mode == FieldQsoMode::Pota {
+            let band = e
+                .freq_hz
+                .and_then(amateur_band_for_freq_hz)
+                .unwrap_or("");
+            format!("{base}|{band}|{}", e.submode.trim().to_ascii_uppercase())
+        } else {
+            base
+        };
+        unique_keys.insert(key);
+        if !e.my_sig.trim().is_empty()
+            && !e.my_sig_info.trim().is_empty()
+            && !e.sig.trim().is_empty()
+            && !e.sig_info.trim().is_empty()
+            && e.my_sig.trim().eq_ignore_ascii_case(e.sig.trim())
+        {
+            p2p += 1;
+        }
+    }
+    let target = if cfg.role == FieldQsoRole::Activator {
+        cfg.mode.activation_target()
+    } else {
+        0
+    };
+    let unique_calls_today = unique_keys.len();
+    ActivationStats {
+        unique_calls_today,
+        total_qsos_today: total,
+        target_qsos: target,
+        activated: target > 0 && unique_calls_today >= target,
+        p2p_count: p2p,
+    }
+}
+
+/// Format an operator-friendly CQ preview for Field / POTA / SOTA / Contest mode.
+pub fn format_field_cq_text(
+    cfg: &PotaQsoConfig,
+    casual_cq_template: &str,
+    my_call: &str,
+    my_grid: &str,
+) -> String {
+    let call = my_call.trim().to_ascii_uppercase();
+    let grid = my_grid.trim().to_ascii_uppercase();
+    let my_ref = cfg.my_ref.trim().to_ascii_uppercase();
+    match cfg.mode {
+        FieldQsoMode::Casual => crate::format_rapid_qso_cq(casual_cq_template, &call, &grid),
+        FieldQsoMode::Pota => {
+            let mut parts = vec!["CQ POTA".to_owned()];
+            if !my_ref.is_empty() {
+                parts.push(my_ref);
+            }
+            if !call.is_empty() {
+                parts.push(format!("DE {call}"));
+            }
+            if !grid.is_empty() {
+                parts.push(grid);
+            }
+            parts.join(" ")
+        }
+        FieldQsoMode::Sota => {
+            let mut parts = vec!["CQ SOTA".to_owned()];
+            if !my_ref.is_empty() {
+                parts.push(my_ref);
+            }
+            if !call.is_empty() {
+                parts.push(format!("DE {call}"));
+            }
+            if !grid.is_empty() {
+                parts.push(grid);
+            }
+            parts.join(" ")
+        }
+        FieldQsoMode::Contest => {
+            let mut parts = vec!["CQ TEST".to_owned()];
+            if !call.is_empty() {
+                parts.push(format!("DE {call}"));
+            }
+            if !my_ref.is_empty() {
+                parts.push(my_ref);
+            } else if !grid.is_empty() {
+                parts.push(grid);
+            }
+            parts.join(" ")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qso_cbor_round_trips_compactly_and_detects_legacy_utf8() {
+        let msg = QsoMessage {
+            stage: "TUNEXT".into(),
+            exchange: "599 CN85".into(),
+            tu_call: "k7abc".into(),
+            reference: "us-1234".into(),
+            snr_db: Some(-4),
+            rec_gear: "n0".into(),
+            note: String::new(),
+        };
+        let wire = msg.pack_cbor();
+        assert!(
+            (0xA0..=0xBF).contains(&wire[0]),
+            "CBOR map must start with major type 5"
+        );
+        assert!(
+            wire.len() <= 48,
+            "compact TUNEXT QSO payload should stay small, got {} B",
+            wire.len()
+        );
+        match decode_qso_payload(&wire) {
+            DecodedQsoPayload::Structured(dec) => {
+                assert_eq!(dec.stage, "TUNEXT");
+                assert_eq!(dec.exchange, "599 CN85");
+                assert_eq!(dec.tu_call, "K7ABC");
+                assert_eq!(dec.reference, "US-1234");
+                assert_eq!(dec.snr_db, Some(-4));
+                assert_eq!(dec.rec_gear, "N0");
+            }
+            other => panic!("expected Structured CBOR, got {other:?}"),
+        }
+
+        // Legacy UTF-8 text from v0.5/v0.6 clients must fall back cleanly to PlainText.
+        let legacy = b"CQ POTA US-1234 DE NT7S CN85";
+        assert_eq!(
+            decode_qso_payload(legacy),
+            DecodedQsoPayload::PlainText("CQ POTA US-1234 DE NT7S CN85".into())
+        );
+        assert_eq!(
+            extract_activity_ref("CQ POTA US-1234 DE NT7S CN85"),
+            Some(("POTA".into(), "US-1234".into()))
+        );
+        assert_eq!(
+            extract_activity_ref("CQ SOTA W7O/WV-001 DE NT7S"),
+            Some(("SOTA".into(), "W7O/WV-001".into()))
+        );
+    }
+
+    #[test]
+    fn auto_narrow_gear_adapts_to_peer_snr_and_rec_gear() {
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, true, Some(-5.0), None), "N1");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(-5.0), None), "G0");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(1.0), None), "N0");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(8.0), None), "N1");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(14.0), None), "N1H");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(20.0), None), "N2");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(20.0), Some("N0")), "N0");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::Auto, false, Some(20.0), Some("N5")), "N2");
+        assert_eq!(select_narrow_qso_gear(NarrowQsoGear::G0, false, Some(25.0), Some("N2")), "G0");
+    }
+
+    #[test]
+    fn activation_stats_and_dupe_detection_follow_pota_rules() {
+        let today = Utc::now().date_naive();
+        let mut cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "US-1234".into(),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        let mut log = Vec::new();
+        for i in 1..=10 {
+            log.push(QsoLogEntry {
+                call: format!("W7TST{i}"),
+                utc: Utc::now(),
+                freq_hz: Some(14_145_000.0),
+                submode: "OHF500".into(),
+                my_sig: "POTA".into(),
+                my_sig_info: "US-1234".into(),
+                sig: if i == 3 { "POTA".into() } else { String::new() },
+                sig_info: if i == 3 { "US-9999".into() } else { String::new() },
+                ..Default::default()
+            });
+        }
+        // Home/casual QSO with empty my_sig_info must NOT count toward US-1234 activation!
+        log.push(QsoLogEntry {
+            call: "K7HOME".into(),
+            utc: Utc::now(),
+            freq_hz: Some(14_145_000.0),
+            submode: "OHF500".into(),
+            ..Default::default()
+        });
+        // Dupe on 20m at US-1234 today, NOT dupe on 40m, NOT dupe when rover moves to US-5678.
+        assert!(is_dupe_qso(&log, "w7tst1", "20m", "US-1234", today));
+        assert!(is_dupe_qso(&log, "W7TST1-0", "20m", "US-1234", today));
+        assert!(!is_dupe_qso(&log, "w7tst1", "40m", "US-1234", today));
+        assert!(!is_dupe_qso(&log, "w7tst1", "20m", "US-5678", today));
+        assert!(!is_dupe_qso(&log, "K7NEW", "20m", "US-1234", today));
+
+        let stats = compute_activation_stats(&log, &cfg, today);
+        assert_eq!(stats.unique_calls_today, 10);
+        assert_eq!(stats.target_qsos, 10);
+        assert!(stats.activated);
+        assert_eq!(stats.p2p_count, 1);
+    }
+
+    #[test]
+    fn ohfd_self_spot_builds_schema5_for_pota_and_falls_back_cleanly() {
+        let cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "US-1234".into(),
+            ..Default::default()
+        };
+        let (schema, payload, summary) =
+            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &cfg);
+        assert_eq!(schema, 5);
+        assert_eq!(payload["mode"], "OHF500");
+        assert_eq!(payload["activity"], "US-1234");
+        assert_eq!(payload["freq_hz"].as_u64(), Some(14_146_200));
+        assert!(summary.contains("US-1234"));
+
+        // Non-US ISO-3166 Top-12 POTA entity (`CA-0123`, `JP-0042`) is accepted; amateur prefix `VE-0123` falls back.
+        let ca_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "CA-0123".into(),
+            ..Default::default()
+        };
+        let (s_ca, p_ca, _) =
+            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ca_cfg);
+        assert_eq!(s_ca, 5);
+        assert_eq!(p_ca["activity"], "CA-0123");
+
+        let ve_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "VE-0123".into(),
+            ..Default::default()
+        };
+        let (s_ve, p_ve, _) =
+            build_pota_ohfd_self_spot_payload(Some(14_145_000.0), 1150.0, true, &ve_cfg);
+        assert_eq!(s_ve, 5);
+        assert_eq!(p_ve["activity"], "OHF500-S2");
+
+        // Out-of-segment 10m frequency (28.250 MHz) falls back cleanly to Schema 0 with TEXT6-safe tag.
+        let bad_tag_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "US|12{3}".into(),
+            ..Default::default()
+        };
+        let (s_oob, p_oob, _) =
+            build_pota_ohfd_self_spot_payload(Some(28_250_000.0), 1150.0, true, &bad_tag_cfg);
+        assert_eq!(s_oob, 0);
+        assert_eq!(p_oob["kind"], "beacon");
+        assert_eq!(p_oob["tag"], "US123");
+
+        // Non-Schema-5 summit code uses OHF500-S2 slot rendezvous while still on Schema 5.
+        let sota = PotaQsoConfig {
+            mode: FieldQsoMode::Sota,
+            role: FieldQsoRole::Activator,
+            my_ref: "W7O/WV-001".into(),
+            ..Default::default()
+        };
+        let (s2, p2, _) =
+            build_pota_ohfd_self_spot_payload(Some(7_088_000.0), 1150.0, true, &sota);
+        assert_eq!(s2, 5);
+        assert_eq!(p2["activity"], "OHF500-S2");
+
+        // No dial frequency falls back to Schema 0 beacon.
+        let (s3, p3, _) = build_pota_ohfd_self_spot_payload(None, 1150.0, true, &cfg);
+        assert_eq!(s3, 0);
+        assert_eq!(p3["kind"], "beacon");
+    }
+}

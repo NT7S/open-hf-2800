@@ -99,6 +99,10 @@ pub enum ControlCmd {
         carrier_hz: Option<f32>,
         #[serde(default)]
         backoff_ms: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_timeout_sec: Option<f64>,
     },
     DgramCancel,
     SetMonitor {
@@ -893,6 +897,8 @@ pub enum ServerEvent {
         src: String,
         #[serde(alias = "ack_seq", default)]
         seq: u16,
+        #[serde(default = "default_true")]
+        ok: bool,
         #[serde(default)]
         snr_db: Option<f32>,
         #[serde(default)]

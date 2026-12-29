@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod ohfd_hop;
 pub mod ohfd_seq;
 pub mod parity;
+pub mod pota_qso;
 pub mod profiles_sync;
 pub mod qsl;
 pub mod state;
@@ -22,7 +23,7 @@ pub mod waterfall;
 pub use serde_json;
 
 pub use adif::{
-    calling_preset_mode_badge, calling_preset_short_label, freq_to_band,
+    calling_preset_mode_badge, calling_preset_short_label, effective_rf_freq_hz, freq_to_band,
     parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS,
 };
 pub use advisor::{
@@ -34,6 +35,14 @@ pub use advisor::{
     PROP_MODEL_VERSION, PROP_NUM_FEATURES, PROP_OPEN_MODEL, PROP_SNR_MODEL,
 };
 pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
+pub use pota_qso::{
+    base_callsign, build_pota_ohfd_self_spot_payload, compute_activation_stats, decode_qso_payload,
+    extract_activity_ref, format_field_cq_text, infer_sig_from_ref, is_dupe_qso,
+    narrow_slot_index, recommended_retry_timeout_sec, same_base_callsign, select_narrow_qso_gear,
+    ActivationStats, ActiveFastQso, DecodedQsoPayload, FastQsoAckPhase, FieldQsoMode, FieldQsoRole,
+    NarrowQsoGear, PileupEntry, PotaQsoConfig, PotaQsoState, QsoMessage, DEFAULT_FAST_QSO_RETRIES,
+    MAX_FAST_QSO_RETRIES, MAX_PILEUP_QUEUE,
+};
 pub use profiles_sync::{
     default_profiles_dir, parse_and_verify_manifest, sha256_hex, sync_verified_profiles_online,
     sync_verified_profiles_with_fetcher, verify_sha256_hex, ProfileSyncState,
@@ -279,6 +288,7 @@ mod tests {
             rst_rcvd: "+15".into(),
             gridsquare: "CN85kc".into(),
             comment: "POTA K-1234".into(),
+            ..Default::default()
         };
         let adif = rec.format_adif_record();
         assert!(adif.contains("<CALL:4>NT7S"));
@@ -3818,5 +3828,399 @@ winlink_enabled = true
             sent_ohfd,
             "OHFD repeat must transmit even when channel_busy and state_flags::BUSY are asserted"
         );
+    }
+
+    #[test]
+    fn pota_fast_qso_two_turn_quick_ack_tunext_auto_adif_and_undo() {
+        use crate::testkit::FakeDaemon;
+        use base64::Engine as _;
+
+        let adif_path = std::env::temp_dir().join(format!(
+            "ohf_pota_fast_qso_{}.adi",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85".into(),
+            adif_log_path: adif_path.display().to_string(),
+            manual_freq_hz: 14_145_000.0,
+            ohfd_tx_backoff_db: 0.0,
+            ..Default::default()
+        };
+        cfg.pota_qso = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "US-1234".into(),
+            narrow_gear: NarrowQsoGear::Auto,
+            quick_ack_enabled: true,
+            max_retries: 2,
+            auto_log_on_ack: true,
+            use_cbor_qso: true,
+        };
+        let ctrl = std::sync::Arc::new(AppController::new(cfg, std::sync::Arc::new(|| {})));
+        let next_seq = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(700));
+        let seq_c = std::sync::Arc::clone(&next_seq);
+        let (conn, log) = FakeDaemon::spawn(move |cmd| {
+            if cmd["cmd"] == "DGRAM_TX" {
+                let s = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"ok": true, "cmd": "DGRAM_TX", "seq": s})
+            } else {
+                serde_json::json!({"ok": true})
+            }
+        });
+        ctrl.attach_connection_for_test(conn);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let mut ls = blank_link_status();
+            ls.dial_freq_hz = Some(14_145_000.0);
+            ls.cat_live = Some(true);
+            ls.narrow_only = true;
+            ls.ohfd_tx_backoff_supported = true;
+            st.link_status = Some(ls);
+        }
+
+        // 1. Two hunters answer on S2 (1150 Hz, weak +1.5 dB, P2P US-5678) and S3 (1700 Hz, strong +18 dB).
+        let hunter1_msg = QsoMessage {
+            stage: "EXCH".into(),
+            exchange: "CN85".into(),
+            tu_call: String::new(),
+            reference: "US-5678".into(),
+            snr_db: Some(2),
+            rec_gear: String::new(),
+            note: String::new(),
+        };
+        let hunter2_msg = QsoMessage {
+            stage: "CALL".into(),
+            exchange: "DN06".into(),
+            tu_call: String::new(),
+            reference: String::new(),
+            snr_db: Some(15),
+            rec_gear: String::new(),
+            note: String::new(),
+        };
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "W7HUNT".into(),
+                dst: "NT7S".into(),
+                addressed_to_us: true,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 11,
+                gear: "N0".into(),
+                snr_db: Some(1.5),
+                evm_db: Some(-7.0),
+                cfo_hz: None,
+                carrier_hz: Some(1150.0),
+                rf_freq_hz: Some(14_146_150.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(hunter1_msg.pack_cbor()),
+            });
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "K7NEXT".into(),
+                dst: "NT7S".into(),
+                addressed_to_us: true,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 12,
+                gear: "N1".into(),
+                snr_db: Some(18.0),
+                evm_db: Some(-20.0),
+                cfo_hz: None,
+                carrier_hz: Some(1700.0),
+                rf_freq_hz: Some(14_146_700.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(hunter2_msg.pack_cbor()),
+            });
+            assert_eq!(st.pota_qso.pileup.len(), 2);
+            let h1 = st
+                .pota_qso
+                .pileup
+                .iter()
+                .find(|p| p.call == "W7HUNT")
+                .expect("W7HUNT in pileup");
+            assert_eq!(h1.sig, "POTA");
+            assert_eq!(h1.sig_info, "US-5678");
+            assert_eq!(h1.grid, "CN85");
+        }
+
+        // 2. Activator works W7HUNT -> must auto-select N0 (+1.5 dB SNR), ack_req=true, max_retries=2, timeout=12.5s.
+        ctrl.send_fast_qso_turn("W7HUNT", "EXCH", "", None, None, "", "", "", "", "");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if log.lock().unwrap().iter().any(|c| c["cmd"] == "DGRAM_TX" && c["dst"] == "W7HUNT")
+                && ctrl.state.lock().unwrap().pota_qso.active.as_ref().and_then(|a| a.tx_seq) == Some(700)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let cmds = log.lock().unwrap();
+            let tx1 = cmds
+                .iter()
+                .find(|c| c["cmd"] == "DGRAM_TX" && c["dst"] == "W7HUNT")
+                .expect("DGRAM_TX to W7HUNT");
+            assert_eq!(tx1["gear"], "N0");
+            assert_eq!(tx1["stream_id"], 10);
+            assert_eq!(tx1["ack_req"], true);
+            assert_eq!(tx1["max_retries"], 2);
+            assert_eq!(tx1["retry_timeout_sec"], 12.5);
+            assert_eq!(tx1["carrier_hz"], 1150.0);
+        }
+
+        // 3. Peer Quick-ACK (ok=true) arrives -> auto-logs W7HUNT with P2P ADIF tags & removes from pileup.
+        let flushed = {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ohf_proto::ServerEvent::DgramAck {
+                src: "W7HUNT".into(),
+                seq: 700,
+                ok: true,
+                snr_db: Some(3.0),
+                evm_db: Some(-10.0),
+                rec_gear: Some("N0".into()),
+            });
+            assert!(matches!(
+                st.pota_qso.active.as_ref().map(|a| &a.phase),
+                Some(FastQsoAckPhase::Acked { seq: 700, .. })
+            ));
+            assert_eq!(st.qso_log.len(), 1);
+            assert_eq!(st.qso_log[0].call, "W7HUNT");
+            assert_eq!(st.qso_log[0].my_sig, "POTA");
+            assert_eq!(st.qso_log[0].my_sig_info, "US-1234");
+            assert_eq!(st.qso_log[0].sig, "POTA");
+            assert_eq!(st.qso_log[0].sig_info, "US-5678");
+            assert_eq!(st.pota_qso.pileup.len(), 1);
+            std::mem::take(&mut st.pending_auto_logs)
+        };
+        for entry in &flushed {
+            crate::adif::append_adif(&adif_path, entry).expect("write auto-logged ADIF");
+        }
+        let adif_txt = std::fs::read_to_string(&adif_path).expect("read ADIF");
+        assert!(adif_txt.contains("<CALL:6>W7HUNT"));
+        assert!(adif_txt.contains("<MY_SIG:4>POTA"));
+        assert!(adif_txt.contains("<MY_SIG_INFO:7>US-1234"));
+        assert!(adif_txt.contains("<SIG:4>POTA"));
+        assert!(adif_txt.contains("<SIG_INFO:7>US-5678"));
+
+        // 4. Tail-end TU+Next to K7NEXT -> must auto-select N2 (+18 dB SNR), slot 1700 Hz, timeout=9.5s.
+        let next = ctrl.send_fast_qso_tu_next("W7HUNT");
+        assert_eq!(next.as_deref(), Some("K7NEXT"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if log.lock().unwrap().iter().any(|c| c["cmd"] == "DGRAM_TX" && c["dst"] == "K7NEXT")
+                && ctrl.state.lock().unwrap().pota_qso.active.as_ref().and_then(|a| a.tx_seq) == Some(701)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let cmds = log.lock().unwrap();
+            let tx2 = cmds
+                .iter()
+                .find(|c| c["cmd"] == "DGRAM_TX" && c["dst"] == "K7NEXT")
+                .expect("TUNEXT to K7NEXT");
+            assert_eq!(tx2["gear"], "N2");
+            assert_eq!(tx2["carrier_hz"], 1700.0);
+            assert_eq!(tx2["retry_timeout_sec"], 9.5);
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(tx2["data_b64"].as_str().unwrap())
+                .unwrap();
+            let DecodedQsoPayload::Structured(m) = decode_qso_payload(&raw) else {
+                panic!("expected CBOR TUNEXT");
+            };
+            assert_eq!(m.stage, "TUNEXT");
+            assert_eq!(m.tu_call, "W7HUNT");
+            assert_eq!(m.reference, "US-1234");
+        }
+
+        // 5. Failed ACK (ok=false) sets NoAck and does NOT falsely auto-log K7NEXT.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ohf_proto::ServerEvent::DgramAck {
+                src: "K7NEXT".into(),
+                seq: 701,
+                ok: false,
+                snr_db: None,
+                evm_db: None,
+                rec_gear: None,
+            });
+            assert!(matches!(
+                st.pota_qso.active.as_ref().map(|a| &a.phase),
+                Some(FastQsoAckPhase::NoAck { seq: 701 })
+            ));
+            assert_eq!(st.qso_log.len(), 1);
+        }
+
+        // 6. Undo removes W7HUNT from both session log and ADIF file on disk.
+        assert!(ctrl.undo_last_auto_qso());
+        assert!(ctrl.state.lock().unwrap().qso_log.is_empty());
+        let adif_after_undo = std::fs::read_to_string(&adif_path).expect("read ADIF after undo");
+        assert!(!adif_after_undo.contains("<CALL:6>W7HUNT"));
+
+        // 7. 1-button OHFD30 Self-Spot sends Schema 5 with OHF500 + US-1234.
+        ctrl.send_pota_ohfd_self_spot();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if log.lock().unwrap().iter().any(|c| c["cmd"] == "OHFD_TX") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let cmds = log.lock().unwrap();
+            let spot = cmds
+                .iter()
+                .find(|c| c["cmd"] == "OHFD_TX")
+                .expect("OHFD_TX self-spot");
+            assert_eq!(spot["tier"], "OHFD30");
+            assert_eq!(spot["schema"], 5);
+            assert_eq!(spot["payload"]["mode"], "OHF500");
+            assert_eq!(spot["payload"]["activity"], "US-1234");
+            assert!(
+                spot["payload"]["freq_hz"].as_u64().is_some(),
+                "Schema 5 freq_hz MUST be a JSON integer for ohf-modemd, got {}",
+                spot["payload"]["freq_hz"]
+            );
+        }
+
+        // 8. Adversarial P1 regressions:
+        // (a) Non-terminal tx_history ("queued"/"sending") must NEVER fail active Fast-QSO.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 999,
+                peer_call: "W7SSID-0".into(),
+                carrier_hz: 1150.0,
+                gear: "N0".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(801),
+                submit_epoch: st.conn_epoch,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::Queued { seq: 801 },
+                rst_sent: "+04".into(),
+                rst_rcvd: String::new(),
+                their_grid: "CN85".into(),
+                their_sig: String::new(),
+                their_sig_info: String::new(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+            let mut ls = blank_link_status();
+            ls.tx_history.push(ohf_proto::TxHistoryItem {
+                utc: "2026-12-29T17:00:00Z".into(),
+                state: "sending".into(),
+                kind: "DGRAM/QSO".into(),
+                seq: 801,
+                gear: "N0".into(),
+                bytes: 20,
+                dur_sec: Some(5.0),
+                reason: String::new(),
+                held_sec: 0.0,
+            });
+            let ep = st.conn_epoch;
+            st.reconcile_active_fast_qso_from_status(&ls, ep);
+            assert!(
+                !matches!(
+                    st.pota_qso.active.as_ref().map(|a| &a.phase),
+                    Some(FastQsoAckPhase::Failed { .. })
+                ),
+                "non-terminal 'sending' tx_history entry must NEVER mark active QSO Failed"
+            );
+
+            // (b) SSID mismatch (W7SSID-0 vs W7SSID) must still match DgramAck and auto-log,
+            //     and unset dial/manual freq (0.0) must NEVER emit bogus 0.001150 MHz FREQ.
+            st.link_status.as_mut().unwrap().dial_freq_hz = None;
+            st.config.manual_freq_hz = 0.0;
+            st.apply_event(ohf_proto::ServerEvent::DgramAck {
+                src: "W7SSID".into(),
+                seq: 801,
+                ok: true,
+                snr_db: Some(4.0),
+                evm_db: None,
+                rec_gear: Some("N1".into()),
+            });
+            assert!(matches!(
+                st.pota_qso.active.as_ref().map(|a| &a.phase),
+                Some(FastQsoAckPhase::Acked { seq: 801, .. })
+            ));
+            let logged = st.qso_log.last().expect("W7SSID-0 auto-logged");
+            assert_eq!(logged.call, "W7SSID-0");
+            assert_eq!(
+                logged.freq_hz, None,
+                "unset dial + manual_freq_hz=0 must NOT write 0.001150 MHz"
+            );
+            // (c) Undo while still in pending_auto_logs cancels before disk write!
+            assert_eq!(st.pending_auto_logs.len(), 1);
+        }
+        assert!(ctrl.undo_last_auto_qso());
+        assert!(ctrl.state.lock().unwrap().pending_auto_logs.is_empty());
+
+        // (d) Early DgramAck arriving BEFORE DgramTx TCP reply is replayed via recent_dgram_acks!
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.manual_freq_hz = 14_145_000.0;
+            // Pre-inject the DgramAck for the next seq (702) before send_fast_qso_turn runs.
+            let next_s = next_seq.load(std::sync::atomic::Ordering::SeqCst);
+            st.apply_event(ohf_proto::ServerEvent::DgramAck {
+                src: "K7EARLY".into(),
+                seq: next_s,
+                ok: true,
+                snr_db: Some(6.0),
+                evm_db: None,
+                rec_gear: Some("N1".into()),
+            });
+        }
+        ctrl.send_fast_qso_turn("K7EARLY", "EXCH", "", None, Some(1150.0), "CN85", "", "", "+05", "");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if matches!(
+                ctrl.state.lock().unwrap().pota_qso.active.as_ref().map(|a| &a.phase),
+                Some(FastQsoAckPhase::Acked { .. })
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                ctrl.state.lock().unwrap().pota_qso.active.as_ref().map(|a| &a.phase),
+                Some(FastQsoAckPhase::Acked { .. })
+            ),
+            "early DgramAck must replay when DgramTx reply binds tx_seq"
+        );
+        // Sending follow-up RR73 to K7EARLY must preserve auto_logged and NOT duplicate the ADIF log!
+        let count_before_rr73 = ctrl.state.lock().unwrap().qso_log.len();
+        assert_eq!(count_before_rr73, 1);
+        ctrl.send_fast_qso_turn("K7EARLY", "TU", "RR73", None, Some(1150.0), "CN85", "", "", "+05", "+06");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if ctrl.state.lock().unwrap().pota_qso.active.as_ref().and_then(|a| a.tx_seq).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rr73_seq = ctrl.state.lock().unwrap().pota_qso.active.as_ref().and_then(|a| a.tx_seq).unwrap();
+        ctrl.state.lock().unwrap().apply_event(ohf_proto::ServerEvent::DgramAck {
+            src: "K7EARLY".into(),
+            seq: rr73_seq,
+            ok: true,
+            snr_db: Some(6.0),
+            evm_db: None,
+            rec_gear: Some("N1".into()),
+        });
+        assert_eq!(
+            ctrl.state.lock().unwrap().qso_log.len(),
+            count_before_rr73,
+            "follow-up RR73 ACK must NOT create a duplicate auto-ADIF log entry"
+        );
+
+        let _ = std::fs::remove_file(&adif_path);
     }
 }

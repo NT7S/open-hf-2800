@@ -361,6 +361,9 @@ pub struct ClientConfig {
     /// Editable Rapid QSO CQ template (supports `{CALL}` and `{GRID}` placeholders, or literal text).
     #[serde(default = "default_rapid_qso_cq")]
     pub rapid_qso_cq: String,
+    /// Persisted Field / POTA / SOTA / Contest Fast-QSO settings (role, reference, Quick-ACK, auto-log).
+    #[serde(default)]
+    pub pota_qso: crate::pota_qso::PotaQsoConfig,
     /// Parallel Deep-SNR `OHFD30/60/120` receiver (on by default at 2600 Hz, clear of slots 1-4).
     #[serde(default = "default_true")]
     pub ohfd_enabled: bool,
@@ -526,6 +529,7 @@ impl Default for ClientConfig {
             pskreporter_mode: default_pskreporter_mode(),
             pskreporter_include_hdr_only: false,
             rapid_qso_cq: default_rapid_qso_cq(),
+            pota_qso: crate::pota_qso::PotaQsoConfig::default(),
             ohfd_enabled: true,
             ohfd_center_hz: default_ohfd_center_hz(),
             ohfd_tx_backoff_db: default_ohfd_tx_backoff_db(),
