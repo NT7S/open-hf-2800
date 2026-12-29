@@ -1480,8 +1480,21 @@ impl TuiApp {
                 self.setup_dirty = true;
             }
             SetupField::KenwoodRtsHigh => {
-                st.config.kenwood_rts_high = !st.config.kenwood_rts_high;
-                self.setup_dirty = true;
+                let norm = st.config.kenwood_ptt_mode.trim().to_ascii_lowercase();
+                let same_port_rts = st.config.ptt_kind == PttKind::Kenwood
+                    && norm == "rts"
+                    && (st.config.kenwood_ptt_port.trim().is_empty()
+                        || st.config.kenwood_ptt_port.trim() == st.config.kenwood_port.trim());
+                if same_port_rts {
+                    drop(st);
+                    self.set_notice(
+                        "RTS is used for PTT on this port; switch Kenwood PTT Method or set a separate PTT port first.",
+                        true,
+                    );
+                } else {
+                    st.config.kenwood_rts_high = !st.config.kenwood_rts_high;
+                    self.setup_dirty = true;
+                }
             }
             SetupField::BusySensitivity => {
                 st.config.busy_sensitivity = if st.config.busy_sensitivity == "low" {
@@ -2772,5 +2785,21 @@ mod tests {
             SetupField::KenwoodRtsHigh.value_from(&ctrl.state.lock().unwrap().config),
             "ON"
         );
+
+        // Same-port RTS PTT locks out toggling KenwoodRtsHigh so the hidden flag isn't mutated silently.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.kenwood_ptt_mode = "rts".into();
+            st.config.kenwood_ptt_port.clear();
+            st.config.kenwood_rts_high = false;
+        }
+        app.setup_dirty = false;
+        assert_eq!(
+            SetupField::KenwoodRtsHigh.value_from(&ctrl.state.lock().unwrap().config),
+            "OFF (same-port RTS PTT)"
+        );
+        app.activate_setup_field(SetupField::KenwoodRtsHigh);
+        assert!(!app.setup_dirty);
+        assert!(!ctrl.state.lock().unwrap().config.kenwood_rts_high);
     }
 }

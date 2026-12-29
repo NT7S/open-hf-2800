@@ -2420,7 +2420,8 @@ mod tests {
         kw_split.close();
     }
 
-    #[cfg(unix)]
+    // Linux-only: `serialport` 4.x on macOS sets baud via `IOSSIOSPEED`, which rejects PTYs with ENOTTY.
+    #[cfg(target_os = "linux")]
     #[test]
     fn kenwood_cat_ptt_open_works_over_real_unix_pty_issue_178() {
         use std::io::{Read, Write};

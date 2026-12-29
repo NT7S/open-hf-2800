@@ -546,8 +546,12 @@ impl OhfGuiApp {
                     } else {
                         Color32::from_rgb(118, 68, 16)
                     };
+                    let (cfg_ptt, cfg_kw_rts) = {
+                        let st = self.ctrl.state.lock().unwrap();
+                        (st.config.ptt_kind, st.config.kenwood_rts_high)
+                    };
                     pill(ui, &text, pill_bg, color)
-                        .on_hover_text(cat_problem_help(top_cat.as_ref()));
+                        .on_hover_text(cat_problem_help(top_cat.as_ref(), cfg_ptt, cfg_kw_rts));
                 } else if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
                     ui.label(
                         RichText::new(format!("{:.4} MHz", f / 1e6))
@@ -5376,8 +5380,12 @@ impl OhfGuiApp {
                 match &conn_state {
                     ConnectionState::Connected { .. } => {
                         if let Some((text, color)) = cat_problem(cat_status.as_ref()) {
+                            let (cfg_ptt, cfg_kw_rts) = {
+                                let st = self.ctrl.state.lock().unwrap();
+                                (st.config.ptt_kind, st.config.kenwood_rts_high)
+                            };
                             ui.label(RichText::new(format!("Modem live · {text}")).strong().color(color))
-                                .on_hover_text(cat_problem_help(cat_status.as_ref()));
+                                .on_hover_text(cat_problem_help(cat_status.as_ref(), cfg_ptt, cfg_kw_rts));
                         } else if let Some(f) = dial_hz {
                             ui.label(
                                 RichText::new(format!("Modem live · CAT {:.4} MHz", f / 1e6))
@@ -7537,11 +7545,37 @@ fn cat_problem(cat: Option<&CatStatus>) -> Option<(String, Color32)> {
     None
 }
 
-fn cat_problem_help(cat: Option<&CatStatus>) -> String {
+fn cat_problem_help(
+    cat: Option<&CatStatus>,
+    ptt_kind: PttKind,
+    kenwood_rts_high: bool,
+) -> String {
     match cat {
-        Some(c) if c.live == Some(false) => "The modem can't read the dial over CAT. Check that rigctld (or FLRIG) \
-             is running and the host/port in Setup match. The frequency is hidden rather than shown stale."
-            .into(),
+        Some(c) if c.live == Some(false) => match ptt_kind {
+            PttKind::Kenwood if !kenwood_rts_high => {
+                "The modem can't read the dial over Kenwood CAT (no reply to FA;). Check the COM \
+                 port and baud rate (e.g. TS-590S Menu #62 / TS-590SG Menu #68), and on Kenwood \
+                 TS-590S/SG tick 'Assert RTS high (TS-590S/SG)' in Setup -> Step 3. The frequency \
+                 is hidden rather than shown stale."
+                    .into()
+            }
+            PttKind::Kenwood => {
+                "The modem can't read the dial over Kenwood CAT (no reply to FA;). Check the COM \
+                 port, USB cable, and baud rate (e.g. TS-590S Menu #62 / TS-590SG Menu #68). The \
+                 frequency is hidden rather than shown stale."
+                    .into()
+            }
+            PttKind::Civ => {
+                "The modem can't read the dial over Icom CI-V. Check the COM port, baud rate, and \
+                 hex CI-V address in Setup -> Step 3. The frequency is hidden rather than shown stale."
+                    .into()
+            }
+            _ => {
+                "The modem can't read the dial over CAT. Check that rigctld (or FLRIG) is running \
+                 and the host/port in Setup match. The frequency is hidden rather than shown stale."
+                    .into()
+            }
+        },
         Some(c) if c.model.is_some_and(ohf_app::config::is_hamlib_dummy_model) => format!(
             "rigctld is running Hamlib's Dummy rig, not your radio: model {} ({}). Start rigctld with your radio's model, \
              e.g. -m 2036 -r 127.0.0.1:60000 for FlexRadio SmartSDR CAT, or tick 'Start rigctld for me' in Setup.",
@@ -8260,7 +8294,13 @@ mod cat_ui_tests {
         let (short, _) = cat_problem(Some(&dummy)).unwrap();
         assert!(short.contains("Dummy"));
         assert!(short.len() <= 20, "top-bar label must stay short: {short}");
-        assert!(cat_problem_help(Some(&dummy)).contains("not your radio"));
+        assert!(cat_problem_help(Some(&dummy), PttKind::Rigctld, false).contains("not your radio"));
+        let kw_help = cat_problem_help(Some(&down), PttKind::Kenwood, false);
+        assert!(kw_help.contains("Assert RTS high (TS-590S/SG)"), "{kw_help}");
+        let kw_help_hi = cat_problem_help(Some(&down), PttKind::Kenwood, true);
+        assert!(!kw_help_hi.contains("Assert RTS high"), "{kw_help_hi}");
+        let rig_help = cat_problem_help(Some(&down), PttKind::Rigctld, false);
+        assert!(rig_help.contains("rigctld"), "{rig_help}");
     }
 
     #[test]
