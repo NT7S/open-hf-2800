@@ -3568,6 +3568,119 @@ values. Docs/help have no automated test.
   legacy status API is not the source of record. PR #174 is still
   open, `mergeable_state` `unstable`.
 
+### Recheck of `b3f7107` (follow-up to `d382a9a`)
+
+Head `b3f7107f776b708eba1ecd3e2c612d0c492e419d`
+(`fix(ohf-002): guard C POTA entity idx>=12 and cleanroom verifier bounds`)
+against previous recheck `d382a9ae294fc4e9c012a4a48a5c7dd7a1e4ca90`.
+PR #174 is still open: 3 commits, 31 files, +3402/−712, base still
+`main` `5eb158bceb2648d89aa9b3b3d8d807a54cd6a248`. Follow-up
+`d382a9a..b3f7107` touches 3 files: `ohf_deep_encode.h`,
+`ohf_deep_c_test.c`, `spec/verify_cleanroom.py`. Feature branch not
+edited. No GitHub comments. No notes PR.
+
+**Verdict: residual Lows closed in code. New Low: cleanroom bounds
+have no regression that fails without the asserts. CI unsettled**
+because every check on `b3f7107` is still `in_progress`, including
+macOS ARM64.
+
+**Residual Low, C POTA entity idx mask: closed.**
+`OHFD_ACT_POTA_ENTITY` now calls `ohfd_act_pota_entity`
+(`ohf_deep_encode.h` lines 58–65). `idx >= 12` or `num > 0x3FFF`
+returns sentinel `0x80000`, and `ohfd_payload_self_spot` rejects
+`activity_ref > 0x7FFFF` (`ohf_deep_encode.c` lines 406–407). Probe:
+`OHFD_ACT_POTA_ENTITY(4, 123)` is `0x2007B`; self-spot of that ref
+packs activity `0x2007B`. `idx` 12, `idx` 16, and `num` 16384 return
+`0x80000` and self-spot returns -4. NZ max `idx` 11 / `num` 16383
+still packs `0x3FFFF`. Raw `0x4007B` is still a valid POTA-global
+ref if a caller bypasses the helper; that is the published partition,
+not the old mask bug. C harness (`ohf_deep_c_test.c` lines 70–78)
+asserts JP `0x2007B` and that idx 12 / num 16384 fail self-spot.
+Restoring the old `idx & 0x0F` macro in the scratch worktree makes
+the harness exit 1 with `out-of-range POTA entity idx>=12 or
+num>16383 must fail`. C parity still includes the JP-0123 Schema 5
+case. Wasm was not rebuilt: committed `ohfd_encode.wasm` is still
+7848 bytes, sha256 `6bb939403d6d2af9afd30440ab4253883a4c518b88001644b45fde4ab5d37b49`.
+The wasm shim includes the header but JS `parseActivityRef19` still
+computes the Top-12 pack itself (`ohfd-audio.js` line 48). Wasm tests
+against the committed binary still PASS, including JP-0123 raw hex
+ending `02007b`.
+
+**Residual Low, cleanroom GPS/check-in bounds: closed in the default
+verifier, not locked by a regression.** `pack_ohfd_payload38` now
+requires integer even `gps_even_sec` in `0..=58` (`verify_cleanroom.py`
+lines 246–249) and integer `check_in_status` in `0..=8` (lines 291–292).
+Probe under `python3`: odd 47, 59, 60, -2, `1.0`, and `True` raise
+`AssertionError`; check-in 8 still packs; 9, 15, 16, and -1 raise.
+Stale still packs gt 30 and no-fix packs gt 31. Golden vectors PASS.
+Restoring `// 2` and `& 0x0F` in the scratch worktree still prints
+`ALL CLEAN-ROOM SPEC CONFORMANCE CHECKS PASSED`, and the mutated
+packer floors odd 47 to gt 23 and accepts check-in 9. CI runs
+`python spec/verify_cleanroom.py` without `-O`. Under `python3 -O`
+the asserts disappear and odd 47 / check-in 9 pack again.
+
+**Prior closed findings from `d382a9a` still closed.** This follow-up
+did not touch those files. Re-read and re-probed:
+- POTA Top-12: Rust `pack_19` still rejects `entity_idx >= 12`
+  (`deep_snr.rs` lines 483–488). All 12 entities pack uniquely;
+  `JP-0123` is `0x2007B` and frame-round-trips as `JP-0123`.
+- Schema 7.1 UI fields still go through `buildSchema7ControlPayload`;
+  wasm `schema7-1-form-controls` PASS.
+- JSON `{"gps_live": true}` without seconds is still refused
+  (`ohfd.rs` lines 456–458). JS still throws (`ohfd-audio.js`
+  lines 190–191). Wasm `reject-balloon-live-missing-sec` PASS.
+- Snap ±30: `20:00:30Z` gps 0 → `None`; 29 s and 31 s still snap.
+- Docs/help: `docs/21` line 77, GUI hover `ui.rs` line 3786, modemd
+  `--aprs-igate` help line 277, `docs/08` line 323, and
+  `modemd.env.example` still mention 7.2 / Schema 0+7.2 caps.
+- Reserved 7.3–7.6 summary still prints `CTRL 7.N RSVD`
+  (`state.rs` lines 863–866).
+- Check-in 9–15: Rust pack/unpack reject `> 8`; JSON max is 8;
+  C harness still rejects 9; wasm `reject-precpos-reserved-checkin-9`
+  PASS.
+- JS reserved `sub_id` still throws; wasm `reject-schema7-reserved-subid-3`
+  PASS.
+- Missing GPS flags: SondeHub and APRS still require `gps_live == true`.
+  Probe: balloon with seconds and no flags is not uploaded or plotted.
+- Odd GPS: Rust `LiveEvenSec(47)` pack fails; C harness rejects 47;
+  wasm `reject-balloon-odd-sec` PASS.
+- ExtendedCall §97.119: `api_srv.rs` lines 1509–1523 still append the
+  suffix and refuse a foreign identity. Test
+  `ohfd_tx_identifies_only_as_own_station_and_requires_idle_link`
+  passed, including `N0UNIT` + suffix `XYZ`.
+
+**New / residual:**
+- **Low:** cleanroom odd-GPS and check-in bounds are `assert`s with
+  no golden vector or unit test that fails if they are removed.
+  `python3 -O` also skips them. Production Rust/C/JS/WASM still
+  reject those values.
+- No new encoder, wasm, GUI/TUI, or Rust/Python wire defect from
+  this 3-file follow-up. GUI/TUI files were unchanged.
+
+**Tests and CI:**
+- `ohf-phy` clippy `--all-targets --locked -- -D warnings` exit 0.
+  Workspace clippy same flags exit 0. Cargo still prints the
+  pre-existing unused `chrono` manifest warning on `ohf-igate`.
+- Release tests: `ohf-phy` 62+9+1+1, `ohf-igate` 24, `ohf-modemd`
+  94+10, `ohf-app --lib` 190, `ohf-decode` 40. Named
+  `pr174_review_regressions` and the §97.119 modemd test passed.
+- `python3 spec/verify_cleanroom.py`: PASS. C harness: 12 symbol
+  lines, exit 0. `node web/ohfd-tx/test_wasm.mjs`: PASS against
+  committed wasm.
+- GitHub CI on `b3f7107`, re-read from Checks API (`filter=all`)
+  while jobs were still running. All 8 reported checks started
+  about 7:53 PM PT and were still `in_progress` with no conclusion:
+  Python (162235291843), Linux native (162235292166), Linux ARM64
+  NEON (162235292357), Linux ARM64 Pi (162235291989), Linux x86_64
+  (162235292211), Arch (162235292371), Windows x64 (162235292353),
+  macOS ARM64 (162235292351). macOS is actually running this time:
+  run 52444473781 attempt 1, runner_id 1000003517, workspace tests
+  step in progress. Native CI run 52444473787 and cross-platform
+  run 52444473781 are both still `in_progress`. Publish has not
+  appeared yet. Combined legacy status API is not the source of
+  record. PR #174 is still open, `mergeable_state` `unstable`.
+  CI is unsettled until those checks finish.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
