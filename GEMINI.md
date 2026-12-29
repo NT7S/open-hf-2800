@@ -1,3 +1,121 @@
+# PR #176 re-review — v0.7.1 Narrow Fast-QSO (`cfaa304`)
+
+**Verdict: request changes.** The 13 findings from the `8093735` review are not all cleanly resolved. Both P1 defects and all seven P2 defects are closed on this head. P3-1 is partial: the `ok:false` notice is generic, and the chat line still says “after Chase RV3 retries”.
+
+Reviewed `NT7S/open-hf-2800` PR [#176](https://github.com/NT7S/open-hf-2800/pull/176), branch `feat/v0.7.1-pota-fast-qso`, head `cfaa3041c4e29ef75f7f2f7f538eda733503e702`. Prior reviewed head was `8093735ca8ded214fa16cfaf2626ec25187769c1`. Base / merge-base remains `8475c1e1054052b7c417ac63f9f2a2d4850adb2d` (`main`). Fix diff `8093735..cfaa304`: 10 files, +1333/−172. Review only: `main` and the feature branch were not modified, and the PR was not merged.
+
+| ID | Status | What changed |
+|---|---|---|
+| P1-1 | closed | Abort, `DGRAM_CANCEL`, and `cancel_pending_tx` emit terminal `ok:false`; `abort_link` locally fails Fast-QSO |
+| P1-2 | closed | Default Casual unicast TX is UTF-8 |
+| P2-1 | closed | Undo tombstones an in-flight ADIF flush |
+| P2-2 | closed | GUI Spot is 2-click; TUI `/spot` requires `confirm` |
+| P2-3 | closed | Pileup upsert/remove keyed by base call |
+| P2-4 | closed | Python abort/cancel emits `ok:false` |
+| P2-5 | closed | Unencodable Schema 5 refs are refused |
+| P2-6 | closed | Empty My Ref reports 0 toward activation |
+| P2-7 | closed | TUI `l` / `/log` fill their SIG/SIG_INFO |
+| P3-1 | **partial** | Notice is generic; chat line still blames Chase RV3 |
+| P3-2 | closed | Queue titles no longer say 4-slot |
+| P3-3 | closed | 80×24 POTA strip test asserts Ref / ACK / 3/10 |
+| P3-4 | closed | Casual Quick-ACK defaults off |
+
+## CI on `cfaa3041c4e29ef75f7f2f7f538eda733503e702`
+
+Source: GitHub Checks API. Times converted to America/Los_Angeles.
+
+- Linux ARM64 (NEON) Rust Tests & Clippy: success, 11:12 AM PT
+- Build & Smoke-Test Linux ARM64 (Raspberry Pi 4/5): success, 11:13 AM PT
+- Build & Smoke-Test Arch Linux x86_64: success, 11:14 AM PT
+- Build & Smoke-Test Linux x86_64: success, 11:14 AM PT
+- Python L2, TNC, KISS & Compliance Tests: success, 11:15 AM PT
+- Linux Native Rust Tests, Clippy, Interop & Resource Budgets: success, 11:16 AM PT
+- Build & Smoke-Test Windows x64: success, 11:16 AM PT
+- Build & Smoke-Test macOS ARM64: success, 11:25 AM PT
+- Publish Multi-Platform GitHub Release: skipped, 11:25 AM PT
+
+Local recheck on this VM, rustc 1.100.1, clone `/tmp/ohf-pr176-review` at `cfaa304`:
+
+- `ohf-l2` lib: `abort_and_cancel_emit_terminal_dgram_ack_false_and_history_pr176` and `two_station_narrow_pota_2turn_quick_ack_with_rv3_rescue_and_cbor_qso` passed
+- `ohf-app`: `pota_fast_qso_two_turn_quick_ack_tunext_auto_adif_and_undo`, `activation_stats_and_dupe_detection_follow_pota_rules`, and `ohfd_self_spot_builds_schema5_for_pota_and_refuses_unencodable_refs` passed
+- `ohf-tui`: `tui_rapid_qso_pota_strip_renders_ref_ack_and_activation_at_80x24` and the slash-command tests, including `/spot confirm` and `/log` SIG fields, passed
+- `PYTHONPATH=modem python3 modem/tests/test_m3_review_hardening.py` passed, including the PR #176 Python abort/cancel case
+
+## Closed findings
+
+### P1-1. Closed — Abort / cancel emit terminal ACK failure
+
+- `native/crates/ohf-modemd/src/api_srv.rs:480-483` still calls `engine.abort()`; `:607-609` still calls `cancel_pending_dgrams()`.
+- `native/crates/ohf-l2/src/engine.rs:3994-4058` — `abort()` drains `pending_ack_dgrams` and calls `emit_canceled_ack_dgrams(..., "aborted", ...)`.
+- `native/crates/ohf-l2/src/engine.rs:4803-4849` — `cancel_pending_dgrams` does the same with reason `canceled`.
+- `native/crates/ohf-l2/src/engine.rs:5298` — `cancel_pending_tx` calls the same helper. `clear_tx_queue_reason` does so at `:7299`.
+- `native/crates/ohf-l2/src/engine.rs:7201-7256` — `emit_canceled_ack_dgrams` records history and fires `on_dgram_ack` with `ok: false`.
+- `native/crates/ohf-app/src/state.rs:3324-3334` — history states `expired` / `canceled` / `failed` / `blocked` / `aborted` are terminal `Failed`.
+- `native/crates/ohf-app/src/state.rs:4404-4436` — `abort_link` locally moves an in-progress Fast-QSO to `Failed`.
+
+The new L2 test arms WaitingAck seqs and asserts `ok:false` plus terminal history for `abort()`, `cancel_pending_dgrams()`, `cancel_pending_tx`, and `clear_tx_queue()`. The app test asserts `abort_link()` during `WaitingAck` yields `Failed`.
+
+### P1-2. Closed — Default Casual unicast TX stays UTF-8
+
+- `native/crates/ohf-app/src/pota_qso.rs:254-256` — `effective_use_cbor()` is false in Casual even when `use_cbor_qso` is true.
+- `native/crates/ohf-app/src/state.rs:4990-5022` — unicast turns use that helper; Casual formats `CALL DE MYCALL …` UTF-8.
+- Field modes still default to CBOR. RX still decodes both.
+
+The app test resets to `PotaQsoConfig::default()` and asserts the Casual EXCH `DGRAM_TX` payload is UTF-8 containing `W1V070` and `NT7S`, with `ack_req=false`.
+
+### P2-1 through P2-7. Closed
+
+- P2-1: `undo_last_auto_qso` at `state.rs:5348-5371` tombstones an entry already in `flushing_auto_logs`. `flush_pending_auto_logs_with` at `:10239-10305` skips the write if tombstoned before the write, and removes the ADIF record if tombstoned during the write. The delayed-writer test asserts `K7RACE` is gone from the session log and from disk.
+- P2-2: GUI Spot at `ohf-gui/src/ui.rs:2232-2266` arms `Confirm Spot (28s)` for 5 seconds and transmits only on the second click. TUI `/spot` at `commands.rs:2239-2248` notices `/spot confirm`. The `p` key at `app.rs:1242-1247` runs `/spot confirm` on the second press.
+- P2-3: `upsert_pileup` / `remove_from_pileup` at `pota_qso.rs:913-928` key by `same_base_callsign`.
+- P2-4: Python `abort` at `link_engine.py:995-1042` drains pending ACK dgrams and emits `ok: False`. The hardening test passed.
+- P2-5: `pota_qso.rs:692-701` refuses a non-empty unsupported `my_ref` before Schema 5 or Schema 0. The unit test refuses `VE-0123` and `W7O/WV-001`.
+- P2-6: `pota_qso.rs:1011-1018` returns `0/target` when an Activator has an empty My Ref. GUI shows `0/10 (Set Ref)`; TUI shows `0/10!Ref`.
+- P2-7: TUI `l` at `app.rs:1143-1171` and `/log` at `commands.rs:1974-2023` copy heard SIG / SIG_INFO. The slash-command test asserts `US-5678` and `US-1234`.
+
+### P3-2, P3-3, P3-4. Closed
+
+- P3-2: GUI title is `Narrow Pileup Queue (n)` at `ui.rs:2619`. TUI title is `Narrow Pileup (n)` at `ui.rs:759`. `MAX_PILEUP_QUEUE` remains 32.
+- P3-3: `tui_rapid_qso_pota_strip_renders_ref_ack_and_activation_at_80x24` passed.
+- P3-4: `casual_quick_ack_opt_in` defaults false at `pota_qso.rs:214-217`. `effective_quick_ack()` uses that opt-in in Casual and `quick_ack_enabled` in Field modes. The Casual EXCH test asserts `ack_req=false`.
+
+## Remaining finding
+
+### P3-1. Partial — `ok:false` chat line still says Chase RV3
+
+Fixed:
+
+- `native/crates/ohf-app/src/state.rs:3466-3471` notice: `Turn to {peer} (seq={seq}) was not acknowledged or was canceled.`
+- The app test asserts that notice does not contain `Chase RV3`.
+
+Still open:
+
+- `native/crates/ohf-app/src/state.rs:2896-2901` chat line is still `No ACK from {src} (seq={seq}) after Chase RV3 retries`.
+
+The prior finding cited both the notice and this chat line. Abort, cancel, and queue eviction still append a chat row that claims Chase RV3 exhaustion. The new unit test inspects `last_notice` only.
+
+Fix: use the same generic canceled/unacked wording in the chat line, or carry a reason.
+
+## New nits in the fix diff
+
+### N-P3-1. TUI `/work` always says “Sent Quick-ACK EXCH”
+
+`native/crates/ohf-tui/src/commands.rs:2190`. Default Casual `/work` now sends UTF-8 with `ack_req=false`, and the notice still says Quick-ACK.
+
+### N-P3-2. Contest Spot refuses typical contest exchanges
+
+Covered by the P2-5 refuse path. A Contest My Ref such as `2A-OR` is not a Schema 5 activity, so `/spot confirm` now errors. That is preferable to silently substituting `OHF500-S{n}`. Contest Spot needs a blank My Ref or a Schema 5-legal activity.
+
+No new P1 or P2 was found in the abort races, CBOR/UTF-8 interop, ADIF undo, or GUI/TUI encoding paths.
+
+## Not verified
+
+- Live RF Quick-ACK, abort during WaitingAck on a radio, or OHFD30 self-spot decode.
+- GUI click of the 2-click Spot control. The confirmation is code-read only.
+- Mixed v0.7.0 and v0.7.1 on-air Casual UTF-8 interop.
+
+---
+
 # PR #176 review — v0.7.1 Narrow Fast-QSO with Quick ACKs
 
 **Verdict: request changes.** Reviewed `NT7S/open-hf-2800` PR [#176](https://github.com/NT7S/open-hf-2800/pull/176), branch `feat/v0.7.1-pota-fast-qso`, head `8093735ca8ded214fa16cfaf2626ec25187769c1`. Base / merge-base is `8475c1e1054052b7c417ac63f9f2a2d4850adb2d` (`main`). Diff: 18 files, +4552/−112. Review only: `main` and the feature branch were not modified, and the PR was not merged.
