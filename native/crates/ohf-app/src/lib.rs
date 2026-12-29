@@ -4409,6 +4409,17 @@ winlink_enabled = true
                 !notice.contains("Chase RV3"),
                 "ok:false notice should not blame Chase RV3 for aborts/cancels: {notice}"
             );
+            let ack_chat = st
+                .chat
+                .iter()
+                .rev()
+                .find(|m| m.from == "ACK")
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            assert!(
+                ack_chat.contains("K7CNCL") && !ack_chat.contains("Chase RV3"),
+                "ok:false chat line should not blame Chase RV3 for aborts/cancels: {ack_chat}"
+            );
         }
 
         let _ = std::fs::remove_file(&adif_path);

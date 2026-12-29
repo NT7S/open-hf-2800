@@ -2186,8 +2186,19 @@ pub fn execute_input_line(
             } else {
                 String::new()
             };
+            let qack = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .config
+                .pota_qso
+                .effective_quick_ack();
             ctrl.send_fast_qso_turn(&call, "EXCH", &exch, None, None, "", "", "", "", "");
-            CommandOutcome::Notice(format!("Sent Quick-ACK EXCH to {call}."))
+            if qack {
+                CommandOutcome::Notice(format!("Sent Quick-ACK EXCH to {call}."))
+            } else {
+                CommandOutcome::Notice(format!("Sent EXCH to {call}."))
+            }
         }
 
         "/rr73" => {
@@ -3129,6 +3140,11 @@ mod tests {
         assert!(matches!(
             execute_input_line("/pota off", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("Casual")
+        ));
+        // Grok PR #176 N-P3-1: /work in default Casual mode (Quick-ACK OFF) must not claim Quick-ACK.
+        assert!(matches!(
+            execute_input_line("/work W1AW", &ctrl, 1500.0),
+            CommandOutcome::Notice(s) if s.contains("Sent EXCH to W1AW") && !s.contains("Quick-ACK")
         ));
     }
 }

@@ -2896,7 +2896,7 @@ impl AppState {
                 } else {
                     self.push_chat(
                         "ACK",
-                        format!("No ACK from {src} (seq={seq}) after Chase RV3 retries"),
+                        format!("No ACK from {src} (seq={seq}) — not acknowledged or canceled"),
                         false,
                         true,
                     );
