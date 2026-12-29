@@ -790,8 +790,8 @@ pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> S
         Some("weather") => {
             let tc = p
                 .get("temp_c")
-                .and_then(serde_json::Value::as_i64)
-                .map(|v| format!("{v}C"))
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| format!("{v:.1}C"))
                 .unwrap_or_else(|| "?".into());
             let hp = p
                 .get("pressure_hpa")
@@ -811,20 +811,63 @@ pub fn format_ohfd_payload_summary(schema: u8, payload: &serde_json::Value) -> S
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "[]".into())
         ),
+        Some("self_spot") => {
+            let freq = p
+                .get("freq_hz")
+                .and_then(serde_json::Value::as_u64)
+                .map(|f| format!("{:.4}MHz", f as f64 / 1e6))
+                .unwrap_or_else(|| "QRT".into());
+            let mode = p
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let act = p
+                .get("activity")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if act.is_empty() {
+                format!("SPOT {freq} {mode}")
+            } else {
+                format!("SPOT {freq} {mode} {act}")
+            }
+        }
         Some("extended_call") => format!(
             "EXT {}",
             p.get("call_suffix")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
         ),
-        Some("precision_pos") => format!(
-            "POS {}/{}",
-            p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
-            p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        Some("precision_pos") => {
+            let st = p
+                .get("check_in_status_label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("NONE");
+            let la = p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let lo = p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if st == "NONE" {
+                format!("POS {la}/{lo}")
+            } else {
+                format!("CHK {st} ({la}/{lo})")
+            }
+        }
+        Some("page_ack") => format!(
+            "PAGE {} {}",
+            p.get("target_call").and_then(serde_json::Value::as_str).unwrap_or("?"),
+            p.get("reason_label").and_then(serde_json::Value::as_str).unwrap_or("?")
+        ),
+        Some("emcomm_sitrep") => format!(
+            "EMCOMM sev={} needs=0x{:X}",
+            p.get("severity").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            p.get("needs_mask").and_then(serde_json::Value::as_u64).unwrap_or(0)
+        ),
+        Some("control_reserved") => format!(
+            "CTRL 7.{} RSVD",
+            p.get("sub_id").and_then(serde_json::Value::as_u64).unwrap_or(0)
         ),
         Some("raw") => format!(
             "RAW {}",
-            p.get("bits38_hex")
+            p.get("bits35_hex")
+                .or_else(|| p.get("bits38_hex"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
         ),
@@ -10252,5 +10295,30 @@ mod lifecycle_tests {
             assert!(s.transfers[4].done && s.transfers[4].completed_utc.is_some());
             assert_eq!(s.transfers[0].completed_utc, Some(pinned_done));
         }
+    }
+
+    #[test]
+    fn format_ohfd_payload_summary_covers_all_v1_schemas_including_reserved_control() {
+        assert_eq!(
+            format_ohfd_payload_summary(
+                7,
+                &serde_json::json!({"kind": "control_reserved", "sub_id": 4, "bits35_hex": "0x1"})
+            ),
+            "CTRL 7.4 RSVD"
+        );
+        assert_eq!(
+            format_ohfd_payload_summary(
+                5,
+                &serde_json::json!({"kind": "self_spot", "freq_hz": 14_062_300, "mode": "CW", "activity": "JP-0123"})
+            ),
+            "SPOT 14.0623MHz CW JP-0123"
+        );
+        assert_eq!(
+            format_ohfd_payload_summary(
+                7,
+                &serde_json::json!({"kind": "page_ack", "sub_id": 0, "target_call": "NT7S", "reason_label": "SPOT_OK"})
+            ),
+            "PAGE NT7S SPOT_OK"
+        );
     }
 }

@@ -242,40 +242,74 @@ def pack_ohfd_payload38(schema: int, p: dict, call_alpha: str, text6_alpha: str)
     if schema == 0:
         return ((p["caps"] & 0xFF) << 30) | pack_ohfd_text6(p["tag"], 5, text6_alpha)
     if schema == 1:
+        if p.get("gps_even_sec") is not None:
+            sec = p["gps_even_sec"]
+            assert isinstance(sec, int) and 0 <= sec <= 58 and sec % 2 == 0, (
+                f"invalid gps_even_sec {sec}"
+            )
+            gt = sec // 2
+        elif p.get("gps_stale"):
+            gt = 30
+        else:
+            gt = 31
         g8 = 127 if p["grid8_suffix"] is None else p["grid8_suffix"]
-        alt = 1023 if p["altitude_m"] is None else min(1022, (p["altitude_m"] + 15) // 30)
-        temp = 127 if p["temp_c"] is None else (max(-64, min(62, p["temp_c"])) + 64)
+        if p["altitude_m"] is None:
+            alt = 1023
+        elif p["altitude_m"] < 15990:
+            alt = min(799, (p["altitude_m"] + 10) // 20)
+        else:
+            alt = min(1022, 800 + (max(0, p["altitude_m"] - 16000) + 60) // 120)
+        temp = 63 if p["temp_c"] is None else min(62, (max(-70, min(54, p["temp_c"])) + 70 + 1) // 2)
         volt = 63 if p["voltage_mv"] is None else min(62, (max(1800, min(5520, p["voltage_mv"])) - 1800 + 30) // 60)
-        spd = 31 if p["speed_kt"] is None else min(30, (p["speed_kt"] + 2) // 5)
-        gl = 1 if p["gps_live"] else 0
-        st = p["status_bits"] & 0x03
-        return (g8 << 31) | (alt << 21) | (temp << 14) | (volt << 8) | (spd << 3) | (gl << 2) | st
+        spd = 15 if p["speed_kt"] is None else min(14, (p["speed_kt"] + 6) // 12)
+        return (gt << 33) | (g8 << 26) | (alt << 16) | (temp << 10) | (volt << 4) | spd
     if schema == 2:
         v = 127 if p["voltage_dv"] is None else min(126, (p["voltage_dv"] + 1) // 2)
-        t = 127 if p["temp_c"] is None else (max(-45, min(81, p["temp_c"])) + 45)
-        pr = 127 if p["pressure_hpa"] is None else (max(920, min(1046, p["pressure_hpa"])) - 920)
+        t = 255 if p["temp_tenths_c"] is None else min(254, (max(-450, min(820, p["temp_tenths_c"])) + 450 + 2) // 5)
+        pr = 127 if p["pressure_hpa"] is None else (max(930, min(1056, p["pressure_hpa"])) - 930)
         h = 63 if p["humidity_pct"] is None else ((min(100, p["humidity_pct"]) + 1) // 2)
         w = 31 if p["wind_kt"] is None else min(30, (p["wind_kt"] + 1) // 2)
-        alm = p["alarm_flags"] & 0x3F
-        return (v << 31) | (t << 24) | (pr << 17) | (h << 11) | (w << 6) | alm
+        alm = p["alarm_flags"] & 0x1F
+        return (v << 31) | (t << 23) | (pr << 16) | (h << 10) | (w << 5) | alm
     if schema == 3:
         ch = p["ch"]
         return (ch[0] << 30) | (ch[1] << 22) | (ch[2] << 14) | (ch[3] << 6) | (p["digital_bits"] & 0x3F)
     if schema == 4:
         return ((p["category"] & 0x03) << 36) | pack_ohfd_text6(p["text"], 6, text6_alpha)
     if schema == 5:
-        suf16 = pack_ohfd_base38(p["call_suffix"], 3, call_alpha)
-        return (suf16 << 22) | ((p["caps"] & 0xFF) << 14) | (p["aux14"] & 0x3FFF)
+        fi = 0x7FFF if p["freq_idx"] is None else (p["freq_idx"] & 0x7FFF)
+        m4 = p["mode"] & 0x0F
+        act19 = p["activity_ref"] & 0x7FFFF
+        return (fi << 23) | (m4 << 19) | act19
     if schema == 6:
         la = p["lat_sub7"] & 0x7F
         lo = p["lon_sub7"] & 0x7F
-        crs = p["course_deg6"] & 0x3F
-        spd = p["speed_kt"] & 0x3F
-        volt = min(63, (max(1800, min(5580, p["voltage_mv"])) - 1800 + 30) // 60)
-        tmp = min(63, (max(-64, min(62, p["temp_c"])) + 64) // 2)
-        return (la << 31) | (lo << 24) | (crs << 18) | (spd << 12) | (volt << 6) | tmp
+        crs = 31 if p["course_deg"] is None else (((p["course_deg"] % 360) + 6) // 12) % 30
+        spd = 31 if p["speed_kt"] is None else min(30, (p["speed_kt"] + 1) // 2)
+        volt = 31 if p["voltage_dv"] is None else min(30, (p["voltage_dv"] + 2) // 5)
+        tmp = 31 if p["temp_c"] is None else min(30, (max(-40, min(80, p["temp_c"])) + 40 + 2) // 4)
+        cis = p["check_in_status"]
+        assert isinstance(cis, int) and 0 <= cis <= 8, f"reserved check_in_status {cis}"
+        return (la << 31) | (lo << 24) | (crs << 19) | (spd << 14) | (volt << 9) | (tmp << 4) | cis
     if schema == 7:
-        return p["bits38"] & ((1 << 38) - 1)
+        sub_id = p["sub_id"] & 0x07
+        if sub_id == 0:
+            call32 = pack_ohfd_base38(p["target_call"], 6, call_alpha)
+            body = (call32 << 3) | (p["reason"] & 0x07)
+        elif sub_id == 1:
+            sev = p["severity"] & 0x0F
+            needs = p["needs_mask"] & 0x0F
+            hc = p["headcount_bucket"] & 0x0F
+            batt = 31 if p["battery_dv"] is None else min(30, (p["battery_dv"] + 2) // 5)
+            nfi = 0x7FFF if p["net_freq_idx"] is None else (p["net_freq_idx"] & 0x7FFF)
+            nm = p["net_mode"] & 0x07
+            body = (sev << 31) | (needs << 27) | (hc << 23) | (batt << 18) | (nfi << 3) | nm
+        elif sub_id == 2:
+            suf16 = pack_ohfd_base38(p["call_suffix"], 3, call_alpha)
+            body = (suf16 << 19) | ((p["caps"] & 0xFF) << 11) | (p["aux11"] & 0x7FF)
+        else:
+            body = p["bits35"] & ((1 << 35) - 1)
+        return (sub_id << 35) | (body & ((1 << 35) - 1))
     raise AssertionError(f"unknown OHFD schema {schema}")
 
 
@@ -782,7 +816,7 @@ def verify_ohf_002() -> None:
                 syms.extend(data_syms[blk * 48 : (blk + 1) * 48])
         assert "".join(str(s) for s in syms) == v["symbols_172"], v["name"]
 
-    print("  [PASS] OHF-002 (OHFD30/60/120): whitening LFSR, CRC-24Q, Z=8 QC-LDPC (G_circ + H_base syndrome), interleaver, Gray 8-FSK, Costas (8 schemas x 3 tiers)")
+    print(f"  [PASS] OHF-002 (OHFD30/60/120): whitening LFSR, CRC-24Q, Z=8 QC-LDPC (G_circ + H_base syndrome), interleaver, Gray 8-FSK, Costas ({len(vec['vectors'])} schema vectors x 3 tiers)")
 
 
 def cbor_head(major: int, val: int) -> bytes:

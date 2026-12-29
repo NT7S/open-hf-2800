@@ -51,7 +51,7 @@ ohfd-decode --rate 12000 --format s16le \
 ```
 *(Note: `--ncomp` disables KiwiSDR's lossy audio compression so weak signals aren't degraded, and `--nc` streams headerless raw `s16le` PCM straight to stdout. You can run one `kiwirecorder.py | ohfd-decode` pipeline per band with the same `--rx-call` — `ohfd.org` automatically merges all active bands into one skimmer entry.)*
 
-To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** (and experimental **SondeHub Amateur** — note `--sondehub` is experimental until Schema 1 carries a payload-originated UTC timestamp, see [#169](https://github.com/NT7S/open-hf-2800/issues/169)), pass your APRS passcode strictly via the environment (never on the command line):
+To also gate decoded OHFD weather/balloon/beacon telemetry to **APRS-IS** and **SondeHub Amateur** (Schema 1 carries a payload-originated `gps_even_sec` UTC fix timestamp snapped within ±29 s across receivers for clean SondeHub merging, see [#169](https://github.com/NT7S/open-hf-2800/issues/169)), pass your APRS passcode strictly via the environment (never on the command line):
 
 ```bash
 export OHF_APRS_PASSCODE=12345

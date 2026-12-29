@@ -1508,7 +1508,11 @@ impl ApiInner {
                 };
                 // §97.119: the frame may only identify as this station (or a registered alias).
                 let mut identity = callsign.clone();
-                if let ohf_phy::OhfdPayload::ExtendedCall { call_suffix, .. } = &payload {
+                if let ohf_phy::OhfdPayload::Control(ohf_phy::OhfdControlPayload::ExtendedCall {
+                    call_suffix,
+                    ..
+                }) = &payload
+                {
                     identity.push_str(call_suffix);
                 }
                 if !self.engine.is_own_base_callsign(&identity) {
@@ -2435,8 +2439,8 @@ mod tests {
             let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "callsign": foreign}));
             assert_eq!(r["ok"], json!(false), "must refuse {foreign}: {r}");
         }
-        // ExtendedCall must not smuggle another call in via the suffix.
-        let r = call(json!({"cmd": "OHFD_TX", "callsign": "N0UNIT", "schema": 5,
+        // ExtendedCall (Schema 7.2) must not smuggle another call in via the suffix.
+        let r = call(json!({"cmd": "OHFD_TX", "callsign": "N0UNIT", "schema": 7,
                              "payload": {"kind": "extended_call", "call_suffix": "XYZ"}}));
         assert_eq!(r["ok"], json!(false), "N0UNITXYZ is not this station: {r}");
         assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing may be keyed for a foreign call");

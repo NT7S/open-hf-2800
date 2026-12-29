@@ -43,7 +43,7 @@ Bit Range | Width | Field     | Encoding
 
 ### 2.1 Base-38 Callsign (42 Bits)
 - Alphabet (`38` chars): `" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/"` (space = `0`, `'0'..'9'` = `1..10`, `'A'..'Z'` = `11..36`, `'/'` = `37`).
-- Callsign MUST be 2..8 non-space characters (up to 11 via Schema 5 `call_suffix`), uppercase, right-padded with `' '` to 8 characters: `val = Σ_{i=0..7} idx(c[i]) * 38^(7-i)`. Since `38^8 = 4,347,792,138,496 < 2^42`, every valid 8-character callsign fits without hashing.
+- Callsign MUST be 2..8 non-space characters (up to 11 via Schema `7.2` `call_suffix`), uppercase, right-padded with `' '` to 8 characters: `val = Σ_{i=0..7} idx(c[i]) * 38^(7-i)`. Since `38^8 = 4,347,792,138,496 < 2^42`, every valid 8-character callsign fits without hashing.
 - Canonical decoder validation rejects embedded spaces, values `>= 38^8`, and decoded callsigns shorter than 2 characters.
 
 ### 2.2 Maidenhead Grid (25 Bits)
@@ -77,22 +77,24 @@ Bit indices below are within `payload38` (bit `37` = MSB, bit `0` = LSB):
 - `bits 37..30` (`8 b`): `caps` bitmask (`0x01=QRP`, `0x02=POTA`, `0x04=SOTA`, `0x08=IGATE`, `0x10=BBS`, `0x20=WINLINK`, `0x40=WIDE`, `0x80=SPOTTER`).
 - `bits 29..0` (`30 b`): `tag` (`5` chars in `TEXT6_ALPHABET`).
 
-### Schema `1` — High-Altitude Balloon / Mobile Tracker
-- `bits 37..31` (`7 b`): `grid8_suffix` (`0..=99` = 7th & 8th Maidenhead digits; `127` = N/A; `100..=126` invalid).
-- `bits 30..21` (`10 b`): `altitude_m = raw * 30` (`0..=30,660 m` in 30 m steps; `1023` = N/A).
-- `bits 20..14` (`7 b`): `temp_c = raw - 64` (`-64..=+62 °C`; `127` = N/A).
-- `bits 13..8` (`6 b`): `voltage_mv = 1800 + raw * 60` (`1800..=5520 mV` in 60 mV steps; `63` = N/A).
-- `bits 7..3` (`5 b`): `speed_kt = raw * 5` (`0..=150 kt` in 5 kt steps; `31` = N/A).
-- `bit 2` (`1 b`): `gps_live` (`1` = live fix, `0` = stale/no fix).
-- `bits 1..0` (`2 b`): `status_bits` (`0..=3`, application-defined).
+### Schema `1` — High-Altitude Balloon / Pico-Balloon Tracker *(Pre-v1.0 SondeHub-Mergeable Layout)*
+- `bits 37..33` (`5 b`): `gps_even_sec` — `0..=29` denotes a live 3D GPS fix quantized to even UTC second `raw * 2` (`0, 2, 4, …, 58 s`) for SondeHub `(payload_callsign, datetime)` multi-receiver merging (`±29 s` skew tolerance); `30` = stale/cached GPS fix; `31` = no GPS lock / N/A. Receivers MUST NOT upload frames with `raw >= 30` to SondeHub or live APRS-IS position maps.
+- `bits 32..26` (`7 b`): `grid8_suffix` (`0..=99` = 7th & 8th Maidenhead digits → ~500 m precision; `127` = N/A; `100..=126` invalid).
+- `bits 25..16` (`10 b`): `altitude_m` (piecewise):
+  - `0..=799`: `raw * 20` (`0..=15,980 m` in `20 m` steps — full U4B pico-balloon precision);
+  - `800..=1022`: `16,000 + (raw - 800) * 120` (`16,000..=42,640 m` in `120 m` steps — stratospheric latex HABs);
+  - `1023`: N/A.
+- `bits 15..10` (`6 b`): `temp_c = raw * 2 - 70` (`-70..=+54 °C` in `2 °C` steps; `63` = N/A).
+- `bits 9..4` (`6 b`): `voltage_mv = 1800 + raw * 60` (`1,800..=5,520 mV` in `60 mV` steps; `63` = N/A).
+- `bits 3..0` (`4 b`): `speed_kt = raw * 12` (`0..=168 kt` / ~`311 km/h` in `12 kt` steps; `15` = N/A).
 
 ### Schema `2` — Remote Weather / Solar Repeater Telemetry
 - `bits 37..31` (`7 b`): `voltage_dv = raw * 2` (`0.0..=25.2 V` in `0.2 V` steps; `127` = N/A).
-- `bits 30..24` (`7 b`): `temp_c = raw - 45` (`-45..=+81 °C`; `127` = N/A).
-- `bits 23..17` (`7 b`): `pressure_hpa = 920 + raw` (`920..=1046 hPa`; `127` = N/A).
-- `bits 16..11` (`6 b`): `humidity_pct = raw * 2` (`0..=100 %` in 2 % steps; `63` = N/A; `51..=62` invalid).
-- `bits 10..6` (`5 b`): `wind_kt = raw * 2` (`0..=60 kt` in 2 kt steps; `31` = N/A).
-- `bits 5..0` (`6 b`): `alarm_flags` (6-bit site alarm mask).
+- `bits 30..23` (`8 b`): `temp_c = -45.0 + raw * 0.5` (`-45.0..=+82.0 °C` in `0.5 °C` steps; `255` = N/A).
+- `bits 22..16` (`7 b`): `pressure_hpa = 930 + raw` (`930..=1056 hPa` in `1 hPa` steps; `127` = N/A).
+- `bits 15..10` (`6 b`): `humidity_pct = raw * 2` (`0..=100 %` in `2 %` steps; `63` = N/A; `51..=62` invalid).
+- `bits 9..5` (`5 b`): `wind_kt = raw * 2` (`0..=60 kt` in `2 kt` steps; `31` = N/A).
+- `bits 4..0` (`5 b`): `alarm_flags` (5-bit site health/alarm mask).
 
 ### Schema `3` — APRS `T#` 4-Channel Analog + 6-Bit Digital Telemetry
 - `bits 37..30` (`8 b`): `ch[0]` (`0..=255`).
@@ -101,25 +103,37 @@ Bit indices below are within `payload38` (bit `37` = MSB, bit `0` = LSB):
 - `bits 13..6` (`8 b`): `ch[3]` (`0..=255`).
 - `bits 5..0` (`6 b`): `digital_bits` (`6`-bit bitmask).
 
-### Schema `4` — Short Cleartext Message / Park Reference
-- `bits 37..36` (`2 b`): `category` (`0..=3`, e.g., `0` = general, `1` = POTA/SOTA ref).
+### Schema `4` — Short Cleartext Message / Park Reference / Paired Mode Comment
+- `bits 37..36` (`2 b`): `category` (`0` = general, `1` = spot/mode/comment paired with Schema `5` `mode=14`, `2` = EmComm/net, `3` = custom).
 - `bits 35..0` (`36 b`): `text` (`6` chars in `TEXT6_ALPHABET`).
 
-### Schema `5` — Extended Compound Callsign (9–11 Characters)
-- `bits 37..22` (`16 b`): `call_suffix` (`3`-char Base-38 continuation appended directly to header `callsign`, `38^3 = 54,872 < 2^16`).
-- `bits 21..14` (`8 b`): `caps` bitmask.
-- `bits 13..0` (`14 b`): `aux14` (user auxiliary data).
+### Schema `5` — Universal Cross-Band Self-Spot & Rendezvous
+- `bits 37..23` (`15 b`): `freq_idx` (`0..=32,321` indexing the 21-segment `spot_freq_segments` table in [`tables/ohfd_tables.json`](tables/ohfd_tables.json) — exact `100 Hz` resolution across `160m–12m`, `10m` CW/Digi/SSB, `6m` CW/SSB/Digi, and `2m` weak-signal `144.000–144.350 MHz`, plus `5/12.5 kHz` FM simplex on `10m`, `6m`, `2m`, and `70cm`; `32,767` = N/A; `32,322..=32,766` reserved/invalid).
+- `bits 22..19` (`4 b`): `mode` (`0=CW`, `1=SSB`, `2=FM`, `3=AM`, `4=OHF500`, `5=OHF2800`, `6=FT8`, `7=FT4`, `8=JS8`, `9=JTTY`, `10=RTTY`, `11=PSK`, `12=OLIVIA/MFSK`, `13=RESERVED`, `14=OTHER/SEE_TEXT` paired with Schema 4 `category=1`, `15=QRT`).
+- `bits 18..0` (`19 b`): `activity_ref` (hex-partitioned):
+  - `0x00000..=0x0FFFF`: POTA `US` (`US-0000`..`US-65535`);
+  - `0x10000..=0x3FFFF`: POTA Top-12 entities (`CA, GB, DE, AU, JP, FR, IT, ES, PL, NL, SE, NZ`, `14 b` park number `0..=16,383`);
+  - `0x40000..=0x4FFFF`: POTA global (`grid6`/callsign-inferred entity or overflow `0..=65,535`);
+  - `0x50000..=0x7BFFF`: SOTA global summit index (`0..=180,223`);
+  - `0x7C000..=0x7EFFF`: WWFF park number (`0..=12,287`);
+  - `0x7F000`: General CQ; `0x7F001..=0x7F004`: `OHF500` Slot `1..=4` rendezvous; `0x7F005`: `OHF2800` rendezvous; `0x7F006`: see paired Schema 4 text; `0x7F007..=0x7FFFE`: reserved; `0x7FFFF`: None/N/A.
 
-### Schema `6` — High-Precision Position & Mobile Telemetry
+### Schema `6` — High-Precision Position & HF Check-In
 - `bits 37..31` (`7 b`): `lat_sub7` (`0..=127`, sub-bin within the 6-char grid's `2.5'` latitude height, ~36 m resolution).
 - `bits 30..24` (`7 b`): `lon_sub7` (`0..=127`, sub-bin within the 6-char grid's `5.0'` longitude width).
-- `bits 23..18` (`6 b`): `course_deg6` (`0..=63`, `course_deg = raw * 360 / 64`, `5.625°` steps).
-- `bits 17..12` (`6 b`): `speed_kt` (`0..=63 kt`, `1 kt` steps).
-- `bits 11..6` (`6 b`): `voltage_mv = 1800 + raw * 60` (`1800..=5580 mV`).
-- `bits 5..0` (`6 b`): `temp_c = raw * 2 - 64` (`-64..=+62 °C` in `2 °C` steps).
+- `bits 23..19` (`5 b`): `course_deg = raw * 12` (`0..=348°` in `12°` steps; `31` = N/A; `30` reserved/invalid).
+- `bits 18..14` (`5 b`): `speed_kt = raw * 2` (`0..=60 kt` in `2 kt` steps; `31` = N/A).
+- `bits 13..9` (`5 b`): `voltage_v = raw * 0.5` (`0.0..=15.0 V` in `0.5 V` steps; `31` = N/A).
+- `bits 8..4` (`5 b`): `temp_c = raw * 4 - 40` (`-40..=+80 °C` in `4 °C` steps; `31` = N/A).
+- `bits 3..0` (`4 b`): `check_in_status` (`0=NONE`, `1=OK`, `2=CAMPED`, `3=MOVING`, `4=DELAYED`, `5=LOW_BATT`, `6=WX_HOLD`, `7=ASSIST`, `8=SOS`, `9..=15` reserved).
 
-### Schema `7` — Raw Experiment / Custom Telemetry
-- `bits 37..0` (`38 b`): `bits38` (uninterpreted cleartext experimental payload; per 47 CFR § 97.113(a)(4) MUST NOT be encrypted).
+### Schema `7` — Sub-Typed Control Plane (`3 b sub_id + 35 b body`)
+- `bits 37..35` (`3 b`): `sub_id`:
+  - **`7.0` (`PageAck` — Wake-On-HF Direct Page & Closed-Loop ACK):** `bits 34..3` (`32 b`) = unhashed 6-char Base-38 `target_call` (`38^6 < 2^32`, 1..6 chars); `bits 2..0` (`3 b`) = `reason` (`0=QSO_REQ`, `1=MAIL_WAITING`, `2=OHF500_NOW`, `3=SKED_NOW`, `4=SPOT_OK`, `5=SPOT_REJECTED`, `6=CHECKIN_OK`, `7=EMCOMM_ACK`).
+  - **`7.1` (`EmcommSitrep` — Grid-Down Situation Report):** `bits 34..31` (`4 b`) `severity` (`0=GREEN..3=RED`); `bits 30..27` (`4 b`) `needs_mask` (`0x1=POWER_OUT`, `0x2=WATER_NEED`, `0x4=MED_NEED`, `0x8=COMMS_ONLY`); `bits 26..23` (`4 b`) `headcount_bucket`; `bits 22..18` (`5 b`) `battery_v` (`0.0..=15.0 V` in `0.5 V` steps, `31`=N/A); `bits 17..3` (`15 b`) `net_freq_idx` (same table as Schema 5); `bits 2..0` (`3 b`) `net_mode` (`0=FM, 1=SSB, 2=CW, 3=OHF500, 4=OHF2800, 5=JS8, 6=WINLINK, 7=OTHER`).
+  - **`7.2` (`ExtendedCall` — 9–11 Char Compound Callsign):** `bits 34..19` (`16 b`) = 3-char Base-38 `call_suffix` appended directly to header `callsign`; `bits 18..11` (`8 b`) = `caps`; `bits 10..0` (`11 b`) = `aux11`.
+  - **`7.3..=7.6` (`Reserved`):** Reserved for post-`v1.0` growth (`bits35`).
+  - **`7.7` (`Raw`):** `bits 34..0` (`35 b`) cleartext experimental payload (per 47 CFR § 97.113(a)(4) MUST NOT be encrypted).
 
 ## 4. Integrity, `Z = 8` QC-LDPC(432, 144), Whitening & Symbol Framing
 

@@ -274,7 +274,7 @@ struct Cli {
     #[arg(long)]
     ohfd_save_captures: bool,
 
-    /// Opt-in APRS-IS iGate upload for `OHFD` schemas 0..=6 and `StreamId::Aprs` TNC2 frames.
+    /// Opt-in APRS-IS iGate upload for `OHFD` schemas 0..=6, 7.2 (`ExtendedCall`), and `StreamId::Aprs` TNC2 frames.
     /// Requires `--aprs-passcode` or `OHF_APRS_PASSCODE` env var (never logged).
     #[arg(long = "aprs-igate", action = ArgAction::SetTrue, overrides_with = "no_aprs_igate")]
     aprs_igate: bool,

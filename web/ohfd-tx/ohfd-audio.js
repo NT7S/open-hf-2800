@@ -13,6 +13,88 @@ export const OHFD_TIERS = [
 ];
 
 export const OHFD_POWER_NA = 127;
+export const OHFD_FREQ_IDX_NA = 0x7fff;
+export const OHFD_POTA_TOP12 = ["CA", "GB", "DE", "AU", "JP", "FR", "IT", "ES", "PL", "NL", "SE", "NZ"];
+
+export function parseActivityRef19(str) {
+  const up = String(str ?? "").trim().toUpperCase();
+  if (!up || up === "NONE") return 0x7ffff;
+  if (up === "CQ") return 0x7f000;
+  if (up === "OHF2800") return 0x7f005;
+  if (up === "SEE_TEXT") return 0x7f006;
+  const mSlot = up.match(/^OHF500-S([1-4])$/);
+  if (mSlot) return 0x7f000 + Number(mSlot[1]);
+  const mSota = up.match(/^SOTA#(\d+)$/);
+  if (mSota) {
+    const id = Number(mSota[1]);
+    if (id <= 180223) return 0x50000 + id;
+  }
+  const mWwff = up.match(/^WWFF-(\d+)$/);
+  if (mWwff) {
+    const n = Number(mWwff[1]);
+    if (n <= 12287) return 0x7c000 + n;
+  }
+  const mPotaG = up.match(/^POTA-(\d+)$/);
+  if (mPotaG) {
+    const n = Number(mPotaG[1]);
+    if (n <= 65535) return 0x40000 + n;
+  }
+  const mPota = up.match(/^([A-Z]{1,2})-(\d+)$/);
+  if (mPota) {
+    const pref = mPota[1];
+    const n = Number(mPota[2]);
+    if ((pref === "US" || pref === "K") && n <= 65535) return n;
+    const idx = OHFD_POTA_TOP12.indexOf(pref);
+    if (idx >= 0) return n <= 16383 ? (0x10000 + (idx << 14) + n) : (0x40000 + (n & 0xffff));
+  }
+  throw new Error(`Unsupported activity reference "${str}" (try US-3186, CA-0123, SOTA#1234, CQ, OHF500-S1)`);
+}
+
+/**
+ * Pure form-to-payload mapper for Schema 7 sub-typed control frames (shared by index.html & tests).
+ */
+export function buildSchema7ControlPayload(fields) {
+  const subId = reqInt(fields.subId ?? 7, "subId", 0, 7);
+  if (subId === 0) {
+    return {
+      subId: 0,
+      targetCall: String(fields.targetCall ?? "").trim(),
+      reason: reqInt(fields.reason ?? 0, "reason", 0, 7),
+    };
+  }
+  if (subId === 1) {
+    const khzRaw = fields.netFreqKhz;
+    const netFreqHz = (khzRaw === null || khzRaw === undefined || String(khzRaw).trim() === "")
+      ? null
+      : Math.round(Number(khzRaw) * 1000);
+    return {
+      subId: 1,
+      severity: reqInt(fields.severity ?? 0, "severity", 0, 15),
+      needsMask: reqInt(fields.needsMask ?? 0, "needsMask", 0, 15),
+      headcountBucket: reqInt(fields.headcountBucket ?? 0, "headcountBucket", 0, 15),
+      batteryDv: (fields.batteryDv === null || fields.batteryDv === undefined || String(fields.batteryDv).trim() === "")
+        ? null
+        : reqInt(fields.batteryDv, "batteryDv", 0, 150),
+      netFreqHz,
+      netMode: reqInt(fields.netMode ?? 0, "netMode", 0, 7),
+    };
+  }
+  if (subId === 2) {
+    return {
+      subId: 2,
+      suffix3: String(fields.suffix3 ?? "").trim(),
+      caps: reqInt(fields.caps ?? 0, "caps", 0, 255),
+      aux11: reqInt(fields.aux11 ?? 0, "aux11", 0, 2047),
+    };
+  }
+  if (subId === 7) {
+    return {
+      subId: 7,
+      rawHex: String(fields.rawHex ?? "").trim(),
+    };
+  }
+  throw new Error(`Schema 7.${subId} is reserved`);
+}
 
 const ERR_NAMES = {
   [-1]: "Invalid argument (check SSID 0..15, schema 0..7, tier 0..2)",
@@ -95,27 +177,52 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
         writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.tag || "");
         rc = ex.ohfd_wasm_payload_beacon(reqInt(p.caps ?? 0, "caps", 0, 255));
         break;
-      case 1: // Balloon
+      case 1: { // Balloon (SondeHub gps_even_sec + 20m/120m piecewise alt)
+        const hasSec = p.gpsEvenSec !== null && p.gpsEvenSec !== undefined && p.gpsEvenSec !== "";
+        let gpsEvenSec = -1;
+        if (hasSec) {
+          if (p.gpsStale) throw new Error("gpsStale conflicts with gpsEvenSec");
+          if (p.gpsLive === false) throw new Error("gpsLive=false conflicts with gpsEvenSec");
+          gpsEvenSec = reqInt(p.gpsEvenSec, "gpsEvenSec", 0, 58);
+          if ((gpsEvenSec & 1) !== 0) {
+            throw new Error("gpsEvenSec must be an even integer in 0..58");
+          }
+        } else if (p.gpsLive) {
+          throw new Error("gpsEvenSec (even 0..58) is required when gpsLive is true");
+        } else if (p.gpsStale) {
+          gpsEvenSec = -2;
+        }
         rc = ex.ohfd_wasm_payload_balloon(
+          gpsEvenSec,
           optInt(p.grid8Suffix, "grid8Suffix", 0, 99, -1),
-          optInt(p.altitudeM, "altitudeM", 0, 30660, -1),
-          optInt(p.tempC, "tempC", -64, 62, -128),
+          optInt(p.altitudeM, "altitudeM", 0, 42640, -1),
+          optInt(p.tempC, "tempC", -70, 54, -128),
           optInt(p.voltageMv, "voltageMv", 1800, 5520, -1),
-          optInt(p.speedKt, "speedKt", 0, 150, -1),
-          p.gpsLive ? 1 : 0,
-          reqInt(p.statusBits ?? 0, "statusBits", 0, 3)
+          optInt(p.speedKt, "speedKt", 0, 168, -1)
         );
         break;
-      case 2: // Weather
+      }
+      case 2: { // Weather (0.5 C temp, 930..1056 hPa, 5-bit alarms)
+        let tempTenthsC = -32768;
+        if (p.tempTenthsC !== null && p.tempTenthsC !== undefined && p.tempTenthsC !== "") {
+          tempTenthsC = reqInt(p.tempTenthsC, "tempTenthsC", -450, 820);
+        } else if (p.tempC !== null && p.tempC !== undefined && p.tempC !== "") {
+          const ft = Number(p.tempC);
+          if (!Number.isFinite(ft) || ft < -45.0 || ft > 82.0) {
+            throw new Error("tempC must be in -45.0..82.0");
+          }
+          tempTenthsC = Math.round(ft * 10);
+        }
         rc = ex.ohfd_wasm_payload_weather(
           optInt(p.voltageDv, "voltageDv", 0, 252, -1),
-          optInt(p.tempC, "tempC", -45, 81, -128),
-          optInt(p.pressureHpa, "pressureHpa", 920, 1046, -1),
+          tempTenthsC,
+          optInt(p.pressureHpa, "pressureHpa", 930, 1056, -1),
           optInt(p.humidityPct, "humidityPct", 0, 100, -1),
           optInt(p.windKt, "windKt", 0, 60, -1),
-          reqInt(p.alarmFlags ?? 0, "alarmFlags", 0, 63)
+          reqInt(p.alarmFlags ?? 0, "alarmFlags", 0, 31)
         );
         break;
+      }
       case 3: { // APRS Telemetry
         const ch = p.ch || [0, 0, 0, 0];
         rc = ex.ohfd_wasm_payload_aprs_telem(
@@ -131,35 +238,80 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
         writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.text || "");
         rc = ex.ohfd_wasm_payload_short_text(reqInt(p.category ?? 0, "category", 0, 3));
         break;
-      case 5: // Extended Call
-        writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.suffix3 || "");
-        rc = ex.ohfd_wasm_payload_extended_call(
-          reqInt(p.caps ?? 0, "caps", 0, 255),
-          reqInt(p.aux14 ?? 0, "aux14", 0, 16383)
-        );
+      case 5: { // Self-Spot & Rendezvous
+        let freqIdx = OHFD_FREQ_IDX_NA;
+        if (p.freqIdx !== null && p.freqIdx !== undefined && p.freqIdx !== "") {
+          freqIdx = reqInt(p.freqIdx, "freqIdx", 0, 32321);
+        } else if (p.freqHz !== null && p.freqHz !== undefined && p.freqHz !== "") {
+          const hz = reqInt(Math.round(Number(p.freqHz)), "freqHz", 1800000, 450000000);
+          freqIdx = ex.ohfd_wasm_freq_hz_to_idx(hz) >>> 0;
+          if (freqIdx === OHFD_FREQ_IDX_NA) {
+            throw new Error(`Frequency ${hz} Hz is outside the OHFD cross-band table`);
+          }
+        }
+        const mode = reqInt(p.mode ?? 0, "mode", 0, 15);
+        const actRef = (p.activityRef !== null && p.activityRef !== undefined && p.activityRef !== "")
+          ? reqInt(p.activityRef, "activityRef", 0, 0x7ffff)
+          : parseActivityRef19(p.activity ?? "CQ");
+        rc = ex.ohfd_wasm_payload_self_spot(freqIdx, mode, actRef);
         break;
-      case 6: // Precision Pos
+      }
+      case 6: // Precision Pos + HF Check-In
         rc = ex.ohfd_wasm_payload_precision_pos(
           reqInt(p.latSub7 ?? 0, "latSub7", 0, 127),
           reqInt(p.lonSub7 ?? 0, "lonSub7", 0, 127),
-          reqInt(p.courseDeg6 ?? 0, "courseDeg6", 0, 63),
-          reqInt(p.speedKt ?? 0, "speedKt", 0, 63),
-          reqInt(p.voltageMv ?? 3600, "voltageMv", 1800, 5580),
-          reqInt(p.tempC ?? 20, "tempC", -64, 62)
+          optInt(p.courseDeg, "courseDeg", 0, 359, -1),
+          optInt(p.speedKt, "speedKt", 0, 60, -1),
+          optInt(p.voltageDv, "voltageDv", 0, 150, -1),
+          optInt(p.tempC, "tempC", -40, 80, -128),
+          reqInt(p.checkInStatus ?? 0, "checkInStatus", 0, 8)
         );
         break;
-      case 7: { // Raw 38-bit hex
-        const hexClean = String(p.rawHex ?? "").trim().replace(/^0x/i, "");
-        if (!/^[0-9a-fA-F]{1,10}$/.test(hexClean)) {
-          throw new Error("Raw payload must be 1..10 hex digits (<= 0x3FFFFFFFFF)");
+      case 7: { // Sub-Typed Control Plane (7.0 Page/ACK, 7.1 EmComm, 7.2 ExtendedCall, 7.7 Raw35)
+        const subId = reqInt(p.subId ?? 7, "subId", 0, 7);
+        if (subId === 0) {
+          writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.targetCall || "");
+          rc = ex.ohfd_wasm_payload_page_ack(reqInt(p.reason ?? 0, "reason", 0, 7));
+        } else if (subId === 1) {
+          let netFreqIdx = OHFD_FREQ_IDX_NA;
+          if (p.netFreqIdx !== null && p.netFreqIdx !== undefined && p.netFreqIdx !== "") {
+            netFreqIdx = reqInt(p.netFreqIdx, "netFreqIdx", 0, 32321);
+          } else if (p.netFreqHz !== null && p.netFreqHz !== undefined && p.netFreqHz !== "") {
+            const hz = reqInt(Math.round(Number(p.netFreqHz)), "netFreqHz", 1800000, 450000000);
+            netFreqIdx = ex.ohfd_wasm_freq_hz_to_idx(hz) >>> 0;
+            if (netFreqIdx === OHFD_FREQ_IDX_NA) {
+              throw new Error(`Net frequency ${hz} Hz is outside the OHFD cross-band table`);
+            }
+          }
+          rc = ex.ohfd_wasm_payload_emcomm_sitrep(
+            reqInt(p.severity ?? 0, "severity", 0, 15),
+            reqInt(p.needsMask ?? 0, "needsMask", 0, 15),
+            reqInt(p.headcountBucket ?? 0, "headcountBucket", 0, 15),
+            optInt(p.batteryDv, "batteryDv", 0, 150, -1),
+            netFreqIdx,
+            reqInt(p.netMode ?? 0, "netMode", 0, 7)
+          );
+        } else if (subId === 2) {
+          writeCString(mem, ex.ohfd_wasm_str_ptr(), 32, p.suffix3 || "");
+          rc = ex.ohfd_wasm_payload_extended_call(
+            reqInt(p.caps ?? 0, "caps", 0, 255),
+            reqInt(p.aux11 ?? 0, "aux11", 0, 2047)
+          );
+        } else if (subId === 7) {
+          const hexClean = String(p.rawHex ?? "").trim().replace(/^0x/i, "");
+          if (!/^[0-9a-fA-F]{1,9}$/.test(hexClean)) {
+            throw new Error("Raw 35-bit payload must be 1..9 hex digits (<= 0x7FFFFFFFF)");
+          }
+          const big = BigInt("0x" + hexClean);
+          if (big > 0x7FFFFFFFFn) {
+            throw new Error("Raw payload exceeds 35 bits (max 0x7FFFFFFFF)");
+          }
+          const lo32 = Number(big & 0xFFFFFFFFn);
+          const hi3 = Number((big >> 32n) & 0x07n);
+          rc = ex.ohfd_wasm_payload_raw35(lo32, hi3);
+        } else {
+          throw new Error(`Schema 7.${subId} is reserved`);
         }
-        const big = BigInt("0x" + hexClean);
-        if (big > 0x3FFFFFFFFFn) {
-          throw new Error("Raw payload exceeds 38 bits (max 0x3FFFFFFFFF)");
-        }
-        const lo32 = Number(big & 0xFFFFFFFFn);
-        const hi6 = Number((big >> 32n) & 0x3Fn);
-        rc = ex.ohfd_wasm_payload_raw(lo32, hi6);
         break;
       }
       default:
@@ -345,35 +497,54 @@ int rc = jtencode.${fn}(${call}, ${grid}, ${pwr}, syms, ${ssid}, ${seq}, 0x${Num
   let buildLine = "";
   const schemaConst = [
     "OHFD_SCHEMA_BEACON", "OHFD_SCHEMA_BALLOON", "OHFD_SCHEMA_WEATHER", "OHFD_SCHEMA_APRS_TELEM",
-    "OHFD_SCHEMA_SHORT_TEXT", "OHFD_SCHEMA_EXTENDED_CALL", "OHFD_SCHEMA_PRECISION_POS", "OHFD_SCHEMA_RAW",
+    "OHFD_SCHEMA_SHORT_TEXT", "OHFD_SCHEMA_SELF_SPOT", "OHFD_SCHEMA_PRECISION_POS", "OHFD_SCHEMA_CONTROL",
   ][schema];
 
   if (schema === 1) {
+    const gpsSec = p.gpsEvenSec == null || p.gpsEvenSec === "" ? (p.gpsStale ? -2 : -1) : Number(p.gpsEvenSec);
     const g8 = p.grid8Suffix == null || p.grid8Suffix === "" ? -1 : Number(p.grid8Suffix);
     const alt = p.altitudeM == null || p.altitudeM === "" ? -1 : Number(p.altitudeM);
     const tmp = p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC);
     const mv = p.voltageMv == null || p.voltageMv === "" ? -1 : Number(p.voltageMv);
     const spd = p.speedKt == null || p.speedKt === "" ? -1 : Number(p.speedKt);
-    buildLine = `ohfd_payload_balloon(${g8}, ${alt}, ${tmp}, ${mv}, ${spd}, ${p.gpsLive ? 1 : 0}, ${Number(p.statusBits ?? 0)}, &p38);`;
+    buildLine = `ohfd_payload_balloon(${gpsSec}, ${g8}, ${alt}, ${tmp}, ${mv}, ${spd}, &p38);`;
   } else if (schema === 2) {
     const dv = p.voltageDv == null || p.voltageDv === "" ? -1 : Number(p.voltageDv);
-    const tmp = p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC);
+    const tmp10 = p.tempC == null || p.tempC === "" ? -32768 : Math.round(Number(p.tempC) * 10);
     const hpa = p.pressureHpa == null || p.pressureHpa === "" ? -1 : Number(p.pressureHpa);
     const hum = p.humidityPct == null || p.humidityPct === "" ? -1 : Number(p.humidityPct);
     const wnd = p.windKt == null || p.windKt === "" ? -1 : Number(p.windKt);
-    buildLine = `ohfd_payload_weather(${dv}, ${tmp}, ${hpa}, ${hum}, ${wnd}, 0x${Number(p.alarmFlags ?? 0).toString(16).padStart(2, "0")}u, &p38);`;
+    buildLine = `ohfd_payload_weather(${dv}, ${tmp10}, ${hpa}, ${hum}, ${wnd}, 0x${Number(p.alarmFlags ?? 0).toString(16).padStart(2, "0")}u, &p38);`;
   } else if (schema === 3) {
     const ch = p.ch || [0, 0, 0, 0];
     buildLine = `uint8_t ch[4] = { ${Number(ch[0] ?? 0)}, ${Number(ch[1] ?? 0)}, ${Number(ch[2] ?? 0)}, ${Number(ch[3] ?? 0)} };\nohfd_payload_aprs_telem(ch, 0x${Number(p.digitalBits ?? 0).toString(16).padStart(2, "0")}u, &p38);`;
   } else if (schema === 4) {
     buildLine = `ohfd_payload_short_text(${Number(p.category ?? 0)}u, ${JSON.stringify(p.text || "")}, &p38);`;
   } else if (schema === 5) {
-    buildLine = `ohfd_payload_extended_call(${JSON.stringify(p.suffix3 || "")}, 0x${Number(p.caps ?? 0).toString(16).padStart(2, "0")}u, 0x${Number(p.aux14 ?? 0).toString(16)}u, &p38);`;
+    const hz = p.freqHz ? `${Math.round(Number(p.freqHz))}u` : "0u";
+    let actExpr = "OHFD_ACT_CQ";
+    try { actExpr = `0x${parseActivityRef19(p.activity ?? "CQ").toString(16).toUpperCase()}u`; } catch {}
+    buildLine = `ohfd_payload_self_spot(ohfd_freq_hz_to_idx(${hz}), ${Number(p.mode ?? 0)}u, ${actExpr}, &p38);`;
   } else if (schema === 6) {
-    buildLine = `ohfd_payload_precision_pos(${Number(p.latSub7 ?? 0)}u, ${Number(p.lonSub7 ?? 0)}u, ${Number(p.courseDeg6 ?? 0)}u, ${Number(p.speedKt ?? 0)}u, ${Number(p.voltageMv ?? 3600)}u, ${Number(p.tempC ?? 20)}, &p38);`;
+    const crs = p.courseDeg == null || p.courseDeg === "" ? -1 : Number(p.courseDeg);
+    const spd = p.speedKt == null || p.speedKt === "" ? -1 : Number(p.speedKt);
+    const dv = p.voltageDv == null || p.voltageDv === "" ? -1 : Number(p.voltageDv);
+    const tmp = p.tempC == null || p.tempC === "" ? -128 : Number(p.tempC);
+    buildLine = `ohfd_payload_precision_pos(${Number(p.latSub7 ?? 0)}u, ${Number(p.lonSub7 ?? 0)}u, ${crs}, ${spd}, ${dv}, ${tmp}, ${Number(p.checkInStatus ?? 0)}u, &p38);`;
   } else {
-    const cleanHex = String(p.rawHex || "0").trim().replace(/^0x/i, "") || "0";
-    buildLine = `p38 = 0x${cleanHex.toUpperCase()}ULL;`;
+    const subId = Number(p.subId ?? 7);
+    if (subId === 0) {
+      buildLine = `ohfd_payload_page_ack(${JSON.stringify(p.targetCall || "N0CALL")}, ${Number(p.reason ?? 0)}u, &p38);`;
+    } else if (subId === 1) {
+      const hz = p.netFreqHz ? `ohfd_freq_hz_to_idx(${Math.round(Number(p.netFreqHz))}u)` : "OHFD_FREQ_IDX_NA";
+      const batt = p.batteryDv == null || p.batteryDv === "" ? -1 : Number(p.batteryDv);
+      buildLine = `ohfd_payload_emcomm_sitrep(${Number(p.severity ?? 0)}u, ${Number(p.needsMask ?? 0)}u, ${Number(p.headcountBucket ?? 0)}u, ${batt}, ${hz}, ${Number(p.netMode ?? 0)}u, &p38);`;
+    } else if (subId === 2) {
+      buildLine = `ohfd_payload_extended_call(${JSON.stringify(p.suffix3 || "")}, 0x${Number(p.caps ?? 0).toString(16).padStart(2, "0")}u, 0x${Number(p.aux11 ?? 0).toString(16)}u, &p38);`;
+    } else {
+      const cleanHex = String(p.rawHex || "0").trim().replace(/^0x/i, "") || "0";
+      buildLine = `ohfd_payload_raw35(0x${cleanHex.toUpperCase()}ULL, &p38);`;
+    }
   }
 
   return `#include <JTEncode.h>

@@ -583,7 +583,7 @@ mod tests {
             power_dbm: Some(10),
             seq: 1,
             schema: 1,
-            payload: json!({"kind":"balloon","altitude_m":11000,"temp_c":-30}),
+            payload: json!({"kind":"balloon","gps_even_sec":0,"gps_live":true,"altitude_m":11000,"temp_c":-30}),
             raw_hex: "00".repeat(15),
         };
         igate.submit_ohfd(ev.clone());
@@ -703,7 +703,7 @@ mod tests {
             power_dbm: Some(10),
             seq,
             schema: 1,
-            payload: json!({"kind":"balloon","altitude_m":1000 + u64::from(seq) * 100}),
+            payload: json!({"kind":"balloon","gps_even_sec":0,"gps_live":true,"altitude_m":1000 + u64::from(seq) * 100}),
             raw_hex: "00".repeat(15),
         }
     }

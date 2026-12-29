@@ -26,8 +26,10 @@ use ohf_igate::{
     OhfdDirectoryClient, PskForwardFn,
 };
 use ohf_phy::{
-    decode_ohfd_baseband, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload,
-    OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
+    decode_ohfd_baseband, ohfd_checkin_status_label, ohfd_emcomm_net_mode_label,
+    ohfd_idx_to_band_freq_hz, ohfd_page_ack_reason_label, pack_ohfd_frame, OhfdBalloonGpsTime,
+    OhfdControlPayload, OhfdDecodeResult, OhfdDecoderStage, OhfdPayload, OhfdRxConfig, OhfdTier,
+    OHFD_BASEBAND_FS_HZ, OHFD_DEFAULT_CENTER_HZ,
 };
 use ohf_proto::pskreporter::{extract_base_call, is_valid_callsign};
 use serde_json::{json, Value};
@@ -374,29 +376,29 @@ fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
             (0, json!({ "kind": "beacon", "caps": caps, "tag": tag }))
         }
         OhfdPayload::Balloon {
+            gps_time,
             grid8_suffix,
             altitude_m,
             temp_c,
             voltage_mv,
             speed_kt,
-            gps_live,
-            status_bits,
         } => (
             1,
             json!({
                 "kind": "balloon",
+                "gps_even_sec": gps_time.even_sec(),
+                "gps_live": gps_time.is_live(),
+                "gps_stale": matches!(gps_time, OhfdBalloonGpsTime::Stale),
                 "grid8_suffix": grid8_suffix,
                 "altitude_m": altitude_m,
                 "temp_c": temp_c,
                 "voltage_mv": voltage_mv,
                 "speed_kt": speed_kt,
-                "gps_live": gps_live,
-                "status_bits": status_bits,
             }),
         ),
         OhfdPayload::Weather {
             voltage_dv,
-            temp_c,
+            temp_tenths_c,
             pressure_hpa,
             humidity_pct,
             wind_kt,
@@ -406,7 +408,7 @@ fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
             json!({
                 "kind": "weather",
                 "voltage_v": voltage_dv.map(|d| (d as f64) / 10.0),
-                "temp_c": temp_c,
+                "temp_c": temp_tenths_c.map(|t| (t as f64) / 10.0),
                 "pressure_hpa": pressure_hpa,
                 "humidity_pct": humidity_pct,
                 "wind_kt": wind_kt,
@@ -421,42 +423,114 @@ fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
             4,
             json!({ "kind": "short_text", "category": category, "text": text }),
         ),
-        OhfdPayload::ExtendedCall {
-            call_suffix,
-            caps,
-            aux14,
-        } => (
-            5,
-            json!({
-                "kind": "extended_call",
-                "call_suffix": call_suffix,
-                "caps": caps,
-                "aux14": aux14,
-            }),
-        ),
+        OhfdPayload::SelfSpot {
+            freq_idx,
+            mode,
+            activity,
+        } => {
+            let (band, freq_hz) = match freq_idx.and_then(ohfd_idx_to_band_freq_hz) {
+                Some((b, f)) => (Some(b), Some(f)),
+                None => (None, None),
+            };
+            (
+                5,
+                json!({
+                    "kind": "self_spot",
+                    "freq_idx": freq_idx,
+                    "freq_hz": freq_hz,
+                    "band": band,
+                    "mode_id": mode.as_u8(),
+                    "mode": mode.label(),
+                    "activity_ref": activity.pack_19().unwrap_or(0x7FFFF),
+                    "activity": activity.display_ref(),
+                }),
+            )
+        }
         OhfdPayload::PrecisionPos {
             lat_sub7,
             lon_sub7,
-            course_deg6,
+            course_deg,
             speed_kt,
-            voltage_mv,
+            voltage_dv,
             temp_c,
+            check_in_status,
         } => (
             6,
             json!({
                 "kind": "precision_pos",
                 "lat_sub7": lat_sub7,
                 "lon_sub7": lon_sub7,
-                "course_deg6": course_deg6,
+                "course_deg": course_deg,
                 "speed_kt": speed_kt,
-                "voltage_mv": voltage_mv,
+                "voltage_v": voltage_dv.map(|d| (d as f64) / 10.0),
                 "temp_c": temp_c,
+                "check_in_status": check_in_status,
+                "check_in_status_label": ohfd_checkin_status_label(*check_in_status),
             }),
         ),
-        OhfdPayload::Raw { bits38 } => (
-            7,
-            json!({ "kind": "raw", "bits38_hex": format!("0x{bits38:010X}") }),
-        ),
+        OhfdPayload::Control(ctrl) => {
+            let val = match ctrl {
+                OhfdControlPayload::PageAck {
+                    target_call,
+                    reason,
+                } => json!({
+                    "kind": "page_ack",
+                    "sub_id": 0,
+                    "target_call": target_call,
+                    "reason": reason,
+                    "reason_label": ohfd_page_ack_reason_label(*reason),
+                }),
+                OhfdControlPayload::EmcommSitrep {
+                    severity,
+                    needs_mask,
+                    headcount_bucket,
+                    battery_dv,
+                    net_freq_idx,
+                    net_mode,
+                } => {
+                    let (net_band, net_freq_hz) =
+                        match net_freq_idx.and_then(ohfd_idx_to_band_freq_hz) {
+                            Some((b, f)) => (Some(b), Some(f)),
+                            None => (None, None),
+                        };
+                    json!({
+                        "kind": "emcomm_sitrep",
+                        "sub_id": 1,
+                        "severity": severity,
+                        "needs_mask": needs_mask,
+                        "headcount_bucket": headcount_bucket,
+                        "battery_v": battery_dv.map(|d| (d as f64) / 10.0),
+                        "net_freq_idx": net_freq_idx,
+                        "net_freq_hz": net_freq_hz,
+                        "net_band": net_band,
+                        "net_mode": net_mode,
+                        "net_mode_label": ohfd_emcomm_net_mode_label(*net_mode),
+                    })
+                }
+                OhfdControlPayload::ExtendedCall {
+                    call_suffix,
+                    caps,
+                    aux11,
+                } => json!({
+                    "kind": "extended_call",
+                    "sub_id": 2,
+                    "call_suffix": call_suffix,
+                    "caps": caps,
+                    "aux11": aux11,
+                }),
+                OhfdControlPayload::Reserved { sub_id, bits35 } => json!({
+                    "kind": "control_reserved",
+                    "sub_id": sub_id,
+                    "bits35_hex": format!("0x{bits35:09X}"),
+                }),
+                OhfdControlPayload::Raw { bits35 } => json!({
+                    "kind": "raw",
+                    "sub_id": 7,
+                    "bits35_hex": format!("0x{bits35:09X}"),
+                }),
+            };
+            (7, val)
+        }
     }
 }
 
@@ -3628,12 +3702,13 @@ mod tests {
 
     #[test]
     fn schema7_and_stage_label_match_ohf_modemd() {
-        let (schema, val) = ohfd_payload_to_json(&OhfdPayload::Raw {
-            bits38: 0x2A_55AA_1234,
-        });
+        let (schema, val) = ohfd_payload_to_json(&OhfdPayload::Control(OhfdControlPayload::Raw {
+            bits35: 0x5_55AA_1234,
+        }));
         assert_eq!(schema, 7);
         assert_eq!(val["kind"], "raw");
-        assert_eq!(val["bits38_hex"], "0x2A55AA1234");
+        assert_eq!(val["sub_id"], 7);
+        assert_eq!(val["bits35_hex"], "0x555AA1234");
         assert_eq!(stage_label(OhfdDecoderStage::Bp), "BP");
         assert_eq!(stage_label(OhfdDecoderStage::Osd(2)), "OSD2");
     }

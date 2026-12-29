@@ -236,9 +236,11 @@
     <section class="card">
       <h2>1. Frame &amp; Payload</h2>
       <div class="presets">
+        <button class="btn small" data-preset="selfspot">POTA Self-Spot (Schema 5)</button>
         <button class="btn small" data-preset="pota">POTA QRP Beacon</button>
         <button class="btn small" data-preset="weather">Solar Weather (Schema 2)</button>
         <button class="btn small" data-preset="balloon">Pico-Balloon (Schema 1)</button>
+        <button class="btn small" data-preset="checkin">HF Check-In (Schema 6)</button>
         <button class="btn small" data-preset="submw">Sub-Milliwatt (-10 dBm)</button>
         <button class="btn small" data-preset="text">Short Text (Schema 4)</button>
       </div>
@@ -272,13 +274,13 @@
         <label>Payload Schema (0..7)
           <select id="schema">
             <option value="0">Schema 0 — Propagation Beacon (caps + 5-char tag)</option>
-            <option value="1">Schema 1 — High-Altitude Balloon / Mobile Tracker</option>
-            <option value="2">Schema 2 — Weather / Solar Site Monitor</option>
+            <option value="1">Schema 1 — High-Altitude Balloon (SondeHub UTC + 20m alt)</option>
+            <option value="2">Schema 2 — Weather / Solar Site (0.5&deg;C + 930–1056 hPa)</option>
             <option value="3">Schema 3 — APRS T# Telemetry (4 ch + 6 dig)</option>
             <option value="4">Schema 4 — Short Text / POTA / SOTA (6 chars)</option>
-            <option value="5">Schema 5 — Extended Callsign (chars 9..11)</option>
-            <option value="6">Schema 6 — High-Precision Position</option>
-            <option value="7">Schema 7 — Raw 38-bit Hex</option>
+            <option value="5">Schema 5 — Cross-Band Self-Spot &amp; Rendezvous (POTA/SOTA)</option>
+            <option value="6">Schema 6 — Precision Position &amp; HF Check-In</option>
+            <option value="7">Schema 7 — Control Plane (Page/ACK, EmComm, ExtCall, Raw)</option>
           </select>
         </label>
 
@@ -302,15 +304,15 @@
         <!-- Schema 1 -->
         <div id="pane-1" class="schema-pane hidden" style="margin-top:0.65rem;">
           <div class="grid-3">
+            <label>GPS Even Sec (0..58 or blank)<input id="s1-sec" type="number" min="0" max="58" step="2" value="46" /></label>
             <label>Grid8 Suffix (0..99)<input id="s1-g8" type="number" min="0" max="99" value="47" /></label>
-            <label>Altitude (m)<input id="s1-alt" type="number" min="0" max="30660" value="12360" /></label>
-            <label>Temp (&deg;C)<input id="s1-temp" type="number" min="-64" max="62" value="-48" /></label>
+            <label>Altitude (m, 0..42640)<input id="s1-alt" type="number" min="0" max="42640" value="12360" /></label>
+            <label>Temp (&deg;C, -70..54)<input id="s1-temp" type="number" min="-70" max="54" value="-48" /></label>
             <label>Voltage (mV)<input id="s1-mv" type="number" min="1800" max="5520" value="3600" /></label>
-            <label>Speed (kt)<input id="s1-spd" type="number" min="0" max="150" value="65" /></label>
-            <label>Status (0..3)<input id="s1-st" type="number" min="0" max="3" value="1" /></label>
+            <label>Speed (kt, 0..168)<input id="s1-spd" type="number" min="0" max="168" value="84" /></label>
           </div>
           <label style="flex-direction:row;align-items:center;gap:0.4rem;margin-top:0.45rem;color:var(--text);">
-            <input id="s1-gps" type="checkbox" checked /> Live GPS Fix
+            <input id="s1-stale" type="checkbox" /> Stale/Cached GPS Fix (when sec blank)
           </label>
         </div>
 
@@ -318,11 +320,11 @@
         <div id="pane-2" class="schema-pane hidden" style="margin-top:0.65rem;">
           <div class="grid-3">
             <label>Voltage (dV, 48=4.8V)<input id="s2-dv" type="number" min="0" max="252" value="48" /></label>
-            <label>Temp (&deg;C)<input id="s2-temp" type="number" min="-45" max="81" value="14" /></label>
-            <label>Pressure (hPa)<input id="s2-hpa" type="number" min="920" max="1046" value="1016" /></label>
+            <label>Temp (&deg;C, 0.5&deg; step)<input id="s2-temp" type="number" min="-45" max="82" step="0.5" value="14.5" /></label>
+            <label>Pressure (hPa, 930..1056)<input id="s2-hpa" type="number" min="930" max="1056" value="1016" /></label>
             <label>Humidity (%)<input id="s2-hum" type="number" min="0" max="100" value="62" /></label>
             <label>Wind (kt)<input id="s2-wind" type="number" min="0" max="60" value="6" /></label>
-            <label>Alarm Flags (0..63)<input id="s2-alm" type="number" min="0" max="63" value="2" /></label>
+            <label>Alarm Flags (0..31)<input id="s2-alm" type="number" min="0" max="31" value="2" /></label>
           </div>
         </div>
 
@@ -355,29 +357,123 @@
         <!-- Schema 5 -->
         <div id="pane-5" class="schema-pane hidden" style="margin-top:0.65rem;">
           <div class="grid-3">
-            <label>Suffix (1..3 chars)<input id="s5-suf" type="text" maxlength="3" value="B/P" /></label>
-            <label>Caps (0..255)<input id="s5-caps" type="number" min="0" max="255" value="1" /></label>
-            <label>Aux14 (0..16383)<input id="s5-aux" type="number" min="0" max="16383" value="0" /></label>
+            <label>Spot Freq (kHz, 0.1 step)<input id="s5-khz" type="number" step="0.1" value="14062.3" /></label>
+            <label>Mode
+              <select id="s5-mode">
+                <option value="0" selected>0 — CW</option>
+                <option value="1">1 — SSB</option>
+                <option value="2">2 — FM</option>
+                <option value="3">3 — AM</option>
+                <option value="4">4 — OHF500</option>
+                <option value="5">5 — OHF2800</option>
+                <option value="6">6 — FT8</option>
+                <option value="7">7 — FT4</option>
+                <option value="8">8 — JS8</option>
+                <option value="9">9 — JTTY</option>
+                <option value="10">10 — RTTY</option>
+                <option value="11">11 — PSK</option>
+                <option value="12">12 — OLIVIA/MFSK</option>
+                <option value="14">14 — OTHER (see Schema 4)</option>
+                <option value="15">15 — QRT</option>
+              </select>
+            </label>
+            <label>Activity Ref (US-3186 / CQ / OHF500-S1)<input id="s5-act" type="text" value="US-3186" /></label>
           </div>
         </div>
 
         <!-- Schema 6 -->
         <div id="pane-6" class="schema-pane hidden" style="margin-top:0.65rem;">
           <div class="grid-3">
+            <label>Check-In Status
+              <select id="s6-cis">
+                <option value="0">0 — NONE (Position only)</option>
+                <option value="1" selected>1 — OK (All OK)</option>
+                <option value="2">2 — CAMPED</option>
+                <option value="3">3 — MOVING</option>
+                <option value="4">4 — DELAYED</option>
+                <option value="5">5 — LOW_BATT</option>
+                <option value="6">6 — WX_HOLD</option>
+                <option value="7">7 — ASSIST</option>
+                <option value="8">8 — SOS</option>
+              </select>
+            </label>
             <label>Lat Sub7 (0..127)<input id="s6-lat" type="number" min="0" max="127" value="64" /></label>
             <label>Lon Sub7 (0..127)<input id="s6-lon" type="number" min="0" max="127" value="64" /></label>
-            <label>Course6 (0..63)<input id="s6-crs" type="number" min="0" max="63" value="18" /></label>
-            <label>Speed (0..63 kt)<input id="s6-spd" type="number" min="0" max="63" value="12" /></label>
-            <label>Voltage (mV)<input id="s6-mv" type="number" min="1800" max="5580" value="4100" /></label>
-            <label>Temp (&deg;C)<input id="s6-temp" type="number" min="-64" max="62" value="18" /></label>
+            <label>Course (0..359&deg;)<input id="s6-crs" type="number" min="0" max="359" value="264" /></label>
+            <label>Speed (0..60 kt)<input id="s6-spd" type="number" min="0" max="60" value="12" /></label>
+            <label>Voltage (dV, 125=12.5V)<input id="s6-dv" type="number" min="0" max="150" value="125" /></label>
+            <label>Temp (&deg;C, -40..80)<input id="s6-temp" type="number" min="-40" max="80" value="16" /></label>
           </div>
         </div>
 
         <!-- Schema 7 -->
         <div id="pane-7" class="schema-pane hidden" style="margin-top:0.65rem;">
-          <label>Raw 38-bit Hex (max 10 hex digits)
-            <input id="s7-hex" type="text" maxlength="10" value="2a55aa1234" />
-          </label>
+          <div class="grid">
+            <label>Control Sub-Type
+              <select id="s7-sub">
+                <option value="0">7.0 — Page / Closed-Loop ACK</option>
+                <option value="1">7.1 — EmComm SitRep</option>
+                <option value="2">7.2 — Extended Callsign (9..11)</option>
+                <option value="7" selected>7.7 — Raw 35-bit Hex</option>
+              </select>
+            </label>
+          </div>
+          <div id="s7-pane-0" class="s7-subpane hidden grid" style="margin-top:0.5rem;">
+            <label>Target Callsign (1..6 chars)<input id="s7-target" type="text" maxlength="6" value="N0CALL" /></label>
+            <label>Reason
+              <select id="s7-reason">
+                <option value="0">0 — QSO_REQ</option>
+                <option value="1">1 — MAIL_WAITING</option>
+                <option value="2">2 — OHF500_NOW</option>
+                <option value="3">3 — SKED_NOW</option>
+                <option value="4" selected>4 — SPOT_OK</option>
+                <option value="5">5 — SPOT_REJECTED</option>
+                <option value="6">6 — CHECKIN_OK</option>
+                <option value="7">7 — EMCOMM_ACK</option>
+              </select>
+            </label>
+          </div>
+          <div id="s7-pane-1" class="s7-subpane hidden" style="margin-top:0.5rem;">
+            <div class="grid-3">
+              <label>Severity
+                <select id="s7-sev">
+                  <option value="0">0 — GREEN</option>
+                  <option value="1">1 — YELLOW</option>
+                  <option value="2" selected>2 — ORANGE</option>
+                  <option value="3">3 — RED</option>
+                </select>
+              </label>
+              <label>Headcount Bucket (0..15)<input id="s7-hc" type="number" min="0" max="15" value="4" /></label>
+              <label>Battery (dV, 120=12.0V)<input id="s7-batt" type="number" min="0" max="150" value="120" /></label>
+              <label>Local Net Freq (kHz)<input id="s7-net-khz" type="number" step="0.1" value="146520.0" /></label>
+              <label>Local Net Mode
+                <select id="s7-net-mode">
+                  <option value="0" selected>0 — FM</option>
+                  <option value="1">1 — SSB</option>
+                  <option value="2">2 — CW</option>
+                  <option value="3">3 — OHF500</option>
+                  <option value="4">4 — OHF2800</option>
+                  <option value="5">5 — JS8</option>
+                  <option value="6">6 — WINLINK</option>
+                  <option value="7">7 — OTHER</option>
+                </select>
+              </label>
+            </div>
+            <div class="cap-grid" style="margin-top:0.45rem;">
+              <label><input type="checkbox" class="s7-need" value="1" checked /> POWER_OUT</label>
+              <label><input type="checkbox" class="s7-need" value="2" /> WATER_NEED</label>
+              <label><input type="checkbox" class="s7-need" value="4" checked /> MED_NEED</label>
+              <label><input type="checkbox" class="s7-need" value="8" /> COMMS_ONLY</label>
+            </div>
+          </div>
+          <div id="s7-pane-2" class="s7-subpane hidden grid-3" style="margin-top:0.5rem;">
+            <label>Call Suffix (1..3 chars)<input id="s7-suf" type="text" maxlength="3" value="B/P" /></label>
+            <label>Caps (0..255)<input id="s7-caps" type="number" min="0" max="255" value="65" /></label>
+            <label>Aux11 (0..2047)<input id="s7-aux11" type="number" min="0" max="2047" value="0" /></label>
+          </div>
+          <div id="s7-pane-7" class="s7-subpane grid" style="margin-top:0.5rem;">
+            <label>Raw 35-bit Hex (1..9 hex digits)<input id="s7-raw" type="text" maxlength="9" value="555aa1234" /></label>
+          </div>
         </div>
       </div>
 
@@ -441,7 +537,7 @@
 
   <script type="module">
     import {
-      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet
+      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet, buildSchema7ControlPayload
     } from "./ohfd-audio.js";
 
     const $ = (id) => document.getElementById(id);
@@ -462,13 +558,13 @@
         payload = { caps, tag: $("s0-tag").value };
       } else if (schema === 1) {
         payload = {
+          gpsEvenSec: $("s1-sec").value,
+          gpsStale: $("s1-stale").checked,
           grid8Suffix: $("s1-g8").value,
           altitudeM: $("s1-alt").value,
           tempC: $("s1-temp").value,
           voltageMv: $("s1-mv").value,
           speedKt: $("s1-spd").value,
-          gpsLive: $("s1-gps").checked,
-          statusBits: $("s1-st").value,
         };
       } else if (schema === 2) {
         payload = {
@@ -487,15 +583,38 @@
       } else if (schema === 4) {
         payload = { category: $("s4-cat").value, text: $("s4-text").value };
       } else if (schema === 5) {
-        payload = { suffix3: $("s5-suf").value, caps: $("s5-caps").value, aux14: $("s5-aux").value };
+        const khz = Number($("s5-khz").value);
+        payload = {
+          freqHz: $("s5-khz").value === "" ? null : Math.round(khz * 1000),
+          mode: $("s5-mode").value,
+          activity: $("s5-act").value,
+        };
       } else if (schema === 6) {
         payload = {
           latSub7: $("s6-lat").value, lonSub7: $("s6-lon").value,
-          courseDeg6: $("s6-crs").value, speedKt: $("s6-spd").value,
-          voltageMv: $("s6-mv").value, tempC: $("s6-temp").value,
+          courseDeg: $("s6-crs").value, speedKt: $("s6-spd").value,
+          voltageDv: $("s6-dv").value, tempC: $("s6-temp").value,
+          checkInStatus: $("s6-cis").value,
         };
       } else {
-        payload = { rawHex: $("s7-hex").value };
+        const subId = Number($("s7-sub").value);
+        let needsMask = 0;
+        document.querySelectorAll(".s7-need:checked").forEach((el) => { needsMask |= Number(el.value); });
+        payload = buildSchema7ControlPayload({
+          subId,
+          targetCall: $("s7-target").value,
+          reason: $("s7-reason").value,
+          severity: $("s7-sev").value,
+          needsMask,
+          headcountBucket: $("s7-hc").value,
+          batteryDv: $("s7-batt").value,
+          netFreqKhz: $("s7-net-khz").value,
+          netMode: $("s7-net-mode").value,
+          suffix3: $("s7-suf").value,
+          caps: $("s7-caps").value,
+          aux11: $("s7-aux11").value,
+          rawHex: $("s7-raw").value,
+        });
       }
       return {
         tier: Number($("tier").value),
@@ -704,6 +823,12 @@
     });
 
     const PRESETS = {
+      selfspot: () => {
+        $("tier").value = "0"; $("callsign").value = "N0CALL/P"; $("ssid").value = "0";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "37"; $("seq").value = "0";
+        $("schema").value = "5"; showSchemaPane(5);
+        $("s5-khz").value = "14062.3"; $("s5-mode").value = "0"; $("s5-act").value = "US-3186";
+      },
       pota: () => {
         $("tier").value = "0"; $("callsign").value = "N0CALL"; $("ssid").value = "0";
         $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "0";
@@ -714,15 +839,23 @@
         $("tier").value = "1"; $("callsign").value = "N0CALL"; $("ssid").value = "2";
         $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "1";
         $("schema").value = "2"; showSchemaPane(2);
-        $("s2-dv").value = "48"; $("s2-temp").value = "14"; $("s2-hpa").value = "1016";
+        $("s2-dv").value = "48"; $("s2-temp").value = "14.5"; $("s2-hpa").value = "1016";
         $("s2-hum").value = "62"; $("s2-wind").value = "6"; $("s2-alm").value = "2";
       },
       balloon: () => {
         $("tier").value = "1"; $("callsign").value = "N0CALL"; $("ssid").value = "11";
         $("grid").value = "CN85kc"; $("powerDbm").value = "10"; $("seq").value = "2";
         $("schema").value = "1"; showSchemaPane(1);
+        $("s1-sec").value = "46"; $("s1-stale").checked = false;
         $("s1-g8").value = "47"; $("s1-alt").value = "12360"; $("s1-temp").value = "-48";
-        $("s1-mv").value = "3600"; $("s1-spd").value = "65"; $("s1-gps").checked = true; $("s1-st").value = "1";
+        $("s1-mv").value = "3600"; $("s1-spd").value = "84";
+      },
+      checkin: () => {
+        $("tier").value = "0"; $("callsign").value = "N0CALL"; $("ssid").value = "9";
+        $("grid").value = "CN85kc"; $("powerDbm").value = "30"; $("seq").value = "2";
+        $("schema").value = "6"; showSchemaPane(6);
+        $("s6-cis").value = "2"; $("s6-lat").value = "64"; $("s6-lon").value = "64";
+        $("s6-crs").value = ""; $("s6-spd").value = "0"; $("s6-dv").value = "125"; $("s6-temp").value = "12";
       },
       submw: () => {
         $("tier").value = "2"; $("callsign").value = "N0CALL"; $("ssid").value = "0";
@@ -744,10 +877,21 @@
       });
     });
 
+    function showSchema7SubPane(subId) {
+      document.querySelectorAll(".s7-subpane").forEach((el) => el.classList.add("hidden"));
+      const pane = $("s7-pane-" + subId);
+      if (pane) pane.classList.remove("hidden");
+    }
+
     $("schema").addEventListener("change", () => {
       showSchemaPane(Number($("schema").value));
       refreshEncode();
     });
+    $("s7-sub").addEventListener("change", () => {
+      showSchema7SubPane(Number($("s7-sub").value));
+      refreshEncode();
+    });
+    showSchema7SubPane(Number($("s7-sub").value));
     document.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("input", refreshEncode);
       el.addEventListener("change", refreshEncode);
