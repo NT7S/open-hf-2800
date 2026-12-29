@@ -3469,7 +3469,12 @@ def _is_denied_or_busy_exc(exc: BaseException) -> bool:
     return False
 
 
-def _open_serial_lines_low(
+def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
+    """Open a pyserial port with DTR and RTS low from the start."""
+    return _open_serial_with_lines(serial_mod, port, baud, timeout=timeout, rts=False, dtr=False)
+
+
+def _open_serial_with_lines(
     serial_mod: Any,
     port: str,
     baud: int,
@@ -3484,8 +3489,8 @@ def _open_serial_lines_low(
     radio set to transmit on them (Icom USB SEND = DTR/RTS, Digirig, SCU-17). Setting them on an unopened port makes
     pyserial apply them as part of opening. On Linux the kernel still raises the lines for a moment at open; CivPtt
     clears them immediately, and the operator guide says to set the radio's USB SEND to OFF when using CI-V PTT.
-    Kenwood `cat_data` mode explicitly passes `rts=True, dtr=False` because Kenwood TS-590S/SG/TS-890S USB-UART
-    flow control withholds `FA;` CAT replies when RTS is held low.
+    Kenwood `cat_data` mode explicitly passes `rts=True, dtr=False` because Kenwood TS-590S/SG USB-UART flow control
+    withholds `FA;` CAT replies when RTS is held low (on TS-890S, use the Standard port with Menu 17 != PTT/SEND/CW).
     """
     ser = serial_mod.Serial()
     ser.port = port
@@ -3802,7 +3807,7 @@ class KenwoodCatPtt(BasePttDriver):
                 f"Kenwood PTT mode must be 'cat', 'cat_data', 'rts', or 'dtr', got {ptt_mode!r}"
             )
         self.ptt_port = ptt_port.strip()
-        self._ser = _open_serial_lines_low(
+        self._ser = _open_serial_with_lines(
             serial,
             port,
             self.baud,

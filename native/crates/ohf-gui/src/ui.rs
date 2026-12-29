@@ -5129,7 +5129,7 @@ impl OhfGuiApp {
                                             "CAT DATA (TX1;/RX;)",
                                         )
                                         .on_hover_text(
-                                            "Kenwood DATA SEND (TX1;): mutes front mic and routes rear USB/DATA audio (TS-590S Menu #63=USB, TS-590SG Menu #69=USB, TS-890S)",
+                                            "Kenwood DATA SEND (TX1;): mutes front mic, routes rear USB/DATA audio (TS-590S Menu #63=USB, TS-590SG Menu #69=USB), and asserts RTS high for CAT replies. On TS-890S, use the Standard port with Menu 17 (RTS) = Flow Control/Off; never use CAT DATA on a port where RTS keys TX.",
                                         );
                                         ui.selectable_value(&mut cfg.kenwood_ptt_mode, "rts".into(), "Serial RTS");
                                         ui.selectable_value(&mut cfg.kenwood_ptt_mode, "dtr".into(), "Serial DTR");
