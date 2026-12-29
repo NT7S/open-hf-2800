@@ -129,7 +129,7 @@ Fix: on TUI manual log, copy `sig` / `sig_info` from the heard Fast-QSO context.
 
 ### P3-2. Queue is advertised as 4-slot but stores 32
 
-`native/crates/ohf-app/src/pota_qso.rs` sets `MAX_PILEUP_QUEUE = 32`. `native/crates/ohf-gui/src/ui.rs:2579` titles the list `4-Slot Pileup Queue (n)`. A pileup of 8 shows `(8)` under a 4-slot title.
+`native/crates/ohf-app/src/pota_qso.rs:38` sets `MAX_PILEUP_QUEUE = 32`. `native/crates/ohf-gui/src/ui.rs:2579` titles the list `4-Slot Pileup Queue (n)`. A pileup of 8 shows `(8)` under a 4-slot title.
 
 ### P3-3. TUI 80×24 test does not assert the Field/POTA strip
 
